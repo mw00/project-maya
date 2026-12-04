@@ -33,7 +33,7 @@
 #   PYTHON=python3                  the Python whose pip installs the wheels
 #
 # Idempotent: a part is skipped when its stamp file (PREFIX/<part>/.q4-ok) records the same versions and its compiler
-# still runs. Delete the stamp, or the part's directory, to install it again. Download: about 600 MB; disk: about 1.6 GB.
+# still runs. Delete the stamp, or the part's directory, to install it again. Download: about 400 MB; disk: about 1 GB.
 
 set -euo pipefail
 
@@ -228,7 +228,7 @@ install_cuda12() {
     for s in cuda_runtime cuda_nvcc cuda_cccl; do
         cp -r "$py/nvidia/$s/include/." "$d/include/"
     done
-    cp -rn "$deb/usr/include/nv" "$d/include/"
+    [ -e "$d/include/nv" ] || cp -r "$deb/usr/include/nv" "$d/include/"
     rm -f "$d/include/__init__.py"
     cat >"$d/bin/nvcc.profile" <<'EOF'
 TOP              = $(_HERE_)/..

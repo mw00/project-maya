@@ -25,8 +25,12 @@ constexpr double   kLog2e    = 1.4426950408889634;      // log2(e), the nearest 
 constexpr double   kWeightZ  = 41.0;                    // y >= 41: 2^40 * 2^-y < 1, weight 0
 constexpr double   kOneQ40   = 1099511627776.0;         // 2^40, the most likely token's weight
 constexpr uint64_t kLn2Q32   = 2977044472u;             // ln(2) * 2^32, rounded
-constexpr int32_t  kMaxVocab = 1 << 23;                 // n_vocab * 2^40 stays below 2^63
+constexpr int32_t  kMaxVocab = 1 << 23;                 // n_vocab * 2^40 stays within 2^63
 constexpr size_t   kHeapMaxK = 1024;                    // top_k above this: nth_element instead of a heap
+constexpr int32_t  kLpBlock  = 256;                     // fill_lp's exps, a block at a time
+constexpr int32_t  kScanBlock = 256;                    // the scans' blocks (a block's largest key first)
+constexpr int32_t  kKeyFltMax = 0x7f7fffff;             // FLT_MAX's scan key
+constexpr int32_t  kKeyNegInf = -2139095041;            // -inf's scan key (0x807fffff)
 
 // 2^31 * 2^(-i/64), rounded to nearest (i = 0 .. 63)
 constexpr uint32_t kPow2Q31[64] = {
@@ -45,33 +49,57 @@ inline uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 // +inf as FLT_MAX; NaN stays NaN (every comparison with it is false, so it is never a candidate)
 inline float finite_top(float v) { return std::min(v, FLT_MAX); }
 
-// A logit as an unsigned key in the same order: a larger logit, a larger key; -0 and +0 the same key.
+// A logit as an unsigned key in the same order: a larger logit, a larger key; -0 and +0 the same key (not NaN).
 inline uint32_t order_key(float v) {
-    v += 0.0f;  // -0 -> +0
     uint32_t b;
     std::memcpy(&b, &v, sizeof b);
+    if ((b & 0x7fffffffu) == 0) {
+        return 0x80000000u;  // -0 as +0
+    }
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
-// exp(x) for x <= 0, within about 2e-7: the LP rows' sums only (reported numbers, never a decision). No libm
-// call and no branch, so the loop over a whole row vectorises.
-inline float exp_lp(float x) {
-    x             = std::max(x, -87.0f);              // 2^i stays a normal float
-    const float t = x * 1.44269504088896341f;          // log2(e) x
-    const int   i = -(int) (0.5f - t);                 // nearest integer (t <= 0)
-    const float f = t - (float) i;                     // [-0.5, 0.5]
-    float       p = 1.5252733804059840e-05f;           // 2^f = sum (f ln 2)^k / k!, k <= 7
-    p             = p * f + 1.5403530393381608e-04f;
-    p             = p * f + 1.3333558146428443e-03f;
-    p             = p * f + 9.6181291076284772e-03f;
-    p             = p * f + 5.5504108664821580e-02f;
-    p             = p * f + 2.4022650695910071e-01f;
-    p             = p * f + 6.9314718055994531e-01f;
-    p             = p * f + 1.0f;
-    const int32_t bits = (i + 127) << 23;
-    float         s;
-    std::memcpy(&s, &bits, sizeof s);
-    return p * s;
+// A logit's scan key: a signed integer in the same order, -0 and +0 one key, NaN below everything (INT32_MIN), +inf
+// one above FLT_MAX's. Integer operations only (a float comparison would keep compilers from vectorising a loop
+// of them unless traps are off).
+inline int32_t scan_key(uint32_t u) {
+    const uint32_t mag = u & 0x7fffffffu;
+    uint32_t       k   = u ^ ((0u - (u >> 31)) & 0x7fffffffu);  // negative: the magnitude's bits flipped
+    k &= 0u - (uint32_t) (mag != 0);                            // -0 as +0
+    const uint32_t nan = 0u - (uint32_t) (mag > 0x7f800000u);
+    k                  = (k & ~nan) | (0x80000000u & nan);      // NaN: the smallest key
+    int32_t s;
+    std::memcpy(&s, &k, sizeof s);
+    return s;
+}
+
+inline int32_t scan_key(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof u);
+    return scan_key(u);
+}
+
+// The value of a scan key (not NaN's).
+inline float key_value(int32_t k) {
+    uint32_t u;
+    std::memcpy(&u, &k, sizeof u);
+    u ^= (0u - (u >> 31)) & 0x7fffffffu;
+    float v;
+    std::memcpy(&v, &u, sizeof v);
+    return v;
+}
+
+// The largest scan key of x[0, n), +inf counted as FLT_MAX (finite_top's view): -inf's key or below when nothing
+// there has a chance. The loop vectorises.
+inline int32_t block_max_key(const float * x, int32_t n) {
+    int32_t m = std::numeric_limits<int32_t>::min();
+    for (int32_t j = 0; j < n; ++j) {
+        uint32_t u;
+        std::memcpy(&u, x + j, sizeof u);
+        const int32_t k = scan_key(u);
+        m               = k > m ? k : m;
+    }
+    return m < kKeyFltMax ? m : kKeyFltMax;
 }
 
 // The weight at scale s (log2(e) / T) of a logit l below the row's largest, lmax.
@@ -81,10 +109,47 @@ inline uint64_t weight(float lmax, float l, double s) {
 
 [[noreturn]] void bad(const std::string & what) { throw error("sampling: " + what); }
 
+// exp(x) = 2^i * exp(r): i the nearest integer to x log2(e), r = x - i ln 2 (|r| <= 0.35) with ln 2 split in two
+// so that i * hi is exact, exp(r) by its Taylor polynomial of degree 7 (truncation 5e-9). No libm call, and the
+// selects work on the bits (a float comparison would keep compilers from vectorising the loop unless traps are
+// off), so a loop of them vectorises. Reported numbers only (LP rows).
+inline float exp_lp(float x) {
+    uint32_t b;
+    std::memcpy(&b, &x, sizeof b);
+    const uint32_t mag  = b & 0x7fffffffu;
+    const uint32_t neg  = b >> 31;
+    // live: not a NaN, and x >= 0 (exp 1) or x > -87 (0x42ae0000 = 87.0f): 2^i stays a normal float
+    const uint32_t live = (uint32_t) (mag <= 0x7f800000u) & ((neg ^ 1u) | (uint32_t) (mag < 0x42ae0000u));
+    const uint32_t xb   = b & (0u - (live & neg));  // x itself, or +0 (x >= 0, or no chance)
+    float          xc;
+    std::memcpy(&xc, &xb, sizeof xc);
+    const int   i  = -(int) (0.5f - xc * 1.44269504088896341f);  // nearest integer to x log2(e), -126 .. 0
+    const float fi = (float) i;
+    const float r  = (xc - fi * 0.693145751953125f) - fi * 1.42860682030941723212e-6f;
+    float       p  = 1.98412698412698413e-04f;  // 1/7!
+    p              = p * r + 1.38888888888888889e-03f;
+    p              = p * r + 8.33333333333333333e-03f;
+    p              = p * r + 4.16666666666666667e-02f;
+    p              = p * r + 1.66666666666666667e-01f;
+    p              = p * r + 0.5f;
+    p              = p * r + 1.0f;
+    p              = p * r + 1.0f;
+    const int32_t bits = (i + 127) << 23;
+    float         s;
+    std::memcpy(&s, &bits, sizeof s);
+    const float res = p * s;
+    uint32_t    rb;
+    std::memcpy(&rb, &res, sizeof rb);
+    rb &= 0u - live;  // no chance: +0
+    float out;
+    std::memcpy(&out, &rb, sizeof out);
+    return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
-// integer helpers
+// integer helpers and the LP rows' exp
 
 namespace sampling_detail {
 
@@ -125,6 +190,8 @@ uint64_t pow2_neg_q40(double y) {
     return m >> (23 + n);
 }
 
+float exp_neg(float x) { return exp_lp(x); }
+
 }  // namespace sampling_detail
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -135,6 +202,13 @@ void rng256::seed(uint64_t s) {
     for (uint64_t & v : s_) {
         v = sampling_detail::splitmix64(x);
     }
+}
+
+void rng256::set_state(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    s_[0] = a;
+    s_[1] = b;
+    s_[2] = c;
+    s_[3] = d;
 }
 
 uint64_t rng256::next() {
@@ -152,7 +226,7 @@ uint64_t rng256::next() {
 double rng256::uniform() { return (double) (next() >> 11) * (1.0 / 9007199254740992.0); }
 
 // ---------------------------------------------------------------------------------------------------------------
-// sampler
+// sampler: settings and history
 
 sampler::sampler(int32_t n_vocab) : n_vocab_(n_vocab) {
     if (n_vocab < 1 || n_vocab > kMaxVocab) {
@@ -208,7 +282,7 @@ void sampler::reset(const sampling_params & p, uint64_t seed) {
 
     p_      = p;
     s1_     = kLog2e;
-    sT_     = kLog2e / (double) p.temperature;  // +inf -> 0 (uniform); a tiny one -> inf (greedy)
+    sT_     = kLog2e / (double) p.temperature;  // +inf -> 0 (uniform); a tiny one -> huge (the maxima alone)
     greedy_ = !(p.temperature > 0.0f) || !std::isfinite(sT_);
     pen_on_ = p.penalty_last_n != 0 &&
               (p.repeat_penalty != 1.0f || p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f);
@@ -247,7 +321,7 @@ void sampler::reset(const sampling_params & p, uint64_t seed) {
 
 void sampler::clear_history() {
     for (size_t k = 0; k < seen_n_; ++k) {
-        cnt_[seen_[k]] = 0;
+        cnt_[(size_t) seen_[k]] = 0;
     }
     seen_n_    = 0;
     ring_head_ = 0;
@@ -255,18 +329,18 @@ void sampler::clear_history() {
 }
 
 void sampler::count(int32_t id) {
-    if (cnt_[id]++ == 0) {
-        slot_[id]         = (int32_t) seen_n_;
-        seen_[seen_n_++] = id;
+    if (cnt_[(size_t) id]++ == 0) {
+        slot_[(size_t) id] = (int32_t) seen_n_;
+        seen_[seen_n_++]   = id;
     }
 }
 
 void sampler::uncount(int32_t id) {
-    if (--cnt_[id] == 0) {
-        const int32_t at   = slot_[id];
+    if (--cnt_[(size_t) id] == 0) {
+        const int32_t at   = slot_[(size_t) id];
         const int32_t last = seen_[--seen_n_];
-        seen_[at]          = last;
-        slot_[last]        = at;
+        seen_[(size_t) at] = last;
+        slot_[(size_t) last] = at;
     }
 }
 
@@ -307,6 +381,19 @@ void sampler::accept(const int32_t * ids, size_t n) {
     }
 }
 
+void sampler::advance(uint64_t n) {
+    if (greedy_) {
+        return;
+    }
+    for (uint64_t k = 0; k < n; ++k) {
+        rng_.next();
+    }
+    draws_ += n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// sampler: the chain
+
 // Steps 1-2. The penalties are computed in double: v * repeat_penalty and c * frequency_penalty are exact there
 // (24-bit by 24-bit, and a count below 2^29 by 24 bits), so a fused multiply-add rounds exactly as the separate
 // operations do, and the one rounding to float is the same on every compiler.
@@ -330,21 +417,29 @@ const float * sampler::adjusted(const float * logits) {
             if (rep) {
                 v = v <= 0.0 ? v * rp : v / rp;
             }
-            v -= (double) cnt_[id] * fq + pr;
+            v -= (double) cnt_[(size_t) id] * fq + pr;
             w[id] = (float) v;
         }
     }
     return w;
 }
 
+// The largest logit's id, the lowest of equal ones; -1 when every logit is -inf or NaN. A block at a time: its
+// largest key first (a vectorised loop), and only a block that beats the blocks before it is searched.
 int32_t sampler::argmax(const float * src) const {
     int32_t best = -1;
-    float   bv   = -kInf;
-    for (int32_t i = 0; i < n_vocab_; ++i) {
-        const float v = finite_top(src[i]);
-        if (v > bv) {  // strict: the first (lowest id) of equal maxima stays; NaN and -inf never win
-            bv   = v;
-            best = i;
+    int32_t bk   = kKeyNegInf;  // -inf and NaN never win
+    for (int32_t i0 = 0; i0 < n_vocab_; i0 += kScanBlock) {
+        const int32_t nb = std::min(kScanBlock, n_vocab_ - i0);
+        const int32_t m  = block_max_key(src + i0, nb);
+        if (m > bk) {  // strict: a maximum equal to an earlier block's keeps the earlier id
+            bk = m;
+            for (int32_t j = 0; j < nb; ++j) {
+                if (std::min(scan_key(src[i0 + j]), kKeyFltMax) == m) {  // the block's first
+                    best = i0 + j;
+                    break;
+                }
+            }
         }
     }
     return best;
@@ -369,26 +464,42 @@ size_t sampler::keep_best(size_t n, bool sorted) {
 // keeps, still in id order, exactly the tokens a walk in better() order keeps - those before the first place where
 // the running weight reaches target, that place included. The cut's logit is found by its order key, 11 + 11 + 10
 // bits at a time (a histogram of weight by bucket, read from the top: the same test, (double) run >= target, as
-// the walk), then the tokens of that logit are walked in id order.
+// the walk; the sums are monotone, so the walk's place lies in the first bucket whose end passes the test), then
+// the tokens of that logit are walked in id order.
 size_t sampler::nucleus(size_t n, double target) {
-    cand *     c   = cand_.data();
-    uint64_t * h   = hist_.data();
-    int32_t *  idx = idx_.data();
+    cand *     c     = cand_.data();
+    uint64_t * h     = hist_.data();
+    int32_t *  idx   = idx_.data();
+    uint64_t   above = 0;  // the weight of the tokens before the current bucket; (double) above < target
+
+    // level 1: the key's top 11 bits, over c itself
+    std::fill(h, h + 2048, uint64_t(0));
     for (size_t j = 0; j < n; ++j) {
-        idx[j] = (int32_t) j;
+        h[order_key(c[j].logit) >> 21] += c[j].w;
     }
-    static const int      shift[3] = { 21, 10, 0 };
-    static const uint32_t mask[3]  = { 0x7ffu, 0x7ffu, 0x3ffu };
-    size_t                m        = n;
-    uint64_t              above    = 0;  // the weight of the tokens before the current bucket; (double) above < target
-    uint32_t              kcut     = 0;
-    for (int lv = 0; lv < 3; ++lv) {
+    uint32_t b = 2047;
+    while (b > 0 && (double) (above + h[b]) < target) {
+        above += h[b];
+        --b;
+    }
+    uint32_t kcut = b << 21;
+    size_t   m    = 0;
+    for (size_t j = 0; j < n; ++j) {
+        if ((order_key(c[j].logit) >> 21) == b) {
+            idx[m++] = (int32_t) j;
+        }
+    }
+
+    // levels 2 and 3: the next 11 bits, then the last 10, over that bucket's tokens
+    static const int      shift[2] = { 10, 0 };
+    static const uint32_t mask[2]  = { 0x7ffu, 0x3ffu };
+    for (int lv = 0; lv < 2; ++lv) {
         std::fill(h, h + mask[lv] + 1, uint64_t(0));
         for (size_t t = 0; t < m; ++t) {
             const cand & x = c[idx[t]];
             h[(order_key(x.logit) >> shift[lv]) & mask[lv]] += x.w;
         }
-        uint32_t b = mask[lv];
+        b = mask[lv];
         while (b > 0 && (double) (above + h[b]) < target) {
             above += h[b];
             --b;
@@ -402,6 +513,8 @@ size_t sampler::nucleus(size_t n, double target) {
         }
         m = kept;
     }
+
+    // the tokens of the cut's logit (one key), in id order
     int32_t cut = m > 0 ? c[idx[m - 1]].id : -1;
     for (size_t t = 0; t < m; ++t) {
         above += c[idx[t]].w;
@@ -427,6 +540,8 @@ size_t sampler::filter(const float * src) {
     cand *        c      = cand_.data();
     size_t        n      = 0;
     bool          sorted = false;  // c[0, n) in the order of better(); else in id order
+    bool          have1  = false;  // c[j].w are the weights at temperature 1, total1 their sum
+    uint64_t      total1 = 0;
     float         lmax   = -kInf;
     const bool    use_p  = p_.top_p < 1.0f;
     const bool    use_m  = p_.min_p > 0.0f;
@@ -434,26 +549,33 @@ size_t sampler::filter(const float * src) {
 
     // step 3: the candidates
     if (k > 0 && k < V && (size_t) k <= kHeapMaxK) {
-        // a heap of the k best so far whose top is the worst of them; a later id never displaces an equal logit
+        // a heap of the k best so far whose top is the worst of them; a later id never displaces an equal logit.
+        // Once it is full, a block whose largest key does not beat the worst is skipped whole.
         const size_t kk = (size_t) k;
-        for (int32_t i = 0; i < V; ++i) {
-            const float v = finite_top(src[i]);
-            if (n < kk) {
-                if (!(v > -kInf)) {
-                    continue;
+        for (int32_t i0 = 0; i0 < V; i0 += kScanBlock) {
+            const int32_t nb = std::min(kScanBlock, V - i0);
+            if (n == kk && block_max_key(src + i0, nb) <= scan_key(c[0].logit)) {
+                continue;
+            }
+            for (int32_t i = i0; i < i0 + nb; ++i) {
+                const float v = finite_top(src[i]);
+                if (n < kk) {
+                    if (!(v > -kInf)) {
+                        continue;
+                    }
+                    c[n++] = cand{ v, i, 0 };
+                    std::push_heap(c, c + n, better_t());
+                } else if (v > c[0].logit) {
+                    std::pop_heap(c, c + n, better_t());
+                    c[n - 1] = cand{ v, i, 0 };
+                    std::push_heap(c, c + n, better_t());
                 }
-                c[n++] = cand{ v, i, 0 };
-                std::push_heap(c, c + n, better);
-            } else if (v > c[0].logit) {
-                std::pop_heap(c, c + n, better);
-                c[n - 1] = cand{ v, i, 0 };
-                std::push_heap(c, c + n, better);
             }
         }
         if (n == 0) {
             return 0;
         }
-        std::sort(c, c + n, better);
+        std::sort(c, c + n, better_t());
         sorted = true;
         lmax   = c[0].logit;
     } else if (k > 0 && k < V) {
@@ -469,7 +591,7 @@ size_t sampler::filter(const float * src) {
             return 0;
         }
         if (n > kk) {
-            std::nth_element(c, c + (kk - 1), c + n, better);  // a total order: the same k-th token everywhere
+            std::nth_element(c, c + (kk - 1), c + n, better_t());  // a total order: the same k-th token everywhere
             const cand last = c[kk - 1];
             n               = 0;
             for (int32_t i = 0; i < V; ++i) {
@@ -483,15 +605,11 @@ size_t sampler::filter(const float * src) {
             lmax = std::max(lmax, c[j].logit);
         }
     } else {
-        for (int32_t i = 0; i < V; ++i) {
-            const float v = finite_top(src[i]);
-            if (v > lmax) {
-                lmax = v;
-            }
+        const int32_t mk = block_max_key(src, V);
+        if (mk <= kKeyNegInf) {
+            return 0;  // every logit -inf or NaN
         }
-        if (!(lmax > -kInf)) {
-            return 0;
-        }
+        lmax = key_value(mk);
         if (!use_p && !use_m) {  // the whole row at the temperature: its weights at once
             uint64_t total = 0;
             for (int32_t i = 0; i < V; ++i) {
@@ -507,11 +625,12 @@ size_t sampler::filter(const float * src) {
             wsum_ = total;
             return n;
         }
-        // Leave out the tokens whose weight at temperature 1 is 0 (y1 >= 41): min_p drops them, and for top_p they
-        // add nothing to the total and come after its cut (a smaller logit than the cut's, which has a weight), so
-        // whatever their weight at the temperature they are never drawn. With min_p and no top_p, also those past
-        // ycut: there pow2_neg_q40(y) <= 2^40 2^-y (1 + 4e-9) + 2.5 is below min_p's floor, so min_p's exact test
-        // would drop them as well (ycut's margin covers libm's log2; the most likely token, y1 = 0, always stays).
+        // The candidates with their weights at temperature 1, leaving out those whose weight there is 0 (y1 >= 41):
+        // min_p drops them, and for top_p they add nothing to the total and come after its cut (a smaller logit
+        // than the cut's, which has a weight), so whatever their weight at the temperature they are never drawn.
+        // With min_p and no top_p, also those past ycut: there pow2_neg_q40(y) <= 2^40 2^-y (1 + 4e-9) + 2.5 is
+        // below min_p's floor, so min_p's exact test would drop them as well (ycut's margin covers libm's log2; the
+        // most likely token, y1 = 0, always stays).
         double ycut = kWeightZ;
         if (use_m && !use_p && p_.min_p <= 1.0f && (double) p_.min_p * kOneQ40 > 4.0) {
             ycut = std::log2(kOneQ40 * (1.0 + 4e-9) / ((double) p_.min_p * kOneQ40 - 2.5)) + 1e-9;
@@ -521,20 +640,25 @@ size_t sampler::filter(const float * src) {
             if (v > -kInf) {
                 const double y1 = ((double) lmax - (double) v) * s1_;
                 if (y1 < kWeightZ && y1 <= ycut) {
-                    c[n++] = cand{ v, i, 0 };
+                    const uint64_t w1 = sampling_detail::pow2_neg_q40(y1);  // = weight(lmax, v, s1_)
+                    c[n++]            = cand{ v, i, w1 };
+                    total1 += w1;
                 }
             }
         }
+        have1 = true;
     }
 
     // step 4: top_p, at temperature 1
     if (use_p) {
-        uint64_t total = 0;
-        for (size_t j = 0; j < n; ++j) {
-            c[j].w = weight(lmax, c[j].logit, s1_);
-            total += c[j].w;
+        if (!have1) {
+            for (size_t j = 0; j < n; ++j) {
+                c[j].w = weight(lmax, c[j].logit, s1_);
+                total1 += c[j].w;
+            }
+            have1 = true;
         }
-        const double target = (double) p_.top_p * (double) total;  // <= total: top_p < 1
+        const double target = (double) p_.top_p * (double) total1;  // <= total1: top_p < 1
         if (!(target > 0.0)) {
             n = keep_best(n, sorted);  // top_p <= 0: the most likely token
         } else if (sorted) {
@@ -553,10 +677,11 @@ size_t sampler::filter(const float * src) {
 
     // step 5: min_p, at temperature 1, against the most likely token (weight 2^40)
     if (use_m) {
-        if (!use_p) {
+        if (!have1) {
             for (size_t j = 0; j < n; ++j) {
                 c[j].w = weight(lmax, c[j].logit, s1_);
             }
+            have1 = true;
         }
         const double floor_w = (double) p_.min_p * kOneQ40;
         size_t       m       = 0;
@@ -568,14 +693,20 @@ size_t sampler::filter(const float * src) {
         n = m > 0 ? m : keep_best(n, sorted);  // none: min_p above 1, the most likely token alone
     }
 
-    // step 6: the temperature; the draw's order is the id order
+    // step 6: the temperature (at 1 the weights are already there); the draw's order is the id order
     if (sorted) {
         std::sort(c, c + n, [](const cand & a, const cand & b) { return a.id < b.id; });
     }
     uint64_t total = 0;
-    for (size_t j = 0; j < n; ++j) {
-        c[j].w = weight(lmax, c[j].logit, sT_);
-        total += c[j].w;
+    if (have1 && sT_ == s1_) {
+        for (size_t j = 0; j < n; ++j) {
+            total += c[j].w;
+        }
+    } else {
+        for (size_t j = 0; j < n; ++j) {
+            c[j].w = weight(lmax, c[j].logit, sT_);
+            total += c[j].w;
+        }
     }
     wsum_ = total;  // >= 2^40: the most likely token is always kept
     return n;
@@ -629,8 +760,7 @@ void sampler::distribution(const float * logits, std::vector<std::pair<int32_t, 
     }
 }
 
-// The LP row: log-softmax of src at temperature 1 over the whole vocabulary (reported numbers, not decisions:
-// libm's exp is fine here).
+// The LP row: log-softmax of src at temperature 1 over the whole vocabulary (reported numbers, not decisions).
 void sampler::fill_lp(const float * src, int32_t id, logprob_out & out) {
     out.id      = id;
     out.logprob = -kInf;
@@ -639,42 +769,67 @@ void sampler::fill_lp(const float * src, int32_t id, logprob_out & out) {
     const size_t  want = (size_t) std::min<int64_t>(std::max<int32_t>(p_.logprobs, 0), V);
     cand *        h    = lp_heap_.data();
     size_t        hn   = 0;
-    float         lmax = -kInf;
-    for (int32_t i = 0; i < V; ++i) {  // the largest logit, and the `want` best (a heap whose top is the worst)
-        const float v = finite_top(src[i]);
-        if (!(v > -kInf)) {
+    int32_t       mk   = kKeyNegInf;  // the largest key
+    // the largest logit, and the `want` best (a heap whose top is the worst), a block at a time: a block whose
+    // largest key does not beat the full heap's worst only counts for the largest
+    for (int32_t i0 = 0; i0 < V; i0 += kScanBlock) {
+        const int32_t nb = std::min(kScanBlock, V - i0);
+        const int32_t bm = block_max_key(src + i0, nb);
+        mk               = std::max(mk, bm);
+        if (want == 0 || bm <= kKeyNegInf || (hn == want && bm <= scan_key(h[0].logit))) {
             continue;
         }
-        if (v > lmax) {
-            lmax = v;
-        }
-        if (hn < want) {
-            h[hn++] = cand{ v, i, 0 };
-            std::push_heap(h, h + hn, better);
-        } else if (want > 0 && v > h[0].logit) {
-            std::pop_heap(h, h + hn, better);
-            h[hn - 1] = cand{ v, i, 0 };
-            std::push_heap(h, h + hn, better);
+        for (int32_t i = i0; i < i0 + nb; ++i) {
+            const float v = finite_top(src[i]);
+            if (!(v > -kInf)) {
+                continue;
+            }
+            if (hn < want) {
+                h[hn++] = cand{ v, i, 0 };
+                std::push_heap(h, h + hn, better_t());
+            } else if (v > h[0].logit) {
+                std::pop_heap(h, h + hn, better_t());
+                h[hn - 1] = cand{ v, i, 0 };
+                std::push_heap(h, h + hn, better_t());
+            }
         }
     }
-    if (!(lmax > -kInf)) {
+    if (mk <= kKeyNegInf) {
         return;  // nothing has a chance
     }
-    double sum = 0.0;
-    for (int32_t i = 0; i < V; ++i) {
-        const float d = finite_top(src[i]) - lmax;
-        if (d > -104.0f) {  // exp underflows to 0 in float below
-            sum += (double) std::exp(d);
+    const float lmax = key_value(mk);
+
+    // log-sum-exp: the exps a block at a time (a loop without a reduction, which compilers vectorise), summed in
+    // double over 8 lanes in a fixed order. x - lmax: <= 0; +inf (lmax is then FLT_MAX), as finite_top, gives 1;
+    // -inf and NaN give 0.
+    float  e[kLpBlock];
+    double acc[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    for (int32_t i0 = 0; i0 < V; i0 += kLpBlock) {
+        const int32_t nb = std::min(kLpBlock, V - i0);
+        const float * x  = src + i0;
+        for (int32_t j = 0; j < nb; ++j) {
+            e[j] = exp_lp(x[j] - lmax);
+        }
+        int32_t j = 0;
+        for (; j + 8 <= nb; j += 8) {
+            for (int q = 0; q < 8; ++q) {
+                acc[q] += (double) e[j + q];
+            }
+        }
+        for (; j < nb; ++j) {
+            acc[0] += (double) e[j];
         }
     }
-    const double logz = (double) lmax + std::log(sum);
+    const double sum  = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    const double logz = (double) lmax + std::log(sum);  // sum >= 1: the largest logit's own term
+
     if (id >= 0 && id < V) {
         const float v = finite_top(src[id]);
         if (v > -kInf) {
             out.logprob = (float) ((double) v - logz);
         }
     }
-    std::sort(h, h + hn, better);
+    std::sort(h, h + hn, better_t());
     for (size_t j = 0; j < hn; ++j) {
         out.top.emplace_back(h[j].id, (float) ((double) h[j].logit - logz));
     }

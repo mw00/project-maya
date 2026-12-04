@@ -183,10 +183,12 @@ struct cell {
 };
 
 struct attn_cache {
-    vecf k;      // [n_cells][n_head_kv * head_dim], normed and rotated
-    vecf v;      // [n_cells][n_head_kv * head_dim]
-    vecf kraw;   // [n_cells][idx_dim]: the indexer's raw keys (QSA)
-    vecf kpool;  // [n_pools][idx_dim]: the pooled, normed, rotated block keys (QSA)
+    int64_t nkv = 0;      // n_head_kv * head_dim of the layer
+    bool    qsa = false;  // the layer keeps indexer keys
+    vecf    k;            // [n_cells][nkv], normed and rotated
+    vecf    v;            // [n_cells][nkv]
+    vecf    kraw;         // [n_cells][idx_dim]: the indexer's raw keys (QSA)
+    vecf    kpool;        // [n_pools][idx_dim]: the pooled, normed, rotated block keys (QSA)
 };
 
 // the cells of one memory (the trunk or the MTP block) and the caches of its attention layers
@@ -308,6 +310,7 @@ struct ref_engine::impl {
     bool                 has_ple_scale = false;
     std::vector<layer_w> lw;
     std::vector<int32_t> attn_slot, gdn_slot;  // per trunk layer: index into the caches, or -1
+    std::vector<int32_t> slot_layer;           // per attention slot: its trunk layer
     int32_t              n_attn_slots = 0, n_gdn_slots = 0;
 
     // sequences
@@ -335,8 +338,10 @@ struct ref_engine::impl {
     void rope_apply(const float * cache, float * x) const;
 
     // ---- blocks
+    // mixed_name/mixed_il: the name of the mixed output (llama.cpp renames the head mixer's output "result_norm")
     void hc_mix(const float * res, int64_t T, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
-                const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, float * mixed, float * inject);
+                const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, int mixed_il, float * mixed,
+                float * inject);
     void hc_combine(float * res, const float * blk, const float * inject, int64_t T, int il, const char * name) const;
     void ple_layer(int il, seq_state & st, const float * emb, float * res, int64_t T);
     void gdn_layer(int il, gdn_state & g, const float * cur, int64_t T, float * out);
@@ -422,22 +427,18 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
         freq_scale = hp.rope_scale_type == rope_scaling::none ? 1.0f : hp.rope_freq_scale;
         ext_factor = hp.yarn_ext_factor >= 0.0f ? hp.yarn_ext_factor
                                                 : (hp.rope_scale_type == rope_scaling::yarn ? 1.0f : 0.0f);
-        // llama_model::get_yarn_attn_factor, then the llama_context corrections
-        float log_mul = 0.0f;
-        m.file().get(hp.arch + ".rope.scaling.yarn_log_multiplier", log_mul);
-        auto get_mscale = [](float scale, float mscale) {
-            return scale <= 1.0f ? 1.0f : (0.1f * mscale * std::log(scale) + 1.0f);
-        };
+        // llama_model::get_yarn_attn_factor (qwen4exp never loads a yarn log multiplier), then the llama_context
+        // correction that cancels the mscale ggml applies again when ext_factor != 0
         float af = hp.yarn_attn_factor;
         if (ext_factor != 0.0f) {
             const float factor = 1.0f / freq_scale;
-            af = log_mul != 0.0f ? get_mscale(factor, 1.0f) / get_mscale(factor, log_mul) : get_mscale(factor, 1.0f);
+            af = factor <= 1.0f ? 1.0f : (0.1f * std::log(factor) + 1.0f);
             af *= 1.0f / (1.0f + 0.1f * std::log(factor));
         }
         attn_factor = af * hp.rope_attn_factor;
         theta_scale = std::pow(freq_base, -2.0f / (float) n_dims);
         // ggml_rope_yarn_corr_dims with truncation (ggml_rope_multi leaves the no-truncate flag clear)
-        const int   n_ctx_orig = (int) hp.n_ctx_orig_yarn;
+        const int   n_ctx_orig = (int) (hp.n_ctx_orig_yarn != 0 ? hp.n_ctx_orig_yarn : hp.n_ctx_train);
         auto        corr_dim   = [&](float n_rot) {
             return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * std::log(freq_base));
         };
@@ -525,6 +526,7 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
             }
             if (il < hp.n_layer) {
                 attn_slot[il] = n_attn_slots++;
+                slot_layer.push_back((int32_t) il);
             }
             if (hp.n_head[il] == 0 || hp.n_head_kv[il] == 0 || hp.n_head[il] % hp.n_head_kv[il] != 0) {
                 throw error("ref_engine: layer " + std::to_string(il) + " has an unusable head count");
@@ -587,8 +589,17 @@ const seq_state & ref_engine::impl::get(int32_t seq) const {
 }
 
 void ref_engine::impl::init_state(seq_state & s) const {
+    auto blank = [&](int64_t il) {
+        attn_cache c;
+        c.nkv = hd * (int64_t) hp.n_head_kv[(size_t) il];
+        c.qsa = lw[(size_t) il].qsa;
+        return c;
+    };
     s.trunk.cells.clear();
-    s.trunk.attn.assign(n_attn_slots, attn_cache{});
+    s.trunk.attn.clear();
+    for (int32_t sl = 0; sl < n_attn_slots; ++sl) {
+        s.trunk.attn.push_back(blank(slot_layer[(size_t) sl]));
+    }
     s.gdn.assign(n_gdn_slots, gdn_state{});
     for (auto & g : s.gdn) {
         g.conv.assign((size_t) (cd * (d_conv - 1)), 0.0f);
@@ -597,7 +608,10 @@ void ref_engine::impl::init_state(seq_state & s) const {
     s.ple_conv.assign((size_t) (hc_dim * ple_hist), 0.0f);
     s.last_h.assign((size_t) hc_dim, 0.0f);
     s.mtp.cells.clear();
-    s.mtp.attn.assign(mtp_ok ? 1 : 0, attn_cache{});
+    s.mtp.attn.clear();
+    if (mtp_ok) {
+        s.mtp.attn.push_back(blank(n_layer));
+    }
 }
 
 void ref_engine::impl::dump(const char * name, int il, const float * data, int64_t ne0, int64_t ne1, int64_t ne2,
@@ -730,8 +744,8 @@ void ref_engine::impl::rope_apply(const float * cache, float * x) const {
 // hyper-connections (build_hc_mix, build_hc_combine)
 
 void ref_engine::impl::hc_mix(const float * res, int64_t T, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
-                              const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, float * mixed,
-                              float * inject) {
+                              const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, int mixed_il,
+                              float * mixed, float * inject) {
     const float inv_hc = 1.0f / (float) hc;
 
     // grouped RMSNorm: over each stream, then the [n_embd, hc] gamma
@@ -797,7 +811,7 @@ void ref_engine::impl::hc_mix(const float * res, int64_t T, const vecf & w_norm,
             mixed[t * n_embd + i] = inv_hc * sum;
         }
     }
-    dump(mixed_name, il, mixed, n_embd, T);
+    dump(mixed_name, mixed_il, mixed, n_embd, T);
 
     if (!w_di && w_inj && inject) {
         matmul(w_inj, xn.data(), hc_dim, T, inject, hc);
@@ -1373,7 +1387,8 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
     std::copy(v.begin(), v.end(), c.v.begin() + n0 * nkv);
 
     // softmax(q.k * scale) over the kept cells, then the weighted sum of V
-    const float   kq_scale = hp.attn_scale == 0.0f ? 1.0f / std::sqrt((float) hd) : hp.attn_scale;
+    // qwen4exp never loads attention.scale, so the scale is always 1/sqrt(head size)
+    const float   kq_scale = 1.0f / std::sqrt((float) hd);
     const int64_t grp      = n_head / n_kv_h;
     vecf          att((size_t) (T * nq));
     vecf          probs_dump;
@@ -1671,7 +1686,7 @@ void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * o
 void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down,
                             const wmat & w_up, int il, float * logits) {
     vecf mixed((size_t) (n_out * n_embd));
-    hc_mix(res_rows, n_out, w_norm, w_down, w_up, wmat{}, wmat{}, il, "result_norm", mixed.data(), nullptr);
+    hc_mix(res_rows, n_out, w_norm, w_down, w_up, wmat{}, wmat{}, il, "result_norm", -1, mixed.data(), nullptr);
     matmul(output, mixed.data(), n_embd, n_out, logits, n_vocab);
     dump("result_output", -1, logits, n_vocab, n_out);
 }
@@ -1741,7 +1756,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             ple_layer((int) il, st, ple_emb.data(), res.data(), T);
         }
         hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, (int) il,
-               "hc_mixed", cur.data(), inject.data());
+               "hc_mixed", (int) il, cur.data(), inject.data());
         if (L.recr) {
             gdn_layer((int) il, st.gdn[(size_t) gdn_slot[il]], cur.data(), T, blk.data());
         } else {
@@ -1749,7 +1764,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
         }
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
         hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
-               "hc_mixed", cur.data(), inject.data());
+               "hc_mixed", (int) il, cur.data(), inject.data());
         ffn_layer((int) il, cur.data(), T, blk.data());
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
     }
@@ -1848,11 +1863,11 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
 
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
     hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, il, "hc_mixed",
-           cur.data(), inject.data());
+           il, cur.data(), inject.data());
     attn_layer(il, mem, mem.attn[0], n0, ub, cur.data(), blk.data());
     hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
     hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, il, "hc_mixed",
-           cur.data(), inject.data());
+           il, cur.data(), inject.data());
     ffn_layer(il, cur.data(), T, blk.data());
     hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
 
@@ -1872,25 +1887,484 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// cache maintenance
+
+// keeps the first n_keep cells: their K/V and raw indexer keys, and the pooled keys of the blocks still complete
+// (a block cut short is pooled again from its raw keys once it fills up)
 void ref_engine::impl::truncate_mem(block_mem & mem, int64_t n_keep) const {
+    n_keep = std::max<int64_t>(0, n_keep);
     if (n_keep >= (int64_t) mem.cells.size()) {
         return;
     }
     mem.cells.resize((size_t) n_keep);
-    for (size_t i = 0; i < mem.attn.size(); ++i) {
-        attn_cache & c   = mem.attn[i];
-        const size_t nkv = c.k.empty() ? 0 : c.k.size() / std::max<size_t>(1, (c.k.size() / std::max<size_t>(1, mem.cells.capacity())));
-        (void) nkv;
-    }
-    // every layer of the memory: cut the per-cell rows and the pools that are no longer complete
     for (attn_cache & c : mem.attn) {
-        if (!c.k.empty()) {
-            const size_t row = c.k.size() / c.k.size();  // placeholder, replaced below
-            (void) row;
+        c.k.resize((size_t) (n_keep * c.nkv));
+        c.v.resize((size_t) (n_keep * c.nkv));
+        if (c.qsa) {
+            c.kraw.resize((size_t) (n_keep * idx_dim));
+            c.kpool.resize((size_t) ((n_keep / kpool) * idx_dim));
         }
     }
 }
 
+namespace {
+
+// index of the first cell at a position >= pos (the cells of a memory are in position order)
+int64_t first_cell_at(const block_mem & mem, int32_t pos) {
+    auto it = std::lower_bound(mem.cells.begin(), mem.cells.end(), pos,
+                               [](const cell & c, int32_t p) { return c.pos < p; });
+    return (int64_t) (it - mem.cells.begin());
+}
+
+constexpr uint32_t k_state_magic   = 0x53523451u;  // "Q4RS"
+constexpr uint32_t k_state_version = 1;
+
+}  // namespace
+
 // ===============================================================================================================
+// public interface
+
+ref_engine::ref_engine(const model & m, const ref_options & opt) : p_(new impl(m, opt)) {}
+
+ref_engine::~ref_engine() = default;
+
+const model & ref_engine::mdl() const { return p_->m; }
+const hparams & ref_engine::hp() const { return p_->hp; }
+uint32_t ref_engine::n_vocab() const { return (uint32_t) p_->n_vocab; }
+uint32_t ref_engine::n_embd() const { return (uint32_t) p_->n_embd; }
+uint32_t ref_engine::hc_dim() const { return (uint32_t) p_->hc_dim; }
+bool ref_engine::mtp_enabled() const { return p_->mtp_ok; }
+int ref_engine::n_threads() const { return p_->tp.size(); }
+
+int32_t ref_engine::seq_new() {
+    impl & P = *p_;
+    size_t id = 0;
+    while (id < P.seqs.size() && P.seqs[id]) {
+        ++id;
+    }
+    if (id == P.seqs.size()) {
+        P.seqs.emplace_back();
+    }
+    auto st = std::unique_ptr<seq_state>(new seq_state());
+    P.init_state(*st);
+    P.seqs[id] = std::move(st);
+    return (int32_t) id;
+}
+
+void ref_engine::seq_free(int32_t seq) {
+    p_->get(seq);
+    p_->seqs[(size_t) seq].reset();
+}
+
+void ref_engine::seq_clear(int32_t seq) {
+    p_->init_state(p_->get(seq));
+}
+
+void ref_engine::seq_copy(int32_t src, int32_t dst) {
+    const seq_state & s = p_->get(src);
+    seq_state &       d = p_->get(dst);
+    if (&s != &d) {
+        d = s;
+    }
+}
+
+bool ref_engine::seq_exists(int32_t seq) const {
+    return seq >= 0 && (size_t) seq < p_->seqs.size() && p_->seqs[(size_t) seq] != nullptr;
+}
+
+int64_t ref_engine::seq_n_tokens(int32_t seq) const {
+    return (int64_t) p_->get(seq).trunk.cells.size();
+}
+
+int32_t ref_engine::seq_pos_max(int32_t seq) const {
+    return p_->get(seq).trunk.pos_max();
+}
+
+std::vector<uint8_t> ref_engine::seq_save(int32_t seq) const {
+    const impl &      P  = *p_;
+    const seq_state & st = P.get(seq);
+
+    std::vector<uint8_t> out;
+    writer               w{out};
+    w.u32(k_state_magic);
+    w.u32(k_state_version);
+    // geometry the state is tied to
+    w.u64((uint64_t) P.n_embd);
+    w.u64((uint64_t) P.hc);
+    w.u64((uint64_t) P.n_layer);
+    w.u64((uint64_t) P.n_attn_slots);
+    w.u64((uint64_t) P.n_gdn_slots);
+    w.u64((uint64_t) P.idx_dim);
+    w.u64((uint64_t) P.kpool);
+    w.u64((uint64_t) P.cd);
+    w.u64((uint64_t) P.d_conv);
+    w.u64((uint64_t) P.Hv);
+    w.u64((uint64_t) P.S);
+    w.u64((uint64_t) P.ple_hist);
+    w.u32(P.mtp_ok ? 1u : 0u);
+
+    auto put_mem = [&](const block_mem & mem) {
+        w.u64((uint64_t) mem.cells.size());
+        for (const cell & c : mem.cells) {
+            w.u32((uint32_t) c.tok);
+            w.u32((uint32_t) c.pos);
+            w.u32((uint32_t) c.y);
+            w.u32((uint32_t) c.x);
+        }
+        w.u32((uint32_t) mem.attn.size());
+        for (const attn_cache & c : mem.attn) {
+            w.u64((uint64_t) c.nkv);
+            w.vec(c.k);
+            w.vec(c.v);
+            w.vec(c.kraw);
+            w.vec(c.kpool);
+        }
+    };
+    put_mem(st.trunk);
+    w.u32((uint32_t) st.gdn.size());
+    for (const gdn_state & g : st.gdn) {
+        w.vec(g.conv);
+        w.vec(g.ssm);
+    }
+    w.vec(st.ple_conv);
+    w.vec(st.last_h);
+    put_mem(st.mtp);
+    return out;
+}
+
+void ref_engine::seq_load(int32_t seq, const void * data, size_t n_bytes) {
+    impl & P = *p_;
+    P.get(seq);
+    if (data == nullptr && n_bytes > 0) {
+        throw error("sequence state: no data");
+    }
+
+    reader r{(const uint8_t *) data, n_bytes};
+    if (r.u32() != k_state_magic) {
+        throw error("sequence state: not a state of this engine");
+    }
+    if (r.u32() != k_state_version) {
+        throw error("sequence state: unsupported version");
+    }
+    const uint64_t geo[] = {(uint64_t) P.n_embd, (uint64_t) P.hc,  (uint64_t) P.n_layer, (uint64_t) P.n_attn_slots,
+                            (uint64_t) P.n_gdn_slots, (uint64_t) P.idx_dim, (uint64_t) P.kpool, (uint64_t) P.cd,
+                            (uint64_t) P.d_conv, (uint64_t) P.Hv, (uint64_t) P.S, (uint64_t) P.ple_hist};
+    for (uint64_t g : geo) {
+        if (r.u64() != g) {
+            throw error("sequence state: saved for a model of another geometry");
+        }
+    }
+    if (r.u32() != (P.mtp_ok ? 1u : 0u)) {
+        throw error("sequence state: saved with MTP " + std::string(P.mtp_ok ? "off" : "on") +
+                    ", the engine runs with MTP " + std::string(P.mtp_ok ? "on" : "off"));
+    }
+
+    seq_state st;
+    P.init_state(st);
+
+    auto get_mem = [&](block_mem & mem) {
+        const uint64_t n = r.u64();
+        if (n > (r.n - r.off) / 16) {
+            throw error("sequence state: truncated data");
+        }
+        mem.cells.resize((size_t) n);
+        int32_t prev = std::numeric_limits<int32_t>::min();
+        for (cell & c : mem.cells) {
+            c.tok = (int32_t) r.u32();
+            c.pos = (int32_t) r.u32();
+            c.y   = (int32_t) r.u32();
+            c.x   = (int32_t) r.u32();
+            if (c.pos < 0 || c.pos < prev) {
+                throw error("sequence state: cell positions out of order");
+            }
+            prev = c.pos;
+        }
+        if (r.u32() != (uint32_t) mem.attn.size()) {
+            throw error("sequence state: a memory has an unexpected number of layers");
+        }
+        for (attn_cache & c : mem.attn) {
+            if (r.u64() != (uint64_t) c.nkv) {
+                throw error("sequence state: a layer has an unexpected width");
+            }
+            r.vec(c.k, n * (uint64_t) c.nkv);
+            r.vec(c.v, n * (uint64_t) c.nkv);
+            r.vec(c.kraw, c.qsa ? n * (uint64_t) P.idx_dim : 0);
+            r.vec(c.kpool, c.qsa ? (n / (uint64_t) P.kpool) * (uint64_t) P.idx_dim : 0);
+        }
+    };
+    get_mem(st.trunk);
+    if (r.u32() != (uint32_t) st.gdn.size()) {
+        throw error("sequence state: unexpected number of linear-attention layers");
+    }
+    for (gdn_state & g : st.gdn) {
+        r.vec(g.conv, (uint64_t) (P.cd * (P.d_conv - 1)));
+        r.vec(g.ssm, (uint64_t) (P.Hv * P.S * P.S));
+    }
+    r.vec(st.ple_conv, (uint64_t) (P.hc_dim * P.ple_hist));
+    r.vec(st.last_h, (uint64_t) P.hc_dim);
+    get_mem(st.mtp);
+    if (r.off != r.n) {
+        throw error("sequence state: trailing bytes");
+    }
+    *P.seqs[(size_t) seq] = std::move(st);
+}
+
+void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) {
+    impl & P = *p_;
+
+    // input checks, before any state changes: positions are followed across the spans of a sequence
+    {
+        std::vector<std::pair<int32_t, int32_t>> last;  // (seq, t of its last row) in this call
+        for (size_t si = 0; si < spans.size(); ++si) {
+            const ref_span & sp  = spans[si];
+            const std::string where = "ref_engine::forward: span " + std::to_string(si) + ": ";
+            if (!seq_exists(sp.seq)) {
+                throw error(where + "no sequence " + std::to_string(sp.seq));
+            }
+            if (sp.n < 0) {
+                throw error(where + "negative length");
+            }
+            if (sp.n == 0) {
+                continue;
+            }
+            if ((sp.tokens == nullptr) == (sp.embd == nullptr)) {
+                throw error(where + "give either tokens or embedding rows");
+            }
+            if (sp.embd != nullptr && sp.pos == nullptr) {
+                throw error(where + "embedding rows need explicit positions");
+            }
+            auto it = std::find_if(last.begin(), last.end(),
+                                   [&](const std::pair<int32_t, int32_t> & e) { return e.first == sp.seq; });
+            if (it == last.end()) {
+                last.emplace_back(sp.seq, P.get(sp.seq).trunk.pos_max());
+                it = last.end() - 1;
+            }
+            int32_t prev = it->second;
+            for (int64_t i = 0; i < sp.n; ++i) {
+                int32_t t;
+                if (sp.tokens) {
+                    const int32_t tok = sp.tokens[i];
+                    if (tok < 0 || (int64_t) tok >= P.tok_embd.n_out) {
+                        throw error(where + "token " + std::to_string(tok) + " is out of the vocabulary");
+                    }
+                    if (sp.pos) {
+                        t = sp.pos[i];
+                    } else {
+                        if (prev == std::numeric_limits<int32_t>::max()) {
+                            throw error(where + "position overflow");
+                        }
+                        t = prev + 1;
+                    }
+                    if (t < 0 || t <= prev) {
+                        throw error(where + "token position " + std::to_string(t) +
+                                    " does not come after the last position " + std::to_string(prev));
+                    }
+                } else {
+                    t = sp.pos[4 * i];
+                    if (t < 0 || t < prev) {
+                        throw error(where + "embedding row position " + std::to_string(t) +
+                                    " comes before the last position " + std::to_string(prev));
+                    }
+                }
+                prev = t;
+            }
+            it->second = prev;
+        }
+    }
+
+    if (out) {
+        out->logits.assign(spans.size(), {});
+    }
+
+    struct cur_seq_guard {
+        impl & P;
+        ~cur_seq_guard() { P.cur_seq = -1; }
+    } guard{P};
+
+    for (size_t si = 0; si < spans.size(); ++si) {
+        const ref_span & sp = spans[si];
+        if (sp.n == 0) {
+            continue;
+        }
+        seq_state & st = P.get(sp.seq);
+        P.cur_seq      = sp.seq;
+        int32_t prev   = st.trunk.pos_max();
+
+        for (int64_t b0 = 0; b0 < sp.n; b0 += (int64_t) P.opt.n_ubatch) {
+            const int64_t T    = std::min<int64_t>((int64_t) P.opt.n_ubatch, sp.n - b0);
+            const bool    last = b0 + T == sp.n;
+
+            ubatch ub;
+            ub.T      = T;
+            ub.tokens = sp.tokens ? sp.tokens + b0 : nullptr;
+            ub.embd   = sp.embd ? sp.embd + b0 * P.n_embd : nullptr;
+            ub.pin.resize((size_t) T);
+            ub.prope.resize((size_t) T);
+            ub.tok.resize((size_t) T);
+            for (int64_t t = 0; t < T; ++t) {
+                std::array<int32_t, 4> p;
+                if (ub.tokens) {
+                    const int32_t pt = sp.pos ? sp.pos[b0 + t] : prev + 1;
+                    // a text position expands to [p, p, p, 0] (llama_batch_allocr)
+                    p           = {pt, pt, pt, 0};
+                    ub.prope[t] = p;
+                    ub.tok[t]   = ub.tokens[t];
+                } else {
+                    const int32_t * q = sp.pos + 4 * (b0 + t);
+                    p                 = {q[0], q[1], q[2], q[3]};
+                    // rotary sections read [z, y, x, t] for embedding rows of a "zyxt" model
+                    ub.prope[t] = P.sec_zyxt ? std::array<int32_t, 4>{q[3], q[1], q[2], q[0]} : p;
+                    ub.tok[t]   = P.ple_embd_tok;
+                }
+                ub.pin[t] = p;
+                prev      = p[0];
+            }
+            if (sp.logits == ref_logits::all) {
+                for (int64_t t = 0; t < T; ++t) {
+                    ub.out_rows.push_back(t);
+                }
+            } else if (sp.logits == ref_logits::last && last) {
+                ub.out_rows.push_back(T - 1);
+            }
+
+            vecf logits(ub.out_rows.size() * (size_t) P.n_vocab);
+            vecf h_rows;
+            vecf pending;
+            if (P.mtp_ok) {
+                pending = st.last_h;
+            }
+            P.trunk_ubatch(st, ub, logits.data(), P.mtp_ok ? &h_rows : nullptr);
+            if (out && !logits.empty()) {
+                auto & dst = out->logits[si];
+                dst.insert(dst.end(), logits.begin(), logits.end());
+            }
+
+            if (P.mtp_ok) {
+                // draft-mtp process(): token i of the batch pairs with the target's hidden state of token i-1,
+                // the first one with the state left by the previous batch; no logits
+                vecf h_in((size_t) (T * P.hc_dim));
+                std::copy(pending.begin(), pending.end(), h_in.begin());
+                std::copy(h_rows.begin(), h_rows.begin() + (T - 1) * P.hc_dim, h_in.begin() + P.hc_dim);
+                ubatch mub   = ub;
+                mub.out_rows = {};
+                P.mtp_ubatch(st, mub, h_in.data(), nullptr, nullptr);
+            }
+        }
+    }
+}
+
+std::vector<float> ref_engine::forward_tokens(int32_t seq, const std::vector<int32_t> & tokens, ref_logits logits) {
+    ref_span sp;
+    sp.seq    = seq;
+    sp.n      = (int64_t) tokens.size();
+    sp.tokens = tokens.data();
+    sp.logits = logits;
+    ref_output out;
+    forward({sp}, &out);
+    return std::move(out.logits[0]);
+}
+
+std::vector<float> ref_engine::last_hidden(int32_t seq) const {
+    return p_->get(seq).last_h;
+}
+
+void ref_engine::mtp_step(int32_t seq, int32_t token, int32_t pos, const float * h, float * logits, float * h_out) {
+    impl & P = *p_;
+    if (!P.mtp_ok) {
+        throw error("ref_engine: MTP is not enabled (ref_options.mtp)");
+    }
+    seq_state & st = P.get(seq);
+    if (token < 0 || (int64_t) token >= P.tok_embd.n_out) {
+        throw error("ref_engine::mtp_step: token " + std::to_string(token) + " is out of the vocabulary");
+    }
+    if (pos < 0 || pos <= st.mtp.pos_max()) {
+        throw error("ref_engine::mtp_step: position " + std::to_string(pos) + " does not come after the MTP cache");
+    }
+    if (h == nullptr) {
+        throw error("ref_engine::mtp_step: no hidden state");
+    }
+
+    ubatch ub;
+    ub.T        = 1;
+    ub.tokens   = &token;
+    ub.pin      = {std::array<int32_t, 4>{pos, pos, pos, 0}};
+    ub.prope    = ub.pin;
+    ub.tok      = {token};
+    ub.out_rows = {0};
+
+    vecf lg(logits ? 0 : (size_t) P.n_vocab), ho(h_out ? 0 : (size_t) P.hc_dim);
+    struct cur_seq_guard {
+        impl & P;
+        ~cur_seq_guard() { P.cur_seq = -1; }
+    } guard{P};
+    P.cur_seq = seq;
+    P.mtp_ubatch(st, ub, h, logits ? logits : lg.data(), h_out ? h_out : ho.data());
+}
+
+void ref_engine::mtp_rollback(int32_t seq, int32_t pos) {
+    impl & P = *p_;
+    if (!P.mtp_ok) {
+        throw error("ref_engine: MTP is not enabled (ref_options.mtp)");
+    }
+    seq_state & st = P.get(seq);
+    P.truncate_mem(st.mtp, first_cell_at(st.mtp, pos));
+}
+
+ref_draft ref_engine::mtp_draft(int32_t seq, int32_t id_last, int n_max, float p_min, bool keep_logits) {
+    impl & P = *p_;
+    if (!P.mtp_ok) {
+        throw error("ref_engine: MTP is not enabled (ref_options.mtp)");
+    }
+    seq_state &   st   = P.get(seq);
+    const int32_t pos0 = st.trunk.pos_max() + 1;
+
+    // the MTP cache holds what the target holds; whatever an earlier draft left after it goes first
+    P.truncate_mem(st.mtp, first_cell_at(st.mtp, pos0));
+    const int64_t n_keep = (int64_t) st.mtp.cells.size();
+
+    ref_draft d;
+    vecf      h = st.last_h, h_next((size_t) P.hc_dim), lg((size_t) P.n_vocab);
+    int32_t   tok = id_last;
+    std::vector<int32_t> ord((size_t) P.n_vocab);
+    try {
+        for (int i = 0; i < n_max; ++i) {
+            mtp_step(seq, tok, pos0 + i, h.data(), lg.data(), h_next.data());
+
+            // the draft sampler: top 10 by logit (ties to the lower id), softmax over them in float
+            const int64_t k = std::min<int64_t>(10, P.n_vocab);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int32_t a, int32_t b) {
+                return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
+            });
+            const float mx  = lg[(size_t) ord[0]];
+            float       sum = 0.0f;
+            for (int64_t j = 0; j < k; ++j) {
+                sum += std::exp(lg[(size_t) ord[(size_t) j]] - mx);
+            }
+            const float p_top = 1.0f / sum;
+            if (p_top < p_min) {
+                break;
+            }
+            d.tokens.push_back(ord[0]);
+            d.p_top.push_back(p_top);
+            if (keep_logits) {
+                d.logits.push_back(lg);
+            }
+            tok = ord[0];
+            h.swap(h_next);
+        }
+    } catch (...) {
+        P.truncate_mem(st.mtp, n_keep);
+        throw;
+    }
+    P.truncate_mem(st.mtp, n_keep);
+    return d;
+}
+
+void ref_engine::set_dump(ref_dump_fn fn) {
+    p_->dump_fn = std::move(fn);
+}
 
 }  // namespace q4

@@ -452,12 +452,13 @@ int main(int argc, char ** argv) {
         add_dequant(w, p.type, blocks, (int64_t) p.n_blocks * bs, false, 512, (uint32_t) bs);
     }
 
-    // quantize records: one shared input of 32 rows of 256, every value finite and in the range where the
+    // quantize records: one shared input of 33 rows of 256, every value finite and in the range where the
     // reference quantizers are well defined
     std::printf("quantize records\n");
     {
+        const int          n_rows = 33;
         rng                q(77);
-        std::vector<float> x(32 * 256);
+        std::vector<float> x((size_t) n_rows * 256);
         for (int row = 0; row < 24; ++row) {
             make_row(q, row % 12, x.data() + 256 * row);
         }
@@ -501,6 +502,23 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < 256; ++i) c[i] = (i % 17 == 0) ? (float) (q.normal()) : ((i & 1) ? -0.0f : 0.0f);
         c += 256;
         for (int i = 0; i < 256; ++i) c[i] = (float) (q.normal() * 1e4);
+        c += 256;
+        // NVFP4 scale encoder edge cases: sub-block maxima of 6 * s for scale inputs s at the edges of the reference's
+        // UE4M3 rounding (rounded to zero, the half-up subnormal rounding and its cap at 7, the subnormal / normal
+        // boundary, the first dropped bit with its carry, exponent field 15 and above 448)
+        {
+            const float s_in[16] = {0.0f,         0.0009765625f, 0.00048828125f, 0.0146484375f, 0.01513671875f, 0.015625f,
+                                    1.0625f,      1.9375f,       240.0f,         248.0f,        256.0f,         300.0f,
+                                    448.0f,       1000.0f,       0.0703125f,     3.0e-8f};
+            for (int s = 0; s < 16; ++s) {
+                const float top = 6.0f * s_in[s];
+                for (int i = 0; i < 16; ++i) {
+                    const double v = q.normal() * 0.3;
+                    c[16 * s + i]  = (float) (v < -0.99 ? -0.99 : v > 0.99 ? 0.99 : v) * top;
+                }
+                c[16 * s + s] = (s & 1) ? -top : top;
+            }
+        }
 
         std::vector<uint8_t> in;
         append_floats(in, x.data(), x.size());
@@ -514,7 +532,7 @@ int main(int argc, char ** argv) {
         };
         for (ggml_type t : qtypes) {
             std::vector<uint8_t> out(ggml_row_size(t, (int64_t) x.size()));
-            const size_t         got = ggml_quantize_chunk(t, x.data(), out.data(), 0, 32, 256, nullptr);
+            const size_t         got = ggml_quantize_chunk(t, x.data(), out.data(), 0, n_rows, 256, nullptr);
             if (got != out.size()) {
                 std::fprintf(stderr, "quantize %s: %zu bytes, expected %zu\n", ggml_type_name(t), got, out.size());
                 return 1;

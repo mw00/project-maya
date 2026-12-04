@@ -1,5 +1,6 @@
 // Project Maya - qwen4moe
 //
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - ggml/src/ggml-quants.c and ggml/src/ggml-impl.h.
 // Tests for the weight formats (src/qwen4moe/q4_quant.cpp). Self-contained: no llama.cpp at test time.
 //   test_quant                 checks against tests/qwen4moe/quant_goldens.bin (run from the repository root)
 //   test_quant GOLDENS.bin     the same with another golden file

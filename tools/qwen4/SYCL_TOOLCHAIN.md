@@ -2,152 +2,194 @@
 
 `tools/qwen4/sycl_toolchain.sh PREFIX` installs a SYCL 2020 compiler for the engine's Intel backend on Linux x86_64,
 without a GPU and without root, and proves it with `tools/qwen4/sycl_probe.cpp`. Then `source PREFIX/sycl_env.sh`.
-Everything below was measured in the qwen4moe workspace (Ubuntu 24.04, 4 shared CPUs, no GPU, outbound traffic through
-a policy proxy) on 2026-12-03.
+Everything below was measured in the qwen4moe workspace (Ubuntu 24.04, 4 shared CPUs of a Xeon with AMX, no GPU,
+outbound traffic through a policy proxy) on 2026-12-03, and checked again from a fresh install on 2026-12-04.
 
 ## What was tried, in order
 
 | Route | Result |
 | --- | --- |
-| Intel's oneAPI apt repository (`apt.repos.intel.com`) | **Blocked** by the network policy (the proxy refuses the connection, 403). So are `registrationcenter-download.intel.com` (offline installers), `repositories.intel.com` (GPU driver packages) and `software.repos.intel.com` (Intel's conda channel). Not worked around. |
+| Intel's oneAPI apt repository (`apt.repos.intel.com`) | **Blocked** by the network policy: the proxy refuses the tunnel (403). So are `registrationcenter-download.intel.com` (offline installers), `repositories.intel.com` (GPU driver packages) and `software.repos.intel.com` (Intel's conda channel). Not worked around. |
 | Open-source DPC++ (intel/llvm) release tarballs on GitHub | **Blocked**: GitHub answers 403 "access to this repository is not enabled for this session" for `intel/llvm` and `AdaptiveCpp/AdaptiveCpp`. No access was requested. |
-| pip | PyPI has Intel's **runtimes** only (`intel-sycl-rt`, `dpcpp-cpp-rt`, `intel-opencl-rt`, `intel-cmplr-lib-ur` 2026.2.1, Linux and Windows wheels). There is no compiler package (`dpcpp`, `icpx`, `intel-dpcpp*`, `adaptivecpp`, `acpp`, `opensycl`, `hipsycl` all 404). |
-| conda-forge (`conda.anaconda.org`, reachable) | **Works. This is what the script uses.** Intel publishes the oneAPI DPC++/C++ compiler there (`dpcpp_linux-64` 2026.2.0, the icpx of the oneAPI 2026.2 release) with its SYCL runtime, the Intel OpenCL CPU runtime and the Level Zero loader. The same channel has `intel-compute-runtime` 24.52 (ocloc) and `adaptivecpp` 25.10.0. Installed with micromamba 2.10.0 (a static binary from the same channel, sha256-pinned). |
-| AdaptiveCpp built from source against Ubuntu's LLVM | Not needed. Its sources are on GitHub (blocked); conda-forge's binary (25.10.0, LLVM 19) works. Ubuntu's `clang-18`, `llvm-18-dev`, `libclang-18-dev`, `libomp-18-dev` and `llvm-spirv-18` are installable if it ever has to be built. |
-| Ubuntu's `intel-ocloc` (apt, 23.43) | Installs and works, but knows Arc A (dg2) and older only. Not used: conda-forge's ocloc 24.52 also covers Arc B. |
+| pip | PyPI has Intel's **runtimes** only (`dpcpp-cpp-rt`, `intel-sycl-rt`, `intel-opencl-rt`, `intel-cmplr-lib-ur` 2026.2.1, Linux and Windows wheels). No compiler: `dpcpp`, `icpx`, `intel-dpcpp`, `dpcpp-cpp-compiler`, `adaptivecpp`, `acpp`, `opensycl`, `hipsycl` and `syclomatic` are 404 (`dpct` exists on PyPI and conda-forge but is an unrelated project). |
+| Ubuntu 24.04 apt | No SYCL compiler. It has `intel-ocloc`, `intel-opencl-icd` and `libze-intel-gpu1` 23.43 (Arc A and older, no Battlemage), `libze1` 1.16 and pocl 5.0. `intel-ocloc` 23.43 is installed here and works, but the script does not use it. |
+| **conda-forge** (`conda.anaconda.org`, a package registry the policy allows) | **Works; the script uses it.** Intel publishes the oneAPI DPC++/C++ compiler there (`dpcpp_linux-64` 2026.2.0, the icpx of oneAPI 2026.2) with its SYCL runtime, the Intel OpenCL CPU runtime and the Level Zero loader; the channel also has `intel-compute-runtime` 24.52 (ocloc) and `adaptivecpp` 25.10.0. Installed with micromamba 2.10.0, a static binary from the same channel, sha256-pinned. |
+| AdaptiveCpp built against Ubuntu's LLVM | Not needed (its sources are on GitHub, blocked). conda-forge's build (25.10.0, LLVM 19) works. |
 
 ## What works
 
-First run: 45 s, including a 1.1 GB download. About 6 GB on disk, 1.5 GB of it the package cache. A second run skips
-every part (stamps) and only repeats the self-test (30 s). The self-test builds the probe five ways and runs it on this
-CPU:
+A fresh install takes 42 s, including the 1.1 GB download, and uses 6.1 GB: dpcpp 3.6, acpp 1.0, neo 0.3 and 1.1 GB of
+downloaded archives (`Q4_SYCL_CLEAN=1` deletes those: 5.0 GB). A second run skips every part and repeats only the
+self-test (30 s). `Q4_SYCL_PARTS=dpcpp` is enough to build SPIR-V and run it on the CPU, for CI say: 20 s, 0.8 GB
+download, 4.4 GB (3.6 GB without the archives).
 
 | Build | Device code | Runs here on | Probe |
 | --- | --- | --- | --- |
-| `icpx -fsycl` (2026.2.0), 4 s | SPIR-V, compiled at run time | Intel OpenCL CPU runtime 2026.22.10 (`opencl:cpu`) | 5/5 pass |
-| `icpx -fsycl -fsycl-targets=spir64_x86_64`, 5 s | x86 AOT | `opencl:cpu` | 5/5 pass |
-| `icpx -fsycl -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10`, 8 to 11 s | SPIR-V + Arc B + Arc A binaries (ocloc 24.52) | `opencl:cpu`, from the SPIR-V image (no GPU here for the others) | 5/5 pass |
-| `acpp --acpp-targets=generic` (AdaptiveCpp 25.10.0), 6 s | LLVM IR, compiled at run time for the host or to SPIR-V | OpenMP host device; `opencl:cpu` | 3/3 (sub-group 1); 5/5 |
+| `icpx -fsycl` (2026.2.0), 4 to 6 s | SPIR-V, compiled at run time | Intel OpenCL CPU runtime 2026.22.10 (`opencl:cpu`) | 6/6 pass |
+| `icpx -fsycl -fsycl-targets=spir64_x86_64`, 5 to 7 s | x86 AOT | `opencl:cpu` | 6/6 pass |
+| `icpx -fsycl -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10`, 9 to 11 s | SPIR-V + Arc B + Arc A binaries (ocloc 24.52) | `opencl:cpu`, from its SPIR-V images (the GPU binaries never run here) | 6/6 pass |
+| `acpp --acpp-targets=generic` (AdaptiveCpp 25.10.0), 5 to 6 s | LLVM IR, compiled at run time for the host or to SPIR-V | OpenMP host device; `opencl:cpu` | 3/3; 3/3 |
 
-The probe's kernels:
+The probe's kernels (all checked against the host):
 
-- **rowdot**: FP16 rows times BF16 activations (GGUF bits), one work-group per row. The sum uses an xor-butterfly
-  (`permute_group_by_xor`), `select_from_group`, the built-in `reduce_over_group`, local memory, `group_barrier` and a
-  `shift_group_left` tree. It runs with the sub-group width pinned to 16, pinned to 32, and left to the compiler.
-  Largest error, as a fraction of sum|terms|: 7.0e-9 (DPC++) and 2.3e-7 (AdaptiveCpp, whose work-group reduction sums
-  in order). Every lane's butterfly result is bit-identical.
-- **router**: softmax over 256 experts, top-8 by a work-group `maximum` on a packed (probability, index) key, then
-  renormalisation. 33 tokens: 0 index mismatches, weights within 1.7e-8 of the host.
-- **convert**: float to BF16 (by hand, and through `sycl::ext::oneapi::bfloat16`) and to `sycl::half`, bit-compared
-  with host round-to-nearest-even: 0 of 4096 differ.
+- **rowdot**: FP16 rows times BF16 activations (GGUF bits), one work-group per row. Xor butterfly
+  (`permute_group_by_xor`), `select_from_group`, `reduce_over_group` for the sub-group and the work-group, local memory,
+  `group_barrier`, a `shift_group_left` tree. Run with the sub-group pinned to 16, 32 and 64 (the CPU device offers 4 to
+  64, so the NVIDIA/RDNA width 32 and the AMD wave64 width can be exercised here) and unpinned; a pinned run must report
+  its width. Largest error as a fraction of sum|terms|: 7.0e-9, 7.6e-9, 9.9e-9, 6.5e-9 (DPC++), 1.7e-7 (AdaptiveCpp,
+  whose work-group reduction sums in order). Every lane's butterfly result is bit-identical.
+- **router**: softmax over 256 experts, top-8 by a work-group `maximum` on a packed (probability, index) key,
+  renormalised. 33 tokens: 0 index mismatches, weights within 1.7e-8.
+- **convert**: float to BF16 (by hand and through `sycl::ext::oneapi::bfloat16`) and to `sycl::half`: 0 of 4096 differ.
+- INFO: whether FP32 denormals survive on the host and in a kernel (both kept with the flags below).
 
-The device code is real device code. The SPIR-V modules hold `OpGroupNonUniformShuffleXor`, `Shuffle`, `ShuffleDown`,
-`OpControlBarrier` and `OpExecutionMode SubgroupSize 16` / `32`. The fat binary holds 6 SPIR-V images and 8 Intel GPU
-ELF binaries (`EM_INTELGT`, one per kernel module and GPU).
+The device code is real: all 7 SPIR-V modules pass `spirv-val` and hold `OpGroupNonUniformShuffleXor`, `Shuffle`,
+`ShuffleDown`, `OpControlBarrier`, `OpGroupFAdd/FMax/UMax`, `OpConvertFToBF16INTEL` and `SubgroupSize 16/32/64`. The
+fat binary also holds 8 Intel GPU ELF binaries (IntelGT product family 0x4fa = BMG, 0x4f6 = DG2).
 
 ## Limits
 
-- **No GPU here.** The GPU binaries are built but never run. The CPU device catches algorithm errors (indexing, tails,
-  barriers, reductions, assumptions about the sub-group width, which it offers from 4 to 64). It does not catch GPU-only
-  ones: local-memory bank conflicts, races that lockstep CPU execution hides, the GPU's rounding of math functions, and
-  speed.
-- **ocloc 24.52** knows acm-g10/g11/g12 (dg2), bmg-g21, lnl-m, mtl and arl. It rejects ptl (Xe3) and bmg-g31. Always
-  keep `spir64` in `-fsycl-targets`: for a device without an AOT binary, the driver compiles the SPIR-V on first use
-  (`SYCL_CACHE_PERSISTENT=1` keeps the result).
-- **If a kernel does not pin its sub-group width, the compiler picks it per GPU.** The unpinned rowdot and router became
-  SIMD32 on bmg and SIMD16 on dg2 (the self-test prints this table from the binaries). A kernel that assumes a width
-  must say so with `[[sycl::reqd_sub_group_size(16)]]`. 16 is native on both, and Xe2 has no 8.
-- **AdaptiveCpp ignores `reqd_sub_group_size`** ("unknown attribute"). On the OpenCL CPU device it ran 16 wide, and its
-  host device is 1 wide. It reports no fp16 aspect and has no bfloat16 type. It is useful as a second compiler (it
-  rejects DPC++-only extensions) and for a fast host run. It is not the compiler for Intel GPUs.
-- There is no `native_cpu` backend: this build of DPC++ ships the OpenCL and Level Zero adapters only.
-- The Intel packages are under the Intel EULA for Developer Tools. The toolchain lives outside the repository, and
-  nothing of it is committed.
+- **No GPU here.** The CPU device catches algorithm errors (indexing, tails, barriers, reductions, sub-group width
+  assumptions). It does not catch GPU-only ones: local-memory bank conflicts, races that the CPU's execution order
+  hides, the GPU's rounding of math functions and its denormal handling, and speed.
+- **ocloc 24.52** knows dg2 (acm-g10/g11/g12), bmg (bmg-g21), lnl-m, mtl, arl and the families xe-hpg, xe2-hpg, xe2-lpg.
+  It rejects ptl (Xe3) and bmg-g31. Keep `spir64` in the target list: a device without an AOT binary gets the SPIR-V
+  compiled by its driver on first use (`SYCL_CACHE_PERSISTENT=1` keeps the result).
+- **Name the GPUs with `intel_gpu_*` targets, not `spir64_gen -device ...`.** With the names, DPC++ leaves a kernel out
+  of the binary of a GPU that cannot run it (the probe's sub-group-64 kernel gets SPIR-V only). With
+  `-fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device dg2,bmg"` ocloc fails on that kernel
+  ("Unsupported required sub group size"). The names are also what `if_architecture_is` needs.
+- **The compiler picks the sub-group width per GPU unless the kernel pins it.** Unpinned, rowdot and router are SIMD32
+  on bmg and SIMD16 on dg2 (the self-test prints the table from the binaries). Pin it with
+  `[[sycl::reqd_sub_group_size(16)]]`: 16 is native on both, and Xe2 has no 8.
+- **XMX (`joint_matrix`) runs here only because this Xeon has AMX.** fp16 8x16x16 at sub-group 16 (the Xe2 shape)
+  and 8x8x16 at sub-group 8 (the Xe-HPG shape) both matched the host exactly on `opencl:cpu`. With the CPU runtime
+  limited to AVX2 (`CL_CONFIG_CPU_TARGET_ARCH=core-avx2`, like most CI runners) the device reports no matrix
+  combinations and rejects the kernels. A kernel with the Xe2 shape crashes IGC when the build also targets
+  `intel_gpu_acm_g10` (internal compiler error); guarding it with `if_architecture_is` works, but only in an all-AOT
+  build (`intel_gpu_bmg_g21,intel_gpu_acm_g10,spir64_x86_64`): with `spir64` in the list it does not compile.
+- **AdaptiveCpp ignores `reqd_sub_group_size`** ("unknown attribute"; the probe skips its pinned runs). Its OpenCL
+  device ran 16 wide, its host device 1 wide; it reports no fp16 aspect and has no bfloat16 type. It is a second
+  compiler (it rejects DPC++-only extensions) and a fast host run, not the compiler for Intel GPUs.
+- The runtime ships the Level Zero adapters and a built-in OpenCL adapter. The `native_cpu`, CUDA and HIP adapters it
+  knows by name are not shipped. `neo/` also holds an OpenCL GPU driver but no Level Zero GPU driver; `sycl_env.sh` does
+  not register it.
+- The Intel packages are under the Intel End User License Agreement for Developer Tools. The toolchain lives outside the
+  repository and nothing of it is committed.
 
-## Build flags (for cmake/qwen4moe.cmake; not changed here)
+## Build flags (data for cmake/qwen4moe.cmake, which is not changed here)
 
-The SYCL branch works as written when the C++ compiler is icpx. A scratch copy of the tree with a stand-in
-`src/qwen4moe/sycl/*.cpp` configured as IntelLLVM 2026.2.0, built `q4_sycl`, and linked every test with `-fsycl`.
-Because `MAYA_ENABLE_SYCL` makes icpx compile the whole engine, these points apply to every target:
+The SYCL branch builds as written when the C++ compiler is icpx: a scratch copy of the tree at `c5a7c9d` with a stand-in
+`src/qwen4moe/sycl/*.cpp`, configured with `-DCMAKE_CXX_COMPILER=icpx -DMAYA_ENABLE_SYCL=ON`, identified IntelLLVM
+2026.2.0, built `q4_sycl` and linked every test with `-fsycl`. icpx then compiles the whole engine, and **icpx defaults
+to `-fp-model=fast`**: host and device get `-funsafe-math-optimizations -mreassociate -freciprocal-math -fapprox-func
+-fno-signed-zeros -ffp-contract=fast-honor-pragmas`, the host also `-fdenormal-fp-math=preserve-sign`, and a `main()`
+compiled that way sets FTZ and DAZ for the whole process (MXCSR 0x9ff0 instead of 0x1f80; FLT_MIN/2 becomes 0, on the
+host and in kernels on the CPU device). The tests at `c5a7c9d`:
 
-- **icpx defaults to `-fp-model=fast`.** On the device that means `-funsafe-math-optimizations -mreassociate
-  -freciprocal-math -fapprox-func -ffp-contract=fast`. On the host it adds `-fdenormal-fp-math=preserve-sign` (FTZ/DAZ).
-  Results of the same tests:
+| Build | qwen4moe tests |
+| --- | --- |
+| g++ 13 | 4/4 pass |
+| icpx, default flags | `q4_test_quant` **fails**: 8 MXFP4 chunks, 4 Q8_0 and 4 Q4_1 quantised blocks, TQ1_0 quantisation |
+| icpx `-fno-fast-math` | 4/4 pass |
+| icpx `-fno-fast-math -ffp-contract=off` | 4/4 pass |
+| the same plus `-fdenormal-fp-math=preserve-sign` | fails on MXFP4 and TQ1_0 (so FTZ alone explains those two) |
 
-  | Build | qwen4moe tests |
-  | --- | --- |
-  | icpx, default flags | `q4_test_quant` **fails**: 8 MXFP4 chunks differ from ggml (FTZ alone reproduces that), and Q8_0 quantisation differs |
-  | icpx with `-fno-fast-math` | 4/4 pass |
-  | icpx with `-fno-fast-math -ffp-contract=off` | 4/4 pass |
-  | g++ 13 | 4/4 pass |
+This change to `cmake/qwen4moe.cmake` passed 4/4 with a plain `-DCMAKE_CXX_COMPILER=icpx` (no `CMAKE_CXX_FLAGS`):
 
-  Use `-fno-fast-math -ffp-contract=off` on Linux. On Windows use `/fp:precise /Qfma-`, or
-  `/clang:-ffp-contract=off`; a bare `-ffp-contract=off` is ignored there as an unknown argument. The Windows driver
-  mode was checked here with `icx --driver-mode=cl -###`.
-- **AOT**: put `-fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10` on both the compile and the link step. The
-  GPU code is generated at link time. Add `intel_gpu_lnl_m` for Lunar Lake. A cache variable (say `Q4_SYCL_TARGETS`)
-  keeps the list in one place. AOT doubled the probe's build time (4 s to 8 to 11 s).
-- The sub-group width is part of each kernel's design, so pin it. Keep `-Wall -Wextra`: the probe builds warning-free.
+```cmake
+  # after find_package(Threads REQUIRED)
+  set(_q4_fp_host "")
+  set(_q4_fp_device "")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    if(MSVC)
+      set(_q4_fp_host /fp:precise /Qfma- -Wno-overriding-option)
+      set(_q4_fp_device /fp:precise)
+    else()
+      set(_q4_fp_host -fno-fast-math -ffp-contract=off)
+      set(_q4_fp_device -fno-fast-math)
+    endif()
+  endif()
+  target_compile_options(q4_core PUBLIC ${_q4_fp_host})                # tests and maya-qwen4moe inherit it
+  target_compile_options(q4_sycl PRIVATE ${_q4_fp_device} -fsycl)      # replaces PRIVATE -fsycl
+```
+
+The device flags keep IEEE semantics and let a*b+c contract within an expression, as nvcc and hipcc do by default;
+that is a kernel design choice. On Windows (icx in its cl mode, checked here with `icx --driver-mode=cl -###`),
+`-fno-fast-math` and a bare `-ffp-contract=off` are ignored ("unknown argument"), `/fp:precise` alone still
+contracts, and `/fp:precise /Qfma-` warns unless `-Wno-overriding-option` is added. AOT: put the same
+`-fsycl-targets` on the compile and the link step (the GPU code is generated at link time) and keep the list in one
+cache variable (say `Q4_SYCL_TARGETS`). AOT roughly doubles the build time of the probe (5 s to 10 s).
 
 ## uranus (Windows + WSL)
 
 - **Windows is the shipping build.** Install Visual Studio 2022 (MSVC toolset and Windows SDK) first, then the Intel
-  oneAPI DPC++/C++ compiler (2026.x, the Base Toolkit or the standalone compiler). Its installer hooks into VS. Work in
-  the "Intel oneAPI command prompt for Intel 64 for Visual Studio 2022" (`setvars.bat`).
-  - Configure with `cmake -G Ninja -DCMAKE_CXX_COMPILER=icx -DMAYA_ENABLE_SYCL=ON`. icx is the MSVC-style driver: it
-    uses MSVC's STL, linker and ABI, so CMake takes the `if(MSVC)` branch with `/W4 /permissive- /utf-8`, and `-fsycl`
-    is accepted as is. Add `/fp:precise /Qfma-`.
-- **Runtime on Windows.** The Arc driver provides Level Zero and the GPU's OpenCL. The SYCL runtime DLLs come with the
-  compiler. A user without oneAPI needs them next to `maya-qwen4moe.exe`, or from PyPI (`pip install
-  dpcpp-cpp-rt==2026.2.1`, which has win_amd64 wheels), the way Maya already offers AMD's SDK wheels in `.venv`. From
-  conda-forge's 2026.2 metadata, the DLLs are `sycl9.dll`, `ur_loader_shared.dll`, `ur_win_proxy_loader.dll`,
-  `ur_adapter_level_zero.dll` / `_v2.dll`, `umf.dll`, `sycl-jit.dll`, `libmmd.dll`, `svml_dispmd.dll` and
-  `libircmd.dll`. Confirm the set with `dumpbin /dependents` on uranus.
-- **AOT on Windows needs `ocloc.exe`.** conda-forge's Windows compiler package has only `opencl-aot.exe` (CPU), so run
-  `where ocloc` in the oneAPI prompt. Without it, build `spir64` only, and the driver compiles on first use.
-- **WSL (Ubuntu) on uranus** can run this script unchanged for the Linux build and the CPU-device parity tests. To use
-  the Arc card from WSL2 it needs Intel's Linux GPU packages (`libze-intel-gpu1`, `intel-opencl-icd` from Intel's
-  repository; Ubuntu's 23.43 predates Battlemage) and Intel's oneAPI apt repository. Then `sycl-ls` should list
-  `[level_zero:gpu]`. docs/WINDOWS.md notes that WSL2's GPU driver pins only about 1 GB of host RAM. So use WSL for
-  builds and smoke runs, and measure on Windows.
-- **First check on any Arc machine.** Run `sycl-ls`, then the probe with `ONEAPI_DEVICE_SELECTOR=level_zero:gpu`. All 5
-  checks must pass, and rowdot must report the 16 / 32 it was given.
+  oneAPI DPC++/C++ Compiler 2026.x (Base Toolkit or the standalone compiler); its installer hooks into VS. Work in the
+  "Intel oneAPI command prompt for Intel 64 for Visual Studio 2022" (`setvars.bat`). llama.cpp's SYCL notes report 3.1x
+  prompt speed on an Arc B570 from oneAPI 2026.1 over 2025.3, so do not use an older compiler.
+  - Configure with `cmake -G Ninja -DCMAKE_CXX_COMPILER=icx -DMAYA_ENABLE_SYCL=ON`. icx is the MSVC-style driver
+    (MSVC's STL, linker and ABI), so CMake takes the `if(MSVC)` branches; `-fsycl` is accepted as is. Use the Windows
+    flags above.
+  - AOT for the B580 is `intel_gpu_bmg_g21` and needs `ocloc.exe` (`where ocloc` in the oneAPI prompt; conda-forge's
+    Windows compiler has only `opencl-aot.exe`, which is for CPUs). Without AOT the driver compiles every kernel on
+    first start; with it, that step goes away on the B580.
+- **Runtime on Windows.** The Arc driver provides Level Zero (`ze_loader.dll` and the GPU driver) and the GPU's OpenCL.
+  The SYCL runtime DLLs come with the compiler; a user without oneAPI needs them next to `maya-qwen4moe.exe`, or from
+  PyPI (`pip install dpcpp-cpp-rt==2026.2.1`, which has win_amd64 wheels) the way Maya already offers AMD's SDK wheels
+  in `.venv`. From conda-forge's 2026.2 package lists and the Linux library dependencies, the set is `sycl9.dll`,
+  `ur_win_proxy_loader.dll`, `ur_loader_shared.dll`, `ur_adapter_level_zero.dll`, `ur_adapter_level_zero_v2.dll`,
+  `umf.dll`, and the Intel math runtime `libmmd.dll`, `svml_dispmd.dll`, `libirngmd.dll`, `libircmd.dll`. Confirm it on
+  uranus with `dumpbin /dependents` and a run from a folder that holds only those.
+- **WSL2 (Ubuntu) on uranus** runs this script unchanged for the Linux build and the CPU-device tests. To reach the Arc
+  card from WSL2 it needs Intel's Linux GPU user-space packages, newer than Ubuntu's 23.43 (which predates Battlemage),
+  and then `sycl-ls` should list `[level_zero:gpu]`. docs/WINDOWS.md notes that WSL2's GPU driver pins only about 1 GB
+  of host RAM: use WSL for builds and smoke runs, and measure on Windows.
+- **First check on any Arc machine:** `sycl-ls`, then the probe (its header has the Windows command line) with
+  `ONEAPI_DEVICE_SELECTOR=level_zero:gpu`. On a B580 that is 5 checks (sub-groups 16, 32 and unpinned, router,
+  convert; 64 is not offered), and the INFO line says whether the Arc keeps FP32 denormals (MXFP4 and E8M0 scales
+  produce them).
 
 ## CUDA/HIP and SYCL: each kernel written twice, or once?
 
-**Recommendation: one algorithm per kernel, implemented twice:** CUDA/HIP (one `.cu` source, HIP through a
-name-mapping header, as `cmake/qwen4moe.cmake` already plans) and SYCL. Everything that is not the parallel skeleton
-is shared. The reasons:
+**Recommendation: one algorithm per kernel, implemented twice:** CUDA/HIP (one `.cu` source; HIP through a
+name-mapping header, as `cmake/qwen4moe.cmake` already plans) and SYCL, with everything that is not the parallel
+skeleton shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
 
-1. **SYCL for all three does not meet decision 2 (every vendor on Windows and Linux).** There is no SYCL route to AMD
-   on Windows. DPC++'s AMD backend is a Linux-only plugin, and conda-forge's Windows AdaptiveCpp builds are CPU and
-   CUDA variants only, with no HIP. NVIDIA through SYCL means a third-party plugin or AdaptiveCpp's run-time
-   compilation in place of nvcc, CUDA graphs and Nsight. Maya's NVIDIA and AMD tooling and experience are CUDA/HIP.
+1. **SYCL for all three cannot meet decision 2 (every vendor on Windows and Linux).** llama.cpp's SYCL backend dropped
+   NVIDIA and AMD in February 2026 "because the oneAPI plugin for Nvidia & AMD GPU is unavailable"
+   (docs/backend/SYCL.md at c1ba741d), and this oneAPI runtime ships no CUDA or HIP adapter; the AMD plugin was
+   Linux-only anyway. conda-forge's Windows AdaptiveCpp (CPU build) holds only the OpenMP backend
+   (`rt-backend-omp.dll`: no OpenCL, Level Zero or HIP backend); its Linux CPU build has OpenMP, OpenCL and HIP. NVIDIA
+   through SYCL would also give up nvcc and CUDA graphs (a day-one item of the plan's checklist).
 2. **A SYCLomatic-style migration would not save the second implementation.** The tool is not reachable here (Intel's
-   servers and GitHub are blocked). It needs finished CUDA kernels first. Its output becomes a second tree that is
-   maintained on its own, tied to a helper layer. llama.cpp's `ggml-sycl` started that way. It still carries 669
-   `dpct::` calls and 37 `DPCT1` migration warnings, and it is as large as `ggml-cuda` (51.6k against 54.6k lines).
+   servers and GitHub are blocked; no package on PyPI or conda-forge). It needs finished CUDA kernels first, and its
+   output becomes a second tree that is maintained on its own, tied to a helper layer we would not own. llama.cpp's
+   `ggml-sycl` started that way: 669 of its lines still call `dpct::`, 37 `DPCT1` migration notes remain, a 3.8k-line
+   `dpct/` helper tree sits beside it, and its top-level sources are as large as `ggml-cuda`'s (51.6k against 54.6k
+   lines).
 3. **Upstream writes these kernels twice too, at about one line for one line:** `gated_delta_net` 558 lines in CUDA
    against 670 in SYCL, `dsv4-hc` 341 against 348, `topk-moe` 576 against 631. HIP reuses the CUDA source through a
-   365-line mapping header plus 169 HIP-specific conditionals.
+   365-line mapping header (`vendors/hip.h`); 164 lines in 22 CUDA files mention `GGML_USE_HIP`.
 4. **The hot kernels differ by vendor anyway.** Prefill GEMM and attention use mma/ldmatrix on NVIDIA, WMMA/MFMA on AMD,
-   and joint_matrix/DPAS on Intel. Warps are 32 wide, AMD waves 32 or 64, Intel sub-groups 16 or 32. A single source
-   would be full of `#if` exactly where speed matters.
-5. **Only the SYCL version can run here.** Each SYCL kernel's parity test runs against the CPU reference on the OpenCL
-   CPU device, in CI, at sub-group 16 and 32. CUDA/HIP can only be compiled in this workspace. Write each SYCL kernel
-   next to its CUDA sibling, from the same spec. The SYCL build then runs every algorithm before any GPU does.
+   and `joint_matrix`/DPAS/ESIMD on Intel. Upstream's CUDA has a tensor-core `gated-delta-net-mma` (551 lines) that its
+   SYCL lacks, and its SYCL has DPAS and ESIMD paths (`fattn-dpas`, `fused-gemm-esimd`) built on Intel-only extensions.
+   Intel's XMX shapes even differ between Arc A and Arc B (see Limits). Warps are 32 wide, AMD waves 32 or 64, Intel
+   sub-groups 16 or 32. A single source would be full of `#if` exactly where speed matters.
+5. **Only the SYCL version runs in this workspace.** Each SYCL kernel's parity test runs against the CPU reference on
+   the OpenCL CPU device, in CI too, at sub-groups 16, 32 and 64 (XMX kernels only on a CPU with AMX). CUDA/HIP can only
+   be compiled here. Writing each SYCL kernel at the same time as its CUDA sibling, from the same spec, means every
+   algorithm has run before any GPU sees it.
 
 **How to keep the two from drifting:**
 
-- **One spec per kernel**, which both implementations cite. It fixes the layout, which thread owns what, the tile
-  shape, the accumulator types and the reduction order.
-- **Shared, compiler-neutral headers for the per-element math.** These cover block decoders, FP16/BF16/FP8 conversion,
-  rounding and the gate functions. They are `Q4_HD inline` functions, `__host__ __device__` under nvcc/hipcc and plain
-  `inline` under icpx, and the CPU reference uses them too.
+- **One spec per kernel**, which both implementations cite: layout, which thread owns what, tile shape, accumulator
+  types and reduction order.
+- **Shared, compiler-neutral headers for the per-element math**: block decoders, FP16/BF16/FP8 conversion, rounding and
+  the gate functions, as `Q4_HD inline` functions (`__host__ __device__` under nvcc/hipcc, plain `inline` under icpx),
+  which the CPU reference uses too.
 - **A thin primitive layer with the same names on both sides**: sub-group sum and max, broadcast, barrier, local
   scratch. A SYCL kernel then reads line by line like its CUDA sibling, and reviewing it is a diff.
 - **The same parity test for every backend** (plan step 4.6), run at each sub-group width.
 
-Writing simple kernels once, over a small "work-item" abstraction, would work for norms, RoPE, gates, top-k and the
-sampler. Writing them twice is cheap, though, and the abstraction would add a third dialect. It is not worth it for day
-one.
+Writing the simple kernels once over a small "work-item" abstraction would work for norms, RoPE, gates, top-k and the
+sampler, but writing them twice is cheap and the abstraction would be a third dialect. Not worth it for day one.

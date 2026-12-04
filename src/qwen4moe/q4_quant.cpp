@@ -8,9 +8,11 @@
 // and field offsets) and the IQ lattice / value tables; all the code below is written for this engine.
 //
 // Bit-exactness: every output value is made with the same IEEE-754 single-precision operations, in the same order,
-// as the reference decoder, so the results are identical bit for bit as long as a*b+c is not fused into a single
-// rounding. Contraction is switched off below for clang and MSVC, and cmake/qwen4moe.cmake builds q4_core with
-// -ffp-contract=off for GCC. tests/qwen4moe/test_quant.cpp checks every format against outputs of ggml itself.
+// as the reference code, so the results are identical bit for bit as long as a*b+c is not fused into a single
+// rounding. (In the decoders every product is exact - an FP16 scale times small integers - so fusing could not change
+// them; the encoders' roundings and the sums of dot_row_f32 would change.) Contraction is switched off below for clang
+// and MSVC, and cmake/qwen4moe.cmake builds q4_core with -ffp-contract=off for GCC.
+// tests/qwen4moe/test_quant.cpp checks every format against outputs of ggml itself.
 // Multi-byte fields are read byte by byte (little-endian, as GGUF stores them), so blocks may sit at any address.
 
 #include "q4_quant.h"
@@ -97,82 +99,65 @@ inline int32_t round_i32(float v) { return trunc_i32(std::round(v)); }
 inline float ref_max(float a, float b) { return a > b ? a : b; }
 
 // ---------------------------------------------------------------------------------------------------------------
-// scale bytes of the 4-bit float formats
+// 8-bit float codes: FP8 E4M3 values and the scale bytes of the 4-bit float formats
 
-// E8M0, halved: 2^(x - 128); the two smallest codes are subnormal
-inline float e8m0_half(uint8_t x) {
-    return x < 2 ? float_of(0x00200000u << x) : float_of((uint32_t) (x - 1) << 23);
+// The magnitude of a 7-bit E4M3 code (exponent bias 7, 3 mantissa bits): (8 + m) * 2^(e - 10) for an exponent
+// field e > 0, m * 2^-9 for e = 0. Exact in FP32. The NaN code is the caller's business.
+float e4m3_magnitude(unsigned code) {
+    const int e = (int) ((code >> 3) & 15u);
+    const int m = (int) (code & 7u);
+    return std::ldexp((float) (e > 0 ? 8 + m : m), (e > 0 ? e : 1) - 10);
 }
 
-// UE4M3 as NVFP4 stores it, halved (the 4-bit codes are doubled E2M1 values). Codes 0 and 0x7f read as zero and
-// the top bit is ignored, as in the reference.
-float ue4m3_half_calc(uint8_t x) {
-    if (x == 0 || x == 0x7F) {
-        return 0.0f;
+using table256 = std::array<float, 256>;
+
+template <typename F> table256 make_table256(F value_of) {
+    table256 t{};
+    for (unsigned c = 0; c < 256; ++c) {
+        t[c] = value_of(c);
     }
-    const int e = (x >> 3) & 0xF;
-    const int m = x & 7;
-    const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m / 8.0f, e - 7);
-    return v * 0.5f;
+    return t;
 }
 
+// E8M0 scale bytes (MXFP4), halved because the 4-bit codes hold doubled E2M1 values: 2^(c - 128). Codes 0 and 1
+// give the subnormal floats 2^-128 and 2^-127 (mantissa bit 21 or 22), the others exponent field c - 1. Built from
+// the bits, so the table does not depend on a flush-to-zero mode.
+const float * e8m0_half_table() {
+    static const table256 t =
+        make_table256([](unsigned c) { return float_of(c >= 2 ? (c - 1u) << 23 : 1u << (21 + c)); });
+    return t.data();
+}
+
+// UE4M3 scale bytes as NVFP4 stores them, halved likewise. As in the reference, the top bit is ignored and 0x7f
+// (the E4M3 NaN) reads as zero, while 0xff reads as 240.
 const float * ue4m3_half_table() {
-    static const std::array<float, 256> t = [] {
-        std::array<float, 256> a{};
-        for (int i = 0; i < 256; ++i) {
-            a[(size_t) i] = ue4m3_half_calc((uint8_t) i);
-        }
-        return a;
-    }();
+    static const table256 t =
+        make_table256([](unsigned c) { return c == 0x7Fu ? 0.0f : 0.5f * e4m3_magnitude(c & 0x7Fu); });
     return t.data();
 }
 
 const float * e4m3_table() {
-    static const std::array<float, 256> t = [] {
-        std::array<float, 256> a{};
-        for (int i = 0; i < 256; ++i) {
-            a[(size_t) i] = e4m3_to_fp32((uint8_t) i);
-        }
-        return a;
-    }();
+    static const table256 t = make_table256([](unsigned c) { return e4m3_to_fp32((uint8_t) c); });
     return t.data();
 }
 
-// the reference's UE4M3 encoder for the NVFP4 sub-block scales (truncating rounding, saturating at 0x7e)
+// The reference's UE4M3 encoder for the NVFP4 sub-block scales, which is not round-to-nearest-even: zero, negative
+// and NaN give 0; below 2^-6 the value is counted in units of 2^-9 rounded half up (computed as x * 512 + 0.5 in
+// FP32 and truncated), at most 7; from 256 up (infinity too) every value gives 0x7e (448); in between the 3 mantissa
+// bits are rounded up when the first dropped bit is set, and a carry into exponent field 15 gives 0x7e as well.
 uint8_t fp32_to_ue4m3(float x) {
     if (!(x > 0.0f)) {
         return 0;
     }
-    if (x > 448.0f) {
-        x = 448.0f;
+    if (x < 0.015625f) {
+        return (uint8_t) std::min((int) (x * 512.0f + 0.5f), 7);
     }
-    const uint32_t b    = bits_of(x);
-    int            ex   = (int) ((b >> 23) & 0xFF) - 127 + 7;
-    int            mant = (int) ((b >> 20) & 7);
-    if (ex <= 0) {
-        int m = (int) (x * 512.0f + 0.5f);
-        m     = std::min(m, 7);
-        return m < 1 ? 0 : (uint8_t) m;
-    }
-    if (ex >= 15) {
+    if (x >= 256.0f) {
         return 0x7E;
     }
-    mant += (int) ((b >> 19) & 1);
-    if (mant > 7) {
-        mant = 0;
-        if (++ex >= 15) {
-            return 0x7E;
-        }
-    }
-    return (uint8_t) ((ex << 3) | mant);
-}
-
-// rounding of a small non-negative float to an integer, ties to even (the FP8 encoder's helper)
-inline int round_even_small(float x) {
-    const float fl   = std::floor(x);
-    const int   i    = (int) fl;
-    const float frac = x - (float) i;
-    return (frac > 0.5f || (frac == 0.5f && (i & 1))) ? i + 1 : i;
+    const uint32_t b = bits_of(x);
+    const uint32_t q = ((b - (120u << 23)) >> 20) + ((b >> 19) & 1u);  // exponent rebiased 127 -> 7, 3 mantissa bits
+    return q >= 0x78u ? (uint8_t) 0x7E : (uint8_t) q;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -257,7 +242,7 @@ void dec_q2_0(const uint8_t * b, float * y) {
 
 // mxfp4: [E8M0 scale][16 nibble bytes of E2M1 codes]
 void dec_mxfp4(const uint8_t * b, float * y) {
-    const float d = e8m0_half(b[0]);
+    const float d = e8m0_half_table()[b[0]];
     for (int j = 0; j < 16; ++j) {
         const uint8_t v = b[1 + j];
         y[j]      = (float) kvalues_mxfp4[v & 0x0F] * d;
@@ -789,7 +774,7 @@ void enc_mxfp4(const float * x, uint8_t * b) {
         if (amax < std::fabs(x[j])) amax = std::fabs(x[j]);
     }
     const uint8_t e = amax > 0.0f ? (uint8_t) low_u8(floor_log2f(amax) - 2.0f + 127.0f) : 0;
-    const float   d = e8m0_half(e);
+    const float   d = e8m0_half_table()[e];
     b[0] = e;
     for (int j = 0; j < 16; ++j) {
         b[1 + j] = (uint8_t) (nearest_fp4(x[j], d) | (nearest_fp4(x[j + 16], d) << 4));
@@ -993,7 +978,9 @@ const format & checked(const char * fn, uint32_t type, int64_t n, bool encode) {
 bool decode_elements(uint32_t type, const uint8_t * s, float * y, int64_t m) {
     switch (type) {
         case T_F32:
-            std::memcpy(y, s, (size_t) m * sizeof(float));
+            if (m > 0) {
+                std::memcpy(y, s, (size_t) m * sizeof(float));
+            }
             return true;
         case T_F16:
             for (int64_t i = 0; i < m; ++i) {
@@ -1020,7 +1007,9 @@ bool decode_elements(uint32_t type, const uint8_t * s, float * y, int64_t m) {
 bool encode_elements(uint32_t type, const float * x, uint8_t * d, int64_t m) {
     switch (type) {
         case T_F32:
-            std::memcpy(d, x, (size_t) m * sizeof(float));
+            if (m > 0) {
+                std::memcpy(d, x, (size_t) m * sizeof(float));
+            }
             return true;
         case T_F16:
             for (int64_t i = 0; i < m; ++i) {
@@ -1075,7 +1064,8 @@ float fp16_to_fp32(uint16_t h) {
         return float_of(sign | 0x7F800000u | (m << 13) | (m ? 0x00400000u : 0u));
     }
     if (em < 0x0400u) {
-        return float_of(sign | bits_of((float) em * 0x1p-24f));  // zero or subnormal: m * 2^-24, exact
+        // zero or subnormal: m * 2^-24, exact (the constant is 2^-24, written in decimal for older compilers)
+        return float_of(sign | bits_of((float) em * 5.9604644775390625e-8f));
     }
     return float_of(sign | ((em + (112u << 10)) << 13));  // normal: rebias the exponent 15 -> 127
 }
@@ -1126,43 +1116,43 @@ uint16_t fp32_to_bf16(float f) {
 }
 
 float e4m3_to_fp32(uint8_t v) {
-    const uint32_t a = v & 0x7Fu;
-    if (a == 0x7F) {
-        return float_of(0x7FC00000u);  // 0x7f and 0xff are NaN; the reference returns a positive quiet NaN
+    if ((v & 0x7F) == 0x7F) {
+        return float_of(0x7FC00000u);  // 0x7f and 0xff are NaN; the reference gives a positive quiet NaN
     }
-    const uint32_t e   = a >> 3;
-    const uint32_t m   = a & 7;
-    const float    mag = e == 0 ? (float) m * (1.0f / 512.0f) : float_of(((e + 120) << 23) | (m << 20));
-    return float_of(bits_of(mag) | ((uint32_t) (v & 0x80) << 24));
+    return float_of(bits_of(e4m3_magnitude(v & 0x7Fu)) | ((uint32_t) (v & 0x80) << 24));
 }
 
 uint8_t fp32_to_e4m3(float f) {
-    const uint8_t sign = std::signbit(f) ? 0x80 : 0;
-    const float   a    = std::fabs(f);
-    if (std::isnan(a)) {
-        return 0x7F;
+    const uint32_t x    = bits_of(f);
+    const uint32_t sign = (x >> 24) & 0x80u;
+    const uint32_t ax   = x & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) {
+        return 0x7F;  // NaN of either sign: the one NaN code
     }
-    if (a == 0.0f) {
-        return sign;
+    if (ax >= 0x43E00000u) {
+        return (uint8_t) (sign | 0x7Eu);  // >= 448 and infinity saturate to 448
     }
-    if (std::isinf(a) || a >= 448.0f) {
-        return (uint8_t) (sign | 0x7E);
+    if (ax <= 0x3A800000u) {
+        return (uint8_t) sign;  // <= 2^-10, half the smallest step: rounds to zero (2^-10 is a tie, zero is even)
     }
-    if (a < 0.015625f) {
-        return (uint8_t) (sign | round_even_small(a * 512.0f));  // subnormal: units of 2^-9
+    uint32_t q, rest, half;
+    if (ax < 0x3C800000u) {
+        // below 2^-6: subnormal codes, in units of 2^-9
+        const uint32_t shift = 141u - (ax >> 23);  // 21..24
+        const uint32_t mant  = (ax & 0x7FFFFFu) | 0x800000u;
+        q    = mant >> shift;
+        rest = mant & ((1u << shift) - 1u);
+        half = 1u << (shift - 1u);
+    } else {
+        // normal: rebias the exponent (127 -> 7) and keep 3 mantissa bits
+        q    = (ax - (120u << 23)) >> 20;
+        rest = ax & 0xFFFFFu;
+        half = 0x80000u;
     }
-    int         e;
-    const float mant = std::frexp(a, &e) * 2.0f;  // [1, 2)
-    int         ee   = e + 6;
-    int         mm   = round_even_small((mant - 1.0f) * 8.0f);
-    if (mm == 8) {
-        mm = 0;
-        ++ee;
+    if (rest > half || (rest == half && (q & 1u))) {
+        ++q;  // to nearest even; a carry moves on to the next exponent (0x7e at most, as the input is below 448)
     }
-    if (ee > 15 || (ee == 15 && mm > 6)) {
-        return (uint8_t) (sign | 0x7E);
-    }
-    return (uint8_t) (sign | (ee << 3) | mm);
+    return (uint8_t) (sign | q);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

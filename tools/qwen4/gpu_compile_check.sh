@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# Project Maya - qwen4moe
+#
+# Compile-only check of the qwen4moe GPU kernels for every target architecture, on a machine with or without a GPU.
+# Each src/qwen4moe/gpu/*.cu is compiled to an object file (nothing is linked, no GPU runtime is needed), and each
+# src/qwen4moe/gpu/*.h is compiled on its own (a one-line file that includes it), for:
+#   CUDA   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120      every nvcc found compiles the ones it supports: CUDA 12.0
+#                                                           sm_70..sm_90, CUDA 13 sm_75..sm_120 (the oldest and the
+#                                                           newest toolkit, so the overlap is compiled twice)
+#   HIP    gfx906 gfx90a (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201 when
+#          the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
+# at -O3 (as the engine builds them) with warnings as errors: nvcc -Werror all-warnings, ptxas --warning-as-error,
+# host -Wall -Wextra -Werror; clang -Wall -Wextra -Werror. A lint pass first checks the kernel rules of
+# docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API in kernel files: everything goes through q4_gpu.h).
+#
+#   tools/qwen4/gpu_compile_check.sh [options] [FILE...]       FILE: .cu or .h files (default: all of --src)
+#     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX
+#                           (default: the Q4_* variables of a sourced PREFIX/env.sh, else nvcc on PATH and
+#                           /opt/rocm or hipcc on PATH)
+#     --src DIR             kernel directory (default: src/qwen4moe/gpu of this checkout)
+#     --only LIST           toolchains to use, comma list of: cuda12 cuda13 nvcc hip gfx12 (default: all found)
+#     --cuda-arch LIST      CUDA architectures (default: 70,75,80,86,89,90,120)
+#     --hip-arch LIST       AMD architectures (default: gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,
+#                           gfx1151,gfx1200,gfx1201)
+#     -j N                  parallel compiles (default 2)
+#     -I DIR                extra include directory (repeatable)
+#     -D NAME[=VALUE]       extra macro definition (repeatable)
+#     -O LEVEL              optimisation level for host and device code (default 3)
+#     --keep DIR            keep the objects and logs in DIR
+#     --resource-usage      print registers / shared memory / spills per kernel (ptxas -v, clang remarks)
+#     --no-lint             skip the lint pass
+#     -h, --help
+#
+# Exit status: 0 when every compile and the lint pass succeed, 1 otherwise, 2 for a usage or setup error.
+
+set -uo pipefail
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+SRC="$ROOT/src/qwen4moe/gpu"
+TC_PREFIX=""
+ONLY=""
+CUDA_ARCHS="70,75,80,86,89,90,120"
+HIP_ARCHS="gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,gfx1151,gfx1200,gfx1201"
+JOBS=2
+KEEP=""
+RES_USAGE=0
+LINT=1
+EXTRA_INC=()
+EXTRA_DEF=()
+OPT=3
+FILES=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --toolchains) TC_PREFIX=${2:?}; shift 2 ;;
+        --src) SRC=${2:?}; shift 2 ;;
+        --only) ONLY=${2:?}; shift 2 ;;
+        --cuda-arch) CUDA_ARCHS=${2:?}; shift 2 ;;
+        --hip-arch) HIP_ARCHS=${2:?}; shift 2 ;;
+        -j) JOBS=${2:?}; shift 2 ;;
+        -j*) JOBS=${1#-j}; shift ;;
+        -I) EXTRA_INC+=("$(cd "${2:?}" && pwd)"); shift 2 ;;
+        -D) EXTRA_DEF+=("-D${2:?}"); shift 2 ;;
+        -D*) EXTRA_DEF+=("$1"); shift ;;
+        -O) OPT=${2:?}; shift 2 ;;
+        -O*) OPT=${1#-O}; shift ;;
+        --keep) KEEP=${2:?}; shift 2 ;;
+        --resource-usage) RES_USAGE=1; shift ;;
+        --no-lint) LINT=0; shift ;;
+        -h | --help) usage; exit 0 ;;
+        -*) echo "gpu_compile_check: unknown option $1 (see --help)" >&2; exit 2 ;;
+        *) FILES+=("$1"); shift ;;
+    esac
+done
+
+say() { printf '[gpu_compile_check] %s\n' "$*"; }
+die() { printf '[gpu_compile_check] error: %s\n' "$*" >&2; exit 2; }
+
+[ -d "$SRC" ] || die "no kernel directory $SRC"
+SRC=$(cd "$SRC" && pwd)
+case "$JOBS" in '' | *[!0-9]*) die "-j needs a number" ;; esac
+case "$OPT" in 0 | 1 | 2 | 3) ;; *) die "-O needs 0, 1, 2 or 3" ;; esac
+[ "$JOBS" -ge 1 ] || JOBS=1
+
+if [ -n "$TC_PREFIX" ]; then
+    [ -f "$TC_PREFIX/env.sh" ] || die "$TC_PREFIX/env.sh not found (run tools/qwen4/gpu_toolchains.sh $TC_PREFIX)"
+    # shellcheck disable=SC1091
+    source "$TC_PREFIX/env.sh"
+fi
+
+if [ ${#FILES[@]} -eq 0 ]; then
+    shopt -s nullglob
+    FILES=("$SRC"/*.cu "$SRC"/*.h)
+    shopt -u nullglob
+fi
+[ ${#FILES[@]} -gt 0 ] || die "nothing to compile in $SRC"
+
+if [ -n "$KEEP" ]; then
+    mkdir -p "$KEEP"
+    WORK=$(cd "$KEEP" && pwd)
+else
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/q4cc.XXXXXX")
+    trap 'rm -rf "$WORK"' EXIT
+fi
+mkdir -p "$WORK/obj" "$WORK/log" "$WORK/job" "$WORK/tu"
+
+want_tc() { [ -z "$ONLY" ] && return 0; case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+
+# ------------------------------------------------------------------------------------------------------------------
+# toolchains: name|kind|compiler|extra flags (kind: cuda or hip)
+
+TCS=()
+tc_note=()
+
+add_cuda() {  # add_cuda NAME NVCC [CCBIN]
+    local name=$1 nvcc=$2 ccbin=${3:-} have archs="" a
+    "$nvcc" --version >/dev/null 2>&1 || { tc_note+=("$name: $nvcc does not run"); return; }
+    have=$("$nvcc" --list-gpu-code 2>/dev/null | tr '\n' ' ')
+    for a in ${CUDA_ARCHS//,/ }; do
+        case " $have " in *" sm_$a "*) archs="$archs $a" ;; esac
+    done
+    if [ -z "$archs" ]; then
+        tc_note+=("$name: knows none of sm_${CUDA_ARCHS//,/ sm_}")
+        return
+    fi
+    TCS+=("$name|cuda|$nvcc|$ccbin|${archs# }")
+}
+
+clang_knows() {  # clang_knows CLANG GFX
+    "$1" --target=amdgcn-amd-amdhsa -mcpu="$2" -nogpulib -x c -c /dev/null -o /dev/null >/dev/null 2>&1
+}
+
+add_hip() {  # add_hip NAME CLANG ROCM_PATH DEVICE_LIB_PATH ARCH...
+    local name=$1 clang=$2 rocm=$3 dl=$4 archs="" a
+    shift 4
+    "$clang" --version >/dev/null 2>&1 || { tc_note+=("$name: $clang does not run"); return; }
+    for a in "$@"; do
+        if clang_knows "$clang" "$a"; then archs="$archs $a"; fi
+    done
+    [ -n "$archs" ] || { tc_note+=("$name: knows none of $*"); return; }
+    TCS+=("$name|hip|$clang|$rocm;$dl|${archs# }")
+}
+
+# CUDA
+if [ -n "${Q4_CUDA12_HOME:-}" ] && want_tc cuda12; then add_cuda cuda12 "$Q4_CUDA12_HOME/bin/nvcc" "${Q4_CUDA12_CCBIN:-}"; fi
+if [ -n "${Q4_CUDA13_HOME:-}" ] && want_tc cuda13; then add_cuda cuda13 "$Q4_CUDA13_HOME/bin/nvcc"; fi
+if [ -z "${Q4_CUDA12_HOME:-}${Q4_CUDA13_HOME:-}" ] && want_tc nvcc && command -v nvcc >/dev/null 2>&1; then
+    add_cuda nvcc "$(command -v nvcc)"
+fi
+
+# HIP: the toolchain prefix, else a ROCm install
+hip_wanted=()
+for a in ${HIP_ARCHS//,/ }; do hip_wanted+=("$a"); done
+HIP_CLANG="" HIP_ROCM="" HIP_DL=""
+if [ -n "${Q4_ROCM_CLANG:-}" ]; then
+    HIP_CLANG=$Q4_ROCM_CLANG HIP_ROCM=$Q4_ROCM_HOME HIP_DL=$Q4_ROCM_DEVICE_LIBS
+elif [ -x "${ROCM_PATH:-/opt/rocm}/llvm/bin/clang++" ]; then
+    HIP_ROCM=${ROCM_PATH:-/opt/rocm}
+    HIP_CLANG="$HIP_ROCM/llvm/bin/clang++"
+fi
+hip_known=()
+if [ -n "$HIP_CLANG" ] && want_tc hip; then
+    add_hip hip "$HIP_CLANG" "$HIP_ROCM" "$HIP_DL" "${hip_wanted[@]}"
+    for a in "${hip_wanted[@]}"; do
+        if clang_knows "$HIP_CLANG" "$a"; then hip_known+=("$a"); fi
+    done
+fi
+# gfx12 stand-in for the architectures the HIP compiler does not know (gpu_toolchains.sh)
+if [ -n "${Q4_GFX12_CLANG:-}" ] && [ -n "${Q4_GFX12_BITCODE:-}" ] && want_tc gfx12; then
+    g12=()
+    for a in "${hip_wanted[@]}"; do
+        case "$a" in gfx12*) ;; *) continue ;; esac
+        case " ${hip_known[*]:-} " in *" $a "*) continue ;; esac
+        g12+=("$a")
+    done
+    if [ ${#g12[@]} -gt 0 ]; then
+        add_hip gfx12 "$Q4_GFX12_CLANG" "$Q4_ROCM_HOME" "$Q4_GFX12_BITCODE" "${g12[@]}"
+    fi
+fi
+
+[ ${#TCS[@]} -gt 0 ] || die "no GPU compiler found (tools/qwen4/gpu_toolchains.sh PREFIX, then --toolchains PREFIX)"
+
+# ------------------------------------------------------------------------------------------------------------------
+# lint: the kernel rules (docs/qwen4moe/GPU_DESIGN.md, section 5)
+
+lint_fail=0
+if [ "$LINT" = 1 ]; then
+    for f in "${FILES[@]}"; do
+        b=$(basename "$f")
+        case "$b" in q4_gpu.h | q4_gpu_emu.h) continue ;; esac
+        # strip // comments, then look for vendor names and constructs
+        hits=$(sed 's@//.*$@@' "$f" | grep -nE \
+            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)' ||
+            true)
+        if [ -n "$hits" ]; then
+            printf '[gpu_compile_check] lint: %s uses a vendor API (use q4_gpu.h: Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP):\n%s\n' \
+                "$f" "$hits" | sed '2,$s/^/    /'
+            lint_fail=1
+        fi
+    done
+fi
+
+# ------------------------------------------------------------------------------------------------------------------
+# jobs: one per (file, toolchain), all of the toolchain's architectures in one compile; a failing job is retried
+# per architecture so that the report names the architectures that fail
+
+inc_flags=(-I "$SRC" -I "$SRC/..")
+for d in "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}"; do inc_flags+=(-I "$d"); done
+
+tu_for() {  # tu_for FILE: the translation unit to compile (a header gets a one-line .cu that includes it)
+    local f=$1 b
+    b=$(basename "$f")
+    case "$b" in
+        *.cu) (cd "$(dirname "$f")" && printf '%s/%s' "$(pwd)" "$b") ;;
+        *.h | *.cuh)
+            printf '// header check\n#include "%s"\n' "$b" >"$WORK/tu/${b%.*}.hdr.cu"
+            printf '%s' "$WORK/tu/${b%.*}.hdr.cu"
+            ;;
+    esac
+}
+
+cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile command, one argument per line
+    local entry=$1 tu=$2 out=$3
+    shift 3
+    local name kind cc extra archs
+    IFS='|' read -r name kind cc extra archs <<<"$entry"
+    if [ "$kind" = cuda ]; then
+        printf '%s\n' "$cc" -std=c++17 "-O$OPT" -c "$tu" -o "$out" -Werror all-warnings -Xptxas --warning-as-error \
+            -Xcompiler -Wall,-Wextra,-Werror
+        [ -n "$extra" ] && printf '%s\n' -ccbin "$extra"
+        [ "$RES_USAGE" = 1 ] && printf '%s\n' -Xptxas -v
+        local a
+        for a in "$@"; do printf '%s\n' -gencode "arch=compute_$a,code=sm_$a"; done
+    else
+        local rocm=${extra%%;*} dl=${extra#*;}
+        printf '%s\n' "$cc" -x hip -std=c++17 "-O$OPT" -c "$tu" -o "$out" -Wall -Wextra -Werror
+        [ -n "$rocm" ] && printf '%s\n' "--rocm-path=$rocm"
+        [ -n "$dl" ] && printf '%s\n' "--rocm-device-lib-path=$dl"
+        [ "$RES_USAGE" = 1 ] && printf '%s\n' -Rpass-analysis=kernel-resource-usage
+        local a
+        for a in "$@"; do printf '%s\n' "--offload-arch=$a"; done
+    fi
+    printf '%s\n' "${inc_flags[@]}"
+    for d in "${EXTRA_DEF[@]+"${EXTRA_DEF[@]}"}"; do printf '%s\n' "$d"; done
+}
+
+n_jobs=0
+for f in "${FILES[@]}"; do
+    [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
+    case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
+    tu=$(tu_for "$f")
+    [ -n "$tu" ] || continue
+    for entry in "${TCS[@]}"; do
+        IFS='|' read -r name kind cc extra archs <<<"$entry"
+        id="$(basename "$f" | tr '.' '_')__$name"
+        # shellcheck disable=SC2086
+        cmd_for "$entry" "$tu" "$WORK/obj/$id.o" $archs >"$WORK/job/$id.args"
+        printf '%s\n%s\n%s\n' "$f" "$name" "$archs" >"$WORK/job/$id.meta"
+        for a in $archs; do
+            cmd_for "$entry" "$tu" "$WORK/obj/$id.$a.o" "$a" >"$WORK/job/$id.$a.args"
+        done
+        n_jobs=$((n_jobs + 1))
+    done
+done
+
+run_job() {  # run_job WORK ID: the compile, then per architecture if it failed
+    local work=$1 id=$2 a args
+    mapfile -t args <"$work/job/$id.args"
+    local t0=$SECONDS
+    if "${args[@]}" >"$work/log/$id.log" 2>&1; then
+        echo "ok $((SECONDS - t0))" >"$work/job/$id.status"
+        return 0
+    fi
+    local bad=""
+    for a in $(sed -n 3p "$work/job/$id.meta"); do
+        mapfile -t args <"$work/job/$id.$a.args"
+        if ! "${args[@]}" >"$work/log/$id.$a.log" 2>&1; then bad="$bad $a"; fi
+    done
+    echo "FAIL $((SECONDS - t0))${bad:+ :$bad}" >"$work/job/$id.status"
+}
+export -f run_job
+
+say "kernels: $SRC (${#FILES[@]} files), $n_jobs compiles, -j$JOBS"
+for entry in "${TCS[@]}"; do
+    IFS='|' read -r name kind cc extra archs <<<"$entry"
+    ver=$("$cc" --version 2>/dev/null | grep -m1 -oE '(release [0-9.]+|clang version [0-9.]+)' || true)
+    say "  $name: $ver: $archs"
+done
+for n in "${tc_note[@]+"${tc_note[@]}"}"; do say "  ($n)"; done
+
+t_start=$SECONDS
+if [ "$n_jobs" -gt 0 ]; then
+    find "$WORK/job" -name '*.meta' -printf '%f\n' | sed 's/\.meta$//' | sort |
+        xargs -P "$JOBS" -I{} bash -c 'run_job "$0" "$1"' "$WORK" {}
+fi
+
+# ------------------------------------------------------------------------------------------------------------------
+# report
+
+fail=0
+printf '\n%-34s %-8s %-6s %s\n' "file" "compiler" "result" "architectures"
+for meta in "$WORK"/job/*.meta; do
+    [ -e "$meta" ] || continue
+    id=$(basename "$meta" .meta)
+    f=$(sed -n 1p "$meta")
+    name=$(sed -n 2p "$meta")
+    archs=$(sed -n 3p "$meta")
+    st=$(cat "$WORK/job/$id.status" 2>/dev/null || echo "FAIL ? : not run")
+    res=${st%% *}
+    secs=$(echo "$st" | awk '{print $2}')
+    printf '%-34s %-8s %-6s %s (%ss)\n' "$(basename "$f")" "$name" "$res" "$archs" "$secs"
+    if [ "$res" != ok ]; then
+        fail=1
+        printf '    failing: %s\n' "${st#*:}"
+        for a in $archs; do
+            if [ -s "$WORK/log/$id.$a.log" ] && grep -qE 'error|warning' "$WORK/log/$id.$a.log"; then
+                printf '    --- %s %s:\n' "$name" "$a"
+                head -n 30 "$WORK/log/$id.$a.log" | sed 's/^/    /'
+                break
+            fi
+        done
+        [ -s "$WORK/log/$id.log" ] && head -n 30 "$WORK/log/$id.log" | sed 's/^/    /'
+    elif [ "$RES_USAGE" = 1 ]; then
+        grep -E 'registers|spill|smem|Function properties|SGPRs|VGPRs|ScratchSize|Occupancy|LDS' \
+            "$WORK/log/$id.log" | sed 's/^/    /' | head -n 60
+    fi
+done
+
+echo
+if [ "$lint_fail" = 1 ]; then say "lint: FAILED"; fi
+if [ "$fail" = 0 ] && [ "$lint_fail" = 0 ]; then
+    say "all $n_jobs compiles passed in $((SECONDS - t_start)) s"
+    [ -n "$KEEP" ] && say "objects and logs in $WORK"
+    exit 0
+fi
+say "FAILED (objects and logs: ${KEEP:-re-run with --keep DIR})"
+exit 1

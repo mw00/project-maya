@@ -1,0 +1,793 @@
+# Project Maya - qwen4moe
+"""serve/test_qwen4moe_contract.py - the serve contract of maya-qwen4moe: the day-one subset of
+docs/qwen4moe/PROTOCOL.md (its section 10.2, D1-D12), item by item as its section 11 lists them.  Opt-in: it needs
+the engine and a Qwen4 MoE GGUF (a tiny one from tools/qwen4/make_tiny_gguf.py is enough - the CPU path):
+
+    MAYA_TEST_Q4_ENGINE=build/maya-qwen4moe MAYA_TEST_Q4_GGUF=/path/to/q4tiny-full.gguf \\
+        python -m unittest serve.test_qwen4moe_contract -v
+
+Optional: MAYA_TEST_CONTEXT (default: the GGUF's context_length, at most 4096), MAYA_TEST_READY_S (how long a start
+may take, default 300), MAYA_TEST_ARGS (more engine arguments), MAYA_TEST_LOG (keep the engine log there; it is
+opened for append, as the server opens a config's log), MAYA_ENGINE_QUIT_S (50, as the server),
+MAYA_TEST_Q4_EOF=0 (leave out the second start, whose stdin ends during a request).
+
+Without MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF every test is skipped.  The engine never tokenizes, and neither
+does this test: its prompts are ids picked from the GGUF's own vocabulary, and the end ids, </think> and the
+vocabulary size come from the GGUF's header, read by the small reader below (the key/value section only).
+The engine is started as the server starts it (`--serve` twice: the server's and the config's), in a scratch
+folder, so whatever it writes stays out of the repository.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+ENGINE = os.environ.get("MAYA_TEST_Q4_ENGINE", "")
+GGUF = os.environ.get("MAYA_TEST_Q4_GGUF", "")
+READY_S = float(os.environ.get("MAYA_TEST_READY_S", "300"))
+QUIT_S = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
+LINE_S = 180.0              # the longest silence a request may have here (the server's watchdog allows 90 s of it)
+ERR_DONE_S = 0.5            # the server's wait for the DONE after an ERR (PROTOCOL.md 4.9)
+CTX_SLACK = 8               # the server's room check: len(ids) + max_new + 8 <= context (PROTOCOL.md 1.4)
+REF_N = 32                  # the reference answer's length (greedy, end ids banned)
+
+# PROTOCOL.md 2 and 10.2 (D2): the keys qwen4moe sends from day one, and the names the server keeps for itself
+DAY_ONE_INFO = ("engine", "engine_kind", "arch", "context", "kv", "experts", "expert_slots", "ram_slots", "vision",
+                "spec", "mtp", "cpu_threads", "logit_bias")
+RESERVED_INFO = ("model", "model_label", "max_context", "images", "maya_version", "trained_context", "dspark",
+                 "speculation", "version")
+SPEC_CHOICES = ("off", "mtp", "lookup", "mtp+lookup")
+TEXT_ONLY_VISION = ("none", "0", "off")
+# PROTOCOL.md 9.2 / 9.4: the prefixes --report has to keep for qwen4moe
+REPORT_Q4 = re.compile(r"^maya-qwen4moe:|^qwen4moe ")
+SERVE_LINE = re.compile(r"^qwen4moe serve: prompt \d+ tokens", re.M)
+try:                                                   # tools/maya_bench.py: --bench reads the drafting choice so
+    from maya_bench import DRAFT_LINE
+except Exception:  # noqa: BLE001 - the same pattern, should the tool not import here
+    DRAFT_LINE = re.compile(r"^(?:INFO )?drafting: (.+?)(?: - |, \d|$)")
+
+
+def kv(line: str) -> dict:
+    return dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+
+
+# ------------------------------------------------------------------ the GGUF header (key/value section only)
+_SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+_STRING, _ARRAY = 8, 9
+
+
+class _Header:
+    """Reads a little-endian GGUF file's key/value section (versions 2 and 3); the tensor data is never read."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def take(self, n: int) -> bytes:
+        b = self.f.read(n)
+        if len(b) != n:
+            raise ValueError("the GGUF header ends early")
+        return b
+
+    def num(self, code: str):
+        return struct.unpack("<" + code, self.take(struct.calcsize("<" + code)))[0]
+
+    def text(self) -> str:
+        return self.take(self.num("Q")).decode("utf-8", "replace")
+
+    def value(self, vtype: int):
+        if vtype in _SCALAR:
+            return self.num(_SCALAR[vtype])
+        if vtype == _STRING:
+            return self.text()
+        if vtype == _ARRAY:
+            etype, n = self.num("I"), self.num("Q")
+            if etype in _SCALAR:
+                code = _SCALAR[etype]
+                return list(struct.unpack("<%d%s" % (n, code), self.take(n * struct.calcsize("<" + code))))
+            return [self.value(etype) for _ in range(n)]
+        raise ValueError(f"GGUF value type {vtype} is not one this reader knows")
+
+
+def gguf_metadata(path) -> dict:
+    """The GGUF's key/value pairs: {key: int | float | bool | str | list}."""
+    with open(path, "rb") as f:
+        h = _Header(f)
+        if h.take(4) != b"GGUF":
+            raise ValueError(f"{path} is not a GGUF file")
+        version = h.num("I")
+        if version not in (2, 3):
+            raise ValueError(f"{path}: GGUF version {version} (this reader knows 2 and 3, little-endian)")
+        h.num("Q")                                     # (the tensor count)
+        md = {}
+        for _ in range(h.num("Q")):
+            key = h.text()
+            md[key] = h.value(h.num("I"))
+        return md
+
+
+class Vocab:
+    """What the test needs from the GGUF: the architecture, the expert count, the trained context, the vocabulary
+    size, the end ids (PROTOCOL.md 4.4: eos / eot / eom and the ids of <|im_end|> and <|endoftext|>), </think>, and
+    ordinary ids to build prompts from."""
+
+    NAMES = ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>")
+
+    def __init__(self, path):
+        md = gguf_metadata(path)
+        self.arch = str(md.get("general.architecture", ""))
+        self.n_expert = md.get(f"{self.arch}.expert_count")
+        self.ctx_train = md.get(f"{self.arch}.context_length")
+        tokens = md.get("tokenizer.ggml.tokens") or []
+        self.n_vocab = len(tokens)
+        self.ids: dict[str, int] = {}
+        for i, s in enumerate(tokens):
+            if s in self.NAMES and s not in self.ids:
+                self.ids[s] = i
+        self.eos = md.get("tokenizer.ggml.eos_token_id")
+        named = [md.get(f"tokenizer.ggml.{k}_token_id") for k in ("eos", "eot", "eom")]
+        self.end = {i for i in named if isinstance(i, int) and 0 <= i < self.n_vocab} | \
+                   {self.ids[s] for s in ("<|im_end|>", "<|endoftext|>") if s in self.ids}
+        self.think_end = self.ids.get("</think>")
+        types = md.get("tokenizer.ggml.token_type") or []
+        special = set(self.ids.values()) | self.end
+        normal = [i for i in range(self.n_vocab)
+                  if (not types or (i < len(types) and types[i] == 1)) and i not in special]
+        self.words = normal[32:] if len(normal) > 64 else normal   # (past the first byte pieces)
+        if not self.words:
+            raise ValueError(f"{path}: no ordinary token in its vocabulary to build prompts from")
+
+    def run_of(self, n: int, start: int) -> list[int]:
+        """n ordinary ids, a fixed walk through the vocabulary from `start`."""
+        w = self.words
+        return [w[(start + 7 * k) % len(w)] for k in range(n)]
+
+    def chat_prompt(self) -> list[int]:
+        """A chat turn's shape in ids: <|im_start|> text <|im_end|> <|im_start|> text <think> (the prompt ends inside
+        the reasoning, as the server's do with thinking on); the specials the vocabulary lacks are left out."""
+        s, e, t = (self.ids.get(x) for x in ("<|im_start|>", "<|im_end|>", "<think>"))
+        head = [s] if s is not None else []
+        return head + self.run_of(24, 0) + ([e] if e is not None else []) + head + self.run_of(3, 101) + \
+            ([t] if t is not None else [])
+
+
+# ------------------------------------------------------------------ the contract
+@unittest.skipUnless(ENGINE and GGUF, "set MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF to run the maya-qwen4moe "
+                                      "contract test (docs/qwen4moe/PROTOCOL.md section 11)")
+class Qwen4moeContract(unittest.TestCase):
+    """One engine for the class, started as the server starts it; the tests run in name order and share its state
+    (PROTOCOL.md 11: each test names the day-one items of 10.2 it checks)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = Vocab(GGUF)
+        ctx = os.environ.get("MAYA_TEST_CONTEXT")
+        cls.context = int(ctx) if ctx else min(4096, int(cls.v.ctx_train or 4096))
+        cls.prompt = cls.v.chat_prompt()
+        cls.other = cls.v.run_of(16, 257)              # shares nothing with the prompt (its first id differs)
+        if cls.other[0] == cls.prompt[0]:
+            cls.other = cls.other[1:] + cls.other[:1]
+        cls.ref = None
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.log_path = Path(os.environ.get("MAYA_TEST_LOG") or Path(cls.tmp.name) / "engine.log")
+        cls.args = [ENGINE, "--serve", "--serve", "--model", GGUF, "--max-context", str(cls.context),
+                    *shlex.split(os.environ.get("MAYA_TEST_ARGS", ""))]
+        cls.proc, cls.lines, cls.log, cls.log_start = cls.start()
+        cls.ready, cls.before, cls.info, cls.info_lines = cls.wait_ready(cls.lines)
+        cls.end = set(cls.v.end)
+        if "eos" in cls.info:                          # (the engine's own end set, when it says it: 4.4)
+            try:
+                cls.end = {int(x) for x in str(cls.info["eos"]).split(",") if x != ""}
+            except ValueError:
+                pass
+
+    @classmethod
+    def start(cls):
+        log = open(cls.log_path, "a", encoding="utf-8")
+        log_start = cls.log_path.stat().st_size
+        proc = subprocess.Popen(cls.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                encoding="utf-8", bufsize=1, cwd=cls.tmp.name)
+        lines: queue.Queue = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                lines.put((time.monotonic(), line.rstrip("\r\n")))
+            lines.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        return proc, lines, log, log_start
+
+    @staticmethod
+    def wait_ready(lines):
+        """(the READY line or None, the stdout lines before it, the INFO keys, the INFO lines)."""
+        ready, before, info, info_lines = None, [], {}, []
+        end = time.monotonic() + READY_S
+        while time.monotonic() < end:
+            try:
+                item = lines.get(timeout=1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            line = item[1]
+            if line.startswith("READY"):
+                ready = line
+                break
+            before.append(line)
+            if line.startswith("INFO "):
+                info_lines.append(line)
+                info.update(kv(line))
+        return ready, before, info, info_lines
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in (cls.proc, getattr(cls, "proc2", None)):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=30)
+        cls.log.close()
+        if getattr(cls, "log2", None):
+            cls.log2.close()
+        cls.tmp.cleanup()
+
+    # ---------------------------------------------------------------- helpers
+    def setUp(self):
+        if self.ready is None:
+            self.fail(f"no READY within {READY_S:.0f} s; stdout {self.before[-5:]}; log {self.log_path}")
+
+    def send(self, text: str):
+        try:
+            self.proc.stdin.write(text + "\n")
+            self.proc.stdin.flush()
+        except OSError as e:
+            self.fail(f"the engine's stdin is closed ({e}); exit code {self.proc.poll()}, log {self.log_path}")
+
+    def read(self, timeout: float = LINE_S, lines=None):
+        """(time, line) of the next stdout line."""
+        try:
+            item = (lines or self.lines).get(timeout=timeout)
+        except queue.Empty:
+            self.fail(f"the engine said nothing for {timeout:.0f} s")
+        if item is None:
+            self.fail(f"the engine ended (exit code {self.proc.poll()}); log: {self.log_path}")
+        return item
+
+    def quiet(self, s: float = 0.5) -> list:
+        """The lines that come in the next s seconds (none, for an engine that ignores what it was sent)."""
+        time.sleep(s)
+        got = []
+        while True:
+            try:
+                item = self.lines.get_nowait()
+            except queue.Empty:
+                return got
+            if item is None:
+                self.fail(f"the engine ended (exit code {self.proc.poll()}); log: {self.log_path}")
+            got.append(item[1])
+
+    def keys(self, *more: str, ban=(), noend: bool = True, bias=None) -> str:
+        """A request's keys: logit_bias as the server writes it (ids sorted, %g; the end ids banned unless noend is
+        False, so an answer runs to max_new) and the rest as given."""
+        b = {i: -100.0 for i in (self.end if noend else ())}
+        b.update({i: -100.0 for i in ban})
+        b.update(bias or {})
+        head = ["logit_bias=" + ",".join(f"{i}:{x:g}" for i, x in sorted(b.items()))] if b else []
+        return " ".join(head + [m for m in more if m])
+
+    def gen(self, max_new: int, keys: str = "", ids=None, on_token=None, allow_err: bool = False, raw=None,
+            then=None, lines=None) -> dict:
+        """One request -> {"T": ids, "PP"/"STAT"/"NOTE"/"other": lines, "ERR": [(time, line)], "order": the line
+        types in order, "DONE": its fields, "done_t", "sent_t"}.  raw: the request line as given; then: lines sent
+        in the same write after it; on_token(n) after the n-th T."""
+        ids = self.prompt if ids is None else ids
+        line = raw if raw is not None else \
+            f"GEN {max_new}{(' ' + keys) if keys else ''} {','.join(map(str, ids))}"
+        got = {"T": [], "PP": [], "STAT": [], "NOTE": [], "ERR": [], "other": [], "order": [],
+               "sent_t": time.monotonic()}
+        self.send("\n".join([line, *(then or [])]))
+        while True:
+            t, line = self.read(lines=lines)
+            head = line.split(" ", 1)[0]
+            got["order"].append(head)
+            if head == "T":
+                f = line.split()
+                self.assertEqual(len(f), 2, f"a T line with other than one id (one conversation): {line!r}")
+                got["T"].append(int(f[1]))
+                if on_token:
+                    on_token(len(got["T"]))
+            elif head in ("PP", "STAT", "NOTE"):
+                got[head].append(line)
+            elif head == "ERR":
+                got["ERR"].append((t, line))
+                if not allow_err:
+                    self.fail("ERR from the engine: " + line)
+            elif head == "DONE":
+                got["DONE"], got["done_t"] = line.split()[1:], t
+                return got
+            else:
+                got["other"].append(line)
+
+    def check(self, got: dict, ids, max_new: int) -> dict:
+        """PROTOCOL.md 4.1-4.8 for an answered request: its PP lines, T lines, STAT and the 10-field DONE."""
+        d = got["DONE"]
+        self.assertEqual(len(d), 10, f"DONE has {len(d)} fields: {d}")
+        generated, prompt, finish = int(d[0]), int(d[1]), d[4]
+        prompt_ms, decode_ms = float(d[2]), float(d[3])
+        acc, off, reused, hits, lookups = map(int, d[5:])
+        self.assertIn(finish, ("stop", "length", "cancel"))
+        self.assertEqual(generated, len(got["T"]), "DONE's generated is not the number of T lines")
+        self.assertEqual(prompt, len(ids), "DONE's prompt_tokens is not len(ids)")
+        self.assertGreaterEqual(prompt_ms, 0.0)
+        self.assertGreaterEqual(decode_ms, 0.0)
+        self.assertLessEqual(acc, off)
+        self.assertLessEqual(hits, lookups)
+        self.assertTrue(0 <= reused <= prompt, f"reused {reused} of a {prompt}-token prompt")
+        self.assertTrue(all(0 <= t < self.v.n_vocab for t in got["T"]), got["T"])
+        self.assertFalse(got["ERR"], got["ERR"])
+        if finish == "length":
+            self.assertEqual(generated, max_new, "finish length before max_new tokens")
+        else:
+            self.assertLessEqual(generated, max_new)
+        ends = [i for i, t in enumerate(got["T"]) if t in self.end]
+        if finish == "stop":
+            self.assertEqual(ends, [generated - 1], f"finish stop: the last T (only) must be an end id {sorted(self.end)}")
+        else:
+            self.assertEqual(ends, [], f"an end id was written and the request went on ({finish})")
+        order = got["order"]
+        if got["T"]:
+            self.assertTrue(got["PP"], "no PP line before the tokens")
+            last_pp = max(i for i, h in enumerate(order) if h == "PP")
+            self.assertLess(last_pp, order.index("T"), "a PP line after the first T")
+        for line in got["PP"]:
+            f = line.split()
+            self.assertEqual(len(f), 6, f"PP with {len(f) - 1} values (read total ms tok_s reuse): {line}")
+            int(f[1]), int(f[2]), float(f[3]), float(f[4]), int(f[5])
+            self.assertEqual(int(f[2]), len(ids), f"PP's total is not len(ids): {line}")
+        if got["T"]:
+            f = got["PP"][-1].split()
+            self.assertEqual(int(f[1]), len(ids), f"the last PP before the tokens has read < total: {f}")
+            self.assertEqual(int(f[5]), reused, "PP's reuse is not DONE's reused")
+        if generated >= 8:
+            stats = [kv(s) for s in got["STAT"]]
+            self.assertTrue(stats, "no STAT line in 8 or more tokens")
+            for k in ("tok_s", "ms_tok"):
+                self.assertIn(k, stats[-1], got["STAT"][-1])
+                float(stats[-1][k])
+        return {"generated": generated, "finish": finish, "reused": reused}
+
+    def refused(self, got: dict, n_ids=None, what: str = ""):
+        """PROTOCOL.md 4.9: ERR, then (only STAT / NOTE between) a DONE ... cancel within ERR_DONE_S; nothing read."""
+        self.assertTrue(got["ERR"], f"{what}: no ERR")
+        self.assertFalse(got["T"], f"{what}: tokens after a refusal")
+        self.assertFalse(got["PP"], f"{what}: a PP line (the prompt was read) before the refusal")
+        order = [h for h in got["order"] if h not in ("STAT", "NOTE")]
+        self.assertEqual(order[-2:], ["ERR", "DONE"], f"{what}: the DONE must follow its ERR: {got['order']}")
+        self.assertLess(got["done_t"] - got["ERR"][-1][0], ERR_DONE_S, f"{what}: the DONE came too late after ERR")
+        d = got["DONE"]
+        self.assertEqual(len(d), 10, f"{what}: DONE has {len(d)} fields: {d}")
+        self.assertEqual(d[4], "cancel", f"{what}: {d}")
+        self.assertEqual(int(d[0]), 0, f"{what}: {d}")
+        if n_ids is not None:
+            self.assertIn(int(d[1]), (n_ids, 0), f"{what}: DONE's prompt_tokens {d[1]}")
+
+    def reference(self) -> list[int]:
+        """The prompt's greedy answer with the end ids banned (REF_N tokens): what the checks compare with."""
+        if self.ref is None:
+            got = self.gen(REF_N, self.keys())
+            self.check(got, self.prompt, REF_N)
+            type(self).ref = got["T"]
+        return self.ref
+
+    def log_text(self) -> str:
+        self.log.flush()
+        with open(self.log_path, "rb") as f:
+            f.seek(self.log_start)
+            return f.read().decode("utf-8", "replace")
+
+    # ---------------------------------------------------------------- start (D1-D3)
+    def test_01_ready(self):
+        """11.1 [D1, D2] READY <N> stop pause, nothing else; before it only NOTE / INFO / VRAM lines."""
+        f = self.ready.split()
+        self.assertEqual(int(f[1]), self.context, "READY's context is not --max-context")
+        self.assertIn("stop", f[2:])
+        self.assertIn("pause", f[2:])
+        self.assertEqual([x for x in f[2:] if x not in ("stop", "pause")], [],
+                         "READY flags other than stop / pause (multi= needs --parallel, later)")
+        odd = [x for x in self.before if not x.startswith(("NOTE ", "INFO ", "VRAM "))]
+        self.assertFalse(odd, f"stdout lines before READY that are not NOTE / INFO / VRAM: {odd[:5]}")
+
+    def test_02_info(self):
+        """11.2 [D2] the day-one INFO keys and their values."""
+        missing = [k for k in DAY_ONE_INFO if k not in self.info]
+        self.assertFalse(missing, f"INFO lacks {missing}: {self.info}")
+        for line in self.info_lines:
+            bad = [x for x in line.split()[1:] if "=" not in x or x.startswith("=")]
+            self.assertFalse(bad, f"INFO tokens that are not key=value: {bad} in {line!r}")
+        reserved = [k for k in RESERVED_INFO if k in self.info]
+        self.assertFalse(reserved, f"INFO sends names the server keeps for itself: {reserved}")
+        i = self.info
+        self.assertEqual(i["engine_kind"], "qwen4moe")
+        self.assertFalse(re.fullmatch(r"-?\d+", i["engine"]), "engine= all digits is read as an int")
+        self.assertEqual(i["arch"], self.v.arch, "arch is not the GGUF's general.architecture")
+        self.assertEqual(int(i["context"]), self.context)
+        self.assertIn(i["kv"], ("f16", "q8"))
+        for k in ("experts", "expert_slots", "ram_slots", "cpu_threads", "mtp", "logit_bias"):
+            self.assertRegex(i[k], r"^\d+$", k)
+        experts = int(i["experts"])
+        self.assertGreater(experts, 0)
+        if isinstance(self.v.n_expert, int) and self.v.n_expert > 0:
+            self.assertEqual(experts % self.v.n_expert, 0, f"experts {experts} is not layers x {self.v.n_expert}")
+        self.assertLessEqual(int(i["expert_slots"]) + int(i["ram_slots"]), experts)
+        if int(i["expert_slots"]) == 0:                # (the CPU path: every expert in RAM, none read from the SSD)
+            self.assertEqual(int(i["ram_slots"]), experts)
+        self.assertGreater(int(i["cpu_threads"]), 0)
+        self.assertEqual(i["logit_bias"], "1")
+        self.assertIn(i["vision"], TEXT_ONLY_VISION + ("qwen4moe",))
+        self.assertIn(i["spec"], SPEC_CHOICES)
+        self.assertIn(i["mtp"], ("0", "1"))
+        if "eos" in i:
+            ids = [x for x in str(i["eos"]).split(",") if x != ""]
+            self.assertTrue(ids and all(re.fullmatch(r"\d+", x) for x in ids), f"eos={i['eos']}")
+            self.assertTrue(all(int(x) < self.v.n_vocab for x in ids), f"eos={i['eos']}")
+            if isinstance(self.v.eos, int) and "--eos" not in self.args:
+                self.assertIn(self.v.eos, {int(x) for x in ids}, "INFO eos= lacks the GGUF's eos_token_id")
+
+    def test_03_start_log(self):
+        """11.3 [D3] the start's log: the first line, the drafting line, `session is up`; the report's prefix."""
+        text = self.log_text()
+        lines = [x for x in text.splitlines() if x.strip()]
+        self.assertTrue(lines, f"nothing in the log since this start ({self.log_path})")
+        self.assertTrue(lines[0].startswith("maya-qwen4moe: "), f"the start's first log line: {lines[0]!r}")
+        drafting = [m.group(1) for m in map(DRAFT_LINE.match, lines) if m]
+        self.assertTrue(drafting, "no 'drafting: <choice> - <why>' line (tools/maya_bench.py reads it)")
+        if self.info.get("spec") == "off":
+            self.assertEqual(drafting[-1], "off", f"INFO spec=off but the log says drafting: {drafting[-1]}")
+        self.assertTrue(any("session is up" in x for x in lines), "no 'session is up' line before READY")
+        self.assertTrue(any(REPORT_Q4.search(x) for x in lines), "no line --report would keep for qwen4moe")
+        for where in ("maya", "serve.server"):             # (once REPORT_LINES knows qwen4moe's prefix: Step 7)
+            try:
+                rl = __import__(where, fromlist=["REPORT_LINES"]).REPORT_LINES
+            except Exception:  # noqa: BLE001 - not importable here: nothing to compare with
+                continue
+            if rl.search("maya-qwen4moe: probe"):
+                self.assertTrue(any(rl.search(x) for x in lines), f"nothing {where}'s REPORT_LINES would keep")
+
+    # ---------------------------------------------------------------- requests (D4-D8)
+    def test_04_greedy_gen(self):
+        """11.4 [D4, D5, D7] greedy by default: PP, T, STAT, the 10-field DONE; max_new 1; the per-request log line."""
+        got = self.gen(REF_N)
+        self.check(got, self.prompt, REF_N)
+        self.assertIn(got["DONE"][4], ("stop", "length"))
+        self.assertRegex(self.log_text(), SERVE_LINE, "no 'qwen4moe serve: prompt ...' line for the request")
+        one = self.gen(1)
+        r = self.check(one, self.prompt, 1)
+        self.assertEqual(r["generated"], 1)
+        self.assertIn(r["finish"], ("stop", "length"))
+        self.assertEqual(one["T"], got["T"][:1], "max_new 1 wrote another first token")
+
+    def test_05_same_prompt_again(self):
+        """11.5 [D6, D8] the same prompt again: the same tokens, 0 < reused <= len(ids); banned end ids: length."""
+        type(self).ref = None
+        ref = self.reference()
+        self.assertEqual(len(ref), REF_N)
+        again = self.gen(REF_N, self.keys())
+        r = self.check(again, self.prompt, REF_N)
+        self.assertEqual(again["T"], ref, "the same prompt again wrote other tokens")
+        self.assertGreater(r["reused"], 0, "the same prompt again reused nothing (DONE field 8)")
+
+    def test_06_prompt_and_written(self):
+        """11.6 [D8] the prompt + all an answer wrote: reused == len(follow) - 1, and it goes on as one answer."""
+        ref = self.reference()
+        first = self.gen(8, self.keys())
+        self.check(first, self.prompt, 8)
+        self.assertEqual(first["T"], ref[:8])
+        follow = self.prompt + first["T"]
+        rest = self.gen(8, self.keys(), ids=follow)
+        r = self.check(rest, follow, 8)
+        self.assertEqual(r["reused"], len(follow) - 1, "the follow-up did not go on from the answer's state")
+        self.assertEqual(rest["T"], ref[8:16], "the follow-up wrote other tokens than one answer would")
+
+    def test_07_rewritten_tail_and_unrelated(self):
+        """11.7 [D8] the prompt + a rewritten tail reuses the prompt; a prompt that shares nothing reuses nothing;
+        what a request writes does not depend on what was reused."""
+        ref = self.reference()
+        self.gen(16, self.keys())                          # (the state: this prompt and an answer to it)
+        tail = ref[:4] + [w for w in self.v.run_of(8, 401) if w != ref[4]][:1]
+        follow = self.prompt + tail
+        x = self.gen(8, self.keys(), ids=follow)
+        r = self.check(x, follow, 8)
+        self.assertGreaterEqual(r["reused"], len(self.prompt) - 1, "the rewritten tail did not reuse the prompt")
+        self.assertLessEqual(r["reused"], len(follow) - 1)
+        o = self.gen(8, self.keys(), ids=self.other)
+        self.assertEqual(self.check(o, self.other, 8)["reused"], 0, "a prompt that shares nothing reused tokens")
+        y = self.gen(8, self.keys(), ids=follow)
+        self.check(y, follow, 8)
+        self.assertEqual(y["T"], x["T"], "the same prompt wrote other tokens after another reuse")
+        p = self.gen(16, self.keys())
+        self.check(p, self.prompt, 16)
+        self.assertEqual(p["T"], ref[:16], "the first prompt read again wrote other tokens")
+
+    def test_08_sampling(self):
+        """11.8 [D6] a seeded request writes the same tokens twice (another between); temperature=0 is greedy
+        whatever else the line says."""
+        ref = self.reference()
+        keys = self.keys("temperature=0.8 top_k=40 top_p=0.95 min_p=0.05 seed=7")
+        a = self.gen(16, keys)
+        self.check(a, self.prompt, 16)
+        self.check(self.gen(4, self.keys(), ids=self.other), self.other, 4)
+        b = self.gen(16, keys)
+        self.check(b, self.prompt, 16)
+        self.assertEqual(a["T"], b["T"], "the same seed wrote other tokens")
+        g = self.gen(16, self.keys("temperature=0 top_k=40 top_p=0.9 min_p=0.1 seed=3"))
+        self.check(g, self.prompt, 16)
+        self.assertEqual(g["T"], ref[:16], "temperature=0 with sampler keys is not greedy")
+
+    def test_09_unknown_keys(self):
+        """11.9 [D4] keys the engine does not know (later ones, other engines') are ignored."""
+        ref = self.reference()
+        got = self.gen(16, self.keys("zz_later=1 zz_list=1,2;3:4 spec=1 pcie_frac=0.5 read_chunks=2 marks=8,16 "
+                                     "tail=24 shared=4 cvec=1"))
+        self.check(got, self.prompt, 16)
+        self.assertEqual(got["T"], ref[:16], "unknown keys changed the greedy tokens")
+
+    def test_10_penalties(self):
+        """11.10 [D6] neutral penalties change nothing; a large presence penalty over the window keeps every token of
+        the prompt's end and the answer from coming again."""
+        ref = self.reference()
+        got = self.gen(16, self.keys("penalty_repeat=1 penalty_freq=0 penalty_present=0 penalty_last_n=64"))
+        self.check(got, self.prompt, 16)
+        self.assertEqual(got["T"], ref[:16], "neutral penalties changed the greedy tokens")
+        got = self.gen(16, self.keys("penalty_present=50 penalty_last_n=4096"))
+        self.check(got, self.prompt, 16)
+        self.assertEqual(len(set(got["T"])), len(got["T"]), f"a token came twice under the presence penalty: {got['T']}")
+        self.assertFalse(set(got["T"]) & set(self.prompt), "a prompt token came again under the presence penalty")
+        got = self.gen(16, self.keys("penalty_repeat=1.3 penalty_freq=0.5 penalty_last_n=4096"))
+        self.check(got, self.prompt, 16)               # (the server's widest window: its -1 goes as 4096)
+
+    def test_11_logit_bias(self):
+        """11.11 [D6] logit_bias: +100 forces a token every time, -100 bans the greedy first one."""
+        ref = self.reference()
+        x = next(w for w in self.v.words[5:] if w not in self.end and w != self.v.think_end and w != ref[0])
+        got = self.gen(8, self.keys(noend=False, bias={x: 100.0}))
+        self.check(got, self.prompt, 8)
+        self.assertEqual(got["T"], [x] * 8, f"logit_bias={x}:100 did not force {x}")
+        got = self.gen(8, self.keys(ban=(ref[0],)))
+        self.check(got, self.prompt, 8)
+        self.assertNotEqual(got["T"][0], ref[0], "logit_bias=<id>:-100 did not ban the greedy first token")
+
+    # ---------------------------------------------------------------- control lines (D9, D10)
+    def max_room(self, ids) -> int:
+        return min(4096, self.context - CTX_SLACK - len(ids))
+
+    def test_12_stop(self):
+        """11.12 [D9] STOP after the third token: cancel, soon."""
+        sent = []
+
+        def stop(n):
+            if n == 3 and not sent:
+                sent.append(1)
+                self.send("STOP")
+        n = self.max_room(self.prompt)
+        got = self.gen(n, self.keys(), on_token=stop)
+        r = self.check(got, self.prompt, n)
+        self.assertEqual(r["finish"], "cancel")
+        self.assertLess(r["generated"], 32)
+
+    def test_13_stop_in_the_same_write(self):
+        """11.13 [D9] GEN and STOP in one write (the prompt longer than one chunk): the STOP is that request's."""
+        long = self.v.run_of(max(16, min(600, (self.context - 64 - CTX_SLACK) // 2)), 3)
+        got = self.gen(64, self.keys(), ids=long, then=["STOP"])
+        r = self.check(got, long, 64)
+        self.assertEqual(r["finish"], "cancel", "a STOP right after its GEN was not applied to it")
+        self.assertLessEqual(r["generated"], 2)
+
+    def test_14_strays_ignored(self):
+        """11.14 [D9] STOP / PAUSE / PAUSE keep / WRAP / an empty line while idle: no reply, the next GEN as without."""
+        ref = self.reference()
+        for line in ("STOP", "PAUSE", "PAUSE keep", "WRAP", ""):
+            self.send(line)
+        self.assertEqual(self.quiet(0.5), [], "an answer to a control line sent between requests")
+        got = self.gen(16, self.keys())
+        r = self.check(got, self.prompt, 16)
+        self.assertEqual(r["finish"], "length", "a stray control line cut the next request")
+        self.assertEqual(got["T"], ref[:16])
+
+    def test_15_pause_and_follow_up(self):
+        """11.15 [D8, D9] PAUSE (and PAUSE keep) after 6 tokens: cancel; prompt + written goes on from len - 1 with
+        the tokens one answer writes."""
+        ref = self.reference()
+        for word in ("PAUSE", "PAUSE keep"):
+            sent = []
+
+            def pause(n):
+                if n == 6 and not sent:
+                    sent.append(1)
+                    self.send(word)
+            got = self.gen(REF_N, self.keys(), on_token=pause)
+            r = self.check(got, self.prompt, REF_N)
+            self.assertEqual(r["finish"], "cancel", word)
+            part = got["T"]
+            self.assertLess(len(part), REF_N - 4, f"{word}: the request ran on for {len(part)} tokens")
+            self.assertEqual(part, ref[:len(part)], f"{word}: the tokens before it are not the answer's")
+            follow = self.prompt + part
+            rest = self.gen(REF_N - len(part), self.keys(), ids=follow)
+            r = self.check(rest, follow, REF_N - len(part))
+            self.assertEqual(r["reused"], len(follow) - 1, f"{word}: the follow-up reused {r['reused']} of "
+                                                           f"{len(follow) - 1}")
+            self.assertEqual(part + rest["T"], ref, f"{word}: the follow-up wrote other tokens")
+
+    def test_16_think_budget(self):
+        """11.16 [D10] think_budget=4: think_end among the first 5 tokens, and the answer goes on."""
+        e = self.v.think_end
+        if e is None:
+            self.skipTest("the vocabulary has no </think>")
+        got = self.gen(16, self.keys(f"think_budget=4 think_end={e}"))
+        r = self.check(got, self.prompt, 16)
+        self.assertIn(e, got["T"][:5], f"think_budget=4 did not force {e}: {got['T']}")
+        self.assertEqual(r["finish"], "length", "the forced think_end ended the request")
+
+    def test_17_wrap(self):
+        """11.17 [D10, D9] WRAP after the second token: think_end among tokens 3-8, the answer runs on; without
+        think_end WRAP changes nothing."""
+        ref = self.reference()
+        e = self.v.think_end
+        if e is None:
+            self.skipTest("the vocabulary has no </think>")
+        if e in ref[:2]:
+            self.skipTest("the model writes </think> itself in its first two tokens")
+        sent = []
+
+        def wrap(n):
+            if n == 2 and not sent:
+                sent.append(1)
+                self.send("WRAP")
+        got = self.gen(24, self.keys(f"think_budget=100000 think_end={e}"), on_token=wrap)
+        r = self.check(got, self.prompt, 24)
+        self.assertIn(e, got["T"][2:8], f"WRAP did not close the thinking: {got['T']}")
+        self.assertEqual(r["finish"], "length", "WRAP ended the request")
+        sent.clear()
+        got = self.gen(16, self.keys(), on_token=wrap)
+        self.check(got, self.prompt, 16)
+        self.assertEqual(got["T"], ref[:16], "WRAP without think_end changed the tokens")
+
+    # ---------------------------------------------------------------- refusals (D11)
+    def test_18_bad_requests(self):
+        """11.18 [D11] bad ids and malformed lines: ERR, then DONE ... cancel at once; the engine answers on."""
+        ref = self.reference()
+        w = self.v.words[0]
+        cases = [(f"GEN 4 -1,{w}", 2, "id -1"), (f"GEN 4 {self.v.n_vocab},{w}", 2, "id = the vocabulary size"),
+                 (f"GEN 4 {w},x,{w}", None, "an id that is no number"), ("GEN 4", 0, "no ids"),
+                 (f"GEN x {w},{w}", None, "max_new no number"),
+                 (f"GEN 4 temperature=abc {w},{w}", None, "a known key's value that does not parse")]
+        for line, n, what in cases:
+            self.refused(self.gen(0, raw=line, allow_err=True), n, what)
+        got = self.gen(8, self.keys())
+        self.check(got, self.prompt, 8)
+        self.assertEqual(got["T"], ref[:8], "after the refusals the engine wrote other tokens")
+
+    def test_19_room(self):
+        """11.19 [D11] len(ids) + max_new + 8 > context: refused before reading; at the limit: accepted."""
+        w = self.v.words[0]
+        too_long = [w] * (self.context + 1)
+        got = self.gen(1, ids=too_long, allow_err=True)
+        self.refused(got, len(too_long), "a prompt longer than the context")
+        self.assertLess(got["done_t"] - got["sent_t"], 5.0, "the refusal took long: was the prompt read?")
+        self.refused(self.gen(self.context, allow_err=True), len(self.prompt), "max_new = context")
+        n = self.context - CTX_SLACK - len(self.prompt)
+        sent = []
+
+        def stop(k):
+            if k == 1 and not sent:
+                sent.append(1)
+                self.send("STOP")
+        got = self.gen(n, self.keys(), on_token=stop)
+        self.check(got, self.prompt, n)                 # (exactly at the limit: no ERR)
+
+    def test_20_geni_text_only(self):
+        """11.20 [D11] GENI on a text-only engine: ERR + DONE cancel."""
+        if self.info.get("vision") not in TEXT_ONLY_VISION:
+            self.skipTest(f"INFO vision={self.info.get('vision')}: an engine with a vision tower")
+        path = Path(self.tmp.name) / "pictures.sve"
+        n_tok, n_embd = 2, 8                           # (SVE1: int32 magic, n_tokens, nx, ny, n_embd; float32 rows)
+        path.write_bytes(struct.pack("<5i", 0x31455653, n_tok, 1, 1, n_embd) + bytes(4 * n_tok * n_embd))
+        line = f"GENI 4 {self.keys()} {path} {','.join(map(str, self.prompt))}".replace("  ", " ")
+        self.refused(self.gen(4, raw=line, allow_err=True), len(self.prompt), "GENI")
+
+    def test_21_commands(self):
+        """11.21 [D11] VLEND, VRECLAIM and an unknown command between requests: ERR alone; the engine answers on."""
+        ref = self.reference()
+        for cmd, never in (("VLEND", "VLENT"), ("VRECLAIM", "VRECLAIMED"), ("ZZTOP 1", None)):
+            self.send(cmd)
+            _, line = self.read(60)
+            self.assertTrue(line.startswith("ERR"), f"{cmd}: {line!r}")
+            if never:
+                self.assertNotIn(never, line)
+            self.assertEqual(self.quiet(0.3), [], f"{cmd}: more than one line in answer")
+        got = self.gen(8, self.keys())
+        self.check(got, self.prompt, 8)
+        self.assertEqual(got["T"], ref[:8])
+
+    # ---------------------------------------------------------------- the end (D12)
+    def test_90_quit_mid_request(self):
+        """11.22 [D12] QUIT during a request: its DONE ... cancel, then only NOTE lines, exit code 0 in time."""
+        sent = []
+
+        def quit_(n):
+            if n == 2 and not sent:
+                sent.append(1)
+                self.send("QUIT")
+        n = self.max_room(self.prompt)
+        got = self.gen(n, self.keys(), on_token=quit_)
+        r = self.check(got, self.prompt, n)
+        self.assertEqual(r["finish"], "cancel")
+        after = []
+        end = time.monotonic() + QUIT_S + 10
+        while time.monotonic() < end:
+            try:
+                item = self.lines.get(timeout=max(0.1, end - time.monotonic()))
+            except queue.Empty:
+                break
+            if item is None:
+                break
+            after.append(item[1])
+        self.assertFalse([x for x in after if not x.startswith("NOTE ")], f"stdout after QUIT: {after[:5]}")
+        try:
+            rc = self.proc.wait(timeout=max(1.0, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.fail(f"QUIT did not end the engine within {QUIT_S + 10:.0f} s")
+        self.assertEqual(rc, 0)
+
+    def test_99_end_of_input(self):
+        """11.22 [D12] a second start: the end of stdin during a request ends it (DONE cancel) and the engine
+        (exit code 0)."""
+        if os.environ.get("MAYA_TEST_Q4_EOF", "1") == "0":
+            self.skipTest("MAYA_TEST_Q4_EOF=0")
+        cls = type(self)
+        log_start = self.log_path.stat().st_size
+        cls.proc2, lines, cls.log2, _ = cls.start()
+        ready, before, _, _ = self.wait_ready(lines)
+        self.assertIsNotNone(ready, f"the second start: no READY; stdout {before[-5:]}")
+        self.assertTrue(self.log_path.stat().st_size > log_start, "the second start wrote no log")
+        n = self.max_room(self.prompt)
+        ids = ",".join(map(str, self.prompt))
+        cls.proc2.stdin.write(f"GEN {n} {self.keys()} {ids}\n")
+        cls.proc2.stdin.flush()
+        done, closed = None, False
+        end = time.monotonic() + LINE_S
+        while done is None and time.monotonic() < end:
+            try:
+                item = lines.get(timeout=max(0.1, end - time.monotonic()))
+            except queue.Empty:
+                break
+            if item is None:
+                break
+            line = item[1]
+            if line.startswith("T ") and not closed:
+                closed = True
+                cls.proc2.stdin.close()
+            elif line.startswith("DONE"):
+                done = line.split()[1:]
+        self.assertTrue(closed, "no token before the end of input")
+        self.assertIsNotNone(done, "no DONE after the end of input")
+        self.assertEqual(done[4], "cancel", done)
+        try:
+            rc = cls.proc2.wait(timeout=QUIT_S + 10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the end of stdin did not end the engine within {QUIT_S + 10:.0f} s")
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

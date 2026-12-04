@@ -4,15 +4,19 @@
 // reductions, local memory, work-group barriers and group algorithms, sycl::half and bfloat16 - each checked against
 // the same computation on the host.
 //   rowdot  : y = W x with FP16 rows and BF16 activations (GGUF bit layout), one work-group per row, with the
-//             sub-group width pinned to 16, to 32, and left to the compiler
+//             sub-group width pinned to each width the device offers of 16, 32 and 64 (the kernel must then run at
+//             that width), and left to the compiler
 //   router  : softmax over the experts, top-k, renormalise (sum clamped to >= 2^-14), one work-group per token
 //   convert : float -> bfloat16 / half on the device, bit-compared with host round-to-nearest-even
-// Exit status 0 when every check passes, 1 when one fails, 2 on a SYCL error. It runs on the device the runtime picks
-// (ONEAPI_DEVICE_SELECTOR=opencl:cpu or level_zero:gpu for DPC++, ACPP_VISIBILITY_MASK=omp or ocl for AdaptiveCpp).
+// INFO lines are not checks: whether FP32 denormals survive on the host and in a kernel (FTZ/DAZ), and what was
+// skipped. Exit status 0 when every check passes, 1 when one fails, 2 on a SYCL error. It runs on the device the
+// runtime picks (ONEAPI_DEVICE_SELECTOR=opencl:cpu or level_zero:gpu for DPC++, ACPP_VISIBILITY_MASK=omp or ocl for
+// AdaptiveCpp).
 //
 // tools/qwen4/sycl_toolchain.sh builds and runs it on the CPU. On a machine with an Intel GPU (see SYCL_TOOLCHAIN.md):
 //   Linux    icpx -fsycl -O2 -fno-fast-math -ffp-contract=off tools/qwen4/sycl_probe.cpp -o sycl_probe
-//   Windows  icx -fsycl /O2 /EHsc /fp:precise tools\qwen4\sycl_probe.cpp      (oneAPI command prompt)
+//   Windows  icx -fsycl /O2 /EHsc /fp:precise /Qfma- -Wno-overriding-option tools\qwen4\sycl_probe.cpp
+//            (in the oneAPI command prompt)
 // then run it with ONEAPI_DEVICE_SELECTOR=level_zero:gpu.
 
 #include <sycl/sycl.hpp>
@@ -22,15 +26,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
 
 #if defined(__ACPP__) || defined(__HIPSYCL__) || defined(__ADAPTIVECPP__)
 #    define Q4P_IMPL "AdaptiveCpp"
+#    define Q4P_PINS_SG 0
 #    define Q4P_REQD_SG(n)  // AdaptiveCpp 25.10 ignores the attribute (the host backend's sub-group is 1 wide)
 #else
 #    define Q4P_IMPL "DPC++"
+#    define Q4P_PINS_SG 1
 #    define Q4P_REQD_SG(n) [[sycl::reqd_sub_group_size(n)]]
 #endif
 
@@ -61,6 +68,7 @@ inline float sg_sum_butterfly(const sycl::sub_group & sg, float v) {
 template <int SG> class k_rowdot;
 class k_router;
 class k_convert;
+class k_denormal;
 
 constexpr int ROWDOT_WG = 128;
 
@@ -271,7 +279,8 @@ template <int SG> void test_rowdot(sycl::queue & q, std::mt19937 & rng) {
     } else {
         std::snprintf(name, sizeof name, "rowdot fp16*bf16, sub-group any");
     }
-    check(max_rel < 2e-6 && stat[0] == 0, name, buf);
+    // a pinned kernel must run at exactly its width
+    check(max_rel < 2e-6 && stat[0] == 0 && (SG == 0 || stat[1] == SG), name, buf);
     sycl::free(dw, q);
     sycl::free(dx, q);
     sycl::free(dy, q);
@@ -366,6 +375,22 @@ void test_convert(sycl::queue & q, std::mt19937 & rng) {
     sycl::free(db, q);
 }
 
+// Not a check: does FLT_MIN * 0.5 (a denormal) survive on the host and in a kernel? icpx's default -fp-model=fast
+// sets FTZ/DAZ for the whole process when main() is compiled with it, and makes kernels flush; GPUs may flush anyway.
+void report_denormals(sycl::queue & q) {
+    float * d = sycl::malloc_shared<float>(3, q);
+    d[0]      = std::numeric_limits<float>::min();
+    d[1]      = 0.5f;
+    d[2]      = -1.0f;
+    q.single_task<k_denormal>([=]() { d[2] = d[0] * d[1]; }).wait_and_throw();
+    volatile float a = std::numeric_limits<float>::min();
+    volatile float b = 0.5f;
+    const float    h = a * b;
+    std::printf("INFO %-34s host %s, kernel %s (FLT_MIN*0.5 = %g in the kernel)\n", "fp32 denormals",
+                h != 0.0f ? "kept" : "flushed", d[2] != 0.0f ? "kept" : "flushed", double(d[2]));
+    sycl::free(d, q);
+}
+
 }  // namespace
 
 int main() {
@@ -389,17 +414,26 @@ int main() {
 
         std::mt19937 rng(1234);
         const auto   sgs = d.get_info<sycl::info::device::sub_group_sizes>();
-        const bool   has16 = std::find(sgs.begin(), sgs.end(), size_t(16)) != sgs.end();
-        const bool   has32 = std::find(sgs.begin(), sgs.end(), size_t(32)) != sgs.end();
-        if (has16) {
+        const auto   has = [&](size_t w) { return std::find(sgs.begin(), sgs.end(), w) != sgs.end(); };
+#if Q4P_PINS_SG
+        // 16 and 32: Intel GPUs (and NVIDIA / RDNA wave32 widths); 64: AMD wave64 - the CPU device offers all three
+        if (has(16)) {
             test_rowdot<16>(q, rng);
         }
-        if (has32) {
+        if (has(32)) {
             test_rowdot<32>(q, rng);
         }
+        if (has(64)) {
+            test_rowdot<64>(q, rng);
+        }
+#else
+        (void) has;
+        std::printf("INFO %-34s %s\n", "pinned sub-group widths", "skipped: AdaptiveCpp ignores reqd_sub_group_size");
+#endif
         test_rowdot<0>(q, rng);
         test_router(q, rng);
         test_convert(q, rng);
+        report_denormals(q);
     } catch (const sycl::exception & e) {
         std::printf("FAIL sycl::exception: %s\n", e.what());
         return 2;

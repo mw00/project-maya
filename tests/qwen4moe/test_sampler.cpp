@@ -1,10 +1,12 @@
 // Project Maya - qwen4moe
 //
 // Tests for the token sampler (src/qwen4moe/q4_sampler.cpp): the generator against its reference streams, the
-// integer weights, greedy and its ties, each knob alone against a distribution worked out here, the chain's order,
-// the penalties' window, the logit bias, the log-probabilities, fixed seeds giving fixed token sequences (pinned with
-// an independent model of the chain, so a change of generator or arithmetic is caught), draws against the
-// distribution, no allocation per token, and the time per sample on a 252k vocabulary.
+// integer weights and the LP rows' exp, the defaults (the protocol's: greedy), greedy and its ties, each knob alone
+// against a distribution worked out here, the chain's order, the penalties' window, the logit bias, the
+// log-probabilities, fixed seeds giving fixed token sequences (pinned with an independent model of the chain, so a
+// change of generator or arithmetic is caught), the fast paths against the chain written plainly (exact weights and
+// the same draw), draws against the distribution, no allocation per token, and the time per sample on a 252k
+// vocabulary.
 //   test_sampler          runs everything (the speed lines are printed: "speed ... ms/sample")
 
 #include "q4_gguf.h"  // q4::error
@@ -16,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <new>
 #include <string>
@@ -166,6 +169,22 @@ void test_rng() {
     }
     r0.seed(0);
     CHECK(r0.next() == want0[0]);
+    // xoshiro256**'s published test vector: the raw state {1, 2, 3, 4}
+    const uint64_t want1234[10] = { 11520ull,
+                                    0ull,
+                                    1509978240ull,
+                                    1215971899390074240ull,
+                                    1216172134540287360ull,
+                                    607988272756665600ull,
+                                    16172922978634559625ull,
+                                    8476171486693032832ull,
+                                    10595114339597558777ull,
+                                    2904607092377533576ull };
+    q4::rng256     raw;
+    raw.set_state(1, 2, 3, 4);
+    for (uint64_t w : want1234) {
+        CHECK(raw.next() == w);
+    }
     q4::rng256 a(5), b(5);
     bool in_range = true, from_bits = true;
     for (int k = 0; k < 1000; ++k) {
@@ -216,6 +235,44 @@ void test_weights() {
     CHECK(worst_abs <= 2.5);
     CHECK(monotone);
     std::printf("weights: max rel err %.2e (y < 10), max abs err %.2f units (y >= 10)\n", worst_rel, worst_abs);
+
+    // the LP rows' exp: 0 for -inf, NaN and from -87 down; 1 from 0 up (+inf: a +inf logit less FLT_MAX); within
+    // float rounding of exp between
+    using q4::sampling_detail::exp_neg;
+    CHECK(exp_neg(0.0f) == 1.0f);
+    CHECK(exp_neg(-0.0f) == 1.0f);
+    CHECK(exp_neg(2.5f) == 1.0f);
+    CHECK(exp_neg(kInf) == 1.0f);
+    CHECK(exp_neg(-kInf) == 0.0f);
+    CHECK(exp_neg(kNaN) == 0.0f);
+    CHECK(exp_neg(-kNaN) == 0.0f);
+    CHECK(exp_neg(-87.0f) == 0.0f);
+    CHECK(exp_neg(-1000.0f) == 0.0f);
+    CHECK(exp_neg(-FLT_MAX) == 0.0f);
+    CHECK(exp_neg(-86.99f) > 1.6e-38f && exp_neg(-86.99f) < 1.7e-38f);  // still a normal float
+    double worst_exp = 0.0;
+    for (int k = 0; k < 869990; ++k) {  // x from 0 down to just above -87
+        const float  x  = -(float) k * 1e-4f - (float) (k % 13) * 1e-6f;
+        const double ex = std::exp((double) x);
+        worst_exp       = std::max(worst_exp, std::fabs((double) exp_neg(x) - ex) / ex);
+    }
+    CHECK(worst_exp < 1e-6);
+    std::printf("LP exp: max rel err %.2e (-87 < x <= 0)\n", worst_exp);
+}
+
+// The defaults are a GEN line without sampler keys: greedy, nothing else.
+void test_defaults() {
+    const q4::sampling_params d;
+    CHECK(d.temperature <= 0.0f);
+    CHECK(d.top_k <= 0 && d.top_p >= 1.0f && d.min_p <= 0.0f);
+    CHECK(d.repeat_penalty == 1.0f && d.frequency_penalty == 0.0f && d.presence_penalty == 0.0f);
+    CHECK(d.penalty_last_n == 64 && d.logit_bias.empty() && d.logprobs == 0);
+    q4::sampler              s(4);  // a new sampler is greedy until a reset says otherwise
+    const std::vector<float> l = { 0.0f, 2.0f, 1.0f, 2.0f };
+    CHECK(s.greedy());
+    CHECK(s.sample(l.data()) == 1);
+    s.reset(d, 99);
+    CHECK(s.greedy() && s.sample(l.data()) == 1 && s.draws() == 0);
 }
 
 void test_greedy() {
@@ -638,6 +695,235 @@ void test_seed() {
     q4::sampler b3 = b;
     CHECK(run(b3, la, 14) == ids_t(want_b.begin() + 10, want_b.end()));
     CHECK(run(b, la, 14) == ids_t(want_b.begin() + 10, want_b.end()));
+
+    // a request that goes on from one whose first 10 tokens were sampled: reset, the history, advance(10)
+    q4::sampler a2(32);
+    a2.reset(at_temp(0.9f), 1234);
+    a2.advance(10);
+    CHECK(a2.draws() == 10);
+    CHECK(run(a2, la, 14) == ids_t(want_a.begin() + 10, want_a.end()));
+    q4::sampler b4(32);
+    b4.reset(pb, 42);
+    b4.accept(want_b.data(), 10);
+    b4.advance(10);
+    CHECK(run(b4, la, 14) == ids_t(want_b.begin() + 10, want_b.end()));
+    a2.reset(at_temp(0.0f), 1234);  // greedy: nothing to skip
+    a2.advance(5);
+    CHECK(a2.draws() == 0);
+}
+
+// The chain written plainly - a full sort, then the walks q4_sampler.h describes - with the sampler's own integer
+// weights. The fast paths (top_k's heap and its selection, top_p's histogram, min_p's early cut, the weights at
+// temperature 1 kept for the draw) must keep exactly the same tokens with exactly the same weights, and the draw
+// must pick the same token from the same 64-bit number.
+struct ref_out {
+    std::vector<std::pair<int32_t, uint64_t>> w;  // (id, weight at the temperature), id order; greedy: one, weight 1
+    uint64_t                                  total = 0;
+};
+
+ref_out reference(const std::vector<float> & logits, const q4::sampling_params & p, const ids_t & hist) {
+    using q4::sampling_detail::pow2_neg_q40;
+    const size_t       V = logits.size();
+    std::vector<float> w(logits);
+    for (const auto & b : p.logit_bias) {
+        w[(size_t) b.first] += b.second;
+    }
+    if (p.penalty_last_n != 0 &&
+        (p.repeat_penalty != 1.0f || p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f)) {
+        ids_t valid;
+        for (int32_t id : hist) {
+            if (id >= 0 && (size_t) id < V) {
+                valid.push_back(id);
+            }
+        }
+        const size_t from =
+            p.penalty_last_n > 0 && valid.size() > (size_t) p.penalty_last_n ? valid.size() - (size_t) p.penalty_last_n : 0;
+        std::vector<int> cnt(V, 0);
+        for (size_t j = from; j < valid.size(); ++j) {
+            ++cnt[(size_t) valid[j]];
+        }
+        for (size_t i = 0; i < V; ++i) {
+            if (cnt[i] > 0) {
+                double v = w[i];
+                if (p.repeat_penalty != 1.0f) {
+                    v = v <= 0.0 ? v * (double) p.repeat_penalty : v / (double) p.repeat_penalty;
+                }
+                v -= (double) cnt[i] * (double) p.frequency_penalty + (double) p.presence_penalty;
+                w[i] = (float) v;
+            }
+        }
+    }
+    struct cnd {
+        float   l;
+        int32_t id;
+    };
+    std::vector<cnd> c;
+    for (size_t i = 0; i < V; ++i) {
+        const float v = std::min(w[i], FLT_MAX);
+        if (v > -kInf) {
+            c.push_back({ v, (int32_t) i });
+        }
+    }
+    ref_out out;
+    if (c.empty()) {
+        return out;
+    }
+    std::sort(c.begin(), c.end(), [](const cnd & a, const cnd & b) { return a.l > b.l || (a.l == b.l && a.id < b.id); });
+    if (!(p.temperature > 0.0f)) {
+        out.w.emplace_back(c[0].id, 1);
+        out.total = 1;
+        return out;
+    }
+    if (p.top_k > 0 && (size_t) p.top_k < c.size()) {
+        c.resize((size_t) p.top_k);
+    }
+    const float  lmax = c[0].l;
+    const double s1   = 1.4426950408889634;
+    auto         w1   = [&](float l) { return pow2_neg_q40(((double) lmax - (double) l) * s1); };
+    if (p.top_p < 1.0f) {
+        uint64_t total = 0;
+        for (const cnd & x : c) {
+            total += w1(x.l);
+        }
+        const double target = (double) p.top_p * (double) total;
+        size_t       keep   = 1;
+        if (target > 0.0) {
+            uint64_t run = 0;
+            keep         = c.size();
+            for (size_t j = 0; j < c.size(); ++j) {
+                run += w1(c[j].l);
+                if ((double) run >= target) {
+                    keep = j + 1;
+                    break;
+                }
+            }
+        }
+        c.resize(keep);
+    }
+    if (p.min_p > 0.0f) {
+        const double     floor_w = (double) p.min_p * 1099511627776.0;
+        std::vector<cnd> kept;
+        for (const cnd & x : c) {
+            if ((double) w1(x.l) >= floor_w) {
+                kept.push_back(x);
+            }
+        }
+        if (kept.empty()) {
+            kept.push_back(c[0]);
+        }
+        c = kept;
+    }
+    std::sort(c.begin(), c.end(), [](const cnd & a, const cnd & b) { return a.id < b.id; });
+    const double sT = s1 / (double) p.temperature;
+    for (const cnd & x : c) {
+        const uint64_t wt = pow2_neg_q40(((double) lmax - (double) x.l) * sT);
+        if (wt > 0) {
+            out.w.emplace_back(x.id, wt);
+            out.total += wt;
+        }
+    }
+    return out;
+}
+
+void test_reference() {
+    q4::rng256 g(20261203);
+    auto       pick_of = [&](std::initializer_list<double> xs) {
+        const size_t j = (size_t) (g.next() % xs.size());
+        return *(xs.begin() + j);
+    };
+    int    cases = 0, mismatches = 0, draws_checked = 0;
+    dist_t d;
+    for (int it = 0; it < 1500; ++it) {
+        const int32_t V = (int32_t) pick_of({ 1, 2, 3, 7, 50, 300, 1100, 3000 });
+        // the row: continuous, or on a coarse grid (many ties), with a spread from flat to very wide
+        const int    shape  = (int) (g.next() % 4);
+        const double spread = pick_of({ 0.01, 0.5, 2.5, 8.0, 40.0 });
+        std::vector<float> l((size_t) V);
+        for (auto & x : l) {
+            const double u = g.uniform() * 2.0 - 1.0;
+            x              = (float) (u * spread);
+            if (shape == 1) {
+                x = std::round(x * 4.0f) / 4.0f;
+            } else if (shape == 2) {
+                x = (float) (int) (g.next() % 5) - 2.0f;
+            }
+        }
+        if (shape == 3 && V > 2) {  // a few non-finite logits
+            l[(size_t) (g.next() % (uint64_t) V)] = -kInf;
+            l[(size_t) (g.next() % (uint64_t) V)] = kNaN;
+            if (g.next() % 4 == 0) {
+                l[(size_t) (g.next() % (uint64_t) V)] = kInf;
+            }
+        }
+        q4::sampling_params p;
+        p.temperature = (float) pick_of({ 0.0, 0.05, 0.5, 0.7, 1.0, 1.0, 1.3, 3.0, 1e30 });
+        p.top_k       = (int32_t) pick_of({ 0, 0, 1, 2, 5, 40, 64, 1023, 1024, 1025, 2000, 2999, 3000, 5000 });
+        p.top_p       = (float) pick_of({ 1.0, 1.0, 0.0, 0.05, 0.5, 0.9, 0.95, 0.999 });
+        p.min_p       = (float) pick_of({ 0.0, 0.0, 0.01, 0.05, 0.2, 1.0, 1.5 });
+        if (g.next() % 3 == 0) {
+            p.repeat_penalty    = (float) pick_of({ 1.0, 1.1, 1.5, 0.8 });
+            p.frequency_penalty = (float) pick_of({ 0.0, 0.1, -0.2, 1.0 });
+            p.presence_penalty  = (float) pick_of({ 0.0, 0.3, -0.5 });
+            p.penalty_last_n    = (int32_t) pick_of({ -1, 0, 1, 4, 64 });
+        }
+        if (g.next() % 3 == 0) {
+            const int nb = 1 + (int) (g.next() % 4);
+            for (int j = 0; j < nb; ++j) {
+                p.logit_bias.emplace_back((int32_t) (g.next() % (uint64_t) V),
+                                          (float) pick_of({ -kInf, -100.0, -1.5, 0.25, 3.0, 100.0 }));
+            }
+        }
+        ids_t hist;
+        for (int j = (int) (g.next() % 40); j > 0; --j) {
+            hist.push_back((int32_t) (g.next() % (uint64_t) (V + 2)) - 1);  // -1 and V: skipped
+        }
+        const uint64_t seed = g.next();
+
+        q4::sampler s(V);
+        s.reset(p, seed);
+        s.accept(hist.data(), hist.size());
+        const ref_out r = reference(l, p, hist);
+        s.distribution(l.data(), d);
+        bool ok = d.size() == r.w.size();
+        for (size_t j = 0; ok && j < d.size(); ++j) {
+            ok = d[j].first == r.w[j].first && d[j].second == (double) r.w[j].second / (double) r.total;
+        }
+        // the draw: the first token whose running weight passes floor(x * W / 2^64), x the generator's first output
+        int32_t want = -1;
+        if (!r.w.empty()) {
+            if (s.greedy()) {
+                want = r.w[0].first;
+            } else {
+                q4::rng256     rr(seed);
+                const uint64_t target = q4::sampling_detail::mulhi64(rr.next(), r.total);
+                uint64_t       run    = 0;
+                for (const auto & x : r.w) {
+                    run += x.second;
+                    if (run > target) {
+                        want = x.first;
+                        break;
+                    }
+                }
+            }
+        }
+        const int32_t got = s.sample(l.data());
+        ok                = ok && got == want && s.draws() == (s.greedy() || r.w.empty() ? 0u : 1u);
+        draws_checked += want >= 0 && !s.greedy() ? 1 : 0;
+        ++cases;
+        if (!ok) {
+            if (++mismatches <= 5) {
+                std::fprintf(stderr,
+                             "  reference mismatch: V %d T %g top_k %d top_p %g min_p %g rp %g fq %g pr %g last_n %d "
+                             "biases %zu: %zu vs %zu tokens, drew %d want %d\n",
+                             V, (double) p.temperature, p.top_k, (double) p.top_p, (double) p.min_p,
+                             (double) p.repeat_penalty, (double) p.frequency_penalty, (double) p.presence_penalty,
+                             p.penalty_last_n, p.logit_bias.size(), d.size(), r.w.size(), got, want);
+            }
+        }
+    }
+    CHECK(mismatches == 0);
+    std::printf("reference: %d random rows and settings, %d mismatches (%d draws checked)\n", cases, mismatches,
+                draws_checked);
 }
 
 void test_logprobs() {
@@ -728,6 +1014,57 @@ void test_logprobs() {
     s4.reset(p4, 1);
     CHECK(s4.sample(none.data(), &lp) == -1);
     CHECK(lp.id == -1 && lp.logprob == -kInf && lp.top.empty() && s4.draws() == 0);
+
+    // a row of several blocks with a short last one, a wide spread and some -inf / NaN / +inf: every listed number
+    // against the log-softmax in double, and the probabilities summing to 1
+    for (int variant = 0; variant < 3; ++variant) {
+        const int32_t      W = 1000 + 37 * variant;
+        std::vector<float> m((size_t) W);
+        q4::rng256         g(400 + (uint64_t) variant);
+        for (auto & x : m) {
+            x = (float) ((g.uniform() * 2.0 - 1.0) * (variant == 0 ? 3.0 : 30.0));
+        }
+        m[7]   = -kInf;
+        m[500] = kNaN;
+        if (variant == 2) {
+            m[123] = kInf;  // FLT_MAX: the others have no chance at all
+        }
+        auto value = [&](int32_t id) { return std::min((double) m[(size_t) id], (double) FLT_MAX); };  // NaN stays
+        double mm = -std::numeric_limits<double>::infinity(), zz = 0.0;
+        for (int32_t i = 0; i < W; ++i) {
+            if (value(i) > mm) {
+                mm = value(i);
+            }
+        }
+        for (int32_t i = 0; i < W; ++i) {
+            if (value(i) > -std::numeric_limits<double>::infinity()) {
+                zz += std::exp(value(i) - mm);
+            }
+        }
+        const double        lz = mm + std::log(zz);
+        q4::sampler         sw(W);
+        q4::sampling_params pw = at_temp(1.0f);
+        pw.logprobs            = W;
+        sw.reset(pw, 1);
+        q4::logprob_out lw;
+        sw.sample(m.data(), &lw);
+        // the error against double, relative beyond 1 (a token with no chance beside a +inf one reads -3.4e38)
+        auto   err   = [&](int32_t id, float got) { return std::fabs((double) got - (value(id) - lz)) /
+                                                     std::max(1.0, std::fabs(value(id) - lz)); };
+        double worst = err(lw.id, lw.logprob), total = 0.0;
+        for (const auto & x : lw.top) {
+            worst = std::max(worst, err(x.first, x.second));
+            total += std::exp((double) x.second);
+        }
+        CHECK(lw.top.size() == (size_t) W - 2);  // the -inf and the NaN are not listed
+        CHECK(worst < 4e-6);
+        CHECK(std::fabs(total - 1.0) < 1e-5);
+        if (variant == 2) {
+            CHECK(lw.id == 123 && lw.top[0].first == 123 && lw.top[0].second == 0.0f && lw.logprob == 0.0f);
+        }
+        std::printf("logprobs: %d tokens, max err %.2e against double, probabilities sum to 1 %+.1e\n", W, worst,
+                    total - 1.0);
+    }
 }
 
 // Draws against distribution(): frequencies within 6 standard deviations, and nothing outside it.
@@ -876,6 +1213,8 @@ void test_speed() {
     std::vector<cfg> cfgs;
     q4::sampling_params p = at_temp(0.0f);
     cfgs.push_back({ "greedy", p });
+    p.logprobs = 20;
+    cfgs.push_back({ "greedy + logprobs 20", p });
     p       = at_temp(0.8f);
     p.top_k = 40;
     p.top_p = 0.95f;
@@ -930,6 +1269,7 @@ void test_speed() {
 int main() {
     test_rng();
     test_weights();
+    test_defaults();
     test_greedy();
     test_temperature();
     test_top_k();
@@ -939,6 +1279,7 @@ int main() {
     test_logit_bias();
     test_chain_order();
     test_seed();
+    test_reference();
     test_logprobs();
     test_statistics();
     test_edges();

@@ -17,19 +17,21 @@
 #   acpp/        AdaptiveCpp 25.10.0 (acpp), a second SYCL implementation; its generic (SSCP) target runs on the CPU
 #                through OpenMP or through the OpenCL CPU runtime
 #   sycl_env.sh  `source PREFIX/sycl_env.sh`
-#   selftest/    tools/qwen4/sycl_probe.cpp built five ways and run on the CPU (repeated on every run)
-# About 6 GB on disk after a 1.1 GB download (micromamba/ keeps the 1.5 GB package cache). The names do not clash with
-# tools/qwen4/gpu_toolchains.sh, so both can share one prefix.
+#   selftest/    tools/qwen4/sycl_probe.cpp built four ways and run five ways on the CPU (repeated on every run)
+# Download about 1.1 GB; on disk about 6.1 GB: dpcpp 3.6, acpp 1.0, neo 0.3, and 1.1 GB of downloaded archives in
+# micromamba/pkgs (Q4_SYCL_CLEAN=1 removes those). dpcpp alone (Q4_SYCL_PARTS=dpcpp) compiles SPIR-V and runs it on
+# the CPU: 0.8 GB download. The names do not clash with tools/qwen4/gpu_toolchains.sh, so both can share one prefix.
 #
 # Environment:
 #   Q4_SYCL_PARTS=dpcpp,neo,acpp   install only these parts (comma list; default all three)
 #   Q4_SYCL_SELFTEST=0             skip the self-test
+#   Q4_SYCL_CLEAN=1                delete the downloaded package archives afterwards (an update downloads again)
 #   Q4_CONDA_CHANNEL=URL           a conda-forge mirror (default https://conda.anaconda.org/conda-forge)
 #   Q4_CA_BUNDLE=FILE              CA bundle for a TLS-intercepting proxy (else SSL_CERT_FILE / REQUESTS_CA_BUNDLE)
 #
-# Idempotent: a part is skipped when its stamp (PREFIX/<part>/.q4-ok) records the same packages and prefix and its
-# tool still runs. Delete the stamp, or the part's directory, to install it again. The conda environments are not
-# relocatable: after moving the prefix, delete it and install again.
+# Idempotent: a part is skipped when its stamp (PREFIX/<part>/.q4-ok) records the same packages and the same prefix
+# (as a hash) and its tool still runs. Delete the stamp, or the part's directory, to install it again. The conda
+# environments are not relocatable: after moving the prefix, delete it and install again.
 #
 # Licences (conda-forge metadata): the Intel compiler and runtimes are under the Intel End User License Agreement for
 # Developer Tools; the compute runtime (ocloc) MIT; AdaptiveCpp BSD-2-Clause; micromamba BSD-3-Clause.
@@ -53,9 +55,14 @@ P=$(cd "$1" && pwd -P)
 PARTS=${Q4_SYCL_PARTS:-dpcpp,neo,acpp}
 CHANNEL=${Q4_CONDA_CHANNEL:-https://conda.anaconda.org/conda-forge}
 want() { case ",$PARTS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+for part in ${PARTS//,/ }; do
+    case $part in dpcpp | neo | acpp) ;; *) die "Q4_SYCL_PARTS: unknown part '$part' (dpcpp, neo, acpp)" ;; esac
+done
 if want acpp && ! command -v python3 >/dev/null 2>&1; then
     die "'python3' is needed by acpp (or leave acpp out of Q4_SYCL_PARTS)"
 fi
+# the stamps record the prefix as a hash, so that moving the prefix invalidates them
+PREFIX_ID=$(printf '%s' "$P" | sha256sum | cut -c1-16)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/q4sycl.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -115,7 +122,7 @@ install_micromamba() {
 install_env() {  # install_env PART SPECS: a conda environment PREFIX/PART holding exactly these pins
     local part=$1 specs stamp="$P/$1/.q4-ok" stamp_want
     specs=$(echo "$2" | tr '\n' ' ' | sed 's/ *$//')
-    stamp_want="$specs prefix=$P"
+    stamp_want="$specs prefix-id=$PREFIX_ID"
     if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_want" ] && part_runs "$part"; then
         say "$part: up to date"
         return
@@ -175,7 +182,7 @@ ST_LINES=()
 st_run() {  # st_run LABEL LOG CMD...: run a probe binary, record its verdict
     local label=$1 log=$2
     shift 2
-    local rc=0 pass
+    local rc=0 pass line
     "$@" >"$log" 2>&1 || rc=$?
     pass=$(grep -c '^PASS' "$log" || true)
     if [ $rc -eq 0 ] && grep -q '^OK: 0 check' "$log"; then
@@ -184,6 +191,9 @@ st_run() {  # st_run LABEL LOG CMD...: run a probe binary, record its verdict
         ST_LINES+=("FAIL  $label: exit $rc, see $log")
         ST_FAIL=1
     fi
+    while IFS= read -r line; do
+        ST_LINES+=("      $line")
+    done < <(grep '^INFO' "$log" | sed 's/^INFO */info: /; s/  */ /g')
 }
 
 st_build() {  # st_build LABEL LOG CMD...: compile, record a failure
@@ -266,12 +276,13 @@ selftest() {
     if [ -n "${Q4_ACPP:-}" ]; then
         say "self-test: $("$Q4_ACPP" --acpp-version 2>/dev/null | sed -n 's/^ *AdaptiveCpp version: /AdaptiveCpp /p')"
         if st_build "acpp --acpp-targets=generic" build_acpp.log \
-            "$Q4_ACPP" --acpp-targets=generic -O2 sycl_probe.cpp -o probe_acpp; then
+            "$Q4_ACPP" --acpp-targets=generic -O2 -Wall -Wextra sycl_probe.cpp -o probe_acpp; then
+            # ACPP_DEBUG_LEVEL=1: errors only (without it, every run warns that the HIP backend has no ROCm here)
             st_run "acpp generic on the OpenMP host device" run_acpp_omp.log \
-                env ACPP_VISIBILITY_MASK=omp ./probe_acpp
+                env ACPP_DEBUG_LEVEL=1 ACPP_VISIBILITY_MASK=omp ./probe_acpp
             if [ -n "${Q4_SYCL_HOME:-}" ]; then
                 st_run "acpp generic on the OpenCL CPU runtime (SPIR-V)" run_acpp_ocl.log \
-                    env ACPP_VISIBILITY_MASK=ocl ./probe_acpp
+                    env ACPP_DEBUG_LEVEL=1 ACPP_VISIBILITY_MASK=ocl ./probe_acpp
             fi
         fi
     fi
@@ -288,19 +299,27 @@ want dpcpp && install_env dpcpp "$DPCPP_SPECS"
 want neo && install_env neo "$NEO_SPECS"
 want acpp && install_env acpp "$ACPP_SPECS"
 write_env
+if [ "${Q4_SYCL_CLEAN:-0}" = 1 ] && [ -x "$P/micromamba/bin/micromamba" ]; then
+    say "deleting the downloaded package archives (micromamba clean)"
+    mm clean -a -y -q >/dev/null
+fi
 
 if [ "${Q4_SYCL_SELFTEST:-1}" != 0 ]; then
     selftest
     [ $ST_FAIL -eq 0 ] || die "self-test failed"
 fi
 
-cat <<EOF
-
-SYCL toolchain in $P
-  source $P/sycl_env.sh
-  icpx -fsycl -fno-fast-math -ffp-contract=off k.cpp                       SPIR-V, JIT-compiled by the driver
-  icpx -fsycl -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10 ... + Arc B / Arc A binaries (ocloc)
-  ONEAPI_DEVICE_SELECTOR=opencl:cpu ./a.out                                run SYCL kernels on this CPU
-  \$Q4_ACPP --acpp-targets=generic k.cpp; ACPP_VISIBILITY_MASK=omp ./a.out  AdaptiveCpp, CPU via OpenMP
-See tools/qwen4/SYCL_TOOLCHAIN.md. Remove it: rm -rf $P
-EOF
+echo
+echo "SYCL toolchain in $P"
+echo "  source $P/sycl_env.sh"
+if [ -x "$P/dpcpp/bin/icpx" ]; then
+    echo "  icpx -fsycl -fno-fast-math -ffp-contract=off k.cpp                       SPIR-V, JIT-compiled by the driver"
+    echo "  ONEAPI_DEVICE_SELECTOR=opencl:cpu ./a.out                                run SYCL kernels on this CPU"
+    if [ -x "$P/neo/bin/ocloc" ]; then
+        echo "  icpx -fsycl -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10 ... + Arc B / Arc A binaries"
+    fi
+fi
+if [ -x "$P/acpp/bin/acpp" ]; then
+    echo "  \$Q4_ACPP --acpp-targets=generic k.cpp; ACPP_VISIBILITY_MASK=omp ./a.out  AdaptiveCpp, CPU via OpenMP"
+fi
+echo "See tools/qwen4/SYCL_TOOLCHAIN.md. Remove it: rm -rf $P"

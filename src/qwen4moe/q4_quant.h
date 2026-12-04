@@ -1,6 +1,7 @@
 // Project Maya - qwen4moe
 //
 // Weight formats on the CPU: conversion between the GGUF block formats and FP32.
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - ggml/src/ggml-quants.c and ggml/src/ggml-impl.h.
 // The block layouts and the IQ lattice tables come from third_party/ggml/ggml-common.h (MIT, the format's
 // definition); the conversion code is written for this engine.
 

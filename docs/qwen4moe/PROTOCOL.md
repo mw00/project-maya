@@ -42,11 +42,16 @@ checklist `serve/test_qwen4moe_contract.py` follows.
 - `args` is `engine_args(cfg)` (server.py:2594-2618): the config's `"args"` list, plus `--layer-split auto` (or the
   config's `"layer_split"`) when the config names more than one GPU and its family is not `ik2` or `ling`
   (server.py:2599-2600), with `--parallel N` lowered to `MAYA_PAR_MAX` when that is set (server.py:2601-2617).
-  maya.py starts engines the same way for --bench / --report (maya.py:6503, 8066, 8179, 12207).
+  maya.py starts engines the same way for --bench / --report (maya.py:6503, 8066, 8179, 12207). Until
+  tools/maya_quants.py's `family_of` knows qwen4moe, a `maya-qwen4moe` config is family `glm` there (an exe it does
+  not know: tools/maya_quants.py:368-388), so with two GPUs the engine gets `--layer-split auto` and MUST accept it.
+- Flags: a flag given twice (or under two of its names) takes the last value; every value is the next argument
+  (`--max-context 8192`, not `--max-context=8192`, as every config and test writes them).
 - Setup writes the config's args with `--serve` first (Ling: maya.py:13203), so **the engine sees `--serve` twice**
   and MUST accept a repeated `--serve`.
 - A context change from the dashboard rewrites `--max-context N` (appended when absent; `--ctx` is rewritten only for
-  an exe whose name starts with `maya-ling`) and starts the engine again (server.py:1262-1272, 3512-3516). That
+  an exe whose name starts with `maya-ling`, so a qwen4moe config holding `--ctx` gets `--max-context N` appended after
+  it: the later flag MUST win) and starts the engine again (server.py:1262-1272, 3512-3516). That
   restart SIGKILLs the running engine without QUIT: the `stop()` the reload calls (server.py:3514) is the STOP one
   at server.py:2106 (the QUIT one at server.py:1274 is shadowed by it), then `restart()` kills (server.py:1438-1445).
   Files the engine writes (calibration, kept conversations) MUST be written under a temporary name and renamed.
@@ -55,8 +60,10 @@ checklist `serve/test_qwen4moe_contract.py` follows.
 ### 1.2 Environment
 
 - `child_env(cfg)` (server.py:2706-2773): the GPUs by `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) or
-  `HIP_VISIBLE_DEVICES`, the config's `"env"` entries (exported under both their current and older names), and the
-  config's `"lib_dirs"` put in front of `PATH` / `LD_LIBRARY_PATH`.
+  `HIP_VISIBLE_DEVICES` (`"backend": "hip"`), none for `"backend"` `metal` or `intel` (server.py:2710-2714; a SYCL
+  build of qwen4moe SHOULD then take its devices from `--gpus`, later), the config's `"env"` entries (exported under
+  both their current and older names), and the config's `"lib_dirs"` put in front of `PATH` / `LD_LIBRARY_PATH`. The
+  CPU path needs none of them.
 - `MAYA_RESERVE_RESTARTED=1` is set on the one restart that follows an `INFO reserve_short=` (server.py:1224-1234).
 - The engine MUST NOT need any variable to be set. Its own knobs SHOULD be `MAYA_Q4_*` and be named on a start line
   in its log (as maya-ling's `ling env:` line, serve/test_ling_contract.py:147).
@@ -81,6 +88,9 @@ The server reads stdout line by line until READY (server.py:1198-1217):
 - `READY` ends the start (server.py:1211-1217). Any other line is ignored.
 - INFO lines after READY are NOT read (the stdout pump passes them to the request reader, which ignores them):
   every INFO key MUST come before READY.
+- `info["version"]` is the server's: the `version` of a `BUILD.json` beside the exe, replaced by INFO `engine=` when
+  the engine sends it (server.py:1194-1197, 1237-1238). After a restart the new start's keys are laid over the old
+  ones (server.py:1466, 1470): a key a start no longer sends keeps its old value.
 
 ### 1.4 READY
 
@@ -130,19 +140,21 @@ The server keeps every INFO key: `engine.info` goes whole into `/metrics`' `engi
 so the dashboard reads them too. In that object the server's own `model`, `model_label`, `max_context` and `images`
 come first and an INFO key of the same name REPLACES them, while `maya_version`, `trained_context`, `dspark` and
 `speculation` are set after INFO and replace an engine's (server.py:4109-4115): the engine MUST NOT send those eight
-names. "Day one" says what qwen4moe sends from Step 5 (values for the CPU path).
+names, nor `version` (the server's, 1.3). "Day one" says what qwen4moe sends from Step 5 (values for the CPU path).
+Every reader below that branches on `engine_kind` knows only the existing engines; what an unknown kind such as
+`qwen4moe` gets is said in the row (the entries to add are Step 7 work, listed in this step's issues).
 
 | Key | Read by | Type | Meaning | qwen4moe |
 |---|---|---|---|---|
-| `engine` | server.py:1237-1238 (the version, over BUILD.json: 1194-1197); `/v1/status` (server.py:4262); serve/web/settings.js:548 | str | the engine's own version | **day one**: `engine=<version>` |
-| `engine_kind` | serve/web/monitor.js:261-265 (tier set; unknown kinds get GLM's), 270-272; settings.js:522-541 (KV text), 49-50 (names); speculation_modes (server.py:3040); tools/maya_bench.py:556 | str | the engine family | **day one**: `qwen4moe` |
+| `engine` | server.py:1237-1238: becomes `info["version"]` (over BUILD.json's, 1194-1197), which `/v1/status` (server.py:4262) and serve/web/settings.js:548 show | str | the engine's own version (not all digits: a digits-only value is read as an int) | **day one**: `engine=<version>` |
+| `engine_kind` | context_limits (server.py:3472-3475) -> serve/models.py:312-317: `CONTEXT_TESTED[engine_kind]`, past which the dashboard marks a context untested (serve/models.py:55; an unknown kind gets CONTEXT_TESTED_DEFAULT 262,144, serve/models.py:56); serve/web/monitor.js:261-265 (tier set; an unknown kind gets GLM's), 270-272; settings.js:96, 550 (the engine's name from ENGINES, settings.js:49-50, else the kind itself), 522-541 (KV text); serve/web/server.js:107-118; speculation_modes (server.py:3040); tools/maya_bench.py:556 | str | the engine family | **day one**: `qwen4moe` |
 | `arch` | serve/test_engine_contract.py:51; serve/test_ling_contract.py:36 | str | the GGUF's `general.architecture` | **day one** |
 | `context` | test_engine_contract.py:49; test_ling_contract.py:34 | int | = READY's context | **day one** |
-| `kv` | settings.js:522-541 | str | KV cache format | **day one**: `f16` or `q8` |
+| `kv` | settings.js:522-541 (an unknown kind: the generic map, which has no `f16` / `q8`, so the page shows "f16, all in VRAM" until a qwen4moe entry is added) | str | KV cache format | **day one**: `f16` or `q8` |
 | `experts` | settings.js:555-560; monitor.js:294; tools/calibrate_glm.py:211 (`reads_disk`) | int | routed experts over all MoE layers (layers x experts a layer) | **day one** |
 | `expert_slots` | settings.js:558-560; monitor.js:466 | int | experts the GPUs hold | **day one**: 0 |
 | `ram_slots` | settings.js:559-560; calibrate_glm.py:212; tools/maya_bench.py:556 | int | experts held in RAM | **day one**: = `experts` (settings.js:560 otherwise says "the rest read from the SSD") |
-| `vram_slots`, `vram_gb`, `ram_gb` | calibrate_glm.py:212; serve/web/server.js:107-118; monitor.js:563; maya_bench.py:556 | int / float | the expert tiers | later (GPU) |
+| `vram_slots`, `vram_gb`, `ram_gb` | calibrate_glm.py:212; context_limits (server.py:3493); serve/web/server.js:107-109 (hy4's `vram_slots`); monitor.js:563 (`ram_gb`: "GB pinned for experts"); maya_bench.py:556 | int / float | the expert tiers | later (GPU) |
 | `spec` | settings.js:561 (text only for `ling`); speculation_modes for `ling` (server.py:3040-3043); test_ling_contract.py:36 | str | the drafting this start chose | **day one**: `off` |
 | `mtp` | speculation_modes (server.py:3050-3051); settings.js:563-567; monitor.js:378; maya_bench.py:556 | 0/1 | MTP drafting on | **day one**: 0 |
 | `lookup` | speculation_modes (server.py:3054-3056) | 0/1 | prompt-lookup drafting on | later |
@@ -152,7 +164,7 @@ names. "Day one" says what qwen4moe sends from Step 5 (values for the CPU path).
 | `vision_room`, `vision_room_mib`, `vision_gpu`, `vision_mib` | server.py:8529-8545 | str / int | where a picture's room comes from | later |
 | `vision_lend` | server.py:8563-8569; test_engine_contract.py:50 | int (bytes) | memory lent to the external encoder (VLEND) | never (omit) |
 | `cpu_threads` | tools/calibrate_glm.py:310; tools/calibrate_ds4_tp.py:310-316 | int | CPU threads the engine computes with | **day one** |
-| `cpu_threads_max`, `pcie_share`, `cpu_experts` | calibrate_glm.py:311, 340; calibrate_ds4_tp.py:316; server.js:107-118 | int / float | CPU lane and PCIe tuning | later (GPU) |
+| `cpu_threads_max`, `pcie_share`, `cpu_experts` | calibrate_glm.py:311, 340; calibrate_ds4_tp.py:316; server.js:111-113 (ds4's `cpu_experts`) | int / float | CPU lane and PCIe tuning | later (GPU) |
 | `pcie_frac`, `spec_min_p`, `pool_workers` | tools/calibrate.py:136-138 | float / int | the defaults a calibration must beat | later |
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |
 | `logprobs` | server.py:3271-3275 | int | LP lines with up to n alternatives | later: 20 (server.py:707) |
@@ -181,7 +193,8 @@ GENI <max_new>[ <key>=<value>]... <file> <ids>
 Built at server.py:1754-1761 (one conversation) and server.py:1962-1966 (several):
 
 - `<max_new>`: decimal int >= 1, the most tokens to write. The server never sends 0 and never more than
-  `context - 8 - len(ids)` (server.py:4542-4554).
+  `context - 8 - len(ids)` (server.py:4542-4554). 1 is common: a prompt read alone (maya.py:6540 sends `GEN 1`; the
+  bench times prompts that way) writes one T and `DONE 1 ... length` (or `stop` when that token is an end id).
 - keys: between `<max_new>` and the ids (or the file). The server writes them in the order of server.py:1647-1671,
   the engine MUST NOT depend on that order, and MUST ignore a key it does not know (later keys reach older engines:
   tools/test_mm3_serve.py:64-69 sends `spec=1` to an engine without drafting).
@@ -256,6 +269,9 @@ With `READY ... multi=<n>` (`--parallel n`, docs/SETTINGS.md:649-687):
 - `STOP <rid>` ends one request; `PAUSE <rid>[ keep]` pauses one (server.py:2088-2104, 2056-2060); bare `STOP`,
   `WRAP`, `QUIT` concern all;
 - when no conversation is free: `ERR <rid> all <n> conversation states are busy` (serve/fake_multi_engine.py:57);
+- `ERR <rid> ...` ends the request for the server at once (server.py:2052-2054; its route is dropped, server.py:2082-
+  2084), so the `DONE <rid> ...` an engine writes after it, as 4.9 asks, is dropped unread (server.py:1343): the same
+  ERR + DONE rule serves both modes;
 - a request with no line of its own for MAYA_REQUEST_QUIET_S (900 s) is stopped by the server with `STOP <rid>`
   (server.py:958-965, 1999-2012): a prompt read MUST write a PP line per chunk; after a STOP the server waits at
   most MAYA_DRAIN_S (60 s) for the DONE (server.py:2061-2079).
@@ -304,21 +320,30 @@ a negative id is read as a failed sample, an error for the request (server.py:76
 ### 4.4 The end ids (EOS)
 
 The engine ends a request at the first written token that is in its end set: that token's T line, then `DONE ...
-stop`. The end set MUST be the ids the server stops at itself:
+stop`. What the server does with the tokens it reads:
 
-- the server's stop ids for this vocabulary: every one of `<|im_end|>`, `<|endoftext|>`, `<|user|>`, `<|observation|>`
-  (and other families' markers) that is one special token in it (server.py:3166-3184) - for a Qwen vocabulary
+- its stop ids for this vocabulary: every one of `<|im_end|>`, `<|endoftext|>`, `<|user|>`, `<|observation|>` (and
+  other families' markers) that is one special token in it (server.py:3167-3186) - for a Qwen vocabulary
   `<|im_end|>` and `<|endoftext|>`;
-- `eos_ids`: the tokenizer's named eos, else all the stop ids (server.py:3219-3224). Inside the reasoning a stop id
-  that is not in `eos_ids` is skipped (the engine is expected to go on), and one in `eos_ids` is taken as the
-  engine's own end (server.py:5461-5470); outside it, a stop id ends the answer and the server STOPs the engine
-  (server.py:5511-5517).
+- `eos_ids`, the ids it expects the engine itself to end at: the tokenizer's `special_ids["eos"]` when it names one
+  (a pack's tokenizer.json), else every stop id (server.py:3218-3224). A tokenizer the server reads from a GGUF names
+  its special ids by their GGUF keys (`tokenizer.ggml.eos_token_id`, ...), never `eos`, so for it `eos_ids` is every
+  stop id;
+- inside the reasoning a stop id that is not in `eos_ids` is skipped (the engine is expected to go on) and one in
+  `eos_ids` is taken as the engine's own end (server.py:5461-5471); outside it, a stop id ends the answer and the
+  server STOPs the engine (server.py:5514-5517);
+- the answer's finish is `length` unless the server saw a stop id itself (server.py:5207, 5471, 5517): an engine that
+  ends at an id the server does not count makes every API report `length` for a finished answer.
 
-So qwen4moe ends at the GGUF's `tokenizer.ggml.eos_token_id`, `eot_token_id` and `eom_token_id` (those present)
-and at the ids of `<|im_end|>` and `<|endoftext|>` when the vocabulary has them (llama.cpp's end-of-generation set
-for such a vocabulary). It SHOULD take `--eos <id,...>` to replace that set (as the DeepSeek and MiniMax engines'
-`--eos`, docs/INKLING2.md:162-164) and SHOULD say it in `INFO eos=<id,...>`; the server's tokenizer for Qwen4 must
-then name the same eos (an open question, see the issues of this step).
+So the end set MUST be a subset of the server's stop ids and SHOULD equal `eos_ids`. qwen4moe ends at the GGUF's
+`tokenizer.ggml.eos_token_id`, `eot_token_id` and `eom_token_id` (those present) and at the ids of `<|im_end|>` and
+`<|endoftext|>` when the vocabulary has them (llama.cpp's end-of-generation set for such a vocabulary); for a Qwen
+vocabulary that is `<|im_end|>` and `<|endoftext|>`, the server's two stop ids. A GGUF end id whose text is neither
+SHOULD be named in a `WARNING - ` log line at the start. `bos_token_id` and `padding_token_id` are not end ids for
+that reason alone (the tiny test vocabulary's are `<|endoftext|>`, an end id by its name). The engine SHOULD take
+`--eos <id,...>` to replace the set (as the DeepSeek and MiniMax engines' `--eos`, docs/INKLING2.md:162-164) and
+SHOULD say the set in `INFO eos=<id,...>` (a key proposed here; no reader yet). If the server's Qwen4 tokenizer is
+ever given a named `eos`, the two MUST agree (an open question, see the issues of this step).
 
 ### 4.5 LP (later)
 
@@ -335,7 +360,11 @@ The server holds each token until its LP line or the next other line (server.py:
 `tok_s`, `ms_tok`, `vram_hit`, `ram_fetch`, `disk`, `promo`, `cpu`, `ram`, `disk_mb`, `engram_ms` (server.py:4120-4126)
 and `/metrics` exports the PROM_STAT keys (server.py:4150-4173); its tier view needs `vram_used` or `ram_used`
 (serve/web/monitor.js:290-297). Untagged with several conversations (server.py:1345-1347). Day one: `STAT tok_s=<f>
-ms_tok=<f>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came).
+ms_tok=<f>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came), and
+neither `vram_used` nor `ram_used`: without them the Monitor's tier card stays hidden (serve/web/monitor.js:296); with
+them an unknown kind gets GLM's tier set and serve/web/server.js:110-118 counts every expert in neither tier as read
+from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse in milliseconds. A STAT line MUST NOT
+come between a T and its LP.
 
 ### 4.7 DP (later, drafting)
 
@@ -381,8 +410,9 @@ finish from the tokens (server.py:5207, 5471, 5517), so `length` / `stop` must b
 
 - For a GEN / GENI: the engine writes `ERR <message>` and then, in the same flush, `DONE 0 <len(ids)> 0.0 0.0 cancel
   0 0 0 0 0` (0 when it could not count the ids). The server waits only ERR_DONE_S = 0.5 s for that DONE
-  (server.py:1894-1918): a DONE written later would end the NEXT request. maya-ds4, maya-mm3 and maya-ling do so
-  (serve/test_ling_contract.py:192-196).
+  (server.py:1896-1918): a DONE written later would end the NEXT request. Between the ERR and its DONE only STAT and
+  NOTE lines may come: any other line ends the wait (server.py:1917-1918) and leaves the DONE to the next request.
+  maya-ds4, maya-mm3 and maya-ling do so (serve/test_ling_contract.py:192-196).
 - Mid-answer (after some T lines): `ERR <message>` then `DONE <n> ... cancel ...` the same way; nothing more.
 - Refused before anything is read (no PP line): an id < 0 or >= the vocabulary, a malformed line or value, `len(ids)
   + max_new + 8 > context` (server.py:261), GENI on a text-only engine.
@@ -563,10 +593,14 @@ DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start
 
 ### 9.2 Afterwards
 
-- `--report` keeps the lines REPORT_LINES matches (maya.py:7700-7711; server.py:256-257 is an older copy):
-  GLM's, DeepSeek's, MiniMax's, Hy4's and Ling's prefixes, and in any line `ERR`, `error`, `failed`, `out of memory`,
-  `WARNING` (case-insensitive). STAT_DECODE `glm stat: decode ([\d.]+) ms/tok` (maya.py:7712). Nothing of
-  qwen4moe's matches yet: `^maya-qwen4moe:|^qwen4moe ` has to be added there (not this step's file).
+- `--report` keeps the lines maya.py's REPORT_LINES matches (maya.py:7700-7709): GLM's, DeepSeek's, MiniMax's
+  (`^maya-mm3:`), Hy4's and Ling's (`^maya-ling:|^ling `) prefixes, and in any line `ERR`, `error`, `failed`,
+  `out of memory` (case-insensitive). The server keeps its own copy (server.py:256-257: GLM's, DeepSeek's prompt line
+  and Ling's prefixes, the same words and also `WARNING`); serve/test_engine_contract.py:194 reads the server's,
+  serve/test_ling_contract.py:145 maya.py's. STAT_DECODE `glm stat: decode ([\d.]+) ms/tok` (maya.py:7710) is GLM's.
+  Of qwen4moe's lines only an `error:` line (and in the server's copy a `WARNING` one) matches today:
+  `^maya-qwen4moe:|^qwen4moe ` has to be added to both (Step 7, not this step's files); the contract test checks its
+  lines against that pattern and against maya.py's REPORT_LINES only once it knows the prefix.
 - The death note (1.6): `issue #29`, `a GPU's state is unknown`, `Assertion`, `terminate called`, `what():`,
   `GGML_ASSERT` (server.py:1353-1386).
 - The setup screen: GLM's tier warm-up WARMING / WARMED and MEASURE_LEFT (tools/setup_bridge.py:22-24).
@@ -603,33 +637,44 @@ DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start
 ### 10.1 The proposed command line
 
 ```
-maya-qwen4moe --serve --gguf <model.gguf> --max-context <N> [--kv f16|q8] [--drafting auto|off]
+maya-qwen4moe --serve --model <model.gguf> --max-context <N> [--kv f16|q8] [--drafting auto|off]
               [--gpus <list>] [--cpu-threads <N>] [--prefill-chunk <N>] [--reserve-gb <GB>]
               [--profile <file>] [--cal-file <file>] [--parallel <N>] [--layer-split <v>] [--eos <id,...>]
 ```
 
-The flag names follow plan 5.2; the model flag follows how Ling is set up (maya.py:13203: `--gguf`). The setup's
-config `"args"` would be, as Ling's (maya.py:13203-13220): `--serve --gguf <file> --max-context <N> --kv f16|q8
-[--gpus 0,1] [--reserve-gb <x>] --drafting auto|off --cal-file <dir>/qwen4moe-calibration.txt [--profile <file>]`.
+The flag names follow plan 5.2 (docs/QWEN4MOE_PLAN.md:107-108: `--serve --max-context --kv --drafting auto|off
+--gpus --cpu-threads --prefill-chunk --reserve-gb --profile --cal-file`). The model is `--model <file.gguf>`, the
+name maya-ling's contract test starts it with (serve/test_ling_contract.py:54: `--serve --model <gguf> --ctx <N>`);
+Ling's two other names for it, `--gguf` (its setup's config, maya.py:13203) and `-m` (serve/models.py:172), are
+aliases, and so is Ling's `--ctx` for `--max-context`. The setup's config `"args"` would be, as Ling's
+(maya.py:13203-13220): `--serve --model <file> --max-context <N> --kv f16|q8 [--gpus 0,1] [--reserve-gb <x>]
+--drafting auto|off --cal-file <dir>/qwen4moe-calibration.txt [--profile <file>]`.
+
+Where the server reads the model file from these args (Step 7 adds qwen4moe to each): the trained context, the top
+of the dashboard's Context size, comes from `--glm-pack` / `--gguf` for every family but Ling, which also has
+`--model` / `-m` (server.py:8659-8664; serve/models.py:288-309 for the Models page); serve/models.py:169-178
+(`pack_of`) takes `--model` for any family. Until then a config written with `--model` gets the fallback range,
+4,096 to 262,144 tokens (serve/models.py:48-49), whatever the model was trained for.
 
 | Flag | Day one |
 |---|---|
 | `--serve` | the protocol on stdin / stdout; MAY repeat (1.1) |
-| `--gguf <file>` (also `--model`, `-m`) | the model. `--gguf` in the config: the server reads the trained context from `--glm-pack` / `--gguf` for families other than Ling (server.py:8658-8664) |
-| `--max-context <N>` (also `--ctx`) | READY's context; default `min(32768, <arch>.context_length)`; the server rewrites `--max-context` (server.py:1262-1272) |
+| `--model <file>` (also `--gguf`, `-m`) | the model, one GGUF file (a split model's first shard, later) |
+| `--max-context <N>` (also `--ctx`) | READY's context; default `min(32768, <arch>.context_length)`; the server rewrites or appends `--max-context` (server.py:1262-1272); a value above `<arch>.context_length` is used as given, with a `WARNING - ` line (READY MUST carry the value asked for) |
 | `--kv f16|q8` (`fp16` = `f16`: Ling's config writes `fp16`, maya.py:13204) | KV format; INFO `kv=` |
-| `--drafting auto|off` | accepted; `auto` is off on the CPU path |
+| `--drafting auto|off` (`mtp` accepted, as Ling's) | accepted; `auto` is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
 | `--prefill-chunk <N>` | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
 | `--cal-file <file>` | read at start if it is there, written atomically after a measurement; a bad file is a WARNING, never a failure |
 | `--gpus`, `--reserve-gb`, `--layer-split`, `--profile` | accepted and ignored on the CPU path (one stderr line) |
 | `--parallel <N>` | accepted; N > 1 runs one conversation on day one (a WARNING, no `multi=`) |
 | `--eos <id,...>` | replaces the end set (4.4) |
-| anything else | `maya-qwen4moe: error: unknown flag <x>`, exit code 2 |
+| anything else, a missing value, a missing `--model` | `maya-qwen4moe: error: <what>` as the last stderr line, exit code 2 |
 
 ### 10.2 Day one (Step 5, the CPU path)
 
-- D1 Command line as 10.1; `--serve` twice is fine.
+- D1 Command line as 10.1; `--serve` twice is fine; a flag given twice (or under two of its names) takes the
+  last value.
 - D2 stdout start: INFO with `engine engine_kind=qwen4moe arch context kv experts expert_slots=0 ram_slots=<experts>
   vision=none spec=off mtp=0 cpu_threads logit_bias=1` and SHOULD `eos=`; nothing else but NOTE / INFO before
   `READY <N> stop pause`; `<N>` = `--max-context`.
