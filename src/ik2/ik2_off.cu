@@ -692,6 +692,7 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
 
+#ifdef IK2_EXL3   // (an EXL3 pack's experts: the NVIDIA builds that have its kernels)
 // ---- EXL3 experts in the exact lane's arithmetic (ik2_exact_x3.h).  A block: 128 outputs of NR matrices of one slot
 // (gate and up: NR 2, then the SwiGLU; down: NR 1), four threads an output - thread (g, j, t): matrix g, chain j, output
 // t, its chain the tile rows kt = j mod 4 in order - the four tile rows of a step staged in shared memory (the next
@@ -864,6 +865,8 @@ __global__ void __launch_bounds__(512 * NR) off_x3_kernel(const uint8_t* const* 
     }
 }
 
+#endif
+
 // nanoseconds, for the lane's 20 s guard
 __device__ __forceinline__ unsigned long long globaltimer() {
 #ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
@@ -1020,6 +1023,7 @@ void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_
         MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<false>)(blob, cls, ty, off_down, h, C, F, y);
 }
 
+#ifdef IK2_EXL3
 void off_gate_up_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* x, int C, int F,
                     const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
     const size_t sm = ((size_t) 2 * (C + 512) + (size_t) 2 * kX3Words) * 4;
@@ -1033,6 +1037,7 @@ void off_down_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3&
     MAYA_LAUNCH_DYN(dim3(C / 128, K), 512, sm, s, off_x3_kernel<1>)(blob, cls, lay, 2, h, (size_t) F, F, C, nullptr,
                                                                     nullptr, 0.0f, 0.0f, y);
 }
+#endif
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {
     MAYA_LAUNCH(1, 256, s, off_lane_wait_kernel)(ls, done, C, y);
