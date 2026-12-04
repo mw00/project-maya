@@ -566,7 +566,11 @@ class FakeEngineRuns(unittest.TestCase):
     def test_dry_run_runs_nothing(self):
         nv = H.parse_nvidia_smi(NVIDIA_SMI)
         out = io.StringIO()
-        with mock.patch.object(H, "detect_gpus", return_value=nv), \
+        real_which = H.shutil.which                      # (the PC running the test may have no nvidia-smi: CI)
+        with mock.patch.object(H.shutil, "which",
+                               side_effect=lambda n, *a, **k: "/usr/bin/nvidia-smi" if n == "nvidia-smi"
+                               else real_which(n, *a, **k)), \
+                mock.patch.object(H, "detect_gpus", return_value=nv), \
                 mock.patch.object(H, "toolchains", return_value={"cmake": "3.28", "cuda": "12.4"}), \
                 mock.patch.object(H.Runner, "popen", side_effect=AssertionError("a dry run started a process")):
             a = harness_args(self.tmp.name, "--dry-run", "--never-gpu", "3", "--max-temp", "80", "--shell",

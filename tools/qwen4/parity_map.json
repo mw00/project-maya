@@ -940,7 +940,6 @@
     "flag:ds4/--mixed-plan",
     "setting:\"mixed_gpus\"",
     "setting:\"mixed_helper_experts\"",
-    "branch:maya.py:mixed_builds",
     "branch:maya.py:mixed_family",
     "branch:maya.py:mixed_why_not",
     "branch:maya.py:refresh_mixed_builds",
@@ -983,7 +982,9 @@
     "setting:MAYA_SYCL_MAX_ALLOC_MB",
     "branch:maya.py:compile_engine_intel",
     "branch:maya.py:intel_glm_asked",
-    "branch:maya.py:intel_glm_cfg"
+    "branch:maya.py:intel_glm_cfg",
+    "branch:maya.py:choose_intel_model",
+    "branch:maya.py:intel_runs"
    ],
    "status": "planned: 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel)"
   },
@@ -1803,7 +1804,10 @@
     "branch:serve/models.py:shown_settings",
     "branch:serve/models.py:trained_context_of",
     "branch:serve/models.py:pack_of",
-    "branch:serve/models.py:context_range"
+    "branch:serve/models.py:context_range",
+    "branch:serve/models.py:delete_plan",
+    "branch:serve/models.py:runs_from",
+    "branch:serve/models.py:vision_files"
    ],
    "status": "planned: 3B (serve/models.py: pack_of, trained_context_of, ABLATE_FAMILIES, CONTEXT_TESTED under engine_kind qwen4moe, the Intel options)"
   }
