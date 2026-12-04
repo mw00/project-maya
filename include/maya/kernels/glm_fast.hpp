@@ -387,6 +387,7 @@ struct MoeRequest {
     int win_n;                   // a batched verify window's tokens (0: not one): their CPU lanes may run at once
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
     int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
+                                 // pad_: a provisional route's (serial << 4) | t (ProvLog below; 0: not one)
     float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
 };
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
@@ -449,7 +450,34 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8,
+               int* prov = nullptr, int prov_t = 0);
+/// PROVISIONAL ROUTES: a pipelined window's tokens after its first (prov_t >= 1) may be past a wrong draft, and
+/// whether such a token ran or skipped its work is timing (each part reads the cancel when its stream reaches the
+/// token).  So none of them may leave a lasting trace in the expert tiers before the window is committed: their CPU-lane
+/// route counts are deferred (the plan reads count + 1, as the increment would have given), and each spare they claim
+/// (a promotion, a next-layer prefetch) is logged; prov_commit then undoes the cancelled tokens' claims - exactly the
+/// state a skipped token leaves - and adds the kept tokens' counts.  The request's pad_ carries (serial << 4) | t, so the
+/// host defers its own bookkeeping the same way.  `prov` (device): [0] the window's serial (prov_tag), [1] the log's
+/// stride in layers, then at kProvHead bytes the log, one ProvLog a (token, layer).
+struct ProvLog {
+    int stamp;                    // the window's serial when written (an older window's entry is ignored)
+    int n_pr, n_pf, pad;
+    int cnt[8];                   // the keys whose route count was deferred (-1: none)
+    int pr_key[8], pr_sp[8];      // promotions: tab key, the spare index of this layer it took ...
+    unsigned long long pr_ptr[8]; // ... and that spare's slot
+    int pf_key[8], pf_sp[8];      // next-layer prefetch claims: tab key, the spare index of the next layer ...
+    unsigned long long pf_ptr[8]; // ... and its slot
+};
+constexpr size_t kProvHead = 64;
+constexpr unsigned int kProvSerMask = 0x7ffffffu;   // (serial << 4 | t in an int)
+inline size_t prov_bytes(int layers, int tokens) { return kProvHead + (size_t) layers * tokens * sizeof(ProvLog); }
+/// One thread: prov[0] = serial (a window's first token, on each part's stream).
+void prov_tag(int* prov, int serial, cudaStream_t s);
+/// A provisional window's commit on one part (its stream, behind every token of the window): the claims of tokens
+/// keep..T-1 undone, the counts of tokens 1..keep-1 added (dcnt may be null), layers [l0, l1).
+void prov_commit(int* prov, int serial, int T, int keep, int l0, int l1, unsigned long long* tab, int n_keys,
+                 unsigned int* dcnt, cudaStream_t s);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and

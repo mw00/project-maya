@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from pathlib import Path
 
@@ -1383,9 +1384,15 @@ class ThinkingMarkers(unittest.TestCase):
             tok.encode(" the model wrote this on in the content", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, token_only_end=True)
         self.assertNotIn(tag, text)                         # (the second one: dropped, not the answer's text)
-        self.assertIn("ANSWER OK", text)
         self.assertIn("the model wrote this on in the content", text)   # (what follows it: still the answer)
         self.assertNotIn(tag, reason)                       # (the first one closed the reasoning: not its text either)
+        # #1392: what came between the two closes was thinking - the reasoning's, not the answer's
+        self.assertIn("ANSWER OK", reason)
+        self.assertNotIn("ANSWER OK", text)
+        with mock.patch("serve.server.THINK_RECLOSE_HOLD", 0):    # (no hold: as before #1392)
+            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, token_only_end=True)
+        self.assertIn("ANSWER OK", text)
+        self.assertNotIn(tag, text)
 
     def test_a_gguf_named_tokenizer_resumes_at_every_turn_end_the_engine_stops_at(self):
         # GLM's pack tokenizer names its ids by their GGUF keys (no "eos"), and the GLM engine ends at every turn-end

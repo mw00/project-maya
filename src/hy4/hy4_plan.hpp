@@ -118,7 +118,11 @@ inline double mtp_rows_bytes(long long chunk, long long n_embd) { return (double
 /// A BF16 matrix is rounded to Q8_0 at load, so the plan counts 0.56 of the block - as it always has for the BF16
 /// block of the download (kept 0: the same bytes).  A quantized tensor (a block made Q3_K / Q8_0 by hand, #1295) loads
 /// as it is: its whole size, not 0.56 of it - the plan's room for it came out ~0.75 GB short on a 1.69 GB block.
-inline double mtp_block_bytes(double layer, double kept) { return 0.56 * (layer - kept) + kept; }
+/// `saved`: what a rounding smaller than Q8_0 takes off it (HY4_MTP_Q4K: the routed experts' Q8_0 bytes less their
+/// Q4_K bytes), so the VRAM it frees holds more of the trunk's experts.
+inline double mtp_block_bytes(double layer, double kept, double saved = 0) {
+    return std::max(kept, 0.56 * (layer - kept) + kept - saved);
+}
 
 /// The indexed layers' dense prompt path (S = Q K^T over every key a sub-batch of `sub` tokens may see, on the tensor
 /// cores, the indexer's picks kept by a mask): what its buffers come to for a span of `dense` key positions at most.
