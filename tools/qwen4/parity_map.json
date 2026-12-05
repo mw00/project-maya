@@ -306,12 +306,22 @@
     "setting:HY4_KV_MORE",
     "setting:HY4_KV_GROW"
    ],
-   "status": "planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: the GPU backend streams the KV pages (--kv-streaming auto|on|off, --kv-resident N; INFO kv_streaming, kv_resident, kv_host_gb): every sequence's newest pages in VRAM, the older in pinned RAM, a layer's region staged in VRAM for a prompt step (and a decode step while it is small); the same tokens as without it. HY4_KV_MORE / HY4_KV_GROW have no counterpart",
+   "cuda": "q4_kv_pages (two pools, a window), q4a_page_base, q4fb_kv_stage",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA; the FITQ quant: greedy tokens, prefix reuse, MTP, --parallel 2 the same)",
+   "qwen4moe": [
+    "--kv-streaming",
+    "--kv-resident",
+    "key:kv_streaming",
+    "key:kv_resident",
+    "key:kv_host_gb"
+   ],
+   "test": [
+    "tests/qwen4moe/test_dev_step.cpp"
+   ]
   },
   {
    "id": "kv-spill",

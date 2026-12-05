@@ -38,6 +38,8 @@ struct q4_mem_knobs {
     int         experts_vram_pct = -1;  // -1: as the budget allows
     int         experts_ram_pct  = -1;  // -1: as the pin budget allows
     int         kv_ram           = -1;  // -1: auto; 0 never; 1 always
+    int         kv_stream        = -1;  // the KV pages in RAM keep a VRAM window (need.kv_window): -1 auto (when
+                                        // kv_ram), 0 never (every page in RAM), 1 always (the pages go to RAM)
     bool        expert_tables    = false;  // q4w_options::expert_tables
     std::string profile, profile_out;
 };
@@ -49,6 +51,9 @@ struct q4_mem_need {
     uint64_t kv    = 0;  // the KV pages of every sequence at the full context
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
+    // KV streaming: the VRAM window's pages (every sequence's newest pages; 0: no streaming). When the KV pages go to
+    // RAM (kv_ram) with a window, the window stays in VRAM and the plan counts it there
+    uint64_t kv_window = 0;
 };
 
 // Device bytes the backend may take: discrete: free - reserve; integrated: min(free, MemAvailable - max(8 GiB, 8 %
@@ -65,6 +70,7 @@ struct q4_mem_split {
                                                // integrated GPU: less what the device side takes of the same RAM)
     uint64_t                 ring        = 0;  // of it, kept for the drive tier's ring (before the RAM tier)
     bool                     kv_ram      = false;
+    bool                     kv_stream   = false;  // with kv_ram: a window of every sequence's newest pages in VRAM
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
     std::vector<std::string> notes;            // INFO lines
 };

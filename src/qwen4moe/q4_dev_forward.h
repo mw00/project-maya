@@ -63,6 +63,8 @@ enum : int32_t {
     q4fb_mtp_cat,      // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]   (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
     q4fb_rows_gather,  // y[r][:] = a[idx[r] / k0][:]                   rows T, n (expert parallel: a device's columns)
     q4fb_rows_scatter, // y[idx[r]][:] = a[r][:]                        rows T, n (and their results back)
+    q4fb_kv_stage,     // KV streaming: words 0 .. n-1 from kv.k_off of the pages pool0 .. n_pools-1 of the slot into
+                       // y (u32 words, page k at k * n): one layer's K, V and pooled keys staged in VRAM, T pages
     q4fb_n_ops
 };
 
@@ -111,11 +113,17 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       pages = nullptr;
+    uint8_t *       pages_host  = nullptr;  // KV streaming: the pages from n_dev_pages up (q4_kv_pages)
+    int32_t         n_dev_pages = 0;
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
     int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
     int32_t *       dev_grp = nullptr;    // [4 * (T_cap * k0 + n_expert)]: a grouped FITQ product's tiles, columns' experts
     std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
+    // KV streaming: a prompt step (T > 1) reads one attention layer's K/V region of every page from here (staged once
+    // a layer and step) instead of through PCIe per query; stage_tab: [n_slots][max_pages], page k -> k
+    uint8_t *       kv_stage  = nullptr;
+    const int32_t * stage_tab = nullptr;
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut

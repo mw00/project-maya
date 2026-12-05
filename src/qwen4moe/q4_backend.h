@@ -71,6 +71,10 @@ struct backend_info {
     uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
     bool        embd_input    = false;  // append() takes embedding rows (pictures)
     bool        mtp           = false;  // draft() works
+    // KV streaming (a GPU backend's): every sequence's newest kv_resident cells in VRAM, the rest in pinned RAM
+    bool        kv_streaming  = false;
+    int64_t     kv_resident   = 0;      // cells a sequence keeps in VRAM
+    uint64_t    kv_host_bytes = 0;      // the KV pages' pinned RAM
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.

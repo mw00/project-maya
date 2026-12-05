@@ -71,7 +71,9 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   (1025-1026), and the engine MUST still start. qwen4moe takes `--vram-reserve-mib`, `--expert-cache`,
   `--kv-streaming`, `--kv-resident` and `--dflash` with their value and ignores each with one stderr line
   (`maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored`), and reads `--prefill auto|<N>` as
-  `--prefill-chunk` (`auto`: 512). GLM's own contract test starts its engine with `--prefill auto` too (section 11).
+  `--prefill-chunk` (`auto`: 512). On a GPU backend `--kv-streaming auto|on|off` and `--kv-resident <N>` are its
+  own (KV streaming, INFO `kv_streaming`; `off` keeps the pages where the memory plan puts them) and are not
+  logged. GLM's own contract test starts its engine with `--prefill auto` too (section 11).
 
 ### 1.2 Environment
 
@@ -217,6 +219,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `think_soft` | serve/qwen4moe_chat.py:454-458 (`engine_soft_closes`: the server sends the stop tables and makes no close of its own) | 1 | the engine closes the reasoning at a sentence's or line's end past GEN `think_soft` (6.4) | **day one**: 1 |
 | `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
 | `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
+| `kv_streaming`, `kv_resident`, `kv_host_gb` | settings.js / monitor.js (other engines' keys) | 0/1, int (cells), float (GB) | KV streaming on a GPU backend: the KV pages in pinned RAM, every sequence's newest `kv_resident` cells in VRAM | only when streaming (`--kv-streaming on`, or auto at a long context VRAM is short for) |
 | `path` | no reader yet (ik2 sends it; no page reads either) | str | where the weights are read from: ik2's expert path `resident` / `offload` / `cache` | **day one**: `map` (the model file, mapped and read as it is used) |
 | `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded (`--ablate FILE`), so a request's `ablate=1` projects it out | **day one**: 1 with `--ablate`, with `ablate_default=0\|1` (`--ablate-default`) |
 | `cvec` | server.py:5731 | 0/1 | a control vector is loaded (`--control-vector*`), so a request's `cvec=0\|1` switches it | **day one**: 1 with `--control-vector*` |

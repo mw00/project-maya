@@ -268,6 +268,8 @@ struct args {
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
     std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: expert parallel)
+    int                      kv_streaming = -1;  // --kv-streaming auto|on|off (a GPU backend's)
+    int64_t                  kv_resident  = 0;   // --kv-resident N: cells a sequence keeps in VRAM when streaming
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -359,9 +361,14 @@ const char * const USAGE =
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L                 the GPU backend's devices, e.g. 0,1; two or more spread the routed experts over\n"
+    "                           them (expert parallel); unused on the CPU backend\n"
+    "  --kv-streaming auto|on|off  the KV pages in pinned RAM with every sequence's newest --kv-resident cells in\n"
+    "                           VRAM (auto: when VRAM is short of a long context's pages); a GPU backend's\n"
+    "  --kv-resident N          cells a sequence keeps in VRAM when streaming (default 16384)\n"
+    "  --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
-    "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
+    "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --ids, --prompt-ids L    a one-shot greedy run over these prompt ids: stdout \"ids <id>,...\", the tokens\n"
@@ -760,8 +767,24 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
-        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
-                   f == "--kv-resident" || f == "--dflash") {
+        } else if (f == "--kv-streaming") {
+            if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "1" && v != "0")) {
+                return "--kv-streaming needs auto, on or off";
+            }
+            a.kv_streaming = v == "auto" ? -1 : (v == "on" || v == "1") ? 1 : 0;
+            a.glm_only.push_back(f + " " + v);  // (logged as ignored on the CPU backend: PROTOCOL.md 1.1)
+        } else if (f == "--kv-resident") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return f + " needs a number of cells";
+            }
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 0) {
+                return "--kv-resident needs a number of cells, 0 or more (0: the default, 16384)";
+            }
+            a.kv_resident = (int64_t) n;
+            a.glm_only.push_back(f + " " + v);
+        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
             // config (serve/models.py apply()): taken with their value and ignored
             if (!value(v)) {
@@ -1161,6 +1184,8 @@ int run(int argc, char ** argv) {
             g.mtp        = mtp;
             g.repeatable = a.repeatable;  // the canonical paths only
             g.devices    = a.gpus;        // two or more: the routed experts spread over them (expert parallel)
+            g.kv_streaming = a.kv_streaming;
+            g.kv_resident  = a.kv_resident;
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1361,6 +1386,9 @@ int run(int argc, char ** argv) {
             "one a GPU backend learns beside the calibration store), ignored");
     }
     for (const std::string & g : a.glm_only) {
+        if (a.backend == gpu_name && (g.rfind("--kv-streaming ", 0) == 0 || g.rfind("--kv-resident ", 0) == 0)) {
+            continue;  // the GPU backend's own (KV streaming)
+        }
         say("maya-qwen4moe: " + g + ": a GLM engine's flag (the Models page writes it into a config it takes for "
             "GLM's), ignored");
     }

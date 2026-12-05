@@ -243,7 +243,11 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
         s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
                    need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2;
     }
-    const uint64_t dev_other = need.fixed + (s.kv_ram ? 0 : need.kv);
+    if (k.kv_stream == 1 && need.kv_window > 0 && need.kv > need.kv_window) {
+        s.kv_ram = true;  // streaming asked for: the pages in RAM, the window in VRAM
+    }
+    s.kv_stream              = s.kv_ram && k.kv_stream != 0 && need.kv_window > 0 && need.kv_window < need.kv;
+    const uint64_t dev_other = need.fixed + (s.kv_ram ? (s.kv_stream ? need.kv_window : 0) : need.kv);
     if (s.usable < dev_other + w_fixed) {
         if (!di.integrated) {
             throw error("GPU backend: the device has " + mib(s.usable) + " for this backend; the state, scratch" +
@@ -267,7 +271,10 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                       (di.integrated ? " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))"
                                      : " (free less the reserve)") +
                       (k.vram_cap > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
-    if (s.kv_ram) {
+    if (s.kv_stream) {
+        s.notes.push_back("KV streaming: every sequence's newest pages in VRAM (" + mib(need.kv_window) +
+                          "), the older in RAM (" + mib(need.kv) + " pinned, read in place by the GPU)");
+    } else if (s.kv_ram) {
         s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
     }
     if (budget >= w_all && k.experts_vram_pct < 0 && ep_budget.empty()) {  // every expert in VRAM

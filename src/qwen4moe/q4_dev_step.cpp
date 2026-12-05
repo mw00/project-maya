@@ -838,20 +838,52 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     return L;
 }
 
-q4_kv_pages::q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages) :
+q4_kv_pages::q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages, int32_t n_dev,
+                         int32_t window) :
     page_cells_(page_cells),
     n_slots_(n_slots),
     max_pages_(max_pages) {
-    if (n_pages < 0 || page_cells < 1 || n_slots < 1 || max_pages < 1) {
+    if (n_pages < 0 || page_cells < 1 || n_slots < 1 || max_pages < 1 || window < 0) {
         fail("q4_kv_pages: bad geometry");
     }
+    n_dev_  = n_dev < 0 || n_dev > n_pages ? n_pages : n_dev;
+    window_ = n_dev_ < n_pages ? window : 0;
     tab_.assign((size_t) n_slots * (size_t) max_pages, -1);
     count_.assign((size_t) n_slots, 0);
-    free_.resize((size_t) n_pages);
-    // the lowest page is handed out first
-    for (int32_t i = 0; i < n_pages; ++i) {
-        free_[(size_t) i] = n_pages - 1 - i;
+    // the lowest page is handed out first (VRAM pages, then host pages)
+    for (int32_t i = n_dev_ - 1; i >= 0; --i) {
+        free_.push_back(i);
     }
+    for (int32_t i = n_pages - 1; i >= n_dev_; --i) {
+        free_host_.push_back(i);
+    }
+}
+
+int32_t q4_kv_pages::take_page(bool host_first) {
+    std::vector<int32_t> & a    = host_first ? free_host_ : free_;
+    std::vector<int32_t> & b    = host_first ? free_ : free_host_;
+    std::vector<int32_t> & from = !a.empty() ? a : b;
+    const int32_t          p    = from.back();
+    from.pop_back();
+    return p;
+}
+
+void q4_kv_pages::give_page(int32_t p) {
+    (p < n_dev_ ? free_ : free_host_).push_back(p);
+}
+
+std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::take_moves() {
+    std::vector<std::pair<int32_t, int32_t>> m;
+    m.swap(moves_);
+    return m;
+}
+
+int32_t q4_kv_pages::n_on_dev(int32_t slot) const {
+    int32_t n = 0;
+    for (int32_t k = 0; slot >= 0 && slot < n_slots_ && k < count_[(size_t) slot]; ++k) {
+        n += tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] < n_dev_ ? 1 : 0;
+    }
+    return n;
 }
 
 bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
@@ -866,12 +898,24 @@ bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
     if (need <= have) {
         return true;
     }
-    if (need - have > (int64_t) free_.size()) {
+    if (need - have > (int64_t) n_free()) {
         return false;
     }
+    // streaming: the slot's pages that leave its newest window_ go to host pages first (their VRAM pages are then free
+    // for the new ones); a new page inside the window comes from VRAM while there is one, one outside it from RAM
+    const int32_t keep_from = window_ > 0 ? std::max<int32_t>(0, (int32_t) need - window_) : 0;
+    for (int32_t k = 0; k < std::min<int32_t>(have, keep_from) && !free_host_.empty(); ++k) {
+        int32_t & e = tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k];
+        if (e < n_dev_) {
+            const int32_t to = free_host_.back();
+            free_host_.pop_back();
+            moves_.emplace_back(e, to);  // (written before: the device copies it)
+            free_.push_back(e);
+            e = to;
+        }
+    }
     for (int32_t k = have; k < (int32_t) need; ++k) {
-        tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] = free_.back();
-        free_.pop_back();
+        tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] = take_page(k < keep_from);
     }
     count_[(size_t) slot] = (int32_t) need;
     ++version_;
@@ -889,7 +933,7 @@ void q4_kv_pages::truncate(int32_t slot, int64_t n_cells) {
     }
     for (int32_t k = have - 1; k >= (int32_t) keep; --k) {
         int32_t & e = tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k];
-        free_.push_back(e);
+        give_page(e);
         e = -1;
     }
     have = (int32_t) keep;
@@ -906,7 +950,7 @@ std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::copy(int32_t src, int32_t 
     }
     // dst's own pages come back first, so they count as free; checked before dst changes
     const int32_t n = count_[(size_t) src];
-    if ((int64_t) n > (int64_t) free_.size() + (int64_t) count_[(size_t) dst]) {
+    if ((int64_t) n > (int64_t) n_free() + (int64_t) count_[(size_t) dst]) {
         fail("q4_kv_pages: no free pages for a copy");
     }
     truncate(dst, 0);

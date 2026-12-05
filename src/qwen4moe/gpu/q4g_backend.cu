@@ -110,7 +110,7 @@ Q4_DEV float q4fb_round(uint32_t type, const float * src, int32_t i) {  // value
 
 Q4_DEV uint8_t * q4fb_page(const q4a_kv & kv, int32_t slot, int32_t c) {
     const int32_t page = kv.page_tab[(int64_t) slot * kv.max_pages + c / kv.page_cells];
-    return kv.pages + (uint64_t) page * kv.page_bytes;
+    return q4a_page_base(kv, page);
 }
 
 // the reference's dot product (eight partial sums, then a fixed tree), y in the KV type
@@ -162,6 +162,11 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (r / a.k0) * E + i];
     } else if (OP == q4fb_rows_gather) {
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (a.idx[r] / a.k0) * E + i];
+    } else if (OP == q4fb_kv_stage) {  // r: page pool0 + r; i: a word of the layer's region
+        const int32_t    k   = a.pool0 + r;
+        const int32_t    p   = a.kv.page_tab[(int64_t) a.slot * a.kv.max_pages + k];
+        const uint32_t * src = reinterpret_cast<const uint32_t *>(q4a_page_base(a.kv, p) + a.kv.k_off);
+        reinterpret_cast<uint32_t *>(a.y)[(int64_t) k * E + i] = src[i];
     } else if (OP == q4fb_rows_scatter) {
         a.y[(int64_t) a.idx[r] * E + i] = a.a[(int64_t) r * E + i];
     } else if (OP == q4fb_moe_combine) {
@@ -424,6 +429,7 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_moe_gather, a.n, (int64_t) a.T * a.k0)
         Q4FB_ELEM(q4fb_rows_gather, a.n, a.T)
         Q4FB_ELEM(q4fb_rows_scatter, a.n, a.T)
+        Q4FB_ELEM(q4fb_kv_stage, a.n, a.T)
         Q4FB_ELEM(q4fb_moe_combine, a.n, a.T)
         Q4FB_ELEM(q4fb_ple_gated, a.n, (int64_t) a.T * a.hc)
         Q4FB_ELEM(q4fb_kv_write, (int64_t) a.kv.nkv * a.kv.hd, a.T)
@@ -473,6 +479,7 @@ void q4fb_check() {
     Q4FB_CK(q4fb_moe_gather)
     Q4FB_CK(q4fb_rows_gather)
     Q4FB_CK(q4fb_rows_scatter)
+    Q4FB_CK(q4fb_kv_stage)
     Q4FB_CK(q4fb_moe_combine)
     Q4FB_CK(q4fb_ple_gated)
     Q4FB_CK(q4fb_kv_write)

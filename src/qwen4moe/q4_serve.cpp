@@ -968,6 +968,10 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
+    if (bi.kv_streaming) {  // KV streaming (a GPU backend's): the cells a sequence keeps in VRAM, the pages' RAM
+        l += strf(" kv_streaming=1 kv_resident=%lld kv_host_gb=", (long long) bi.kv_resident) +
+             num((double) bi.kv_host_bytes / 1e9, 3);
+    }
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
     l += " path=" + token_safe(opt.path);
     if (!opt.end_ids.empty()) {

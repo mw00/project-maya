@@ -235,7 +235,12 @@ class dev_backend final : public q4::backend {
         wo.mtp     = mtp_;
         wo.embd    = 0;
         wo.backend = di.backend;
-        const q4_mem_knobs knobs = q4_mem_knobs_env();
+        q4_mem_knobs knobs = q4_mem_knobs_env();
+        knobs.kv_stream    = opt.kv_streaming;
+        // KV streaming's window: every sequence's newest pages (and one being filled) in VRAM
+        const int64_t kv_res = opt.kv_resident > 0 ? opt.kv_resident : 16384;
+        kv_win_              = (int32_t) std::min<int64_t>(max_pg_, (kv_res + kl_.page_cells - 1) / kl_.page_cells);
+        const int32_t kv_dev = (int32_t) std::min<int64_t>((int64_t) n_s_ * max_pg_, (int64_t) n_s_ * (kv_win_ + 1));
         // expert parallel (--gpus with two devices or more): every further device holds routed experts and computes
         // them (q4_dev_forward.h q4_fwd_ep); its buffers come first, its weights get the rest of its memory
         const int      n_ep    = opt.devices.size() > 1 ? ops_->n_devices() - 1 : 0;
@@ -247,6 +252,22 @@ class dev_backend final : public q4::backend {
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
                                       16 * (ep_rows + hp.n_expert) + (4u << 10);
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
+        uint64_t    kv_rb = 0;  // the largest attention layer's region of a page (the prompt steps' stage)
+        for (uint32_t il = 0; il < hp.n_layer_all && il < kl_.k_off.size(); ++il) {
+            if (kl_.k_off[il] == q4_none) {
+                continue;
+            }
+            const uint64_t last = kl_.kp_off.empty() || kl_.kp_off[il] == q4_none ? kl_.v_off[il] : kl_.kp_off[il];
+            uint64_t       end  = kl_.page_bytes;
+            for (const std::vector<uint64_t> * v : {&kl_.k_off, &kl_.v_off, &kl_.kp_off}) {
+                for (uint64_t o : *v) {
+                    end = o != q4_none && o > last && o < end ? o : end;
+                }
+            }
+            kv_rb = std::max<uint64_t>(kv_rb, end - kl_.k_off[il]);
+        }
+        const uint64_t kv_stage = kv_rb * (uint64_t) max_pg_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_;
+        need.kv_window = kv_win_ < max_pg_ ? kl_.page_bytes * (uint64_t) kv_dev + kv_stage : 0;
         need.fixed += (uint64_t) n_ep * (8 * ep_rows * hp.n_embd + 4 * ep_rows + (4u << 10));
         for (int dv = 1; dv <= n_ep; ++dv) {
             const uint64_t u = q4_dev_usable(ops_->info(dv), opt.vram_reserve, q4::os::query_memory(), knobs.vram_cap);
@@ -298,7 +319,24 @@ class dev_backend final : public q4::backend {
         f_.state     = static_cast<uint8_t *>(take(b_state));
         ops_->fill(L_, f_.state, 0, (size_t) b_state);
         if (kl_.page_bytes > 0) {
-            f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
+            if (ms.kv_stream) {  // the window's pages in VRAM, every page's room in pinned RAM
+                f_.pages       = static_cast<uint8_t *>(take(kl_.page_bytes * (uint64_t) kv_dev));
+                f_.pages_host  = static_cast<uint8_t *>(tiers_->map_alloc(kv_bytes));
+                f_.n_dev_pages = kv_dev;
+                pages_.reset(new q4_kv_pages(kv_dev + n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_, kv_dev, kv_win_));
+                kv_host_     = kv_bytes;
+                f_.kv_stage  = static_cast<uint8_t *>(take(kv_rb * (uint64_t) max_pg_));
+                std::vector<int32_t> st_tab((size_t) n_s_ * (size_t) max_pg_);
+                for (size_t i = 0; i < st_tab.size(); ++i) {
+                    st_tab[i] = (int32_t) (i % (size_t) max_pg_);
+                }
+                int32_t * stt = static_cast<int32_t *>(take(4 * st_tab.size()));
+                ops_->copy(L_, stt, st_tab.data(), 4 * st_tab.size());
+                f_.stage_tab = stt;
+            } else {
+                f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
+                kv_win_  = 0;
+            }
         }
         f_.page_tab = static_cast<int32_t *>(take(b_ptab));
         upload_pages(true);
@@ -365,6 +403,9 @@ class dev_backend final : public q4::backend {
         info_.experts_ram   = n_tier[1];
         info_.embd_input    = false;
         info_.mtp           = mtp_;
+        info_.kv_streaming  = kv_win_ > 0;
+        info_.kv_resident   = (int64_t) kv_win_ * kl_.page_cells;
+        info_.kv_host_bytes = kv_host_;
         for (int dv = 1; dv <= n_ep; ++dv) {
             uint64_t held = 0;
             for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
@@ -477,8 +518,7 @@ class dev_backend final : public q4::backend {
             return;
         }
         for (const auto & pr : pages_->copy(src, dst)) {
-            ops_->copy(L_, f_.pages + (uint64_t) pr.second * kl_.page_bytes,
-                       f_.pages + (uint64_t) pr.first * kl_.page_bytes, (size_t) kl_.page_bytes);
+            ops_->copy(L_, page_addr(pr.second), page_addr(pr.first), (size_t) kl_.page_bytes);
         }
         ops_->copy(L_, slot_ptr(dst), slot_ptr(src), (size_t) sl_.slot_bytes);
         // the raw indexer keys of every cell (a copy's cuts re-pool from them, as the source's do)
@@ -963,7 +1003,14 @@ class dev_backend final : public q4::backend {
         if (pg < 0) {
             throw error("GPU backend: a cell of the sequence has no KV page");
         }
-        return f_.pages + (uint64_t) pg * kl_.page_bytes;
+        return page_addr(pg);
+    }
+
+    // page p: in VRAM, or (KV streaming) from f_.n_dev_pages up in pinned RAM
+    uint8_t * page_addr(int32_t p) const {
+        return f_.pages_host != nullptr && p >= f_.n_dev_pages
+                   ? f_.pages_host + (uint64_t) (p - f_.n_dev_pages) * kl_.page_bytes
+                   : f_.pages + (uint64_t) p * kl_.page_bytes;
     }
 
     void put_geometry(st_writer & w) const {
@@ -1430,6 +1477,10 @@ class dev_backend final : public q4::backend {
         if (!force && pages_->version() == pages_ver_) {
             return;
         }
+        // KV streaming: the pages that left the window move to RAM first (in the queue's order: after every write)
+        for (const auto & mv : pages_->take_moves()) {
+            ops_->copy(L_, page_addr(mv.second), page_addr(mv.first), (size_t) kl_.page_bytes);
+        }
         const std::vector<int32_t> & t = pages_->table();
         ops_->copy(L_, const_cast<int32_t *>(f_.page_tab), t.data(), t.size() * sizeof(int32_t));
         pages_ver_ = pages_->version();
@@ -1454,6 +1505,8 @@ class dev_backend final : public q4::backend {
     q4_fwd                           f_;
     std::vector<void *>              allocs_;
     std::vector<std::pair<int, void *>> ep_allocs_;  // expert parallel: the further devices' buffers
+    int32_t                          kv_win_  = 0;  // KV streaming: pages a sequence keeps in VRAM (0: no streaming)
+    uint64_t                         kv_host_ = 0;  // and the pinned bytes of its pages in RAM
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;
     std::map<int32_t, rp_t>          rps_;

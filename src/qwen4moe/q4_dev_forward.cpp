@@ -219,9 +219,53 @@ struct runner {
         return s;
     }
 
+    // KV streaming: the bytes of layer il's region of a page (its K, V and pooled keys, from k_off to the next part)
+    uint64_t kv_region(int il) const {
+        const q4_kv_layout & kl   = *f.kl;
+        const uint64_t       last = kl.kp_off.empty() || kl.kp_off[(size_t) il] == q4_none ? kl.v_off[(size_t) il]
+                                                                                          : kl.kp_off[(size_t) il];
+        uint64_t end = kl.page_bytes;
+        for (const std::vector<uint64_t> * v : {&kl.k_off, &kl.v_off, &kl.kp_off}) {
+            for (uint64_t o : *v) {
+                if (o != q4_none && o > last && o < end) {
+                    end = o;
+                }
+            }
+        }
+        return end - kl.k_off[(size_t) il];
+    }
+
+    // KV streaming in a prompt step: pages lo .. hi-1 of the step's slot, layer il's region, into the VRAM stage;
+    // returns the view of the stage (page k at k * region bytes)
+    q4a_kv kv_staged(int il, const q4a_kv & kv, int32_t lo, int32_t hi) {
+        const uint64_t rb = kv_region(il);
+        if (hi > lo) {
+            q4a_fb g  = fb0(q4fb_kv_stage);
+            g.T       = hi - lo;
+            g.n       = (int32_t) (rb / 4);
+            g.pool0   = lo;
+            g.n_pools = hi;
+            g.kv      = kv;
+            g.y       = reinterpret_cast<float *>(f.kv_stage);
+            f.fb->fb(f.L, g);
+        }
+        q4a_kv s      = kv;
+        s.pages       = f.kv_stage;
+        s.pages_host  = nullptr;
+        s.n_dev_pages = 0;
+        s.page_bytes  = rb;
+        s.page_tab    = f.stage_tab;
+        s.v_off       = kv.v_off - kv.k_off;
+        s.kp_off      = kv.kp_off >= kv.k_off ? kv.kp_off - kv.k_off : 0;
+        s.k_off       = 0;
+        return s;
+    }
+
     q4a_kv kv_of(int il) const {
         q4a_kv k{};
-        k.pages      = f.pages;
+        k.pages       = f.pages;
+        k.pages_host  = f.pages_host;
+        k.n_dev_pages = f.n_dev_pages;
         k.page_bytes = f.kl->page_bytes;
         k.page_cells = f.kl->page_cells;
         k.page_tab   = f.page_tab;
@@ -373,6 +417,13 @@ struct runner {
         const q4a_kv  kv   = kv_of(il);
         const int32_t * picked = nullptr;
         int32_t         n_top  = 0;
+        // KV streaming in a prompt step: the layer's region of every page staged in VRAM once (score, attention)
+        // (a decode step too while the layer's region of the sequence's pages is small: its query heads would read each
+        // K/V row across PCIe again and again; past 64 MiB they read in place, the QSA layers only their picked pools)
+        const int32_t npg    = (int32_t) ((st.n0 + T + f.kl->page_cells - 1) / f.kl->page_cells);
+        const bool    stage  = f.kv_stage != nullptr && (T > 1 || (uint64_t) npg * kv_region(il) <= (64ull << 20));
+        bool          staged = false;
+        q4a_kv        kvs    = kv;
         if (L.qsa) {
             mm(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
             const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
@@ -415,7 +466,11 @@ struct runner {
                 s.kp      = (int32_t) d.kp;
                 s.n_pools = st.n_pools;
                 s.alpha   = 1.0f / std::sqrt((float) d.idim);
-                s.kv      = kv;
+                if (stage) {
+                    kvs    = kv_staged(il, kv, 0, npg);
+                    staged = true;
+                }
+                s.kv      = kvs;
                 s.kv.hd   = (int32_t) d.idim;
                 f.fb->fb(f.L, s);
                 f.h_f.resize((size_t) (T * n_pool));
@@ -453,6 +508,9 @@ struct runner {
         w.b      = B(B_V);
         w.kv     = kv;
         f.fb->fb(f.L, w);
+        if (stage) {  // the step's own cells into the stage (all of it when the score did not stage it)
+            kvs = kv_staged(il, kv, staged ? (int32_t) (st.n0 / f.kl->page_cells) : 0, npg);
+        }
         q4a_fb a  = fb0(q4fb_attn);
         a.a       = B(B_Q);
         a.lda     = (int32_t) hd;
@@ -467,7 +525,7 @@ struct runner {
         a.nh      = (int32_t) nh;
         a.nkv     = (int32_t) nkvh;
         a.alpha   = 1.0f / std::sqrt((float) hd);
-        a.kv      = kv;
+        a.kv      = kvs;
         f.fb->fb(f.L, a);
         mm(L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
     }
