@@ -152,18 +152,21 @@ class NoModel(unittest.TestCase):
         rc, out, err = run(["--version"])
         self.assertEqual(rc, 0, f"--version exit code {rc}: {err}")
         lines = [x for x in out.splitlines() if x.strip()]
-        self.assertEqual(len(lines), 1, f"--version printed {len(lines)} lines: {out!r}")
+        self.assertEqual(len(lines), 2, f"--version printed {len(lines)} lines: {out!r}")
         name, _, version = lines[0].partition(" ")
         self.assertEqual(name, "maya-qwen4moe")
         self.assertTrue(version.strip(), f"--version has no version: {lines[0]!r}")
         self.assertIsNone(re.fullmatch(r"-?\d+", version.strip()), "an all-digits version is read as an int")
+        self.assertEqual(lines[1], "Qwen4 engine by Peasant Smith / Project Maya - "
+                                   "https://github.com/mw00/project-maya",
+                         f"--version: no Attribution Notice on the second line: {out!r}")
 
     def test_11_help(self):
         rc, out, err = run(["--help"])
         self.assertEqual(rc, 0, f"--help exit code {rc}: {err}")
         text = out
         for flag in ("--serve", "--info", "--ids", "--prompt-ids", "--tokens", "-n", "--n-predict", "--dump-logits",
-                     "--model", "--max-context", "--version", "--help"):
+                     "--model", "--max-context", "--version", "--help", "--licence", "--license"):
             self.assertIn(flag, text, f"--help does not name {flag}")
         self.assertIn("usage:", text, f"--help has no usage line: {text[:200]!r}")
         rc2, out2, _ = run(["-h"])

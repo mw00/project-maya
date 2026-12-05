@@ -357,6 +357,75 @@ class CleanGuardTest(GuardCase):
         self.assertEqual(run_guard("--no-such-option").returncode, 2)
 
 
+class LicenceTest(GuardCase):
+    """L1, the licence: the engine's four LICENSE copies, the SPDX header report, --licence-enforce, and the root
+    LICENSE that must stay MIT."""
+
+    LICENCE_TEXT = ("Project Maya Attribution License, version 1.0 (a test fixture)\n\n"
+                    "Permission is hereby granted, free of charge, to any person obtaining a copy.\n")
+    SPDX = "SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0"
+
+    def test_1_report_mode_lists_and_does_not_fail(self):
+        tree = Tree({"LICENSE": "MIT License\n\nPermission is hereby granted, free of charge.\n",
+                     "src/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                     "tests/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                     "tools/qwen4/LICENSE": self.LICENCE_TEXT,
+                     "docs/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                     "src/qwen4moe/a.cpp": "// Project Maya - qwen4moe\nint a();\n",
+                     "src/qwen4moe/b.cpp": "// " + self.SPDX + "\nint b();\n",
+                     "docs/qwen4moe/NOTES.md": "# notes\n"})
+        try:
+            r, report = tree.guard("--no-git")
+        finally:
+            tree.close()
+        self.assertIsNotNone(report, f"no JSON report (exit {r.returncode}):\n{r.stdout}{r.stderr}")
+        self.assertEqual(r.returncode, 0, "a missing header must not fail in report mode:\n" +
+                         "\n".join(v["message"] for v in report["violations"]))
+        self.assertEqual(report["licence"]["missing_headers"], ["src/qwen4moe/a.cpp"])
+        self.assertTrue(any("src/qwen4moe/a.cpp" in n for n in report["notes"]), "the report does not list the file")
+
+    def test_2_enforce_fails_on_the_listed_files(self):
+        files = {"LICENSE": "MIT License\n\nPermission is hereby granted, free of charge.\n",
+                 "src/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                 "tests/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                 "tools/qwen4/LICENSE": self.LICENCE_TEXT,
+                 "docs/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                 "src/qwen4moe/a.cpp": "// Project Maya - qwen4moe\nint a();\n",
+                 "src/qwen4moe/b.cpp": "// " + self.SPDX + "\nint b();\n"}
+        report = self.check_tree(files, [("L1", "src/qwen4moe/a.cpp", 0)], "--no-git", "--licence-enforce")
+        self.assertEqual(report["licence"]["missing_headers"], ["src/qwen4moe/a.cpp"])
+        self.assertEqual(report["counts"]["L1"], 1)
+
+    def test_3_a_copy_that_differs_a_header_outside_and_a_root_that_is_not_mit(self):
+        files = {"LICENSE": "Apache License\n\nVersion 2.0.\n",
+                 "src/qwen4moe/LICENSE": self.LICENCE_TEXT,
+                 "tests/qwen4moe/LICENSE": "another licence\n",
+                 "src/core/note.cpp": "// " + self.SPDX + "\nint note;\n"}
+        self.check_tree(files, [("L1", "LICENSE", 0), ("L1", "tests/qwen4moe/LICENSE", 0),
+                                ("L1", "src/core/note.cpp", 0)], "--no-git")
+
+    def test_4_this_repository(self):
+        """The four copies of the licence in this repository are one text, the root LICENSE is still MIT, and
+        --licence-enforce fails on exactly the engine-path files the report lists (until the header sweep lands)."""
+        want_path = os.path.join(ROOT, "src", "qwen4moe", "LICENSE")
+        with open(want_path, "rb") as fh:
+            want = fh.read()
+        self.assertTrue(want, "src/qwen4moe/LICENSE is empty")
+        for rel in ("tests/qwen4moe/LICENSE", "tools/qwen4/LICENSE", "docs/qwen4moe/LICENSE"):
+            with open(os.path.join(ROOT, *rel.split("/")), "rb") as fh:
+                self.assertEqual(fh.read(), want, f"{rel} is not src/qwen4moe/LICENSE byte for byte")
+        with open(os.path.join(ROOT, "LICENSE"), encoding="utf-8", errors="replace") as fh:
+            self.assertTrue(fh.read().lstrip().lower().startswith("mit license"), "the root LICENSE is not MIT")
+        r = run_guard("--root", ROOT, "--json", "--licence-enforce")
+        report = json.loads(r.stdout)
+        self.assertTrue(report["licence"]["enforce"])
+        listed = set(report["licence"]["missing_headers"])
+        found = {v["path"] for v in report["violations"] if v["rule"] == "L1"}
+        self.assertEqual(found, listed, "--licence-enforce does not fail on exactly the files the report lists")
+        self.assertEqual(r.returncode, 1 if listed else 0,
+                         f"expected exit {1 if listed else 0}, got {r.returncode}:\n{r.stderr[-500:]}")
+
+
 class RegressionTest(GuardCase):
     """The Step 1 clean-room review's problems, one test each (P0, P2 to P10), and its controls."""
 

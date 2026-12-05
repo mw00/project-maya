@@ -36,8 +36,10 @@ checklist `serve/test_qwen4moe_contract.py` follows.
 
 ### 1.1 The command line the server runs
 
-- `maya-qwen4moe --version` prints `maya-qwen4moe <version>` and `--help` (also `-h`) the usage: how the engine is run
-  and its flags; both exit 0 and write nothing to stderr, needing no model (q4_main.cpp; the contract test runs them).
+- `maya-qwen4moe --version` prints two lines, `maya-qwen4moe <version>` and then its Attribution Notice
+  (LICENSES.md); `--help` (also `-h`) prints the usage: how the engine is run and its flags; `--licence` (also the
+  American spelling `--license`) prints the engine's licence in full, the Project Maya Attribution License 1.0. Each
+  exits 0 and writes nothing to stderr, needing no model (q4_main.cpp; the contract tests run them).
 - `Popen([exe, "--serve", *args], cwd=cwd, stdin=PIPE, stdout=PIPE, stderr=<log>, text=True, encoding="utf-8",
   bufsize=1, env=env)` (server.py:1178-1179). `<log>` is the config's `"log"` file opened for append, or DEVNULL
   without one (server.py:1169-1170). The command is kept for restarts (server.py:1166, 1438-1470).
@@ -1072,22 +1074,25 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     template, a `<|im_start|>tool` turn, 41 blocks): `is Qwen4, decided by <that signal>`, then exit code 1 (no
     tensors to load).
 
-30. `test_29_version_and_help` [1.1] `--version` prints `maya-qwen4moe <version>`, not a digits-only version;
-    `--help` and `-h` print the usage (`usage: maya-qwen4moe --serve --model ...` and its flags); each exits 0,
-    writes nothing to stderr, and needs no model and no `--serve`.
-
-31. `test_31_cold` [7.2] `cold=1` on a request reads its prompt from 0 (`reused 0`) and writes the warm request's
+30. `test_29_version_and_help` [1.1] `--version` prints two lines, `maya-qwen4moe <version>` then its Attribution
+    Notice (so not a digits-only version); `--help` and `-h` print the usage
+    (`usage: maya-qwen4moe --serve --model ...` and its flags); each exits 0, writes nothing to stderr, and needs no
+    model and no `--serve`.
+31. `test_30_licence` [1.1, licence] `--licence` and its American spelling `--license` print the engine's licence in
+    full - byte for byte `src/qwen4moe/LICENSE`, the Project Maya Attribution License 1.0 - and exit 0, nothing on
+    stderr, no model needed.
+32. `test_31_cold` [7.2] `cold=1` on a request reads its prompt from 0 (`reused 0`) and writes the warm request's
     tokens; the points it took still serve the next warm request; `MAYA_Q4_NO_REUSE=1` does it for every request of
     a start (its log line says so) and, with `MAYA_Q4_SLOT_KEEP=1`, a conversation set aside is not taken back -
     while the same requests with reuse on do take it back; `cold=2` is refused.
-32. `test_32_kept_conversations` [7.3] the kept conversations' file through the real engine: an agent's parent is set
+33. `test_32_kept_conversations` [7.3] the kept conversations' file through the real engine: an agent's parent is set
     aside when a worker behind the same system prompt takes over, written at QUIT (`slots: wrote N conversations`),
     read before the next READY (`slots: read 2 conversations`), and its next turn reuses its prompt's end with the
     same tokens.
-33. `test_33_tail_position` [7.4] `tail=<pos>` keeps a restore point at a position of the prompt: a later prompt that
+34. `test_33_tail_position` [7.4] `tail=<pos>` keeps a restore point at a position of the prompt: a later prompt that
     leaves this one there goes on from exactly `pos`; without the key it goes back to the prompt's own point (a
     lesser position).
-34. `test_02b_steering` [2, 3.2] an engine started with `--control-vector-scaled FILE:1 --cvec-mode project --ablate
+35. `test_02b_steering` [2, 3.2] an engine started with `--control-vector-scaled FILE:1 --cvec-mode project --ablate
     FILE --ablate-default off` (a control vector the test writes with the model's hidden size): INFO `cvec=1` and
     `ablate=1 ablate_default=0`; `cvec=1`, `cvec=0`, `ablate=1`, `ablate=0` and both together each answer one token;
     `cvec=2` refused (4.9), then the engine answers as before.

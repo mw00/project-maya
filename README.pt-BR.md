@@ -34,6 +34,10 @@ Modelos desse tamanho costumam precisar de um datacenter. O Maya roda cinco dele
 - **Várias requisições ao mesmo tempo:** até 8 respondidas juntas com GLM-5.3-Flash, DeepSeek-V4.1-Flash e MiniMax-M3.1-Flash - para agentes que rodam várias sessões, ou várias pessoas em um só PC.
 - **Tudo incluído:** um chat e um monitor ao vivo no navegador, imagens nos modelos que as leem, níveis de raciocínio, uma página Models que baixa, carrega e apaga modelos, um botão Turbo e uma instalação com um só comando.
 
+O motor Qwen4 (`src/qwen4moe/`) tem licença própria, a Project Maya Attribution License 1.0:
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — o
+[LICENSES.md](LICENSES.md) lista os caminhos.
+
 ## <a name="quick-start"></a>Início rápido
 
 ```sh
@@ -353,6 +357,8 @@ Relatos de velocidade, relatos de bugs e pull requests são bem-vindos: o [CONTR
 - Os modelos: [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) da zai-org (MIT); as quantizações do Maya e o arquivo do codificador de imagens são feitos a partir dos pesos divulgados pela zai-org e mantêm a licença dela. [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) da DeepSeek (MIT); a quantização do Maya, suas tabelas Engram e o drafter são feitos a partir dos pesos divulgados pela DeepSeek e mantêm a licença dela; a torre de visão vem do checkpoint da DeepSeek, a opção GGUF vem dos [GGUFs da unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) e as opções EXL3 são da turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) e da LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) e [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)). O drafter DFlash2 opcional ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF), de Anbeeld) é CC BY-NC-ND 4.0, só para uso não comercial, e só é baixado quando você o escolhe.
 - A fonte do painel: Outfit (SIL Open Font License 1.1, `serve/web/fonts/OFL.txt`); seus ícones: [Lucide](https://lucide.dev) (ISC License, `serve/web/LICENSE.lucide.txt`); sua biblioteca de UI: [Preact](https://preactjs.com) (MIT License) com [htm](https://github.com/developit/htm) (Apache License 2.0), embutidos em `serve/web/preact.js` com seus avisos.
 - O Maya é de código aberto sob a [MIT License](LICENSE); os avisos em [LICENSE](LICENSE) e `third_party/` acompanham cada cópia.
+
+**A única exceção** é o motor Qwen4 — `src/qwen4moe/`, seus testes, ferramentas e documentos, `tools/qwen4moe_*.py`, `tools/test_qwen4moe_*.py` e `cmake/qwen4moe.cmake` —, que está sob a **Project Maya Attribution License 1.0** (identificador SPDX `LicenseRef-Maya-Attribution-1.0`): *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*. Ele não é MIT, e um programa construído sobre ele precisa exibir esse aviso. O [LICENSES.md](LICENSES.md) lista cada caminho e sua licença.
 
 ---
 

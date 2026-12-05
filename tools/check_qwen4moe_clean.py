@@ -64,6 +64,17 @@ ignored), or walks the directory when it is not the top of a git checkout. It fa
   R6 words      the two names the project's wording rules ban (the legacy project's name and one more), in any
                 letter case, in the content or path of a clean-set file or of the engine's documents
                 (DOC_PATTERNS). The guard holds them only rot13-encoded and masks them in everything it prints.
+  L1 licence    the engine paths (src/qwen4moe/, tests/qwen4moe/, tools/qwen4/, docs/qwen4moe/,
+                tools/qwen4moe_*.py, tools/test_qwen4moe_*.py, cmake/qwen4moe.cmake) are under the Project Maya
+                Attribution License 1.0, the rest of Maya stays MIT (LICENSES.md). It fails on: an engine LICENSE
+                that is not byte for byte src/qwen4moe/LICENSE, a file outside the engine paths that carries the
+                engine's SPDX header (SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0), and a root LICENSE
+                that is no longer MIT. The engine-path source files without that header are listed in REPORT mode
+                and do not fail, until --licence-enforce turns the list into a failure (the lead turns it on after
+                the header sweep). The scan takes the kinds that carry a comment header (code, scripts, CMake,
+                HTML). The engine's documents are outside it on purpose - each carries the 'Project Maya -
+                qwen4moe' credit line, and docs/qwen4moe/LICENSE holds the licence text in their directory - and
+                a data file or a binary has nowhere to put one.
 
 R4 and R5 compare source code only (C, C++, CUDA, HIP, SYCL, Metal, Python, CMake, shell, batch, PowerShell,
 JavaScript, CSS, HTML); data and documents (JSON, Jinja, Markdown, text, binaries) are left out. A line is trivial
@@ -77,6 +88,7 @@ With --base REF the guard also prints the lines added to and removed from each l
 
 Usage:
   python3 tools/check_qwen4moe_clean.py [--root PATH] [--base REF] [--json] [--verbose] [--assume-wired] [--no-git]
+                                        [--licence-enforce]
   python3 tools/check_qwen4moe_clean.py --self-test
 
 Exit status: 0 when clean, 1 on a violation (or a failed self-test), 2 on a usage or internal error.
@@ -128,6 +140,23 @@ CLEAN_EXCLUDED = ("docs", "data", "ref", "third_party")  # never in the clean se
 CORPUS_EXCLUDED = ("third_party", "ref")                 # never legacy code
 DOC_PATTERNS = ("docs/qwen4moe/**", "docs/QWEN4MOE_*")   # the engine's documents: R6 only
 GENERATED_DIRS = ("bench/qwen4moe",)  # git-ignored output of make_tiny_gguf.py and q4oracle.py (directory walk only)
+
+# L1, the licence: the owner's decision that the engine gets its own licence (the Project Maya Attribution License
+# 1.0) while the rest of Maya stays MIT. The engine paths below hold the same LICENSE text, four copies of it, and
+# their files should carry its SPDX header; the header scan is a report until --licence-enforce turns it into a
+# failure. A file outside the engine paths must not carry that header, and the root LICENSE must stay MIT.
+ENGINE_LICENSE = "src/qwen4moe/LICENSE"
+ENGINE_LICENSE_COPIES = (ENGINE_LICENSE, "tests/qwen4moe/LICENSE", "tools/qwen4/LICENSE", "docs/qwen4moe/LICENSE")
+ENGINE_LICENSE_PATTERNS = ("src/qwen4moe/**", "tests/qwen4moe/**", "tools/qwen4/**", "tools/qwen4moe_*.py",
+                           "tools/test_qwen4moe_*.py", "docs/qwen4moe/**", "cmake/qwen4moe.cmake")
+ENGINE_SPDX = "SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0"
+# (a real header line: the marker in a comment, as a source file carries it; a test fixture that spells the marker in a
+#  string is not a header)
+_ENGINE_SPDX_LINE = re.compile(r"(?m)^[ \t]*(?://+|#+|/\*+|\*+|<!--|;+|--+|rem[ \t]|')[ \t]*"
+                               + re.escape(ENGINE_SPDX) + r"[ \t]*(?:\*/|-->)?[ \t]*$")
+LICENSE_RULE = "L1"
+LICENSE_TOOL = "tools/check_qwen4moe_clean.py"  # holds ENGINE_SPDX itself, outside the engine paths, on purpose
+ROOT_LICENSE = "LICENSE"
 
 REF_CORPUS = ("ref/llama.cpp-qwen4/**",)
 WINDOW = 8
@@ -438,7 +467,9 @@ class Report:
         return not self.violations
 
     def counts(self):
-        return {r: sum(1 for f in self.violations if f.rule == r) for r in RULES}
+        # (a licence finding, L1, is a rule of its own: count it with the others, whether or not it is in RULES)
+        rules = list(RULES) + sorted({f.rule for f in self.violations if f.rule not in RULES})
+        return {r: sum(1 for f in self.violations if f.rule == r) for r in rules}
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -2373,10 +2404,81 @@ def base_changes(root, ref):
 
 
 # ------------------------------------------------------------------------------------------------------------------
+# L1: the licence (the engine paths under the Project Maya Attribution License 1.0, the rest of Maya MIT)
+# ------------------------------------------------------------------------------------------------------------------
+
+def in_engine_licence_paths(rel):
+    """True for a path the owner put under the engine's own licence: the engine paths (docs/qwen4moe and the
+    tools' scripts included), a wider set than the plan's clean set, which the guard's other rules scan."""
+    return any(_match(p, rel) for p in ENGINE_LICENSE_PATTERNS)
+
+
+def check_licences(repo, texts, rep, enforce=False):
+    """L1. The engine's licence, in two modes.
+
+    Report mode (the default): it lists the engine-path files that carry no SPDX header for the licence
+    (SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0) and does not fail on them: the header sweep comes
+    later, and --licence-enforce turns the list into a failure when it does.
+
+    It always fails on: an engine LICENSE (one of the four copies) that is missing or not byte for byte
+    src/qwen4moe/LICENSE, a file outside the engine paths that carries the engine's SPDX header (the licence must
+    not spread over the rest of Maya, which is MIT), and a root LICENSE that is no longer MIT. A tree without
+    src/qwen4moe/LICENSE (a fixture, an older checkout) has the licence checks skipped, with a note."""
+    lic = {"enforce": bool(enforce), "missing_headers": [], "copies": []}
+    rep.info["licence"] = lic
+    if ENGINE_LICENSE not in repo.file_set:
+        lic["skipped"] = True
+        rep.note(f"licence: {ENGINE_LICENSE} is not in the tree: the licence checks (L1) are skipped")
+        return
+    want = repo.data(ENGINE_LICENSE)
+    for rel in ENGINE_LICENSE_COPIES[1:]:
+        if rel not in repo.file_set:
+            rep.add(LICENSE_RULE, rel, 0, f"the engine's licence copy is missing ({ENGINE_LICENSE} has it)")
+        elif repo.data(rel) != want:
+            rep.add(LICENSE_RULE, rel, 0, f"the licence here differs from {ENGINE_LICENSE} (one text, copied)")
+        else:
+            lic["copies"].append(rel)
+    if ROOT_LICENSE not in repo.file_set:
+        rep.add(LICENSE_RULE, ROOT_LICENSE, 0, "the root LICENSE is missing (the rest of Maya is MIT)")
+    else:
+        lines = (repo.text(ROOT_LICENSE) or "").splitlines()
+        first = next((ln.strip() for ln in lines if ln.strip()), "")
+        if not first.lower().startswith("mit license"):
+            rep.add(LICENSE_RULE, ROOT_LICENSE, 0, f"the root LICENSE is no longer MIT (its first line: {first[:60]!r})")
+    # a header outside the engine paths: the engine's licence must not spread over the rest of Maya
+    for rel in repo.files:
+        if rel == LICENSE_TOOL or in_engine_licence_paths(rel):
+            continue
+        text = texts.get(rel)
+        if text is None:
+            text = repo.text(rel)
+        if text is not None and _ENGINE_SPDX_LINE.search(text):
+            rep.add(LICENSE_RULE, rel, 0, "carries the Qwen4 engine's SPDX header outside the engine paths")
+    # the engine-path files that should carry the header, and do not (a report until --licence-enforce)
+    for rel in repo.files:
+        if not in_engine_licence_paths(rel) or _base(rel) == "LICENSE":
+            continue
+        text = texts.get(rel)
+        if text is None:
+            text = repo.text(rel)
+        # (only a file whose kind carries a comment header: a data file (.gitattributes, .rgb, .json) or a binary
+        #  has nowhere to put one, and a document is outside this sweep on purpose (the docstring's L1 says why),
+        #  so that the source sweep can satisfy --licence-enforce)
+        if text is None or code_style(rel) is None:
+            continue
+        if not _ENGINE_SPDX_LINE.search(text):
+            lic["missing_headers"].append(rel)
+            if enforce:
+                rep.add(LICENSE_RULE, rel, 0, f"no SPDX header for the engine's licence ({ENGINE_SPDX})")
+            else:
+                rep.note(f"licence: {rel}: no SPDX header for the engine's licence ({ENGINE_SPDX})")
+
+
+# ------------------------------------------------------------------------------------------------------------------
 # Driver and output
 # ------------------------------------------------------------------------------------------------------------------
 
-def run_guard(root, assume_wired=False, base=None, use_git=True):
+def run_guard(root, assume_wired=False, base=None, use_git=True, licence_enforce=False):
     t0 = time.monotonic()
     repo = Repo(root, use_git=use_git)
     rep = Report(repo.root)
@@ -2420,6 +2522,7 @@ def run_guard(root, assume_wired=False, base=None, use_git=True):
     check_imports(repo, scan, texts, rep)
     check_copies(repo, scan, texts, styles, rep)
     check_vendored(repo, scan, rep)
+    check_licences(repo, texts, rep, enforce=licence_enforce)
     rep.violations.sort(key=lambda f: (f.rule, f.path, f.line, f.message))
     rep.waived.sort(key=lambda f: (f.rule, f.path, f.line, f.message))
     rep.stats["scanned_files"] = len(scan)
@@ -2462,6 +2565,7 @@ def report_dict(rep):
         "integration_imports": rep.info.get("integration_imports", {}),
         "base": rep.info.get("base"),
         "legacy_changes": {k: {"added": v[0], "removed": v[1]} for k, v in rep.info.get("legacy_changes", {}).items()},
+        "licence": rep.info.get("licence"),
         "allowlists": allowlists(),
     }
 
@@ -2479,6 +2583,15 @@ def report_text(rep, verbose=False):
         out.append(f"{f.location()}: {f.rule} (waived): {f.message}")
     for n in rep.notes:
         out.append(f"note: {n}")
+    lic = rep.info.get("licence")
+    if lic:
+        if lic.get("skipped"):
+            out.append(f"licence: not checked (no {ENGINE_LICENSE})")
+        else:
+            n = len(lic.get("missing_headers", []))
+            out.append(f"licence: {n} engine-path file(s) without the SPDX header"
+                       + (" (--licence-enforce: a failure)" if lic["enforce"] else
+                          " (report only; --licence-enforce makes it a failure)"))
     base = rep.info.get("base")
     if base:
         changes = rep.info.get("legacy_changes", {})
@@ -2516,6 +2629,9 @@ def main(argv=None):
                     help="check what the engine would inherit from the top-level CMakeLists.txt even before it "
                          "includes cmake/qwen4moe.cmake")
     ap.add_argument("--no-git", action="store_true", help="walk the directory instead of asking git for the files")
+    ap.add_argument("--licence-enforce", action="store_true",
+                    help="make the licence check (L1) fail on an engine-path file without the engine's SPDX header "
+                         "(by default that list is a report only)")
     ap.add_argument("--self-test", action="store_true",
                     help="build temporary trees with violations of every rule and a clean one, and check the verdicts")
     args = ap.parse_args(argv)
@@ -2526,7 +2642,8 @@ def main(argv=None):
         print(mask(f"error: --root {root} is not a directory"), file=sys.stderr)
         return 2
     try:
-        rep = run_guard(root, assume_wired=args.assume_wired, base=args.base, use_git=not args.no_git)
+        rep = run_guard(root, assume_wired=args.assume_wired, base=args.base, use_git=not args.no_git,
+                        licence_enforce=args.licence_enforce)
     except BaseError as e:
         print(mask(f"error: {e}"), file=sys.stderr)
         return 2
@@ -3192,6 +3309,63 @@ def self_test():
         check("command line: a missing --root exits 2", r.returncode == 2)
         r = subprocess.run(cli + ["--root", clean, "--base", "main"], capture_output=True, text=True)
         check("command line: --base outside a git checkout exits 2", r.returncode == 2, r.stderr[-300:])
+
+        # 3b. the licence (L1): the four copies of the engine's text, the root LICENSE that stays MIT, the SPDX
+        #     header report and --licence-enforce, and the engine's header that strays outside the engine paths
+        lic_text = ("Project Maya Attribution License, version 1.0 (a self-test fixture)\n\n"
+                    "Permission is hereby granted, free of charge, to any person obtaining a copy.\n")
+        lic_files = dict(clean_files)
+        for rel in ENGINE_LICENSE_COPIES:
+            lic_files[rel] = lic_text
+        lic_files["LICENSE"] = "MIT License\n\nPermission is hereby granted, free of charge.\n"
+        lic_files["docs/qwen4moe/NOTES.md"] = "# notes\n"
+        # (a data file and a document in the engine paths: they carry no comment header, and are not listed)
+        lic_files["tests/qwen4moe/vision/.gitattributes"] = "*.rgb -text\n"
+        lic_files["tests/qwen4moe/vision/nonsquare.rgb"] = "0 0 0\n"
+        good = os.path.join(tmp, "licence-ok")
+        _write_tree(good, lic_files)
+        rep = run_guard(good)
+        check("licence: the four copies and an MIT root LICENSE pass in report mode", rep.ok,
+              "; ".join(f"{f.location()} {f.rule} {f.message}" for f in rep.violations)[:2000])
+        check("licence: the four copies are one text",
+              sorted(rep.info.get("licence", {}).get("copies", [])) == sorted(ENGINE_LICENSE_COPIES[1:]),
+              str(rep.info.get("licence"))[:1000])
+        no_head = rep.info.get("licence", {}).get("missing_headers", [])
+        check("licence: the engine-path files without the SPDX header are listed, and only those",
+              "src/qwen4moe/q4_ok.cpp" in no_head and all(in_engine_licence_paths(p) for p in no_head),
+              str(no_head)[:1000])
+        check("licence: a data file and a document in the engine paths are not listed (no header belongs in them)",
+              "tests/qwen4moe/vision/.gitattributes" not in no_head and
+              "tests/qwen4moe/vision/nonsquare.rgb" not in no_head, str(no_head)[:1000])
+        check("licence: the report prints that list and does not fail on it",
+              "note: licence: src/qwen4moe/q4_ok.cpp" in report_text(rep) and "report only" in report_text(rep))
+        rep = run_guard(good, licence_enforce=True)
+        check("licence: --licence-enforce fails on every file it listed", not rep.ok and
+              {f.rule for f in rep.violations} == {LICENSE_RULE} and
+              len(rep.violations) == len(no_head), f"{len(rep.violations)} finding(s) / {len(no_head)} listed")
+        headed = dict(lic_files)
+        headed["src/qwen4moe/q4_ok.cpp"] = "// " + ENGINE_SPDX + "\n" + clean_files["src/qwen4moe/q4_ok.cpp"]
+        headed_dir = os.path.join(tmp, "licence-headed")
+        _write_tree(headed_dir, headed)
+        rep = run_guard(headed_dir, licence_enforce=True)
+        check("licence: a file that carries the header is not listed",
+              "src/qwen4moe/q4_ok.cpp" not in rep.info.get("licence", {}).get("missing_headers", []))
+        bad_files = dict(lic_files)
+        bad_files["tests/qwen4moe/LICENSE"] = "another licence\n"
+        bad_files["src/core/licence_note.cpp"] = "// " + ENGINE_SPDX + "\nint note;\n"
+        bad_files["LICENSE"] = "Apache License\n\nVersion 2.0.\n"
+        bad_dir = os.path.join(tmp, "licence-bad")
+        _write_tree(bad_dir, bad_files)
+        rep = run_guard(bad_dir)
+        found = {(f.rule, f.path) for f in rep.violations}
+        check("licence: a copy that differs fails (tests/qwen4moe/LICENSE)",
+              (LICENSE_RULE, "tests/qwen4moe/LICENSE") in found, str(sorted(found)))
+        check("licence: the engine's header outside the engine paths fails (src/core/licence_note.cpp)",
+              (LICENSE_RULE, "src/core/licence_note.cpp") in found, str(sorted(found)))
+        check("licence: a root LICENSE that is no longer MIT fails", (LICENSE_RULE, "LICENSE") in found,
+              str(sorted(found)))
+        check("licence: a tree without src/qwen4moe/LICENSE skips L1 (with a note)",
+              run_guard(clean).info.get("licence", {}).get("skipped") is True)
 
         # 4. a tree without any engine file: nothing to scan, and it passes
         empty = os.path.join(tmp, "empty")

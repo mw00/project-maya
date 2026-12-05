@@ -36,6 +36,10 @@ GPU に、次に使われるものを RAM に、残りを NVMe SSD に置き、�
 - **複数リクエストの同時処理:** GLM-5.3-Flash、DeepSeek-V4.1-Flash、MiniMax-M3.1-Flash で最大 8 件をまとめて処理します。複数セッションを動かすエージェントや、1 台の PC を複数人で使う場合に向いています。
 - **すべて同梱:** ブラウザ上のチャットとライブモニター、画像を読めるモデルでの画像、思考レベル、モデルのダウンロード・読み込み・削除ができる Models ページ、Turbo ボタン、ワンコマンドのセットアップ。
 
+Qwen4 エンジン (`src/qwen4moe/`) は独自のライセンス、Project Maya Attribution License 1.0 の下にあります:
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — 対象のパスは
+[LICENSES.md](LICENSES.md) にあります。
+
 ## <a name="quick-start"></a>クイックスタート
 
 ```sh
@@ -354,6 +358,8 @@ Project Maya は無料のオープンソースです。すべてのリリース�
 - モデル: [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) は zai-org 製 (MIT); Maya の量子化と画像エンコーダーのファイルは zai-org の公開された重みから作られ、そのライセンスを引き継ぎます。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) は DeepSeek 製 (MIT); Maya の量子化、Engram テーブル、ドラフターは DeepSeek の公開された重みから作られ、そのライセンスを引き継ぎます; ビジョンタワーは DeepSeek のチェックポイント由来で、GGUF オプションは [unsloth の GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)、EXL3 オプションは turboderp のもの ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) と LibertAIDAI のもの ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)、[3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)) です。オプションの DFlash2 ドラフター ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)、Anbeeld 製) は CC BY-NC-ND 4.0 で、非商用利用のみ、選んだときにだけダウンロードされます。
 - ダッシュボードのフォント: Outfit (SIL Open Font License 1.1、`serve/web/fonts/OFL.txt`); アイコン: [Lucide](https://lucide.dev) (ISC License、`serve/web/LICENSE.lucide.txt`); UI ライブラリ: [Preact](https://preactjs.com) (MIT License) と [htm](https://github.com/developit/htm) (Apache License 2.0)。いずれも告知付きで `serve/web/preact.js` に同梱されています。
 - Maya は [MIT License](LICENSE) のオープンソースです。[LICENSE](LICENSE) と `third_party/` の告知は、すべてのコピーに付属します。
+
+**唯一の例外**は Qwen4 エンジン (`src/qwen4moe/`、そのテスト・ツール・ドキュメント、`tools/qwen4moe_*.py`、`tools/test_qwen4moe_*.py`、`cmake/qwen4moe.cmake`) で、**Project Maya Attribution License 1.0** (SPDX 識別子 `LicenseRef-Maya-Attribution-1.0`) の下にあります: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*。MIT ではなく、これを使って作られたプログラムはこの告知を表示する必要があります。すべてのパスとそのライセンスは [LICENSES.md](LICENSES.md) にあります。
 
 ---
 

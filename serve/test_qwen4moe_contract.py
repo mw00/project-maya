@@ -1123,9 +1123,9 @@ class Qwen4moeContract(unittest.TestCase):
 
     def test_29_version_and_help(self):
         """11.30 [1.1, plan 5.1] the two flags that end the engine by themselves: `--version` prints exactly
-        `maya-qwen4moe <version>` (not a digits-only version: the server reads that as an int) and `--help` (and
-        `-h`) the usage, how the engine is run and its flags; each exits 0 and writes nothing to stderr, with no
-        model and no --serve."""
+        `maya-qwen4moe <version>` (not a digits-only version: the server reads that as an int), then the engine's
+        Attribution Notice as its second line, and `--help` (and `-h`) the usage, how the engine is run and its
+        flags; each exits 0 and writes nothing to stderr, with no model and no --serve."""
         out = {}
         for flag in ("--version", "--help", "-h"):
             r = subprocess.run([ENGINE, flag], stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -1133,15 +1133,34 @@ class Qwen4moeContract(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{flag}: exit code {r.returncode}: {r.stderr[-400:]}")
             self.assertFalse(r.stderr.strip(), f"{flag}: stderr {r.stderr[:300]!r}")
             out[flag] = r.stdout
-        m = re.fullmatch(r"maya-qwen4moe (\S+)\n", out["--version"])
+        lines = out["--version"].splitlines()
+        self.assertEqual(len(lines), 2, f"--version: stdout {out['--version'][:200]!r}")
+        m = re.fullmatch(r"maya-qwen4moe (\S+)", lines[0])
         if m is None:
             self.fail(f"--version: stdout {out['--version'][:200]!r}")
         self.assertFalse(m.group(1).isdigit(), f"--version: a digits-only version {m.group(1)!r}")
+        self.assertEqual(lines[1], "Qwen4 engine by Peasant Smith / Project Maya - "
+                                   "https://github.com/mw00/project-maya",
+                         f"--version: the Attribution Notice is not the second line: {out['--version'][:300]!r}")
         self.assertEqual(out["-h"], out["--help"], "-h is not --help's text")
         usage = out["--help"]
         self.assertIn("usage: maya-qwen4moe --serve --model", usage, "--help: not the usage")
-        for flag in ("--max-context", "--prefill-chunk", "--version, --help"):
+        for flag in ("--max-context", "--prefill-chunk", "--version, --help", "--licence", "--license"):
             self.assertIn(flag, usage, f"--help: {flag} is not listed")
+
+    def test_30_licence(self):
+        """11.30a [licence] `--licence` (and its American spelling `--license`) prints the engine's licence in full -
+        the Project Maya Attribution License 1.0, byte for byte the text of src/qwen4moe/LICENSE - exits 0, writes
+        nothing to stderr, and needs no model."""
+        want = (ROOT / "src" / "qwen4moe" / "LICENSE").read_bytes()
+        self.assertTrue(want, "src/qwen4moe/LICENSE is empty")
+        for flag in ("--licence", "--license"):
+            r = subprocess.run([ENGINE, flag], stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
+                               cwd=self.tmp.name)
+            self.assertEqual(r.returncode, 0, f"{flag}: exit code {r.returncode}: {r.stderr[-400:]!r}")
+            self.assertFalse(r.stderr.strip(), f"{flag}: stderr {r.stderr[:300]!r}")
+            self.assertEqual(r.stdout, want, f"{flag}: stdout is not src/qwen4moe/LICENSE byte for byte "
+                                             f"({len(r.stdout)} bytes, the file has {len(want)})")
 
     # ---------------------------------------------------------------- the end (D12)
     def test_31_cold(self):

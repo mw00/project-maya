@@ -43,6 +43,10 @@ them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to th
 - **Everything in the box:** a chat and a live monitor in the browser, pictures on the models that read them, thinking
   levels, a Models page that downloads, loads and deletes models, a Turbo button, a one-command setup.
 
+The Qwen4 engine (`src/qwen4moe/`) ships under its own licence, the Project Maya Attribution License 1.0:
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — [LICENSES.md](LICENSES.md)
+lists the paths.
+
 ## Quick start
 
 ```sh
@@ -487,3 +491,9 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
   bundled in `serve/web/preact.js` with their notices.
 - Maya is open source under the [MIT License](LICENSE); the notices in [LICENSE](LICENSE) and `third_party/` stay
   with every copy.
+
+**The one exception** is the Qwen4 engine — `src/qwen4moe/`, its tests, tools and documents, `tools/qwen4moe_*.py`,
+`tools/test_qwen4moe_*.py` and `cmake/qwen4moe.cmake` — which is under the **Project Maya Attribution License 1.0**
+(SPDX identifier `LicenseRef-Maya-Attribution-1.0`): *Qwen4 engine by Peasant Smith / Project Maya -
+https://github.com/mw00/project-maya*. It is not MIT, and a program built on it must display that notice.
+[LICENSES.md](LICENSES.md) lists every path and its licence.

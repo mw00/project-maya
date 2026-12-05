@@ -1189,12 +1189,13 @@ out.shares = sv.tierShares(n, gpu);
 out.sets = ["ds4", "mm3", "qwen", "hy4", "ik2", "ling", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
 out.onCpu = [cpu, gpu, {...cpu, backend: "CPU"}, {engine_kind: "ling"}, null].map((e) => sv.qwen4moeOnCpu(e));
 const row = (k) => (set.facts().find((r) => r[0] === k) || [k, null])[1];
-st.S.metrics = {engine: cpu}; out.cpu = {engine: row("Engine"), kv: row("KV cache"), experts: row("Experts"), spec: row("Speculation")};
+st.S.metrics = {engine: cpu}; out.cpu = {engine: row("Engine"), kv: row("KV cache"), experts: row("Experts"), spec: row("Speculation"), licence: row("Licence")};
 st.S.metrics = {engine: {...cpu, kv: "q8"}}; out.cpuQ8 = row("KV cache");
 st.S.metrics = {engine: gpu}; out.gpu = {kv: row("KV cache"), experts: row("Experts"), spec: row("Speculation")};
 st.S.metrics = {engine: {...gpu, kv: "q8"}}; out.gpuQ8 = row("KV cache");
 out.specs = ["mtp+lookup", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...gpu, spec: s}}; return row("Speculation"); });
 st.S.metrics = {engine: {engine_kind: "ling", kv: "f16", spec: "off"}}; out.ling = [row("KV cache"), row("Speculation")];
+out.lingLicence = row("Licence");
 st.S.metrics = {engine: {engine_kind: "hy4", experts: 100, vram_slots: 40}}; out.hy4 = row("Experts");
 out.kvb = sv.QWEN4MOE_KV_BYTES;
 out.host = sv.ctxHint(32768, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
@@ -1262,6 +1263,9 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
                                        "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo", "ram_fetch,disk,promo"])
         self.assertEqual(got["onCpu"], [True, False, True, False, False])
         self.assertEqual(got["cpu"]["engine"], "Qwen4 MoE (maya-qwen4moe)")
+        self.assertEqual(got["cpu"]["licence"], "Qwen4 engine by Peasant Smith / Project Maya - "
+                                               "https://github.com/mw00/project-maya")   # (its licence's notice)
+        self.assertIsNone(got["lingLicence"], "another engine's information shows a Qwen4 licence")
         self.assertTrue(got["cpu"]["kv"].startswith("32-bit (FP32), in RAM, as the CPU backend keeps it whatever --kv"))
         self.assertEqual(got["cpuQ8"], got["cpu"]["kv"])                   # (on the CPU --kv changes nothing yet)
         self.assertIn("10 attention layers; the other 30 keep a fixed-size state", got["cpu"]["kv"])

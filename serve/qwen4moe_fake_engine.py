@@ -68,6 +68,8 @@ try:
 except OSError:
     VERSION = "fake-0"
 NAME = "maya-qwen4moe"
+# the engine's --version prints this as its second line: the Attribution Notice of its licence (LICENSES.md)
+ATTRIBUTION = "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"
 LOGPROBS_MAX = 20                 # INFO logprobs=: the most alternatives an LP line lists (TOP_LOGPROBS_MAX)
 CTX_SLACK = 8                     # the server's room check: len(ids) + max_new + 8 <= context (PROTOCOL.md 1.4)
 CHUNK_DEFAULT = 512               # prompt tokens a chunk (one PP line each), --prefill-chunk / --prefill auto
@@ -1022,13 +1024,19 @@ def main(argv: list[str]) -> int:
     except (AttributeError, ValueError):
         pass
 
-    if len(argv) == 1 and argv[0] in ("--version", "--help", "-h"):  # as the engine: stdout only, exit 0, no model
-        sys.stdout.write(f"{NAME} {VERSION}\n" if argv[0] == "--version" else
-                         f"{NAME} (serve/qwen4moe_fake_engine.py: a stand-in that runs no model)\n\n"
-                         f"usage: {NAME} --serve --model <file.gguf> [options]\n\n"
-                         "  --max-context N    the positions one conversation holds\n"
-                         "  --prefill-chunk N  prompt tokens per step\n"
-                         "  --version, --help  print the version or this text and exit\n")
+    if len(argv) == 1 and argv[0] in ("--version", "--help", "-h", "--licence", "--license"):  # as the engine:
+        # stdout only, exit 0, no model
+        if argv[0] == "--version":
+            sys.stdout.write(f"{NAME} {VERSION}\n{ATTRIBUTION}\n")
+        elif argv[0] in ("--licence", "--license"):
+            sys.stdout.write((ROOT / "src" / "qwen4moe" / "LICENSE").read_text(encoding="utf-8"))
+        else:
+            sys.stdout.write(f"{NAME} (serve/qwen4moe_fake_engine.py: a stand-in that runs no model)\n\n"
+                             f"usage: {NAME} --serve --model <file.gguf> [options]\n\n"
+                             "  --max-context N    the positions one conversation holds\n"
+                             "  --prefill-chunk N  prompt tokens per step\n"
+                             "  --version, --help  print the version or this text and exit\n"
+                             "  --licence, --license  print the engine's licence and exit\n")
         sys.stdout.flush()
         return 0
 

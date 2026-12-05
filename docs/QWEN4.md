@@ -7,6 +7,10 @@ maths in our words. It reads unsloth's GGUF quants in place - the files are not 
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
+**Licence:** the engine is under the Project Maya Attribution License 1.0 (SPDX identifier
+`LicenseRef-Maya-Attribution-1.0`), not MIT; its text is in [qwen4moe/LICENSE](qwen4moe/LICENSE), and
+[LICENSES.md](../LICENSES.md) lists every path and its licence.
+
 ## The model
 
 | | |

@@ -568,6 +568,10 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     ["Version", ver ? `Project Maya v${ver}${eng.version ? ` · engine ${eng.version}` : ""}` : null],
     ["Model", eng.model || S.health.model],
     ["Engine", eng.engine_kind ? (ENGINES[eng.engine_kind] || eng.engine_kind) : null],
+    // (the Qwen4 engine's licence asks for its Attribution Notice wherever the program describes its engines:
+    //  LICENSES.md, and `maya-qwen4moe --version` prints the same line; the other engines are MIT)
+    ["Licence", eng.engine_kind === "qwen4moe"
+                ? "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya" : null],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
