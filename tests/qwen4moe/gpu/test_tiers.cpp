@@ -33,6 +33,7 @@
 #include "gpu/q4g_gemv.cu"
 #include "gpu/q4g_gemvx.cu"
 #include "gpu/q4g_hc.cu"
+#include "gpu/q4g_hcfast.cu"
 #include "gpu/q4g_moe.cu"
 #include "gpu/q4g_norm.cu"
 #include "gpu/q4g_ple.cu"

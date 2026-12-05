@@ -17,6 +17,7 @@
 // MAYA_Q4_GPU_GEMM let it, and the canonical grouped GEMM otherwise.
 
 #include "../q4_dev_forward.h"
+#include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
 #include "../q4_exact.h"
 #include "q4a_attn.h"
@@ -32,6 +33,7 @@
 #include "q4k_gemvp.h"
 #include "q4k_gemvx.h"
 #include "q4k_hc.h"
+#include "q4k_hcfast.h"
 #include "q4k_moe.h"
 #include "q4k_norm.h"
 #include "q4k_pfil.h"
@@ -258,7 +260,7 @@ void pf_fold() {
 // ================================================================================================================
 // the ops object
 
-class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops {
+class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops, public q4_dev_hcfast_ops {
   public:
     explicit q4g_ops(const std::vector<int> & devices) : q4g_ops_base(devices) {
         for (int d = 0; d < n_devices(); ++d) {
@@ -272,6 +274,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_elem_check();
             q4g_gdn_check();
             q4g_hc_check();
+            q4g_hcfast_check();
             q4g_ple_check();
             q4g_moe_check();
             q4g_pf_check();
@@ -483,6 +486,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
         pf_span pf(*this, l, PF_NORM, a.rows > 8);
+        if (hcfast_ && any_fast_ && q4g_norm_fast_supported(a)) {
+            q4g_norm_fast(st(l), a);
+            return;
+        }
         q4g_norm(st(l), a);
     }
     void rope(const q4_launch & l, const q4a_rope & a) override { q4g_rope(st(l), a); }
@@ -492,11 +499,25 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_MIX, a.mix.T > 8);
+        if (hcfast_ && any_fast_ && q4g_hc_up_mix_q4k_supported(a.mix)) {
+            q4g_hc_up_mix_q4k(st(l), a.mix);
+            return;
+        }
         q4g_hc_up_mix(st(l), a.mix);
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_COMB, a.combine.T > 8);
         q4g_hc_combine(st(l), a.combine);
+    }
+    void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
+        if (hcfast_ && any_fast_ && q4g_hc_combine_norm_supported(c, n)) {
+            q4g_hc_combine_norm(st(l), c, n);
+            return;
+        }
+        q4a_hc h{};
+        h.combine = c;
+        hc_combine(l, h);
+        norm(l, n);
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
@@ -758,6 +779,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
     bool                  gdnx_     = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_GDNX");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool                  hcfast_   = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_HCFAST");
         return e == nullptr || std::atoi(e) != 0;
     }();
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)

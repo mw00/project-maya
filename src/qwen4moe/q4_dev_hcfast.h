@@ -1,0 +1,28 @@
+// Project Maya - qwen4moe
+//
+// q4_dev_hcfast.h - optional fused hc_combine + grouped RMSNorm interface for GPU decode. Backends that do not
+// implement it, repeatable runs, and prompt steps fall back to the two canonical calls.
+//
+#pragma once
+
+#include "q4_dev.h"
+#include "gpu/q4a_hc.h"
+#include "gpu/q4a_norm.h"
+
+class q4_dev_hcfast_ops {
+  public:
+    virtual ~q4_dev_hcfast_ops() = default;
+    virtual void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) = 0;
+};
+
+inline void q4_dev_hc_combine_norm(q4_dev_ops & ops, const q4_launch & l, const q4a_hc_combine & c,
+                                   const q4a_norm & n) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        f->hc_combine_norm(l, c, n);
+        return;
+    }
+    q4a_hc h{};
+    h.combine = c;
+    ops.hc_combine(l, h);
+    ops.norm(l, n);
+}

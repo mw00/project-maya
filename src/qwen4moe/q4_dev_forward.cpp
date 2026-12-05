@@ -14,6 +14,7 @@
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
+#include "q4_dev_hcfast.h"
 #include "q4_dev_mm_multi.h"
 #include "q4_dev_tiers.h"
 #include "gpu/q4a_mm.h"
@@ -250,13 +251,16 @@ struct runner {
 
     // the stream mixer (q4_ref.cpp hc_mix): grouped norm, low-rank down (+ inject), up, sigmoid-gated stream mean
     void hc_mix(const float * res, int64_t Tn, const q4w_vec & nw, const q4_wdesc & down, const q4_wdesc & up,
-                const q4_wdesc & inj, const q4_wdesc & di, int32_t di_lo, float * mixed, float * inject) {
+                const q4_wdesc & inj, const q4_wdesc & di, int32_t di_lo, float * mixed, float * inject,
+                bool normed = false) {
         const float   inv_hc = 1.0f / (float) d.hc;
         const int64_t n_lo   = di.data != nullptr ? (int64_t) di_lo : (int64_t) down.n_out;
         if (n_lo > std::max<int64_t>(d.lo_max, 64)) {  // before any launch writes B_LO
             throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
         }
-        norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
+        if (!normed) {
+            norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
+        }
         if (di.data != nullptr) {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc, nullptr,
                q4fast_hc);
@@ -292,6 +296,29 @@ struct runner {
         h.combine.hc     = (int32_t) d.hc;
         h.combine.n_embd = (int32_t) d.E;
         f.ops->hc_combine(f.L, h);
+    }
+
+    void hc_combine_norm(const q4w_vec & nw) {
+        q4a_hc_combine c{};
+        c.res    = B(B_RES);
+        c.ldr    = (int32_t) d.D;
+        c.blk    = B(B_BLK);
+        c.ldb    = (int32_t) d.E;
+        c.inject = B(B_INJ);
+        c.T      = (int32_t) T;
+        c.hc     = (int32_t) d.hc;
+        c.n_embd = (int32_t) d.E;
+        q4a_norm n{};
+        n.x        = B(B_RES);
+        n.ldx      = (int32_t) d.E;
+        n.y        = B(B_XN);
+        n.ldy      = (int32_t) d.E;
+        n.rows     = (int32_t) (T * d.hc);
+        n.n        = (int32_t) d.E;
+        n.w        = nw.data;
+        n.w_groups = groups_of(nw);
+        n.eps      = hp.f_norm_rms_eps;
+        q4_dev_hc_combine_norm(*f.ops, f.L, c, n);
     }
 
     // ---- PLE (q4_ref.cpp ple_layer)
@@ -671,6 +698,7 @@ struct runner {
         e.y      = B(B_RES);
         f.fb->fb(f.L, e);
         cell_pos();
+        bool pre_normed = false;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
@@ -687,17 +715,31 @@ struct runner {
                 ple(L);
             }
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-                   L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+                   L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
+            pre_normed = false;
             if (L.recr) {
                 gdn((int) il, L);
             } else {
                 attn((int) il, L);
             }
-            hc_combine();
+            hc_combine_norm(L.hc_ffn_norm);
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
-                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true);
             moe((int) il, L);
-            hc_combine();
+            bool fuse_next = (il + 1 < hp.n_layer) && !V.layers[il + 1].ple;
+            if (fuse_next) {
+                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
+                        fuse_next = false;
+                    }
+                }
+            }
+            if (fuse_next) {
+                hc_combine_norm(V.layers[il + 1].hc_attn_norm);
+                pre_normed = true;
+            } else {
+                hc_combine();
+            }
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
