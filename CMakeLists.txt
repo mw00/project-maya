@@ -2413,7 +2413,7 @@ if(MAYA_NATIVE_EXPERTS)
     else()
       set(_maya_mmq ${_maya_gg}/src/ggml-cuda)
     endif()
-    add_library(maya_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_maya_mmq}/quantize.cu
+    add_library(maya_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_pascal.cu src/prefill/ggml_cuda_host.cu ${_maya_mmq}/quantize.cu
                 ${_maya_mmq}/convert.cu)
     if(_maya_mmq_glu)
       target_compile_definitions(maya_mmq PRIVATE MAYA_MMQ_GLU=1)
@@ -2441,6 +2441,12 @@ if(MAYA_NATIVE_EXPERTS)
       target_link_libraries(glm_mmq_glu_test PRIVATE maya_mmq maya_kernels ggml-base ${_maya_gpu_runtime_target})
       add_test(NAME glm_mmq_glu_test COMMAND glm_mmq_glu_test)
       set_tests_properties(glm_mmq_glu_test PROPERTIES TIMEOUT 300)
+      # the Pascal prompt path's FP32 expert product against ggml's dequantizer
+      add_executable(pascal_moe_gemm_test tests/pascal_moe_gemm_test.cu)
+      target_include_directories(pascal_moe_gemm_test PRIVATE ${_maya_gpu_include_directories})
+      target_link_libraries(pascal_moe_gemm_test PRIVATE maya_mmq ggml-base ${_maya_gpu_runtime_target})
+      add_test(NAME pascal_moe_gemm_test COMMAND pascal_moe_gemm_test)
+      set_tests_properties(pascal_moe_gemm_test PROPERTIES TIMEOUT 300)
     endif()
   elseif(MAYA_PREFILL_MMQ)
     # Compile only the pinned GGML MMQ and activation-quantizer sources used by prefill. This uses
