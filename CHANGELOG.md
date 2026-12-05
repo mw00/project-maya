@@ -16,10 +16,13 @@ unchanged. `tools/ci/stall_probe.py` catches such a report and saves a gdb backt
 the draft's phase log while the engine is still frozen; `tools/ci/stall_sweep.py` runs the A/B arms and
 `tools/ci/prefill_report.py` tabulates prompt reads.
 
-**Measured:** on one 9x RTX 3060 box (130,408-token prompt, 262144 context, DFlash2 on), v1.1.94 froze at token 561
-with the tail card at 100% and the main thread inside `GlmDflash::draft_finish`'s `cudaStreamSynchronize`; with this
-change the same request ran to its 1200-token limit without a stall. One A/B is not enough to call it fixed - more
-runs on the same box and on other splits are requested in #1448.
+**Measured 2026-12-05:** on one 9x RTX 3060 box (130,408-token prompt, 262144 context, DFlash2 on), v1.1.94 froze
+at token 561 with the tail card at 100% and the main thread inside `GlmDflash::draft_finish`'s
+`cudaStreamSynchronize`; the serve watchdog ended the request after 180 s. With this change a later run froze too,
+at token 288, but the engine named the two waits after 20 s - `glm dflash draft_finish` and `glm window begin CUDA8` -
+and, with `MAYA_GLM_STREAM_WAIT_FAIL=1`, ended the request instead of hanging. Turning off `MAYA_GLM_DFLASH_GRAPH`
+did not prevent a freeze in a repeat run, so no launch default was changed. This is diagnostics and recovery; the
+root cause is still being bisected in #1448.
 
 ## v1.1.94 - 2026-12-04
 
