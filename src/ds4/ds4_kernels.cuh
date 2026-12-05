@@ -385,7 +385,11 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
 /// The mailboxes of a small window (decode, a draft's verification, the drafter's block): host-mapped memory, a ring of
 /// kRing.  The device publishes a layer's routing and its FFN inputs for the window's T tokens (seq written last, after
 /// a system fence); the host answers with the CPU lane's weighted part of each token that took a CPU-lane expert.
-constexpr int kRing = 64;
+// (256 since MAYA_DS4_PIPE, 64 before: two decode windows in flight on a split's tensor-parallel groups keep the
+//  requests of both pending - up to ~75 seqs between the oldest unanswered and the newest issued; the ring bounds
+//  how many windows are in flight, Model::tpipe_cap - and a device
+//  answers a request without CPU-lane picks itself only while its group's answers are under kRing / 2 behind)
+constexpr int kRing = 256;
 constexpr int kMaxDim = 8192;
 constexpr int kAhead1 = 16, kAhead = kAhead1 + kPicks;   // a token's guesses for the next layer, then the one after
 struct Req {

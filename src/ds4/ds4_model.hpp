@@ -340,6 +340,26 @@ public:
     void pipe_tick();
     int pipe_sample(int slot, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                     uint64_t counter);
+    /// Pipelined decode for tensor-parallel groups (MAYA_DS4_PIPE=1, opt-in; tpipe_*, beside pipe_* above, which runs
+    /// without groups: `par` is off there and on here, so a model takes one of the two): several conversations' decode
+    /// windows in flight on a layer split of groups - a chain of them, or a split whose head group also runs the first
+    /// layers (DS4_SPLIT's n@g) -, up to tpipe_cap() of them.  tpipe_arm(): this model can
+    /// (its per-conversation sets made at the first call); false and why otherwise.  With a hook set (set_tpipe_hook),
+    /// every decode window of the bound conversation - verify()'s, step()'s - queues its layers up to the head group's
+    /// last run, calls the hook, and queues the rest when the hook returns: the hook runs the other conversations'
+    /// rounds meanwhile (seq_bind and the same calls) and must return with this window's conversation bound again.
+    /// The hook is set once (a round set aside is inside a call of it: it must not be replaced meanwhile);
+    /// tpipe_enable(true / false) says whether the windows started now use it.
+    /// Nothing but decode rounds of other conversations may use the model inside the hook.  tpipe_air(): windows
+    /// between their two parts.  The expert cache's tick waits while one is: tpipe_tick_due() / tpipe_tick() with none.
+    bool tpipe_arm(std::string& why);
+    void set_tpipe_hook(std::function<void()> hook);
+    void tpipe_enable(bool on);
+    int tpipe_air() const;
+    int tpipe_cap() const;      // (armed) the most windows in flight the CPU lane's request ring holds
+    void tpipe_ring(unsigned& peak, unsigned& waits) const;   // the CPU lane's requests pending at most, issues that waited
+    bool tpipe_tick_due() const;
+    void tpipe_tick();
     /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
