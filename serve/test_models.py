@@ -1303,6 +1303,110 @@ class QwenAdapters(unittest.TestCase):
             M.apply(cfg, {"adapter": "qwen-pi"})
 
 
+def qwen4_cfg(d: Path, mtp=True, loop=True) -> dict:
+    """A Qwen4-35B-A3B config as Maya's setup writes it in `d`: its trunk, the MTP drafter (`mtp`) and Strata's Loop
+    file (`loop`) together in the model folder."""
+    m = d / "Qwen4-35B-A3B"
+    for f in ("trunk40.gguf", "m-00002-of-00002.gguf", "expert-profile-40x256.bin", "pack/index.txt") + \
+            (("mtp-rt/dense.txt",) if mtp else ()) + (("Qwen4-35B-A3B-Loop.safetensors",) if loop else ()):
+        (m / f).parent.mkdir(parents=True, exist_ok=True)
+        (m / f).write_bytes(b"")
+    spec = ["--mtp", str(m / "mtp-rt"), "--spec", "3", "--spec-min-p", "0.5"] if mtp else ["--spec", "2"]
+    return {"exe": "/b/maya-qwen4", "gpu": [1], "installer": {"family": "qwen4"},
+            "args": ["--pack", str(m / "pack"), "--native", str(m / "trunk40.gguf"), "--native-dense-gguf",
+                     str(m / "trunk40.gguf"), "--ple-gguf", str(m / "m-00002-of-00002.gguf"), "--expert-profile",
+                     str(m / "expert-profile-40x256.bin"), "--expert-cache", "auto", "--prefill", "4096",
+                     "--vram-reserve-mib", "512", "--kv", "int8"] + spec + ["--max-context", "262144"]}
+
+
+def flag_pairs(args: list) -> list:
+    """A command's flags with their values, in no order: the engine reads them by name."""
+    out, i = [], 0
+    while i < len(args):
+        has = i + 1 < len(args) and not str(args[i + 1]).startswith("--")
+        out.append((args[i], args[i + 1] if has else None))
+        i += 2 if has else 1
+    return sorted(out, key=str)
+
+
+class Qwen4Loop(unittest.TestCase):
+    """Qwen4-35B-A3B's loops: 1 to 3 where Strata's Loop file sits beside the model, started as Strata starts its GGUF
+    build with the Loop (no MTP drafter, the plain --spec 2, the universal coda); 1 brings the setup's drafter back."""
+
+    LOOP_FLAGS = ("--loop-adapter", "--loop-passes", "--loop-coda", "--lookup-max-t")
+    DRAFT_FLAGS = ("--mtp", "--mtp-max-t", "--spec", "--spec-min-p")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_loops_where_strata_s_loop_file_is_beside_the_model(self):
+        cfg = qwen4_cfg(self.d / "a")
+        self.assertEqual((M.choices(cfg)["adapters"], M.choices(cfg)["loops"]), ([], [1, 2, 3]))
+        self.assertEqual(M.settings_of(cfg)["loops"], 1)
+        self.assertEqual(M.choices(qwen4_cfg(self.d / "b", loop=False))["loops"], [1])
+
+    def test_written_as_strata_s_loop_start_and_read_back(self):
+        cfg = qwen4_cfg(self.d)
+        m = self.d / "Qwen4-35B-A3B"
+        for n in (2, 3):
+            a = M.apply(cfg, {"loops": n})["args"]
+            self.assertEqual([M.flag(a, f) for f in self.LOOP_FLAGS + self.DRAFT_FLAGS],
+                             [str(m / "Qwen4-35B-A3B-Loop.safetensors"), str(n), "universal", None,
+                              None, None, "2", None])
+            self.assertEqual({k: M.settings_of({**cfg, "args": a})[k] for k in ("loops", "draft")},
+                             {"loops": n, "draft": "none"})
+        # (the drafter is offered again with the Loop on, and comes back as the setup writes it)
+        looped = M.apply(cfg, {"loops": 2})
+        self.assertEqual(M.choices(looped)["draft"], ["mtp", "none"])
+        back = M.apply(looped, {"loops": 1, "draft": "mtp"})["args"]
+        self.assertEqual(flag_pairs(back), flag_pairs(M.apply(cfg, {})["args"]))
+        self.assertEqual(M.flag(M.apply(looped, {"loops": 1})["args"], "--mtp-max-t"), "1")
+
+    def test_a_model_without_its_drafter_goes_back_to_the_plain_window(self):
+        cfg = qwen4_cfg(self.d, mtp=False)
+        back = M.apply(M.apply(cfg, {"loops": 2}), {"loops": 1})["args"]
+        self.assertEqual(flag_pairs(back), flag_pairs(M.apply(cfg, {})["args"]))
+        self.assertEqual((M.flag(back, "--spec"), M.flag(back, "--mtp")), ("2", None))
+
+    def test_any_run_of_saves_leaves_the_last_loops_and_every_other_argument(self):
+        # (saves of loops, drafting or both in any order: the drafter is off while the Loop runs, the rest untouched)
+        rnd = random.Random(1362)
+        cfg = qwen4_cfg(self.d)
+        base = M.apply(cfg, {})["args"]
+        for f in self.LOOP_FLAGS + self.DRAFT_FLAGS:
+            base = M.drop_flag(base, f)
+        for _ in range(200):
+            sent = {k: v for k, v in (("loops", rnd.choice([1, 2, 3])), ("draft", rnd.choice(["mtp", "none"])))
+                    if rnd.random() < 0.7}
+            loops = sent.get("loops", M.settings_of(cfg)["loops"])
+            draft = "none" if loops > 1 else sent.get("draft", M.settings_of(cfg)["draft"])
+            cfg = M.apply(cfg, sent)
+            self.assertEqual({k: M.settings_of(cfg)[k] for k in ("loops", "draft")}, {"loops": loops, "draft": draft})
+            a = cfg["args"]
+            self.assertEqual(M.flag(a, "--loop-passes"), str(loops) if loops > 1 else None)
+            self.assertEqual((M.flag(a, "--spec"), M.flag(a, "--spec-min-p")),
+                             ("2", None) if loops > 1 else ("3", "0.5"))
+            own = a
+            for f in self.LOOP_FLAGS + self.DRAFT_FLAGS:
+                own = M.drop_flag(own, f)
+            self.assertEqual(flag_pairs(own), flag_pairs(base))
+
+    def test_loops_the_model_lacks_are_refused(self):
+        for cfg, bad in ((qwen4_cfg(self.d / "a", loop=False), 2), (qwen4_cfg(self.d / "b"), 4)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Loops"):
+                M.apply(cfg, {"loops": bad})
+        with self.assertRaisesRegex(ValueError, "Qwen4-35B-A3B-Loop.safetensors"):
+            M.apply(qwen4_cfg(self.d / "c", loop=False), {"loops": 2})
+
+    def test_the_drafting_window_is_the_setup_s(self):
+        import maya
+        self.assertEqual((M.QWEN4_MTP_SPEC, M.QWEN4_MTP_RT), (maya.QWEN4_MTP_SPEC, maya.QWEN4_MTP_RT))
+
+
 class PageValidity(unittest.TestCase):
     """The Models page's own check of a draft (serve/web/models.js badField), run with node where it is installed."""
 

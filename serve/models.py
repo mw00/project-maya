@@ -53,6 +53,11 @@ QWEN_TRAINED_CONTEXT = 262144   # Qwen3.8-Flash-Next's trained positions: a long
 QWEN_LOOP_ADAPTER = "looped-qwen38-flash-next/ckpt_final.safetensors"   # the Looped Qwen adapter, in the LoRA folder
 QWEN_LOOPS = [1, 2, 3]          # the passes over the core layers offered; 1 runs the model as it is
 QWEN_LOOKUP_MAX_T = 8           # the loop adapter's lookup window, as Strata's service runs it
+QWEN4_LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"   # Strata's Loop for Qwen4-35B-A3B, beside the model
+QWEN4_LOOP_CODA = "universal"   # the Loop file's coda set for the GGUF builds (Strata's loop_coda)
+QWEN4_MTP_RT = "mtp-rt"         # Qwen4's MTP drafter as the setup builds it, beside the model
+QWEN4_MTP_SPEC = ["--spec", "3", "--spec-min-p", "0.5"]   # the setup's drafting window with --mtp
+QWEN4_PLAIN_SPEC = ["--spec", "2"]   # the setup's window without a drafter, and Strata's with the Loop
 QWEN4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]  # ... Qwen4-35B-A3B (maya.py's QWEN4_CONTEXTS)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4-Flash (maya.py's HY4_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
@@ -402,10 +407,11 @@ def ds4_has_vision(cfg: dict) -> bool:
 
 def qwen_mtp(cfg: dict) -> Path | None:
     """CYBER-FROST's or Qwen4-35B-A3B's MTP drafter: the one the config drafts with, else the one its setup built in the
-    pack (<pack>/mtp, tools/mtp_from_gguf.py), or None."""
-    p = flag(cfg.get("args") or [], "--mtp")
+    pack (<pack>/mtp, tools/mtp_from_gguf.py) or, for Qwen4, beside the model (mtp-rt), or None."""
+    p, native = flag(cfg.get("args") or [], "--mtp"), flag(cfg.get("args") or [], "--native")
     pack = pack_of(cfg)
-    for d in ([Path(p)] if p else []) + ([pack / "mtp"] if pack else []):
+    beside = [Path(native).parent / QWEN4_MTP_RT] if family(cfg) == "qwen4" and native else []
+    for d in ([Path(p)] if p else []) + ([pack / "mtp"] if pack else []) + beside:
         if (d / "dense.txt").is_file():
             return d
     return None
@@ -478,6 +484,13 @@ def qwen_loop_adapter(cfg: dict) -> Path | None:
     md = qwen_model_meta(cfg)
     experts = md.get(f"{md.get('general.architecture')}.expert_count")
     return d / QWEN_LOOP_ADAPTER if experts and _head(d / QWEN_LOOP_ADAPTER, _router_width) == experts else None
+
+
+def qwen4_loop_file(cfg: dict) -> Path | None:
+    """Strata's Loop file beside a Qwen4-35B-A3B config's model (--native), or None."""
+    native = flag(cfg.get("args") or [], "--native")
+    p = Path(native).parent / QWEN4_LOOP_FILE if family(cfg) == "qwen4" and native else None
+    return p if p is not None and p.is_file() else None
 
 
 def hy4_has_mtp(cfg: dict) -> bool:
@@ -675,8 +688,8 @@ def ablate_args(cfg: dict, args: list) -> list:
 
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC,
-    Qwen-3.8's LoRA adapters and loops (qwen_adapters, qwen_loop_adapter), and the refusal-ablation switch
-    (ablate_choice)."""
+    Qwen-3.8's LoRA adapters and loops (qwen_adapters, qwen_loop_adapter), Qwen4-35B-A3B's loops (qwen4_loop_file),
+    and the refusal-ablation switch (ablate_choice)."""
     out = _choices(cfg)
     out["ablate"] = ablate_choice(cfg)
     return out
@@ -718,7 +731,8 @@ def _choices(cfg: dict) -> dict:
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
     if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: its MTP drafter, maya-vision)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
-                "images": bool(cfg.get("vision") or cfg.get("vision_off")), "adapters": [], "loops": [1]}
+                "images": bool(cfg.get("vision") or cfg.get("vision_off")), "adapters": [],
+                "loops": QWEN_LOOPS if qwen4_loop_file(cfg) else [1]}
     if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")),
@@ -1052,16 +1066,29 @@ def apply(cfg: dict, settings: dict) -> dict:
                              (", ".join(can["adapters"]) or "none there"))
         if isinstance(n, bool) or not isinstance(n, int) or (n != cur["loops"] and n not in can["loops"]):
             raise ValueError("Loops: " + ("1 to 3" if len(can["loops"]) > 1 else
+                                          f"1 (Strata's Loop file {QWEN4_LOOP_FILE} is not beside this model)"
+                                          if fam == "qwen4" else
                                           "1 (the Looped Qwen adapter is not in the LoRA folder for this model)"))
         if name != cur["adapter"]:
             args = drop_flag(drop_flag(args, "--lora"), "--lora-scaled")
             args += ["--lora", str(lora_dir(cfg) / f"{name}.gguf")] if name else []
         if n != cur["loops"]:
-            for f in ("--loop-adapter", "--loop-passes", "--lookup-max-t"):
+            for f in ("--loop-adapter", "--loop-passes", "--lookup-max-t", "--loop-coda"):
                 args = drop_flag(args, f)
-            if n != 1:
+            if n != 1 and fam == "qwen4":
+                args += ["--loop-adapter", str(qwen4_loop_file(cfg)), "--loop-passes", str(n),
+                         "--loop-coda", QWEN4_LOOP_CODA]
+            elif n != 1:
                 args += ["--loop-adapter", str(qwen_loop_adapter(cfg)), "--loop-passes", str(n),
                          "--lookup-max-t", str(QWEN_LOOKUP_MAX_T)]
+        # Qwen4 with the Loop starts as Strata starts it: no MTP drafter, the plain window; at 1 the setup's drafter
+        if fam == "qwen4" and n != 1:
+            for f in ("--mtp", "--mtp-max-t", "--spec", "--spec-min-p"):
+                args = drop_flag(args, f)
+            args += QWEN4_PLAIN_SPEC
+        elif fam == "qwen4" and cur["loops"] != 1:
+            args = drop_flag(drop_flag(args, "--spec"), "--spec-min-p") + \
+                (QWEN4_MTP_SPEC if mtp is not None else QWEN4_PLAIN_SPEC)
     elif fam == "hy4":
         # (maya-hy4: --max-context above, the GPUs, drafting, tensor parallel, the VRAM kept free, the prompt chunk and
         #  the CPU lane's threads - empty: the engine's own.  --gpus counts the cards the config picks, in their order:
