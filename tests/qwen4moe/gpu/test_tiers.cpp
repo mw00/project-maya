@@ -31,6 +31,7 @@
 #include "gpu/q4g_gemv.cu"
 #include "gpu/q4g_norm.cu"
 #include "gpu/q4g_selftest.cu"
+#include "gpu/q4g_exl3.cu"
 #include "gpu/q4g_backend.cu"
 
 #include "q4_dev_tiers.h"

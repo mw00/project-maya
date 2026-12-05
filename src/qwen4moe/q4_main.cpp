@@ -1267,7 +1267,9 @@ int run(int argc, char ** argv) {
     if (a.info) {
         std::cout << "maya-qwen4moe " << q4::engine_version() << "\n";
         std::cout << "file " << a.model << ": " << m->file().n_parts() << " part(s), "
-                  << strf("%.3f GiB", (double) m->file().file_bytes() / (1u << 30)) << ", GGUF v" << m->file().version()
+                  << strf("%.3f GiB", (double) m->file().file_bytes() / (1u << 30))
+                  << (m->file().is_exl3() ? std::string(", an EXL3 directory (safetensors)")
+                                          : ", GGUF v" + std::to_string(m->file().version()))
                   << ", " << m->file().tensors().size() << " tensors\n";
         for (const std::string & l : m->describe()) {
             std::cout << l << "\n";
@@ -1692,8 +1694,10 @@ int run(int argc, char ** argv) {
         }
     }
     if (keep_on) {
-        std::error_code ec;
-        const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
+        // an EXL3 model directory (q4_exl3.h): its name, and its first safetensors file's size and bytes
+        const std::string id_file = m->file().is_exl3() ? m->file().part_path(0) : a.model;
+        std::error_code   ec;
+        const uintmax_t   fsz = std::filesystem::file_size(std::filesystem::u8path(id_file), ec);
         so.keep_max        = keep_cap;
         so.keep_min        = keep_min;
         so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
@@ -1704,7 +1708,7 @@ int run(int argc, char ** argv) {
         so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::engine_version(),
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
-                           file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
+                           file_fingerprint(id_file, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
                            bi.kv_type.c_str(), bi.mtp ? 1 : 0);
     }
 

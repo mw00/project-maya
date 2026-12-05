@@ -138,7 +138,8 @@ public:
 
     uint32_t            version() const { return version_; }
     const std::string & path() const { return path_; }
-    size_t              n_parts() const { return parts_.size(); }  // files read (a skipped part is not one)
+    size_t              n_parts() const { return exl3_ ? part_paths_.size() : parts_.size(); }  // files read (a
+                                                         // skipped part is not one; EXL3: its safetensors files)
     const std::string & part_path(size_t i) const { return part_paths_.at(i); }
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
