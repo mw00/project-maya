@@ -5603,13 +5603,15 @@ def vision_build_for(backend: str) -> None:
 
 
 def compile_vision(pc, meta, llama: Path, src: str) -> bool:
-    """maya-vision: llama.cpp's mtmd at the pinned commit with GLM-5.3-Flash's and Inkling 2's vision towers added
-    (tools/vision/glm5next_patch.py, inkling2v_patch.py, idempotent), for the same GPUs and toolkit as the engine."""
+    """maya-vision: llama.cpp's mtmd at the pinned commit with GLM-5.3-Flash's and Inkling 2's vision towers and Qwen4's
+    pre-tokenizer added (tools/vision/glm5next_patch.py, inkling2v_patch.py, qwen4_patch.py, idempotent), for the same
+    GPUs and toolkit as the engine."""
     cmake = pick_cmake()
     if cmake is None:
         return False
     run([sys.executable, str(ROOT / "tools" / "vision" / "glm5next_patch.py"), str(llama)])
     run([sys.executable, str(ROOT / "tools" / "vision" / "inkling2v_patch.py"), str(llama)])
+    run([sys.executable, str(ROOT / "tools" / "vision" / "qwen4_patch.py"), str(llama)])
     vision_build_for("hip" if pc.get("backend") == "hip" else "cpu" if pc.get("backend") == "metal" else "cuda")
     gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", (VBUILD / "CMakeCache.txt").read_text(errors="replace"), re.M) \
         if (VBUILD / "CMakeCache.txt").exists() else None

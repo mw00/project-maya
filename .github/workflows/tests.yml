@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
-      # its tools/mtmd for the picture reader's patch tests (tools/test_inkling2v_patch.py)
+      # its tools/mtmd and src for the picture reader's patch tests (tools/test_inkling2v_patch.py, test_qwen4_patch.py)
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
@@ -26,6 +26,7 @@ jobs:
           sparse-checkout: |
             gguf-py
             tools/mtmd
+            src
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
