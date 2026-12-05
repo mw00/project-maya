@@ -125,6 +125,8 @@ struct HcMsn {
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
+/// Rank-2 orthogonal subspace abliteration: y -= scale * (q0 (q0 . y) + q1 (q1 . y)); single pass over y.
+void project_out_rank2(float* y, const float* q0, const float* q1, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);

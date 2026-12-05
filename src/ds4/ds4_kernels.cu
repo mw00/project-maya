@@ -524,6 +524,21 @@ __global__ void __launch_bounds__(1024) project_out_kernel(float* __restrict__ y
     for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= a * r[e];
 }
 
+// rank-2 orthogonal subspace abliteration: y -= scale * (q0 (q0 . y) + q1 (q1 . y)); single pass over y
+__global__ void __launch_bounds__(1024) project_out_rank2_kernel(float* __restrict__ y, const float* __restrict__ q0,
+                                                                 const float* __restrict__ q1, float scale, int dim) {
+    y += (size_t) blockIdx.x * dim;
+    float d0 = 0.0f, d1 = 0.0f;
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) {
+        const float ye = y[e];
+        d0 += q0[e] * ye;
+        d1 += q1[e] * ye;
+    }
+    const float a0 = scale * block_sum(d0);
+    const float a1 = scale * block_sum(d1);
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= a0 * q0[e] + a1 * q1[e];
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
                                float* __restrict__ out) {
@@ -4496,6 +4511,9 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 }
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) project_out_kernel<<<T, 1024, 0, s>>>(y, r, scale, dim);
+}
+void project_out_rank2(float* y, const float* q0, const float* q1, float scale, int dim, int T, cudaStream_t s) {
+    if (T > 0) project_out_rank2_kernel<<<T, 1024, 0, s>>>(y, q0, q1, scale, dim);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
