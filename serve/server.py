@@ -8898,6 +8898,9 @@ def main() -> int:
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
+        if models.family(cfg) == "qwen4":               # (Qwen4-35B-A3B: its trunk view's GGUF header)
+            threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)),
+                             daemon=True).start()
         # (DeepSeek's engine drafts unless --dspark off / none - "none" does not even load the blocks - when the pack
         #  has them; MiniMax's says so itself, INFO dspark=)
         if models.family(cfg) == "deepseek":

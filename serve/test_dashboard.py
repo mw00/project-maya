@@ -1464,6 +1464,27 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
 
+    def test_qwen4_its_four_levels_and_its_name(self):
+        # Qwen4-35B-A3B on maya-qwen4 ("qwen4-35b-a3b-<quant>"): the page maya-qwen4moe's "qwen4-35b-a3b" gets - its
+        # family, levels, chat settings and name; Qwen-3.8's ids stay Qwen-3.8's
+        got = self.node("""
+const lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const page = (id) => {
+  st.setFamily(id);
+  st.S.health = {model: id};
+  return {family: st.familyOf(id), levels: st.LEVELS.map((l) => [l.id, l.name]), dflt: st.DEFAULTS.thinking,
+          titles: st.thinkTitles(), key: st.prefsKey(), fastest: tc.fastestThinking(st.THINKING),
+          nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+          name: lib.modelName(id), short: lib.modelName(id, true), logo: lib.modelLogo(id)};
+};
+const out = {ours: page("qwen4-35b-a3b-ud-q4_k_xl"), theirs: page("qwen4-35b-a3b"),
+             others: ["cyber-frost-3.8-ps", "qwen3.8-flash-next"].map((x) => st.familyOf(x))};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["ours"], got["theirs"])
+        self.assertEqual((got["ours"]["family"], got["ours"]["key"], got["others"]), ("qwen4", "sampling_qwen4",
+                                                                                     ["qwen", "qwen"]))
+        self.assertEqual((got["ours"]["name"], got["ours"]["short"]), ("Qwen4-35B-A3B", "Qwen4-35B-A3B"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -377,7 +377,7 @@ function fieldsOf(m, d) {
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
-  if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
+  if (m.family === "qwen" || m.family === "qwen4") return qwenFields(m, d, s, ch, gpus);
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
@@ -527,9 +527,12 @@ function mm3Fields(m, d, s, ch, images, gpus) {
 // layers' K and V plus the sparse attention's pooled keys (maya.py's QWEN_KV_BYTES for FP16)
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: "INT8", bytes: 14208},
                  {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
+// Qwen4-35B-A3B's (maya-qwen4) by format: Strata's qwen4_fit K/V bytes a token plus its indexer's 1,280
+const QWEN4_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
+                  {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
 function qwenFields(m, d, s, ch, gpus) {
-  const mtp = m.choices.draft.includes("mtp");
-  const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
+  const mtp = m.choices.draft.includes("mtp"), kvs = m.family === "qwen4" ? QWEN4_KV : QWEN_KV;
+  const kv = kvs.find((f) => f.id === d.kv) || kvs[0];
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
   return [
@@ -562,7 +565,7 @@ function qwenFields(m, d, s, ch, gpus) {
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
-        <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
+        <${Seg} label="KV cache" value=${kv.id} options=${kvs.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }

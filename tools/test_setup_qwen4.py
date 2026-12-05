@@ -435,5 +435,56 @@ class Flow(Quiet):
         self.assertNotIn("config", [c[0] for c in calls])
 
 
+class Page(Quiet):
+    """The Models page on the setup's config: Qwen's engine settings, the contexts up to the 1M of its GGUF header, no
+    drafter or picture reader yet."""
+    write = Config.write
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.d / "Qwen4-35B-A3B"
+        self.pack = self.m / "pack-UD-Q4_K_XL"
+        (self.pack / "tokenizer").mkdir(parents=True)
+        self.trunk, self.shard2, self.profile = (self.m / "trunk40.gguf", self.m / SHARD2[0],
+                                                 self.m / "expert-profile-40x256.bin")
+        from gguf_writer import GGUFWriter
+        w = GGUFWriter()
+        w.add("general.architecture", "qwen4exp")
+        w.add("qwen4exp.context_length", 1048576, "u32")
+        w.write(self.trunk)
+
+    def test_read(self):
+        from serve import models as M
+        p, cfg = self.write()
+        self.assertEqual(M.family(cfg), "qwen4")
+        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
+                                          "ablate": {"available": False, "why": "not available for this model"}})
+        s = M.settings_of(cfg)
+        self.assertEqual((s["context"], s["draft"], s["images"], s["kv"], s["expert_cache"], s["prefill"],
+                          s["reserve_mib"]), (131072, "none", False, "int8", None, 4096, 512))
+
+    def test_written_back(self):
+        from serve import models as M
+        p, cfg = self.write()
+        out = M.apply(cfg, {"kv": "q4_0", "context": 1048576, "expert_cache": 9000, "ram_gb": 40})
+        for f, v in (("--kv", "q4_0"), ("--max-context", "1048576"), ("--expert-cache", "9000"),
+                     ("--kv-resident", "32768"), ("--spec", "2")):
+            self.assertEqual(M.flag(out["args"], f), v, f)
+        self.assertEqual(out["env"], {"MAYA_EXPERT_RAM_GB": "40"})
+        for f in ("--mtp", "--mtp-max-t", "--vision", "--rope-scaling"):
+            self.assertNotIn(f, out["args"])
+        for bad in ({"draft": "mtp"}, {"images": True}, {"kv": "bf16"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                M.apply(cfg, bad)
+
+    def test_listed(self):
+        from serve import models as M
+        p, cfg = self.write()
+        d = M.describe(p, None)
+        self.assertEqual((d["family"], d["quant"], d["contexts"]), ("qwen4", "unsloth UD-Q4_K_XL", maya.QWEN4_CONTEXTS))
+        self.assertEqual((d["context_range"]["max"], d["context_range"]["tested"]), (1048576, 262144))
+        self.assertEqual(M.trained_context_of(cfg), 1048576)
+
+
 if __name__ == "__main__":
     unittest.main()
