@@ -24,10 +24,12 @@ namespace maya::kernels {
 /// Configure before session capture; captured graphs retain their selected kernels.
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
+/// Whether shared_expert_multi would launch the native batched BF16/F32 scalar gate for this window.
+bool shared_expert_uses_batched_native_gate(int n_tok);
 
 /// Optional native GGUF projections. Each supported type with nonnull data
-/// replaces only that canonical projection; absent or unsupported entries fall
-/// back independently. Any active entry selects pinned FP32 SwiGLU arithmetic.
+/// replaces only that projection, ahead of packed BF16 and canonical quantized weights.
+/// Any native or BF16 projection selects pinned FP32 SwiGLU arithmetic.
 /// Caller owns device weights and Q8_1 scratch for the largest active input
 /// (n_embd for gate/up, n_ff for down), sized by native_q8_1_bytes. All storage
 /// must survive graph execution; use one ordered nonnull stream with no overlap.
@@ -37,6 +39,9 @@ struct NativeSharedWeights {
     const void* up_data = nullptr;
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
+    const uint16_t* gate_bf16 = nullptr;
+    const uint16_t* up_bf16 = nullptr;
+    const uint16_t* down_bf16 = nullptr;
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON
@@ -68,13 +73,15 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
                    const NativeSharedWeights* native = nullptr);
 
-/// Plan v0.3 P6: the shared expert for `n_tok` <= 8 tokens (a verify window) with all three projections native:
-/// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
+/// Shared expert for `n_tok` <= 8 tokens (a verify window) with native MMVQ or packed BF16 per projection.
 /// `x` (n_tok, n_embd) f32, `x_bf16` the same rounded (only read when the native BF16 gate is off), `gate`/`up`
-/// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+/// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd). For native projections, `nw.q8_1` must hold
+/// n_tok columns of the largest native input width; it may be null for all-BF16.
+/// With raw_gate_ready, `g` already holds this group's native FP32 dot products on the same stream.
+/// The batched sigmoid still updates `g` in place before scaling `out`; `gate_inp_bf16` is unused.
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream);
+                         int64_t n_ff, void* stream, bool raw_gate_ready = false);
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///

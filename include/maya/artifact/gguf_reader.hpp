@@ -486,41 +486,11 @@ private:
     std::map<std::string, MetaValue> meta_;
 };
 
-// ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
-// refused with a precise error rather than silently mis-run.
-struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
-};
-
-inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
+inline std::string check_architecture(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
-    struct Req {
-        const char* key;
-        uint64_t want;
-    };
-    const Req reqs[] = {
-        {"qwen4exp.block_count", want.block_count},
-        {"qwen4exp.embedding_length", want.hidden},
-        {"qwen4exp.expert_count", want.experts},
-        {"qwen4exp.expert_used_count", want.experts_used},
-        {"qwen4exp.attention.head_count", want.head_count},
-        {"qwen4exp.attention.head_count_kv", want.head_count_kv},
-    };
-    // (a GGUF that ships its MTP block counts it into block_count - nextn_predict_layers more; the runner serves the
-    //  trunk, the packer leaves the MTP block out)
-    const MetaValue* nextn = g.get("qwen4exp.nextn_predict_layers");
-    const uint64_t extra = nextn ? nextn->u : 0;
-    for (const auto& r : reqs) {
-        const MetaValue* v = g.get(r.key);
-        if (!v) return std::string("missing ") + r.key;
-        if (r.want && v->u != r.want && !(r.key == reqs[0].key && extra > 0 && v->u == r.want + extra))
-            return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
-    }
-    return {}; // empty == ok
+    return {};
 }
 
 } // namespace maya

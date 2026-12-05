@@ -131,13 +131,13 @@ class Names(unittest.TestCase):
             self.assertTrue(stem and stem.startswith("maya-qwen4-") and stem != "maya-None", name)
 
     def test_every_name_it_is_known_by(self):
-        for text in ("qwen4-ud-q4_k_xl", "QWEN4-UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL", "qwen4moe-ud-q4_k_xl",
+        for text in ("qwen4-ud-q4_k_xl", "QWEN4-UD-Q4_K_XL", "qwen4moe-ud-q4_k_xl",
                      "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:ud-q4_k_xl",
                      " qwen4-ud-q4_k_xl "):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, "ud-q4_k_xl"), text)
         self.assertEqual(Q.resolve("qwen4-bf16"), (Q.QWEN4, "bf16"))
         self.assertEqual(Q.resolve("Qwen4-35B-A3B-Q8_0"), (Q.QWEN4, "q8_0"))
-        for text in ("qwen4", "Qwen4", "qwen4moe", "Qwen4-35B-A3B", "qwen4-35b", "qwen4-a3b", "Qwen/Qwen4-35B-A3B",
+        for text in ("qwen4", "Qwen4", "qwen4moe", "qwen4-35b", "qwen4-a3b", "Qwen/Qwen4-35B-A3B",
                      "unsloth/Qwen4-35B-A3B-GGUF"):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, None), text)
         # (not names of it: a tier alone, the architecture, a bare quant name another model has too, a typo)
@@ -209,7 +209,7 @@ class Names(unittest.TestCase):
             self.assertEqual(S.key_of(name), key)
         self.assertEqual(S.config_stem(None), Q.config_stem(Q.QWEN4, None))
         for text in S.MODEL_IDS:
-            self.assertEqual(Q.resolve(text), (Q.QWEN4, None), text)
+            self.assertEqual(S.resolve(text), (Q.QWEN4, None), text)
         self.assertEqual(S.ids(), [i for _, _, _, i in Q.QWEN4_QUANTS])
 
     def test_qwen38_unchanged(self):

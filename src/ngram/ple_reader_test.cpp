@@ -73,7 +73,130 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
     return true;
 }
 
+template<class T> void write_value(std::ofstream& file, T value) {
+    file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+void write_string(std::ofstream& file, const std::string& str) {
+    write_value(file, uint64_t(str.size()));
+    file.write(str.data(), str.size());
+}
+
+void hash_metadata_test(const std::string& dir) {
+    const std::string path = dir + "/ple_hash_test.gguf";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write("GGUF", 4);
+        write_value(file, uint32_t(3));
+        write_value(file, uint64_t(0));
+        write_value(file, uint64_t(10));
+        write_string(file, "general.architecture");
+        write_value(file, uint32_t(8));
+        write_string(file, "qwen4exp");
+        auto scalar = [&](const char* key, uint32_t value) {
+            write_string(file, "qwen4exp." + std::string(key));
+            write_value(file, uint32_t(4));
+            write_value(file, value);
+        };
+        auto array = [&](const char* key, std::vector<uint64_t> values) {
+            write_string(file, "qwen4exp.ple." + std::string(key));
+            write_value(file, uint32_t(9));
+            write_value(file, uint32_t(10));
+            write_value(file, uint64_t(values.size()));
+            for (auto v : values) write_value(file, v);
+        };
+        scalar("embedding_length_per_layer_input", 128);
+        scalar("ple.ngram_size", 3);
+        scalar("ple.heads_per_ngram", 8);
+        scalar("ple.conv_kernel", 4);
+        scalar("ple.eos_token_id", 9);
+        array("layers", {3});
+        array("layer_multipliers", {3, 5, 7});
+        std::vector<uint64_t> offsets(16);
+        for (int h = 0; h < 16; ++h) offsets[h] = 11 * h;
+        array("head_offsets", offsets);
+        array("head_vocab_sizes", std::vector<uint64_t>(16, 11));
+    }
+    k::PleConsts hash;
+    std::string err;
+    if (k::ple_load_consts(path, 128, 176, hash, err)) {
+        int32_t token = 2, prev[2] = {31, 9};
+        uint32_t rows[16];
+        k::ngram_rows(&token, prev, 1, hash, rows);
+        for (int h = 0; h < 16; ++h)
+            CHECK(rows[h] == unsigned(11 * h + ((6 ^ 45 ^ (h < 8 ? 0 : 63)) % 11)),
+                  "metadata hash: wrong head %d", h);
+        CHECK(hash.layer == 3, "metadata layer");
+    } else CHECK(false, "load metadata: %s", err.c_str());
+    CHECK(!k::ple_load_consts(path, 128, 175, hash, err), "accepted head range past end of table");
+    std::filesystem::remove(path);
+}
+
+void qwen4_table_test(const std::string& dir, uint32_t type) {
+    const uint64_t width = 128, rows = 97;
+    const std::string path = dir + "/ple_reader_" + std::to_string(type) + ".gguf";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write("GGUF", 4);
+        write_value(file, uint32_t(3));
+        write_value(file, uint64_t(1));
+        write_value(file, uint64_t(0));
+        const std::string name = "per_layer_token_embd.weight";
+        write_string(file, name);
+        write_value(file, uint32_t(2));
+        write_value(file, width);
+        write_value(file, rows);
+        write_value(file, type);
+        write_value(file, uint64_t(32));
+        while (file.tellp() % 32) file.put(0);
+        for (int pad = 0; pad < 32; ++pad) file.put(0);
+        for (uint32_t r = 0; r < rows; ++r)
+            for (uint32_t b = 0; b < width / 32; ++b) {
+                write_value(file, uint16_t(0x3800));  // scale = 0.5
+                if (type == 8) {
+                    for (int j = 0; j < 32; ++j) file.put(char(int(r + b + j) - 100));
+                } else {
+                    for (int j = 0; j < 16; ++j) file.put(char((r + b + j) % 2 ? 0xf0 : 0x0f));
+                }
+            }
+    }
+    for (auto mode : {k::PleIo::Mmap, k::PleIo::Direct}) {
+        k::PleTable table;
+        k::PleIoOptions io;
+        io.mode = mode;
+        io.cache_rows = 32;
+        std::string err;
+        if (!table.open(path, err, io)) { CHECK(false, "open type %u: %s", type, err.c_str()); continue; }
+        std::vector<uint32_t> indices(2 * k::PLE_N_HEADS);
+        std::vector<float> expected, got(indices.size() * width);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = i == 7 ? rows : 96 - i * 3;
+            for (int col = 0; col < int(width); ++col) {
+                const int base = int(indices[i]) + col / 32;
+                const int q8 = base + col % 32 - 100;
+                const bool low = (base + col % 16) % 2;
+                const int iq4 = low == (col % 32 < 16) ? -127 : 113;
+                expected.push_back(indices[i] == rows ? 0.f : 0.5f * (type == 8 ? q8 : iq4));
+            }
+        }
+        CHECK(table.gather_batch(indices.data(), 2, got.data(), err) &&
+              !std::memcmp(got.data(), expected.data(), expected.size() * sizeof(float)),
+              "batch type %u: wrong decoded values or row stride: %s", type, err.c_str());
+        std::fill(got.begin(), got.end(), 0.0f);
+        for (int t = 0; t < 2; ++t)
+            CHECK(table.issue(indices.data() + t * k::PLE_N_HEADS) &&
+                  table.collect(got.data() + t * k::PLE_N_HEADS * width, err), "decode: %s", err.c_str());
+        CHECK(!std::memcmp(got.data(), expected.data(), expected.size() * sizeof(float)),
+              "decode type %u: wrong decoded values or row stride", type);
+    }
+    std::filesystem::remove(path);
+}
+
 int selftest(const std::string& dir) {
+    hash_metadata_test(dir);
+    qwen4_table_test(dir, 8);
+    qwen4_table_test(dir, 20);
+    if (g_fail) return 1;
     const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
     const std::string path = dir + "/ple_reader_selftest.bin";
     if (!make_table(path, N)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
@@ -83,7 +206,7 @@ int selftest(const std::string& dir) {
         for (uint32_t inflight : {1u, 8u, 64u}) {
             ng::PleReader rd;
             std::string err;
-            CHECK(rd.open(path, HEADER, N, inflight, cache, err, thr), "open: %s", err.c_str());
+            CHECK(rd.open(path, HEADER, N, inflight, cache, err, thr, ng::ROW_BYTES), "open: %s", err.c_str());
             // decode-shaped tickets: 16 random rows
             for (int t = 0; t < 200; ++t) {
                 std::vector<uint32_t> rows(16);
@@ -129,7 +252,7 @@ int selftest(const std::string& dir) {
     for (bool thr : {false, true}) {
         ng::PleReader rd;
         std::string err;
-        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr), "open: %s", err.c_str());
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr, ng::ROW_BYTES), "open: %s", err.c_str());
         rd.set_injected_delay_us(delay_us);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
@@ -171,7 +294,10 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
         std::istringstream in(text);
         std::vector<int32_t> ids;
         for (int32_t v; in >> v;) ids.push_back(v);
-        const k::PleConsts C = k::ple_artifact_consts();
+        k::PleConsts C;
+        if (!k::ple_load_consts(gguf, direct.head_dim(), direct.rows(), C, err, true)) {
+            std::fprintf(stderr, "%s\n", err.c_str()); return 2;
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             const int32_t prev[2] = {i >= 2 ? ids[i - 2] : k::TOKEN_NULL, i >= 1 ? ids[i - 1] : k::TOKEN_NULL};
             std::vector<uint32_t> r(16);
@@ -179,7 +305,7 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
             tickets.push_back(r);
         }
     }
-    std::vector<float> a(k::NG_N_EMBD), b(k::NG_N_EMBD);
+    std::vector<float> a(direct.embedding_width()), b(direct.embedding_width());
     double t_mm = 0, t_dir = 0, t_issue = 0;
     for (const auto& r : tickets) {
         for (int pass = 0; pass < 2; ++pass) {

@@ -314,6 +314,8 @@ def trained_context_of(cfg: dict) -> int | None:
     args = [str(x) for x in cfg.get("args") or []]
     if "--glm-pack" in args[:-1]:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
+    elif "--native" in args[:-1] and family(cfg) == "qwen":
+        key, read_it = ("gguf", str(Path(flag(args, "--native")).resolve())), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
     elif family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
@@ -1286,6 +1288,10 @@ def describe(path: Path, running: str | None) -> dict:
     # indexer's keys) - keys only its configs have
     own = {"shown": G53.LABEL, "kv_bytes": glm53_kv_bytes(cfg), "kv_index_bytes": glm53_kv_index_bytes(cfg)} \
         if G53.config_is_glm_dsa(cfg) else {}
+    qwen4 = family(cfg) == "qwen" and maya_quants.model_key(cfg) == maya_quants.QWEN4_NATIVE
+    if qwen4:
+        own["shown"] = maya_quants.QWEN4_NATIVE
+        own["qwen_attention_layers"] = maya_quants.QWEN4_ATTN_LAYERS
     if family(cfg) == "hy4":
         # (never said on the page: from which context the engine keeps its cache in the smaller rows - the Context
         #  size's GB figure counts them; and whether a context above the largest offered needs more VRAM - one line)
@@ -1350,7 +1356,8 @@ def describe(path: Path, running: str | None) -> dict:
             "size": folder_size(pack), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
-            "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
+            "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
+                         "qwen": maya_quants.QWEN4_CONTEXTS if qwen4 else QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
                          "qwen4moe": QWEN4MOE_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)

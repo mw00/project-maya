@@ -69,7 +69,7 @@ public:
     static void set_pinned_share(double share);
     static double pinned_share();
 
-    /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
+    /// Device bytes a borrowed region must hold, or zero for an unsupported geometry, session or chunk.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
@@ -110,7 +110,6 @@ private:
     Prefill* next_ = nullptr;
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool drain_pipe(std::string& err);  // waits for the chunks handed on to the later stages
-    bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;

@@ -425,6 +425,11 @@ export async function answer(resumeJob = null) {
     }
     // the penalties the user set (blank: none sent - no model has any as a standard)
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+    if (body.reasoning_effort === "off" && S.health.thinking_levels?.includes("off")) {
+      const own = store.get(prefsKey(), {}) || {};
+      // Let the server apply Qwen4's non-thinking sampler for settings the user has left at the default.
+      for (const key of ["temperature", "top_p", "presence_penalty"]) if (!(key in own)) delete body[key];
+    }
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     const abl = ablateOf(chat);                    // (only with a direction loaded: else the body as before)

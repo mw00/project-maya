@@ -104,7 +104,12 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
-bool native_mmvq_supported(int ggml_type) noexcept;
+inline bool native_mmvq_supported(int ggml_type) noexcept {
+    return ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 11 ||
+           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
+           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+}
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);

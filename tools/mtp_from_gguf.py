@@ -1,15 +1,13 @@
 """tools/mtp_from_gguf.py - the MTP draft layer's runtime files (what tools/mtp_rt.py writes) straight from a qwen4exp
-GGUF that ships its NextN block (nextn_predict_layers 1: CYBER-FROST-3.8-PS's blk.48), so drafting needs no second
-download.
+GGUF that ships its NextN block (e.g. Qwen4-35B-A3B's blk.40).
 
     python tools/mtp_from_gguf.py --gguf <model>.gguf --out <pack>/mtp
 
 The block's tensors are dequantized (gguf-py) and written as the drafter reads them (src/core/mtp.cpp):
-  experts.bin   the 512 routed experts as Q2_0 blobs (gate/up rows interleaved, then down; codes, then scales) - the
-                drafter's only expert format.  A draft's quality only moves the acceptance rate: every drafted token is
-                checked by the model itself, so the answer is the same with or without the drafter.
+  experts.bin   resident routed experts: Qwen3.8's planar Q2_0 blobs, or Q8_0 [gate | up | down] per expert
   dense.bin     the projections as Q8_0, the hyper-connection and router weights as BF16, the norms as F32
   dense.txt     one line per tensor: name kind rows cols offset bytes
+  geometry.gguf metadata from the draft GGUF and its runtime expert layout
 
 The GGUF holds the trunk's norms with the Gemma "+1" already applied (llama.cpp's converter); the NextN block's two
 input norms (enorm, hnorm) are taken as stored too (--input-norms-plus-one adds it, for a file that kept the raw
@@ -19,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,9 +29,8 @@ add_gguf_py()
 import gguf  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
-from mtp_rt import blob_of, q8_0  # noqa: E402  (the runtime layout, ggml's Q8_0 rounding)
-
-H, FF, NE, HC = 2560, 640, 512, 4
+from iq_pack import qwen_row_slices  # noqa: E402
+from mtp_rt import H as PLANAR_H, FF as PLANAR_FF, blob_of, q8_0  # noqa: E402
 
 
 def q2_0(w: np.ndarray) -> np.ndarray:
@@ -77,83 +75,131 @@ def main() -> int:
     a = ap.parse_args()
     t0 = time.time()
     r = gguf.GGUFReader(a.gguf)
-    arch = str(bytes(r.fields["general.architecture"].parts[-1]), "utf-8")
-    kv = lambda k: int(r.fields[f"{arch}.{k}"].parts[-1][0]) if f"{arch}.{k}" in r.fields else None  # noqa: E731
-    nextn, blocks = kv("nextn_predict_layers"), kv("block_count")
-    if arch != "qwen4exp" or not nextn or not blocks:
-        print(f"{a.gguf}: not a qwen4exp GGUF with a NextN block (architecture {arch}, nextn_predict_layers {nextn})")
+    arch = r.fields["general.architecture"].contents()
+    metadata = {k: f.contents() for k, f in r.fields.items() if k.startswith(arch + ".")}
+    nextn = metadata.get(arch + ".nextn_predict_layers")
+    blocks = metadata.get(arch + ".block_count", 0)
+    if arch != "qwen4exp" or nextn != 1 or blocks <= 1:
+        print(f"{a.gguf}: expected one qwen4exp NextN block (architecture {arch}, nextn_predict_layers {nextn})")
         return 2
     b = blocks - nextn
-    tens = {t.name: t for t in r.tensors}
+    def dim(key):
+        return int(metadata[f"{arch}.{key}"])
 
-    def f32(name: str) -> np.ndarray:
-        t = tens[f"blk.{b}.{name}"]
-        return np.asarray(dequantize(np.asarray(t.data), t.tensor_type), dtype=np.float32).reshape(
-            [int(x) for x in reversed(t.shape)])
+    h, ff, ne = dim("embedding_length"), dim("expert_feed_forward_length"), dim("expert_count")
+    hc, lr = dim("hyper_connection.count"), dim("hyper_connection.low_rank")
+    nh, nkv, hd = dim("attention.head_count"), dim("attention.head_count_kv"), dim("attention.key_length")
+    if h % 32 or ff % 32 or ff != dim("expert_shared_feed_forward_length") or not 1 <= dim("expert_used_count") <= ne:
+        raise ValueError(f"{a.gguf}: incompatible draft expert dimensions")
+    planar = (h, ff) == (PLANAR_H, PLANAR_FF)
+    prefix = f"blk.{b}."
+    metadata["general.architecture"] = arch
+    tensors = {}
+    for t in r.tensors:
+        if not t.name.startswith(prefix):
+            continue
+        data = np.asarray(t.data)
+        shape = tuple(map(int, reversed(t.shape)))
+        slices = qwen_row_slices(t.name, t.shape, metadata)
+        views = [(name, data[start:end], (end - start, shape[1])) for name, start, end in slices]
+        for name, view, dims in views or [(t.name, data, shape)]:
+            short = name[len(prefix):]
+            if short in tensors:
+                raise ValueError(f"duplicate MTP tensor {name}")
+            tensors[short] = (view, t.tensor_type, dims)
 
+    def tensor(name, shape):
+        data, kind, actual = tensors[name + ".weight"]
+        if name == "ffn_gate_inp_shexp" and actual == (1, h):
+            return data[0], kind
+        if actual != shape:
+            raise ValueError(f"{prefix}{name}.weight: shape {actual}, expected {shape} (row-major)")
+        return data, kind
+
+    def encoded(data, source, kind, plus=0.0):
+        if source.name.lower() == kind and not plus and not (planar and kind == "q8_0"):
+            return data.tobytes()
+        values = dequantize(data, source)
+        if kind == "q8_0":
+            return q8_0(values)
+        if kind == "bf16":
+            return bf16(values)
+        return (values + plus).astype(np.float32).tobytes()
+
+    gu_shape, down_shape = (ne, ff, h), (ne, h, ff)
+    experts = [tensor("ffn_" + role + "_exps", shape)
+               for role, shape in (("gate", gu_shape), ("up", gu_shape), ("down", down_shape))]
+    hc_dim = hc*h
+    dense = [
+        ("pre_fc_norm_embedding", "f32", "nextn.enorm", (h,)),
+        ("pre_fc_norm_hidden", "f32", "nextn.hnorm", (hc_dim,)),
+        ("self_attn.q_proj", "q8_0", "attn_q", (2*nh*hd, h)),
+        ("self_attn.k_proj", "q8_0", "attn_k", (nkv*hd, h)),
+        ("self_attn.v_proj", "q8_0", "attn_v", (nkv*hd, h)),
+        ("self_attn.o_proj", "q8_0", "attn_output", (h, nh*hd)),
+        ("self_attn.q_norm", "f32", "attn_q_norm", (hd,)),
+        ("self_attn.k_norm", "f32", "attn_k_norm", (hd,)),
+    ]
+    for target, source in [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn"),
+                           ("hyper_connection_mixer", "nextn.hc_head")]:
+        dense.extend([(target + ".hc_norm", "f32", source + "_norm", (hc_dim,)),
+                      (target + ".input_mix_weight_down", "bf16", source + "_down", (lr, hc_dim)),
+                      (target + ".input_mix_weight_up", "bf16", source + "_up", (hc_dim, lr))])
+        if target != "hyper_connection_mixer":
+            dense.append((target + ".block_inject_weight", "bf16", source + "_inject", (hc, hc_dim)))
+    dense.extend([("mlp.gate", "bf16", "ffn_gate_inp", (ne, h)),
+                  ("mlp.shared_expert.gate_proj", "q8_0", "ffn_gate_shexp", (ff, h)),
+                  ("mlp.shared_expert.up_proj", "q8_0", "ffn_up_shexp", (ff, h)),
+                  ("mlp.shared_expert.down_proj", "q8_0", "ffn_down_shexp", (h, ff)),
+                  ("mlp.shared_expert_gate", "bf16", "ffn_gate_inp_shexp", (h,))])
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    # ---- the experts: per expert, so the whole block never sits in RAM as float32
-    gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
-    raw = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
-    with open(out / "experts.bin.tmp", "wb") as f:
-        for e in range(NE):
-            g = dequantize(raw[0][e], gate_t.tensor_type).reshape(FF, H)
-            u = dequantize(raw[1][e], up_t.tensor_type).reshape(FF, H)
-            d = dequantize(raw[2][e], down_t.tensor_type).reshape(H, FF)
-            gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
-            dn = q2_0(d).reshape(H, FF // 64 * 18)
-            f.write(blob_of(gu, dn))
-            if (e + 1) % 128 == 0:
-                print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
-    (out / "experts.bin.tmp").replace(out / "experts.bin")
-    # ---- the rest, by the drafter's names
-    eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in
-    emb, hid = (eh[:, :H], eh[:, H:]) if a.eh_order == "emb-first" else (eh[:, H:], eh[:, :H])
-    plus = 1.0 if a.input_norms_plus_one else 0.0
-    dense = [
-        ("fc_embedding.weight", "q8_0", emb), ("fc_hidden.weight", "q8_0", hid),
-        ("pre_fc_norm_embedding.weight", "f32", f32("nextn.enorm.weight") + plus),
-        ("pre_fc_norm_hidden.weight", "f32", f32("nextn.hnorm.weight") + plus),
-        ("self_attn.q_proj.weight", "q8_0", f32("attn_q.weight")),
-        ("self_attn.k_proj.weight", "q8_0", f32("attn_k.weight")),
-        ("self_attn.v_proj.weight", "q8_0", f32("attn_v.weight")),
-        ("self_attn.o_proj.weight", "q8_0", f32("attn_output.weight")),
-        ("self_attn.q_norm.weight", "f32", f32("attn_q_norm.weight")),
-        ("self_attn.k_norm.weight", "f32", f32("attn_k_norm.weight")),
-        ("attn_hyper_connection.hc_norm.weight", "f32", f32("hc_attn_norm.weight")),
-        ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_attn_down.weight")),
-        ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_attn_up.weight")),
-        ("attn_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_attn_inject.weight")),
-        ("mlp_hyper_connection.hc_norm.weight", "f32", f32("hc_ffn_norm.weight")),
-        ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_ffn_down.weight")),
-        ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_ffn_up.weight")),
-        ("mlp_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_ffn_inject.weight")),
-        ("hyper_connection_mixer.hc_norm.weight", "f32", f32("nextn.hc_head_norm.weight")),
-        ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", f32("nextn.hc_head_down.weight")),
-        ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", f32("nextn.hc_head_up.weight")),
-        ("mlp.gate.weight", "bf16", f32("ffn_gate_inp.weight")),
-        ("mlp.shared_expert.gate_proj.weight", "q8_0", f32("ffn_gate_shexp.weight")),
-        ("mlp.shared_expert.up_proj.weight", "q8_0", f32("ffn_up_shexp.weight")),
-        ("mlp.shared_expert.down_proj.weight", "q8_0", f32("ffn_down_shexp.weight")),
-        ("mlp.shared_expert_gate.weight", "bf16", f32("ffn_gate_inp_shexp.weight").reshape(1, -1)),
-    ]
-    lines, off = [], 0
-    with open(out / "dense.bin", "wb") as f:
-        for name, kind, x in dense:
-            x = np.asarray(x, dtype=np.float32)
-            if x.ndim == 1:
-                rows, cols = 1, x.size
-            else:
-                rows, cols = x.shape[0], int(np.prod(x.shape[1:]))
-            raw_b = q8_0(x.reshape(rows, cols)) if kind == "q8_0" else bf16(x) if kind == "bf16" else x.tobytes()
-            pad = (-off) % 256
-            f.write(b"\0" * pad)
-            off += pad
-            f.write(raw_b)
-            lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw_b)}")
-            off += len(raw_b)
-    (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        staging = Path(tmp)
+        lines = []
+        with (staging / "dense.bin").open("wb") as f:
+            def put(name, kind, shape, raw):
+                rows, cols = (1, *shape) if len(shape) == 1 else shape
+                f.write(b"\0" * (-f.tell() % 256))
+                lines.append(f"{name}.weight {kind} {rows} {cols} {f.tell()} {len(raw)}")
+                f.write(raw)
+
+            eh, source = tensor("nextn.eh_proj", (h, 2*h))
+            if source.name != "Q8_0":
+                eh, source = dequantize(eh, source), gguf.GGMLQuantizationType.F32
+            left, right = np.split(eh, 2, axis=1)
+            if a.eh_order == "hidden-first":
+                left, right = right, left
+            for name, view in (("fc_embedding", left), ("fc_hidden", right)):
+                put(name, "q8_0", (h, h), encoded(view, source, "q8_0"))
+            for name, kind, src, shape in dense:
+                data, source = tensor(src, shape)
+                plus = float(a.input_norms_plus_one and src in ("nextn.hnorm", "nextn.enorm"))
+                put(name, kind, shape, encoded(data, source, kind, plus))
+            off = f.tell()
+        (staging / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with (staging / "experts.bin").open("wb") as f:
+            for e in range(ne):
+                if planar:
+                    gate, up, down = [dequantize(data[e], source) for data, source in experts]
+                    gu = q2_0(np.concatenate([gate, up])).reshape(2*ff, -1)
+                    f.write(blob_of(gu, q2_0(down).reshape(h, -1)))
+                else:
+                    for data, source in experts:
+                        f.write(encoded(data[e], source, "q8_0"))
+                if (e + 1) % 128 == 0:
+                    print(f"  experts {e + 1}/{ne} ({time.time() - t0:.0f} s)", flush=True)
+        writer = gguf.GGUFWriter(staging / "geometry.gguf", arch)
+        for name, value in metadata.items():
+            if name.startswith(arch + "."):
+                field = r.fields[name]
+                writer.add_key_value(name, value, field.types[0], sub_type=field.types[-1])
+        writer.add_string("maya.mtp.expert_layout", "q2_0-planar" if planar else "q8_0")
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.close()
+        for name in ("experts.bin", "dense.bin", "geometry.gguf", "dense.txt"):
+            (staging / name).replace(out / name)
     print(f"MTP draft layer from blk.{b} of {Path(a.gguf).name}: experts.bin {(out / 'experts.bin').stat().st_size} B, "
           f"dense.bin {off} B, {len(lines)} tensors -> {out} ({time.time() - t0:.0f} s)")
     return 0

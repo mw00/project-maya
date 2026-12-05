@@ -3210,7 +3210,7 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
-        self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
+        self.default_effort = "high" if getattr(template, "qwen4_native", False) else None
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = FairLock()
@@ -3299,6 +3299,9 @@ class Service:
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
                                        "[e~[", "]~b]")
                            if _special_ids(s)]
+        if getattr(template, "qwen4_native", False):
+            self.stop_texts = []
+            self.call_controls = {tokenizer.special_tokens[s]: s for s in (CALL_START, CALL_END)}
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows - GLM at High can plan for 14k+ tokens
         self.think_budget = 0
@@ -3330,7 +3333,8 @@ class Service:
         sid = getattr(tokenizer, "special_ids", None) or {}
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
-        self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
+        self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) and \
+            not getattr(template, "qwen4_native", False) else None
         if self.q4_turns is not None:
             self.stop_ids, self.eos_ids = qwen4moe_chat.stop_sets(tokenizer, getattr(engine, "info", None),
                                                                   self.stop_ids)
@@ -3394,6 +3398,15 @@ class Service:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
+        if getattr(self.template, "qwen4_native", False):
+            from serve.qwen4_encoding import Qwen4ChatEncoder
+            ids = Qwen4ChatEncoder(self.tok).to_tokens(self.template.qwen4_segments(messages, tools, **kwargs))
+            if suffix.startswith(CALL_START):
+                ids.append(self.tok.special_tokens[CALL_START])
+                ids.extend(self.tok.tokenize_segment(suffix[len(CALL_START):]))
+            elif suffix:
+                ids.extend(self.tok.tokenize_segment(suffix, allow_special=True))
+            return ids
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
@@ -4522,6 +4535,9 @@ class Service:
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
+        if media and getattr(self.template, "qwen4_native", False):
+            from serve.qwen4_encoding import Qwen4ChatEncoder
+            media = media_of(Qwen4ChatEncoder(None).normalize_messages(messages))
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
                 not media_of([m for m in messages if m.get("role") != "tool"]):
             # GLM-5.3 (glm-dsa, text only): pictures in tool results alone (an agent read an image file, a tool took a
@@ -4682,7 +4698,7 @@ class Service:
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
         thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
-        if thinking and self.think_end_id is not None:
+        if thinking and self.think_end_id is not None and not getattr(self.template, "qwen4_native", False):
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
             resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
@@ -4693,8 +4709,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False))
+        messages, tools, kw = openai_to_messages(req, **self.message_modes())
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4703,6 +4718,10 @@ class Service:
             kw = {**kw, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(self.default_effort))}
         return messages, tools, kw
+
+    def message_modes(self):
+        return {key: getattr(self.template, key, False)
+                for key in ("deepseek", "glm_dsa", "inkling", "qwen4", "qwen4_native")}
 
     def tokenize(self, req: dict) -> dict:
         """POST /tokenize (llama.cpp's and vLLM's): the ids of `content` (llama.cpp's name) or `prompt` (vLLM's), or
@@ -5002,6 +5021,12 @@ class Service:
         info = getattr(self.engine, "info", None)
         return isinstance(info, dict) and info.get("engine_kind") == "qwen4moe"
 
+    def _qwen4_suffix(self, messages, tools, kwargs, after):
+        from serve.qwen4_encoding import Qwen4ChatEncoder
+        segments = self.template.qwen4_segments(messages, tools, **kwargs)
+        start = next(i + 1 for i, segment in enumerate(segments) if segment.tag == after)
+        return Qwen4ChatEncoder(self.tok).to_tokens(segments[start:]), segments[-1].text == "<think>"
+
     def _block_suffixes(self, blocked, tools, kwargs):
         """{(name, args): (ToolRepeat, ids, thinks)}: for each blocked call (loop_guard.tool_blocked) the prompt that
         follows the model's completed tool-call block when the server answers it itself - its turn close, the tool
@@ -5023,6 +5048,9 @@ class Service:
             head = [{"role": "user", "content": "."}, {"role": "assistant", "content": "", "tool_calls": [call]}]
             tail = [{"role": "tool", "tool_call_id": "call_loop_guard", "content": loop_guard.block_result(rep)},
                     {"role": "user", "content": loop_guard.block_note(rep)}]
+            if getattr(self.template, "qwen4_native", False):
+                out[key] = (rep, *self._qwen4_suffix(head + tail, tools, kwargs, "tc/close"))
+                continue
             try:
                 p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
                 f = self.template.render(head + tail, tools=tools, **kwargs)
@@ -5044,6 +5072,8 @@ class Service:
         block).  None for a template that does not render a turn as a prefix of the next."""
         mark = "\u2063keep\u2063"                  # (the model's words, wherever the template puts them)
         head = [{"role": "user", "content": "."}, {"role": "assistant", "content": mark}]
+        if getattr(self.template, "qwen4_native", False):
+            return self._qwen4_suffix(head + [{"role": "user", "content": note}], tools, kwargs, "asst/content")
         try:
             p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
             f = self.template.render(head + [{"role": "user", "content": note}], tools=tools, **kwargs)
@@ -5303,6 +5333,9 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        return self.run_with_sampling(ids, thinking, tools, max_new, self.effective_sampling(thinking, sampling), cancel)
+
+    def run_with_sampling(self, ids, thinking, tools, max_new, sampling, cancel):
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
         if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
@@ -5310,12 +5343,22 @@ class Service:
             return without_reasoning(answer)
         return answer
 
+    def effective_sampling(self, thinking, sampling):
+        defaults = dict(self.sampling_defaults)
+        if getattr(self.template, "qwen4_native", False) and not thinking:
+            standard = maya_quants.MODEL_DEFAULTS[maya_quants.QWEN4_NATIVE][0]
+            for key, value in maya_quants.QWEN4_OFF_SAMPLING.items():
+                if defaults.get(key, standard[key]) == standard[key]:
+                    defaults[key] = value
+        defaults.update(self.shared)
+        if not defaults:
+            return sampling
+        defaults.update((k, v) for k, v in (sampling or {}).items() if v is not None)
+        return defaults
+
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
-        defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+        native_qwen4 = getattr(self.template, "qwen4_native", False)
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
@@ -5325,14 +5368,16 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                token_only_end=(native_qwen4 or getattr(self.template, "deepseek", False))
+                                and self.think_end_id is not None,
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
-                                strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
+                                strict_tools=responses or native_qwen4, single_tool=single_tool,
+                                unions=native_qwen4 or getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
+                                qwen4_native=native_qwen4,
                                 reject_tool_protocol=reject_tool_protocol)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
@@ -5354,15 +5399,21 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        pre_events = parser.feed(prefill) if prefill else []
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        client_stops = client_stop_strings(sampling)
+        matched = None
+        if native_qwen4 and prefill.startswith(CALL_START):
+            pre_events, matched = parser.qwen4_token(CALL_START, CALL_START, client_stops)
+            if matched is None:
+                body_events, matched = parser.qwen4_token(prefill[len(CALL_START):], None, client_stops)
+                pre_events.extend(body_events)
+        else:
+            pre_events = parser.feed(prefill) if prefill else []
+        detok, n, finish = Detokenizer(self.tok), 0, "stop" if matched else "length"
         reasoning_tokens = 0
         note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
-        client_stops = client_stop_strings(sampling)
-        matched = None                                  # the client stop string that ended the answer
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (MAYA_DEBUG: dump raw model text)
         guards = []                                     # this request's loop guard (the Monitor's row says what it did)
@@ -5517,7 +5568,7 @@ class Service:
                     state and the request runs once more, its prompt read from token 0."""
                     for again in (False, True):
                         guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
-                                                         piece=self._guard_piece(),
+                                                         piece=self.call_controls.get if native_qwen4 else self._guard_piece(),
                                                          storms=self._qwen4moe_guard()) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
@@ -5575,13 +5626,45 @@ class Service:
                 guard_on = self._loop_guard_on(sampling)
                 salad_on = guard_on and self._qwen4moe_guard()   # (an answer that came apart: answer_salad)
                 salad = False
+
+                def publish(events):
+                    nonlocal join, answered, called, salad
+                    for ev in events:
+                        if ev.kind == "content" and join is not None:
+                            text = ev.text.lstrip("\n")
+                            if not text:
+                                continue
+                            if join:
+                                yield "event", Event("content", join)
+                            join = None
+                            if text != ev.text:
+                                ev = dataclasses.replace(ev, text=text)
+                        if ev.kind == "content":
+                            said.append(ev.text)
+                            if salad_on and not salad and "<" in ev.text:
+                                salad = answer_salad("".join(said))
+                        elif ev.kind == "reasoning":
+                            reason_said.append(ev.text)
+                        elif ev.kind == "late_close":
+                            reason_said.extend(said)
+                            said.clear()
+                        elif ev.kind == "tool_call":
+                            called = True
+                        if blocked and (pending or ev.kind.startswith("tool")):
+                            pending.append(ev)
+                        else:
+                            answered = answered or ev.kind != "reasoning"
+                            yield "event", ev
+                        if single_tool and ev.kind == "tool_call" and ev.complete:
+                            return
+
                 gen = segments()
                 answered = bool(pre_events)             # any answer (text or a call) went out yet
                 said_note = False                       # (a stop that already explains itself: the loop guard's)
                 for ev in pre_events:                   # a required call's opening (prepare put it in the prompt)
                     yield "event", ev
                 try:
-                    for t in gen:
+                    for t in (() if matched else gen):
                         if t is None:                   # heartbeat while the engine is quiet
                             last_print = self._progress(last_print)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
@@ -5624,15 +5707,15 @@ class Service:
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
-                        if t == self.think_end_id and parser.token_only_end:
+                        if t == self.think_end_id and parser.token_only_end and (end_think or not native_qwen4):
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
-                            if thinking and (end_think or parser.state == "content"):
+                            if not native_qwen4 and thinking and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
-                        if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
+                        if not native_qwen4 and t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
                             # while it works on them - not the turn's end: skip its token and go on.  At the engine's own
@@ -5687,11 +5770,21 @@ class Service:
                             continue
                         # a marker the model wrote as its answer's text - quoted, in a code fence, a tool call's body - is
                         # not the turn's end (the stream's own parser has the same rule for calls)
-                        quoted = t in self.stop_ids and t not in self.eos_ids and (
+                        quoted = not native_qwen4 and t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
+                            if native_qwen4 and client_stops:
+                                was = parser.state
+                                marker = self.tok.decode([t])
+                                evs, matched = parser.qwen4_token(text.removesuffix(marker), None, client_stops,
+                                                                  end_marker=marker)
+                                yield from publish(with_lp(evs, was))
                             finish = "stop"
                             key = blocked_call() if blocked else None
+                            if matched:
+                                if key is not None:
+                                    pending.clear()
+                                break
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
                                     (not answered or loop_guard.stops_short("".join(said), keep[2])):
                                 # it would end the turn in a conversation that repeats itself: with nothing at all,
@@ -5739,7 +5832,7 @@ class Service:
                             e = logprob_entry(self.tok, t, n_top)
                             if e is not None:
                                 lp_wait.append(e)
-                        stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
+                        stops = (self.stop_texts + client_stops) if not native_qwen4 and parser.state != "reasoning" else []
                         if quoted:
                             held = ""           # (its own token is a marker's whole text: not a marker's start)
                         elif stops:
@@ -5765,45 +5858,21 @@ class Service:
                                          if held.endswith(s[:j])), default=0)
                                 text, held = held[:len(held) - k], held[len(held) - k:]
                         was = parser.state
-                        evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
-                                      else parser.feed(text), was)
+                        if end_think and parser.token_only_end:
+                            evs = parser.close_reasoning()
+                        elif native_qwen4:
+                            evs, matched = parser.qwen4_token(text, self.call_controls.get(t), client_stops)
+                            stopped = matched is not None
+                        else:
+                            evs = parser.feed(text)
+                        evs = with_lp(evs, was)
                         self._say_malformed(parser)
                         if note_tokens and not parser.holding:   # (the note went out: as the reasoning, or not)
                             reasoning_tokens += note_tokens if parser.noted else 0
                             note_tokens = 0
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
-                        for ev in evs:
-                            if ev.kind == "content" and join is not None:
-                                # the continuation after a keep: in the client's text it starts a new paragraph (its
-                                # own leading line breaks go, the break stands - once, before its first words)
-                                t = ev.text.lstrip("\n")
-                                if not t:
-                                    continue
-                                if join:
-                                    yield "event", Event("content", join)
-                                join = None
-                                if t != ev.text:
-                                    ev = dataclasses.replace(ev, text=t)
-                            if ev.kind == "content":
-                                said.append(ev.text)
-                                if salad_on and not salad and "<" in ev.text:
-                                    salad = answer_salad("".join(said))
-                            elif ev.kind == "reasoning":
-                                reason_said.append(ev.text)
-                            elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
-                                reason_said += said
-                                said.clear()
-                            elif ev.kind == "tool_call":
-                                called = True
-                            if blocked and (pending or ev.kind.startswith("tool")):
-                                pending.append(ev)      # (a call: held back until the answer ends)
-                            else:
-                                answered = answered or ev.kind != "reasoning"
-                                yield "event", ev
-                            if single_tool and ev.kind == "tool_call" and ev.complete:
-                                stopped = True
-                                break
+                        yield from publish(evs)
                         if salad:                   # (the answer came apart: end it as the loop guard does)
                             said_note = True
                             answered = True
@@ -5812,9 +5881,13 @@ class Service:
                                   "the turn ends here", flush=True)
                             yield "event", Event("content", LOOP_STOP_NOTE)
                             break
-                        if stopped:
+                        if stopped or parser.finished:
                             finish = "stop"
                             break
+                    if native_qwen4 and parser.stop_pieces:
+                        was = parser.state
+                        evs, _ = parser.qwen4_token("", None, ())
+                        yield from publish(with_lp(evs, was))
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
@@ -5825,7 +5898,7 @@ class Service:
                     for ev in with_lp(parser.release(), was):
                         answered = answered or ev.kind != "reasoning"
                         yield "event", ev
-                    if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
+                    if not native_qwen4 and finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
                         # turn that did nothing.  A call is read out of what the model wrote there - a fresh parser,
@@ -6076,10 +6149,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
+    qwen4 = getattr(svc.template, "qwen4", False)
     total, rounds, done = 0, 0, None
     messages = list(messages)
     while True:
-        text, reasoning, calls, own_calls = [], [], [], 0
+        text, reasoning, calls, skipped, own_calls = [], [], [], [], 0
         for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel):
             if kind == "done":
                 done = x
@@ -6090,9 +6164,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     if ev.kind == "tool_start":          # the model has started writing a call: say so at once
                         yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
                     elif ev.kind == "tool_call":
-                        calls.append(ev.call)
+                        (calls if ev.complete else skipped).append(ev.call)
                     continue                             # its argument pieces are not streamed to the client
-                if ev.kind == "tool_call":
+                if ev.kind == "tool_call" and (ev.complete or not qwen4):
                     own_calls += 1
                 elif ev.kind == "content":
                     text.append(ev.text)
@@ -6100,14 +6174,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     reasoning.append(ev.text)
             yield kind, x
         total += done["completion_tokens"]
-        run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
+        run_them = (calls and not own_calls and done["finish"] == "stop"
+                    and not done.get("stop_sequence") and not cancel.is_set())
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
         if not run_them:
-            for c in calls:                              # announced, never run: close them in the client's view
-                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
-                              "chars": 0, "truncated": False, "ms": 0}
+            skipped.extend(calls)
+        for c in skipped:
+            yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                          "chars": 0, "truncated": False, "ms": 0}
+        if not run_them:
             break
         rounds += 1
         results = []
@@ -6187,6 +6264,16 @@ def json_from_text(text: str) -> str:
     return text
 
 
+def chat_events(svc, run):
+    if not getattr(svc.template, "qwen4_native", False):
+        yield from run
+        return
+    for kind, value in run:
+        if kind == "event" and (value.kind in ("tool_start", "tool_args") or not value.complete):
+            continue
+        yield kind, value
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads."""
@@ -6215,7 +6302,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c["choices"][0]["logprobs"] = lp
         return c
 
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel):
+    if run is None:
+        run = svc.run(ids, thinking, tools, max_new, req, cancel)
+    for kind, x in chat_events(svc, run):
         # ^ kind "ping": x carries the prompt's progress (total, cache, processed, time_ms) while the engine reads,
         #   or None while this request just waits (queued again, an MCP round's engine work)
         if kind == "ping":
@@ -6532,7 +6621,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed = set()
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
+    for kind, x in chat_events(svc, svc.run(ids, thinking, tools, max_new, req, cancel)):
         if kind == "ping":
             yield None
             continue
@@ -6979,8 +7068,7 @@ def make_handler(svc: Service):
             oreq["_api"] = "openai"
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+            messages, tools, kw = openai_to_messages(oreq, **svc.message_modes())
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -7889,8 +7977,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+            messages, tools, kw = openai_to_messages(sampling, **{**svc.message_modes(), "deepseek": False})
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7906,9 +7993,9 @@ def make_handler(svc: Service):
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
                 sampling["_think_after"] = kw.get("_think_after")      # (Inkling 2: what may follow a closed thinking)
-                effective = {**svc.sampling_defaults, **svc.shared, **sampling}
+                effective = svc.effective_sampling(thinking, sampling)
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
-                run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
+                run = svc.run_with_sampling(ids, thinking, tools, max_new, effective, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
                 events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
@@ -7926,8 +8013,7 @@ def make_handler(svc: Service):
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+            messages, tools, kw = openai_to_messages(req, **svc.message_modes())
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8038,8 +8124,7 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False))
+            messages, tools, kw = anthropic_to_messages(req, **svc.message_modes())
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -8658,8 +8743,9 @@ def main() -> int:
     tpath = Path(a.tokenizer)
     if a.engine == "maya" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    qwen4_native = a.engine == "maya" and maya_quants.model_key(cfg) == maya_quants.QWEN4_NATIVE
     q4tok = None
-    if (tpath / "vocab.json").exists():                 # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
+    if not qwen4_native and (tpath / "vocab.json").exists():  # Qwen4 MoE's tokenizer
         from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
         q4tok = load_qwen4_tokenizer(tpath)
     if q4tok is not None:
@@ -8675,7 +8761,7 @@ def main() -> int:
     # pack.  MAYA_PACK_TEMPLATE=1 keeps the pack's own.  Read before the load: it tells the model's family, by which
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     glm_dsa = glm_dsa_product.config_is_glm_dsa(cfg) or glm_dsa_product.pack_is_glm_dsa(tpath.parent)
-    template = ChatTemplate(chat_template_path(tpath), glm_dsa=glm_dsa)
+    template = ChatTemplate(chat_template_path(tpath), glm_dsa=glm_dsa, qwen4_native=qwen4_native)
     if glm_dsa:
         print(f"[maya] GLM-5.3 (glm-dsa), text only; chat template: {template.dialect.describe()}", flush=True)
     cfg = checked_config_effort(cfg, template, a.engine == "maya")

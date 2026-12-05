@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/maya/core/verify.hpp.
 #include "maya/core/verify.hpp"
+#include "verify_router.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -9,7 +10,6 @@
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/bf16_gemv.hpp"
-#include "maya/kernels/native_router.hpp"
 #include "maya/kernels/native_moe.hpp"
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/elementwise.hpp"
@@ -51,7 +51,6 @@
 namespace maya::core {
 namespace {
 
-constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("MAYA_VERIFY_DEBUG") != nullptr;
@@ -72,30 +71,10 @@ bool mapped(size_t bytes, void** h, void** d) {
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
-
-maya::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
-    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-    s.n_head = g.n_head;
-    s.n_head_kv = g.n_head_kv;
-    s.head_dim = g.head_dim;
-    s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
-    return s;
-}
-
 const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) {
     const WeightRef* r = v.get(suffix);
     if (r == nullptr && err.empty()) err = v.name(suffix) + " is missing";
     return r;
-}
-
-bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
-    if (w == nullptr) return false;
-    if (w->native_data == nullptr) {
-        err = "verify: " + name + " is not served natively (run with --native)";
-        return false;
-    }
-    return true;
 }
 
 }  // namespace
@@ -130,6 +109,19 @@ Verifier::~Verifier() {
         if (h) cudaFreeHost(h);
 }
 
+const char* Verifier::unsupported_geometry(const ModelGeometry& g) {
+    if (!maya::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr))
+        return "unsupported fused gated-residual dimensions";
+    if (g.experts_per_token < 1 || g.experts_per_token > 64 || g.experts_per_token > g.n_expert || g.n_expert > 1024)
+        return "unsupported expert routing dimensions";
+    if (g.ssm_state_size != 128 || g.ssm_d_conv != 4)
+        return "unsupported DeltaNet state or convolution length";
+    if (!maya::kernels::qsa_decode_attn_supported(g.qsa_shapes()) || g.idx_key_dim != 128 ||
+        g.idx_q_heads != 4 || g.idx_block != 4 || g.n_rot != 64)
+        return "unsupported QSA attention or indexer dimensions";
+    return nullptr;
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -156,14 +148,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!maya::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
-        g.ssm_d_conv != 4) {
-        err = "verify: geometry differs from the artifact's";
+    if (const char* issue = unsupported_geometry(g)) {
+        err = std::string("verify: ") + issue;
+        return false;
+    }
+    if (ss.k != g.experts_per_token) {
+        err = "verify: session top-k disagrees with GGUF expert_used_count";
         return false;
     }
     if (le_ < 0) le_ = g.n_layers;
     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
-        (le_ < g.n_layers && hand_out_ == nullptr)) {
+        (le_ < g.n_layers && hand_out_ == nullptr) || !ss.qsa_range.covers(qsa_stage_range(g, lb_, le_))) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
@@ -171,7 +166,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
 
-    const maya::kernels::QsaShapes s = shapes_of(g);
+    const maya::kernels::QsaShapes s = g.qsa_shapes();
     cap_ = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[0].max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) maya::kernels::qsa_decode_attn_scratch_floats(cap_, s);
@@ -181,7 +176,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
     const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
-    const uint64_t HS = (uint64_t) maya::kernels::NG_HIST * maya::kernels::NG_HC_DIM;
+    const uint64_t HS = (uint64_t) maya::kernels::NG_HIST * g.hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
@@ -342,11 +337,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
     const int64_t HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
-    const QsaShapes s = shapes_of(g);
+    const QsaShapes s = g.qsa_shapes();
+    const float EPS = g.norm_eps;
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = NG_HIST * g.hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
@@ -420,16 +416,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
-        if (l == 1 && ple_on) {
-            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
+        if (l == g.ple_layer && ple_on) {
+            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes(ss.ple.w));
             for (int t = tb; t < te; ++t) {
-                gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                if (pending) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 PleOut po;
                 po.normalized = normalized;
                 po.result = Rt(t);
                 try {
                     ple_block(ple_ + t * N, Rt(t), ss.ple.hist, ss.ple.w, po, ss.ple.scratch, cs);
-                    ple_history_advance(ss.ple.hist, normalized, cs);
+                    ple_history_advance(ss.ple.hist, normalized, cs, (int) g.hc_dim());
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
@@ -442,6 +438,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
+                a.n_embd = N; a.hc_lr = g.hc_lr;
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
@@ -455,6 +452,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         gr_read_group(0, pending, inj2_, inj_);
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
+        auto project = [&](const WeightRef* w, const char* suffix, const float* input, float* output,
+                           int64_t n_in, int64_t n_out) {
+            detail::project_dense_fp32(*w, input, xq_, output, n_in, n_out, n, v.name(suffix).c_str(), cs);
+        };
         try {
             if (!is_qsa_layer(g, l)) {
                 // ======================= GDN =======================
@@ -464,9 +465,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                 *wsa = need(v, "ssm_a", err);
                 if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-                if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-                    !native_of(wout, v.name("ssm_out.weight"), err))
-                    return false;
                 const int64_t gi = gdn_idx[(size_t) l];
                 float* state = ss.gdn_state + (size_t) gi * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -474,8 +472,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                if (wqkv->native_data || wg->native_data) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
+                project(wqkv, "attn_qkv.weight", xm, qkv + (size_t) tb * C, N, C);
                 stamp(l, 2, grp);
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb);
                 stamp(l, 3, grp);
@@ -483,44 +481,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                project(wg, "attn_gate.weight", xm, z_ + (size_t) tb * ZV, N, ZV);
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, nullptr, cs, tb);
                 stamp(l, 6, grp);
-                native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
-                native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
+                const float* y = y_ + (size_t) tb * ZV;
+                if (wout->native_data) native_quantize_q8_1(y, xq_, (int) ZV, n, cs);
+                project(wout, "ssm_out.weight", y, bo_ + tb * N, ZV, N);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                const QsaState& st = ss.qsa_states[qi];
+                const QsaState& st = ss.qsa_at(qi);
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
-                    return false;
                 auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
                     if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
                     else rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, cs);
-                    if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, (float) qsa_freq_base(), pos, cs);
+                    if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, g.rope_freq_base, pos, cs);
                     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, cs);
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (MAYA_DEC_BATCH=0: token by token)
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4;
-                native_quantize_q8_1(xm, xq_, (int) N, n, cs);
+                if (wk->native_data || wv->native_data || wq->native_data)
+                    native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
-                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                project(wk, "attn_k.weight", xm, kcur_ + tb * NKV * HD, N, NKV * HD);
+                project(wv, "attn_v.weight", xm, vcur_ + tb * NKV * HD, N, NKV * HD);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): K and V rotated before they are stored
@@ -552,10 +549,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 for (int t = tb; t < te; ++t)
                     native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
                                               (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                              (float) qsa_freq_base(), cs);
+                                              g.rope_freq_base, cs);
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
+                project(wq, "attn_q.weight", xm, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD);
                 if (qb) {
                     if (cudaMemcpy2DAsync(qcur_ + tb * NH * HD, (size_t) HD * 4, qfull_ + tb * NH * 2 * HD, (size_t) HD * 2 * 4,
                                           (size_t) HD * 4, (size_t) (n * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
@@ -608,8 +604,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
-                native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
+                const float* gated_attn = attn32_ + tb * NH * HD;
+                if (wo->native_data) native_quantize_q8_1(gated_attn, xq_, (int) (NH * HD), n, cs);
+                project(wo, "attn_output.weight", gated_attn, bo_ + tb * N, NH * HD, N);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -617,20 +614,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
-        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (MAYA_DEC_BATCH=0: old)
-        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
-            try {
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-            } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
-        } else
-        for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
-            mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
-            if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        // A batched projection reads the router weight once; top-k uses the same kernel as per-token routing.
+        constexpr const char* router_name = "ffn_gate_inp.weight";
+        const WeightRef* wgi = need(v, "ffn_gate_inp_shexp.weight", err);
+        if (!wgi) return false;
+        detail::VerifyRouterPath route;
+        try {
+            route = detail::try_batch_verify_router(v.get(router_name), xm, logits_ + tb * NE, ids_ + tb * K,
+                                                    w_ + tb * K, N, NE, K, n, dec_batch, cs, wgi, sh_g_ + tb);
+        } catch (const std::exception& e) {
+            err = "verify router: " + v.name(router_name) + ": " + e.what();
+            return false;
+        }
+        if (route == detail::VerifyRouterPath::PerToken) {
+            for (int t = tb; t < te; ++t) {
+                MoEBuffers mb = ss.moe;
+                mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+                if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            }
         }
         if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -641,22 +642,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
         stamp(l, 17, grp);
         {
-            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+            const WeightRef *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-            if (!wgi || !wsg || !wsu || !wsd) return false;
-            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
-                return false;
+            if (!wsg || !wsu || !wsd) return false;
             NativeSharedWeights nsw;
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            nsw.gate_bf16 = packed_bf16_matrix(*wsg);
+            nsw.up_bf16 = packed_bf16_matrix(*wsu);
+            nsw.down_bf16 = packed_bf16_matrix(*wsd);
             nsw.q8_1 = xq_;
             if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
             else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);
+                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
+                                    route == detail::VerifyRouterPath::BatchWithSharedGate);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -908,12 +910,13 @@ bool Verifier::capture_commit(std::string& err) {
     using namespace maya::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const QsaShapes s = shapes_of(g);
+    const QsaShapes s = g.qsa_shapes();
+    const float EPS = g.norm_eps;
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = NG_HIST * g.hc_dim();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -937,7 +940,7 @@ bool Verifier::capture_commit(std::string& err) {
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_);
                 ++gdn_index;
             } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
+                const QsaState& st = ss.qsa_at(qsa_index);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
@@ -945,7 +948,7 @@ bool Verifier::capture_commit(std::string& err) {
                 for (int64_t t = 0; t < MT; ++t)
                     native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + t) * ID, commit_ + 2 + t, 0,
                                               (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                              (float) qsa_freq_base(), cs_);
+                                              g.rope_freq_base, cs_);
                 ++qsa_index;
             }
         }
@@ -996,7 +999,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
-    const QsaShapes s = shapes_of(g);
+    const QsaShapes s = g.qsa_shapes();
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);

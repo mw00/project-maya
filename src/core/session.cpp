@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "maya/core/session.hpp"
+#include "maya/core/on_device.hpp"
 #include "maya/core/progress.hpp"
 
 #include "maya/kernels/qsa.hpp"
@@ -16,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
 #include "maya/platform/cpu_relax.hpp"
@@ -40,8 +43,8 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
-static uint64_t ple_hist_bytes() {
-    return (uint64_t) maya::kernels::NG_HIST * maya::kernels::NG_HC_DIM * sizeof(float);
+static uint64_t ple_hist_bytes(const ModelGeometry& g) {
+    return (uint64_t) maya::kernels::NG_HIST * g.hc_dim() * sizeof(float);
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
@@ -50,15 +53,16 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
     n += (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
+        n += qsa_span_bytes(g.n_qsa_layers(), qsa_state_bytes(g, max_cells, true), qsa_state_bytes(g, max_cells, false));
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
-    n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
+    n += ple_hist_bytes(g);
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
+static uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                             QsaRange range, QsaState* reuse_staging = nullptr) {
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -73,21 +77,21 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4);
 
-    // the 12 QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
-    // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
-    // same way, which is a coupling with nothing to gain.
+    // The first local state owns the RoPE table, regardless of its global QSA ordinal.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (g.n_qsa_layers() - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()];
+    s.qsa_range = range;
+    s.qsa_state_arena = take(qsa_span_bytes(range.count, first, rest));
+    s.qsa_states = reuse_staging ? reuse_staging : new QsaState[(size_t) range.count];
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
-        if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
-                           i == 0 ? nullptr : &s.qsa_states[0]) == 0)
-            return 0;
+    for (int64_t i = 0; i < range.count; ++i) {
+        const uint64_t bytes = qsa_state_init(g, max_cells, qp + qsa_span_bytes(i, first, rest), s.qsa_states[i],
+                                              i == 0 ? nullptr : &s.qsa_states[0], 0, reuse_staging != nullptr);
+        if (bytes == 0 || bytes > (i == 0 ? first : rest)) return 0;
+    }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -96,9 +100,134 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     block_buffers_init(g, s.block_arena, s.block);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
-    s.ple_hist = (float*) take(ple_hist_bytes());
+    s.ple_hist = (float*) take(ple_hist_bytes(g));
     s.R = s.block.R;
     return used;
+}
+
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
+    return session_init(g, max_cells, k, base, s, {0, g.n_qsa_layers()});
+}
+
+static bool qsa_cuda_ok(cudaError_t status, const char* what, std::string& err) {
+    if (status == cudaSuccess) return true;
+    if (!err.empty()) err += "; ";
+    err += std::string(what) + ": " + cudaGetErrorString(status);
+    return false;
+}
+
+static bool release_qsa_staging(QsaState* states, int64_t begin, int64_t end, std::string& err) {
+    bool ok = true;
+    for (int64_t i = begin; i < end; ++i) {
+        QsaState& q = states[i];
+        for (int32_t** pin : {&q.host_step, &q.host_pos}) {
+            if (!*pin) continue;
+            if (qsa_cuda_ok(cudaFreeHost(*pin), "free QSA staging", err)) *pin = nullptr;
+            else ok = false;
+        }
+        if (!q.host_step && !q.host_pos) q = {};
+    }
+    return ok;
+}
+
+void QsaStageCleanup::detach(void*& base, SessionState& s, QsaState* draft) {
+    if (!empty()) throw std::logic_error("QSA cleanup already owns a session");
+    arena_ = base;
+    states_ = s.qsa_states;
+    count_ = s.qsa_range.count;
+    base = nullptr;
+    s = {};
+    if (draft) draft->cos_tab = draft->sin_tab = nullptr;
+}
+
+bool QsaStageCleanup::release(std::string& err) {
+    if (empty()) return true;
+    const OnDevice on(device_);
+    int current = -1;
+    if (!qsa_cuda_ok(cudaGetDevice(&current), "get device for QSA cleanup", err)) return false;
+    if (current != device_) {
+        if (!err.empty()) err += "; ";
+        err += "cannot select CUDA" + std::to_string(device_) + " for QSA cleanup";
+        return false;
+    }
+    if (release_qsa_staging(states_, 0, count_, err)) {
+        delete[] states_;
+        states_ = nullptr;
+        count_ = 0;
+    }
+    if (arena_ && qsa_cuda_ok(cudaFree(arena_), "free QSA session arena", err)) arena_ = nullptr;
+    return empty();
+}
+
+uint64_t session_compact_qsa(const ModelGeometry& g, QsaRange range, void*& base, SessionState& s,
+                             QsaState* draft, QsaStageCleanup& cleanup, std::string& err) {
+    err.clear();
+    if (!cleanup.empty() || !base || !s.qsa_states || s.qsa_range.first != 0 || s.qsa_range.count != g.n_qsa_layers() ||
+        range.count <= 0 || !s.qsa_range.covers(range)) {
+        err = "invalid full session or QSA allocation range";
+        return 0;
+    }
+    const uint64_t full = session_bytes(g, s.max_cells, s.k);
+    if (range.count == s.qsa_range.count) return full;
+    if (!qsa_kv_int8() || qsa_kv_q4() || qsa_kv_hybrid() || qsa_kv_resident() != 0) {
+        err = "QSA compaction requires fully resident INT8 KV";
+        return 0;
+    }
+    if ((s.ple.hist && s.ple.hist != s.ple_hist) ||
+        (draft && (draft->cos_tab != s.qsa_states[0].cos_tab || draft->sin_tab != s.qsa_states[0].sin_tab))) {
+        err = "PLE history or draft RoPE belongs to a different session";
+        return 0;
+    }
+    for (int64_t i = 0; i < s.qsa_range.count; ++i) {
+        const QsaState& q = s.qsa_states[i];
+        if (q.kv_mode != 0 || !q.kv_int8 || q.kv_q4 || q.kv_hybrid || !q.host_step || !q.host_pos) {
+            err = "unexpected QSA state before compaction";
+            return 0;
+        }
+    }
+    // take() aligns the whole QSA region once. Remove exactly the difference in carved
+    // bytes, preserving every other allocation and the full session's alignment slack.
+    const uint64_t first = qsa_state_bytes(g, s.max_cells, true), rest = qsa_state_bytes(g, s.max_cells, false);
+    auto carved = [&](int64_t count) { return align_up(qsa_span_bytes(count, first, rest), SESSION_STATE_ALIGN); };
+    const uint64_t bytes = full - (carved(s.qsa_range.count) - carved(range.count));
+    if (!qsa_cuda_ok(cudaDeviceSynchronize(), "synchronize before replacing the session arena", err)) return 0;
+    if (!qsa_cuda_ok(cudaFree(base), "free full session arena", err)) {
+        release_qsa_staging(s.qsa_states, 0, s.qsa_range.count, err);
+        cleanup.detach(base, s, draft);
+        return 0;
+    }
+    base = nullptr;
+    const bool wired_ple = s.ple.hist != nullptr;
+    s.ple.hist = nullptr;
+    if (draft) draft->cos_tab = draft->sin_tab = nullptr;
+
+    // Resident states have just two allocations outside the slab. Retain the needed pinned
+    // pairs: securing fresh pinned RAM after the expert arena was mapped can fail.
+    if (!release_qsa_staging(s.qsa_states, range.count, s.qsa_range.count, err)) {
+        release_qsa_staging(s.qsa_states, 0, range.count, err);
+        cleanup.detach(base, s, draft);
+        return 0;
+    }
+    if (qsa_cuda_ok(cudaMalloc(&base, bytes), "allocate stage session arena", err)) {
+        uint64_t used = 0;
+        try {
+            used = session_init(g, s.max_cells, s.k, base, s, range, s.qsa_states);
+        } catch (const std::bad_alloc&) {
+            err = "out of host memory rebuilding the stage session";
+        }
+        if (used && used <= bytes) {
+            if (wired_ple) s.ple.hist = s.ple_hist;
+            if (draft) {
+                draft->cos_tab = s.qsa_states[0].cos_tab;
+                draft->sin_tab = s.qsa_states[0].sin_tab;
+            }
+            return bytes;
+        }
+        if (err.empty()) err = "initializing the stage session arena failed";
+    }
+    cleanup.detach(base, s, draft);
+    cleanup.release(err);
+    return 0;
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
@@ -115,13 +244,13 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_zero(s.qsa_states[i], g, stream);
+    for (int64_t i = 0; i < s.qsa_range.count; ++i) qsa_state_zero(s.qsa_states[i], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
@@ -140,13 +269,8 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
 /// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
 void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
-    maya::kernels::QsaShapes sh = maya::kernels::qsa_real_shapes();
-    sh.n_head = g.n_head;
-    sh.n_head_kv = g.n_head_kv;
-    sh.head_dim = g.head_dim;
-    sh.idx_n_head = g.idx_q_heads;
-    sh.idx_dim = g.idx_key_dim;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+    const auto sh = g.qsa_shapes();
+    for (int64_t i = 0; i < s.qsa_range.count; ++i) {
         QsaState& q = s.qsa_states[i];
         qsa_step_fill(q.host_step, pos, sh);
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
@@ -155,6 +279,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split) {
+    if (s.qsa_range.count != g.n_qsa_layers()) { err = "session_capture needs all QSA layers"; return false; }
     if (gr.captured) return true;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers];
     gr.posts = new cudaGraphExec_t[(size_t) g.n_layers];
@@ -744,6 +869,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    if (s.qsa_range.count != g.n_qsa_layers()) { err = "session_token needs all QSA layers"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -792,6 +918,7 @@ namespace maya::core {
 bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, SessionState& s, float* parts_dev,
                            const float* y_miss_host, size_t parts_bytes, TokenGraph& tg, std::string& err,
                            const TokenHits* hits) {
+    if (s.qsa_range.count != g.n_qsa_layers()) { err = "session_capture_token needs all QSA layers"; return false; }
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
     if (tg.captured) return true;
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {

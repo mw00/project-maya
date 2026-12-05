@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include "maya/kernels/ngram.hpp"
 
 namespace maya::kernels {
 
@@ -70,6 +71,8 @@ struct PleWeights {
     /// Plan v0.3 P6: the IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
     /// replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
+    int n_embd = NG_N_EMBD;
+    int hc = NG_HC;
 };
 
 /// Everything the block produces, in the order `ple_layer_xcheck`'s oracle writes it.  Any pointer may be
@@ -102,16 +105,21 @@ struct PleOut {
 /// `cudaMalloc` three times and `cudaStreamSynchronize` once per call, and inside a graph both are errors -
 /// `ple_block: scratch: operation not permitted when stream is capturing`.  Same defect, same fix as
 /// `shared_expert`.
-uint64_t ple_block_scratch_bytes();
+uint64_t ple_block_scratch_bytes(const PleWeights& w = {});
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
                PleOut& out, void* scratch, void* stream);
+
+/// Consume projected keys/values for a consecutive prompt chunk, update its residual and advance history.
+/// key, query_norm and gated each have tokens * hc * n_embd floats; gate has tokens * hc.
+void ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                       float* query_norm, float* gated, float* gate, int tokens, void* stream);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(float* hist, const float* normalized, void* stream, int channels = NG_HC_DIM);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

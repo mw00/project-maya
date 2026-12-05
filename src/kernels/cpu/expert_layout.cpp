@@ -162,12 +162,24 @@ void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, f
 void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 #endif
 
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t n_embd, int64_t n_ff) {
+    if (n_layers <= 0 || n_expert <= 0 || n_embd <= 0 || n_ff <= 0 || n_ff > FF) {
+        err = "expert layout: expected positive dimensions and an expert width within the CPU pool's " +
+              std::to_string(FF) + "-row intermediate buffer";
+        return false;
+    }
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
+    L.n_embd = n_embd;
+    L.n_ff = n_ff;
     std::ifstream in(pack_dir + "/native_experts.txt");
     if (!in) {
+        if (n_embd != H || n_ff != FF) {
+            err = "expert layout: noncanonical expert dimensions require a native_experts.txt pack";
+            return false;
+        }
         L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
         g_layout = L;
         return true;
@@ -185,11 +197,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
-                // v3 packs record their expert count in the header; a pruned model (the Qwen Coder) ships
-                // fewer experts than the canonical geometry the caller passes, which is a compile-time
-                // default, so the header wins.
+                // A pruned model's count comes from its GGUF; the pack must describe the same rows.
                 const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (at != std::string::npos) {
+                    if (std::atoll(line.c_str() + at + 10) != n_expert) {
+                        err = "native_experts.txt: invalid or mismatched expert count";
+                        return false;
+                    }
+                }
             }
             continue;
         }
@@ -216,7 +231,11 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             return false;
         }
         NativeFmt f;
-        if (!native_fmt_mixed((int) gt, (int) ut, (int) dt, H, FF, f, err)) return false;
+        if (!native_fmt_mixed((int) gt, (int) ut, (int) dt, n_embd, n_ff, f, err)) return false;
+        if (f.gu_type == 42 && q2_own_kernels() && n_embd > H) {
+            err = "native_experts.txt: Q2_0 input exceeds the CPU pool's activation buffer";
+            return false;
+        }
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);
@@ -227,10 +246,18 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.gguf_off[(size_t) (3 * l)] = go;
             L.gguf_off[(size_t) (3 * l + 1)] = uo;
             L.gguf_off[(size_t) (3 * l + 2)] = dox;
-            std::string file;             // v3: the shard that holds this layer (a file name beside --native)
+            std::string file, file_u, file_d, extra;
             if (ss >> file) {
-                if (L.gguf_file.empty()) L.gguf_file.assign((size_t) n_layers, std::string());
-                L.gguf_file[(size_t) l] = file;
+                if (!(ss >> file_u)) {
+                    file_u = file_d = file;
+                } else if (!(ss >> file_d) || ss >> extra) {
+                    err = "native_experts.txt: expected one shard or gate, up and down shards: " + line;
+                    return false;
+                }
+                if (L.gguf_file.empty()) L.gguf_file.assign((size_t) (3 * n_layers), std::string());
+                L.gguf_file[(size_t) (3 * l)] = file;
+                L.gguf_file[(size_t) (3 * l + 1)] = file_u;
+                L.gguf_file[(size_t) (3 * l + 2)] = file_d;
             }
         }
         L.fmt[(size_t) l] = f;

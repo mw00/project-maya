@@ -43,12 +43,15 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized,
+                                       int channels, int tokens) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= channels) return;
     float* column = history + (size_t) channel * NG_HIST;
-    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
-    column[NG_HIST - 1] = normalized[channel];
+    for (int row = 0; row < NG_HIST; ++row) {
+        const int from = row + tokens;
+        column[row] = from < NG_HIST ? column[from] : normalized[(size_t) (from - NG_HIST) * channels + channel];
+    }
 }
 
 __device__ __forceinline__ uint16_t bf16_bits(float f) {
@@ -89,12 +92,12 @@ __device__ double block_sum(double v, double* scratch) {
 /// `grouped_norm`, ONE BLOCK PER STREAM.  The ggml form is `reshape_3d(x, n_embd, hc, T)` then
 /// `rms_norm(..., eps) * w`, so ne0 = n_embd is the reduction axis and each hc stream is normalised on its
 /// own.  In the flat ggml layout (ne0 fastest) stream c occupies [c*n_embd, (c+1)*n_embd).
-__global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                             float* __restrict__ y, int n_embd, float eps) {
+__global__ void gnorm_kernel(const float* x, const float* __restrict__ w,
+                             float* y, int n_embd, int hc, float eps) {
     __shared__ double scratch[8];
     const int c = blockIdx.x;
     const float* xc = x + (size_t) c * n_embd;
-    const float* wc = w + (size_t) c * n_embd;
+    const float* wc = w + (size_t) (c % hc) * n_embd;
     float* yc = y + (size_t) c * n_embd;
 
     double acc = 0.0;
@@ -131,7 +134,8 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
                              float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd * hc) return;
-    gated[i] = value[i % n_embd] * gate[i / n_embd];
+    const int token = blockIdx.y;
+    gated[(size_t) token * n_embd * hc + i] = value[(size_t) token * n_embd + i % n_embd] * gate[token * hc + i / n_embd];
 }
 
 /// The depthwise causal dilated conv, then SiLU.  One thread per channel.
@@ -151,20 +155,20 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
     if (c >= hc_dim) return;
     float acc = 0.0f;
     for (int k = 0; k < kern; ++k) {
-        const int row = nhist - (kern - 1 - k) * dil;      // tap 0 reads the FURTHEST back
+        const int row = (int) blockIdx.y - (kern - 1 - k) * dil;
         // ROW-FASTEST: `hist[row + nhist*c]`.  The conv state is `ggml_reshape_3d(state, d_conv-1,
         // conv_channels, n_seqs)`, so ne0 = hist varies fastest and the flat index is row + hist*channel.
         // Channel-slowest (`row*hc_dim + c`) is the natural thing to write and would read a transposed state -
         // `ple_layer_xcheck.cpp` L79-83 records getting this wrong once already.
-        const float v = (row == nhist) ? norm[c] : hist[(size_t) row + (size_t) nhist * c];
+        const float v = row >= 0 ? norm[(size_t) row * hc_dim + c] : hist[(size_t) nhist * c + (nhist + row)];
         acc += f32_from_f16(kW[k + kern * c]) * v;
     }
-    out[c] = silu_f(acc);
+    out[(size_t) blockIdx.y * hc_dim + c] = silu_f(acc);
 }
 
 /// `result = hidden + gated + conv`, elementwise over hc_dim.
-__global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
-                            const float* __restrict__ conv, float* __restrict__ result, int n) {
+__global__ void add3_kernel(const float* hidden, const float* __restrict__ gated,
+                            const float* __restrict__ conv, float* result, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) result[i] = hidden[i] + gated[i] + conv[i];
 }
@@ -194,19 +198,34 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+void grouped_postops(const float* key, const float* hidden, const float* value, const float* history,
+                     const PleWeights& w, const NativePlePostopsBuffers& b, int tokens, cudaStream_t st) {
+    const int n = w.n_embd, hc = w.hc, channels = n * hc;
+    const dim3 grid((channels + THREADS - 1) / THREADS, tokens);
+    gnorm_kernel<<<tokens * hc, THREADS, 0, st>>>(key, w.norm_key, b.key, n, hc, NG_RMS_EPS);
+    gnorm_kernel<<<tokens * hc, THREADS, 0, st>>>(hidden, w.norm_query, b.query, n, hc, NG_RMS_EPS);
+    gate_kernel<<<tokens * hc, THREADS, 0, st>>>(b.key, b.query, b.gate, n, 1.0f / sqrtf(float(n)));
+    bcast_kernel<<<grid, THREADS, 0, st>>>(value, b.gate, b.gated, n, hc);
+    gnorm_kernel<<<tokens * hc, THREADS, 0, st>>>(b.gated, w.norm_conv, b.normalized, n, hc, NG_RMS_EPS);
+    conv_kernel<<<grid, THREADS, 0, st>>>(history, b.normalized, w.conv1d_f16, b.conv,
+                                           channels, PLE_CONV_KERNEL, NGRAM_SIZE, NG_HIST);
+    const int total = tokens * channels;
+    add3_kernel<<<(total + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, b.gated, b.conv, b.result, total);
+}
+
 }  // namespace
 
 void ple_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 void ple_set_native_postops(bool enabled) { native_postops = enabled; }
 bool ple_native_postops_enabled() { return native_postops; }
 
-void ple_history_advance(float* hist, const float* normalized, void* stream) {
-    if (hist == nullptr || normalized == nullptr)
-        throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+void ple_history_advance(float* hist, const float* normalized, void* stream, int channels) {
+    if (hist == nullptr || normalized == nullptr || channels <= 0)
+        throw std::invalid_argument("ple_history_advance: null input or invalid channel count");
+    if (overlap(hist, (size_t) NG_HIST * channels * sizeof(float),
+                normalized, (size_t) channels * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    history_advance_kernel<<<(channels + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized, channels, 1);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -215,12 +234,34 @@ bool ple_block_available() {
     return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
-uint64_t ple_block_scratch_bytes() {
+void ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                       float* query_norm, float* gated, float* gate, int tokens, void* stream) {
+    if (w.n_embd == NG_N_EMBD && w.hc == NG_HC) {
+        native_ple_postops_batch(key, hidden, value, history, w, query_norm, gated, gate, tokens, stream);
+        return;
+    }
+    if (!stream || !key || !hidden || !value || !history || !query_norm || !gated || !gate ||
+        !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16 ||
+        tokens < 1 || tokens > 65535 || w.hc < 1 || w.n_embd < 1 ||
+        w.n_embd > (INT32_MAX - THREADS) / tokens / w.hc)
+        throw std::invalid_argument("ple_postops_batch: invalid buffers or dimensions");
+    const int channels = w.hc * w.n_embd;
+    const auto st = static_cast<cudaStream_t>(stream);
+    // The projected key storage is free for the convolution once the gate consumes its normalized keys.
+    NativePlePostopsBuffers b{key, query_norm, gate, gated, query_norm, key, hidden};
+    grouped_postops(key, hidden, value, history, w, b, tokens, st);
+    history_advance_kernel<<<(channels + THREADS - 1) / THREADS, THREADS, 0, st>>>(history, query_norm, channels, tokens);
+    ck(cudaGetLastError(), "batched postops");
+}
+
+uint64_t ple_block_scratch_bytes(const PleWeights& w) {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
-    const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
+    if (w.n_embd <= 0 || w.n_embd % 32 || w.hc <= 0 || w.hc > INT32_MAX / w.n_embd)
+        throw std::invalid_argument("ple_block: invalid embedding width or stream count");
+    const size_t f = (5ull * w.hc * w.n_embd + w.n_embd + w.hc) * sizeof(float);
+    const size_t q = (size_t) (w.n_embd / 32) * 34;
+    const size_t e = (size_t) w.n_embd * sizeof(uint16_t);
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
 
@@ -232,9 +273,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                        (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS or IQ4_XS weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
-    const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+    const size_t scratch_bytes = ple_block_scratch_bytes(w);
+    const int n_embd = w.n_embd, hc = w.hc, hc_dim = hc * n_embd;
+    const size_t float_bytes = (5ull * hc_dim + n_embd + hc) * sizeof(float);
+    const bool pinned_postops = native_postops && n_embd == NG_N_EMBD && hc == NG_HC;
     cudaStream_t st = (cudaStream_t) stream;
 
     // One allocation for every intermediate.
@@ -265,7 +307,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.result, (size_t) hc_dim, "result"}
     };
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
     if (native_key) {
@@ -275,7 +317,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
             throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
+            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
@@ -312,11 +354,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    if (!native_postops) {
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
-    }
-
     // The value projection's independent option leaves the nonlinear PLE operations unchanged.
     if (native_bf16) {
         bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
@@ -327,21 +364,15 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     }
 
     const float* normalized_key = d_key;
-    if (native_postops) {
+    if (pinned_postops) {
         // The key norm has a distinct destination; temporary query storage can
         // be reused for normalized gated values after the gate consumes it.
         NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
         native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
         normalized_key = d_query;
     } else {
-        gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
-        bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
-        conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
-                                                                         hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE,
-                                                                         NG_HIST);
-        add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
-                                                                         hc_dim);
+        NativePlePostopsBuffers b{d_key, d_query, d_gate, d_gated, d_norm, d_conv, out.result};
+        grouped_postops(d_key, hidden, d_value, hist_rows, w, b, 1, st);
     }
 
     // ---- the intermediates the oracle comparison needs.  `key` is the NORMALISED key, because the source's

@@ -49,4 +49,11 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
 
+/// Qwen4 batched router: the 256 logits and one raw shared gate dot product in the same MMVF launch.
+/// Strides are in elements: ldx >= hidden (even), ld_logits >= 256, ld_gate >= 1. For 2..8 tokens.
+/// Same alignment and non-overlap requirements as MMVF above; no sigmoid, allocation or synchronization.
+void bf16_router_256_shared_gate(const float* x, int64_t ldx, const uint16_t* router, float* logits, int64_t ld_logits,
+                                 const uint16_t* gate, float* raw_gate, int64_t ld_gate, int64_t hidden,
+                                 int n_tok, void* stream);
+
 }  // namespace maya::kernels

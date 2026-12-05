@@ -8,7 +8,7 @@
 // This kernel keeps the same per-query selection (no masking, no union) and reads the same pools, but:
 //   * one block per (query, KV head) walks all its selected cells in chunks of 32 with an online softmax: no
 //     split-K scratch and no merge kernel;
-//   * q.k and p.v are m16n8k16 FP16 MMAs with FP32 accumulation over the 12 query heads of the KV head (+4 pad rows);
+//   * q.k and p.v are m16n8k16 FP16 MMAs with FP32 accumulation over 8 or 12 query heads, padded to 16 rows;
 //   * the stored values enter exactly: int8 codes are exact in FP16 and their per-64 scales are applied in FP32
 //     (to the q.k partial of each 64-dim group, and folded into p for p.v); FP16 KV is used as is;
 //   * q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the result differs from
@@ -24,7 +24,7 @@
 namespace maya::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// pools are Q4_0 or the geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// keys are Q4_0 or the geometry/device is unsupported: the caller then uses the decode kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 

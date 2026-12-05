@@ -158,6 +158,11 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
 
 void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 
+bool shared_expert_uses_batched_native_gate(int n_tok) {
+    static const bool batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    return native_bf16 && batch && n_tok >= 2 && n_tok <= 8;
+}
+
 namespace {
 __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
     const int t = blockIdx.y;
@@ -168,20 +173,29 @@ __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restri
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream) {
-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
+                         int64_t n_ff, void* stream, bool raw_gate_ready) {
+    const bool native_input = nw.gate_data || nw.up_data;
+    if (n_tok < 1 || n_tok > 8 || !stream || ((native_input || nw.down_data) && !nw.q8_1) ||
+        (!nw.gate_data && !nw.gate_bf16) || (!nw.up_data && !nw.up_bf16) || (!nw.down_data && !nw.down_bf16))
+        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native or BF16 weights, and scratch for MMVQ");
+    const bool batched_native_gate = shared_expert_uses_batched_native_gate(n_tok);
+    if (raw_gate_ready && (!batched_native_gate || !g))
+        throw std::invalid_argument("shared_expert_multi: a prepared raw gate requires native batched gate scratch");
     cudaStream_t cs = (cudaStream_t) stream;
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
-    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    auto project = [&](const void* native_data, int type, const uint16_t* bf16, const float* input, float* output,
+                       int64_t n_in, int64_t n_out) {
+        if (native_data) native_mmvq(type, native_data, nw.q8_1, output, (int) n_in, (int) n_out, n_tok, stream);
+        else bf16_gemv_fp32_mmvf_multi(input, n_in, bf16, output, n_out, n_in, n_out, n_tok, stream);
+    };
+    if (native_input) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    project(nw.gate_data, nw.gate_type, nw.gate_bf16, x, gate, n_embd, n_ff);
+    project(nw.up_data, nw.up_type, nw.up_bf16, x, up, n_embd, n_ff);
     const int n = (int) (n_ff * n_tok);
     native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-    native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    static const bool batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), one sigmoid launch
-        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+    if (nw.down_data) native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+    project(nw.down_data, nw.down_type, nw.down_bf16, gate, out, n_ff, n_embd);
+    if (batched_native_gate) {
+        if (!raw_gate_ready) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         native_scalar_sigmoid_multi_kernel<<<1, n_tok, 0, cs>>>(g);
     } else
     for (int t = 0; t < n_tok; ++t) {
@@ -218,8 +232,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
     const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
+    const auto* bf16_gate = native ? native->gate_bf16 : nullptr;
+    const auto* bf16_up = native ? native->up_bf16 : nullptr;
+    const auto* bf16_down = native ? native->down_bf16 : nullptr;
     const bool native_projection = native_gate || native_up || native_down;
-    if ((use_native || native_gate || native_up) && !x_f32)
+    if ((use_native || native_gate || native_up || bf16_gate || bf16_up) && !x_f32)
         throw std::invalid_argument("shared_expert native input projection requires unrounded x_f32");
     if (native_projection) {
         if (!native->q8_1 || !stream || n_embd > INT_MAX || n_ff > INT_MAX)
@@ -267,13 +284,17 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
     if (native_gate)
         native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+    else if (bf16_gate)
+        bf16_gemv_fp32_mmvf(x_f32, bf16_gate, gate, n_embd, n_ff, stream);
     else
         gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
     if (native_up)
         native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+    else if (bf16_up)
+        bf16_gemv_fp32_mmvf(x_f32, bf16_up, up, n_embd, n_ff, stream);
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-    if (native_projection)
+    if (native_projection || bf16_gate || bf16_up || bf16_down)
         native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
     else
         swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
@@ -284,6 +305,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     if (native_down) {
         native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+    } else if (bf16_down) {
+        bf16_gemv_fp32_mmvf(gate, bf16_down, out, n_ff, n_embd, stream);
     } else if (down_form.act_kind == 1) {
         if (n_ff % 256 != 0) {
             std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "

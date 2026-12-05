@@ -288,6 +288,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (r.raw16) c = Conv::Copy;
             else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
             else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
+            if (c == Conv::Copy && r.src_bytes != r.dst_bytes) {
+                err = r.name + ": raw copy requires equal source and destination sizes (source " +
+                      std::to_string(r.src_bytes) + " B, destination " + std::to_string(r.dst_bytes) + " B)";
+                if (cur) std::fclose(cur);
+                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                return false;
+            }
             const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) (r.ne1 > 0 ? r.ne1 : 1);
             if (c != Conv::Copy && (r.src_bytes != elems * 4 || r.dst_bytes != elems * 2)) {
                 // A promoted type is 4 B/elem in and 2 B/elem out, and nothing else.  If those two numbers do

@@ -417,7 +417,7 @@ void usage() {
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-io direct|mmap  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm\n"
-                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
+                 "  --ple-row-cache N    bounded cache of packed GGUF rows (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 64)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
@@ -455,7 +455,7 @@ void usage() {
                  "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
                  "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
                  "                       expert cache is on. Individual --native-* flags stay for A/B.\n"
-                 "  --native-head-gguf PATH  native Q5_K head from model shard 1; requires --stream-token\n"
+                 "  --native-head-gguf PATH  native output head from model shard 1; requires --stream-token\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
@@ -495,8 +495,6 @@ void usage() {
                  "                       the largest chunk up to 8192 whose buffers the expert cache can lend\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
-                 "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
-                 "                       which changes every number downstream - pass it for any real run\n"
                  "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
                  "  --stage-timing       per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\n"
                  "                       event interval includes host gaps, so run with --gpu-only-full first\n"
@@ -703,6 +701,7 @@ struct GpuStage {
     maya::core::NativeDense dense;
     maya::core::NativeHead head;
     maya::core::SessionState ss;
+    void* session_arena = nullptr;
     cudaStream_t stream = nullptr;
     maya::core::ExpertCache cache;
     std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
@@ -893,8 +892,8 @@ ConvStateSizes conv_state_sizes(const maya::core::ModelGeometry& g) {
     z.gdn = (size_t) g.n_gdn_layers() *
             ((size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
              (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1)) * sizeof(float);
-    z.ple = (size_t) maya::kernels::NG_HIST * (size_t) maya::kernels::NG_HC_DIM * sizeof(float);
-    z.tail = (size_t) (maya::kernels::qsa_real_shapes().idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
+    z.ple = (size_t) maya::kernels::NG_HIST * g.hc_dim() * sizeof(float);
+    z.tail = (size_t) (g.idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
     return z;
 }
 
@@ -903,11 +902,11 @@ bool checkpoint_save(ConvCheckpoint& c, const maya::core::SessionState& ss, cons
     const ConvStateSizes z = conv_state_sizes(g);
     c.gdn.resize(z.gdn);
     c.ple.resize(ss.ple_hist != nullptr ? z.ple : 0);
-    c.tails.resize(z.tail * (size_t) g.n_qsa_layers());
+    c.tails.resize(z.tail * (size_t) ss.qsa_range.count);
     if (cudaMemcpy(c.gdn.data(), ss.gdn_state, z.gdn, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     if (!c.ple.empty() && cudaMemcpy(c.ple.data(), ss.ple_hist, z.ple, cudaMemcpyDeviceToHost) != cudaSuccess)
         return false;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+    for (int64_t i = 0; i < ss.qsa_range.count; ++i)
         if (cudaMemcpy(c.tails.data() + (size_t) i * z.tail, ss.qsa_states[i].idx_tail, z.tail, cudaMemcpyDeviceToHost) !=
             cudaSuccess)
             return false;
@@ -917,11 +916,11 @@ bool checkpoint_save(ConvCheckpoint& c, const maya::core::SessionState& ss, cons
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
 bool checkpoint_restore(const ConvCheckpoint& c, maya::core::SessionState& ss, const maya::core::ModelGeometry& g) {
     const ConvStateSizes z = conv_state_sizes(g);
-    if (c.gdn.size() != z.gdn || c.tails.size() != z.tail * (size_t) g.n_qsa_layers()) return false;
+    if (c.gdn.size() != z.gdn || c.tails.size() != z.tail * (size_t) ss.qsa_range.count) return false;
     if (cudaMemcpy(ss.gdn_state, c.gdn.data(), z.gdn, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     if (!c.ple.empty() && cudaMemcpy(ss.ple_hist, c.ple.data(), z.ple, cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+    for (int64_t i = 0; i < ss.qsa_range.count; ++i)
         if (cudaMemcpy(ss.qsa_states[i].idx_tail, c.tails.data() + (size_t) i * z.tail, z.tail, cudaMemcpyHostToDevice) !=
             cudaSuccess)
             return false;
@@ -5116,14 +5115,14 @@ int main(int argc, char** argv) {
             split_auto = false;
         } else if (ok) {
             ok = (split_auto || split_at.size() == split_devs.size()) && split_devs.size() < (size_t) SplitDrive::kMax;
-            for (size_t i = 0; ok && i < split_at.size(); ++i) ok = split_at[i] >= 2 && (i == 0 || split_at[i] > split_at[i - 1]);
+            for (size_t i = 0; ok && i < split_at.size(); ++i) ok = split_at[i] >= 1 && (i == 0 || split_at[i] > split_at[i - 1]);
             for (size_t i = 0; ok && !split_same && i < split_devs.size(); ++i) {
                 ok = split_devs[i] > 0 && split_devs[i] < n_dev;
                 for (size_t j = 0; ok && j < i; ++j) ok = split_devs[i] != split_devs[j];
             }
         }
         if (!ok) {
-            std::fprintf(stderr, "maya generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
+            std::fprintf(stderr, "maya generate: --layer-split K[,K2..]|auto needs --serve, rising positive K, and one "
                                  "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU)\n", n_dev - 1);
             return 2;
         }
@@ -5306,9 +5305,36 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    maya::core::ModelGeometry g;
+    if (!o.native_preset.empty()) {
+        try {
+            maya::GgufFile file(o.native_preset);
+            const auto* arch = file.get("general.architecture");
+            if (arch && (arch->s == "glm5-next" || arch->s == "glm5next")) {
+                std::fprintf(stderr, "maya generate: %s is %s; use --glm-pack for GLM-5.3-Flash\n",
+                             o.native_preset.c_str(), arch->s.c_str());
+                return 2;
+            }
+            g = maya::core::ModelGeometry::from_gguf(file);
+            if (o.spec >= 2) {
+                if (const char* issue = maya::core::Verifier::unsupported_geometry(g))
+                    throw std::runtime_error(issue);
+            }
+            if (o.vision) {
+                const auto* sections = file.get("qwen4exp.rope.dimension_sections");
+                if (!sections || sections->type != maya::MetaType::ARRAY || sections->count != 4 ||
+                    sections->items[0].u != 11 || sections->items[1].u != 11 ||
+                    sections->items[2].u != 10 || sections->items[3].u != 0)
+                    throw std::runtime_error("vision: unsupported GGUF interleaved M-RoPE dimension sections");
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "maya generate: %s: %s\n", o.native_preset.c_str(), e.what());
+            return 1;
+        }
+    }
+    const int64_t K = g.experts_per_token;
     {
-        const maya::core::ModelGeometry g0;
-        if (!maya::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        if (!maya::kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err, g.n_embd, g.n_ff)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
@@ -5360,8 +5386,7 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const maya::core::ModelGeometry g0;
-        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, 248320, err)) {
+        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g.n_embd, g.n_vocab, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
@@ -5382,7 +5407,7 @@ int main(int argc, char** argv) {
         }
         if (!o.native_head_gguf.empty()) skip.insert("output.weight");
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
-        if (!native_pack) skip.erase("blk.1.ple_key.weight");
+        if (!native_pack) skip.erase("blk." + std::to_string(g.ple_layer) + ".ple_key.weight");
         if (native_pack) skip.insert("token_embd.weight");
     }
     uint64_t pool_bytes = 0;
@@ -5397,7 +5422,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     maya::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip) ||
+        !maya::core::check_all(wt, g, err)) {
         std::fprintf(stderr, "maya generate: %s\n", err.c_str());
         return 1;
     }
@@ -5405,9 +5431,21 @@ int main(int argc, char** argv) {
                          "served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), skip.size());
 
+    // These diagnostics exit before prefill and verification. A plain --prefill on a one-token CLI
+    // prompt and --spec on a one-output CLI request also leave the scalar projection path in use.
+    const bool scalar_diagnostic = o.gpu_stages || o.graph_only || o.gpu_only_full;
+    const bool batched_projections = !scalar_diagnostic &&
+        (o.serve || (o.prefill_chunk > 0 && o.tokens.size() > 1) || (o.spec >= 2 && o.max_new > 1));
+    const auto projection_path = native_pack || !o.native_preset.empty() || batched_projections
+        ? maya::core::ProjectionPath::NativeOrBatched : maya::core::ProjectionPath::Scalar;
+    auto load_dense_overlay = [&](maya::core::NativeDense& dense, maya::core::WeightTable& table) {
+        return dense.load(o.native_dense_gguf, table, err, o.native_ple_key) &&
+               maya::core::check_projection_backing(table, g, projection_path, err);
+    };
+
     maya::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!load_dense_overlay(native_dense, wt)) {
             std::fprintf(stderr, "maya generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -5453,36 +5491,6 @@ int main(int argc, char** argv) {
         maya::kernels::mrope_table_set(d_mrope);
     }
     maya::kernels::ple_set_native_postops(o.native_ple_postops);
-    maya::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
-    int64_t K = 10;
-    if (!o.native_preset.empty()) {
-        // a pruned variant (the Qwen Coder) ships fewer experts than the canonical 512x10; the model file
-        // is the authority on its own MoE shape - everything else in the geometry is unchanged
-        try {
-            maya::GgufFile model_gguf(o.native_preset);
-            // BOTH spellings in the wild: llama.cpp's canonical "glm5-next" and unsloth's "glm5next"
-            // (docs/GLM5-FLASH.md; Glm5Geometry::from_gguf detects them the same way).
-            if (const maya::MetaValue* v = model_gguf.get("general.architecture");
-                v != nullptr && v->type == maya::MetaType::STRING &&
-                (v->s == "glm5-next" || v->s == "glm5next")) {
-                // this GGUF belongs to the GLM runner, not the qwen4exp session/graph machinery:
-                // point at the pack path instead of dying inside check_all with shape mismatches.
-                std::fprintf(stderr,
-                             "maya generate: %s declares architecture %s (GLM-5.3-Flash)\n"
-                             "maya generate: the qwen4exp driver path cannot serve it - run the pack instead:\n"
-                             "maya generate:   maya generate --glm-pack <pack_dir> --tokens ... (the verified\n"
-                             "maya generate:   Glm5Model runner; docs/GLM5-FLASH.md §9)\n",
-                             o.native_preset.c_str(), v->s.c_str());
-                return 2;
-            }
-            if (const maya::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-            if (const maya::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "maya generate: reading the model's expert shape from %s: %s\n",
-                         o.native_preset.c_str(), e.what());
-            return 1;
-        }
-    }
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     if (!o.cvec_files.empty()) {
@@ -5557,14 +5565,9 @@ int main(int argc, char** argv) {
     }
     ss.db = &db;
 
-    // ================================ THE PLE ================================
-    //
-    // **ITS ABSENCE IS WHY GATE C1 FAILED** (LEDGER L123): layer 1 carries six `blk.1.ple_*` tensors, the whole
-    // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
-    // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
-    // three buffers are the only allocation.
+    // The full model metadata and the disk-backed PLE table may live on different shards.
     maya::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) maya::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host;
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5577,15 +5580,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
-        const maya::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
-        const maya::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
-        const maya::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
-        const maya::core::WeightRef* wnq = wt.find("blk.1.ple_norm_query.weight");
-        const maya::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
-        const maya::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
+        const bool pack_only = o.native_preset.empty();
+        if (!maya::kernels::ple_load_consts(pack_only ? o.ple_gguf : o.native_preset, ple_table.head_dim(),
+                                             ple_table.rows(), ss.ple.consts, err, pack_only)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str()); return 1;
+        }
+        if (pack_only) g.ple_layer = ss.ple.consts.layer;
+        if (g.ple_layer != ss.ple.consts.layer || g.ple_layer < 0 || g.ple_layer >= g.n_layers ||
+            ple_table.embedding_width() != g.n_embd) {
+            std::fprintf(stderr, "maya generate: PLE layer or table width disagrees with model geometry\n"); return 1;
+        }
+        const maya::core::LayerView ple_layer(wt, g.ple_layer);
+        const auto* wk = ple_layer.get("ple_key.weight");
+        const auto* wv = ple_layer.get("ple_value.weight");
+        const auto* wnk = ple_layer.get("ple_norm_key.weight");
+        const auto* wnq = ple_layer.get("ple_norm_query.weight");
+        const auto* wnc = ple_layer.get("ple_norm_conv.weight");
+        const auto* wc = ple_layer.get("ple_conv1d.weight");
         if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "maya generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
-                                 "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
+            std::fprintf(stderr, "maya generate: missing PLE weights at layer %lld\n", (long long) g.ple_layer);
+            return 1;
+        }
+        if (wk->ne0 != g.n_embd || wk->ne1 != g.hc_dim() ||
+            wv->ne0 != g.n_embd || wv->ne1 != g.n_embd ||
+            wc->ne0 != maya::kernels::PLE_CONV_KERNEL || wc->ne1 != g.hc_dim() ||
+            (wc->kind != maya::core::WeightKind::F16InF32 && wc->kind != maya::core::WeightKind::Verbatim) ||
+            wc->bytes != sizeof(uint16_t) * (size_t) wc->ne0 * wc->ne1 ||
+            wv->kind != maya::core::WeightKind::Bf16InF32 ||
+            (!wk->quantized() && wk->kind != maya::core::WeightKind::Bf16InF32) ||
+            wnk->ne0 != g.hc_dim() || wnq->ne0 != g.hc_dim() || wnc->ne0 != g.hc_dim() ||
+            wnk->kind != maya::core::WeightKind::F32 || wnq->kind != maya::core::WeightKind::F32 ||
+            wnc->kind != maya::core::WeightKind::F32) {
+            std::fprintf(stderr, "maya generate: PLE projections, norms or convolution disagree with the model's dimensions or packed types\n");
             return 1;
         }
         // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
@@ -5611,15 +5637,17 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = maya::kernels::ple_artifact_consts();
+        ss.ple.w.n_embd = (int) g.n_embd;
+        ss.ple.w.hc = (int) g.hc;
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         ss.ple.hist = ss.ple_hist;
+        ple_emb_host.resize(ple_table.embedding_width());
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) maya::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, maya::core::ple_run_scratch_bytes()) != cudaSuccess) {
+        if (cudaMalloc((void**) &ple_emb_dev, ple_emb_host.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, maya::core::ple_run_scratch_bytes(ss.ple.w)) != cudaSuccess) {
             std::fprintf(stderr, "maya generate: the PLE buffers failed\n");
             return 1;
         }
@@ -5629,12 +5657,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: the PLE run is not ready after construction\n");
             return 1;
         }
-        std::fprintf(stderr, "maya generate: PLE on, table %llu rows of %s\n",
-                     (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+        std::fprintf(stderr, "maya generate: PLE on layer %lld, %llu rows x %d %s in %s\n",
+                     (long long) g.ple_layer, (unsigned long long) ple_table.rows(), ple_table.head_dim(),
+                     maya::ggml_type_name(ple_table.type()), o.ple_gguf.c_str());
     } else {
         std::fprintf(stderr,
                      "maya generate: PLE OFF by explicit --no-ple diagnostic request.\n"
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
+    }
+
+    const int64_t first_split = ss.ple.ready() ? g.ple_layer + 1 : 1;
+    if ((!split_at.empty() && split_at.front() < first_split) ||
+        (!split_devs.empty() && first_split + (int64_t) split_devs.size() > g.n_layers)) {
+        std::fprintf(stderr, "maya generate: layer split must keep the PLE on the first stage and leave a layer per stage\n");
+        return 2;
     }
 
     float* d_parts = nullptr;
@@ -5665,14 +5701,13 @@ int main(int argc, char** argv) {
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() && !load_dense_overlay(st.dense, st.wt)) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;
         }
-        void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, maya::core::session_bytes(g, o.max_context, K)) != cudaSuccess ||
-            maya::core::session_init(g, o.max_context, K, sbuf_s, st.ss) == 0 ||
+        if (cudaMalloc(&st.session_arena, maya::core::session_bytes(g, o.max_context, K)) != cudaSuccess ||
+            maya::core::session_init(g, o.max_context, K, st.session_arena, st.ss) == 0 ||
             cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -5726,9 +5761,6 @@ int main(int argc, char** argv) {
             o.mtp.clear();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
-        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const maya::core::ModelGeometry draft_geometry{};
 #if !defined(MAYA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)
@@ -5741,7 +5773,7 @@ int main(int argc, char** argv) {
 #endif
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
         const maya::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, o.spec, err, o.mtp_window)) { std::fprintf(stderr, "maya generate: %s\n", err.c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(o.mtp, g, last_st ? last_st->ss : ss, o.spec, err, o.mtp_window)) { std::fprintf(stderr, "maya generate: %s\n", err.c_str()); return 1; }
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
@@ -5877,14 +5909,16 @@ int main(int argc, char** argv) {
     //     99.53/99.34/99.15%, measured 99.5/99.4/99.0%).
     // Up to 3 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
     // MAYA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
-    const int64_t split_pf_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-    auto stage_room = [&](int dev, bool later) -> int64_t {
+    auto prompt_mib = [&](const maya::core::SessionState& session, int64_t chunk) -> int64_t {
+        return chunk > 0 ? (maya::prefill::Prefill::bytes_needed(g, session, chunk) + (1u << 20) - 1) >> 20 : 0;
+    };
+    auto stage_room = [&](int dev, const maya::core::SessionState& session) -> int64_t {
         const maya::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = cudaMemGetInfo(&fb, &tb); e != cudaSuccess)
             std::fprintf(stderr, "maya generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? 1024 : 0)) << 20;
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prompt_mib(session, o.prefill_chunk) + (dev >= 0 ? 1024 : 0)) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu && split_auto) {
@@ -5894,7 +5928,7 @@ int main(int argc, char** argv) {
         std::vector<double> layer_ms((size_t) ns);
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
-            cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0);
+            cap[(size_t) i] = i == 0 ? stage_room(-1, ss) : stage_room(dev, stages[(size_t) i - 1]->ss);
             int sms = 0, khz = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 1800000;
@@ -5947,9 +5981,9 @@ int main(int argc, char** argv) {
         };
         const int64_t L = g.n_layers;
         if (ns == 2) {
-            for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
+            for (int64_t k = first_split; k < L; ++k) { at[0] = k; consider(); }
         } else if (ns == 3) {
-            for (int64_t k1 = 2; k1 + 1 < L; ++k1)
+            for (int64_t k1 = first_split; k1 + 1 < L; ++k1)
                 for (int64_t k2 = k1 + 1; k2 < L; ++k2) { at[0] = k1; at[1] = k2; consider(); }
         } else {
             double total = 0;
@@ -5958,7 +5992,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i + 1 < ns; ++i) {
                 acc += 1.0 / layer_ms[(size_t) i];
                 at[(size_t) i] = std::clamp<int64_t>((int64_t) std::llround(acc / total * (double) L),
-                                                    i == 0 ? 2 : at[(size_t) i - 1] + 1, L - (ns - 1 - i));
+                                                     i == 0 ? first_split : at[(size_t) i - 1] + 1, L - (ns - 1 - i));
             }
             consider();
         }
@@ -5993,6 +6027,55 @@ int main(int argc, char** argv) {
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
         }
     }
+#if !defined(MAYA_USE_HIP)
+    const char* stage_qsa = std::getenv("MAYA_QWEN_STAGE_QSA");
+    const bool whole_session = o.no_capture || o.no_pool || o.graph_only || o.gpu_only_full || o.gpu_stages ||
+        o.stage_timing || !o.dump_layers.empty() || !o.dump_halves.empty() || std::getenv("MAYA_STATE_HASH");
+    const bool stage_only = native_pack && o.serve && o.spec >= 2 && !o.mtp.empty() && o.prefill_chunk > 0 &&
+        split_at.size() == 1 && !whole_session &&
+        std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int slots) { return slots != 0; });
+    if (maya::core::use_stage_qsa(stage_qsa, stages.size(), o.kv, o.kv_resident, std::getenv("MAYA_GLM_SEQS"), stage_only)) {
+        // Both full allocations were live for stage_room/predict. The released bytes become
+        // available to the expert caches below, after the split is fixed and before capture.
+        const uint64_t full = maya::core::session_bytes(g, o.max_context, K);
+        auto compact = [&](int dev, int64_t begin, int64_t end, void*& base, maya::core::SessionState& session,
+                           maya::core::QsaState* draft, maya::core::QsaStageCleanup& cleanup) {
+            const maya::core::OnDevice on(dev);
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess || current != dev) {
+                std::fprintf(stderr, "maya generate: stage QSA: cannot select CUDA%d\n", dev);
+                return false;
+            }
+            const auto range = maya::core::qsa_stage_range(g, begin, end);
+            const uint64_t bytes = maya::core::session_compact_qsa(g, range, base, session, draft, cleanup, err);
+            if (!bytes) {
+                if (!cleanup.release(err)) err += "; cleanup incomplete at startup abort";
+                std::fprintf(stderr, "maya generate: stage QSA: CUDA%d: %s\n", dev, err.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "maya generate: stage QSA: CUDA%d layers [%lld,%lld), QSA [%lld,%lld); session %llu -> %llu bytes\n",
+                         dev, (long long) begin, (long long) end, (long long) range.first, (long long) (range.first + range.count),
+                         (unsigned long long) full, (unsigned long long) bytes);
+            return true;
+        };
+        maya::core::QsaStageCleanup primary(0), later(last_st->dev);
+        if (!compact(0, 0, last_st->lb, sbuf, ss, nullptr, primary)) return 1;
+        if (!compact(last_st->dev, last_st->lb, last_st->le, last_st->session_arena, last_st->ss,
+                     &mtp.kv_state_rw(), later)) {
+            if (ss.qsa_range.count < g.n_qsa_layers()) {
+                primary.detach(sbuf, ss, nullptr);
+                std::string cleanup_err;
+                if (!primary.release(cleanup_err)) {
+                    if (!primary.release(cleanup_err)) cleanup_err += "; cleanup incomplete at startup abort";
+                    std::fprintf(stderr, "maya generate: stage QSA: CUDA0: %s\n", cleanup_err.c_str());
+                }
+            }
+            return 1;
+        }
+    } else if (stage_qsa && std::strcmp(stage_qsa, "1") == 0) {
+        std::fprintf(stderr, "maya generate: stage QSA: keeping full sessions for this configuration\n");
+    }
+#endif
     // THE HEAD BEFORE THE CACHE.  The expert cache takes what is free minus the reserve, so everything allocated
     // after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after it and ate most of
     // the 700 MiB: 128K IQ3_S ended with 30 MiB free, the driver paged, and a request stalled for good at its first
@@ -6006,8 +6089,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "maya generate: experimental native Q5_K head, %llu bytes\n",
-                     (unsigned long long) native_head.weight_bytes());
+        std::fprintf(stderr, "maya generate: native %s head, %llu bytes\n",
+                     maya::ggml_type_name(native_head.type()), (unsigned long long) native_head.weight_bytes());
     }
     std::vector<float> logits((size_t) n_vocab);
     float* d_logits = nullptr;
@@ -6023,7 +6106,7 @@ int main(int argc, char** argv) {
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        const int64_t prefill_mib = borrow ? 0 : prompt_mib(ss, o.prefill_chunk);
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) maya::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -6049,7 +6132,7 @@ int main(int argc, char** argv) {
                 return false;
             };
             if (!can_lend(slots)) {
-                const int64_t own_mib = (int64_t) (maya::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);
+                const int64_t own_mib = prompt_mib(ss, o.prefill_auto ? 1024 : o.prefill_chunk);
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
                 const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
@@ -6076,7 +6159,7 @@ int main(int argc, char** argv) {
         // for them and the reserve, or the first prompt fails with "device buffers ... do not fit"
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        const int64_t prefill_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        const int64_t prefill_mib = prompt_mib(ss, o.prefill_chunk);
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) maya::kernels::cpu::expert_layout().max_blob, 0);
         if (o.expert_cache > fit) {
@@ -6267,7 +6350,7 @@ int main(int argc, char** argv) {
     for (auto& stp : stages) {
         GpuStage& st = *stp;
         const auto& lay = maya::kernels::cpu::expert_layout();
-        const int64_t room = stage_room(st.dev, true);
+        const int64_t room = stage_room(st.dev, st.ss);
         const maya::core::OnDevice on(st.dev);
         std::vector<int64_t> sized;
         int64_t used = 0;
@@ -7085,7 +7168,7 @@ int main(int argc, char** argv) {
     // and its last token through the first verify window - the path all three model files share.  Decoding is greedy.
     // The expert-cache slots (from the end of the cache) that hold the prompt path's buffers for a chunk, and the
     // bytes from the first of them to the end.
-    // the share of expert bytes the arena could pin (sizes the prompt path's streamed ring and its lend cap)
+    // Measure after make_resident: earlier estimates reserve the larger fully-pinned ring.
     if (srcp != nullptr && o.prefill_chunk > 0) {
         uint64_t pinned = 0, total = 0;
         const auto& lay = maya::kernels::cpu::expert_layout();
@@ -8684,11 +8767,7 @@ int main(int argc, char** argv) {
                 // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
                 cudaDeviceSynchronize();
                 const int64_t L = (int64_t) live.size();
-                const maya::kernels::QsaShapes qs = [&] {
-                    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-                    s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_dim = g.idx_key_dim;
-                    return s;
-                }();
+                const auto qs = g.qsa_shapes();
                 auto hash_dev = [&](const void* p, size_t bytes, uint64_t h) {
                     std::vector<uint8_t> b(bytes);
                     if (bytes) cudaMemcpy(b.data(), p, bytes, cudaMemcpyDefault);   // VRAM or a streamed host copy

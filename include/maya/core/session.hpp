@@ -16,6 +16,7 @@
 
 #include "maya/core/hit_hook.hpp"
 #include "maya/core/layer.hpp"
+#include "maya/core/qsa_range.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,7 +34,9 @@ struct SessionState {
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 
-    QsaState* qsa_states = nullptr;      ///< one per QSA layer
+    QsaRange qsa_range;
+    QsaState* qsa_states = nullptr;      ///< local states: index 0 owns this device's RoPE table
+    QsaState& qsa_at(int64_t global) { return qsa_states[qsa_range.local_index(global)]; }
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
@@ -79,6 +82,29 @@ struct SessionState {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
+/// Startup abort only. Detaching a resident session revokes its views; each release pass
+/// clears only handles CUDA actually freed. A failed pass can be retried on its owning device.
+class QsaStageCleanup {
+public:
+    explicit QsaStageCleanup(int device) : device_(device) {}
+    QsaStageCleanup(const QsaStageCleanup&) = delete;
+    QsaStageCleanup& operator=(const QsaStageCleanup&) = delete;
+    void detach(void*& base, SessionState& s, QsaState* draft);
+    bool release(std::string& err);
+    bool empty() const { return !arena_ && !states_; }
+
+private:
+    int device_;
+    void* arena_ = nullptr;
+    QsaState* states_ = nullptr;
+    int64_t count_ = 0;
+};
+
+/// Startup only, on the owning device, before any token or capture. Replace the full resident INT8
+/// arena after split planning. `draft`, if present, borrows this session's RoPE. Returns the allocated
+/// bytes, or zero on failure (abort startup; release any remaining handles in `cleanup`).
+uint64_t session_compact_qsa(const ModelGeometry& g, QsaRange range, void*& base, SessionState& s,
+                             QsaState* draft, QsaStageCleanup& cleanup, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

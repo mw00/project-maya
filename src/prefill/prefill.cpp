@@ -9,9 +9,9 @@
 #include "maya/kernels/native_qsa_indexer.hpp"
 #include "maya/kernels/ngram.hpp"
 #include "maya/kernels/ple.hpp"
-#include "maya/kernels/native_ple_postops.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
+#include "maya/kernels/dequant_bf16.hpp"
 #include "maya/kernels/qsa.hpp"
 #include "maya/kernels/kv_stream.hpp"
 #include "maya/kernels/cvec.hpp"
@@ -65,9 +65,6 @@ namespace maya::prefill {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr float EPS = 1e-6f;
-constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) maya::kernels::cpu::expert_layout().max_blob; }
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below STREAM_ALL_MIN)
@@ -119,6 +116,12 @@ struct Alloc {
         used += bytes;
         return (T*) p;
     }
+};
+
+struct MmqPlan {
+    std::vector<char> layer;
+    bool any = false, fallback = true, wmma = false;
+    size_t gu_max = 0, d_max = 0;
 };
 
 }  // namespace
@@ -252,6 +255,9 @@ struct Stager {
 };
 
 struct Prefill::Impl {
+    MmqPlan plan;
+    static uint64_t region_needed(const MmqPlan& plan, const core::ModelGeometry& g, const core::SessionState& ss, size_t tokens);
+    bool carve(size_t T, Alloc& alloc, const core::ModelGeometry& geometry, const core::SessionState& state);
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -272,14 +278,16 @@ struct Prefill::Impl {
     float* bo = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
-    uint16_t* y_h = nullptr;
+    uint16_t* y16 = nullptr;
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
-    uint16_t* attn_h = nullptr;
+    uint16_t* attn16 = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     int32_t* sel_ids = nullptr;
     float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    float *pooled16 = nullptr, *dead16 = nullptr;
+    int32_t* ids16 = nullptr;
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
@@ -287,7 +295,7 @@ struct Prefill::Impl {
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
-    uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
+    uint16_t *Xs = nullptr, *Hh = nullptr, *sh16 = nullptr;
     // step 2b (MMQ): the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
@@ -349,7 +357,7 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const maya::ker
                 maya::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[0];
     if (q0.kv_mode != 1) return;
-    if (stage_own() && o_borrowed.count_only) return;
+    if (stage_own() && (o_borrowed.count_only || st.k_pool || st.k_q || st.k_q4)) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
@@ -374,6 +382,7 @@ maya::kernels::QsaAttnPools pools_of(const maya::kernels::KvHostPools& h, const 
     p.page_table = table;
     return p;
 }
+
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
@@ -404,22 +413,6 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
-uint64_t gdn_set_bytes(size_t T) {
-    Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
-    return a.used;
-}
-uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const maya::kernels::QsaShapes& s) {
-    Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
-    a.take<int32_t>(T * (size_t) cap, ok);
-    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-    a.take<float>((size_t) attn_batch * maya::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
-    return a.used;
-}
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
 // is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
 // gate/up and down matrices a group buffer slot holds.  MAYA_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
@@ -430,57 +423,54 @@ constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the ga
 constexpr size_t MMQ_TAIL = 4096;
 // the id table carries readable entries after its T * K: MMQ reads whole tiles of ids past the last row (see IDS_PAD)
 constexpr size_t MMQ_IDS_PAD = (size_t) mmq::IDS_PAD;
-struct MmqPlan {
-    bool any = false, fallback = true;
-    std::vector<char> layer;                   // per layer: MMQ
-    size_t gu_max = 0, d_max = 0;
-};
-const MmqPlan& mmq_plan() {
-    static const MmqPlan plan = [] {
-        MmqPlan p;
-        const auto& lay = maya::kernels::cpu::expert_layout();
-        const char* env = std::getenv("MAYA_PREFILL_MMQ");
-        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
-        const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
-        p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
-        p.fallback = !on || layers <= 0;
-        for (int64_t l = 0; on && l < layers; ++l) {
-            const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-            // (+ Q5_0 here only: unsloth's Qwen3.8 UD-IQ2_XS keeps blk.4's routed down experts in it; mmq::supported()
-            //  leaves it out, so the GLM / DeepSeek prompt paths take the same route as before for every pack)
-            const auto ok = [](int t) { return mmq::supported(t) || t == 6; };   // 6: GGML_TYPE_Q5_0
-            if (!ok(gt) || !ok(dt)) { p.fallback = true; continue; }
-            // a mixed layer (gate and up of two types: one MMQ product cannot read both) takes the FP16 route
-            if (lay.native && lay.fmt[(size_t) l].mixed()) { p.fallback = true; continue; }
-            p.layer[(size_t) l] = 1;
-            p.any = true;
-            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, 1280, N));
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, 640));
-        }
-        return p;
-    }();
-    return plan;
+size_t mmq_bound_count(size_t experts) {
+    const size_t groups = (experts + MMQ_GROUP - 1) / MMQ_GROUP;
+    return experts + 1 + groups * (MMQ_GROUP + 1);
+}
+
+const char* geometry_error(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+    if (g.experts_per_token != ss.k) return "prefill: session top-k does not match model expert_used_count";
+    if (chunk <= 0 || chunk > 65535 || g.n_embd <= 0 || g.n_embd % 8 != 0 || g.hc != 4 || g.hc_lr <= 0 ||
+        g.n_ff <= 0 || ss.k < 1 || ss.k > 64 || ss.k > g.n_expert || g.n_expert > 1024)
+        return "prefill: unsupported chunk, residual or expert dimensions";
+    if (g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 ||
+        g.ssm_v_heads % g.ssm_k_heads != 0 || g.ssm_value_dim != 128 * g.ssm_v_heads ||
+        g.ssm_conv_channels != 256 * g.ssm_k_heads + g.ssm_value_dim)
+        return "prefill: unsupported GDN state, convolution or head dimensions";
+    if (!ss.qsa_states || g.qsa_interval <= 0 || g.n_qsa_layers() <= 0 ||
+        !maya::kernels::qsa_decode_attn_supported(g.qsa_shapes()) || g.idx_key_dim != 128 ||
+        g.idx_q_heads != 4 || g.idx_block != 4 || g.idx_top_k <= 0 || g.n_rot != 64)
+        return "prefill: unsupported QSA pool or indexer dimensions";
+    return nullptr;
+}
+
+bool expert_f16_supported(int type, int64_t elements) {
+    return maya::kernels::dequant_bf16_supported(type) || (maya::kernels::iq_supported(type) && elements % 256 == 0);
+}
+
+void expert_dequant(int type, const void* src, int64_t rows, int64_t cols, uint16_t* dst, void* stream) {
+    if (maya::kernels::dequant_bf16_supported(type))
+        maya::kernels::dequant_f16(type, src, 0, rows, cols, dst, stream);
+    else
+        maya::kernels::iq_dequant_f16(type, src, rows * cols, dst, stream);
 }
 // The Volta grouped-WMMA prompt experts (MAYA_PF_WMMA): requested, this pack's layers all in the kernel's format
 // set (gate/up IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS, down IQ4_NL / Q2_0 - the 640-column down needs a block size that
 // divides it), and the current device strict Volta (sm_70).  When on, the MoE products skip the q8_1 quantization:
 // the activations stay FP16 (mixed_h, gathered by src; H reused as FP16), so Xq and Hq are not sized and H is a
-// view of xn16 (T * D uint16 >= T * 640).
-bool wmma_buffers() {
+// view of xn16 (D >= experts_per_token * n_ff).
+bool wmma_buffers(const MmqPlan& plan, const core::ModelGeometry& g) {
 #if defined(MAYA_USE_HIP)
     return false;
 #else
-    static const bool covered = [] {
-        const char* e = std::getenv("MAYA_PF_WMMA");
-        if (!e || std::atoi(e) == 0 || !mmq_plan().any || mmq_plan().fallback) return false;
-        const auto& lay = maya::kernels::cpu::expert_layout();
-        if (!lay.native || lay.fmt.empty()) return false;
-        for (const auto& f : lay.fmt)
-            if ((f.gu_type != 18 && f.gu_type != 21 && f.gu_type != 22 && f.gu_type != 23) ||
-                (f.d_type != 20 && f.d_type != 42)) return false;
-        return true;
-    }();
-    if (!covered) return false;
+    const char* e = std::getenv("MAYA_PF_WMMA");
+    if (!e || std::atoi(e) == 0 || !plan.any || plan.fallback || g.hc_dim() < g.experts_per_token * g.n_ff ||
+        g.n_embd % 256 != 0 || g.n_ff % 128 != 0) return false;
+    const auto& lay = maya::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    for (const auto& f : lay.fmt)
+        if ((f.gu_type != 18 && f.gu_type != 21 && f.gu_type != 22 && f.gu_type != 23) ||
+            (f.d_type != 20 && f.d_type != 42)) return false;
     static thread_local int cached_device = -1;
     static thread_local bool volta = false;
     int device = -1;
@@ -496,24 +486,26 @@ bool wmma_buffers() {
     return volta;
 #endif
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
-    const MmqPlan& mp = mmq_plan();
-    const bool wmma = wmma_buffers();
-    if (wmma) static_assert(D >= K * 640, "the WMMA path's H view needs xn16 to cover T * 640 rows");
-    Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
-    a.take<int32_t>(T * K, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
-    a.take<float>(T * K * 1280, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * 640, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
-    a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any && !wmma) {
-        a.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), N), ok);
-        a.take<float>(T * K * 640, ok);
-        a.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), 640), ok);
+
+MmqPlan mmq_plan(const core::ModelGeometry& g) {
+    MmqPlan p;
+    const auto& lay = maya::kernels::cpu::expert_layout();
+    const char* env = std::getenv("MAYA_PREFILL_MMQ");
+    const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+    const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
+    p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
+    p.fallback = !on || layers <= 0;
+    for (int64_t l = 0; on && l < layers; ++l) {
+        const int gt = lay.native ? lay.fmt[l].gu_type : 42, dt = lay.native ? lay.fmt[l].d_type : 42;
+        const auto ok = [](int t) { return mmq::supported(t) || t == 6; };   // Q5_0 also has a Qwen MMQ dispatch
+        if (!ok(gt) || !ok(dt) || (lay.native && lay.fmt[l].mixed())) { p.fallback = true; continue; }
+        p.layer[l] = 1;
+        p.any = true;
+        p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, 2 * g.n_ff, g.n_embd));
+        p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, g.n_embd, g.n_ff));
     }
-    return a.used;
+    p.wmma = wmma_buffers(p, g);
+    return p;
 }
 }
 
@@ -523,12 +515,32 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
-        err = "prefill: geometry differs from the artifact's"; return false;
+    if (const char* error = geometry_error(g, ss, chunk)) { err = error; return false; }
+    const int64_t N = g.n_embd, D = g.hc_dim(), K = g.experts_per_token;
+    const auto& layout = maya::kernels::cpu::expert_layout();
+    if (layout.n_layers != g.n_layers || layout.n_expert != g.n_expert ||
+        layout.n_embd != N || layout.n_ff != g.n_ff) {
+        err = "prefill: expert blob layout does not match model geometry"; return false;
+    }
+    if (!layout.native && (N != maya::kernels::cpu::H || g.n_ff != maya::kernels::cpu::FF)) {
+        err = "prefill: planar Q2 expert blobs require the canonical expert dimensions"; return false;
+    }
+    m.plan = mmq_plan(g);
+    const int64_t elements = N * g.n_ff;
+    for (size_t l = 0; l < layout.fmt.size(); ++l) {
+        const auto& f = layout.fmt[l];
+        if (!m.plan.layer[l] && (!expert_f16_supported(f.gu_type, elements) || !expert_f16_supported(f.d_type, elements) ||
+            (f.mixed() && !expert_f16_supported(f.u_type, elements)))) {
+            err = "prefill: no FP16 expert dequantizer for layer " + std::to_string(l) +
+                  " (gate/up/down " + std::to_string(f.gu_type) + "/" +
+                  std::to_string(f.mixed() ? f.u_type : f.gu_type) + "/" + std::to_string(f.d_type) + ")";
+            return false;
+        }
     }
     cudaGetDevice(&m.device);
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers ||
+        (stage_le_ < g.n_layers) != (next_ != nullptr) || !ss.qsa_range.covers(core::qsa_stage_range(g, stage_lb_, stage_le_))) {
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
@@ -566,7 +578,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.steps_host.resize(T * maya::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
-        const size_t need = 3 * T * K + (size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2));
+        const size_t need = 3 * T * K + mmq_bound_count(g.n_expert);
         const char* gc = std::getenv("MAYA_GROUP_COPY");
         if (m.grp_n < need && !(gc && gc[0] == '1')) {
             if (m.grp_host) cudaFreeHost(m.grp_host);
@@ -617,7 +629,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
     }
-    if (!carve(T, &o)) {
+    if (!m.carve(T, o, g, ss)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -626,11 +638,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 
 // Every device buffer of a chunk of T tokens, from the Alloc `alloc` (after the GEMM scratch and workspace): `init`
 // once, and `relayout` for a request's own chunk.  The order is `bytes_needed`'s.
-bool Prefill::carve(size_t T, void* alloc) {
-    Impl& m = *impl_;
-    Alloc& o = *static_cast<Alloc*>(alloc);
-    const core::ModelGeometry& g = *m.g;
-    core::SessionState& ss = *m.ss;
+bool Prefill::Impl::carve(size_t T, Alloc& o, const core::ModelGeometry& g, const core::SessionState& ss) {
+    Impl& m = *this;
+    const int64_t N = g.n_embd, D = g.hc_dim(), HC = g.hc, LR = g.hc_lr, K = g.experts_per_token, FF = g.n_ff;
+    const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
+    const int64_t Q = g.n_head * g.head_dim, KV = g.n_head_kv * g.head_dim;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
@@ -640,62 +652,73 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * maya::kernels::kStepCount, ok);
-    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-    s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
+    const auto s = g.qsa_shapes();
     m.cap = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[0].max_cells / s.idx_block + 2;
-    {
-        // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert)});
-        uint8_t* base = o.take<uint8_t>((size_t) region, ok);
-        m.region = base;
-        m.region_bytes = region;
-        Alloc a;
-        a.base = base; a.cap = region; a.owned = &m.owned;
+    const MmqPlan& mp = m.plan;
+    auto gdn = [&](Alloc& a) {
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-        m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
-        Alloc b;
-        b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
-        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
+        m.y = a.take<float>(T * ZV, ok); m.y16 = a.take<uint16_t>(T * ZV, ok);
+    };
+    auto qsa = [&](Alloc& b) {
+        m.Kc = b.take<float>(T * KV, ok); m.Vc = b.take<float>(T * KV, ok); m.Qf = b.take<float>(T * 2 * Q, ok);
+        m.q = b.take<float>(T * Q, ok); m.idx_raw = b.take<float>(T * s.idx_dim, ok);
+        m.q_idx = b.take<float>(T * s.idx_dim * s.idx_n_head, ok);
+        m.attn = b.take<float>(T * Q, ok); m.attn16 = b.take<uint16_t>(T * Q, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-        m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        m.attn_scratch = b.take<float>((size_t) m.attn_batch * maya::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
-        Alloc c;
-        c.base = base; c.cap = region; c.owned = &m.owned;
-        m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
+        m.sel_scores = b.take<float>(std::min(T, (size_t) m.sel_batch) * m.max_blocks, ok);
+        m.attn_scratch = b.take<float>(std::min(T, (size_t) m.attn_batch) *
+                                      maya::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        if (static const bool check_fp16 = std::getenv("MAYA_IDX_FP16_CHECK") != nullptr; check_fp16) {
+            m.pooled16 = b.take<float>((size_t) m.max_blocks * s.idx_dim, ok);
+            m.dead16 = b.take<float>(s.idx_dim, ok);
+            m.ids16 = b.take<int32_t>(T * m.cap, ok);
+        }
+    };
+    auto moe = [&](Alloc& c) {
+        m.logits = c.take<float>(T * g.n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
-        const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
-        m.GU = c.take<float>(T * K * 1280, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * 640, ok) : nullptr;
+        m.GU = c.take<float>(T * K * 2 * FF, ok);
+        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
+        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh16 = c.take<uint16_t>(T * FF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
-            // the WMMA path keeps the activations FP16: no q8_1 row tables, and H is a view of xn16 (T * D uint16
-            // >= T * K * 640 float).  The order and sizes must match moe_set_bytes exactly.
-            const bool wmma = wmma_buffers();
+            // Grouped WMMA reuses xn16 for the FP16 intermediate (D >= K * FF).
+            const bool wmma = mp.wmma;
             m.Xq = wmma ? nullptr : c.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), N), ok);
-            m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(T * K * 640, ok);
-            m.Hq = wmma ? nullptr : c.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), 640), ok);
+            m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(T * K * FF, ok);
+            m.Hq = wmma ? nullptr : c.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), FF), ok);
         }
-        if (base == nullptr) ok = false;
+    };
+    Alloc a, b, c;
+    a.count_only = b.count_only = c.count_only = true;
+    gdn(a); qsa(b); moe(c);
+    m.region_bytes = std::max({a.used, b.used, c.used});
+    m.region = o.take<uint8_t>(m.region_bytes, ok);
+    if (!ok) return false;
+    if (!o.count_only) {
+        Alloc phase;
+        phase.base = m.region;
+        phase.cap = m.region_bytes;
+        gdn(phase); phase.used = 0;
+        qsa(phase); phase.used = 0;
+        moe(phase);
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(1280 * 2560, ok); m.dq_d[i] = o.take<uint16_t>(2560 * 640, ok); }
-    if (mmq_plan().any) {
-        const MmqPlan& mp = mmq_plan();
+    for (int i = 0; mp.fallback && i < DQ; ++i) {
+        m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
+        m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
+    }
+    if (mp.any) {
         m.ids_identity = o.take<int32_t>(T * K + MMQ_IDS_PAD, ok);
-        m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
+        m.bounds_dev = o.take<int32_t>(mmq_bound_count(g.n_expert), ok);
         m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
-        if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
+        if (!o.count_only && !m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
     m.ring = ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
@@ -703,7 +726,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
     }
     m.ple_emb = o.take<float>(T * N, ok);
-    m.ple_norm = o.take<float>((size_t) maya::kernels::NG_HC_DIM, ok);
+    m.ple_norm = o.take<float>(D, ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -725,6 +748,10 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
+    if (borrow_bytes < Impl::region_needed(m.plan, *m.g, *m.ss, chunk)) {
+        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
+        return false;
+    }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
         err = "prefill: relayout: the stream failed";
         return false;
@@ -737,7 +764,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o)) {
+    if (!ok || !m.carve((size_t) chunk, o, *m.g, *m.ss)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -756,6 +783,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return false;
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
+    const float EPS = g.norm_eps;
+    const int64_t LR = g.hc_lr, HC = g.hc;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
@@ -811,9 +840,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     int32_t* bnd = q8 ? (int32_t*) carve(16) : nullptr;
     if ((uint64_t) (q - m.region) > m.region_bytes) return false;
     if (!mtp.idle(err)) return false;   // the drafter's own stream (its graph uploads) before this writes its K/V
-    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-    s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
+    const auto s = g.qsa_shapes();
     std::vector<int32_t> tk((size_t) B);
     if (q8) {
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
@@ -864,22 +891,22 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
         maya::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
-        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, Nn, m.cs);
         m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
-        gr_silu(lo, lo16, nb, m.cs);
+        gr_silu(lo, lo16, nb, LR, m.cs);
         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
-        gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+        gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, Nn, m.cs, mixed_h);
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
         rms_rows(Kc, w_kn, nb * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
-        rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, (float) maya::kernels::qsa_freq_base(), m.cs);
+        rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, g.rope_freq_base, m.cs);
         if (st.kv_q4) {
             maya::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             maya::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
             maya::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
-            kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+            kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, s.n_head_kv, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
         }
     }
@@ -893,39 +920,22 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
-    // the same allocation sequence as `init`, counted
-    const size_t T = (size_t) chunk;
+uint64_t Prefill::Impl::region_needed(const MmqPlan& plan, const core::ModelGeometry& g, const core::SessionState& ss,
+                                     size_t tokens) {
     bool ok = true;
     Alloc o;
     o.count_only = true;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    auto f = [&](size_t n) { o.take<float>(n, ok); };
-    f(T * N); f(T * D); f(T * D); o.take<uint16_t>(T * D, ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
-    f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
-    o.take<int32_t>(T * maya::kernels::kStepCount, ok);
-    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-    s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
-    const int64_t cap = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = ss.qsa_states[0].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert)}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
-    if (mmq_plan().any) {
-        const MmqPlan& mp = mmq_plan();
-        o.take<int32_t>(T * K + MMQ_IDS_PAD, ok);
-        o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
-    }
-    for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
-    f(T * N);
-    f((size_t) maya::kernels::NG_HC_DIM);
-    maya::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
-    return o.used + (8u << 20);   // alignment slack
+    Impl m;
+    m.plan = plan;
+    m.carve(tokens, o, g, ss);
+    return o.used;
+}
+
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+    if (geometry_error(g, ss, chunk)) return 0;
+    return Impl::region_needed(mmq_plan(g), g, ss, chunk) + (8u << 20);
 }
 
 namespace {
@@ -935,17 +945,23 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0) {
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy);
-    return true;
-}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     gm.bf16(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
+}
+bool dense_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x_half, const uint16_t* x_bf16, float* y,
+                int64_t tokens, const std::string& name, std::string& err) {
+    if (w->native_data) {
+        gm.native(x_half, w->native_type, w->native_data, y, tokens, w->ne1, w->ne0);
+        return true;
+    }
+    if (!core::packed_bf16_matrix(*w)) {
+        err = "prefill: " + name + " needs native blocks or a resident packed BF16 matrix";
+        return false;
+    }
+    return bf16_proj(gm, w, x_bf16, y, tokens, name, err);
 }
 
 }  // namespace
@@ -1018,6 +1034,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    const int64_t N = g.n_embd, D = g.hc_dim(), HC = g.hc, K = g.experts_per_token, FF = g.n_ff;
+    const float EPS = g.norm_eps;
+    const int64_t GU = 2 * FF, HV = g.ssm_v_heads, Q = g.n_head * g.head_dim;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // The next stage reads chunk c on a thread while this one reads chunk c + 1.  The first stage of the chain (the
@@ -1040,9 +1059,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
     } pipe_end{hand_in_ == nullptr ? this : nullptr};
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // MAYA_PREFILL_TIMING: the host's share
-    maya::kernels::QsaShapes s = maya::kernels::qsa_real_shapes();
-    s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
+    const auto s = g.qsa_shapes();
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -1054,7 +1071,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
-    const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
+    const int64_t ple_layer = g.ple_layer;
+    const bool ple_on = ss.ple.ready() && LB <= ple_layer && ple_layer < LE;
+    if (ple_on && (ss.ple.table->embedding_width() != N || ss.ple.w.n_embd != N || ss.ple.w.hc != HC)) {
+        err = "prefill: PLE table or weights do not match model residual dimensions"; return false;
+    }
     // the PLE block batched over the chunk: the pinned postops and a BF16 or GGUF-native key (else token by token);
     // MAYA_PLE_BATCH=0 keeps the per-token block (the A/B)
     static const bool ple_batch_env = [] {
@@ -1063,7 +1084,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     }();
     const bool ple_batch = ple_on && ple_batch_env && maya::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * maya::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ((uint64_t) (3 * D + N + HC) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(m.T, n - c0);
@@ -1081,6 +1102,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    double shared_cells = 0, selected_cells = 0;
+    long long queries = 0, same = 0, sel_queries = 0;
 
     for (int64_t c0 = 0; c0 < n; c0 += m.T) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -1142,7 +1165,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 return false;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, N, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request (read ahead on a thread, see ple_gather)
         if (ple_on) {
             const auto tp = Clock::now();
@@ -1175,7 +1198,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const maya::kernels::cpu::ExpertLayout& lay0 = maya::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= STREAM_ALL_MIN && m.src != nullptr;
+        // The staging queue encodes its job count in 16 bits. Larger stages stream one layer at a time.
+        const bool stream_all = m.ring > STAGE && T >= STREAM_ALL_MIN && m.src != nullptr &&
+                                LE - LB <= UINT16_MAX / g.n_expert;
         struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
@@ -1293,16 +1318,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             const core::LayerView v(*m.wt, l);
-            // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
-            if (l == 1 && ple_on && ple_batch) {
+            // ---- the PLE block (its convolution reads the previous tokens' rows)
+            if (l == ple_layer && ple_on && ple_batch) {
                 // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
                 // projections as GEMMs (a token at a time they re-read ~52 MB of BF16 key per token on the IQ
                 // files), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
                 const maya::kernels::PleWeights& pw = ss.ple.w;
-                constexpr int64_t HD = maya::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
+                const int64_t HD = D;
+                const uint64_t per_token = (uint64_t) (3 * HD + N + HC) * 4 + (uint64_t) N * 2 + 4096;
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
                 for (int64_t s0 = 0; s0 < T; s0 += SB) {
                     const int64_t nb = std::min(SB, T - s0);
@@ -1312,7 +1337,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     float* qn = carve_f((size_t) nb * HD);
                     float* gated = carve_f((size_t) nb * HD);
                     float* val = carve_f((size_t) nb * N);
-                    float* gate = carve_f((size_t) nb * 4);
+                    float* gate = carve_f((size_t) nb * HC);
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     const float* emb = m.ple_emb + s0 * N;
                     if (pw.key_bf16 != nullptr) {
@@ -1325,12 +1350,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     }
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     try {
-                        maya::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
+                        maya::kernels::ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
+                                                        gate, (int) nb, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
-            } else if (l == 1 && ple_on) {
+            } else if (l == ple_layer && ple_on) {
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
                 for (int64_t t = 0; t < T; ++t) {
@@ -1341,7 +1366,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         maya::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
                                                    ss.ple.scratch, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    maya::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                    maya::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs, (int) D);
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -1354,15 +1379,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
                 pt.mark(kPfHc, cs);
-                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, N, m.cs);
+                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, N, m.cs);
                 normed = false;
                 if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs);
+                gr_silu(m.lo, m.lo16, T, g.hc_lr, m.cs);
                 if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                 if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
-                if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, N, m.cs, m.mixed_h);
+                else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, N, m.cs, m.mixed_h);
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -1375,21 +1400,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     pt.mark(kPfGdn, cs);
                     float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wqkv, m.mixed_h, m.mixed_bf, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wg, m.mixed_h, m.mixed_bf, m.z, T, v.name("attn_gate.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, HV, m.cs);
+                    gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, g.ssm_k_heads, g.ssm_conv_channels, m.cs);
                     pt.mark(kPfGdnRec, cs);
-                    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs);
+                    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y16,
+                                   T, g.ssm_k_heads, HV, m.cs);
                     pt.mark(kPfGdnOut, cs);
-                    if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                    if (!wo->native_data) to_bf16(m.y, m.y16, T * g.ssm_value_dim, m.cs);
+                    if (!dense_proj(m.gemm, wo, m.y16, m.y16, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    const core::QsaState& st = ss.qsa_at(qsa_index);
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -1399,13 +1426,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wk, m.mixed_h, m.mixed_bf, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wv, m.mixed_h, m.mixed_bf, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wq, m.mixed_h, m.mixed_bf, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
-                    rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
-                    rope(m.Kc, T, 2, 256, 512, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
+                    rms_rows(m.Kc, (const float*) wkn->data, T * s.n_head_kv, s.head_dim, s.head_dim, EPS, m.cs);
+                    rope(m.Kc, T, s.n_head_kv, s.head_dim, s.n_head_kv * s.head_dim, p0, g.rope_freq_base, m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1;
@@ -1417,28 +1444,29 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         pt.mark(kPfQsa, cs);
                     }
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
-                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
-                        kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
+                        kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, s.n_head_kv, nullptr, nullptr,
                                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
                                   staged ? &m.stage : nullptr);
                         maya::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                                       nullptr, staged ? &m.stage : nullptr);
                     } else if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V, the queries below too, the output back
-                        maya::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+                        maya::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
+                        maya::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
                         maya::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                       &st.host, staged ? &m.stage : nullptr);
                     } else {
-                        kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                        kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, s.n_head_kv, st.kv_int8 ? nullptr : st.k_pool,
                                   st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                   &st.host, staged ? &m.stage : nullptr);
                     }
-                    split_q(m.Qf, m.q, T, m.cs);
-                    rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
-                    rope(m.q, T, 24, 256, 6144, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
-                    if (st.kv_q4) maya::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
-                    rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                    rope(m.q_idx, T, 4, 128, 512, p0, (float) maya::kernels::qsa_freq_base(), m.cs);
+                    split_q(m.Qf, m.q, T * s.n_head, s.head_dim, m.cs);
+                    rms_rows(m.q, (const float*) wqn->data, T * s.n_head, s.head_dim, s.head_dim, EPS, m.cs);
+                    rope(m.q, T, s.n_head, s.head_dim, Q, p0, g.rope_freq_base, m.cs);
+                    if (st.kv_q4) maya::kernels::fwht256_inplace_cuda(m.q, T * s.n_head, m.cs);
+                    const int64_t idx_width = s.idx_n_head * s.idx_dim;
+                    rms_rows(m.q_idx, (const float*) wiqn->data, T * s.idx_n_head, s.idx_dim, s.idx_dim, EPS, m.cs);
+                    rope(m.q_idx, T, s.idx_n_head, s.idx_dim, idx_width, p0, g.rope_freq_base, m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
                     const maya::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
@@ -1450,13 +1478,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         if (!per_token) {
                             maya::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                                              EPS, ib, s, st.max_cells,
-                                                                             (float) maya::kernels::qsa_freq_base(), m.cs);
+                                                                             g.rope_freq_base, m.cs);
                         }
                         for (int64_t t = 0; per_token && t < T; ++t) {
                             const int32_t* step_t = m.steps_dev + t * maya::kernels::kStepCount;
-                            maya::kernels::native_qsa_indexer_append(m.idx_raw + t * 128, step_t + maya::kernels::kStepPos, 0,
+                            maya::kernels::native_qsa_indexer_append(m.idx_raw + t * s.idx_dim, step_t + maya::kernels::kStepPos, 0,
                                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                                       (float) maya::kernels::qsa_freq_base(), m.cs);
+                                                                       g.rope_freq_base, m.cs);
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     pt.mark(kPfQsaSel, cs);
@@ -1468,10 +1496,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                                                 maya::kernels::kStepNBid)] + 1;
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise); MAYA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("MAYA_SELECT_OLD") != nullptr;
-                        if (old_sel || !maya::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                        if (old_sel || !maya::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * idx_width,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active))
-                            maya::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                            maya::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * idx_width, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         maya::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs);
@@ -1500,32 +1528,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("MAYA_IDX_FP16_CHECK") != nullptr; f16chk) {
-                        static float *pooled16 = nullptr, *dead16 = nullptr;
-                        static int32_t* ids16 = nullptr;
-                        static double shared = 0, cells = 0;
-                        static long long queries = 0, same = 0, sel_queries = 0;
+                    if (m.ids16) {
                         const int64_t rows = st.idx_pooled_rows;
-                        if (pooled16 == nullptr &&
-                            (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
-                            err = "MAYA_IDX_FP16_CHECK: no room for its buffers";
-                            return false;
-                        }
-                        round_f16(st.idx_pooled, pooled16, rows * s.idx_dim, m.cs);
-                        round_f16(st.idx_dead, dead16, s.idx_dim, m.cs);
+                        round_f16(st.idx_pooled, m.pooled16, rows * s.idx_dim, m.cs);
+                        round_f16(st.idx_dead, m.dead16, s.idx_dim, m.cs);
                         for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - t0);
                             const int32_t* steps0 = m.steps_dev + t0 * maya::kernels::kStepCount;
-                            maya::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * 512, steps0, nb,
+                            maya::kernels::qsa_block_scores(m.pooled16, m.dead16, m.q_idx + t0 * idx_width, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs);
                             maya::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            ids16 + t0 * m.cap, m.cs);
+                                                            m.ids16 + t0 * m.cap, m.cs);
                         }
                         std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
                         cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(b.data(), m.ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         for (int64_t t = 0; t < T; ++t) {
                             const int64_t w = m.steps_host[(size_t) (t * maya::kernels::kStepCount + maya::kernels::kStepWidth)];
@@ -1536,12 +1553,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             }
                             ++queries;
                             same += c == w;
-                            if (p0 + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
+                            if (p0 + t + 1 > m.cap) { ++sel_queries; shared_cells += (double) c; selected_cells += (double) w; }
                         }
                         if (qsa_index + 1 == g.n_qsa_layers())
                             std::fprintf(stderr, "maya prefill: FP16 indexer keys: %lld of %lld selections identical; "
                                                  "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
-                                         same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
+                                         same, queries, selected_cells > 0 ? 100.0 * shared_cells / selected_cells : 100.0, sel_queries);
                     }
                     // MAYA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
                     // MAYA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
@@ -1569,18 +1586,18 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("MAYA_PROMPT_ATTN_OLD") != nullptr;
-                    if (old_attn || !maya::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                            m.attn, T, m.cs))
+                    if (old_attn || !maya::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap,
+                                                                         s, m.attn, T, m.cs))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
-                            maya::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                            maya::kernels::qsa_decode_attn_batch(m.q + t0 * Q, pools, m.sel_ids + t0 * m.cap,
                                                                    m.steps_dev + t0 * maya::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                                                   s, m.attn_scratch, m.attn + t0 * Q, nb, m.cs);
                         }
-                    if (st.kv_q4 || st.kv_hybrid) maya::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+                    if (st.kv_q4 || st.kv_hybrid) maya::kernels::fwht256_inplace_cuda(m.attn, T * s.n_head, m.cs);
                     pt.mark(kPfQsa, cs);
-                    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                    gate_attn(m.attn, m.Qf, m.attn16, T * s.n_head, s.head_dim, m.cs, !wo->native_data);
+                    if (!dense_proj(m.gemm, wo, m.attn16, m.attn16, m.bo, T, v.name("attn_output.weight"), err)) return false;
                     ++qsa_index;
                 } else {
                     // ======================= MoE =======================
@@ -1592,12 +1609,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
-                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
                     // the shared expert and its scalar gate
-                    if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
-                    swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wsg, m.mixed_h, m.mixed_bf, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                    if (!dense_proj(m.gemm, wsu, m.mixed_h, m.mixed_bf, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    swiglu_pair(m.sgate, m.sup, m.sh16, T, FF, m.cs, !wsd->native_data);
+                    if (!dense_proj(m.gemm, wsd, m.sh16, m.sh16, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                     // group the (token, k) pairs by expert on the host
@@ -1638,12 +1655,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     std::vector<int32_t> order;
                     for (int32_t e = 0; e < m.g->n_expert; ++e) if (m.cnt[(size_t) e] > 0) order.push_back(e);
                     const maya::kernels::cpu::ExpertLayout& lay = maya::kernels::cpu::expert_layout();
-                    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
-                    const bool use_wmma = use_mmq && wmma_buffers();
+                    const bool use_mmq = m.plan.any && m.plan.layer[(size_t) l];
+                    const bool use_wmma = use_mmq && m.plan.wmma;
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-                    const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 1280, N) : 0;
-                    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, 640) : 0;
+                    const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, GU, N) : 0;
+                    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
                     pt.mark(kPfGather, cs);
                     if (use_mmq) {
                         // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed`
@@ -1652,7 +1669,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
                         // reads the group's own quantized H)
                         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
-                        m.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
+                        m.bounds_host.resize(mmq_bound_count(n));
                         for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) order[j]];
                         m.bounds_host[n] = (int32_t) (T * K);
                         for (size_t g = 0; g < ng; ++g)
@@ -1749,15 +1766,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 // H kept FP16 in the xn16 view.  The launcher rejects a shape its tiles do not
                                 // cover, which would be a gate bug: the formats are checked by wmma_buffers().
                                 auto* h16 = reinterpret_cast<uint16_t*>(m.H);
-                                if (!maya::kernels::gemm_iq_f16_grouped(mmq_gt, m.grp_gu, mmq_gub, 1280, N,
-                                        m.mixed_h, N, m.bounds_dev + j0, ngx, (int) maxr, m.GU, 1280, m.cs,
+                                if (!maya::kernels::gemm_iq_f16_grouped(mmq_gt, m.grp_gu, mmq_gub, GU, N,
+                                        m.mixed_h, N, m.bounds_dev + j0, ngx, (int) maxr, m.GU, GU, m.cs,
                                         m.src_dev, nullptr, false)) {
                                     err = "prefill: grouped WMMA rejected the gate/up shape"; return false;
                                 }
-                                swiglu_split(m.GU + r0 * 1280, h16 + r0 * 640, nr, m.cs);
+                                swiglu_split(m.GU + r0 * GU, h16 + r0 * FF, nr, FF, m.cs);
                                 pt.mark(kPfGemmD, cs);
-                                if (!maya::kernels::gemm_iq_f16_grouped(mmq_dt, m.grp_d, mmq_db, N, 640,
-                                        h16 + r0 * 640, 640, m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx,
+                                if (!maya::kernels::gemm_iq_f16_grouped(mmq_dt, m.grp_d, mmq_db, N, FF,
+                                        h16 + r0 * FF, FF, m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx,
                                         (int) maxr, m.Dm + r0 * N, N, m.cs, nullptr, nullptr, true)) {
                                     err = "prefill: grouped WMMA rejected the down shape"; return false;
                                 }
@@ -1767,15 +1784,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
                             cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
                             mmq::Product gu;
-                            gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                            gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = GU; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                             gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-                            gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 1280;
+                            gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = GU;
                             m.mmq_ctx->run(gu, m.cs);
-                            mmq::swiglu(m.GU + r0 * 1280, m.H + r0 * 640, nr, 640, !lay.native, m.cs);
+                            mmq::swiglu(m.GU + r0 * GU, m.H + r0 * FF, nr, FF, !lay.native, m.cs);
                             pt.mark(kPfGemmD, cs);
-                            mmq::quantize(m.H + r0 * 640, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs);
+                            mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
                             mmq::Product dn;
-                            dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
+                            dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
                             dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
                             dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
                             dn.ld_dst = N;
@@ -1786,23 +1803,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         if (lay.native) {
                             // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                             const auto& f = lay.fmt[(size_t) l];
-                            if (f.mixed())
-                                maya::kernels::iq_dequant_gu_f16_mixed(f.gu_type, f.u_type, blob_dev, blob_dev + f.up_off,
-                                                                         f.n_ff, f.n_embd, m.dq_gu[q], m.cs);
-                            else
-                                maya::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs);
-                            maya::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs);
+                            expert_dequant(f.gu_type, blob_dev, FF, N, m.dq_gu[q], m.cs);
+                            expert_dequant(f.mixed() ? f.u_type : f.gu_type, blob_dev + f.up_off,
+                                           FF, N, m.dq_gu[q] + FF * N, m.cs);
+                            expert_dequant(f.d_type, blob_dev + f.down_off, N, FF, m.dq_d[q], m.cs);
                         } else {
                             blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                         }
                         if (slot >= 0) cudaEventRecord(m.used[slot], m.cs);
                         const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                         pt.mark(kPfGemmGU, cs);
-                        m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
-                        swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                        m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * GU, ne, GU, N);
+                        if (lay.native) swiglu_split(m.GU + o0 * GU, m.Hh + o0 * FF, ne, FF, m.cs);
+                        else swiglu_interleaved(m.GU + o0 * GU, m.Hh + o0 * FF, ne, FF, m.cs);
                         pt.mark(kPfGemmD, cs);
-                        m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+                        m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
                         return true;
                     };
                     if (!stream_all) {
@@ -1854,7 +1869,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         release_to(m.g->n_expert);
                     }
                     pt.mark(kPfCombine, cs);
-                    moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                    moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, N, K, m.cs);
                     // debug: MAYA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (static const bool dbg = std::getenv("MAYA_DBG_NAN") != nullptr; dbg) {
                         cudaStreamSynchronize(m.cs);
@@ -1865,9 +1880,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             for (float v : h) c += !std::isfinite(v);
                             return c;
                         };
-                        const int64_t bgu = bad(m.GU, T * K * 1280), bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
+                        const int64_t bgu = bad(m.GU, T * K * GU), bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
                         // under WMMA, H is an FP16 view of xn16 - reading it as floats would report garbage
-                        const int64_t bh = (m.H && !wmma_buffers()) ? bad(m.H, T * K * 640) : -1;
+                        const int64_t bh = (m.H && !m.plan.wmma) ? bad(m.H, T * K * FF) : -1;
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;
@@ -1882,7 +1897,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
                 // control vector)
                 const int64_t nl = half == 0 ? l : l + 1;
-                const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+                const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == ple_layer && ple_on) &&
                                   !(half == 1 && maya::kernels::cvec().covers(l));
                 const core::WeightRef* wnn = nullptr;
                 if (fuse) {
@@ -1891,10 +1906,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (!wnn) return false;
                 }
                 if (wnn) {
-                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, N, m.cs);
                     normed = true;
                 } else {
-                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+                    gr_write(m.R, m.bo, m.inj, HC, T, N, m.cs);
                 }
                 if (half == 1 && maya::kernels::cvec().covers(l))   // --control-vector-scaled
                     maya::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
@@ -1968,7 +1983,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const int64_t last = (n - 1) % m.T;
         std::fprintf(stderr, "maya dbg: prompt end: last residual row");
         bad(m.R + last * D, D);
-        if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) maya::kernels::NG_HIST * maya::kernels::NG_HC_DIM); }
+        if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, maya::kernels::NG_HIST * D); }
         std::fprintf(stderr, "; GDN state 0");
         bad(ss.gdn_state, 64 * 1024);
         std::fprintf(stderr, "\n");

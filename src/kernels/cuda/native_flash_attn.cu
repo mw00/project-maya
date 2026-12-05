@@ -52,7 +52,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        int max_context, int padded_length, float scale, float* __restrict__ out, int32_t* __restrict__ status,
                        const half* __restrict__ mask) {
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
-    const int head = blockIdx.x, kv = head / 12;
+    const int head = blockIdx.x, kv = head / (int(gridDim.x) / 2);
     const int width = step[kStepWidth], nkv = step[kStepNKv];
     const bool valid = width >= 1 && width <= max_context && nkv == width &&
                        step[kStepPos] == width - 1 && step[kStepNBid] == width / 4;
@@ -193,17 +193,18 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
                                   const int32_t* step, int64_t capacity, int max_context,
                                   const QsaShapes& shapes, float* output, int32_t* status,
                                   const uint16_t* mask, void* stream) {
-    if (!stream || shapes.n_head != 24 || shapes.n_head_kv != 2 || shapes.head_dim != 256 ||
+    if (!stream || (shapes.n_head != 16 && shapes.n_head != 24) || shapes.n_head_kv != 2 || shapes.head_dim != 256 ||
         shapes.idx_block != 4 || shapes.idx_top_k < 256 || capacity < 256 ||
         uint64_t(capacity) > std::numeric_limits<std::size_t>::max() / 1024 ||
         max_context < 1 || max_context > 256)
-        throw std::invalid_argument("native FlashAttention supports only Q24x256/KV2x256, capacity>=256 and context1..256 on an explicit stream");
+        throw std::invalid_argument("native FlashAttention requires 16 or 24 query heads, KV2x256, capacity>=256 and context1..256 on an explicit stream");
     const std::size_t kv_bytes = std::size_t(capacity) * 1024;
-    const Span spans[] = {{q, 24 * 256 * 4, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
-                          {step, kStepCount * 4, 4}, {output, 24 * 256 * 4, 4},
+    const std::size_t q_bytes = std::size_t(shapes.n_head) * 256 * sizeof(float);
+    const Span spans[] = {{q, q_bytes, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
+                          {step, kStepCount * 4, 4}, {output, q_bytes, 4},
                           {status, 4, 4}, {mask, 256 * 2, 2}};
     validate_spans(spans, mask ? 7 : 6);
-    attend<<<24, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
+    attend<<<unsigned(shapes.n_head), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
         reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
     const auto result = cudaGetLastError();
     if (result != cudaSuccess)

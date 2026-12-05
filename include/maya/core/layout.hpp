@@ -16,17 +16,24 @@
 #pragma once
 
 #include "maya/core/weights.hpp"
+#include "maya/kernels/qsa.hpp"
 
 #include <cstdint>
 #include <string>
+
+namespace maya { class GgufFile; }
 
 namespace maya::core {
 
 /// The model's geometry, taken from `docs/semantics.md` and the artifact's own metadata.  Every field here
 /// is a number a kernel depends on, so a change is a change to a kernel contract and not a tuning knob.
 struct ModelGeometry {
+    static ModelGeometry from_gguf(const maya::GgufFile& file, bool draft = false);
+
     int64_t n_embd = 2560;
+    int64_t n_vocab = 248320;
     int64_t n_layers = 48;
+    int64_t ple_layer = 1;
     int64_t qsa_interval = 4;      ///< every 4th layer is full attention: layers 3, 7, ... 47
 
     // GDN (36 layers)
@@ -43,6 +50,11 @@ struct ModelGeometry {
     int64_t head_dim = 256;
     int64_t idx_q_heads = 4;
     int64_t idx_key_dim = 128;
+    int64_t idx_block = 4;
+    int64_t idx_top_k = 2048;
+    int64_t n_rot = 64;
+    float rope_freq_base = 1e7f;
+    float norm_eps = 1e-6f;
 
     // gated residual, on every layer
     int64_t hc = 4;
@@ -50,9 +62,13 @@ struct ModelGeometry {
 
     // MoE, on every layer
     int64_t n_expert = 512;
+    int64_t experts_per_token = 10;
     int64_t n_ff = 640;
 
     int64_t hc_dim() const { return hc * n_embd; }
+    maya::kernels::QsaShapes qsa_shapes() const {
+        return {n_head, n_head_kv, head_dim, n_rot, idx_q_heads, idx_key_dim, idx_block, idx_top_k, idx_block};
+    }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
@@ -93,5 +109,10 @@ bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer
 /// `check_layer` over every layer, plus the cross-layer properties: exactly 12 QSA layers at the right
 /// indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err);
+
+enum class ProjectionPath { Scalar, NativeOrBatched };
+
+// Check the projection roles after attaching the overlay. Only scalar decode can read canonical S-form.
+bool check_projection_backing(const WeightTable& table, const ModelGeometry& g, ProjectionPath path, std::string& err);
 
 }  // namespace maya::core

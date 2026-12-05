@@ -270,9 +270,8 @@ int main(int argc, char** argv) {
             cudaStreamSynchronize(s);
             if (ran) cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
             else got_g.assign(got_g.size(), NAN);
-            if (f.mixed() && f.n_embd % 256 == 0) {
-                // (c2) the prompt path's FP16 dequant of a mixed layer (rows interleaved gate, up, gate, ...)
-                // against ggml's to_float of each type
+            if ((f.mixed() || f.gu_type == 8) && f.n_embd % 256 == 0) {
+                // The prompt path's interleaved gate/up FP16 rows against ggml's to_float.
                 uint16_t* d16 = nullptr;
                 cudaMalloc((void**) &d16, (size_t) 2 * FF * H * 2);
                 maya::kernels::iq_dequant_gu_f16_mixed(f.gu_type, f.u_type, dblob, (const uint8_t*) dblob + f.up_off,
@@ -289,7 +288,7 @@ int main(int argc, char** argv) {
                     }
                 for (size_t i = 0; i < h16.size(); ++i) got16[i] = ggml_fp16_to_fp32((ggml_fp16_t) h16[i]);
                 const double rd = rel(got16, want16);
-                std::printf("          mixed FP16 dequant vs ggml to_float: rel %.2e\n", rd);
+                std::printf("          gate/up FP16 dequant vs ggml to_float: rel %.2e\n", rd);
                 if (!(rd < 1e-3)) ++failures;
             }
             cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);

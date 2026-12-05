@@ -70,14 +70,35 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t == 0) y[blockIdx.x] = acc;
 }
 
-// the same kernel for up to 8 activation rows - the weight row is read ONCE and every
+struct SharedGateRow {
+    const uint16_t* weights;
+    float* output;
+    int64_t stride;
+};
+
+// The same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT>
+// The empty pack preserves the original launch parameters for projections without a shared gate.
+template <int BLOCK_SIZE, int NT, typename... GateArgs>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok) {
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok, GateArgs... gate_args) {
     const int t = threadIdx.x;
-    const uint16_t* row = w + (size_t) blockIdx.x * n_in;
+    unsigned column = blockIdx.x;
+    const uint16_t* row = w + (size_t) column * n_in;
+    float* output = y;
+    // Extra block inspired by Strata (MIT):
+    // https://github.com/Niko1221/Strata/blob/067c61cde981cb20703cad2961608107b644a8a5/engine/src/core/verify.cpp#L3053-L3060
+    // Select only the row and its destination; both projections take Maya's identical reduction below.
+    if constexpr (sizeof...(gate_args) != 0) {
+        if (blockIdx.x == gridDim.x - 1) {
+            const SharedGateRow gate{gate_args...};
+            row = gate.weights;
+            output = gate.output;
+            ldy = gate.stride;
+            column = 0;
+        }
+    }
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     __shared__ float partials[NT][32];
     if constexpr (BLOCK_SIZE > 32) {
@@ -115,7 +136,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     if (t == 0)
 #pragma unroll
         for (int k = 0; k < NT; ++k)
-            if (k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
+            if (k < n_tok) output[(size_t) k * ldy + column] = acc[k];
 }
 
 int mmvf_block_size(int64_t n_in) {
@@ -131,18 +152,17 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
-}  // namespace
-
-void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+template <typename... GateArgs>
+void launch_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                       int64_t n_out, int n_tok, void* stream, GateArgs... gate_args) {
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned blocks = (unsigned) n_out + (sizeof...(gate_args) != 0);
 #define MAYA_MMVF_M(N) case N: \
-    if (n_tok <= 4) bf16_f32_mmvf_multi_kernel<N, 4><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); \
-    else bf16_f32_mmvf_multi_kernel<N, 8><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); break
+    if (n_tok <= 4) bf16_f32_mmvf_multi_kernel<N, 4><<<blocks, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, gate_args...); \
+    else bf16_f32_mmvf_multi_kernel<N, 8><<<blocks, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, gate_args...); break
     switch (mmvf_block_size(n_in)) {
         MAYA_MMVF_M(32); MAYA_MMVF_M(64); MAYA_MMVF_M(96); MAYA_MMVF_M(128);
         MAYA_MMVF_M(160); MAYA_MMVF_M(192); MAYA_MMVF_M(224); MAYA_MMVF_M(256);
@@ -151,6 +171,26 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+}
+
+}  // namespace
+
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    launch_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream);
+}
+
+void bf16_router_256_shared_gate(const float* x, int64_t ldx, const uint16_t* router, float* logits, int64_t ld_logits,
+                                 const uint16_t* gate, float* raw_gate, int64_t ld_gate, int64_t hidden,
+                                 int n_tok, void* stream) {
+    constexpr int experts = 256;
+    if (n_tok < 2 || hidden > std::numeric_limits<int>::max() || ldx < hidden || ld_logits < experts || ld_gate < 1)
+        throw std::invalid_argument("bf16_router_256_shared_gate: invalid batched dimensions or strides");
+    if (!gate || !raw_gate || (reinterpret_cast<uintptr_t>(gate) & 3u) || (reinterpret_cast<uintptr_t>(raw_gate) & 3u) ||
+        (reinterpret_cast<uintptr_t>(router) & 3u) || (reinterpret_cast<uintptr_t>(logits) & 3u))
+        throw std::invalid_argument("bf16_router_256_shared_gate: weights and outputs must be nonnull and 4-byte aligned");
+    launch_mmvf_multi(x, ldx, router, logits, ld_logits, hidden, experts, n_tok, stream, gate, raw_gate, ld_gate);
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,

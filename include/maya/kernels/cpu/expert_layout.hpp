@@ -18,13 +18,14 @@ namespace maya::kernels::cpu {
 struct ExpertLayout {
     bool native = false;
     int64_t n_layers = 0, n_expert = NE;
+    int64_t n_embd = H, n_ff = FF;
     std::vector<NativeFmt> fmt;           ///< per layer (native packs)
-    std::vector<uint64_t> offset, bytes;  ///< per layer: where its 512 blobs start, bytes per blob
+    std::vector<uint64_t> offset, bytes;  ///< per layer: where its expert blobs start, bytes per blob
     /// Plan v0.3 P6: per layer, the absolute offsets of the gate / up / down tensors in the model's shard 1, so
     /// the arena can be filled from the GGUF itself when the pack has no experts.bin (3 x n_layers, 0 = unknown).
     std::vector<uint64_t> gguf_off;
-    /// Per layer, the GGUF file (a name beside the --native shard) that holds its experts when the model's
-    /// shards split the layers (Swift's GGUFs: layers 13-47 in shard 2).  Empty = the --native shard itself.
+    /// File names beside --native, indexed like gguf_off: gate, up and down may be in different shards.
+    /// An empty vector or file name means the --native shard itself.
     std::vector<std::string> gguf_file;
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
@@ -64,6 +65,7 @@ void act_quant_any(const float* x, int n, ActQ& a);
 /// The process-wide layout (canonical Q2_0 until `expert_layout_load` finds a native pack).
 const ExpertLayout& expert_layout();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t n_embd = H, int64_t n_ff = FF);
 
 }  // namespace maya::kernels::cpu

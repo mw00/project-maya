@@ -5,9 +5,7 @@
 //   * `ngram_rows` - the HOST hash.  Sixteen row indices per token from the last three token ids, computed
 //     with 64-bit multiply/xor and no tensor op at all.  `qwen4exp.cpp` L1092-1124, where the source says
 //     outright that it is host-side because "ggml has no int64 and no xor".
-//   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL and is NOT IN THE PACK: it is
-//     51.2e9 elements (28.8 GB) in the ORIGINAL second GGUF shard, and it is the only tensor this engine
-//     reads from the GGUF rather than from the canonical pack.
+//   * `PleTable` - the row gather. `per_layer_token_embd.weight` stays in the GGUF in Q8_0 or IQ4_NL.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
 // properties has a rival reading that produces a valid index in range:
@@ -27,7 +25,7 @@
 
 namespace maya::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
+// The original Qwen3.8 pack geometry (docs/gguf-metadata.txt). The live table and projections supply their widths.
 inline constexpr int NG_N_EMBD = 2560;          // n_embd
 inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
@@ -61,8 +59,12 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;
+    int64_t layer = 1;
 };
 PleConsts ple_artifact_consts();
+bool ple_load_consts(const std::string& path, int head_dim, uint64_t rows, PleConsts& out, std::string& err,
+                     bool pack_with_table_only = false);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -94,7 +96,7 @@ int iq4nl_code(int code);
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void iq4nl_dequant_row(const uint8_t* row, float* out160);
+void iq4nl_dequant_row(const uint8_t* row, float* out, int width = PLE_HEAD_DIM);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
@@ -127,8 +129,8 @@ public:
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
     bool issue(const uint32_t* rows16);
-    bool collect(float* out2560, std::string& err);
-    /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+    bool collect(float* out, std::string& err);
+    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (embedding_width() floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
@@ -136,23 +138,20 @@ public:
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
 
-    /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
-    /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it
-    /// is 192 bytes.  Reading at 0 would silently decode the header plus 192 bytes of shifted rows - still
-    /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
-    /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
+    /// Open the shard containing the table. The tensor's offset is relative to the GGUF data section.
     bool open(const std::string& gguf_path, std::string& err);
     void close();
     bool is_open() const;
     uint64_t rows() const;
+    int head_dim() const;
+    int embedding_width() const { return PLE_N_HEADS * head_dim(); }
+    uint32_t type() const;
 
-    /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
-    /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain
-    /// n_embd-wide vector for the block that consumes it.
-    void gather(const uint32_t* rows16, float* out2560) const;
+    /// Gather a token's heads consecutively into embedding_width() floats.
+    void gather(const uint32_t* rows16, float* out) const;
 
-    /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
-    void read_row(uint32_t row, float* out160) const;
+    /// One row -> head_dim() floats.
+    void read_row(uint32_t row, float* out) const;
 
     /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
     uint64_t bytes_read() const;

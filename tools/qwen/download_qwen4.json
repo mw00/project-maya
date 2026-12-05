@@ -1,0 +1,35 @@
+{
+  "name": "Qwen4-35B-A3B",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "license": "Apache 2.0 (tools/qwen/LICENSE.qwen4)",
+  "about": "8 of 256 experts per token; embedded MTP in shard 1",
+  "quants": {
+    "UD-Q4_K_XL": {
+      "memory_gb": 25,
+      "files": {
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"],
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"]
+      }
+    },
+    "UD-Q6_K_XL": {
+      "memory_gb": 31,
+      "files": {
+        "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"],
+        "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"]
+      }
+    },
+    "UD-Q8_K_XL": {
+      "memory_gb": 41,
+      "files": {
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"],
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"]
+      }
+    }
+  },
+  "vision": {
+    "files": {
+      "mmproj-F16.gguf": [899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"]
+    }
+  }
+}

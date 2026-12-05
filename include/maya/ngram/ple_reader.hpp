@@ -53,16 +53,16 @@ public:
     PleReader& operator=(const PleReader&) = delete;
 
     /// `table_offset` is the byte offset of row 0 in the file and `n_rows` the row count; both come from a
-    /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
+    /// validated GGUF parse. `row_bytes` defaults to the original Qwen3.8 IQ4_NL row for legacy callers.
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
     /// calls. false: the caller's thread does it (A/B arm).
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
     void close();
     bool is_open() const;
 
-    /// Start fetching `n` rows; row i's 90 raw bytes land at `out_raw + 90 * i`. `out_raw` must stay valid
-    /// until `collect` returns. Out-of-range rows produce 90 zero bytes (the mmap path's behaviour).
+    /// Fetch `n` rows at the configured byte stride. `out_raw` must stay valid until `collect` returns.
+    /// Out-of-range rows produce zero bytes (the mmap path's behaviour).
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
