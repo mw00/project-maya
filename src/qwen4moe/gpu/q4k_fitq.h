@@ -21,6 +21,10 @@
 
 #include "q4k_gemv.h"
 
+#if defined(Q4_GPU_CUDA) && defined(__CUDACC__)
+#    include <mma.h>  // nvcuda::wmma for the prompt GEMM's tensor-core body (sm_70 and later)
+#endif
+
 constexpr int q4k_fitq_in_nt  = 256;
 constexpr int q4k_fitq_mm_nt  = 256;
 constexpr int q4k_fitq_out_nt = 128;
@@ -318,5 +322,226 @@ Q4_DEV void q4k_fitq_out(const q4_item & it, unsigned char * lds, const q4a_fitq
         }
     }
     q4_sync(it);
+    q4k_fitq_finish(it, ar, ys, ob, packed);
+}
+
+// ================================================================================================================
+// The prompt GEMM (T > 8 columns): xh's column sums and scales, the product on the matrix units, the finish.
+//
+//   q4k_fitq_colstat<NT = 256>   grid (T): cstat[t] = sum_k xh[t][k], cstat[T + t] = 2^-e, the power of two that
+//                                brings the column's largest |value| to 2^14 or below (its F16 staging cannot overflow)
+//   q4k_fitq_gemm<NT = 256, CODE>  grid (view rows / 64, ceil(T / 64)): raw[t][view row] = sum_k (q - centre) xh[t][k]
+//                                over 64 stored rows and 64 columns: the q bytes (exact in F16) and the scaled columns
+//                                staged in F16, the 16 x 16 x 16 products in FP32 (WMMA on sm_70 and later, else an FP32
+//                                body), the centre taken off once a column: sum q x - centre * sum x
+//   q4k_fitq_gemm_out<NT = 128>  grid (view rows / 128, ceil(T / 8)): the finish of 8 columns of raw (q4k_fitq_finish)
+constexpr int q4k_fitq_gemm_rk     = 64;                        // values of K a round: 4 tiles
+constexpr int q4k_fitq_gemm_stride = q4k_fitq_gemm_rk + 8;      // the staged rows' stride (halves)
+
+struct q4a_fitq_gemm {
+    q4a_fitq_mm m;                 // the record, the epilogue (m.mm), rows_map; m.xh = [T][K]
+    const float * cstat = nullptr; // [2][T]: column sums, then the columns' scales
+    float *       raw   = nullptr; // [T][view rows]
+};
+
+template <int NT>
+Q4_DEV void q4k_fitq_colstat(const q4_item & it, unsigned char * lds, const float * xh, int K, int T, float * cstat) {
+    float *   red = reinterpret_cast<float *>(lds);  // [2][NT]
+    const int tid = it.tid();
+    const int t   = it.bx();
+    float     s = 0.0f, m = 0.0f;
+    for (int k = tid; k < K; k += NT) {
+        const float v = xh[(int64_t) t * K + k];
+        s += v;
+        m = fmaxf(m, fabsf(v));
+    }
+    red[tid]      = s;
+    red[NT + tid] = m;
+    q4_sync(it);
+    for (int h = NT / 2; h > 0; h >>= 1) {
+        if (tid < h) {
+            red[tid] += red[tid + h];
+            red[NT + tid] = fmaxf(red[NT + tid], red[NT + tid + h]);
+        }
+        q4_sync(it);
+    }
+    if (tid == 0) {
+        float sc = 1.0f;
+        float mx = red[NT];
+        while (mx > 16384.0f) {
+            mx *= 0.5f;
+            sc *= 0.5f;
+        }
+        cstat[t]     = red[0];
+        cstat[T + t] = sc;
+    }
+}
+
+template <int NT, int CODE>
+Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fitq_gemm & g) {
+    const q4a_fitq_mm & ar = g.m;
+    const int           T  = ar.mm.T;
+    const int           K  = ar.K;
+    const int           kt = K / 16;
+    const int           tid = it.tid();
+    const int           v0  = it.bx() * 64;                        // the tile's first view row
+    const int           sr0 = q4k_fitq_sblock(ar, v0 / 128) * 128 + v0 % 128;  // its first stored row
+    const int           c0  = it.by() * 64;                        // its first column
+    unsigned char *     p   = lds;
+    auto take = [&](size_t bytes) {
+        uintptr_t a = ((uintptr_t) p + 31u) & ~(uintptr_t) 31u;
+        p           = reinterpret_cast<unsigned char *>(a) + ((bytes + 31u) & ~(size_t) 31u);
+        return reinterpret_cast<unsigned char *>(a);
+    };
+    uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 rows of q
+    uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 scaled columns
+    float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));                      // the tile's sums
+    constexpr int CI = CODE < 0 ? 0 : CODE;
+    // this thread's staging: row (tid % 16) of FITQ tile (tid / 16) of the round's 4 x 4, and column tid / 4 of x
+    const int tile = tid / 16, trow = tid % 16, tr = tile / 4, tc = tile % 4;
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm   = nvcuda::wmma;
+    const int wrp  = q4_warp_id(it);
+    const int rt   = (wrp & 3) * 16;  // the warp's rows of the tile
+    const int ct   = (wrp >> 2) * 32; // its two 16-column tiles
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
+    wm::fill_fragment(acc[0], 0.0f);
+    wm::fill_fragment(acc[1], 0.0f);
+#else
+    float accs[16];  // the FP32 body: this thread's 16 sums (row tid / 4, columns (tid % 4) * 16 ..)
+    for (int j = 0; j < 16; ++j) {
+        accs[j] = 0.0f;
+    }
+#endif
+    for (int k0 = 0; k0 < K; k0 += q4k_fitq_gemm_rk) {
+        const int nk = K - k0 < q4k_fitq_gemm_rk ? K - k0 : q4k_fitq_gemm_rk;  // a multiple of 16
+        // the weights: q of one row of one tile (16 values), exact in F16; tiles past K are zeroed
+        {
+            uint16_t * dst = ws + (size_t) (tr * 16 + trow) * q4k_fitq_gemm_stride + tc * 16;
+            const int  kb  = k0 / 16 + tc;
+            if (tc * 16 < nk) {
+                const int srow = sr0 + tr * 16 + trow;
+                if (CODE < 0) {
+                    const uint8_t * u = ar.span + ar.off_payload + (uint64_t) srow * (uint64_t) K + (uint64_t) kb * 16;
+                    Q4_UNROLL
+                    for (int c = 0; c < 16; ++c) {
+                        dst[c] = q4_f32_to_f16((float) u[c]);
+                    }
+                } else {
+                    using C            = q4k_fitq_code<CI>;
+                    const uint32_t * w = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload) +
+                                         ((uint64_t) (srow >> 4) * (uint64_t) kt + (uint64_t) kb) * C::W;
+                    Q4_UNROLL
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t r = q4k_fitq_step<CI>(w, 4 * trow + k);
+                        Q4_UNROLL
+                        for (int b = 0; b < 4; ++b) {
+                            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u));
+                        }
+                    }
+                }
+            } else {
+                for (int c = 0; c < 16; ++c) {
+                    dst[c] = 0;
+                }
+            }
+        }
+        // the activations: column tid / 4, values tid % 4, + 4, .. of the round, scaled
+        {
+            const int   c   = tid / 4;
+            const int   t   = c0 + c;
+            uint16_t *  dst = xs + (size_t) c * q4k_fitq_gemm_stride;
+            const float sc  = t < T ? g.cstat[T + t] : 0.0f;
+            for (int k = tid % 4; k < q4k_fitq_gemm_rk; k += 4) {
+                dst[k] = q4_f32_to_f16(t < T && k < nk ? ar.xh[(int64_t) t * K + k0 + k] * sc : 0.0f);
+            }
+        }
+        q4_sync(it);
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        for (int k = 0; k < q4k_fitq_gemm_rk; k += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> af;
+            wm::load_matrix_sync(af, reinterpret_cast<const __half *>(ws + (size_t) rt * q4k_fitq_gemm_stride + k),
+                                 q4k_fitq_gemm_stride);
+            Q4_UNROLL
+            for (int j = 0; j < 2; ++j) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
+                wm::load_matrix_sync(bf,
+                                     reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
+                                     q4k_fitq_gemm_stride);
+                wm::mma_sync(acc[j], af, bf, acc[j]);
+            }
+        }
+#else
+        {
+            const int r = tid / 4, cq = (tid % 4) * 16;
+            for (int j = 0; j < 16; ++j) {
+                float s = accs[j];
+                for (int k = 0; k < q4k_fitq_gemm_rk; ++k) {
+                    s = fmaf(q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]),
+                             q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                }
+                accs[j] = s;
+            }
+        }
+#endif
+        q4_sync(it);  // the next round overwrites the staging
+    }
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    Q4_UNROLL
+    for (int j = 0; j < 2; ++j) {
+        wm::store_matrix_sync(cb + (size_t) rt * 64 + ct + 16 * j, acc[j], 64, wm::mem_row_major);
+    }
+#else
+    {
+        const int r = tid / 4, cq = (tid % 4) * 16;
+        for (int j = 0; j < 16; ++j) {
+            cb[r * 64 + cq + j] = accs[j];
+        }
+    }
+#endif
+    q4_sync(it);
+    // raw = sum q x - centre * sum x: the columns' scales undone, the centre taken off
+    const float cf = CODE < 0 ? 128.0f : (float) q4k_fitq_code<CI>::c256 / 256.0f;
+    for (int i = tid; i < 64 * 64; i += NT) {
+        const int r = i / 64, c = i % 64, t = c0 + c;
+        if (t < T) {
+            const float v = cb[i] / g.cstat[T + t] - cf * g.cstat[t];
+            g.raw[(int64_t) t * ar.mm.w.n_out + v0 + r] = v;
+        }
+    }
+}
+
+constexpr size_t q4k_fitq_gemm_lds_bytes() {
+    return 32u * 4u + (size_t) 64 * q4k_fitq_gemm_stride * 2 * 2 + (size_t) 64 * 64 * 4;
+}
+
+// the finish of 8 columns of the GEMM's raw sums: grid (view rows / 128, ceil(T / 8))
+template <int NT>
+Q4_DEV void q4k_fitq_gemm_out(const q4_item & it, unsigned char * lds, const q4a_fitq_gemm & g, bool packed) {
+    float *   ys  = reinterpret_cast<float *>(lds);  // [8][128]
+    const int tid = it.tid();
+    const int ob  = it.bx();
+    const int t0  = it.by() * q4k_fitq_tmax;
+    const int T   = g.m.mm.T;
+    const int tn  = T - t0 < q4k_fitq_tmax ? T - t0 : q4k_fitq_tmax;
+    if (tid < 128) {
+        for (int t = 0; t < tn; ++t) {
+            ys[t * 128 + tid] = g.raw[(int64_t) (t0 + t) * g.m.mm.w.n_out + ob * 128 + tid];
+        }
+    }
+    q4_sync(it);
+    q4a_fitq_mm ar = g.m;  // the epilogue of these 8 columns: their gather / scatter and outputs
+    ar.mm.T        = tn;
+    if (ar.mm.cols != nullptr) {
+        ar.mm.cols = ar.mm.cols + t0;
+    } else {
+        ar.mm.y = ar.mm.y + (int64_t) t0 * ar.mm.ldy;
+        if (ar.mm.y2 != nullptr) {
+            ar.mm.y2 = ar.mm.y2 + (int64_t) t0 * ar.mm.ldy2;
+        }
+    }
+    if (ar.mm.col_scale != nullptr) {
+        ar.mm.col_scale = ar.mm.col_scale + t0;
+    }
     q4k_fitq_finish(it, ar, ys, ob, packed);
 }

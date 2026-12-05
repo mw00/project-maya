@@ -16,6 +16,7 @@
 #include "q4a_selftest.h"
 #include "q4g_ctx.h"
 #include "q4k_decode.h"
+#include "q4k_gemm.h"
 #include "q4k_elem.h"
 #include "q4k_gdn.h"
 #include "q4k_gemv.h"
@@ -34,6 +35,7 @@ void q4g_gdn_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 // FITQ (gpu/q4g_fitq.cu)
 int  q4g_fitq_slices(const q4a_mm & a, int n_cu);
+void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t * part_floats);
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
 void q4g_fitq_check();
 
@@ -520,9 +522,22 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         if (q4::is_fitq_type(a.w.type)) {  // gpu/q4g_fitq.cu: its own input transform, product and output transform
             const int ks = q4g_fitq_slices(a, n_cu(l.dev));
-            float *   xh = grow(fq_x_, fq_xn_, l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in);
-            float *   pt = ks > 1 ? grow(fq_p_, fq_pn_, l.dev, (uint64_t) ks * 8 * (uint64_t) a.w.n_out) : nullptr;
+            uint64_t  nx = 0, np = 0;
+            q4g_fitq_scratch(a, ks, &nx, &np);
+            float *   xh = grow(fq_x_, fq_xn_, l.dev, nx);
+            float *   pt = np > 0 ? grow(fq_p_, fq_pn_, l.dev, np) : nullptr;
             q4g_fitq_mm(s, a, ks, xh, pt);
+            return;
+        }
+        if (a.T > 8 && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
+            // a prompt's columns through the GEMM (design 4.3): the canonical tiles are the GEMV's bits, column for
+            // column, each weight tile decoded once for 64 columns instead of once per 8; the matrix units with
+            // MAYA_Q4_GPU_FAST (repeatable off), as the GEMV's fast path
+            if (fast_ && q4g_gemm_mma_supported()) {
+                q4g_gemm_mma(s, a);
+            } else {
+                q4g_gemm(s, a);
+            }
             return;
         }
         const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
