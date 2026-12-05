@@ -27,7 +27,9 @@ test_setup_qwen4moe.py):
     the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again;
   - needmorevramog's EXL3 quant of the same model (EXL3_QUANTS, the manifest's "exl3"): offered beside the GGUFs
     (choices), never suggested; its folder read in place (--model <folder>) with its own n-gram table and MTP block,
-    pictures from the GGUFs' projector; its fit from the manifest's byte figures (exl3_facts).
+    pictures from the GGUFs' projector; its fit from the manifest's byte figures (exl3_facts);
+  - needmorevramog's FITQ quant likewise (FITQ_QUANTS, the manifest's "fitq"): one .fitq file in its folder that holds
+    the n-gram table and the MTP block too (fitq_facts: its "table_bytes" are the engram part of the file).
 
 A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
 so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
@@ -132,6 +134,12 @@ EXL3_QUANTS = ("EXL3-4.0bpw",)
 EXL3_READS = ("config.json", "tokenizer.json", "tokenizer_config.json")   # (the engine's, beside every *.safetensors)
 EXL3_TABLE = "ngram_embedding.safetensors"
 EXL3_MODEL_TYPE = "qwen4_moe"             # (config.json's model_type: Qwen4-35B-A3B; 40 layers, 256 experts)
+# needmorevramog's FITQ quant (Morrowmake's FITQ format; the manifest's "fitq" pins its repo, commit and files): read in
+# place by maya-qwen4moe --model <its folder>, a folder with one *.fitq file - its n-gram table and its MTP block are in
+# that file, so no --ple and no MTP file. Offered beside the GGUFs and the EXL3 quant (choices), never suggested.
+FITQ_QUANTS = ("FITQ-4.0bpw",)
+FITQ_READS = ("config.json", "tokenizer.json", "tokenizer_config.json")   # (the engine's, beside the .fitq file)
+FITQ_FILE = "model.fitq"
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
@@ -209,17 +217,27 @@ def key_of(text) -> str | None:
         if low.startswith(prefix):
             low = low[len(prefix):]
             break
-    return low if low in {n.lower() for n in QUANT_NAMES + EXL3_QUANTS} else None
+    return low if low in {n.lower() for n in QUANT_NAMES + EXL3_QUANTS + FITQ_QUANTS} else None
 
 
 def name_of(key) -> str | None:
-    """The quant's name ("UD-Q4_K_XL", "EXL3-4.0bpw") for its key, or None."""
-    return next((n for n in QUANT_NAMES + EXL3_QUANTS if n.lower() == str(key or "").lower()), None)
+    """The quant's name ("UD-Q4_K_XL", "EXL3-4.0bpw", "FITQ-4.0bpw") for its key, or None."""
+    return next((n for n in QUANT_NAMES + EXL3_QUANTS + FITQ_QUANTS if n.lower() == str(key or "").lower()), None)
 
 
 def is_exl3(key) -> bool:
     """Whether a quant (its key or name) is an EXL3 one (EXL3_QUANTS) rather than one of unsloth's GGUFs."""
     return name_of(key) in EXL3_QUANTS
+
+
+def is_fitq(key) -> bool:
+    """Whether a quant (its key or name) is a FITQ one (FITQ_QUANTS)."""
+    return name_of(key) in FITQ_QUANTS
+
+
+def is_folder_quant(key) -> bool:
+    """Whether a quant is read from a folder of its own (EXL3, FITQ) rather than from GGUF files."""
+    return is_exl3(key) or is_fitq(key)
 
 
 MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
@@ -266,7 +284,7 @@ def shown(key=None, gb: float | None = None) -> str:
 def ids() -> list:
     """Every offered quant's setup id, unsloth's GGUFs the smallest first (NOT_OFFERED: none of those), then the EXL3
     ones."""
-    return [setup_id(n.lower()) for n in OFFERED + EXL3_QUANTS]
+    return [setup_id(n.lower()) for n in OFFERED + EXL3_QUANTS + FITQ_QUANTS]
 
 
 def defaults(inst: dict) -> tuple:
@@ -390,6 +408,9 @@ def main_gb(man: dict, name: str) -> float | None:
     if name in EXL3_QUANTS:
         pins = exl3_pins(man, name)
         return sum(pins[p].size for p in exl3_entry(man, name)["main"]) / 1e9 if exl3_files(man, name) else None
+    if name in FITQ_QUANTS:  # (the .fitq file less its n-gram table)
+        pins = fitq_pins(man, name)
+        return (pins[FITQ_FILE].size - fitq_table_bytes(man, name)) / 1e9 if fitq_files(man, name) else None
     pins = pinned(man)
     parts = quant_parts(pins, name)
     return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else \
@@ -401,6 +422,9 @@ def download_gb(man: dict, name: str) -> float | None:
     if name in EXL3_QUANTS:
         pins = exl3_pins(man, name)
         return sum(pins[p].size for p in exl3_files(man, name)) / 1e9 or None
+    if name in FITQ_QUANTS:
+        pins = fitq_pins(man, name)
+        return sum(pins[p].size for p in fitq_files(man, name)) / 1e9 or None
     pins = pinned(man)
     parts = quant_parts(pins, name)
     return sum(pins[p].size for p in parts) / 1e9 if parts else None
@@ -411,6 +435,8 @@ def table_gb(man: dict, name: str) -> float | None:
     what stays in RAM."""
     if name in EXL3_QUANTS:
         return exl3_pins(man, name)[EXL3_TABLE].size / 1e9 if exl3_files(man, name) else None
+    if name in FITQ_QUANTS:  # (inside the .fitq file: the manifest gives its bytes)
+        return fitq_table_bytes(man, name) / 1e9 if fitq_files(man, name) else None
     pins = pinned(man)
     parts = quant_parts(pins, name)
     return pins[parts[-1]].size / 1e9 if len(parts) > 1 else None
@@ -456,19 +482,21 @@ def exl3_listed(man: dict) -> list:
 
 def choices(man: dict) -> list:
     """What the setup's picker and the Models page offer: unsloth's GGUF quants the manifest pins (listed, the
-    smallest first), then the EXL3 ones (exl3_listed).  suggested() picks among the GGUFs alone."""
-    return listed(man) + exl3_listed(man)
+    smallest first), then the EXL3 ones (exl3_listed) and the FITQ ones (fitq_listed).  suggested() picks among the
+    GGUFs alone."""
+    return listed(man) + exl3_listed(man) + fitq_listed(man)
 
 
 def maker(man: dict, key) -> str:
-    """Who made a quant's files, by its repo's owner: "unsloth" for the GGUFs, the EXL3 repo's owner for an EXL3."""
-    repo = exl3_entry(man, name_of(key)).get("repo") if is_exl3(key) else (man.get("repo") or REPO)
+    """Who made a quant's files, by its repo's owner: "unsloth" for the GGUFs, the EXL3 / FITQ repo's owner."""
+    repo = exl3_entry(man, name_of(key)).get("repo") if is_exl3(key) else \
+        fitq_entry(man, name_of(key)).get("repo") if is_fitq(key) else (man.get("repo") or REPO)
     return str(repo or REPO).split("/")[0]
 
 
 def made_by(man: dict, key) -> str:
-    """The quant's kind and maker in words: "unsloth's GGUF quant", "needmorevramog's EXL3 quant"."""
-    return f"{maker(man, key)}'s {'EXL3' if is_exl3(key) else 'GGUF'} quant"
+    """The quant's kind and maker in words: "unsloth's GGUF quant", "needmorevramog's EXL3 quant", "...'s FITQ quant"."""
+    return f"{maker(man, key)}'s {'EXL3' if is_exl3(key) else 'FITQ' if is_fitq(key) else 'GGUF'} quant"
 
 
 def exl3_facts(man: dict, name: str) -> dict | None:
@@ -506,6 +534,7 @@ def fit_table(man: dict | None = None, table: dict | None = None) -> dict:
     man = load_manifest() if man is None else man
     t = table if table is not None else QF.load_table()
     extra = {n: f for n in exl3_listed(man) if (f := exl3_facts(man, n)) is not None}
+    extra.update({n: f for n in fitq_listed(man) if (f := fitq_facts(man, n)) is not None})
     return {**t, "quants": {**t["quants"], **extra}} if extra else t
 
 
@@ -591,6 +620,165 @@ def exl3_trained_context(folder) -> int | None:
     return int(n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
 
 
+# ---------------------------------------------------------------------------------------------------- FITQ quants
+def fitq_entry(man: dict, name: str) -> dict:
+    """The manifest's record of a FITQ quant ("fitq" / "quants" / name), {} when it has none."""
+    sec = man.get("fitq") if isinstance(man.get("fitq"), dict) else {}
+    quants = sec.get("quants") if isinstance(sec.get("quants"), dict) else {}
+    e = quants.get(name)
+    return e if isinstance(e, dict) else {}
+
+
+def fitq_pins(man: dict, name: str) -> dict:
+    """{path in its repo: Pin} for a FITQ quant's files, at its repo's commit; {} unless the manifest names the repo
+    and pins it to a commit (40 hex digits)."""
+    e = fitq_entry(man, name)
+    repo, rev = str(e.get("repo") or ""), str(e.get("revision") or "")
+    if not repo or not re.fullmatch(r"[0-9a-f]{40}", rev) or not isinstance(e.get("files"), dict):
+        return {}
+    pins = {path: _pin(value, repo, rev) for path, value in e["files"].items()}
+    return {path: p for path, p in pins.items() if p is not None}
+
+
+def fitq_table_bytes(man: dict, name: str) -> int:
+    """The bytes of a FITQ quant's n-gram table, inside its .fitq file (the manifest's "table_bytes"; 0: not given)."""
+    try:
+        return max(0, int(fitq_entry(man, name).get("table_bytes") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def fitq_files(man: dict, name: str) -> list:
+    """The files of a FITQ quant the setup downloads, by their path in its repo: every pinned one but those the
+    manifest leaves out ("not_downloaded"); [] when it does not pin all the engine reads (FITQ_READS, the .fitq file)."""
+    e, pins = fitq_entry(man, name), fitq_pins(man, name)
+    skip = set(e.get("not_downloaded") or ())
+    if e.get("main") != [FITQ_FILE] or any(n not in pins or n in skip for n in (*FITQ_READS, FITQ_FILE)):
+        return []
+    return [p for p in pins if p not in skip]
+
+
+def fitq_listed(man: dict) -> list:
+    """The FITQ quants whose files the manifest pins (FITQ_QUANTS' order)."""
+    return [n for n in FITQ_QUANTS if fitq_files(man, n)]
+
+
+def fitq_facts(man: dict, name: str) -> dict | None:
+    """A FITQ quant as the fit planner's table holds a quant (exl3_facts' form) from the manifest's figures: the .fitq
+    file's parts by role and by trunk layer; its n-gram table (inside the file) as the engram, kept on the host. None
+    when the figures are missing or do not add up to the file."""
+    e, pins, files = fitq_entry(man, name), fitq_pins(man, name), fitq_files(man, name)
+    b, layers, table = e.get("bytes"), e.get("layers"), fitq_table_bytes(man, name)
+    if not files or not isinstance(b, dict) or not isinstance(layers, list) or table <= 0:
+        return None
+    try:
+        layers = [[int(x), int(o)] for x, o in layers]
+        need = ("routed_experts", "trunk_other", "mtp_experts", "mtp_rest", "token_embd", "output", "vision", "headers")
+        v = {k: int(b[k]) for k in need}
+    except (KeyError, TypeError, ValueError):
+        return None
+    size = pins[FITQ_FILE].size
+    if sum(v.values()) + table != size or sum(x for x, _ in layers) != v["routed_experts"] or \
+            sum(o for _, o in layers) != v["trunk_other"]:
+        return None
+    path = f"{e.get('folder') or name}/{FITQ_FILE}"
+    return {"main": [[path, size - table]], "engram": [path, table, "FITQ"], "main_bytes": size - table,
+            "token_embd": [v["token_embd"], "Q8_0"], "output": v["output"] + v["vision"] + v["headers"],
+            "tied": False, "layers": layers, "mtp": [v["mtp_experts"], v["mtp_rest"]], "engram_bytes": table,
+            "types": {}}
+
+
+def fitq_config(folder) -> dict | None:
+    """A folder's config.json when the folder is a FITQ model's - one *.fitq file beside it (the engine's own test,
+    src/qwen4moe/q4_fitq.h is_fitq_model) - else None."""
+    d = Path(folder)
+    try:
+        if len([p for p in d.glob("*.fitq") if p.is_file()]) != 1:
+            return None
+        conf = json.loads((d / "config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return conf if isinstance(conf, dict) else None
+
+
+def fitq_problem(folder) -> str | None:
+    """Why a folder is not Qwen4-35B-A3B in FITQ - no .fitq file, or its config.json says another model - or None."""
+    conf = fitq_config(folder)
+    if conf is None:
+        return f"{Path(folder)}: no FITQ model there (one *.fitq file beside its config.json)"
+    text = conf.get("text_config") if isinstance(conf.get("text_config"), dict) else conf
+    got = (conf.get("model_type"), text.get("num_hidden_layers"), text.get("num_experts"))
+    if got != (EXL3_MODEL_TYPE, 40, 256):
+        return (f"{Path(folder) / 'config.json'}: a FITQ quant of another model (model_type {got[0]!r}, {got[1]} "
+                f"layers, {got[2]} experts), not {MODEL}'s")
+    return None
+
+
+def fitq_file(folder) -> Path | None:
+    """The .fitq file of a FITQ folder, or None."""
+    found = [p for p in Path(folder).glob("*.fitq") if p.is_file()] if Path(folder).is_dir() else []
+    return found[0] if len(found) == 1 else None
+
+
+def fitq_folder(where) -> Path | None:
+    """A Qwen4-35B-A3B FITQ folder in `where`: the folder itself (or the folder of a .fitq file or config.json given),
+    else one of its subfolders one level down (a model folder the setup filled: <folder>/FITQ-4.0bpw), the setup's own
+    folder names first; None: none there."""
+    if not where:
+        return None
+    p = Path(where).expanduser()
+    p = p.parent if p.is_file() and (p.suffix == ".fitq" or p.name == "config.json") else p
+    if not p.is_dir():
+        return None
+    if fitq_problem(p) is None:
+        return p
+    try:
+        subs = sorted((d for d in p.iterdir() if d.is_dir()), key=lambda d: (d.name not in FITQ_QUANTS, d.name))
+    except OSError:
+        return None
+    return next((d for d in subs if fitq_problem(d) is None), None)
+
+
+def fitq_is(folder, man: dict, name: str) -> bool:
+    """Whether a FITQ folder holds this quant's file: its .fitq file is the size the manifest pins."""
+    f, pins = fitq_file(folder), fitq_pins(man, name)
+    return f is not None and FITQ_FILE in pins and f.stat().st_size == pins[FITQ_FILE].size
+
+
+def fitq_home(model_dir, name: str, man: dict | None = None) -> Path:
+    """Where a FITQ quant's files are (or go): the folder given when it is a FITQ folder itself, else its own folder in
+    the model folder (the manifest's "folder": <folder>/FITQ-4.0bpw) - or, where that is not there, a folder a level
+    down that holds this quant's file (fitq_is): files already there are used in place."""
+    d = Path(model_dir)
+    if fitq_config(d) is not None:
+        return d
+    e = fitq_entry(man or {}, name)
+    own = d / str(e.get("folder") or name)
+    if fitq_config(own) is None:
+        found = fitq_folder(d)
+        if found is not None and fitq_is(found, man or {}, name):
+            return found
+    return own
+
+
+def fitq_reads(folder) -> list:
+    """The files maya-qwen4moe reads in a FITQ folder: config.json and the tokenizer's (FITQ_READS) and the .fitq file."""
+    d = Path(folder)
+    f = fitq_file(d)
+    return [d / n for n in FITQ_READS] + ([f] if f is not None else [d / FITQ_FILE])
+
+
+def folder_trained_context(folder) -> int | None:
+    """The context an EXL3 or FITQ folder's model was trained for (config.json: max_position_embeddings, its
+    text_config's first), or None."""
+    conf = exl3_config(folder) or fitq_config(folder)
+    if conf is None:
+        return None
+    text = conf.get("text_config") if isinstance(conf.get("text_config"), dict) else conf
+    n = text.get("max_position_embeddings", conf.get("max_position_embeddings"))
+    return int(n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+
 # ---------------------------------------------------------------------------------------------------- choices
 def kv_of(value, prev=None) -> str:
     """The cache format a setup runs and writes: "q8" (int8 / Q8_0 rows, the default - owner, 4 Dec 2026) or "f16"
@@ -660,7 +848,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
     import qwen4moe_fit as QF
     name = name_of(key) or str(key)
-    plan_table = fit_table(man) if table is None and name in EXL3_QUANTS else table
+    plan_table = fit_table(man) if table is None and name in EXL3_QUANTS + FITQ_QUANTS else table
     if unified:
         budget = apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]),
                                float(ram_total_gb if ram_total_gb is not None else ram_gb))
@@ -914,6 +1102,10 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
         home = exl3_home(model_dir, n, man)
         if exl3_problem(home) is None and exl3_bits(home) == exl3_entry(man, n).get("bits"):
             return n
+    for n in fitq_listed(man):  # (a FITQ folder holding the file this quant pins)
+        home = fitq_home(model_dir, n, man)
+        if fitq_problem(home) is None and fitq_is(home, man, n):
+            return n
     return None
 
 
@@ -934,6 +1126,8 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
         raise Refused(f"{key!r} is not a quant of {MODEL}", "one of: " + ", ".join(ids()))
     if name in EXL3_QUANTS:
         return exl3_plan(man, name, model_dir, table, mtp, vision, backend, engine_flags)
+    if name in FITQ_QUANTS:
+        return fitq_plan(man, name, model_dir, table, mtp, vision, backend, engine_flags)
     pins = pinned(man)
     parts = quant_parts(pins, name)
     if not parts:
@@ -1036,6 +1230,32 @@ def exl3_plan(man: dict, name: str, model_dir, table: str | None = None, mtp: st
             "wants": wants + ([mmproj] if mmproj else [])}
 
 
+def fitq_plan(man: dict, name: str, model_dir, table: str | None = None, mtp: str = "builtin",
+              vision: str = DEFAULT_VISION, backend: str = "cuda", engine_flags=frozenset()) -> dict:
+    """plan() for a FITQ quant, as exl3_plan: its folder (fitq_home) is "first" and --model, every file of its repo the
+    setup downloads is a "part" mirrored into it (the n-gram table and the MTP block are inside its .fitq file: no
+    table or MTP options), the vision file the GGUF quants' own.  The same keys as plan()'s, and "fitq": True."""
+    files = fitq_files(man, name)
+    if not files:
+        raise Refused(f"{MANIFEST.name} pins no files for {shown(name.lower())}",
+                      f"the manifest ({MANIFEST}) is not there yet or lists no {name}")
+    if table and table not in TABLES and table != "own":
+        raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
+    d, pins, notes = Path(model_dir), fitq_pins(man, name), []
+    home = fitq_home(d, name, man)
+    if table and table != "own":
+        notes.append(f"the engram table {table}: {name} reads its own n-gram table (inside {FITQ_FILE}) - the GGUF "
+                     "tables are for the GGUF quants")
+    if mtp == "q8":
+        notes.append(f"the MTP file: {name} drafts with the MTP block in its own file - the Q8_0 MTP file is for the "
+                     "GGUF quants")
+    wants = [Want("part", p, home / p, pins[p]) for p in files]
+    mmproj = vision_want(pinned(man), d, vision, backend, engine_flags, notes)
+    return {"name": name, "key": name.lower(), "first": home, "table": None, "mtp": None, "mmproj": mmproj,
+            "skipped": None, "notes": notes, "bundled": None, "table_type": None, "fitq": True,
+            "wants": wants + ([mmproj] if mmproj else [])}
+
+
 def missing(p: dict) -> list:
     """The plan's files that are not whole on this PC (by size)."""
     return [w for w in p["wants"] if not w.local.is_file() or w.local.stat().st_size != w.pin.size]
@@ -1116,7 +1336,7 @@ def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: b
     """<model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py: tokenizer.json with pre
     "qwen4", vocab.json, merges.txt, the chat template): (its folder, a line to say).  The template: a
     chat_template.jinja beside the model wins, else the GGUF's own, else tools/qwen4/chat_template.jinja.  Written
-    again only when the GGUF, the template or the tokenizer module changed.  An EXL3 folder (first a folder): its
+    again only when the GGUF, the template or the tokenizer module changed.  An EXL3 or FITQ folder (first a folder): its
     tokenizer.json read as the converter reads it (from_hf_dir: the GGUFs' vocabulary, merges and end ids), and the
     template the GGUFs carry (tools/qwen4/chat_template.jinja, the one the server is checked with) unless one is beside
     the model - the folder's own chat_template.jinja is another version of it (it opens <think> itself)."""
@@ -1282,15 +1502,15 @@ def cal_file(cfg: dict) -> Path | None:
 def model_files(cfg: dict) -> list:
     """The files a config's engine opens: part 1 (--model) and its numbered parts beside it (a part the --ple table
     stands in for may be missing), the --ple table, the MTP file, the vision file.  An EXL3 quant: its folder (--model)
-    and the files the engine reads in it (exl3_reads)."""
+    and the files the engine reads in it (exl3_reads); a FITQ quant's likewise (fitq_reads)."""
     args = [str(x) for x in cfg.get("args") or []]
     val = lambda f: Path(args[args.index(f) + 1]) if f in args[:-1] else None  # noqa: E731
     first, out = val("--model"), []
     if first is not None:
         out.append(first)
         m = SPLIT_RX.search(first.name)
-        if first.is_dir():                         # (an EXL3 folder: the files the engine reads in it)
-            out += exl3_reads(first)
+        if first.is_dir():                         # (an EXL3 or FITQ folder: the files the engine reads in it)
+            out += fitq_reads(first) if fitq_config(first) is not None else exl3_reads(first)
         elif m:
             count = int(m.group(2))
             parts = [first.with_name(first.name[:m.start()] + f"-{i:05d}-of-{count:05d}.gguf")

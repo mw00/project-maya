@@ -4,7 +4,7 @@
 Apache-2.0) runs on its own engine, `maya-qwen4moe` (`src/qwen4moe/`), written from scratch for this model:
 llama.cpp's PR #33626 at commit `c1ba741d` is its specification, and [qwen4moe/SPEC.md](qwen4moe/SPEC.md) gives the
 maths in our words. It reads unsloth's GGUF quants in place - the files are not converted and no pack is built -
-and an EXL3 quant of the model the same way ([below](#the-exl3-quant)).
+and an EXL3 quant ([below](#the-exl3-quant)) and a FITQ quant ([below](#the-fitq-quant)) of the model the same way.
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
@@ -97,6 +97,7 @@ neither and the model reads text).
 | **UD-Q8_K_XL** | `qwen4-ud-q8_k_xl` | 40.5 GB | 21.8 GB | 62.3 GB |
 | **BF16** | `qwen4-bf16` | 71.9 GB | 41.0 GB | 112.8 GB |
 | **EXL3-4.0bpw** (needmorevramog's EXL3, [below](#the-exl3-quant)) | `qwen4-exl3-4.0bpw` | 20.3 GB | 10.6 GB | 30.9 GB |
+| **FITQ-4.0bpw** (needmorevramog's FITQ, [below](#the-fitq-quant)) | `qwen4-fitq-4.0bpw` | 19.6 GB | 10.6 GB | 30.2 GB |
 
 The engram table is IQ4_NL up to UD-Q4_K_XL (11.5 GB), Q5_1 in the UD-Q5_K ones (15.4 GB), Q8_0 from UD-Q6_K up
 (21.8 GB) and BF16 in the BF16 quant (41.0 GB). Every file is pinned by size and sha256 in
@@ -127,6 +128,25 @@ it was checked against is in [qwen4moe/EXL3.md](qwen4moe/EXL3.md). Against exlla
 one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 16 tokens/s, faster than
 UD-Q4_K_M on the same card (8.7), whose larger files leave twice as many experts in RAM.
 
+### The FITQ quant
+
+needmorevramog's [FITQ 4.0 bpw quant](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw) (`f95562f7`,
+Apache-2.0) is an option beside the GGUFs and the EXL3 quant: `--model qwen4-fitq-4.0bpw` (or `--qwen4moe-quant
+FITQ-4.0bpw`), or its row on the Models page. FITQ is Morrowmake's format: the routed experts at 4.0 bits a weight
+(each expert its own code, 3 to 6 bits), the attention and linear-attention projections packed, the head and the
+attention output at 8 bits, the router and the shared experts kept exact, all in one file, `model.fitq`. The setup
+mirrors its repo into `<model folder>/FITQ-4.0bpw/` (every file but the model card and the repo's git settings, each
+pinned by size and sha256 in `tools/qwen4/download.json`, under `fitq`), and the config gives the engine that folder:
+`--model <folder>`. Of the file's 30.2 GB, 19.6 GB are what goes to the GPUs; its n-gram table (10.6 GB) and its MTP
+block are in the same file, so the engram-table and MTP-file options do not apply to it. Pictures use the same
+`mmproj-F16.gguf` as the GGUFs; the tokenizer and template are taken as for the EXL3 quant. It runs on NVIDIA and AMD
+(the CUDA and HIP kernels), or the CPU; not on Intel GPUs yet. The setup never suggests it; pick it by name.
+`--model-dir` also takes a copy of that folder you already have.
+
+How the engine reads FITQ and what it was checked against is in [qwen4moe/FITQ.md](qwen4moe/FITQ.md): against the BF16
+model (2,044 WikiText-2 positions) mean KL 0.062 and the same top token 90 %, as good as FITQ's own reference. On two
+RTX 5060 Ti 16 GB (`--gpus 0,1`: every expert in VRAM) it reads a 4K-token prompt in 14 s and writes 28-37 tokens/s.
+
 ## Setting it up
 
 ```sh
@@ -135,6 +155,7 @@ UD-Q4_K_M on the same card (8.7), whose larger files leave twice as many experts
 ./maya.sh --setup --model qwen4 --qwen4moe-quant UD-Q6_K         # a quant by name
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
 ./maya.sh --setup --model qwen4-exl3-4.0bpw                      # the EXL3 4.0 bpw quant, 31 GB to download
+./maya.sh --setup --model qwen4-fitq-4.0bpw                      # the FITQ 4.0 bpw quant, 30 GB to download
 ```
 
 On Windows: `START-MAYA.bat --setup --model ...`, the same way. The setup checks the PC first, and it needs one of

@@ -5025,12 +5025,16 @@ def qwen4_family(where) -> str | None:
     tools/qwen4moe_detect.py (qwen4_own: the folder, then its subfolders one level down); a dense Qwen4 there alone is
     refused with the detector's line.  None for anything else - a Qwen3.8 GGUF (it stays on the `maya` engine), another
     model, no GGUF: the setup goes on as before.  An EXL3 quant of it (Q4S.exl3_folder: the folder, or one a level
-    down) is Qwen4's too."""
+    down) is Qwen4's too, and a FITQ quant of it (Q4S.fitq_folder) likewise."""
     own = qwen4_own(where)
     if own is None:
         exl3 = Q4S.exl3_folder(where)
         if exl3 is not None:
             ok(f"{exl3}: {QWEN4_SHOWN} in EXL3 ({Q4S.exl3_bits(exl3)} bpw)")
+            return QD.FAMILY[QD.QWEN4MOE]
+        fitq = Q4S.fitq_folder(where)
+        if fitq is not None:
+            ok(f"{fitq}: {QWEN4_SHOWN} in FITQ ({Q4S.fitq_file(fitq).name})")
             return QD.FAMILY[QD.QWEN4MOE]
         return None
     ok(own.line())
@@ -5060,7 +5064,7 @@ def qwen4_about() -> str:
              "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
     exl3 = [f", and {Q4S.maker(man, n)}'s {Q.qwen4_exl3_label(n)} quant ({Q4S.download_gb(man, n):.0f} GB)"
-            for n in Q4S.exl3_listed(man)]
+            for n in Q4S.exl3_listed(man) + Q4S.fitq_listed(man)]
     got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
            f"{''.join(exl3)}" if names else f"a GGUF of it you already have (--model-dir; unsloth's "
            f"{len(Q4S.OFFERED)} quants to download come with Maya's download list)")
@@ -13735,9 +13739,10 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         key = Q4S.key_of(given)
         if key is None:
             fail(f"--qwen4moe-quant {given}: not one of {QWEN4_SHOWN}'s quants",
-                 "one of: " + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS))
+                 "one of: " + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS + Q4S.FITQ_QUANTS))
         return key
-    names = Q4S.choices(man)                           # (unsloth's GGUFs, then the EXL3 quant: never suggested)
+    names = Q4S.choices(man)                           # (unsloth's GGUFs, then the EXL3 and FITQ quants: never
+                                                       #  suggested)
     if not Q4S.published(man) or not names:
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
@@ -13754,11 +13759,12 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
                 f"main file {Q4S.main_gb(man, n):.1f} GB, its engram table "
                 f"{Q4S.table_gb(man, n):.1f} GB (in RAM); runs "
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
-                "to download" + (f" ({Q4S.made_by(man, n)})" if Q4S.is_exl3(n) else ""))
+                "to download" + (f" ({Q4S.made_by(man, n)})" if Q4S.is_folder_quant(n) else ""))
     rows = [row(n) for n in names]
-    exl3 = [Q4S.maker(man, n) for n in names if Q4S.is_exl3(n)]
+    folder = [f"{Q4S.maker(man, n)}'s {'EXL3' if Q4S.is_exl3(n) else 'FITQ'} quant" for n in names
+              if Q4S.is_folder_quant(n)]
     pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up" +
-                             (f" - or {exl3[0]}'s EXL3 quant" if exl3 else "") + " (suggested: the largest GGUF "
+                             (f" - or {' or '.join(folder)}" if folder else "") + " (suggested: the largest GGUF "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13817,8 +13823,8 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
         if not sha256_checked(w.local, w.pin.sha256):
             fail(f"{w.local.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model")
-    if p.get("exl3"):                                  # (an EXL3 quant: its folder's config.json says the model)
-        why = Q4S.exl3_problem(p["first"])
+    if p.get("exl3") or p.get("fitq"):                 # (an EXL3 / FITQ quant: its folder's config.json says it)
+        why = Q4S.exl3_problem(p["first"]) if p.get("exl3") else Q4S.fitq_problem(p["first"])
         if why:
             fail(why, f"delete {p['first'] / 'config.json'} and run {ME} --setup --download-model")
     else:
@@ -13994,6 +14000,11 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 fail(f"{exl3}: an EXL3 quant of {QWEN4_SHOWN} at {Q4S.exl3_bits(exl3)} bpw - the setup takes the EXL3 "
                      f"quant its download list pins ({', '.join(Q4S.exl3_listed(man))}) or a GGUF",
                      f"{ME} --setup --model {Q4S.setup_id(Q4S.EXL3_QUANTS[0].lower())} downloads it")
+            fitq = Q4S.fitq_folder(d) if own is None else None
+            if fitq is not None:                       # (a FITQ quant of it, not the one the download list pins)
+                fail(f"{fitq}: a FITQ quant of {QWEN4_SHOWN} whose file is not the one the download list pins - the "
+                     f"setup takes {', '.join(Q4S.fitq_listed(man))} or a GGUF",
+                     f"{ME} --setup --model {Q4S.setup_id(Q4S.FITQ_QUANTS[0].lower())} downloads it")
             if own is None:
                 fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
     else:
@@ -14055,6 +14066,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
     if Q4S.is_exl3(key):                               # (an EXL3 quant: its own table and MTP block, in its folder)
         said = (f"its own ({Q4S.EXL3_TABLE})", "the MTP block of its model files", said[2])
+    if Q4S.is_fitq(key):                               # (a FITQ quant: its own table and MTP block, in its file)
+        said = (f"its own (inside {Q4S.FITQ_FILE})", f"the MTP block of {Q4S.FITQ_FILE}", said[2])
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
 
@@ -14118,7 +14131,7 @@ def model_option(a) -> str | None:
         k = Q4S.key_of(a.qwen4moe_quant)
         if k is None:
             return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of {QWEN4_SHOWN}'s quants - one of "
-                    + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS))
+                    + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS + Q4S.FITQ_QUANTS))
         a.qwen4moe_quant = k
     if not a.model:
         return None
@@ -14251,7 +14264,8 @@ def main() -> int:
                     help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
                          f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
                          f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}), or the EXL3 quant {Q4S.EXL3_QUANTS[0]} (--model "
-                         f"{Q4S.setup_id(Q4S.EXL3_QUANTS[0].lower())}); not given: the largest GGUF whose main file "
+                         f"{Q4S.setup_id(Q4S.EXL3_QUANTS[0].lower())}), or the FITQ quant {Q4S.FITQ_QUANTS[0]} (--model "
+                         f"{Q4S.setup_id(Q4S.FITQ_QUANTS[0].lower())}); not given: the largest GGUF whose main file "
                          "fits this PC's GPUs with room for the context is suggested")
     ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "

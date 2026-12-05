@@ -210,7 +210,7 @@ class Names(unittest.TestCase):
         self.assertEqual(S.config_stem(None), Q.config_stem(Q.QWEN4, None))
         for text in S.MODEL_IDS:
             self.assertEqual(Q.resolve(text), (Q.QWEN4, None), text)
-        self.assertEqual(S.ids(), [i for _, _, _, i in (*Q.QWEN4_QUANTS, *Q.QWEN4_EXL3_QUANTS)])
+        self.assertEqual(S.ids(), [i for _, _, _, i in (*Q.QWEN4_QUANTS, *Q.QWEN4_EXL3_QUANTS, *Q.QWEN4_FITQ_QUANTS)])
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_exl3_quant(self):
@@ -250,7 +250,46 @@ class Names(unittest.TestCase):
         man = S.load_manifest()                        # (the manifest in the tree pins it at its repo's commit)
         self.assertEqual(S.exl3_entry(man, "EXL3-4.0bpw")["repo"], Q.QWEN4_EXL3_REPO)
         self.assertEqual(S.exl3_listed(man), ["EXL3-4.0bpw"])
-        self.assertEqual(S.choices(man), [*S.listed(man), "EXL3-4.0bpw"])
+        self.assertEqual(S.choices(man), [*S.listed(man), "EXL3-4.0bpw", "FITQ-4.0bpw"])
+
+    @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
+    def test_the_fitq_quant(self):
+        """needmorevramog's FITQ quant: named as the EXL3 one is (a table of its own, its setup id, full name, config,
+        its name on screen, its bits), known to the setup by the same names, pinned by the manifest, a choice after the
+        EXL3 quant, and its fit figures add up to its file."""
+        self.assertEqual(Q.QWEN4_FITQ_QUANTS, ((Q.QWEN4, "fitq-4.0bpw", "FITQ-4.0bpw", "qwen4-fitq-4.0bpw"),))
+        self.assertEqual(tuple(Q.QWEN4_FITQ.values()), S.FITQ_QUANTS)
+        self.assertNotIn("fitq-4.0bpw", Q.QWEN4_NAMES)
+        key = "fitq-4.0bpw"
+        self.assertEqual(Q.setup_id(Q.QWEN4, key), "qwen4-fitq-4.0bpw")
+        self.assertEqual(Q.full_name(Q.QWEN4, key), "Qwen4-35B-A3B-FITQ-4.0bpw")
+        self.assertEqual(Q.shown(Q.QWEN4, key), "Qwen4-35B-A3B · FITQ 4.0 bpw")
+        self.assertEqual(Q.config_stem(Q.QWEN4, key), "maya-qwen4-fitq-4.0bpw")
+        self.assertEqual(Q.qwen4_bits(key), 4.0)
+        self.assertEqual(Q.tier_of(config(quant="FITQ-4.0bpw", key=key)), "FITQ-4.0bpw")
+        self.assertEqual(Q.config_label(config(quant="FITQ-4.0bpw", key=key)), "Qwen4-35B-A3B · FITQ 4.0 bpw")
+        for text in ("qwen4-fitq-4.0bpw", "QWEN4-FITQ-4.0BPW", "qwen4moe-fitq-4.0bpw", "Qwen4-35B-A3B-FITQ-4.0bpw",
+                     "needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw", "hf.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw"):
+            self.assertEqual(Q.resolve(text), (Q.QWEN4, key), text)
+        for text in ("FITQ-4.0bpw", "unsloth/Qwen4-35B-A3B-GGUF:FITQ-4.0bpw", "qwen4-fitq-3.0bpw"):
+            self.assertIsNone(Q.resolve(text), text)
+        self.assertEqual(S.setup_id(key), Q.setup_id(Q.QWEN4, key))
+        self.assertEqual(S.shown(key), Q.shown(Q.QWEN4, key))
+        for text in ("FITQ-4.0bpw", "fitq-4.0bpw", "qwen4-fitq-4.0bpw"):
+            self.assertEqual(S.key_of(text), key, text)
+        self.assertTrue(S.is_fitq(key) and S.is_folder_quant(key) and not S.is_exl3(key))
+        man = S.load_manifest()
+        self.assertEqual(S.fitq_entry(man, "FITQ-4.0bpw")["repo"], Q.QWEN4_FITQ_REPO)
+        self.assertEqual(S.fitq_listed(man), ["FITQ-4.0bpw"])
+        self.assertIn("model.fitq", S.fitq_files(man, "FITQ-4.0bpw"))
+        self.assertNotIn("README.md", S.fitq_files(man, "FITQ-4.0bpw"))
+        f = S.fitq_facts(man, "FITQ-4.0bpw")
+        self.assertIsNotNone(f)
+        self.assertEqual(f["main_bytes"] + f["engram_bytes"], S.fitq_pins(man, "FITQ-4.0bpw")["model.fitq"].size)
+        self.assertEqual(len(f["layers"]), 40)
+        self.assertAlmostEqual(S.main_gb(man, "FITQ-4.0bpw") + S.table_gb(man, "FITQ-4.0bpw"),
+                               S.fitq_pins(man, "FITQ-4.0bpw")["model.fitq"].size / 1e9, places=6)
+        self.assertEqual(S.made_by(man, key), "needmorevramog's FITQ quant")
 
     def test_qwen38_unchanged(self):
         """CYBER-FROST and unsloth's Qwen3.8 file keep family "qwen" and its names."""

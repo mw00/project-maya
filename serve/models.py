@@ -320,8 +320,8 @@ def trained_context_of(cfg: dict) -> int | None:
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
-        if gp.is_dir():                                # (Qwen4's EXL3 quant: its folder's config.json says it)
-            key, read_it = ("exl3", str(gp)), Q4S.exl3_trained_context
+        if gp.is_dir():                                # (Qwen4's EXL3 / FITQ quant: its folder's config.json says it)
+            key, read_it = ("exl3", str(gp)), Q4S.folder_trained_context
     else:
         return None
     if key not in _trained:

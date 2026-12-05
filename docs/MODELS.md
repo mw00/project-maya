@@ -381,10 +381,13 @@ options and what is not in yet.
 | --- | ---: | --- | --- |
 | [unsloth's GGUF quants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 22 of them (UD-IQ1_S to UD-Q8_K_XL), each with its n-gram table | 21.3 to 62.3 GB | in the setup: `--model qwen4` (suggested for your PC) or e.g. `--model qwen4-ud-q4_k_xl` | NVIDIA from V100, and AMD; the CPU without a supported GPU |
 | [EXL3 4.0 bpw](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw) by needmorevramog, with its own n-gram table and MTP block | 30.9 GB | in the setup: `--model qwen4-exl3-4.0bpw` | NVIDIA from V100, and AMD |
+| [FITQ 4.0 bpw](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw) by needmorevramog, its n-gram table and MTP block in its one file | 30.2 GB | in the setup: `--model qwen4-fitq-4.0bpw` | NVIDIA and AMD |
 
 - **The EXL3 quant** is never suggested: pick it by name. Its 20.3 GB of model files go to the GPUs (the experts that do
   not fit stay in RAM, as with the GGUFs) and its 10.6 GB n-gram table stays in RAM; pictures use the GGUFs' vision
   file, `mmproj-F16.gguf`. Details: [QWEN4.md](QWEN4.md#the-exl3-quant).
+- **The FITQ quant** likewise: never suggested, picked by name; 19.6 GB of its file go to the GPUs, its 10.6 GB n-gram
+  table stays in RAM. Details: [QWEN4.md](QWEN4.md#the-fitq-quant).
 
 ## Community quants of GLM-5.3-Flash
 

@@ -89,6 +89,7 @@ def _note(fam: str, key: str, backend: str) -> str:
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
     elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place; the EXL3 one)
         out.append((f"EXL3, {Q.qwen4_bits(key):.2f} bits a weight" if key in Q.QWEN4_EXL3 else
+                    f"FITQ, {Q.qwen4_bits(key):.2f} bits a weight" if key in Q.QWEN4_FITQ else
                     f"{Q.qwen4_bits(key):.2f} bits a weight in its experts") +
                    ("" if _qwen4_pictures(backend) else "; text only") + "; one answer at a time" +
                    ("; computed on the CPU for now (its GPU kernels are on the way)" if _qwen4_on_cpu(backend) else
@@ -178,10 +179,10 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
     # Qwen4-35B-A3B (maya-qwen4moe): unsloth's quants the download manifest lists, once the setup sets the model up -
     # by their makers, under "Other quants" (none is Maya's own: each by unsloth's name, Q.QWEN4_QUANTS) - and the
-    # EXL3 quant it lists (Q.QWEN4_EXL3_QUANTS), by its own maker
+    # EXL3 and FITQ quants it lists (Q.QWEN4_EXL3_QUANTS, Q.QWEN4_FITQ_QUANTS), by their own maker
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
     out = []
-    for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS, *Q.QWEN4_EXL3_QUANTS):
+    for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS, *Q.QWEN4_EXL3_QUANTS, *Q.QWEN4_FITQ_QUANTS):
         if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
             if key in q4:
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
@@ -263,7 +264,7 @@ def _hy4_downloads() -> dict:
 
 def _qwen4_downloads() -> dict:
     """Qwen4-35B-A3B's downloads, by the setup's key ("ud-q4_k_xl"): the quants whose files the download manifest
-    (maya_quants.QWEN4_MANIFEST) pins at a published commit - unsloth's GGUFs, then the EXL3 quant - each with the GB
+    (maya_quants.QWEN4_MANIFEST) pins at a published commit - unsloth's GGUFs, then the EXL3 and FITQ quants - each with the GB
     of its files and its maker - read by the setup's own reader (tools/qwen4moe_setup.py: choices), so a row is listed
     the day the setup can download it; none until maya.py sets the model up (its set_up_qwen4moe)."""
     try:

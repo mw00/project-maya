@@ -1841,5 +1841,99 @@ class Exl3(TempDir):
         self.assertIn("EXL3-4.0bpw (asked for): its main file 20.3 GB; resident", out)
 
 
+FITQ_NAME, FITQ_KEY, FITQ_ID = "FITQ-4.0bpw", "fitq-4.0bpw", "qwen4-fitq-4.0bpw"
+REAL_FITQ = json.loads(Q4S.MANIFEST.read_text(encoding="utf-8"))["fitq"]
+
+
+def fitq_manifest(entry: dict | None = None) -> dict:
+    """unsloth's repo (real_manifest) and the FITQ quant ("fitq"): the real record, or `entry`."""
+    return {**real_manifest(), "fitq": {"quants": {FITQ_NAME: json.loads(json.dumps(
+        entry if entry is not None else REAL_FITQ["quants"][FITQ_NAME]))}}}
+
+
+def fitq_folder(d: Path, size: int | None = None, model_type: str = "qwen4_moe") -> Path:
+    """A FITQ folder: config.json (Qwen4-35B-A3B's shape) and a sparse .fitq file of `size` bytes (the pinned one's)."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps({"model_type": model_type, "text_config": {
+        "num_hidden_layers": 40, "num_experts": 256, "max_position_embeddings": 1048576}}), encoding="utf-8")
+    for n in ("tokenizer.json", "tokenizer_config.json"):
+        (d / n).write_text("{}", encoding="utf-8")
+    with open(d / "model.fitq", "wb") as f:
+        f.truncate(size if size is not None else REAL_FITQ["quants"][FITQ_NAME]["files"]["model.fitq"][0])
+    return d
+
+
+class Fitq(TempDir):
+    """needmorevramog's FITQ quant of Qwen4-35B-A3B: an option beside unsloth's GGUFs and the EXL3 quant, read in
+    place from its folder (one .fitq file)."""
+
+    man = fitq_manifest()
+
+    def test_offered_beside_the_ggufs_never_suggested(self):
+        self.assertEqual(Q4S.fitq_listed(self.man), [FITQ_NAME])
+        self.assertEqual(Q4S.choices(self.man), [*Q4S.OFFERED, FITQ_NAME])
+        self.assertIn(FITQ_ID, Q4S.ids())
+        for vrams, ram in (([32.0], 64), ([16.0], 64), ([16.0, 16.0], 64), ([], 64)):
+            self.assertIn(Q4S.suggested(self.man, vrams, ram), Q4S.OFFERED, (vrams, ram))
+        e = REAL_FITQ["quants"][FITQ_NAME]
+        for bad in (dict(e, revision="main"), dict(e, main=["other.fitq"]),
+                    dict(e, files={k: v for k, v in e["files"].items() if k != "model.fitq"}),
+                    dict(e, not_downloaded={"tokenizer.json": "x"})):
+            self.assertEqual(Q4S.choices(fitq_manifest(bad)), list(Q4S.OFFERED))
+
+    def test_its_names(self):
+        a = args(model=FITQ_ID)
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, FITQ_KEY))
+        for given in ("FITQ-4.0bpw", "fitq-4.0bpw", "qwen4-fitq-4.0bpw"):
+            a = args(qwen4moe_quant=given)
+            self.assertIsNone(maya.model_option(a), given)
+            self.assertEqual(a.qwen4moe_quant, FITQ_KEY)
+        self.assertIn("FITQ-4.0bpw", maya.model_option(args(qwen4moe_quant="FITQ-9.9bpw")))
+        self.assertEqual((Q4S.setup_id(FITQ_KEY), Q4S.config_stem(FITQ_KEY), Q4S.name_of(FITQ_KEY)),
+                         (FITQ_ID, "maya-qwen4-fitq-4.0bpw", FITQ_NAME))
+        self.assertEqual(Q4S.made_by(self.man, FITQ_KEY), "needmorevramog's FITQ quant")
+        rows = []
+        with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: rows.extend(o) or d):
+            self.assertEqual(maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768), "ud-q5_k_xl")
+        name, mark, note = rows[-1]
+        self.assertEqual((name, mark), ("Qwen4-35B-A3B · FITQ 4.0 bpw", None))
+        self.assertIn("main file 19.6 GB, its engram table 10.6 GB (in RAM); runs on the GPU at 32K", note)
+        self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [16.0, 16.0], 128, 131072, man=self.man)["mode"], "gpu")
+        self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [16.0], 64, 131072, man=self.man)["mode_name"], "hybrid")
+        self.assertIn("(needmorevramog's FITQ quant)", note)
+
+    @PICTURES
+    def test_its_files_and_where_they_go(self):
+        p = Q4S.plan(self.man, FITQ_KEY, self.root, engine_flags=ALL_FLAGS)
+        home = self.root / FITQ_NAME
+        self.assertTrue(p["fitq"])
+        self.assertEqual((p["name"], p["key"], p["first"]), (FITQ_NAME, FITQ_KEY, home))
+        self.assertEqual((p["table"], p["mtp"], p["skipped"], p["table_type"]), (None, None, None, None))
+        parts = [w for w in p["wants"] if w.role == "part"]
+        files = REAL_FITQ["quants"][FITQ_NAME]["files"]
+        self.assertEqual(sorted(w.hub for w in parts), sorted(set(files) - {"README.md", ".gitattributes"}))
+        self.assertEqual({w.local for w in parts}, {home / w.hub for w in parts})
+        self.assertEqual(p["mmproj"].local, self.root / "mmproj-F16.gguf")    # (the GGUFs' projector, shared)
+        p2 = Q4S.plan(self.man, FITQ_KEY, self.root, table="Q8_0", mtp="q8", engine_flags=ALL_FLAGS)
+        self.assertEqual((p2["table"], p2["mtp"]), (None, None))              # (its own table and MTP block)
+        self.assertEqual(len(p2["notes"]), 2)
+
+    def test_its_folder_is_found(self):
+        home = fitq_folder(self.root / FITQ_NAME)
+        self.assertEqual(Q4S.find_quant(self.man, self.root), FITQ_NAME)       # (the model folder the setup filled)
+        self.assertEqual(Q4S.find_quant(self.man, home), FITQ_NAME)            # (the quant's folder itself)
+        self.assertEqual(Q4S.fitq_folder(self.root), home)
+        self.assertEqual(Q4S.fitq_folder(home / "model.fitq"), home)
+        self.assertIsNone(Q4S.fitq_problem(home))
+        self.assertEqual(Q4S.folder_trained_context(home), 1048576)
+        other = fitq_folder(self.root / "elsewhere" / "x", size=1234)          # (another FITQ file: not this quant)
+        self.assertEqual(Q4S.find_quant(self.man, other), None)
+        self.assertIn("another model", Q4S.fitq_problem(fitq_folder(self.root / "y", model_type="llama")))
+        cfg = {"args": ["--serve", "--model", str(home), "--max-context", "8192"]}
+        self.assertEqual(Q4S.model_files(cfg), [home, home / "config.json", home / "tokenizer.json",
+                                                home / "tokenizer_config.json", home / "model.fitq"])
+
+
 if __name__ == "__main__":
     unittest.main()
