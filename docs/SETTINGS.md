@@ -2502,6 +2502,14 @@ most ~12% of the VRAM.
 The setup measures whether it is faster on this PC (it is, by far, where most experts run on the GPU and on code; less
 where most run on the CPU) and keeps it only then; `./maya.sh --speed-calibration` measures again.
 
+**LoRA adapters and loops.** The Models page offers, as Adapter, every llama.cpp LoRA adapter GGUF in the config's
+LoRA folder (its `"lora_dir"`, else `lora/` in the models folder) whose header names the model's architecture; the
+choice is saved as `--lora FILE`. Loops 2 and 3 run the core layers (16 to 31) that many times a token, with the
+Looped Qwen adapter ([alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next),
+MIT): its `ckpt_final.safetensors` and `ckpt_final.json` go into `looped-qwen38-flash-next/` in the LoRA folder. The
+page offers them where the adapter's router is as wide as the model's experts (512 in Qwen3.8-Flash-Next). Each
+pass costs speed: on an A40, 2 passes took about a third off decode and prompt reading.
+
 Engine options, in the config's `"args"`:
 
 | Option | Default | What it does |
@@ -2517,6 +2525,9 @@ Engine options, in the config's `"args"`:
 | `--kv` | `int8` (the setup) | the KV cache's format: `int8` (the model card's own llama.cpp line runs q8_0 K / V; the attention takes as long as in FP16, with half the VRAM), `fp16` (exact; the engine's default without the flag), `k8v4` (INT8 K, rotated 4-bit V) or `q4_0` |
 | `--ple-io` | `direct` (UD-IQ2_XS: `mmap`) | how the n-gram table is read: `direct` (unbuffered SSD reads), `mmap` (through the page cache) or `ram` (the whole table locked in RAM at the start) |
 | `--lora` / `--lora-scaled FILE:SCALE` | none | a llama.cpp LoRA adapter GGUF, merged at load into the projections it names (served as Q8_0); `--lora-scaled` at SCALE |
+| `--loop-adapter` / `--loop-passes` | none / 2 | the Looped Qwen adapter (`ckpt_final.safetensors`, its `.json` beside it) and the core's passes a token (2 to 8; the Models page offers 2 and 3) |
+| `--loop-cd-omega` | 0 | LoopCD's weight after the last pass |
+| `--lookup-max-t` | 12 (one NVIDIA GPU) | prompt-lookup windows up to this many tokens; Loops writes 8, as Strata's service runs the adapter |
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -2563,6 +2574,12 @@ a token. With 16 GB of RAM or more beside the card, a context from 64K (from 128
 older than the last 4K to 32K tokens (by the card's size) in pinned RAM (`--kv-resident N`), and the card's memory
 goes to experts.
 
+**Loops.** With Strata's Qwen4 Loop file (`Qwen4-35B-A3B-Loop.safetensors`, 147 MB, as Strata v0.2.26's setup fetches
+it) beside the model, the Models page offers Loops 1 to 3: 2 or 3 run the model's looped core that many times a token
+(`--loop-adapter <file> --loop-passes N --loop-coda universal`), and the drafter makes way for the plain window
+(`--spec 2`); 1 brings the setup's drafter back. A request without thinking (effort none) runs as one pass, as
+Strata's server runs it.
+
 **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20. Its template opens every prompt with a
 system line `Reasoning effort is set to <level>.`:
 
@@ -2585,6 +2602,7 @@ Engine options, in the config's `"args"`:
 | `--kv-resident` | the setup's (above) | K/V cells kept in VRAM; the older ones in pinned RAM |
 | `--mtp` / `--spec` / `--spec-min-p` | `mtp-rt`, 3, 0.5 | the drafter, its verify window and how sure it must be to extend one |
 | `--mtp-max-t` | unset | `1`: drafting off (Drafting none) |
+| `--loop-adapter` / `--loop-passes` / `--loop-coda` | none / 2 / `universal` | the Loop file, the passes a token (2 or 3) and its coda set (`compact` for Strata's Compact build) |
 
 ## Hy4-Flash
 
