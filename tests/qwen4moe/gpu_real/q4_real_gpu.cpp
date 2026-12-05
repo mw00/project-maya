@@ -9,7 +9,16 @@
 //   g++ -O2 -std=c++17 -Isrc/qwen4moe -Itests/qwen4moe tests/qwen4moe/gpu_real/q4_real_gpu.cpp build-cu/libq4_gpu.a
 //       build-cu/libq4_core.a -lcudart -lpthread -ldl -o build-cu/q4_real_gpu
 //
-// usage: q4_real_gpu MODEL.gguf GOLDEN.q4o [--threads N] [--kv f16|f32] [--tie X] [--no-cpu] [--fast] [--mtp]
+// usage: q4_real_gpu MODEL.gguf GOLDEN.q4o [--threads N] [--kv f16|f32] [--tie X] [--kl X] [--no-cpu]
+//        [--fast|--repeatable] [--mtp]
+//
+// The reference is the CPU backend with MAYA_Q4_CPU_LANE=off (its canonical FP32 arithmetic) unless the caller sets
+// that variable: its kernel lane rounds the activation rows to each weight type's 8-bit partner format, so a run
+// against the lane measures that rounding, not the GPU (see the note in main). The header line prints the lane the
+// reference resolved to and the path (repeatable, the default, or --fast), so the mode a run really took is in its
+// own output, and an unknown option is reported instead of silently ignored. A run fails when a next token differs
+// above --tie, and also when a position's KL(reference||gpu) exceeds --kl (default 1e-9 on the canonical path, 1e-2
+// with --fast): 0 flips with a drifted distribution is a failure, not a pass. Exit status 1 on FAIL, 0 otherwise.
 
 #include "q4_backend.h"
 #include "q4_dev.h"
@@ -68,6 +77,7 @@ int main(int argc, char ** argv) {
     bool        cpu_on  = true;
     bool        fast    = false;  // the default paths (fast GEMV) instead of the canonical ones (--repeatable)
     bool        mtp     = false;  // the MTP block on both; drafts compared after every 16 inputs
+    double      kl_max  = 0;      // the KL bar; 0: the default of the path taken (resolved below)
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--threads" && i + 1 < argc) {
@@ -76,14 +86,30 @@ int main(int argc, char ** argv) {
             kv = argv[++i];
         } else if (a == "--tie" && i + 1 < argc) {
             tie = std::atof(argv[++i]);
+        } else if (a == "--kl" && i + 1 < argc) {
+            kl_max = std::atof(argv[++i]);
         } else if (a == "--fast") {
             fast = true;
+        } else if (a == "--repeatable") {
+            fast = false;
         } else if (a == "--mtp") {
             mtp = true;
         } else if (a == "--no-cpu") {
             cpu_on = false;
+        } else {
+            std::fprintf(stderr, "q4_real_gpu: unknown option %s (ignored)\n", a.c_str());
         }
     }
+    if (!(kl_max > 0)) {  // unset (or a NaN): the bar of the path, tight on the canonical one
+        kl_max = fast ? 1e-2 : 1e-9;
+    }
+    // The parity reference is the CPU backend's canonical arithmetic: FP32 activations over rows decoded exactly.
+    // Its kernel lane (docs/qwen4moe/CPU_LANE.md) rounds every activation row to the weight type's 8-bit partner
+    // format, which is llama.cpp's CPU backend arithmetic, not this engine's: a comparison against it measures that
+    // rounding (5e-4 for a Q8_0 weight, 2e-2 for Q4_K/IQ1_S at the real model's widths) and reads as a GPU defect.
+    // MAYA_Q4_CPU_LANE=off unless the caller sets it (the lane itself: set the variable to avx2, avx512, ... ).
+    setenv("MAYA_Q4_CPU_LANE", "off", 0);
+    int rc = 0;
     try {
         auto                       m   = q4::model::load(argv[1]);
         const int64_t              V   = m->hp().n_vocab;
@@ -146,7 +172,9 @@ int main(int argc, char ** argv) {
             }
             return 0;
         }
-        std::printf("%s: %zu tokens; %s\n", argv[2], tok.size(), gpu->info().description.c_str());
+        const char * lane = std::getenv("MAYA_Q4_CPU_LANE");
+        std::printf("%s: %zu tokens; reference lane %s; %s path; KL bar %.3g; %s\n", argv[2], tok.size(),
+                    lane ? lane : "(unset)", fast ? "fast" : "repeatable", kl_max, gpu->info().description.c_str());
         const std::vector<float> lg = run(*gpu, tok, q4::logits_mode::all, &tg);
         if (cpu_on) {
             q4::cpu_backend_options co;
@@ -156,26 +184,42 @@ int main(int argc, char ** argv) {
             auto cpu     = q4::make_cpu_backend(*m, co);
             const std::vector<float> lc = run(*cpu, tok, q4::logits_mode::all, &tc);
             int    bad = 0, ties = 0;
-            double worst = 0;
+            double worst = 0, worst_kl = 0;
             for (size_t p = 0; p < tok.size(); ++p) {
                 float      mg = 0, mc = 0;
                 const int  ag = argmax(lg.data() + p * V, V, &mg), ac = argmax(lc.data() + p * V, V, &mc);
-                double     d2 = 0, r2 = 0;
+                double     d2 = 0, r2 = 0, mxg = -1e300, mxc = -1e300;
                 for (int64_t i = 0; i < V; ++i) {
                     const double d = (double) lg[p * V + i] - lc[p * V + i];
                     d2 += d * d;
-                    r2 += (double) lc[p * V + i] * lc[p * V + i];
+                    r2 += (double) lc[p * V + i] * (double) lc[p * V + i];
+                    mxg = std::max(mxg, (double) lg[p * V + i]);
+                    mxc = std::max(mxc, (double) lc[p * V + i]);
                 }
-                worst = std::max(worst, std::sqrt(d2 / std::max(r2, 1e-30)));
+                double sg = 0, sc = 0;
+                for (int64_t i = 0; i < V; ++i) {
+                    sg += std::exp((double) lg[p * V + i] - mxg);
+                    sc += std::exp((double) lc[p * V + i] - mxc);
+                }
+                const double lseg = mxg + std::log(sg), lsec = mxc + std::log(sc);
+                double       kl   = 0;  // KL(reference || gpu) over the full rows
+                for (int64_t i = 0; i < V; ++i) {
+                    const double lr = (double) lc[p * V + i] - lsec;
+                    kl += std::exp(lr) * (lr - ((double) lg[p * V + i] - lseg));
+                }
+                worst_kl = std::max(worst_kl, kl);
+                worst    = std::max(worst, std::sqrt(d2 / std::max(r2, 1e-30)));
                 if (ag != ac) {
                     (mc > tie ? bad : ties) += 1;
                     std::printf("  pos %zu: gpu %d, cpu %d (cpu margin %.4f)\n", p, ag, ac, mc);
                 }
             }
             std::printf("next tokens: %zu positions, %d differ above the %.3g margin, %d near-ties; worst row rel %.3e; "
-                        "cpu %.1f s\n", tok.size(), bad, tie, ties, worst, tc);
-            if (bad > 0) {
+                        "KL(reference||gpu) max %.3e (bar %.3g); cpu %.1f s\n", tok.size(), bad, tie, ties, worst,
+                        worst_kl, kl_max, tc);
+            if (bad > 0 || worst_kl > kl_max) {
                 std::printf("RESULT: FAIL\n");
+                rc = 1;
             }
             if (mtp) {  // drafts (3, p_min 0) after every 16 inputs, the next input as `last`, on both
                 co.mtp    = true;
@@ -236,5 +280,5 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "q4_real_gpu: %s\n", e.what());
         return 2;
     }
-    return 0;
+    return rc;
 }
