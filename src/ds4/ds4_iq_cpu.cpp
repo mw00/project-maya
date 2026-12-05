@@ -7,6 +7,7 @@
 #include "ds4_cpu_prepare_rows.hpp"
 
 #if defined(MAYA_NATIVE_EXPERTS)
+#include "maya/kernels/cpu/iq1v_rows.hpp"
 #include "maya/kernels/cpu/iq2v_rows.hpp"
 #include "maya/kernels/cpu/iq3v_rows.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -77,7 +78,7 @@ kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookup
 // SSSE3 and SSE4.1 and the YMM state, without AVX2 / FMA (Sandy / Ivy Bridge: iq_rows_avx1)
 struct IqCpuIsa {
     bool avx2 = false, w512 = false, bmi2 = false, f16c = false, x512 = false, pop512 = false, avx1 = false;
-    bool vnni256 = false, z512 = false;   // AVX-VNNI; AVX-512 F BW VL DQ VBMI BITALG VNNI (IQ2_XXS's 512-bit form)
+    bool vnni256 = false, vnni512 = false, z512 = false;   // AVX-VNNI; AVX-512 F BW VL DQ VNNI + BMI2; + VBMI BITALG
 };
 IqCpuIsa iq_isa() {
     IqCpuIsa c;
@@ -116,7 +117,8 @@ IqCpuIsa iq_isa() {
     c.x512 = c.avx2 && (xcr0 & 0xE6) == 0xE6 && ((r[1] >> 16) & 1u) && ((r[1] >> 17) & 1u) && ((r[1] >> 30) & 1u) &&
              ((r[1] >> 31) & 1u) && ((r[1] >> 8) & 1u);   // AVX-512 F, DQ, BW, VL; BMI2
     c.pop512 = c.x512 && ((r[2] >> 14) & 1u);              // AVX-512 VPOPCNTDQ
-    c.z512 = c.x512 && c.w512 && ((r[2] >> 12) & 1u) && ((r[2] >> 11) & 1u);   // and VBMI, BITALG, VNNI
+    c.vnni512 = c.x512 && ((r[2] >> 11) & 1u);             // AVX-512 F, DQ, BW, VL, VNNI; BMI2
+    c.z512 = c.vnni512 && c.w512 && ((r[2] >> 12) & 1u);   // and VBMI, BITALG
     cpuid(7, 1);
     c.vnni256 = c.avx2 && ((r[0] >> 4) & 1u);              // AVX-VNNI
 #endif
@@ -1858,8 +1860,145 @@ static void gu_rows_post_clamp(const kc::NativeFmt& f, const uint8_t* gate, cons
 }
 #endif
 
+#if defined(IQ_X86)
+static bool iq1v_disabled_by_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v != nullptr && std::atoi(v) == 0) return true;
+    const char* own_e = std::getenv("DS4_IQ_OWN");
+    if (own_e != nullptr && std::atoi(own_e) == 0) return true;
+    const char* a2 = std::getenv("DS4_IQ_AVX2");
+    if (a2 != nullptr && std::atoi(a2) > 0) return true;
+    return false;
+}
+
+template <class Fn>
+static bool iq1v_check_exact(int type, Fn&& fn) {
+    ggml_cpu_init();
+    constexpr int n = 512, rows = 4, nt = 3;
+    const size_t rb = ggml_row_size((ggml_type) type, n), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
+    std::vector<uint8_t> w((size_t) rows * rb), a((size_t) nt * ab);
+    uint32_t s = 0x13579bdfu + (uint32_t) type;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return s; };
+    for (auto& b : w) b = (uint8_t) (rnd() >> 24);
+    const size_t bb = ggml_type_size((ggml_type) type);
+    for (size_t o = 0; o < w.size(); o += bb) {
+        const ggml_fp16_t d = ggml_fp32_to_fp16(0.002f + 0.01f * (float) (rnd() & 255u) / 255.0f);
+        if (type == GGML_TYPE_IQ1_M) {
+            for (int j = 0; j < 4; ++j) {
+                uint16_t sw;
+                std::memcpy(&sw, &w[o + 48 + 2 * j], 2);
+                sw = (uint16_t) ((sw & 0x0fffu) | (((unsigned) d >> (4 * j)) & 15u) << 12);
+                std::memcpy(&w[o + 48 + 2 * j], &sw, 2);
+            }
+        } else {
+            std::memcpy(&w[o], &d, 2);
+        }
+    }
+    std::vector<float> x(n);
+    const void* ap[nt];
+    for (int t = 0; t < nt; ++t) {
+        for (int i = 0; i < n; ++i) x[(size_t) i] = ((float) ((int) (rnd() & 255u) - 128)) * 0.05f;
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), a.data() + (size_t) t * ab, n);
+        if (t == nt - 1) {   // subnormal scale: distinguishes fused vs unfused final delta FMA (e.g. IQ1_M)
+            for (size_t o = 0; o < ab; o += ggml_type_size(GGML_TYPE_Q8_K)) {
+                float d;
+                std::memcpy(&d, a.data() + (size_t) t * ab + o, 4);
+                d = std::ldexp(d, -120);
+                std::memcpy(a.data() + (size_t) t * ab + o, &d, 4);
+            }
+        }
+        ap[t] = a.data() + (size_t) t * ab;
+    }
+    std::vector<float> got((size_t) nt * rows, 0.0f);
+    float* op[nt];
+    for (int t = 0; t < nt; ++t) op[t] = got.data() + (size_t) t * rows;
+    fn(w.data(), rb, n, ap, nt, op, 0, rows);
+    const auto dot = ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < rows; ++r) {
+            float want = 0.0f;
+            dot(n, &want, 0, w.data() + (size_t) r * rb, 0, ap[t], 0, 1);
+            if (std::memcmp(&got[(size_t) t * rows + r], &want, 4) != 0) return false;
+        }
+    return true;
+}
+
+struct FastIqCfg {
+    bool ok = false;
+    int fma = 0;
+};
+
+static const FastIqCfg& fast_iq1m_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ1M")) return c;
+        if (!isa().vnni512 || !isa().bmi2 || pdep_slow_cpu() || !kc::iq1v::vnni_ok()) return c;
+        for (int fm : {0, 1}) {
+            if (iq1v_check_exact(GGML_TYPE_IQ1_M, [&](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                      int nt, float* const* op, int r0, int r1) {
+                    kc::iq1v::iq1m_down(w, rb, n, ap, nt, op, r0, r1, fm != 0);
+                })) {
+                c.ok = true;
+                c.fma = fm;
+                return c;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static const FastIqCfg& fast_iq1s_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ1S") || iq1_no_pdep()) return c;
+        if (!isa().vnni512 || !isa().bmi2 || pdep_slow_cpu() || !kc::iq1v::vnni_ok()) return c;
+        for (int fm : {3, 0, 1, 2}) {
+            if (iq1v_check_exact(GGML_TYPE_IQ1_S, [&](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                      int nt, float* const* op, int r0, int r1) {
+                    kc::iq1v::iq1s_down(w, rb, n, ap, nt, op, r0, r1, fm);
+                })) {
+                c.ok = true;
+                c.fma = fm;
+                return c;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static bool fast_iq2xxs_ok() {
+    static const bool ok = [] {
+        if (iq1v_disabled_by_env("DS4_FAST_IQ2XXS")) return false;
+        if (!isa().z512 || !kc::iq1v::z512_ok()) return false;
+        return iq1v_check_exact(GGML_TYPE_IQ2_XXS, [&](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                       int nt, float* const* op, int r0, int r1) {
+            kc::iq1v::iq2xxs_down(w, rb, n, ap, nt, op, r0, r1);
+        });
+    }();
+    return ok;
+}
+#endif
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
+#if defined(IQ_X86) && !defined(MAYA_LING_SWIGLU)
+    if (r1 > r0 && nt > 0) {
+        if (f.tg == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
+            kc::iq1v::iq1m_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1m_cfg().fma != 0);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ1_S && fast_iq1s_cfg().ok) {
+            kc::iq1v::iq1s_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1s_cfg().fma);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ2_XXS && fast_iq2xxs_ok()) {
+            kc::iq1v::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+            return;
+        }
+    }
+#endif
     if (r1 > r0 && own_nt(f.tg, nt)) {   // (native_gu_rows_split's epilogue, on the same values)
         const int nr = r1 - r0;
         thread_local std::vector<float> buf;
@@ -1902,6 +2041,22 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+#if defined(IQ_X86)
+    if (r1 > r0 && nt > 0) {
+        if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
+            kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ1_S && fast_iq1s_cfg().ok) {
+            kc::iq1v::iq1s_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1s_cfg().fma);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ2_XXS && fast_iq2xxs_ok()) {
+            kc::iq1v::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+    }
+#endif
     if (r1 > r0 && own_nt(f.td, nt)) {
         thread_local std::vector<float*> o;
         o.resize((size_t) nt);
