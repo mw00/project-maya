@@ -102,7 +102,11 @@ struct seq_input {
     int64_t         n      = 0;
     const int32_t * tokens = nullptr;  // n ids in [0, n_vocab); they take the next positions
     const float *   embd   = nullptr;  // or n rows of n_embd floats (needs backend_info::embd_input)
-    const int32_t * pos    = nullptr;  // embd: n x 4 positions (t, y, x, z); tokens: must be nullptr
+    // Positions, when the next one is not the answer: after a picture the text continues at a position the picture
+    // moved to (M-RoPE), and a prompt read from a prefix that holds a picture needs every later token put where the
+    // whole prompt has it. tokens: n positions (t; the other sections are t); embd: n x 4 (t, y, x, z). nullptr for
+    // both: tokens continue one after the sequence's last position, embd needs them.
+    const int32_t * pos    = nullptr;
 };
 
 struct restore_point {

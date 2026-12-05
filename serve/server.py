@@ -62,9 +62,10 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
 
-ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
-#                                                          (hy4_vision.Vision is an mm3_vision.Vision)
+ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision)  # the engines that run their vision
+#                                                          tower themselves (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"        # (maya-hy4's 4-bit copies' verdict on this PC: child_env)
 HY4_ROUTE_FILE = ROOT / "data" / "hy4-prompt-route.txt"   # (... its prompt route's rates measured on this PC: child_env)
@@ -2221,7 +2222,8 @@ class StrataEngine:
             self.proc.kill()
 
 
-PICTURE_DIR_PREFIXES = ("maya-vision-", "maya-ds4-pictures-", "maya-hy4-pictures-", "maya-mm3-pictures-")
+PICTURE_DIR_PREFIXES = ("maya-vision-", "maya-ds4-pictures-", "maya-hy4-pictures-", "maya-mm3-pictures-",
+                        "maya-qwen4moe-pictures-")
 PICTURE_DIR_PID = ".maya-pid"       # the server that owns the folder (a second server running at once keeps its own)
 
 
@@ -4511,7 +4513,9 @@ class Service:
             # the video (with a picture next to it) or failing on a missing video encoder (without one)
             raise ValueError(("Ling-3.2-air" if isinstance(self.vision, ling_vision.Vision) else
                               "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
-                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else "DeepSeek-V4.1-Flash")
+                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
+                              "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
+                              "DeepSeek-V4.1-Flash")
                              + " reads pictures, not videos")
         if images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
@@ -4709,8 +4713,9 @@ class Service:
         tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
         marker, so the count is approximate then).  The web app's context meter."""
         messages, tools, kw = self.chat_prompt(req)
-        if getattr(self.template, "deepseek", False) or isinstance(self.vision, mm3_vision.Vision):
-            # (DeepSeek, MiniMax: the engine's own vision tower - a picture's span is its resize's)
+        if getattr(self.template, "deepseek", False) or isinstance(self.vision, (mm3_vision.Vision,
+                                                                               qwen4moe_vision.Vision)):
+            # (DeepSeek, MiniMax, Qwen4: the engine's own vision tower - a picture's span is its resize's)
             sources = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                        else [src for kind, src in media_of(messages) if kind == "image"])
             n, approximate = len(self.render_ids(messages, tools, kw)), bool(sources)
@@ -8723,6 +8728,13 @@ def main() -> int:
                                        picture_dir("maya-mm3-pictures-"), Vision.load)
             print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
                   f"({vision.g.max_tokens} tokens) a picture", flush=True)
+        elif vision is None and not vcfg and engine.info.get("vision") == "qwen4moe":
+            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower, on its CPU, when a picture arrives; the server
+            # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
+            vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
+                                            picture_dir("maya-qwen4moe-pictures-"), Vision.load)
+            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
+                  f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",

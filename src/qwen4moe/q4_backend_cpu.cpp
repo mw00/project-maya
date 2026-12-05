@@ -175,9 +175,6 @@ class cpu_backend final : public backend {
         if (in.n > 0 && (in.tokens == nullptr) == (in.embd == nullptr)) {
             throw error("append: give either tokens or embedding rows");
         }
-        if (in.tokens && in.pos) {
-            throw error("append: tokens take the next positions; explicit positions are for embedding rows");
-        }
         if (in.embd && !in.pos) {
             throw error("append: embedding rows need their positions");
         }
@@ -235,6 +232,7 @@ class cpu_backend final : public backend {
             sp.n   = end - done;
             if (in.tokens) {
                 sp.tokens = in.tokens + done;
+                sp.pos    = in.pos ? in.pos + done : nullptr;  // (a prompt a picture moved: the tokens' own positions)
             } else {
                 sp.embd = in.embd + done * (int64_t) info_.n_embd;
                 sp.pos  = in.pos + 4 * done;

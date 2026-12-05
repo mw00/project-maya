@@ -119,10 +119,12 @@ BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1",
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
-# Pictures in a --serve config: off until the engine reads the vision projector there.  It takes --mmproj with
-# --encode-image (the tower alone) and refuses it with --serve (src/qwen4moe/q4_main.cpp), so a config carrying
-# --mmproj exits 2 - and --help lists the flag either way, which is why the help line cannot be the gate.
-SERVE_VISION = False
+# Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
+# src/qwen4moe/q4_serve.cpp) and the server sends a chat's pictures as GENI (serve/qwen4moe_vision.py).  The setup
+# downloads the projector (mmproj-F16.gguf by default, plan D9) and writes --mmproj into the config; without the file
+# a served model reads text only.  False would take the flag out of the configs again (--no-vision, or a setup that
+# finds a projector it cannot use).
+SERVE_VISION = True
 DEFAULT_QUANT = "UD-Q4_K_XL"
 SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests, and offers: not BF16, NOT_OFFERED)
 # the room beside the main file in the GPUs' memory at the default context (plan D7's starting points: one V100 32 GB
@@ -652,8 +654,9 @@ def flags_in_help(text: str) -> frozenset:
 
 
 def serves_pictures(engine_flags) -> bool:
-    """Whether the built engine reads pictures in a --serve config: the vision projector (--mmproj) with the server.
-    Not yet - it takes that flag with --encode-image alone (SERVE_VISION)."""
+    """Whether the built engine reads pictures in a --serve config: the vision projector (--mmproj) with the server
+    (SERVE_VISION: pictures in a chat, INFO vision=qwen4moe).  --help lists the flag in either mode, so the flag alone
+    would not say it."""
     return SERVE_VISION and MMPROJ_FLAG in engine_flags
 
 

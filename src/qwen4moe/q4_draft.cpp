@@ -640,6 +640,22 @@ void spec_decoder::begin(const float * row) {
     consume(row, (int64_t) s_.live->size());
 }
 
+// The first append's positions, when the prompt ended at a picture: its tokens go where the plan puts the text after
+// the picture (mtmd's p0 + max(nx, ny)), not one past the last row's t. After it the sequence's own last position is
+// the answer's, so every later append passes nullptr again - also the carry a rollback gives back (it is replayed at
+// the positions it was written at).
+const int32_t * spec_decoder::first_positions(size_t n) {
+    if (placed_ || s_.first_pos < 0) {
+        return nullptr;
+    }
+    placed_ = true;
+    first_pos_buf_.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        first_pos_buf_[i] = s_.first_pos + (int32_t) i;
+    }
+    return first_pos_buf_.data();
+}
+
 void spec_decoder::flush_carry() {
     if (carry_.empty()) {
         return;
@@ -651,6 +667,7 @@ void spec_decoder::flush_carry() {
     ao.logits = logits_mode::none;
     ao.cvec   = s_.cvec;
     ao.ablate = s_.ablate;
+    in.pos    = first_positions((size_t) in.n);
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
@@ -866,6 +883,7 @@ void spec_decoder::round() {
     seq_input      in;
     in.n      = (int64_t) p.input.size();
     in.tokens = p.input.data();
+    in.pos    = first_positions((size_t) in.n);
     append_options ao;
     ao.logits     = p.logits;
     ao.logits_out = &rows_;

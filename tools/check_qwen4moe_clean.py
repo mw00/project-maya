@@ -225,6 +225,8 @@ PYTHON_THIRD_PARTY = {
     "jinja2": "the chat template, rendered as the server renders it",
     "regex": "the pre-tokenizer patterns use Unicode property classes (\\p{L}, \\p{N}) that re lacks; a PyPI "
              "package that Maya already installs (setup.py), not Maya code",
+    "PIL": "the server's picture module (serve/qwen4moe_vision.py) decodes and resizes a chat's pictures as the "
+           "server's other picture modules do; Pillow is a dependency Maya's setup installs, not Maya code",
 }
 
 # R6: two names, rot13-encoded so that they are never spelled in the repository

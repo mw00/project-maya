@@ -31,7 +31,8 @@
 //   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
 //   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
 //   (nan, inf, 1e39), penalty_repeat <= 0, a seed that is not all digits, an id outside the vocabulary, no ids,
-//   len(ids) + max_new + 8 > context, and GENI (this engine reads no pictures). Ranges follow llama.cpp: top_k <= 0
+//   len(ids) + max_new + 8 > context, and GENI on a start without --mmproj (3.3, pictures are off). Ranges follow
+//   llama.cpp: top_k <= 0
 //   or past the vocabulary is off, top_p <= 0 keeps the most likely token, min_p <= 0 is off, a penalty_last_n past
 //   int32 counts the whole history (as -1 does), a seed of any length is taken modulo 2^64.
 //   The thinking budget: with think_end=E (the prompt ends inside the reasoning), think_budget=N writes E as token
@@ -85,6 +86,8 @@ namespace q4 {
 // (never all digits, 2).
 const char * engine_version();
 
+class mmproj;  // q4_mmproj.h: the vision projector (serve_options::vision_proj)
+
 struct serve_options {
     // what INFO says (2)
     std::string arch  = "qwen4exp";  // INFO arch: the GGUF's general.architecture
@@ -133,6 +136,22 @@ struct serve_options {
     // Drafting (8; q4_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;
+
+    // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
+    // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,
+    // on the CPU, when a picture arrives - never at the start and never on the GPU. The picture is read from the
+    // request's MMI1 file, its rows are placed at the image tokens' positions, and the text after it goes on at the
+    // position the picture moved to (mtmd's M-RoPE rule, q4_vision.h).
+    std::shared_ptr<const mmproj> vision_proj;
+    int32_t vision_patch      = 0;  // INFO vision_patch: a side of the tower's patch grid
+    int32_t vision_merge      = 2;  // INFO vision_merge: the 2x2 spatial merge (a picture's sides are patch x merge)
+    int32_t vision_min_pixels = 0;  // INFO vision_min_pixels / vision_max_pixels: the tower's pixel budget
+    int32_t vision_max_pixels = 0;
+    int32_t image_token       = -1;  // INFO image_token / image_start / image_end: what the prompt's ids hold
+    int32_t image_start       = -1;
+    int32_t image_end         = -1;
+    std::string vision_off;         // why a --mmproj this start was given leaves pictures off ("" : none was given)
+    int                       vision_threads = 0;  // the tower's threads (0: the backend's)
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------

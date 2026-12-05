@@ -22,6 +22,7 @@ in the scratch folder.
 """
 from __future__ import annotations
 
+import array
 import filecmp
 import json
 import os
@@ -70,6 +71,8 @@ REPORT_Q4 = re.compile(r"^maya-qwen4moe:|^qwen4moe ")
 SERVE_LINE = re.compile(r"^qwen4moe serve: prompt \d+ tokens", re.M)
 QWEN4_LINE = re.compile(r"^maya-qwen4moe: .* is Qwen4, decided by ", re.M)   # plan 2.3: the deciding signal
 EOG_GOLDENS = ROOT / "tests" / "qwen4moe" / "eog_goldens.json"   # llama.cpp's end sets for the tiny GGUFs
+VISION_DIR = ROOT / "tests" / "qwen4moe" / "vision"             # the tiny tower and libmtmd's own dumps (plan 1.2b)
+MMPROJ_TINY = VISION_DIR / "mmproj-q4vis-tiny-f32.gguf"   # patch 4, merge 2, rows 64 wide (q4tiny-full's n_embd)
 # GLM's flags, as the Models page writes them into a config it takes for GLM's (serve/models.py): PROTOCOL.md 1.1
 GLM_FLAGS = (("--vram-reserve-mib", "512"), ("--expert-cache", "auto"), ("--kv-streaming", "off"),
              ("--kv-resident", "2"), ("--dflash", "draft.gguf"))
@@ -81,6 +84,35 @@ except Exception:  # noqa: BLE001 - the same pattern, should the tool not import
 
 def kv(line: str) -> dict:
     return dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+
+
+# ------------------------------------------------------------------ the Q4O1 dumps of the vision fixtures
+def q4o_read(path) -> dict:
+    """The named arrays of a Q4O1 file (tests/qwen4moe/q4o.h): name -> (dtype, dims, values)."""
+    data = Path(path).read_bytes()
+    if data[:4] != b"Q4O1":
+        raise ValueError(f"{path} is not a Q4O1 dump")
+    count, = struct.unpack_from("<I", data, 4)
+    at = 8
+    out = {}
+    for _ in range(count):
+        name_len, = struct.unpack_from("<I", data, at)
+        at += 4
+        name = data[at:at + name_len].decode()
+        at += name_len
+        dtype, ndim = struct.unpack_from("<II", data, at)
+        at += 8
+        dims = struct.unpack_from(f"<{ndim}Q", data, at) if ndim else ()
+        at += 8 * ndim
+        n = 1
+        for d in dims:
+            n *= d
+        elem = {0: 4, 1: 4, 2: 8}[dtype]
+        raw = data[at:at + n * elem]
+        at += n * elem
+        out[name] = (dtype, dims, struct.unpack(f"<{n}{'f' if dtype == 0 else 'i' if dtype == 1 else 'q'}", raw)
+                     if n else ())
+    return out
 
 
 # ------------------------------------------------------------------ the GGUF header (key/value section only)
@@ -1262,6 +1294,196 @@ class Qwen4moeContract(unittest.TestCase):
         r2 = self.check(d, rewrite, 4)
         self.assertLess(r2["reused"], pos, f"a point at the position without tail= ({r2['reused']} of {pos})")
         self.quit(proc2, "the no-tail engine")
+
+    # ---------------------------------------------------------------- pictures in a chat (11.20b, GENI)
+    _help = None
+
+    def needs_the_vision_tower(self):
+        """The pictures' tests compare with libmtmd's own tokens and need --mmproj: a stand-in engine (the serve suite
+        runs this file against serve/qwen4moe_fake_engine.py) has neither, and they are then skipped."""
+        if not MMPROJ_TINY.is_file():
+            self.skipTest(f"the tiny vision fixtures are not there ({VISION_DIR})")
+        if type(self)._help is None:
+            r = subprocess.run([ENGINE, "--help"], capture_output=True, text=True, timeout=120)
+            type(self)._help = (r.stdout or "") + (r.stderr or "")
+        if "--mmproj" not in type(self)._help:
+            self.skipTest("this engine takes no --mmproj (a stand-in): the pictures' tests need maya-qwen4moe")
+
+    def pictures_engine(self):
+        """An engine started with --mmproj (the tiny Qwen3-VL tower): (process, lines, its INFO keys)."""
+        self.needs_the_vision_tower()
+        proc, lines, _ = self.spawn("pictures", self.args + ["--mmproj", str(MMPROJ_TINY)])
+        ready, _, info, _ = self.wait_ready(lines)
+        if ready is None:
+            self.fail(f"the engine with --mmproj gave no READY (exit code {proc.poll()})")
+        self.assertEqual(info.get("vision"), "qwen4moe", f"the engine took --mmproj but reads no pictures: {info}")
+        return proc, lines, info
+
+    def image_token_id(self) -> int:
+        """The vocabulary's <|image_pad|> (what the tiny model's template writes between its vision tokens)."""
+        tokens = gguf_metadata(GGUF).get("tokenizer.ggml.tokens") or []
+        return tokens.index("<|image_pad|>")
+
+    def picture_chat(self, info=None) -> tuple[list[int], Path]:
+        """The golden chat of e2e.q4o (text, the nonsquare picture, text) as ids, and its picture as an MMI1 file."""
+        pad = int(info["image_token"]) if info else self.image_token_id()
+        n_rows = self.e2e["image_n_tokens"][2][0]
+        ids = [*self.e2e["tokens0"][2], *([pad] * n_rows), *self.e2e["tokens2"][2]]
+        width, height = self.nonsquare["chunk0.size"][2]          # (96, 48): the size libmtmd resized it to
+        rgb = (VISION_DIR / "nonsquare.rgb").read_bytes()
+        self.assertEqual(len(rgb), width * height * 3)
+        path = Path(self.tmp.name) / "picture.mmi1"               # MMI1: magic, count, start, size, the pixels
+        path.write_bytes(struct.pack("<4si", b"MMI1", 1) +
+                         struct.pack("<qii", self.e2e["image_pos0"][2][0], width, height) + rgb)
+        return ids, path
+
+    def test_34_a_chat_with_a_picture(self):
+        """11.20b [D11] GENI: the engine reads the picture with its own tower on the CPU, at the image tokens'
+        positions, and writes libmtmd's own tokens for that chat (tests/qwen4moe/vision/e2e.q4o)."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        proc, lines, info = self.pictures_engine()
+        self.assertEqual(info.get("vision"), "qwen4moe", info)
+        self.assertEqual(int(info["vision_patch"]), 4, info)      # (the tiny mmproj: patch 4, merge 2, factor 8)
+        self.assertEqual(int(info["vision_merge"]), 2, info)
+        self.assertEqual(int(info["vision_min_pixels"]), 8 * 64, info)
+        self.assertEqual(int(info["vision_max_pixels"]), 4096 * 64, info)
+        ids, geni = self.picture_chat(info)
+        line = f"GENI 8 {self.keys()} {geni} {','.join(map(str, ids))}"
+        got = self.gen(8, ids=ids, raw=line, proc=proc, lines=lines)
+        r = self.check(got, ids, 8)
+        self.assertEqual(r["finish"], "length", got["DONE"])
+        self.assertEqual(got["T"], list(self.e2e["gen_tokens"][2]),
+                         f"the tokens after the picture are not libmtmd's for this chat: {got['T']}")
+        notes = [n for n in got["NOTE"] if "vision tower reads" in n]
+        self.assertEqual(len(notes), 1, f"the picture was read {len(notes)} times: {got['NOTE']}")
+        self.assertIn(f"at position {self.e2e['image_pos0'][2][0]}", notes[0])
+        self.quit(proc, "the pictures' engine")
+
+    def test_35_encode_image_writes_those_rows(self):
+        """11.20b [D11] --encode-image on the same GENI file writes the rows the golden holds: the one-off path and the
+        served one are one tower, one prepare and one encode."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        _, geni = self.picture_chat()
+        out = Path(self.tmp.name) / "rows.f32"
+        p = subprocess.run([ENGINE, "--mmproj", str(MMPROJ_TINY), "--encode-image", str(geni),
+                            "--dump-image", str(out), "--cpu-threads", "2"],
+                           capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 0, f"--encode-image failed: {p.stderr[-800:]}")
+        rows = array.array("f")
+        rows.frombytes(out.read_bytes())
+        ref = self.e2e["image_embd"][2]
+        self.assertEqual(len(rows), len(ref), f"{len(rows)} values written, the golden holds {len(ref)}")
+        worst = max(abs(a - b) for a, b in zip(rows, ref)) / max(abs(x) for x in ref)
+        self.assertLessEqual(worst, 1e-3, f"the rows differ from libmtmd's by {worst:.2e} (relative)")
+        said = p.stdout + p.stderr
+        self.assertIn(f"text position {self.e2e['image_pos0'][2][0]}", said)
+        self.assertIn(f"continues at {self.e2e['image_pos0'][2][0] + self.e2e['image_n_pos'][2][0]}", said)
+
+    def test_36_kept_conversation_with_a_picture(self):
+        """11.20b [D11, 7.3] PAUSE keep with a picture, then the next turn sends the picture again: the rows are kept
+        (the tower does not run again), the prompt goes on from the kept state, and the answer is one run's."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        proc, lines, info = self.pictures_engine()
+        ids, geni = self.picture_chat(info)
+
+        def line(max_new, prompt_ids):
+            return f"GENI {max_new} {self.keys()} {geni} {','.join(map(str, prompt_ids))}"
+
+        sent: dict = {}
+
+        def pause_after(k, toks):                 # (this engine's stdin, not the class's)
+            if k == 4 and "t" not in sent:
+                sent["t"] = time.monotonic()
+                self.send("PAUSE keep", proc)
+
+        n = self.max_room(ids)                    # (a long answer: PAUSE lands before the end)
+        got = self.gen(n, ids=ids, raw=line(n, ids), proc=proc, lines=lines, on_token=pause_after)
+        first = self.check(got, ids, n)
+        self.assertEqual(first["finish"], "cancel", got["DONE"])
+        self.prompt_end(got, sent, "PAUSE keep with a picture")
+        part = got["T"]
+        follow = ids + part
+        again = self.gen(8, ids=follow, raw=line(8, follow), proc=proc, lines=lines)
+        second = self.check(again, follow, 8)
+        self.assertEqual(second["finish"], "length", again["DONE"])
+        self.assertGreaterEqual(second["reused"], len(ids) - 1,
+                                f"the follow-up reused {second['reused']} of the {len(ids)} prompt tokens")
+        self.assertEqual([n for n in again["NOTE"] if "vision tower reads" in n], [],
+                         f"the kept conversation read the picture again: {again['NOTE']}")
+        whole = self.gen(len(part) + 8, ids=ids, raw=line(len(part) + 8, ids), proc=proc, lines=lines)
+        self.check(whole, ids, len(part) + 8)
+        self.assertEqual(part + again["T"], whole["T"], "the kept answer and its follow-up wrote other tokens than "
+                                                       "one run")
+        self.quit(proc, "the pictures' engine")
+
+    def test_37_pictures_without_mmproj(self):
+        """11.20b [D11] a GENI to an engine started without --mmproj: one ERR naming the flag, DONE cancel, nothing
+        read."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        proc, lines, _ = self.spawn_ready("no-mmproj", self.args)
+        ids, geni = self.picture_chat()
+        got = self.gen(4, ids=ids, proc=proc, lines=lines, allow_err=True,
+                       raw=f"GENI 4 {self.keys()} {geni} {','.join(map(str, ids))}")
+        self.refused(got, len(ids), "GENI without --mmproj")
+        self.assertIn("--mmproj", got["ERR"][-1][1], got["ERR"])
+        self.assertIn("GENI", got["ERR"][-1][1], got["ERR"])
+        self.quit(proc, "an engine without --mmproj")
+
+    def test_38_a_broken_picture_file(self):
+        """11.20b [3.3, 4.9] a truncated MMI1 file, and a picture placed past the prompt's ids: ERR naming it."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        proc, lines, info = self.pictures_engine()
+        ids, geni = self.picture_chat(info)
+        bad = Path(self.tmp.name) / "bad.mmi1"
+        bad.write_bytes(b"MMI1" + struct.pack("<i", 3) + bytes(8))       # (says 3 pictures, holds none)
+        got = self.gen(4, ids=ids, proc=proc, lines=lines, allow_err=True,
+                       raw=f"GENI 4 {self.keys()} {bad} {','.join(map(str, ids))}")
+        self.refused(got, len(ids), "a truncated MMI1 file")
+        self.assertIn("truncated", got["ERR"][-1][1])
+        width, height = self.nonsquare["chunk0.size"][2]
+        short = Path(self.tmp.name) / "short.mmi1"                        # (placed at the prompt's last id)
+        short.write_bytes(struct.pack("<4si", b"MMI1", 1) + struct.pack("<qii", len(ids) - 1, width, height) +
+                          (VISION_DIR / "nonsquare.rgb").read_bytes())
+        got = self.gen(4, ids=ids, proc=proc, lines=lines, allow_err=True,
+                       raw=f"GENI 4 {self.keys()} {short} {','.join(map(str, ids))}")
+        self.refused(got, len(ids), "a picture past the prompt's ids")
+        self.assertIn("image tokens", got["ERR"][-1][1])
+        self.quit(proc, "the pictures' engine")
+
+    def test_39_the_answer_after_a_picture_sits_where_the_text_goes_on(self):
+        """11.20b [3.3, D11] a GENI whose prompt ends at its last image token: the answer's first token takes the
+        position the text after the picture continues at (p0 + max(nx, ny)), so the tokens after it are the ones the
+        same prompt with that first token in it gives.  --prompt-cache 0: both are read with the same chunking."""
+        self.needs_the_vision_tower()
+        self.e2e = q4o_read(VISION_DIR / "e2e.q4o")
+        self.nonsquare = q4o_read(VISION_DIR / "nonsquare.q4o")
+        proc, lines, _ = self.spawn_ready("after-a-picture", self.args + ["--mmproj", str(MMPROJ_TINY),
+                                                                         "--prompt-cache", "0"])
+        ids, geni = self.picture_chat()
+        ids = ids[:self.e2e["image_pos0"][2][0] + self.e2e["image_n_tokens"][2][0]]   # (stops at the picture's last row)
+
+        def line(max_new, prompt):
+            return f"GENI {max_new} {self.keys()} {geni} {','.join(map(str, prompt))}"
+
+        first = self.gen(3, ids=ids, raw=line(3, ids), proc=proc, lines=lines)
+        self.check(first, ids, 3)
+        follow = ids + first["T"][:1]
+        again = self.gen(3, ids=follow, raw=line(3, follow), proc=proc, lines=lines)
+        self.check(again, follow, 3)
+        self.assertEqual(first["T"][1:], again["T"][:2],
+                         f"a prompt that ends at its picture, then the same tokens in the prompt: {first['T']} and "
+                         f"{again['T']} (the answer's position after the picture is not mtmd's)")
+        self.quit(proc, "the engine after a picture")
 
     def test_90_quit_mid_request(self):
         """11.22 [D12] QUIT during a request: its DONE ... cancel, then only NOTE lines, exit code 0 in time."""

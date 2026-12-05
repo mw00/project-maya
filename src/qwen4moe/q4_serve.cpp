@@ -6,8 +6,9 @@
 #include "q4_serve.h"
 
 #include "q4_convo.h"
-
+#include "q4_mmproj.h"
 #include "q4_sampler.h"
+#include "q4_vision.h"
 
 #include <algorithm>
 #include <atomic>
@@ -246,6 +247,7 @@ bool to_ids(const char * b, const char * e, std::vector<int32_t> & out, std::str
 
 struct gen_req {
     bool                 geni    = false;
+    std::string          pictures;  // GENI: the MMI1 file (read while the request runs; the server deletes it after)
     int64_t              max_new = 0;
     std::vector<int32_t> ids;
     int64_t              n_ids = 0;  // the DONE's prompt_tokens for a refusal: 0 while the ids are not counted
@@ -271,6 +273,7 @@ struct gen_req {
 
     void reset() {
         geni    = false;
+        pictures.clear();
         max_new = 0;
         ids.clear();
         n_ids = 0;
@@ -325,10 +328,15 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
         return strf("max_new must be at least 1, not %lld", (long long) r.max_new);
     }
     if (r.geni) {
-        return "GENI: this engine reads no pictures (it has no vision tower, INFO vision=none); "
-               "send the prompt with GEN";
+        // (3.3: the second-to-last field is the pictures' MMI1 file, an absolute path written as it is; whether this
+        // start reads pictures at all is decided where the request runs - INFO vision says it)
+        const field & pf = f[f.size() - 2];
+        if (pf.b == pf.e) {
+            return "GENI: the pictures' file is an empty path";
+        }
+        r.pictures.assign(pf.b, pf.e);
     }
-    const size_t keys_end = f.size() - 1;
+    const size_t keys_end = f.size() - (r.geni ? 2 : 1);
     for (size_t i = 2; i < keys_end; ++i) {
         const char * eq = f[i].b;
         while (eq < f[i].e && *eq != '=') {
@@ -558,6 +566,56 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
         }
     }
     return "";
+}
+
+// --- a prompt with pictures (3.3, GENI) ------------------------------------------------------------------------
+
+// One request's prompt laid out for the backend: a run of text tokens, a picture's rows, text again. A prompt without
+// a picture is one token piece, exactly as before. A prompt with one carries every token's position, because the text
+// after a picture continues at the position the picture ended at (p0 + max(nx, ny)), not one past its last index -
+// mtmd's M-RoPE rule, q4_vision.h's vision_text_positions / vision_text_advance.
+struct prompt_plan {
+    struct piece {
+        int64_t         at     = 0;  // the index in the prompt's ids of its first input
+        int64_t         n      = 0;  // the inputs it covers
+        const int32_t * tokens = nullptr;  // n ids, or
+        const float *   embd   = nullptr;  // n rows of n_embd floats,
+        const int32_t * pos    = nullptr;  // with their positions: n for tokens, 4 a row for embd
+    };
+    std::vector<piece>                                pieces;
+    std::vector<std::shared_ptr<const vision_output>> held;       // the pictures the pieces point into
+    std::vector<int32_t>                              token_pos;  // every token's position (a picture was read)
+    std::string                                       signature;  // the pictures and where they sit ("" : none)
+    int64_t                                           n = 0;
+    // The position the first token of the answer takes (mtmd's p0 + max(nx, ny) when the prompt ends at a picture);
+    // -1: no picture, so the answer continues one past the sequence's last position, as it always has.
+    int32_t next_pos = -1;
+    bool has_pictures() const { return !held.empty(); }
+};
+
+// A picture's bytes, as the key of the rows the tower made of it (a conversation sends its pictures with every turn).
+uint64_t picture_digest(const rgb_image & pic) {
+    uint64_t h = 1469598103934665603ull;  // (FNV-1a; a cache key, not a checksum anyone else reads)
+    const auto eat = [&h](const void * p, size_t n) {
+        const unsigned char * b = (const unsigned char *) p;
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ b[i]) * 1099511628211ull;
+        }
+    };
+    const int32_t wh[2] = {pic.width, pic.height};
+    eat(wh, sizeof wh);
+    eat(pic.rgb.data(), pic.rgb.size());
+    return h;
+}
+
+// The restore points of `all` (the prompt's, in id indices) that this append covers: (from, to].
+void snaps_between(const std::vector<int64_t> & all, int64_t from, int64_t to, std::vector<int64_t> & out) {
+    out.clear();
+    for (int64_t q : all) {
+        if (q > from && q <= to) {
+            out.push_back(q);
+        }
+    }
 }
 
 // --- the reader's and the worker's shared state ----------------------------------------------------------------
@@ -882,11 +940,20 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d lookup=%d "
+    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
-                         (unsigned long long) bi.experts_ram, token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0,
-                         opt.draft.lookup ? 1 : 0);
+                         (unsigned long long) bi.experts_ram, opt.vision_proj ? "qwen4moe" : "none",
+                         token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+    if (opt.vision_proj) {
+        // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
+        l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
+                  opt.vision_merge, opt.vision_min_pixels, opt.vision_max_pixels);
+        if (opt.image_token >= 0) {
+            l += strf(" image_token=%d image_start=%d image_end=%d", opt.image_token, opt.image_start,
+                      opt.image_end);
+        }
+    }
     if (opt.mtp || opt.draft.lookup) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
     }
@@ -1257,6 +1324,23 @@ struct serve_session::impl {
     // the conversation cache (7): q4_convo
     convo cv;
 
+    // Pictures (3.3, GENI). The tower is built when the first picture arrives: its weights stay in the mmproj file,
+    // it runs on the CPU, and nothing of it is kept beside the model on a GPU. A picture's rows are kept by its
+    // pixels and the position it is placed at (cached_picture), so the next turn of a conversation costs the tower
+    // nothing: the KV cache holds the model's state of the picture, this holds what the picture cost to read.
+    std::unique_ptr<vision_tower> tower_;
+    struct cached_picture {
+        std::shared_ptr<const vision_output> out;
+        uint64_t                             bytes = 0;
+        uint64_t                             used  = 0;
+    };
+    std::map<std::string, cached_picture> pictures_;
+    uint64_t                              pictures_bytes = 0;
+    uint64_t                              picture_clock  = 0;
+    // The pictures the live conversation's state was read with: a prompt whose pictures differ (same ids, other
+    // pixels, or the same picture somewhere else) cannot go on from that state, so it is read from the start.
+    std::string                           last_picture_sig;
+
     // Several conversations (--parallel, 3.4): a slot per conversation, each with its own sequence (its own convo),
     // sampler, end set, logits and request. One thread drives them (the worker), a step each in turn.
     struct mslot {
@@ -1280,6 +1364,8 @@ struct serve_session::impl {
         std::vector<int32_t>                    st_written;  // starts= (3.2)
         std::vector<std::pair<int32_t, float>>  st_keep;
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
+        prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
+        std::string                             picture_sig; // the pictures its state was read with
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
@@ -1517,6 +1603,170 @@ struct serve_session::impl {
         return true;
     }
 
+    // --- pictures (3.3, GENI) -----------------------------------------------------------------------------------
+
+    // The tower, built the first time a picture arrives (never at the start: a text-only session pays nothing).
+    vision_tower & tower() {
+        if (!tower_) {
+            if (!opt.vision_proj) {
+                throw error("GENI: this engine reads no pictures (it was started without --mmproj); send the prompt "
+                            "with GEN");
+            }
+            vision_options vo;
+            vo.n_threads = opt.vision_threads > 0 ? opt.vision_threads : be.info().n_threads;
+            tower_.reset(new vision_tower(*opt.vision_proj, vo));
+        }
+        return *tower_;
+    }
+
+    // A picture's rows at the text position p0: the same arithmetic as --encode-image (the tower's own prepare(), then
+    // encode()), kept by the picture's pixels and p0. A miss runs the tower - the one slow step of a request with a
+    // picture, said on a NOTE line so the server's log and the watchdog see it.
+    std::shared_ptr<const vision_output> rows_for(const rgb_image & pic, int32_t p0) {
+        const std::string key = strf("%016llx:%d", (unsigned long long) picture_digest(pic), (int) p0);
+        const auto        it  = pictures_.find(key);
+        if (it != pictures_.end()) {
+            it->second.used = ++picture_clock;
+            return it->second.out;
+        }
+        const rgb_image prepared = tower().prepare(pic);  // (MMI1 brings the size already: a copy)
+        emit(strf("NOTE the vision tower reads a picture of %d x %d pixels (%d x %d after the resize) at position "
+                  "%d\n", pic.width, pic.height, prepared.width, prepared.height, (int) p0));
+        const clk::time_point          t0 = clk::now();
+        std::shared_ptr<vision_output> out(new vision_output(tower().encode(prepared, p0)));
+        const double                   ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        if (out->n_rows() <= 0 || (int64_t) out->embd.size() != out->n_rows() * out->n_embd ||
+            (int64_t) out->pos.size() != out->n_rows() * 4) {
+            throw error(strf("the vision tower gave %lld rows of %d for a picture of %d x %d pixels",
+                             (long long) out->n_rows(), out->n_embd, prepared.width, prepared.height));
+        }
+        const uint64_t bytes = (uint64_t) out->embd.size() * sizeof(float) + (uint64_t) out->pos.size() * sizeof(int32_t);
+        // room: the rows at most 512 MiB together (the least recently used first), and at most 64 entries - a count far
+        // above any prompt's pictures, since a turn walks them in prompt order: at 8 every turn dropped the picture it
+        // began with and missed on all of them (a kept conversation ran the tower again for every picture)
+        const uint64_t cap = UINT64_C(512) << 20;
+        while (!pictures_.empty() && (pictures_.size() > 64 || pictures_bytes + bytes > cap)) {
+            auto lru = pictures_.begin();
+            for (auto q = pictures_.begin(); q != pictures_.end(); ++q) {
+                if (q->second.used < lru->second.used) {
+                    lru = q;
+                }
+            }
+            pictures_bytes -= lru->second.bytes;
+            pictures_.erase(lru);
+        }
+        cached_picture cp;
+        cp.out   = out;
+        cp.bytes = bytes;
+        cp.used  = ++picture_clock;
+        pictures_bytes += bytes;
+        pictures_[key] = cp;
+        say(strf("maya-qwen4moe: vision: picture %d x %d, %lld rows of %d read in %s ms at position %d; the text "
+                 "after it continues at %d", prepared.width, prepared.height, (long long) out->n_rows(), out->n_embd,
+                 num(ms, 1).c_str(), (int) p0, (int) (p0 + out->n_pos)));
+        return out;
+    }
+
+    // Lays the request's prompt out (prompt_plan): text tokens, a picture's rows at the positions mtmd gives them,
+    // text again. Returns "" or the reason the request is refused. A prompt without pictures is one token piece and
+    // no positions, as every request was before.
+    std::string plan_prompt(const gen_req & r, prompt_plan & plan) {
+        plan = prompt_plan();
+        plan.n = (int64_t) r.ids.size();
+        if (!r.geni) {
+            plan.pieces.push_back(prompt_plan::piece{0, plan.n, r.ids.data(), nullptr, nullptr});
+            return "";
+        }
+        if (!opt.vision_proj) {
+            return "GENI: this engine reads no pictures (" +
+                   (opt.vision_off.empty() ? std::string("it was started without --mmproj, so it has no vision tower")
+                                           : "--mmproj could not be used: " + opt.vision_off) +
+                   "); send the prompt with GEN";
+        }
+        std::vector<mmi1_picture> pics;
+        try {
+            pics = vision_read_mmi1(r.pictures);
+        } catch (const std::exception & e) {
+            return std::string("GENI: ") + e.what();
+        }
+        if (pics.empty()) {
+            return "GENI: " + r.pictures + " holds no picture";
+        }
+        std::sort(pics.begin(), pics.end(),
+                  [](const mmi1_picture & a, const mmi1_picture & b) { return a.start < b.start; });
+        const int64_t n_embd = (int64_t) be.info().n_embd;
+        plan.token_pos.resize((size_t) plan.n);  // every input's t position (the text's are the tokens' positions)
+        int64_t next   = 0;                      // the position the next input gets
+        int64_t cursor = 0;
+        std::string sig;
+        for (size_t i = 0; i < pics.size(); ++i) {
+            const mmi1_picture & p = pics[i];
+            if (p.start < cursor || p.start >= plan.n) {
+                return strf("GENI: picture %zu is placed at %lld: it must lie inside the prompt's %lld ids and after "
+                            "the picture before it (input %lld)", i + 1, (long long) p.start, (long long) plan.n,
+                            (long long) cursor);
+            }
+            if (p.start - cursor > INT32_MAX - next) {
+                return strf("GENI: the text before picture %zu does not fit the positions an answer has", i + 1);
+            }
+            if (p.start > cursor) {
+                for (int64_t k = cursor; k < p.start; ++k) {
+                    plan.token_pos[(size_t) k] = (int32_t) (next + (k - cursor));
+                }
+                plan.pieces.push_back(prompt_plan::piece{cursor, p.start - cursor, r.ids.data() + cursor, nullptr,
+                                                         plan.token_pos.data() + cursor});
+                next += p.start - cursor;
+            }
+            std::shared_ptr<const vision_output> out;
+            try {
+                out = rows_for(p.image, (int32_t) next);
+            } catch (const std::exception & e) {
+                return std::string("GENI: ") + e.what();
+            }
+            const int64_t rows = out->n_rows();
+            if (out->n_embd != n_embd) {
+                return strf("GENI: the vision tower gave rows of %d, the text model reads %lld", out->n_embd,
+                            (long long) n_embd);
+            }
+            if (p.start + rows > plan.n) {
+                return strf("GENI: picture %zu needs %lld image tokens from %lld; the prompt's ids hold %lld",
+                            i + 1, (long long) rows, (long long) p.start, (long long) (plan.n - p.start));
+            }
+            if (opt.image_token >= 0) {
+                for (int64_t k = 0; k < rows; ++k) {
+                    if (r.ids[(size_t) (p.start + k)] != opt.image_token) {
+                        return strf("GENI: the prompt's ids from %lld are not the picture's image tokens (id %d); the "
+                                    "server writes %lld of them there", (long long) p.start, opt.image_token,
+                                    (long long) rows);
+                    }
+                }
+            }
+            for (int64_t k = 0; k < rows; ++k) {
+                plan.token_pos[(size_t) (p.start + k)] = out->pos[(size_t) (4 * k)];  // (all rows at p0)
+            }
+            plan.pieces.push_back(prompt_plan::piece{p.start, rows, nullptr, out->embd.data(), out->pos.data()});
+            plan.held.push_back(out);
+            sig += strf("%016llx@%lld;", (unsigned long long) picture_digest(p.image), (long long) next);
+            next += out->n_pos;
+            cursor = p.start + rows;
+        }
+        if (cursor < plan.n) {
+            for (int64_t k = cursor; k < plan.n; ++k) {
+                plan.token_pos[(size_t) k] = (int32_t) (next + (k - cursor));
+            }
+            plan.pieces.push_back(prompt_plan::piece{cursor, plan.n - cursor, r.ids.data() + cursor, nullptr,
+                                                     plan.token_pos.data() + cursor});
+        }
+        plan.signature = sig;
+        // where the answer's first token goes: after the prompt's last input. A prompt that ends at a picture's last
+        // row would otherwise put it at that row's t (p0) + 1 instead of the picture's advance (next)
+        if (next + (plan.n - cursor) > (int64_t) INT32_MAX) {
+            return "GENI: the prompt's last position does not fit the positions an answer has";
+        }
+        plan.next_pos = (int32_t) (next + (plan.n - cursor));
+        return "";
+    }
+
     void gen(const std::string & line, int64_t idx) {
         const clk::time_point t0 = clk::now();
         struct watch {  // the watchdog watches this request until its DONE is written (1.6)
@@ -1546,6 +1796,14 @@ struct serve_session::impl {
                 why = e.what();
             }
         }
+        if (!why.empty()) {
+            refuse(why, r.n_ids, idx);
+            return;
+        }
+        // the prompt's layout: text tokens, a picture's rows, text again (3.3). A picture is read by the tower here,
+        // before anything is read into the model.
+        prompt_plan plan;
+        why = plan_prompt(r, plan);
         if (!why.empty()) {
             refuse(why, r.n_ids, idx);
             return;
@@ -1580,32 +1838,57 @@ struct serve_session::impl {
                 ao.cvec   = cvec_on;
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
-                reused            = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold);
+                // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
+                const bool pictures_differ = plan.has_pictures() && plan.signature != last_picture_sig;
+                reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
+                                               opt.no_reuse || r.cold || pictures_differ);
+                const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
-                // the prompt (one PP line per step; the control lines looked at between steps)
+                // the prompt: its pieces (a picture's rows among the text's tokens), one PP line per step; the control
+                // lines are looked at between steps
                 ao.logits     = logits_mode::last;
                 ao.logits_out = &logits;
                 ao.chunk      = opt.prefill_chunk;
-                ao.progress = [&](int64_t done, int64_t) {
-                    const double ms = ms_between(t0, clk::now());
-                    emit(strf("PP %lld %lld %s %s %lld\n", (long long) (reused + done), (long long) n,
-                              num(ms, 1).c_str(), num(ms > 0.0 ? (double) done * 1000.0 / ms : 0.0, 1).c_str(),
-                              (long long) reused));
-                    stopped_by = halted(idx);
-                    return stopped_by == halt::none && !out_broken;
-                };
-                seq_input pin;
-                pin.n      = n - reused;
-                pin.tokens = r.ids.data() + reused;
                 logits.clear();
-                const append_result ar = be.append(seq, pin, ao);
-                cv.read(r.ids, reused, ar.n_done, ar.snaps);
-                read      = ar.n_done;
+                int64_t done_before = 0;  // the inputs of the pieces before this one (from `reused` on)
+                bool    quiet       = stopped_by != halt::none || out_broken;
+                for (size_t pi = 0; !quiet && pi < plan.pieces.size(); ++pi) {
+                    const prompt_plan::piece & pc = plan.pieces[pi];
+                    if (pc.at + pc.n <= reused) {
+                        continue;
+                    }
+                    const int64_t skip = std::max<int64_t>(0, reused - pc.at);
+                    seq_input     pin;
+                    pin.n = pc.n - skip;
+                    if (pc.tokens) {
+                        pin.tokens = pc.tokens + skip;
+                        pin.pos    = pc.pos ? pc.pos + skip : nullptr;
+                    } else {
+                        pin.embd = pc.embd + skip * (int64_t) be.info().n_embd;
+                        pin.pos  = pc.pos + 4 * skip;
+                    }
+                    snaps_between(snaps, pc.at + skip, pc.at + pc.n, ao.snap_at);
+                    ao.progress = [&](int64_t done, int64_t) {
+                        const double ms = ms_between(t0, clk::now());
+                        emit(strf("PP %lld %lld %s %s %lld\n", (long long) (reused + done_before + done),
+                                  (long long) n, num(ms, 1).c_str(),
+                                  num(ms > 0.0 ? (double) (done_before + done) * 1000.0 / ms : 0.0, 1).c_str(),
+                                  (long long) reused));
+                        stopped_by = halted(idx);
+                        return stopped_by == halt::none && !out_broken;
+                    };
+                    const append_result ar = be.append(seq, pin, ao);
+                    cv.read(r.ids, pc.at + skip, ar.n_done, ar.snaps);
+                    read += ar.n_done;
+                    done_before += ar.n_done;
+                    quiet = stopped_by != halt::none || out_broken || ar.n_done != pin.n;
+                }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
+                last_picture_sig = plan.signature;
 
-                if (stopped_by == halt::none && ar.n_done == pin.n) {
+                if (stopped_by == halt::none && !out_broken && read == n - reused) {
                     if (logits.size() != n_vocab) {
                         throw error(strf("the backend gave %zu logits for a vocabulary of %u", logits.size(),
                                          n_vocab));
@@ -1647,6 +1930,7 @@ struct serve_session::impl {
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
+                    ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
                     ds.halted       = [&]() {
@@ -1947,21 +2231,45 @@ struct serve_session::impl {
             return;
         }
         if (!s.prepared) {
-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at);
+            // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
+            const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
+            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
             s.prepared = true;
+            s.picture_sig = s.plan.signature;
         }
         const int64_t total = (int64_t) s.r.ids.size() - s.reused;
-        const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk), total - s.off);
+        const int64_t off   = s.reused + s.off;  // the id index the next input is
+        // the piece this input belongs to (a picture's rows are appended with their own positions)
+        const prompt_plan::piece * pc = nullptr;
+        for (const prompt_plan::piece & p : s.plan.pieces) {
+            if (off >= p.at && off < p.at + p.n) {
+                pc = &p;
+                break;
+            }
+        }
+        if (pc == nullptr) {
+            throw error(strf("serve: the prompt's plan does not cover input %lld", (long long) off));
+        }
+        const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
+                                                std::min(total - s.off, pc->at + pc->n - off));
         append_options ao;
         ao.logits     = logits_mode::last;
         ao.logits_out = &s.logits;
         ao.chunk      = chunk;
-        seq_input pin;
-        pin.n      = chunk;
-        pin.tokens = s.r.ids.data() + s.reused + s.off;
+        const int64_t skip = off - pc->at;
+        seq_input     pin;
+        pin.n = chunk;
+        if (pc->tokens) {
+            pin.tokens = pc->tokens + skip;
+            pin.pos    = pc->pos ? pc->pos + skip : nullptr;
+        } else {
+            pin.embd = pc->embd + skip * (int64_t) be.info().n_embd;
+            pin.pos  = pc->pos + 4 * skip;
+        }
+        snaps_between(s.snap_at, off, off + chunk, ao.snap_at);
         s.logits.clear();
         const append_result ar = be.append(s.cv->seq(), pin, ao);
-        s.cv->read(s.r.ids, s.reused + s.off, ar.n_done, ar.snaps);
+        s.cv->read(s.r.ids, off, ar.n_done, ar.snaps);
         s.off += ar.n_done;
         s.read      = s.off;
         s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2161,6 +2469,26 @@ struct serve_session::impl {
         }
         s.rid      = rid;
         s.r        = std::move(tmp);
+        // the prompt's layout (3.3): a picture is read by the tower here, before the slot is taken
+        s.plan          = prompt_plan();
+        const std::string plan_why = plan_prompt(s.r, s.plan);
+        if (!plan_why.empty()) {
+            const int64_t n_ids = s.r.n_ids;
+            s.r                 = gen_req();
+            s.rid               = -1;
+            refuse_rid(rid, plan_why, n_ids);
+            return;
+        }
+        if (s.plan.has_pictures() && !s.plan.pieces.empty() && s.plan.pieces.back().tokens == nullptr) {
+            // the answer's first token would take the position after the picture (p0 + max(nx, ny)), and a batched
+            // step (several conversations at once) appends its tokens one past the sequence's last position
+            const int64_t n_ids = s.r.n_ids;
+            s.r                 = gen_req();
+            s.rid               = -1;
+            refuse_rid(rid, "GENI: a prompt that ends at its picture needs --parallel 1 (a batched step places its "
+                            "tokens one past the sequence's last position)", n_ids);
+            return;
+        }
         // the watchdog (1.6) watches this request from now, as the single path's `watch` does
         wd_last.store(now_ns());
         wd_req.store(rid);

@@ -203,8 +203,8 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `mtp` | speculation_modes (server.py:3050-3051); settings.js:563-567; monitor.js:378; maya_bench.py:556 | 0/1 | MTP drafting on | 1 when this start drafts with the model's MTP block (8) |
 | `lookup` | speculation_modes (server.py:3054-3056) | 0/1 | prompt-lookup drafting on | 1 when this start drafts with the prompt lookup (8); with either source on, INFO also has `spec_min_p=<p>` |
 | `dspark`, `dflash`, `dfly2` | speculation_modes; settings.js:563-566; monitor.js:378 | 0/1 | other engines' drafters | never |
-| `vision` | server.py:8525-8559 (exactly `ds4`, `ling`, `hy4`, `mm3` pick an in-engine tower; `off` = "its tower did not load"); `/v1/status` (server.py:4271-4273) | str | the in-engine vision tower | **day one**: `none`; later `qwen4moe` (needs a server branch), `off` when `--mmproj` failed |
-| `vision_patch`, `vision_merge`, `vision_min_pixels`, `vision_max_pixels`, `image_token`, `image_start`, `image_end` | serve/mm3_vision.py:37-45, serve/ling_vision.py:31-45, serve/hy4_vision.py:31-40, serve/ds4_vision.py:36-45 | int | the picture geometry the server resizes to | later |
+| `vision` | server.py:8525-8559, 8726-8736 (exactly `ds4`, `ling`, `hy4`, `mm3` and `qwen4moe` pick an in-engine tower; `off` = "its tower did not load"); `/v1/status` (server.py:4271-4273) | str | the in-engine vision tower | **day one**: `none`; `qwen4moe` when started with `--mmproj` (3.3, serve/qwen4moe_vision.py), `off` when `--mmproj` failed |
+| `vision_patch`, `vision_merge`, `vision_min_pixels`, `vision_max_pixels`, `image_token`, `image_start`, `image_end` | serve/mm3_vision.py:37-45, serve/ling_vision.py:31-45, serve/hy4_vision.py:31-40, serve/ds4_vision.py:36-45, serve/qwen4moe_vision.py:35-72 | int | the picture geometry the server resizes to | **day one** with `--mmproj` (`image_token`, `image_start`, `image_end` too when the vocabulary holds the template's tokens); none on a text-only start |
 | `vision_room`, `vision_room_mib`, `vision_gpu`, `vision_mib` | server.py:8529-8545 | str / int | where a picture's room comes from | later |
 | `vision_lend` | server.py:8563-8569; test_engine_contract.py:50 | int (bytes) | memory lent to the external encoder (VLEND) | never (omit) |
 | `cpu_threads` | tools/calibrate_glm.py:310; tools/calibrate_ds4_tp.py:310-316 | int | CPU threads the engine computes with | **day one** |
@@ -318,8 +318,15 @@ The server sends GENI only when it has pictures for the request; a text-only eng
   geometry (vision_patch x vision_merge multiples).
 - **DSI1** (serve/ds4_vision.py:177-183): the MMI1 layout with magic `"DSI1"`.
 
-qwen4moe later: its own Qwen3-VL tower (plan section 3) fits MMI1 with `INFO vision=qwen4moe` and the geometry keys,
-plus a `serve/qwen4moe_vision.py` and a branch beside server.py:8525-8559. The server deletes the file after the
+qwen4moe reads MMI1 with its own Qwen3-VL tower (`INFO vision=qwen4moe`, the geometry keys of section 2, serve/
+qwen4moe_vision.py, the server branch beside server.py:8726-8736): started with `--mmproj`, one picture per record,
+its `start` the index of its first image token in the ids (the template's `<|vision_start|>` and `<|vision_end|>`
+stay text; the one `<|image_pad|>` it writes becomes `(height / 32) x (width / 32)` of them, in the file's order). The
+tower runs on the CPU when the request arrives, and its rows go at the positions mtmd gives a chat with pictures
+(the text after a picture continues at `p0 + max(nx, ny)`); the rows are kept by the picture's pixels and its
+position, so a kept conversation runs the tower for nothing. A start without `--mmproj` answers GENI with an ERR
+naming the flag (4.9, 7.3), and so does a prompt that ends at its picture with several conversations (`multi=`, 3.4:
+a batched step places its tokens one past the sequence's last position). The server deletes the file after the
 request; the engine MUST read it during the request and not keep the path.
 
 ### 3.4 Several conversations (`multi=`)
@@ -739,7 +746,10 @@ file (name, size and a fingerprint of its bytes), the architecture, the K/V type
 checked again by the backend before it is used; a file or record that fails a check is skipped (a `slots:` log line,
 9.4) and the prompt reads from 0. The dashboard's context reload ends the engine with QUIT (1.1), so its kept
 conversations survive the reload (a larger context reads them all; a smaller one refuses those longer than it).
-Conversations with pictures are not kept (this engine reads none: GENI is refused).
+Conversations with pictures are kept: their state is read again with the same pictures at the same positions (the
+rows are kept by the picture's pixels and its position, so the tower does not run again), and a prompt whose pictures
+are not the ones its state was read with - other pixels, or the same picture somewhere else - reads the state from 0.
+A GENI to an engine started without `--mmproj` is refused (ERR naming the flag).
 
 ### 7.4 Restore points from the server (`marks=`, `tail=`, `shared=`)
 
@@ -940,8 +950,8 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
   last value.
 - D2 stdout start: INFO with `engine=<version> engine_kind=qwen4moe arch=<general.architecture> context=<N>
   kv=f16|q8 experts=<n> expert_slots=0 ram_slots=<n> vision=none spec=off mtp=0 cpu_threads=<n> logit_bias=1
-  logprobs=20 eos=<ids>` (the end set of 4.4), none of the server's own names (2); nothing else but NOTE / INFO
-  before `READY <N> stop pause`; `<N>` = `--max-context`.
+  logprobs=20 eos=<ids>` (the end set of 4.4; `vision=qwen4moe` and its geometry keys with `--mmproj`, 3.3), none of
+  the server's own names (2); nothing else but NOTE / INFO before `READY <N> stop pause`; `<N>` = `--max-context`.
 - D3 stderr start: first line `maya-qwen4moe: ...`; `drafting: off - ...`; `maya-qwen4moe: session is up ...` before
   READY.
 - D4 GEN with every key of 3.2 marked day one (`logprobs` and the engine's own `stop_ids` included); unknown keys
@@ -963,8 +973,9 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 - D10 `think_budget` / `think_end` as 6.2.
 - D11 ERR + DONE `cancel` in one flush for everything 4.9 lists: bad ids, a malformed line or value (non-finite
   reals, `penalty_repeat <= 0`, a seed that is not digits, ...), `len(ids) + max_new + 8 > context` for a `max_new`
-  of any length (nothing read, no PP), GENI (text only), non-finite logits (`non-finite` in the message, state
-  dropped). VLEND, VRECLAIM and unknown commands: ERR alone.
+  of any length (nothing read, no PP), GENI on a start without `--mmproj` and a GENI whose MMI1 file or picture
+  placement the engine refuses (4.9, 3.3), non-finite logits (`non-finite` in the message, state dropped). VLEND,
+  VRECLAIM and unknown commands: ERR alone.
 - D12 QUIT (also mid-request: DONE `cancel` first) and the end of stdin: exit code 0 within 50 s; stdout closed: exit
   code 1 (1.6); a Qwen3.8-Flash-Next file: exit code 2 before READY (1.6).
 
@@ -972,13 +983,11 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 
 `--parallel` with `multi=` (3.4); the server's draft ids for `--drafting auto` (8.1); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
-`reserve_short`, `arena_mib`, END (9.3, 1.6); vision: MMI1 GENI with `INFO vision=qwen4moe` and the geometry keys
-(3.3); kept conversations with pictures (7.3);
+`reserve_short`, `arena_mib`, END (9.3, 1.6);
 `cvec=`, `ablate=`; the tune key `cpu_threads`. Server-side work these need is
 listed in this step's issues (web/monitor.js and settings.js entries, REPORT_LINES, models.py's trained context and
 CONTEXT_TESTED and a qwen4moe branch in its `apply()` instead of GLM's flags, the server's stop ids and `ignore_eos`
-bans for a Qwen4 vocabulary taking the engine's end set (4.4), the Qwen4 tokenizer's eos, the restore-point rule, a
-vision branch).
+bans for a Qwen4 vocabulary taking the engine's end set (4.4), the Qwen4 tokenizer's eos, the restore-point rule).
 
 ## 11. Checklist for the contract test
 
@@ -1047,7 +1056,17 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     (4.9); then the engine answers as before.
 19. `test_19_room` [D11] a prompt of N + 1 ids (refused within 5 s), `max_new = N`, `max_new = 2^63 - 1` and a
     26-digit `max_new`: refused; `len(ids) + max_new + 8 == N`: accepted.
-20. `test_20_geni_text_only` [D11] GENI with an SVE1 file: refused.
+20. `test_20_geni_text_only` [D11] GENI with an SVE1 file: refused (a start without `--mmproj` names the flag; with
+    it, the file is not MMI1 - 3.3).
+20b. `test_34_a_chat_with_a_picture`, `test_35_encode_image_writes_those_rows`, `test_36_kept_conversation_with_a_
+    picture`, `test_37_pictures_without_mmproj`, `test_38_a_broken_picture_file`,
+    `test_39_the_answer_after_a_picture_sits_where_the_text_goes_on` [D11, 3.3, 7.3] an engine started
+    with `--mmproj` (the tiny Qwen3-VL tower, tests/qwen4moe/vision/mmproj-q4vis-tiny-f32.gguf): INFO
+    `vision=qwen4moe` and the geometry keys; the golden chat's GENI reads the picture once at mtmd's position and
+    writes libmtmd's own tokens (e2e.q4o); `--encode-image` on the same file writes the golden's rows; PAUSE keep
+    and the next turn send the picture again with the tower not run again and the answer one run's; GENI to a start
+    without `--mmproj`, a truncated MMI1 file and a picture placed past the prompt's ids are each refused with the
+    reason. A stand-in engine (no `--mmproj`) skips them.
 21. `test_21_commands` [D11] VLEND, VRECLAIM, `ZZTOP 1` between requests: one ERR line each (never VLENT /
     VRECLAIMED); then the engine answers as before.
 22. `test_90_quit_mid_request`, `test_99_end_of_input` [D12] QUIT after the second token: DONE `cancel` at the next
@@ -1098,4 +1117,4 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     `cvec=2` refused (4.9), then the engine answers as before.
 
 Later items, for when those features land: DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
-(serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures.
+(serve/test_engine_contract.py:49-55, 193-236).

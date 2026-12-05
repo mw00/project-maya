@@ -236,6 +236,9 @@ struct decode_setup {
     // end of a change: held() then sees the sequence at that length.
     std::function<void(const std::vector<int32_t> &)> held;
     int64_t                                           sync_every = 0;
+    // optional: the position the first written token takes, when it is not one past the sequence's last position (a
+    // prompt that ends at a picture: the text continues at the picture's p0 + max(nx, ny), its rows all at p0).
+    int32_t                                           first_pos = -1;
 };
 
 class spec_decoder {
@@ -280,7 +283,10 @@ class spec_decoder {
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
     bool   forced_now() const;  // the thinking budget is spent, or WRAP came
     void   flush_carry();
-    void   rp_drop();
+    // the positions of the first append after a prompt that ended at a picture (nullptr otherwise, and from the second
+    // append on: those follow the sequence's own last position)
+    const int32_t * first_positions(size_t n);
+    void           rp_drop();
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
 
@@ -298,6 +304,8 @@ class spec_decoder {
 
     std::vector<int32_t> hist_;   // the prompt and everything written
     std::vector<int32_t> carry_;  // written tokens the sequence gave up in a rollback, to append again
+    std::vector<int32_t> first_pos_buf_;  // first_positions(): one per input of the request's first append
+    bool                 placed_  = false;  // the first append was made (its positions are not needed again)
     restore_point        rp_;     // at the sequence's length before the round (id -1: none)
     plan                 plan_;
     size_t               live0_ = 0;  // the inputs the sequence held at the start (the prompt)

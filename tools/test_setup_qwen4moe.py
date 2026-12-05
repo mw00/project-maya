@@ -895,6 +895,24 @@ class Config(TempDir):
         path, cfg = self.write(args(), ctx=100000)
         self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "100000")
 
+    def test_the_pictures_of_a_served_model(self):
+        """Pictures in a chat: the engine reads them in --serve (Q4S.SERVE_VISION), so the setup plans the projector
+        (mmproj-F16.gguf, plan D9) and writes --mmproj into the config; --no-vision leaves it out again."""
+        self.assertTrue(Q4S.SERVE_VISION, "pictures in a chat are off: no --mmproj would reach the config")
+        p = Q4S.plan(real_manifest(), "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p["mmproj"].hub, "mmproj-F16.gguf")
+        self.assertEqual(p["mmproj"].pin.size, EXTRA["mmproj-F16.gguf"])
+        self.assertIn(p["mmproj"], p["wants"])
+        d = self.root / "models" / "Qwen4-35B-A3B"
+        files = {"table": None, "mtp": None, "mmproj": d / "mmproj-F16.gguf"}
+        _, cfg = self.write(args(), files=files, options={"table": None, "mtp": "builtin", "vision": "F16"})
+        ar = cfg["args"]
+        self.assertEqual(ar[ar.index("--mmproj") + 1], str(files["mmproj"]))
+        self.assertEqual(cfg["installer"]["vision"], "F16")
+        self.assertIn(files["mmproj"], Q4S.model_files(cfg))
+        self.assertIsNone(Q4S.plan(real_manifest(), "ud-q4_k_xl", self.root, vision="off",
+                                   engine_flags=ALL_FLAGS)["mmproj"])
+
     def test_a_config_for_the_users_own_gguf(self):
         path, cfg = self.write(args(), key=None)
         self.assertEqual(path.name, "maya-qwen4.json")
@@ -1165,10 +1183,10 @@ class FakeInstall(TempDir):
         cfg = json.loads(got.read_text(encoding="utf-8"))
         ar = cfg["args"]
         self.assertEqual(ar[ar.index("--model") + 1], str(self.first))
-        # the engine takes --mmproj with --encode-image only and refuses it with --serve, so a config that carried it
-        # would exit 2: pictures are off until it reads the projector in --serve (Q4S.SERVE_VISION)
-        self.assertNotIn("--mmproj", ar)
-        self.assertIn("reads no pictures in --serve yet", out)
+        # pictures in a chat: the engine reads them in --serve (Q4S.SERVE_VISION), so the setup writes the projector
+        # into the config and the start's line says the model reads pictures
+        self.assertEqual(ar[ar.index("--mmproj") + 1], str(self.d / "mmproj-F16.gguf"))
+        self.assertIn("pictures: ON - mmproj-F16.gguf", out)
         # the built engine's own answer (--backends): the CUDA backend, the Q8_0 cache, the card it runs on
         self.assertEqual(ar[ar.index("--backend") + 1], "cuda")
         self.assertEqual(ar[ar.index("--kv") + 1], "q8")

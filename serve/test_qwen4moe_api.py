@@ -1175,7 +1175,8 @@ class FakeEngine(unittest.TestCase):
 class ContractOnTheFake(unittest.TestCase):
     def test_the_contract_test_passes_on_the_fake(self):
         """serve/test_qwen4moe_contract.py against the fake (MAYA_TEST_Q4_ENGINE: the wrapper this module wrote, the
-        tiny GGUF): every test runs, none is skipped, all pass - the contract checks itself in CPU CI."""
+        tiny GGUF): every test passes - the contract checks itself in CPU CI.  The fake has no vision tower, so the
+        pictures' tests (they need --mmproj and compare with libmtmd's own tokens) are skipped there."""
         env = {**os.environ, "MAYA_TEST_Q4_ENGINE": W.exe, "MAYA_TEST_Q4_GGUF": str(W.gguf)}
         env = {k: v for k, v in env.items() if not k.startswith("MAYA_Q4_FAKE")}
         run = subprocess.run([sys.executable, "-m", "unittest", "serve.test_qwen4moe_contract"], cwd=str(ROOT),
@@ -1185,7 +1186,7 @@ class ContractOnTheFake(unittest.TestCase):
         ran = re.search(r"^Ran (\d+) tests? in ", run.stderr, re.M)
         self.assertIsNotNone(ran, tail)
         self.assertGreaterEqual(int(ran.group(1)), 20, tail)
-        self.assertRegex(run.stderr, r"\nOK\s*$", tail)
+        self.assertRegex(run.stderr, r"\nOK( \(skipped=\d+\))?\s*$", tail)
 
 
 if __name__ == "__main__":

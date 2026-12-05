@@ -396,7 +396,8 @@ const char * const USAGE =
     "                           --size WxH, or an MMI1 file (the GENI picture file; its first picture)\n"
     "  --dump-image OUT         with --encode-image: the picture's rows, nx * ny rows of n_embd float32, little endian\n"
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
-    "  --mmproj FILE            with --encode-image: the model's vision projector (clip.*, qwen3vl_merger)\n"
+    "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
+    "                           or one picture through the tower alone with --encode-image\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -1043,8 +1044,8 @@ int run(int argc, char ** argv) {
     if (a.chunks > 0 && a.kld.empty()) {
         return fail("--chunks goes with --kld", 2);
     }
-    if (!a.mmproj.empty() && a.encode_image.empty()) {
-        return fail("--mmproj goes with --encode-image (the vision tower alone)", 2);
+    if (!a.mmproj.empty() && a.encode_image.empty() && !a.serve) {
+        return fail("--mmproj goes with --serve (pictures in a chat) or --encode-image (the vision tower alone)", 2);
     }
     if ((!a.dump_image.empty() || a.enc_width > 0) && a.encode_image.empty()) {
         return fail("--dump-image and --size go with --encode-image", 2);
@@ -1709,6 +1710,60 @@ int run(int argc, char ** argv) {
 
     if (a.parallel > 1) {
         so.parallel = a.parallel;
+    }
+    // pictures in a chat (3.3, GENI): the tower's file is read here, so a wrong one fails the start rather than every
+    // request, and INFO can say what the server needs (the image tokens, the pixel budget). The tower itself is built
+    // when the first picture arrives, on the CPU; the text model reads its rows as embedding inputs. A projector this
+    // build cannot use leaves the model text only (a config the setup wrote must not stop the model answering): INFO
+    // says vision=none and a GENI is refused with the reason.
+    if (!a.mmproj.empty()) {
+        if (!bi.embd_input) {
+            so.vision_off = strf("this backend (%s) reads tokens only, and a picture is read as embedding rows; the "
+                                 "CPU backend reads them", bi.name.c_str());
+        } else {
+            try {
+                q4::mmproj_options mo;
+                mo.n_embd_text = (int32_t) hp.n_embd;
+                so.vision_proj = q4::mmproj::load(a.mmproj, mo);
+            } catch (const std::exception & e) {
+                so.vision_off = e.what();
+            }
+        }
+        if (so.vision_proj) {
+            const q4::mmproj_hparams & mh = so.vision_proj->hp();
+            so.vision_patch      = (int32_t) mh.patch_size;
+            so.vision_merge      = (int32_t) mh.n_merge;
+            so.vision_min_pixels = mh.image_min_pixels;
+            so.vision_max_pixels = mh.image_max_pixels;
+            so.vision_threads    = threads;
+            const auto id_of = [&](const char * text) -> int32_t {
+                for (size_t i = 0; i < vf.tokens.size(); ++i) {
+                    if (vf.tokens[i] == text) {
+                        return (int32_t) i;
+                    }
+                }
+                return -1;
+            };
+            so.image_token = id_of("<|image_pad|>");
+            so.image_start = id_of("<|vision_start|>");
+            so.image_end   = id_of("<|vision_end|>");
+            if (so.image_token < 0 || so.image_start < 0 || so.image_end < 0) {
+                return fail("--mmproj: this vocabulary has no <|vision_start|> / <|image_pad|> / <|vision_end|>, so "
+                            "a picture cannot be written into a prompt", 2);
+            }
+            say(strf("maya-qwen4moe: pictures: %s, patch %d, merge %d (a side is a multiple of %d), %d to %d pixels "
+                     "(%lld to %lld tokens) a picture; the tower runs on the CPU when one arrives; tokens %d / %d / %d",
+                     a.mmproj.c_str(), so.vision_patch, so.vision_merge, so.vision_patch * so.vision_merge,
+                     so.vision_min_pixels, so.vision_max_pixels,
+                     (long long) (so.vision_min_pixels / (so.vision_patch * so.vision_merge) /
+                                  (so.vision_patch * so.vision_merge)),
+                     (long long) (so.vision_max_pixels / (so.vision_patch * so.vision_merge) /
+                                  (so.vision_patch * so.vision_merge)),
+                     so.image_start, so.image_token, so.image_end));
+        } else {
+            say(strf("maya-qwen4moe: --mmproj %s: %s: pictures are off, text only", a.mmproj.c_str(),
+                     so.vision_off.c_str()));
+        }
     }
     int rc = 0;
     try {
