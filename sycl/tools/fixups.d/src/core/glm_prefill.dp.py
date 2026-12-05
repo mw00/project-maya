@@ -210,6 +210,27 @@ COPY_LANE = (
     ))
 
 
+# The FP16 expert path's activation (run_blas_q). Maya writes it in place as F32 rows at twice n_ff and packs the
+# rows to FP16 in a call of their own: two launches of the seven an expert's call makes. The port's swiglu_rows_h16
+# (the activation the Volta grouped-WMMA product takes, a route above this one) writes the FP16 rows themselves, where
+# the packing call stood: a chunk's rows before its down product, as its packing was (with 2 n_ff == n_embd the gate/up
+# rows are where the down product writes). The two write the same bits (a bench of the call on the x8 B60, 2026-12-04:
+# the down product's bits are maya's at 128, 256, 512 and 1024 rows). A small cut: 4 us less a call at 128 rows, 8 at
+# 256, 41 at 1024.
+EXPERT_H16 = (
+    (
+        "            gb::swiglu_rows(G2, G2, nrows, nff, g.swiglu_exp, s, 2 * nff);\n"
+        "            mmq::to_f16(Ly.d_type, blob + Ly.down_off, S->w16, wdn, s);\n",
+        "            // the port: the activation is not written in place; the down loop writes its rows as FP16\n"
+        "            mmq::to_f16(Ly.d_type, blob + Ly.down_off, S->w16, wdn, s);\n"
+    ),
+    (
+        "                x3::rows_f16(G2 + (size_t) c0 * ldg, ldg, nullptr, n, nff, H16, s);\n",
+        "                // the port: the activation's rows as FP16 themselves (no packing call)\n"
+        "                gb::swiglu_rows_h16(G2 + (size_t) c0 * ldg, H16, n, nff, g.swiglu_exp, s, nff);\n"
+    )
+)
+
 
 def apply(edit, sub, replaced, calls):
     # No rule for MAYA_GLM_PREFILL_MIN_CHUNKS: maya's default, one chunk a prompt, stays. The port's was 4 for a day,
@@ -226,6 +247,8 @@ def apply(edit, sub, replaced, calls):
     # card's part of an 8K prompt in 21 s instead of 33; the x4 card's part little faster, its copies the limit there.
     # So the port's default is 128 rows when the setting is unset; the environment's word is still maya's.
     edit(replaced(*BLAS_DEFAULT))
+    for old, new in EXPERT_H16:
+        edit(replaced(old, new))
     # The cuBLAS warm-up's scratch is maya's void* buffers (wa, wb, wc), and the oneMKL call the tool made of
     # cublasSgemm has no overload for them. The tool library's gemm() is the call, as it is for the warm-up's second
     # one right below it; its type is the float cublasSgemm is.

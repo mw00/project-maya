@@ -187,6 +187,15 @@ None of the three is reached. What bounds each, by measurement:
   prestaging slow in some starts is not found. What bounds a warm prompt now: the 11 recurrent layers' attention (503 ms from a layer's start to its plan,
   against 117 in the 30 sparse-attention ones), the expert kernels' fixed cost a call (0.30 ms, 266 calls a layer), and
   about 10 ms a layer the compute stream waits for the last prestaged copies.
+- **The FP16 expert call, one launch fewer.** An expert that a chunk routes by 128 rows or more
+  (`MAYA_GLM_PREFILL_BLAS`) goes through FP16 and oneMKL in seven launches; the activation was written in place as F32
+  rows and packed to FP16 in a call of its own. The port's `swiglu_rows_h16` writes the FP16 rows where the packing call stood (the rule
+  `EXPERT_H16`), and the down product's bits are the same. A small cut: 4 to 8 us a call at 128 to 256 rows of 0.33 to
+  0.37 ms; an 8K prompt's wall is the same within what one start shows (16129 against 16141 ms on the x8 card). The
+  route's row threshold (128 by default: maya's for a 7.0 device) was measured at 32, 64, 128, 256 and 640 rows, one
+  start each (the second 8K prompt's chunk wall on the x8 card: 16393, 17106, 16141, 22895 and 27882 ms): 128 is the
+  best of the five for the kernels as they are, and experts of 128 to 255 rows cost 6.7 s a prompt more on the integer
+  route.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes

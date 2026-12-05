@@ -586,3 +586,26 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   a staged group for the reader thread to land them: under 0.1 s in two prompts in thirteen of twenty starts that day,
   0.4 to 2.5 s in six and 4.7 s in one (20.8 s instead of 16.1 s on the x8 card), with the lane on or off alike. The
   chunk line's `disk wait` says it; until this entry its field was never fed and read 0.
+
+### 23. The FP16 expert call: the activation written as FP16 rows once, one launch fewer of seven (2026-12-05)
+
+- The change: an expert that a chunk routes by `MAYA_GLM_PREFILL_BLAS` rows or more went through FP16 and oneMKL in
+  seven launches, the activation written in place as F32 rows at twice n_ff and packed to FP16 in a call of its own. The
+  port's `swiglu_rows_h16` writes the FP16 rows where the packing call stood, in the down loop: six launches. The rule is
+  `EXPERT_H16` in `sycl/tools/fixups.d/src/core/glm_prefill.dp.py`, the twin is regenerated with it, and
+  `sycl/tools/fixups_test.py` holds it (143 tests).
+- The bits: a bench of the call on the x8 B60 (`mb_expert7.cpp`, 288 experts a timing) finds the down product the same
+  at 128, 256, 512 and 1024 rows (none of 0.5 to 4 million values differ).
+- The size: small. 4 us less a call at 128 rows, 8 at 256, 22 at 512, 41 at 1024, of 0.33 to 1.02 ms; two 8K prompts on
+  the x8 card, the setting set: the second 16129 ms of chunk against 16141 before, 533 tokens/s, the same within what
+  one start shows. The call's fixed cost lies elsewhere: with the four heavy kernels at 0.25 ms, 0.11 of a call's 0.36
+  are still three small passes and five boundaries.
+- The route's row threshold, measured the night before at five settings (32, 64, 128, 256 and 640 rows, one start each;
+  the second 8K prompt's chunk wall): 16393, 17106, 16141, 22895 and 27882 ms; the expert stages of two prompts
+  (prestaged, staged, resident) at 128 rows 6631, 4551 and 1616 ms, at 256 rows 13684, 8680 and 4612. The default of 128
+  (maya's for a 7.0 device) is the best of the five for the kernels as they are; experts of 128 to 255 rows cost 6.7 s
+  a prompt more on the integer route, which is about 8 us a row.
+- The check: `copy_lane_test` and `elapsed_ms_test` on each B60; the label `sycl_glm` 14 of 14 on each; the known-answer
+  patterns against the engine built before the change (the integration base's build): on the x8 card 12 of 15, none
+  lost from the reference; on two B60s by a layer split 13 of 15, none lost. That older engine itself fails the
+  change-word problem besides the counting patterns; this one answers it right on one card and on two.

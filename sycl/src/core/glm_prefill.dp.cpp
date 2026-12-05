@@ -4921,12 +4921,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, 2 * nff, n, E, &one, S->w16, dpct::library_data_t::real_half, E, X16, dpct::library_data_t::real_half, E, &zero, G2 + (size_t)c0 * ldg, dpct::library_data_t::real_float, ldg, dpct::compute_type::f32)),
                         "gemm q gate/up");
             }
-            gb::swiglu_rows(G2, G2, nrows, nff, g.swiglu_exp, s, 2 * nff);
+            // the port: the activation is not written in place; the down loop writes its rows as FP16
             mmq::to_f16(Ly.d_type, blob + Ly.down_off, S->w16, wdn, s);
             uint16_t* H16 = S->w16 + wdn;
             for (int c0 = 0; c0 < nrows; c0 += dn_rows) {
                 const int n = std::min(dn_rows, nrows - c0);
-                x3::rows_f16(G2 + (size_t) c0 * ldg, ldg, nullptr, n, nff, H16, s);
+                // the port: the activation's rows as FP16 themselves (no packing call)
+                gb::swiglu_rows_h16(G2 + (size_t) c0 * ldg, H16, n, nff, g.swiglu_exp, s, nff);
                 /* DPCT1020: Migration of cublasGemmEx, if it is called from __global__ or __device__ function, is not supported. You may need to redesign the code to use the host-side dpct::blas::gemm instead, which submits this call to the SYCL queue automatically. */
                 blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, E, n, nff, &one, S->w16, dpct::library_data_t::real_half, nff, H16, dpct::library_data_t::real_half, nff, &zero, GU + (size_t)c0 * E, dpct::library_data_t::real_float, E, dpct::compute_type::f32)),
                         "gemm q down");

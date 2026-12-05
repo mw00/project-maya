@@ -205,6 +205,14 @@ one start each (decode; prompts of 2K and 8K tokens, tokens/s):
   TLPs and data-link timeouts on the root port `00:01.0` and the switch below it), about seven thousand lines an hour
   and hundreds more a burst that its rate limit suppresses. They are recovered by the link; the x4 row is as measured
   with them.
+- **The expert call, one launch fewer (2026-12-05):** an expert routed by 128 rows or more went through FP16 and oneMKL
+  in seven launches, the activation written in place as F32 rows and packed to FP16 in a call of its own; the port's
+  `swiglu_rows_h16` writes the FP16 rows where the packing call stood (the rule `EXPERT_H16`), six launches. The down
+  product's bits are the same (a bench of the call: none of 0.5 to 4 million values differ at 128 to 1024 rows), and the
+  cut is small: 4 to 8 us a call at 128 to 256 rows of 0.33 to 0.37 ms, an 8K prompt's wall the same within what one
+  start shows (16129 against 16141 ms on the x8 card, 533 tokens/s). The route's row threshold, measured the night
+  before at 32, 64, 128, 256 and 640 rows (one start each, the second 8K prompt's chunk wall: 16393, 17106, 16141,
+  22895 and 27882 ms): the default of 128 is the best of the five for the kernels as they are.
 
 ## How it was measured
 
