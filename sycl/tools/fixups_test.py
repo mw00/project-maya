@@ -135,6 +135,29 @@ class Replaced(unittest.TestCase):
             self.assertIn("can never apply", str(stopped.exception.code))
 
 
+class UnitRulesRunFirst(unittest.TestCase):
+    def test_no_anchor_holds_the_wait_the_last_pass_writes(self):
+        # A unit rule runs first, on the tool's raw output (fixups.py, 1), the general passes after it; the port's
+        # stream wait, maya::gpuport::stream_wait_event(), is pass 28's, written from the tool's barrier over an
+        # event, so no raw output holds it. An anchor that quotes it matches the committed twin, where that pass has
+        # run, and no clean run: the copy lane's three in glm_prefill were written that way on 2026-12-04 and stopped
+        # the regeneration of 2026-12-05. A line an earlier pair of the same rule writes is the anchor's to quote.
+        def pairs_of(path: pathlib.Path):
+            for value in runpy.run_path(str(path)).values():
+                if (isinstance(value, tuple) and value
+                        and all(isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in value)):
+                    yield value
+        for path in sorted((TOOLS / "fixups.d").rglob("*.py")):
+            for pairs in pairs_of(path):
+                written = ""
+                for old, new in pairs:
+                    for line in old.splitlines():
+                        if "maya::gpuport::stream_wait_event(" in line and line not in written:
+                            self.fail(f"{path.relative_to(TOOLS)} anchors on {line.strip()!r}, which only pass 28 writes, "
+                                      "after the unit rules run")
+                    written += new
+
+
 class QOf(unittest.TestCase):
     CASTS = ("#include <maya/sycl_queue.hpp>\n"
              "void f(void *stream, void *other) {\n"
@@ -2094,6 +2117,28 @@ class EngineHostCode(unittest.TestCase):
         for line in fixed.splitlines():
             if any(t in line for t in ("BLAS_DEFAULT", "port_rows", "FP16 expert path", "rows of a chunk", "MMQ only")):
                 self.assertLessEqual(len(line), 118, line)
+
+    def test_the_state_declares_the_copy_lane_the_prompt_path_asks_for(self):
+        # FastState::copy_lane() (glm_fast_state.hpp, the migrated shadow) was written into the twin by hand on
+        # 2026-12-04: the twin built until the regeneration of 2026-12-05 took it out, and glm_prefill.dp.cpp, which
+        # calls it, did not. The rule writes it on the tool's own text, the state's queues (its kept output of that
+        # day); and the tree's two twins are read for it: what one calls, the other declares.
+        queues = ("    dpct::queue_ptr\n"
+                  "        cs = &dpct::get_in_order_queue(),\n"
+                  "        copy = &dpct::get_in_order_queue(),\n"
+                  "        ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream\n"
+                  "    dpct::event_ptr ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr,\n"
+                  "                    ev_pf = nullptr, ev_pf_prev = nullptr;\n")
+        first, again, fixed = self.with_fragment(queues, "src/core/glm_fast_state.hpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertEqual(fixed.count("ps: the prefetch side stream\n"), 1)
+        self.assertLess(fixed.index("ps: the prefetch side stream"), fixed.index("CopyLane* copy_lane()"))
+        self.assertLess(fixed.index("        return lane.get();"), fixed.index("dpct::event_ptr ev_hop"))
+        tree = TOOLS.parent
+        state = (tree / "src/core/glm_fast_state.hpp").read_text()
+        self.assertIn("    std::unique_ptr<maya::gpuport::CopyLane> lane;\n", state)
+        self.assertIn("F->copy_lane()", (tree / "src/core/glm_prefill.dp.cpp").read_text())
+        self.assertIn("    maya::gpuport::CopyLane* copy_lane() {\n", state)
 
     STALL_LINE = ("                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, "
                    "last answer %u\\n\",\n"

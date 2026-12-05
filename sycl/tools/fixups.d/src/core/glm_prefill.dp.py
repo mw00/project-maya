@@ -59,8 +59,12 @@ BLAS_DEFAULT = (
     "            return port_rows;\n")
 
 COPY_LANE = (
+    # The anchor is the tool's own text for the wait, `cudaStreamWaitEvent(F->copy, S->ev_pfree, 0)` in glm_prefill.cu:
+    # a unit rule runs first, on the raw output (fixups.py, 1), and the port's wait is pass 28's, written after it.
+    # Anchored on the finished form (2026-12-04), the rule matched the committed twin and no clean run: stale at the
+    # regeneration of 2026-12-05.
     (
-        "        maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);\n"
+        "        (F->copy)->ext_oneapi_submit_barrier({*S->ev_pfree});\n"
         "        dpct::sync_barrier(S->ev_pstart, F->copy);\n"
         "#pragma unroll\n"
         "        for (int j = 0; j < n; ++j) {\n",
@@ -122,7 +126,7 @@ COPY_LANE = (
         "            const Group& gr = groups[gi];\n"
     ),
     (
-        "            maya::gpuport::stream_wait_event(F->copy, S->ev_free[b]);\n",
+        "            (F->copy)->ext_oneapi_submit_barrier({*S->ev_free[b]});\n",
         "            maya::gpuport::stream_wait_event(F->copy, S->ev_free[b]);\n"
         "            if (clane) clane->wait_for(*S->ev_free[b]);\n"
     ),
@@ -161,7 +165,7 @@ COPY_LANE = (
     ),
     (
         "            if (rows_pre > 0) {\n"
-        "                maya::gpuport::stream_wait_event(s, S->ev_pready);\n"
+        "                s->ext_oneapi_submit_barrier({*S->ev_pready});\n"
         "                run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);\n",
         "            if (rows_pre > 0) {\n"
         "                maya::gpuport::stream_wait_event(s, S->ev_pready);   // with the copy lane: its mark, the compute stream's own wait\n"

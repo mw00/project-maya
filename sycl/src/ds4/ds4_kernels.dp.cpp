@@ -8011,6 +8011,9 @@ void index_score(const float *q, const float *w, const void *k, int heads,
                 /* DPCT1026: The call to cudaFuncSetAttribute was removed because SYCL currently does not support corresponding setting. */
                 /* DPCT1026: The call to cudaFuncSetAttribute was removed because SYCL currently does not support corresponding setting. */
                 capable.fetch_or(1ull << dev);
+                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+            } else {
+                std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
             }
 #else
             (void) major;
@@ -9000,7 +9003,7 @@ void logprob_rows(const float *logits, int V, int T, const int *hist, int h,
                 std::max(0, std::min(k, kTopLogprobs));
 
             cgh.parallel_for<
-                dpct_kernel_name<class logprob_rows_kernel_b7dfec>>(
+                dpct_kernel_name<class logprob_rows_kernel_13af49>>(
                 sycl::nd_range<3>(sycl::range(1, 1, T) *
                                       sycl::range(1, 1, kLpThreads),
                                   sycl::range(1, 1, kLpThreads)),
@@ -9106,7 +9109,7 @@ bool allreduce_post(float *x, int n, const ArGroup &a, int mi, unsigned seq,
                 sycl::ext::oneapi::experimental::use_root_sync};
             dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-            s->parallel_for<dpct_kernel_name<class ar2_kernel_ed7166,
+            s->parallel_for<dpct_kernel_name<class ar2_kernel_433a05,
                                              dpct_kernel_scalar<true>,
                                              dpct_kernel_scalar<true>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
@@ -9121,7 +9124,7 @@ bool allreduce_post(float *x, int n, const ArGroup &a, int mi, unsigned seq,
                 sycl::ext::oneapi::experimental::use_root_sync};
             dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-            s->parallel_for<dpct_kernel_name<class ar2_kernel_947a9b,
+            s->parallel_for<dpct_kernel_name<class ar2_kernel_e9613f,
                                              dpct_kernel_scalar<false>,
                                              dpct_kernel_scalar<true>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
@@ -9151,7 +9154,7 @@ void allreduce(float *x, int n, const ArGroup &a, int mi, unsigned seq,
 
             s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
                 parallel_for<dpct_kernel_name<
-                    class ar2_kernel_12baab, dpct_kernel_scalar<true>>>(
+                    class ar2_kernel_af6926, dpct_kernel_scalar<true>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                           sycl::range(1, 1, kThreads),
                                       sycl::range(1, 1, kThreads)),
@@ -9166,7 +9169,7 @@ void allreduce(float *x, int n, const ArGroup &a, int mi, unsigned seq,
 
             s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
                 parallel_for<dpct_kernel_name<
-                    class ar2_kernel_c04802, dpct_kernel_scalar<false>>>(
+                    class ar2_kernel_f933cf, dpct_kernel_scalar<false>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                           sycl::range(1, 1, kThreads),
                                       sycl::range(1, 1, kThreads)),

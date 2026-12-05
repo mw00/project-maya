@@ -271,7 +271,11 @@ python3 sycl/tools/coverage.py
   make it again with the second command: a twin kept from an older run is how a half-migrated header and two stale
   rules survived in this tree until a clean regeneration on 2026-11-25, while every check on the tree as it stood
   passed. The tool's raw output is the same from run to run for the same sources and the same units, compared for
-  the whole tree, so the second `fixups.py` run changing nothing is the whole check.
+  the whole tree. A second `fixups.py` run over the twins as they stand, changing nothing, proves that the rules
+  repeat themselves and no more: it passed on 2026-12-04 over a twin with an edit of the port's own in it (the copy
+  lane's members, `glm_fast_state.hpp`, rule 2) and over a rule whose anchor was not the tool's text (rule 7), and
+  the clean regeneration of 2026-12-05 found both. That is the whole check: `tools/migrate.sh` over every unit, or
+  over a kept output of the same sources (`MAYA_SYCL_OUT_DIR`), ending in the committed twins.
 
 ## What the port assumes about the device
 
@@ -588,7 +592,9 @@ the tables are plain `const` arrays that device code can index.
 
 1. A CUDA source is never edited for the port. The port is this directory and the tool that produced it.
 2. A twin is overwritten by the next `tools/migrate.sh` of its source. An edit that is the port's and not the
-   migration's lives in `tools/fixups.py` or in the twin's file under `tools/fixups.d/`, never only in the twin.
+   migration's lives in `tools/fixups.py` or in the twin's file under `tools/fixups.d/`, never only in the twin (the
+   copy lane's members in `glm_fast_state.hpp` lived only there from 2026-12-04 until the regeneration of the next
+   day took them out).
 3. Every `fixups.py` pass says what dpct got wrong and why the fix is right; a rule that no longer matches anything is
    removed, not left to rot.
 4. `fixups.py` is idempotent: run a second time, it changes nothing. A pass that would add half a file again, or 8 KB,
@@ -596,6 +602,10 @@ the tables are plain `const` arrays that device code can index.
 5. A kernel counts as ported when its parity program passes on the card against the CPU reference, and the parity
    program's own checks are not vacuous (a test that cannot fail proves nothing).
 6. Device code follows the CUDA kernel's arithmetic; where the two must be bit-equal, the parity test says so.
+7. A twin's file under `tools/fixups.d/` runs first, on the tool's raw output; the passes of `fixups.py` run after
+   it. So an anchor quotes the tool's text, never a pass's: the copy lane's three in `glm_prefill` quoted the
+   finished form of a stream wait, pass 28's, matched the committed twin they were written on, and stopped the clean
+   regeneration of 2026-12-05. `fixups_test.py` reads every file under `tools/fixups.d/` for it.
 
 ## Ported so far
 
