@@ -155,5 +155,9 @@ two products and an add).
   matrix within its 4-bit noise of the GGUF's Q8_0 copy (7-8 % relative RMS; without the reorders 107-137 %).
 - The real quant, a 53-token coding prompt, first token: the CPU reference has exllamav3's top two (a near tie,
   swapped), KL 0.049 against exllamav3's FP16 run; the GPU (RTX 5060 Ti, Q8 KV) against the CPU reference KL 0.0012.
+- `--kld` over 1,020 positions (4 chunks of 512 tokens of code and prose) against exllamav3's logits of the same
+  quant: the CPU reference mean KL 0.0210 (median 0.0053), perplexity 5.496 to exllamav3's 5.497; the GPU with F16 KV
+  0.0212 (5.484). The GPU against the CPU reference: F16 KV mean KL 0.0046 (median 0.0007, top token 97.4 % the
+  same); Q8 KV 0.012.
 - Speed on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873 in RAM): decode 13.6 tokens/s, a 53-token
   prompt in 1.1 s; unsloth's UD-Q4_K_M on the same card: 8.7 tokens/s, 2.1 s. The CPU reference: about 1.1 tokens/s.
