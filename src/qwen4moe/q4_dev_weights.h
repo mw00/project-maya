@@ -101,6 +101,7 @@ struct q4w_layer {
 
     // MTP block
     q4_wdesc eh_proj;
+    q4_wdesc eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (an EXL3 model's)
     q4w_vec  enorm, hnorm, head_norm;
     q4_wdesc head_down, head_up;
 };
@@ -172,6 +173,7 @@ struct q4w_plan {
     bool                    uploaded   = false;
 
     std::deque<std::vector<float>>    host_vecs;  // the host copies of the vec tensors (stable addresses)
+    std::deque<q4::gguf_tensor>       side_tensors;  // EXL3 matrices' suh / svh as tensors of their own (raw F16)
     std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
 
     q4w_plan()                              = default;

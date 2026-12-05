@@ -32,6 +32,9 @@ void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
+// EXL3 (gpu/q4g_exl3.cu)
+void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, float * xh);
+void q4g_exl3_check();
 
 // ================================================================================================================
 // the fallback kernels (q4a_fb, q4_dev_forward.h)
@@ -484,6 +487,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_elem_check();
             q4g_gdn_check();
             q4g_decode_check();
+            q4g_exl3_check();
             q4fb_check();
         }
     }
@@ -491,6 +495,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         for (size_t d = 0; d < q8_.size(); ++d) {
             try {
                 release((int) d, q8_[d], q4_mem::device);
+            } catch (...) {
+            }
+        }
+        for (size_t d = 0; d < x3_.size(); ++d) {
+            try {
+                release((int) d, x3_[d], q4_mem::device);
             } catch (...) {
             }
         }
@@ -503,6 +513,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     void mm(const q4_launch & l, const q4a_mm & a) override {
         const q4g_stream_t s = st(l);
         if (a.T <= 0 || a.w.n_out == 0) {
+            return;
+        }
+        if (q4::is_exl3_type(a.w.type)) {  // gpu/q4g_exl3.cu: its own input transform, product and output transform
+            q4g_exl3_mm(s, a, x3_buf(l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in));
             return;
         }
         const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
@@ -548,7 +562,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_scan(st(l), a); }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_out(st(l), a); }
-    void decode_rows(const q4_launch & l, const q4a_mm & a) override { q4g_decode_rows(st(l), a); }
+    void decode_rows(const q4_launch & l, const q4a_mm & a) override {
+        if (q4::is_exl3_type(a.w.type)) {
+            throw q4::error("GPU backend: the rows of an EXL3 matrix cannot be decoded alone");
+        }
+        q4g_decode_rows(st(l), a);
+    }
     void selftest(const q4_launch & l, const q4a_selftest & a) override { Q4G_CHECK(q4g_selftest(st(l), a)); }
 
     // the families whose packages have not landed (the schedule runs the fallbacks above instead)
@@ -593,9 +612,25 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return q8_[(size_t) dev];
     }
+    // the EXL3 input transform's scratch: 8 columns of the widest input met, per device
+    float * x3_buf(int dev, uint64_t floats) {
+        if ((size_t) dev >= x3_.size()) {
+            x3_.resize((size_t) dev + 1, nullptr);
+            x3_n_.resize((size_t) dev + 1, 0);
+        }
+        if (x3_n_[(size_t) dev] < floats) {
+            release(dev, x3_[(size_t) dev], q4_mem::device);
+            x3_[(size_t) dev]   = nullptr;
+            x3_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
+            x3_n_[(size_t) dev] = floats;
+        }
+        return x3_[(size_t) dev];
+    }
     bool                  fast_ = false;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
+    std::vector<float *>  x3_;
+    std::vector<uint64_t> x3_n_;
 };
 
 }  // namespace

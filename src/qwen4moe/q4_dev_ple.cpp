@@ -3,6 +3,7 @@
 // q4_dev_ple.cpp - the PLE row cache (q4_dev_ple.h; docs/qwen4moe/GPU_DESIGN.md section 4.10).
 
 #include "q4_dev_ple.h"
+#include "q4_exl3.h"
 
 #include "q4_gguf.h"
 #include "q4_model.h"
@@ -48,10 +49,11 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
     if (!m.hp().has_ple() || tab == nullptr) {
         fail("the model has no PLE table");
     }
-    if (!q4::quant_can_dequantize(tab->type)) {
+    if (!q4::quant_can_dequantize(tab->type) && !q4::is_exl3_ring_type(tab->type)) {
         fail(std::string("the PLE table's type ") + q4::type_name(tab->type) + " cannot be decoded");
     }
     q4_ple_table t;
+    t.ring      = q4::is_exl3_ring_type(tab->type) ? tab : nullptr;
     t.data      = tab->data;
     t.n_rows    = (uint64_t) tab->nrows();
     t.type      = tab->type;
@@ -67,7 +69,11 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
 }
 
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst) {
-    q4::dequantize_row(t.type, src, dst, t.head_dim);
+    if (t.ring != nullptr) {  // the row's head bias needs its index
+        q4::exl3_ring_row(*t.ring, (uint64_t) (src - t.data) / t.row_bytes, dst);
+    } else {
+        q4::dequantize_row(t.type, src, dst, t.head_dim);
+    }
     if (t.has_scale) {
         for (int32_t i = 0; i < t.head_dim; ++i) {
             dst[i] = dst[i] * t.scale;
