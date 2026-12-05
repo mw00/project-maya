@@ -24,11 +24,17 @@ and, with `MAYA_GLM_STREAM_WAIT_FAIL=1`, ended the request. Turning off `MAYA_GL
 or `MAYA_GLM_WIN_THREADS` each looked like a cure in one or two runs, but none was reliable (a third run with the
 ahead thread off still froze); no launch default was changed for them.
 
-**Fix in this change:** with the FAIL mode on, a timed-out wait used to be followed by a hang in `decode_dflash`'s
-`drain` destructor - it waited again on the same stuck streams, so the engine still wedged after the request had been
-aborted. The drain now skips cleanup after a failed request and stops at the first failed wait. A stuck request ends
-in ~20 s and the engine stays available. The underlying reason a draft stream stops completing work on that box is
-still being investigated in #1448.
+**Bisect and root cause:** the regression came with v1.1.88's #1347 - `fast_boundary` counting a demotion in flight as a
+missing spare's future slot (`spares_coming`). Reverting just that change to the v1.1.87 rule, while keeping the other
+two always-on GLM changes of v1.1.88, gave **5/5 clean** runs on the reporter's box where the baseline froze 2/3;
+re-adding only #1347 froze in the first run of a three-run check (still in progress). The builders test the remaining
+two changes separately as controls. The change here is to drop `spares_coming` again; the tier then follows the older,
+fixed-move rule that v1.1.87 used.
+
+**Also fixed:** with the FAIL mode on, a timed-out wait used to be followed by a hang in `decode_dflash`'s `drain`
+destructor - it waited again on the same stuck streams, so the engine still wedged after the request had been aborted.
+The drain now skips cleanup after a failed request and stops at the first failed wait. A stuck request ends in ~20 s
+and the engine stays available even if a freeze is hit before the root-cause fix takes effect.
 
 ## v1.1.94 - 2026-12-04
 
