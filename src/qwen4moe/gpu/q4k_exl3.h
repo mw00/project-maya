@@ -136,9 +136,11 @@ Q4_DEV void q4k_exl3_had_in(const q4_item & it, unsigned char * lds, const q4a_e
     a.xh[(int64_t) t * a.n_in + k] = s[i] * q4k_exl3_inv_sqrt128();
 }
 
-// group memory of q4k_exl3_mm: xh staging [tmax][kc], the two halves' sums [2][tmax][128]
+// group memory of q4k_exl3_mm: xh staging [tmax][kc], the two halves' sums [2][tmax][128], and the 16 tiles of one
+// step (two tile rows of the work-group's 8 tile columns, up to K 8: 64 words each)
 constexpr size_t q4k_exl3_mm_lds_bytes() {
-    return sizeof(float) * ((size_t) q4k_exl3_tmax * q4k_exl3_kc + 2u * q4k_exl3_tmax * 128u);
+    return sizeof(float) * ((size_t) q4k_exl3_tmax * q4k_exl3_kc + 2u * q4k_exl3_tmax * 128u) +
+           sizeof(uint32_t) * 16u * 64u;
 }
 
 // the output transform of 128 raw sums ys[t][128] (group memory) and the store: threads 0 .. 127 own an output
@@ -172,6 +174,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
     static_assert(NT == 256, "q4k_exl3_mm: 16 groups of 16 lanes");
     float *        xs   = reinterpret_cast<float *>(lds);           // [tmax][kc]
     float *        part = xs + q4k_exl3_tmax * q4k_exl3_kc;        // [2][tmax][128]
+    uint32_t *     tl   = reinterpret_cast<uint32_t *>(part + 2 * q4k_exl3_tmax * 128);  // [2][8][8K] this step's tiles
     const int      tid  = it.tid();
     const int      g    = tid >> 4;   // group 0 .. 15
     const int      L    = tid & 15;   // lane in the group
@@ -181,7 +184,6 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
     const int      n_in = a.w.n_in;
     const int      nt   = a.w.n_out / 16;
     const int      ob   = it.bx();                // 128-output block
-    const int      col_tile = ob * 8 + tc;      // tile column in the matrix
     const uint64_t tb   = 32u * (uint64_t) K;   // bytes of a tile
     const q4k_exl3_run run_lay[2] = {q4k_exl3_run_of<K>(L * 8), q4k_exl3_run_of<K>((L + 16) * 8)};
     const int      r0   = (L & 3) * 2;          // the lane's rows: r0, r0 + 1, r0 + 8, r0 + 9
@@ -206,9 +208,25 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
             xs[j]       = i < kn ? xh[(int64_t) t * n_in + k0 + i] : 0.0f;
         }
         q4_sync(it);
-        for (int kb = k0 / 16 + half; kb < (k0 + kn) / 16; kb += 2) {
-            const uint32_t * w = reinterpret_cast<const uint32_t *>(a.w.data + ((uint64_t) kb * (uint64_t) nt +
-                                                                                (uint64_t) col_tile) * tb);
+        // two tile rows a step: the work-group's 8 tiles of each are contiguous in the trellis (a row of tiles is
+        // [n_out / 16] tiles), so all 256 threads load them as consecutive words, then each group decodes its own
+        constexpr int nw = 8 * K;  // words a tile
+        const int     kq = (k0 + kn) / 16;
+        for (int ks0 = k0 / 16; ks0 < kq; ks0 += 2) {
+            q4_sync(it);  // (the step before is decoded)
+            for (int i = tid; i < 16 * nw; i += NT) {
+                const int h = i / (8 * nw), r = i % (8 * nw);  // which tile row, word within the 8 tiles
+                const int kb = ks0 + h;
+                tl[i]        = kb < kq ? reinterpret_cast<const uint32_t *>(
+                                      a.w.data + ((uint64_t) kb * (uint64_t) nt + (uint64_t) ob * 8u) * tb)[r]
+                                       : 0u;
+            }
+            q4_sync(it);
+            const int kb = ks0 + half;
+            if (kb >= kq) {
+                continue;
+            }
+            const uint32_t * w  = tl + (half * 8 + tc) * nw;
             const int        xr = (kb * 16 - k0);  // the tile's first input in xs
             Q4_UNROLL
             for (int run = 0; run < 2; ++run) {
