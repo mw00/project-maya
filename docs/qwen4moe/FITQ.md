@@ -85,9 +85,10 @@ to 7.4e-7 of max |y| (`tests/qwen4moe/test_fitq.cpp`).
   parts, `hi` and what F16 left of it; the two products add, the centre's fraction comes off with the column's sum.
   The result matches FP32 to 7e-7 of max |y| (`tests/qwen4moe/gpu/test_fitq.cpp`). Staging `q` and one F16 part was
   measurably worse (KLD against BF16 0.0630 instead of 0.0618 on the check below) and was replaced.
-- **Grouped expert product** (`q4k_fitq_ggemm`, `q4k_fitq_gout`): with more than 64 expert columns in a step, a
-  layer's routed experts run as one launch per projection over tiles of up to 64 columns of one expert, each tile with
-  its expert's code and unit from the descriptor's device arrays.
+- **Grouped expert product**: a layer's routed experts run as one launch per projection over tiles of one expert's
+  columns, each with its expert's code and unit from the descriptor's device arrays. Tiles of up to 64 columns on the
+  matrix units (`q4k_fitq_ggemm`, `q4k_fitq_gout`) when the experts average 16 columns or more; otherwise tiles of up
+  to 8 through the GEMV above (`q4k_fitq_item`: grid z picks the tile, its code chosen at run time), as in decode.
 
 Not built yet: FITQ on the SYCL backend (the kernels are CUDA / HIP's), and a CUDA graph of the decode step (the
 engine has none for any format yet).
@@ -120,14 +121,17 @@ of the BF16 model (`fitq eval` capture of the original checkpoint):
 | fitq's own reference (A8 route) on the same positions | 0.0638 | 90.3 % | |
 | BF16 | 0 | 100 % | 7.054 |
 
-Speed, two RTX 5060 Ti 16 GB (PCIe 3.0 x8, no peer access), greedy, a 4,022-token prompt then 128 tokens:
+Speed, RTX 5060 Ti 16 GB cards (PCIe 3.0 x8, no peer access), greedy, a 4,022-token prompt then 128 tokens, and 128
+tokens after a 64-token prompt:
 
-| Setup | Prompt | Decode |
-| --- | --- | --- |
-| FITQ 4.0 bpw, one GPU (2,937 experts in pinned RAM) | 28.6 s | 12.8 tokens/s |
-| FITQ 4.0 bpw, `--gpus 0,1` (every expert in VRAM) | 22.3 s | 21-26 tokens/s |
-| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1`, `MAYA_Q4_GPU_VRAM_MIB=13000` | 29.4 s | 22.7 tokens/s |
+| Setup | 4K prompt | Decode at 4K | Decode, short |
+| --- | --- | --- | --- |
+| FITQ 4.0 bpw, one GPU (2,937 experts in pinned RAM) | 18.2 s | 16.0 tokens/s | |
+| FITQ 4.0 bpw, `--gpus 0,1` (every expert in VRAM) | 14.3 s | 28.5 tokens/s | 36.9 tokens/s |
+| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1`, `MAYA_Q4_GPU_VRAM_MIB=13000` | 28.2 s | 23.9 tokens/s | 31.5 tokens/s |
 
-The decode step is held by the engine's canonical GEMV on the BF16 tensors FITQ keeps exact (the router and the
-shared experts: about 16 of 29 ms on the first GPU) and by the host's per-layer routing round trip; neither is
-FITQ-specific.
+(The GGUF needs the VRAM cap: without it the backend's memory plan runs out of device memory at the start, on one GPU
+or two; the FITQ quant does not.) What holds the rest is the engine's, not FITQ's: in a prompt, the canonical GEMM of
+the BF16 tensors FITQ keeps exact (the router, the shared experts) and the fallback attention kernel take about 2.5 of
+the first GPU's 4.3 busy seconds for 2K tokens; a decode step is bound by the host (about 3,500 launches and a routing
+round trip per MoE layer; no CUDA graph yet).
