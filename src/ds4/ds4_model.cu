@@ -1934,6 +1934,18 @@ struct Model::Impl {
         const char* v = std::getenv("MAYA_DS4_DISK_SKIP_FROM");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
+    const int disk_skip_to = [] {
+        const char* v = std::getenv("MAYA_DS4_DISK_SKIP_TO");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 9999;
+    }();
+    const int skip_keep_min = [] {
+        const char* v = std::getenv("MAYA_DS4_SKIP_KEEP_MIN");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    const float skip_topp = [] {
+        const char* v = std::getenv("MAYA_DS4_SKIP_TOPP");
+        return v != nullptr ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : 0.0f;
+    }();
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
@@ -16400,18 +16412,37 @@ struct Model::Impl {
                 // CPU lane's cache hits, RAM tier, disk skip or stream
                 const bool hon = l.helper_tab != nullptr && !helper_dead.load(std::memory_order_relaxed);
                 hpicks.clear();
-                const bool dsk_rule = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                const bool in_range = !l.mtp && li >= disk_skip_from && li < disk_skip_to && li < g.nl;
+                const bool dsk_rule = disk_skip_w > 0.0f && in_range;
                 // (DISK_SKIP_AUTO: skipping now; its counts only then - the routed experts computed either way, of them
                 //  on the CPU lane and not in RAM, of them on the CPU lane)
                 const bool aon = dsk_rule && disk_skip_auto && sk_auto.on.load(std::memory_order_relaxed);
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
-                const bool rsk = ram_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                const bool rsk = ram_skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
-                    if (dsk || rsk)
+                    bool force_keep[kPicks] = {};
+                    bool topp_drop[kPicks] = {};
+                    if (dsk || rsk) {
+                        int rk_idx[kPicks];
+                        int nk = 0;
                         for (int i = 0; i < l.k_exp; ++i)
-                            if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) wsum += r.w[t][i];
+                            if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) {
+                                wsum += r.w[t][i];
+                                rk_idx[nk++] = i;
+                            }
+                        if ((skip_keep_min > 0 || skip_topp > 0.0f) && nk > 0) {
+                            std::sort(rk_idx, rk_idx + nk, [&](int a, int b) { return r.w[t][a] > r.w[t][b]; });
+                            float cum = 0.0f;
+                            for (int p = 0; p < nk; ++p) {
+                                const int idx = rk_idx[p];
+                                if (p < skip_keep_min) force_keep[idx] = true;
+                                if (skip_topp > 0.0f && p >= skip_keep_min && cum >= skip_topp * wsum) topp_drop[idx] = true;
+                                cum += r.w[t][idx];
+                            }
+                        }
+                    }
                     for (int i = 0; i < l.k_exp; ++i) {
                         const int e = r.ids[t][i];
                         if (e < 0 || e >= l.n_exp) continue;
@@ -16423,7 +16454,7 @@ struct Model::Impl {
                             st.ahead_hit += (fl[e] & 6) != 0;
                             st.ahead_hit2 += (fl[e] >> 2) & 1;
                         }
-                        const bool light = dsk && r.w[t][i] < disk_skip_w * wsum;
+                        const bool light = dsk && !force_keep[i] && r.w[t][i] < disk_skip_w * wsum;
                         if (aon && !light) ++heavy;
                         if (l.slot[(size_t) e] < 0 || (rh_hot && hon && helper_owned(l, e))) {
                             if (held_out(l, e)) ++st.lend_picks;   // (its slot under a prompt's kept room)
@@ -16437,7 +16468,7 @@ struct Model::Impl {
                                 continue;
                             }
                             l.cpu_hits.push_back(e);
-                            if ((light && !in_ram(l, e)) || (rsk && r.w[t][i] < ram_skip_w * wsum)) {
+                            if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (r.w[t][i] < ram_skip_w * wsum || topp_drop[i])))) {
                                 ++st.skipped;
                                 continue;
                             }
