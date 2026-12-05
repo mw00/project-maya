@@ -115,7 +115,7 @@ $files = @(Get-ChildItem -LiteralPath $stage -File)
 
 Write-Host "maya-qwen4moe.exe from $($exe.FullName)"
 Write-Host "Visual C++ runtime from $($crt.dir)"
-Write-Host "packaged $zip:"
+Write-Host "packaged ${zip}:"
 foreach ($f in $files) { Write-Host ("  {0} ({1} KiB)" -f $f.Name, [Math]::Round($f.Length / 1KB)) }
 $size = [Math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1)
 Write-Host "packaged $zip ($size MiB, $($files.Count) files)"

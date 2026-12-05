@@ -150,7 +150,7 @@ $freeGb = $null
 try {
     $driveName = $root.Substring(0, 1)
     $freeGb = [math]::Floor((Get-PSDrive -Name $driveName).Free / 1GB)
-} catch { Say "cannot read the free space of $root: $($_.Exception.Message)" }
+} catch { Say "cannot read the free space of ${root}: $($_.Exception.Message)" }
 if ($null -ne $freeGb -and $freeGb -lt $MinFreeGb) {
     if ($DryRun) {
         Say "dry run: only $freeGb GB free on $root; a real run would stop here ($MinFreeGb GB is the figure)"

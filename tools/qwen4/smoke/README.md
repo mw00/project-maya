@@ -10,6 +10,15 @@ One build, one run, one line. Four scripts, one driver:
 counts as an answer, and how the line is built. The scripts themselves only find Python (or the compilers) and pass
 the arguments through.
 
+The Python they find must also have the server's own modules (`jinja2`, which `serve/frontend.py` imports at its
+start): a run on a Python without them stops with its one line naming `Q4_PYTHON` and Maya's `.venv`, instead of
+failing later at the server's start for a reason that does not name the cause.
+
+`build.ps1` hands the work to `tools/qwen4/ci/build_backend.ps1`, which needs PowerShell 7.2. On Windows PowerShell 5.1
+it builds the cpu backend itself, in maya.py's order (Visual Studio's environment from vswhere and vcvars64.bat, then
+`cmake -DMAYA_QWEN4MOE_ONLY=ON`, then the `maya-qwen4moe` target), and a GPU backend there stops with exit 2 and says
+that it needs pwsh 7.
+
 ## What one run does
 
 1. **The model folder.** The quant's parts are found as unsloth lays them out (the first part is what `--model`

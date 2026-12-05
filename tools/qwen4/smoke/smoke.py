@@ -147,20 +147,32 @@ def bench_lines(verbose_log: Path) -> dict:
     return out
 
 
+def missing_modules() -> list:
+    """What serve/frontend.py imports when the server starts, and what setup.py installs into Maya's .venv: a Python
+    without it ends the server at that import, before any line of its own - so "the server ended during the start"
+    would not name the cause, and this says it instead."""
+    gone = []
+    try:
+        import jinja2  # noqa: F401  (only its presence is checked: the server runs on this same interpreter)
+    except Exception:            # (ModuleNotFoundError, or an install that raises on import)
+        gone.append("jinja2")
+    return gone
+
+
 def tiers(engine: dict) -> str:
     """Where the experts live, from the engine's own INFO (experts, expert_slots = VRAM, ram_slots): every expert is in
-    one of VRAM, RAM and the mapped file (the drive tier), so the last is the rest."""
+    one of VRAM, RAM and the mapped file (the drive tier), so the last is the rest.  A start that leaves ram_slots out
+    has none in RAM (every expert in VRAM, or the drive tier with the RAM count capped at 0)."""
     def num(k):
         parts = str(engine.get(k) or "").split()
         try:
             return int(parts[0]) if parts else None
         except (TypeError, ValueError):
             return None
-    total, vram, ram = num("experts"), num("expert_slots") or 0, num("ram_slots")
+    total, vram = num("experts"), num("expert_slots") or 0
     if total is None:
         return ""
-    if ram is None:
-        return f"VRAM {vram} / RAM ? / drive ? of {total}"
+    ram = num("ram_slots") or 0
     file = max(0, total - vram - ram)
     return f"{vram} VRAM / {ram} RAM / {file} drive (of {total})"
 
@@ -366,6 +378,10 @@ def main(argv=None) -> int:
 
     if not engine.is_file():
         return done(False, f"the engine is not built ({engine}) - run build.sh {a.backend}")
+    miss = missing_modules()
+    if miss:
+        return done(False, f"this Python has no {', '.join(miss)} for the server - set Q4_PYTHON to Maya's .venv "
+                           f"python ({ROOT / '.venv'}), or make it: python maya.py --setup")
     import qwen4moe_setup as Q4S
     first = Q4S.own_model(a.model_dir) if a.model_dir.is_file() else Q4S.own_model(model_dir)
     if first is None:

@@ -30,7 +30,9 @@
 #
 # Compilers, the first one found:
 #   cpu   CMake's default C++ compiler ($CXX)
-#   cuda  $CUDACXX, nvcc on PATH, /usr/local/cuda/bin/nvcc; host compiler $CUDAHOSTCXX when set
+#   cuda  $CUDACXX, nvcc on PATH, /usr/local/cuda/bin/nvcc; one host compiler for the C++ files and nvcc's host pass:
+#         $CUDAHOSTCXX when set, else the C++ compiler ($CXX) when nvcc takes it, else the C++ driver beside the one
+#         nvcc picks itself (nvcc -v names its C driver: gcc-13 is used as g++-13) - a gcc name never reaches CMake
 #   hip   $HIPCXX, $Q4_ROCM_CLANG, $(hipconfig -l)/clang++, ROCM/llvm/bin/clang++, ROCM/lib/llvm/bin/clang++, where
 #         ROCM is $ROCM_PATH (default /opt/rocm); the gfx12 stand-in of tools/qwen4/gpu_toolchains.sh when its env.sh
 #         is sourced
@@ -186,7 +188,55 @@ clang_knows() {  # clang_knows CLANG GFX: the compiler can target GFX
     "$1" --target=amdgcn-amd-amdhsa -mcpu="$2" -nogpulib -x c -c /dev/null -o /dev/null >/dev/null 2>&1
 }
 
-NVCC="" HIPCLANG="" ROCM="" ICPX="" CXX_USED=""
+nvcc_host_ok() {  # nvcc_host_ok NVCC CXX: nvcc compiles one file with CXX as its host compiler (-ccbin)
+    local dir rc
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/q4-ci-ccbin.XXXXXX") || return 1
+    printf 'int main(void) { return 0; }\n' >"$dir/probe.cu"
+    "$1" -ccbin "$2" -c "$dir/probe.cu" -o "$dir/probe.o" >"$dir/nvcc.log" 2>&1
+    rc=$?
+    rm -rf "$dir"
+    return $rc
+}
+
+nvcc_host_link_ok() {  # nvcc_host_link_ok NVCC CXX: nvcc compiles AND links a C++ file (std::string) with CXX as host
+    local dir rc
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/q4-ci-ccbin.XXXXXX") || return 1
+    printf '#include <string>\nint main(void) { std::string s("q4"); return s.size() == 2 ? 0 : 1; }\n' >"$dir/probe.cu"
+    "$1" -ccbin "$2" "$dir/probe.cu" -o "$dir/probe" >"$dir/nvcc.log" 2>&1
+    rc=$?
+    rm -rf "$dir"
+    return $rc
+}
+
+nvcc_default_host() {  # nvcc_default_host NVCC: the C driver nvcc picks as its host (the "$ gcc-13 ..." of nvcc -v)
+    local dir out word path
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/q4-ci-ccbin.XXXXXX") || return 1
+    printf 'int main(void) { return 0; }\n' >"$dir/probe.cu"
+    out=$("$1" -v -c "$dir/probe.cu" -o "$dir/probe.o" 2>&1 | sed -n 's/^#\$ \(.*\)$/\1/p' | tail -n 1)
+    rm -rf "$dir"
+    word=${out%% *}
+    [ -n "$word" ] || return 1
+    path=$(command -v "$word" 2>/dev/null) || return 1
+    printf '%s\n' "$path"
+}
+
+cxx_twin() {  # cxx_twin PATH: the C++ driver beside a C one (gcc-13 -> g++-13, clang -> clang++); other names as they are
+    local dir base
+    [ -n "${1:-}" ] || return 1
+    dir=$(dirname -- "$1") base=$(basename -- "$1")
+    case "$base" in
+        gcc) base='g++' ;;
+        gcc-[0-9]*) base=g++-${base#gcc-} ;;
+        *-gcc) base=${base%-gcc}-g++ ;;
+        *-gcc-[0-9]*) base=${base%-gcc-*}-g++-${base##*-gcc-} ;;
+        clang) base='clang++' ;;
+        clang-[0-9]*) base=clang++-${base#clang-} ;;
+        cc) base='c++' ;;
+    esac
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+NVCC="" HIPCLANG="" ROCM="" ICPX="" CXX_USED="" HOSTCXX="" HOSTCXX_FOR_CXX=""
 group "toolchain ($BACKEND${TLIST:+ $TLIST})"
 case "$BACKEND" in
     cpu)
@@ -206,6 +256,33 @@ case "$BACKEND" in
             case "$known" in *" sm_$a "*) ;; *) missing="$missing sm_$a" ;; esac
         done
         if [ -n "$missing" ]; then setup_error "$TC_DESC ($NVCC) cannot compile for$missing"; fi
+        # ONE host compiler for the C++ files and nvcc's host pass.  A PC whose default c++ is newer than nvcc takes
+        # (GCC 15 against CUDA 13's GCC 13) otherwise builds two libstdc++: nvcc's link line puts its own GCC's -L
+        # first and the test program q4_test_draft fails on undefined __cxa_call_terminate.  CUDAHOSTCXX set by hand
+        # wins; else the C++ compiler when nvcc takes it; else nvcc's own, whose C++ twin the C++ files follow.
+        cxx_host=${CXX:-$(command -v c++ || command -v g++ || command -v clang++ || true)}
+        HOSTCXX=${CUDAHOSTCXX:-}
+        if [ -z "$HOSTCXX" ]; then
+            if [ -n "$cxx_host" ] && nvcc_host_ok "$NVCC" "$cxx_host"; then
+                HOSTCXX=$cxx_host
+            else
+                # nvcc -v names its C driver (gcc, gcc-13, clang), which cannot link C++: as CMAKE_CXX_COMPILER or
+                # CMAKE_CUDA_HOST_COMPILER it links without libstdc++ and every C++ target fails on
+                # std::__cxx11::basic_string.  Take the C++ driver beside it (g++-13) and link-probe that one.
+                nvcc_cc=$(nvcc_default_host "$NVCC" || true)
+                HOSTCXX=$(cxx_twin "$nvcc_cc" || true)
+                if [ -z "$HOSTCXX" ] || ! nvcc_host_link_ok "$NVCC" "$HOSTCXX"; then
+                    setup_error "nvcc ${rel:-?} takes neither the C++ compiler ${cxx_host:-none} nor the C++ twin of its own ${nvcc_cc:-none} (${HOSTCXX:-none}): set CUDAHOSTCXX to a compiler nvcc takes"
+                fi
+                if [ -z "$cxx_host" ]; then
+                    say "host compiler  $HOSTCXX (the C++ twin of nvcc's own ${nvcc_cc}: no C++ compiler was found for it to take)"
+                else
+                    say "host compiler  $HOSTCXX (the C++ twin of nvcc's own ${nvcc_cc}: it does not take $cxx_host)"
+                fi
+            fi
+        fi
+        # (-DCMAKE_CXX_COMPILER only when it must change: a configure that keeps the C++ compiler keeps its cache)
+        if [ -n "$HOSTCXX" ] && [ "$HOSTCXX" != "$cxx_host" ]; then HOSTCXX_FOR_CXX=1; fi
         ;;
     hip)
         ROCM=${ROCM_PATH:-${Q4_ROCM_HOME:-/opt/rocm}}
@@ -307,7 +384,11 @@ args=(-S "$SRC_DIR" -B "$BUILD" "${GEN[@]+"${GEN[@]}"}" -DCMAKE_BUILD_TYPE=Relea
 case "$BACKEND" in
     cuda)
         args+=(-DMAYA_ENABLE_CUDA=ON "-DCMAKE_CUDA_COMPILER=$NVCC" "-DCMAKE_CUDA_ARCHITECTURES=$TLIST")
-        if [ -n "${CUDAHOSTCXX:-}" ]; then args+=("-DCMAKE_CUDA_HOST_COMPILER=$CUDAHOSTCXX"); fi
+        if [ -n "${HOSTCXX:-}" ]; then
+            # the same compiler for the C++ files and for nvcc: two libstdc++ otherwise (see the toolchain step)
+            args+=("-DCMAKE_CUDA_HOST_COMPILER=$HOSTCXX")
+            if [ -n "${HOSTCXX_FOR_CXX:-}" ]; then args+=("-DCMAKE_CXX_COMPILER=$HOSTCXX"); fi
+        fi
         ;;
     hip)
         args+=(-DMAYA_ENABLE_HIP=ON "-DCMAKE_HIP_COMPILER=$HIPCLANG" "-DCMAKE_HIP_ARCHITECTURES=$TLIST"
@@ -416,7 +497,7 @@ if [ "$BACKEND" != cpu ]; then
         cuda)
             # its "nvcc" toolchain is the nvcc on PATH when no Q4_CUDA*_HOME is set
             envs+=(-u Q4_CUDA12_HOME -u Q4_CUDA13_HOME -u Q4_CUDA12_CCBIN "PATH=$(dirname "$NVCC"):$PATH")
-            if [ -n "${CUDAHOSTCXX:-}" ]; then envs+=("NVCC_PREPEND_FLAGS=-ccbin $CUDAHOSTCXX"); fi
+            if [ -n "${HOSTCXX:-}" ]; then envs+=("NVCC_PREPEND_FLAGS=-ccbin $HOSTCXX"); fi
             check+=(--only nvcc --cuda-arch "$TCOMMA")
             ;;
         hip)
