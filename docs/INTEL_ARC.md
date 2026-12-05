@@ -140,9 +140,12 @@ the same settings, one start each unless said (decode; prompts of 2K and 8K toke
 to 12.5); 236; 547, against 11.7; 236; 546 on the engine of the day before; the x4 card 8.4 (8.3 to 9.1); 93; 325 and
 9.4 (8.4 to 9.8); 93; 321, against 8.7 (8.6 to 9.3); 93; 326; two B60s with an MI50 beside each 33.8 (31.1 to 34.8);
 167; 404. On two B60s by a layer split with drafting the merged engine read 15.4 to 17.8 tokens/s over five starts of
-a day, its prompts 164 to 165 at 2K and 391 to 401 at 8K in four of them: what one start to the next shows on this
-PC is wider than any difference between the engines seen that day, and the engine of the day before has no row on
-two cards from it (15.7 on 2026-12-04, 17.1 on 2026-12-03), so the two-card decode is not attributed either way.
+a day, its prompts 164 to 165 at 2K and 391 to 401 at 8K in four of them. Paired the same afternoon by the bench
+record's method (three starts a side, interleaved, each start's engine read from the process that ran it) against the
+engine of the tree before the merges: 16.7 to 17.2 tokens/s on the merged engine (a start 17.0; prompts 163 and 397)
+against 15.2 to 17.3 on the old one (a start 16.0; 158 and 385), so the merges cost the two-card decode nothing that
+three starts a side can see. `main` at v1.2.0 is merged in since (f82df99d): none of the port's 186 sources changed,
+and this engine's binary is the one these rows measured.
 
 None of the three is reached by the port's defaults. What bounds each, by measurement:
 

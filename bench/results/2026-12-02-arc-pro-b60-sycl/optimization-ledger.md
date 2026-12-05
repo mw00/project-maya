@@ -755,8 +755,7 @@ proves.
   its script wrote its two configs itself, the engine of the day before against the merged one (8.7 (8.6 to 9.3);
   93; 326 and 9.4 (8.4 to 9.8); 93; 321, with the gate's 8.4 (8.3 to 9.1); 93; 325 a third start of the merged
   engine): the 10.1 of the gate of the tree before the merge is the spread between starts, not the merge. On two
-  cards the engine of the day before has not been run against the merged one: until it is, the two-card decode is not
-  attributed either way.
+  cards the engine of the day before was run against the merged one afterwards: item 26.
 
 ### The gate of the merged tree (f6b6c4a6, 12:07 to 13:26 UTC)
 
@@ -788,3 +787,67 @@ proves.
   link again (its build id, `cmake/build_id.cmake`, is a header its main unit includes), and a change to any GLM
   unit costs the first engine's. A link that outlives the call which started it is lost; a link of this port goes
   through a watch with no deadline, and the engine a series measures is copied beside its outputs.
+
+## The second merge of main: v1.2.0 (2026-12-05)
+
+Main moved again while the first merge was being recorded: v1.2.0 (f82df99d, released at 13:38 UTC), 138 commits,
+Qwen4-35B-A3B on an engine of its own. None of the 186 sources the port twins changed, so no twin moved, and the GLM
+engine's binary is the one the first merge's gate built and measured (its sha cc2e4d2aff66: the build had no work
+pending for it). What the port took: `maya.py` where the two lines of development meet, at four places (the build
+folders and Maya's Qwen4 executable; the two compile functions and the list of engine targets; the cards the bench
+names; the help of `--backend`), both sides kept; the changelog's two entries in their order; and two lines of the
+port's own, because its configure reads its source lists out of Maya's root build file: the new file of the Qwen4
+engine is named with the reason the port skips it, and the option under which Maya's file returns before any of the
+port's sources is added (`MAYA_QWEN4MOE_ONLY`) is answered as not holding.
+
+Maya's new release keeps an inventory of every setting, flag and code branch of the tree (`tools/qwen4/parity_inventory.py`,
+`docs/qwen4moe/PARITY.md`), with a test that holds it current. On the merged tree the port's twelve switches and its
+one test on a model family had no row, and one test of main's failed. Two rows, in the map's own style: the switches
+not applicable, as every engine's own are; the model check open, since whether maya-qwen4moe comes to the port is its
+owner's to decide. The inventory is regenerated with Maya's tool.
+
+Maya's Python suites on the merged tree and on main's own, run beside: `serve` 1571 tests against 1565 and `tools`
+1793 against 1771, the same three failures on both trees, the ones main itself has. The port's tool suites: 147, 10
+and 14.
+
+The gate of this tree (16:04 to 16:48 UTC), each step of the first merge's gate again: the build of the test
+programs, the pipeline's three selftests, the port's three own tests at all sixteen lengths on each B60, DeepSeek's
+three tests on each card, the label's fifteen on each card and the hand-over with both cards named; two prompts with
+every setting on through the server, both answered with status 200 (in 21.6 and 20.7 s). The known-answer patterns
+against the engine from before the first merge, as at that gate: 12 of 15 against 12 on the x8 card with the port's
+settings, 12 against 12 with everything on, and 13 of 15 against 12 on two B60s, none lost in any of the three. On
+two B60s the two engines do not fail the same patterns: the counting ones are wrong on both, and the old engine
+fails `code-top3-words` besides, which this engine answers as the pattern asks. The answers are word for word the
+same on the two engines in fifteen, fifteen and fourteen of the fifteen (the one different is `code-top3-words`).
+The server's QA of both engines, 23 checks each: 21 pass; the two that fail are the same two as at the first gate
+(`cli-help`, `adv-empty-messages`: checks of this record's own, whose expectations `main` changed).
+
+### 26. The two-card decode, paired: the engine from before the merges against the merged one
+
+- By the bench record's method for a comparison, three starts a side, interleaved old and new in one session (15:38
+  to 15:58 UTC), the port's settings of the prompt on both, each start's engine read from the process that ran it. The
+  old engine is the gate's binary of the tree before the first merge, ee4b18bf (`engine-84518c2f`); the merged
+  engine is the binary both merges' trees share (decode; the three answers of 256 tokens; prompts at 2K and 8K,
+  tokens/s):
+
+  | | its start | its answers | 2K | 8K |
+  |---|---|---|---|---|
+  | the engine from before the merges | 1 | 15.5 (15.3 to 16.5) | 151 | 380 |
+  | | 3 | 15.2 (14.5 to 16.4) | 160 | 377 |
+  | | 5 | 17.3 (17.2 to 17.3) | 163 | 399 |
+  | the merged engine | 2 | 17.1 (17.0 to 17.6) | 164 | 400 |
+  | | 4 | 16.7 (15.8 to 16.9) | 163 | 398 |
+  | | 6 | 17.2 (17.1 to 18.1) | 163 | 392 |
+
+  A start: 16.0 tokens/s on the old engine against 17.0 on the merged one. The old engine's three starts spread over
+  2.1 tokens/s, two of them with an answer at 14.5 to 15.3; the merged engine's over 0.5, its slowest answer 15.8.
+  The prompts: 158 and 385 a start on the old engine (151 to 163 and 377 to 399), 163 and 397 on the merged one (163
+  to 164 and 392 to 400).
+- So the merges cost the two-card decode nothing that three starts a side can see, and the merged engine read the
+  higher and the steadier of the two. What it does not say: that the merged engine is a token a second the faster.
+  The old engine's third start lies in the merged engine's range, and one start of the merged engine (item 25) read
+  15.4. What makes a start slow on two cards - the first prompt of some starts, an answer at 14.5 - is the question
+  item 25 left open, and it belongs to both engines.
+- The afternoon's wrong readings, kept for the method: a row's engine is read from the process that ran it; a
+  difference between two single starts is not a cause; and the setting that was blamed acts only in a window this
+  decode never enters.

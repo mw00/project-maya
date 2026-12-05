@@ -271,7 +271,7 @@ it under the same settings (decode; 2K; 8K, tokens/s; one start each unless said
 |---|---|---|
 | one B60, PCIe x8 | 11.6 (11.0 to 12.5) / 236 / 547 | 11.7 / 236 / 546 (its gate's row, the night before) |
 | one B60, PCIe x4 | 8.4 (8.3 to 9.1) / 93 / 325, and 9.4 (8.4 to 9.8) / 93 / 321 | 8.7 (8.6 to 9.3) / 93 / 326 |
-| two B60s, a layer split, MTP drafting | 15.4 to 17.8 over five starts | 15.7 (2026-12-04); 17.1 (2026-12-03) |
+| two B60s, a layer split, MTP drafting | 15.4 to 17.8 over five starts | 15.2 to 17.3 over three paired starts (the next section); 15.7 (2026-12-04); 17.1 (2026-12-03) |
 | two B60s, an MI50 beside each (opt-in) | 33.8 (31.1 to 34.8) / 167 / 404 | 29.6 / 97 / 146 (2026-12-03, other settings) |
 
 - **The prompts.** Level with the engine of the day before on both cards and on two cards (164 to 165 at 2K and 391 to
@@ -280,9 +280,38 @@ it under the same settings (decode; 2K; 8K, tokens/s; one start each unless said
   17.7), 15.7 (15.0 to 16.2), and 15.4 (15.3 to 16.2, a start slow in its prompts too: 153 and 375). The second of these
   was run as "the engine from before the merge" and was the merged engine again (the gate's bench function points
   every config at the build directory's engine), and the third with a setting (`MAYA_GLM_WIN_PROV=0`) that acts only
-  in the pipelined window, which the two-card decode does not enter. Neither is a comparison. On two cards the engine
-  of the day before has not been run against the merged one: until it is, the two-card decode is not attributed either
-  way (the ledger's item 21 has two starts of one engine on 2026-12-03 at 14.8 and 16.4).
+  in the pipelined window, which the two-card decode does not enter. Neither is a comparison; the comparison of the
+  two engines on two cards is in the next section.
+
+## On main at v1.2.0: the second merge of 2026-12-05
+
+Main reached v1.2.0 (f82df99d) while the section above was being written: 138 commits, Qwen4-35B-A3B on an engine of
+its own. None of the 186 sources the port twins changed, so no twin moved, and the GLM engine's binary is the one the
+gate of the first merge built and measured. What the port took from that main is in the ledger's section of the same
+name.
+
+The gate of this tree ran from 16:04 to 16:48 UTC and is clean: every test of the first merge's gate at the same
+counts, two prompts with every setting on answered with status 200, the known-answer patterns against the engine
+from before the merges 12 of 15 against 12 on the x8 card twice and 13 of 15 against 12 on two B60s with none lost
+(on two B60s the old engine fails `code-top3-words`, which this one answers as the pattern asks), and the server's
+QA of both engines at 21 of 23 checks each.
+
+The two-card decode with drafting, paired by the method below: three starts a side, interleaved in one session
+(15:38 to 15:58 UTC), the port's settings of the prompt on both sides, each start's engine read from the process that
+ran it. "Before" is the engine of the tree before the first merge (ee4b18bf, the gate's binary of that day);
+"merged" is the binary of both merges' trees (decode; 2K; 8K, tokens/s):
+
+| | its first start | its second start | its third start | a start |
+|---|---|---|---|---|
+| before | 15.5 (15.3 to 16.5) / 151 / 380 | 15.2 (14.5 to 16.4) / 160 / 377 | 17.3 (17.2 to 17.3) / 163 / 399 | 16.0 / 158 / 385 |
+| merged | 17.1 (17.0 to 17.6) / 164 / 400 | 16.7 (15.8 to 16.9) / 163 / 398 | 17.2 (17.1 to 18.1) / 163 / 392 | 17.0 / 163 / 397 |
+
+- **The decode.** The merged engine's three starts lie within 0.5 tokens/s of each other, the old engine's over 2.1,
+  two of them with an answer at 14.5 to 15.3. The merges cost the two-card decode nothing that three starts a side
+  can see. That the merged engine is a token a second the faster, three starts a side do not say: the old engine's
+  third start lies in the merged engine's range, and one start of the merged engine read 15.4 among the five above.
+- **The prompts.** 163 and 397 a start on the merged engine against 158 and 385 on the old one, and steadier: 163 to
+  164 and 392 to 400 against 151 to 163 and 377 to 399.
 
 ## How it was measured
 
