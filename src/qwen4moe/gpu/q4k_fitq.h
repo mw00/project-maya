@@ -71,6 +71,12 @@ template <> struct q4k_fitq_code<4> { static constexpr int kS = 16, W = 32, L = 
 template <> struct q4k_fitq_code<5> { static constexpr int kS = 20, W = 40, L = 32, kSc = 8, f = 3, q2 = 0, sc = 4, dl = 7, c256 = 29312; };
 template <> struct q4k_fitq_code<6> { static constexpr int kS = 24, W = 48, L = 32, kSc = 8, f = 4, q2 = 0, sc = 4, dl = 3, c256 = 28800; };
 
+// the integer the GEMMs take off q before F16 staging (q - ci is exact, and its products stay near the signal's size);
+// the centre's fraction (c - ci) comes off once a column with the column's sum
+Q4_DEV float q4k_fitq_ci(int code) {
+    return code < 0 ? 128.0f : code <= 2 ? 126.0f : code == 3 ? 21.0f : code == 4 ? 28.0f : code == 5 ? 114.0f : 112.0f;
+}
+
 // the L-bit window that ends before bit e of a circular stream of nw whole words (MSB first)
 template <int L>
 Q4_DEV uint32_t q4k_fitq_window(const uint32_t * w, int nw, int e) {
@@ -434,6 +440,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
     };
     uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 rows of q
     uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 scaled columns
+    uint16_t * xl = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // and what F16 left
     float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));                      // the tile's sums
     uint32_t * pw = reinterpret_cast<uint32_t *>(take((size_t) 16 * 48 * 4));  // the round's 16 tiles' words
     constexpr int CI = CODE < 0 ? 0 : CODE;
@@ -476,7 +483,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
                     const uint8_t * u = ar.span + ar.off_payload + (uint64_t) srow * (uint64_t) K + (uint64_t) kb * 16;
                     Q4_UNROLL
                     for (int c = 0; c < 16; ++c) {
-                        dst[c] = q4_f32_to_f16((float) u[c]);
+                        dst[c] = q4_f32_to_f16((float) u[c] - 128.0f);
                     }
                 } else {
                     using C            = q4k_fitq_code<CI>;
@@ -488,7 +495,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
                         const uint32_t r = q4k_fitq_step<CI>(w, 4 * trow + k);
                         Q4_UNROLL
                         for (int b = 0; b < 4; ++b) {
-                            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u));
+                            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u) - q4k_fitq_ci(CODE));
                         }
                     }
                 }
@@ -503,9 +510,13 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
             const int   c   = tid / 4;
             const int   t   = c0 + c;
             uint16_t *  dst = xs + (size_t) c * q4k_fitq_gemm_stride;
+            uint16_t *  dsl = xl + (size_t) c * q4k_fitq_gemm_stride;
             const float sc  = t < T ? g.cstat[T + t] : 0.0f;
             for (int k = tid % 4; k < q4k_fitq_gemm_rk; k += 4) {
-                dst[k] = q4_f32_to_f16(t < T && k < nk ? ar.xh[(int64_t) t * K + k0 + k] * sc : 0.0f);
+                const float    v = t < T && k < nk ? ar.xh[(int64_t) t * K + k0 + k] * sc : 0.0f;
+                const uint16_t h = q4_f32_to_f16(v);
+                dst[k]           = h;
+                dsl[k]           = q4_f32_to_f16(v - q4_f16_to_f32(h));
             }
         }
         q4_sync(it);
@@ -518,6 +529,10 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
             for (int j = 0; j < 2; ++j) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
                 wm::load_matrix_sync(bf,
+                                     reinterpret_cast<const __half *>(xl + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
+                                     q4k_fitq_gemm_stride);
+                wm::mma_sync(acc[j], af, bf, acc[j]);
+                wm::load_matrix_sync(bf,
                                      reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
                                      q4k_fitq_gemm_stride);
                 wm::mma_sync(acc[j], af, bf, acc[j]);
@@ -529,8 +544,9 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
             for (int j = 0; j < 16; ++j) {
                 float s = accs[j];
                 for (int k = 0; k < q4k_fitq_gemm_rk; ++k) {
-                    s = fmaf(q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]),
-                             q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                    const float wq = q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]);
+                    s = fmaf(wq, q4_f16_to_f32(xl[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                    s = fmaf(wq, q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
                 }
                 accs[j] = s;
             }
@@ -553,7 +569,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
 #endif
     q4_sync(it);
     // raw = sum q x - centre * sum x: the columns' scales undone, the centre taken off
-    const float cf = CODE < 0 ? 128.0f : (float) q4k_fitq_code<CI>::c256 / 256.0f;
+    const float cf = (CODE < 0 ? 128.0f : (float) q4k_fitq_code<CI>::c256 / 256.0f) - q4k_fitq_ci(CODE);
     for (int i = tid; i < 64 * 64; i += NT) {
         const int r = i / 64, c = i % 64, t = c0 + c;
         if (t < T) {
@@ -564,7 +580,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
 }
 
 constexpr size_t q4k_fitq_gemm_lds_bytes() {
-    return 32u * 5u + (size_t) 64 * q4k_fitq_gemm_stride * 2 * 2 + (size_t) 64 * 64 * 4 + (size_t) 16 * 48 * 4;
+    return 32u * 6u + (size_t) 64 * q4k_fitq_gemm_stride * 2 * 3 + (size_t) 64 * 64 * 4 + (size_t) 16 * 48 * 4;
 }
 
 // the finish of 8 columns of the GEMM's raw sums: grid (view rows / 128, ceil(T / 8))
@@ -623,12 +639,13 @@ struct q4a_fitq_group {
 // one row of one FITQ tile staged as 16 F16 q values (code chosen at run time)
 template <int CODE>
 Q4_DEV void q4k_fitq_stage_row(const uint32_t * w, int trow, uint16_t * dst) {
+    const float ci = q4k_fitq_ci(CODE);
     Q4_UNROLL
     for (int k = 0; k < 4; ++k) {
         const uint32_t r = q4k_fitq_step<CODE>(w, 4 * trow + k);
         Q4_UNROLL
         for (int b = 0; b < 4; ++b) {
-            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u));
+            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u) - ci);
         }
     }
 }
@@ -661,6 +678,7 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
     };
     uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
     uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
+    uint16_t * xl = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
     float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));
     uint32_t * pw = reinterpret_cast<uint32_t *>(take((size_t) 16 * 48 * 4));
     const int  tile = tid / 16, trow = tid % 16, tr = tile / 4, tc = tile % 4;
@@ -699,7 +717,7 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
                 if (code < 0) {
                     const uint8_t * u = span + g.off_payload + (uint64_t) srow * (uint64_t) K + (uint64_t) kb * 16;
                     for (int c = 0; c < 16; ++c) {
-                        dst[c] = q4_f32_to_f16((float) u[c]);
+                        dst[c] = q4_f32_to_f16((float) u[c] - 128.0f);
                     }
                 } else {
                     const uint32_t * w = pw + (tr * 4 + tc) * W;
@@ -723,9 +741,13 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
             const int   c   = tid / 4;
             const int   pc  = c0 + c;
             uint16_t *  dst = xs + (size_t) c * q4k_fitq_gemm_stride;
+            uint16_t *  dsl = xl + (size_t) c * q4k_fitq_gemm_stride;
             const float sc  = c < nc ? g.cstat[g.n_cols + pc] : 0.0f;
             for (int k = tid % 4; k < q4k_fitq_gemm_rk; k += 4) {
-                dst[k] = q4_f32_to_f16(c < nc && k < nk ? g.xh[(int64_t) pc * K + k0 + k] * sc : 0.0f);
+                const float    v = c < nc && k < nk ? g.xh[(int64_t) pc * K + k0 + k] * sc : 0.0f;
+                const uint16_t h = q4_f32_to_f16(v);
+                dst[k]           = h;
+                dsl[k]           = q4_f32_to_f16(v - q4_f16_to_f32(h));
             }
         }
         q4_sync(it);
@@ -738,6 +760,10 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
             for (int j = 0; j < 2; ++j) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
                 wm::load_matrix_sync(bf,
+                                     reinterpret_cast<const __half *>(xl + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
+                                     q4k_fitq_gemm_stride);
+                wm::mma_sync(acc[j], af, bf, acc[j]);
+                wm::load_matrix_sync(bf,
                                      reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
                                      q4k_fitq_gemm_stride);
                 wm::mma_sync(acc[j], af, bf, acc[j]);
@@ -749,8 +775,9 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
             for (int j = 0; j < 16; ++j) {
                 float s = accs[j];
                 for (int k = 0; k < q4k_fitq_gemm_rk; ++k) {
-                    s = fmaf(q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]),
-                             q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                    const float wq = q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]);
+                    s = fmaf(wq, q4_f16_to_f32(xl[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                    s = fmaf(wq, q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
                 }
                 accs[j] = s;
             }
@@ -772,7 +799,7 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
     }
 #endif
     q4_sync(it);
-    const float cf = q4k_fitq_centre(code);
+    const float cf = q4k_fitq_centre(code) - q4k_fitq_ci(code);
     for (int i = tid; i < 64 * 64; i += NT) {
         const int r = i / 64, c = i % 64;
         if (c < nc) {
