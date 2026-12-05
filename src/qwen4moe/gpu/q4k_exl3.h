@@ -48,19 +48,32 @@ struct q4a_exl3_mm {
 
 Q4_DEV float q4k_exl3_inv_sqrt128() { return 0.08838834764831845f; }
 
+// v rounded to FP16 (to nearest, ties to even), as a float; v is a codebook's finite value
+Q4_DEV float q4k_exl3_round16(float v) {
+#if defined(Q4_GPU_CUDA)
+    return __half2float(__float2half_rn(v));
+#elif defined(Q4_GPU_HIP)
+    return (float) (_Float16) v;
+#else
+    return q4_f16_to_f32(q4_f32_to_f16(v));
+#endif
+}
+
 // one codebook entry: the FP16 value of a 16-bit state, as a float (q4_exl3.cpp's tables bit for bit)
 Q4_DEV float q4k_exl3_cb(uint32_t s, int cb) {
     if (cb == 2) {
-        const uint32_t x   = s * 0x83DCD12Du;
-        const uint32_t sum = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+        const uint32_t x = s * 0x83DCD12Du;
+        // the sum of x's four bytes: q4_dp4a is signed, so each byte b is read as b - 128 (its top bit flipped) and
+        // the 4 * 128 added back (exact)
+        const uint32_t sum = (uint32_t) q4_dp4a((int) (x ^ 0x80808080u), 0x01010101, 512);
         // (1024 + sum) * 0x1eee + 0xc931 is exact in FP32 (22-bit product, 23-bit sum), so one rounding to FP16
         const float v = fmaf((float) (1024u + sum), q4_f16_to_f32(0x1eee), q4_f16_to_f32(0xc931));
-        return q4_f16_to_f32(q4_f32_to_f16(v));
+        return q4k_exl3_round16(v);
     }
     uint32_t x = cb == 1 ? s * 0xCBAC1FEDu : s * 89226354u + 64248484u;
     x          = (x & 0x8fff8fffu) ^ 0x3b603b60u;
     const float v = q4_f16_to_f32((uint16_t) (x & 0xffffu)) + q4_f16_to_f32((uint16_t) (x >> 16));
-    return q4_f16_to_f32(q4_f32_to_f16(v));
+    return q4k_exl3_round16(v);
 }
 
 // Where the eight 16-bit states of positions p0 .. p0 + 7 lie in a tile of K bits a weight (8K words, MSB first):
