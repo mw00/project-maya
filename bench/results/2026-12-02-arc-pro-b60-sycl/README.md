@@ -260,6 +260,30 @@ one start each (decode; prompts of 2K and 8K tokens, tokens/s):
   (by 0.5 to 3.2 s) and 0 of 18 without it; the ring alone read 11.7 / 236 / 546 twice. A start stalls at times without
   the route too (the first prompt of some starts).
 
+## On main of 2026-12-03 (v1.1.94): the merge of 2026-12-05
+
+Maya's main as of v1.1.94 (cacbe736) is merged in (d73f019f) and the port's migrated sources regenerated against it
+(f6b6c4a6). On that tree, by the method below, with the port's settings of the prompt (`MAYA_GLM_PREFILL_CPU=0`,
+`MAYA_GLM_PREFILL_BLAS=1`, `MAYA_SYCL_ATTN_XMX=1`, `MAYA_SYCL_COPY_LANE=1`) and the engine of the day before beside
+it under the same settings (decode; 2K; 8K, tokens/s; one start each unless said):
+
+| configuration | the merged tree | the engine of the day before |
+|---|---|---|
+| one B60, PCIe x8 | 11.6 (11.0 to 12.5) / 236 / 547 | 11.7 / 236 / 546 (its gate's row, the night before) |
+| one B60, PCIe x4 | 8.4 (8.3 to 9.1) / 93 / 325, and 9.4 (8.4 to 9.8) / 93 / 321 | 8.7 (8.6 to 9.3) / 93 / 326 |
+| two B60s, a layer split, MTP drafting | 15.4 to 17.8 over five starts | 15.7 (2026-12-04); 17.1 (2026-12-03) |
+| two B60s, an MI50 beside each (opt-in) | 33.8 (31.1 to 34.8) / 167 / 404 | 29.6 / 97 / 146 (2026-12-03, other settings) |
+
+- **The prompts.** Level with the engine of the day before on both cards and on two cards (164 to 165 at 2K and 391 to
+  401 at 8K in four of the five starts); the helper row is the ring's.
+- **The two-card decode.** Five starts of the merged engine: 15.5 (14.5 to 18.1), 17.8 (16.9 to 17.9), 16.9 (16.8 to
+  17.7), 15.7 (15.0 to 16.2), and 15.4 (15.3 to 16.2, a start slow in its prompts too: 153 and 375). The second of these
+  was run as "the engine from before the merge" and was the merged engine again (the gate's bench function points
+  every config at the build directory's engine), and the third with a setting (`MAYA_GLM_WIN_PROV=0`) that acts only
+  in the pipelined window, which the two-card decode does not enter. Neither is a comparison. On two cards the engine
+  of the day before has not been run against the merged one: until it is, the two-card decode is not attributed either
+  way (the ledger's item 21 has two starts of one engine on 2026-12-03 at 14.8 and 16.4).
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the

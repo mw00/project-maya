@@ -135,6 +135,15 @@ maya's BF16 route, 561 with both; on the x4 card at 321, and at 327 with both; p
 the x8 card and 92 to 93 on the x4 card; the decodes at 9.9 to 11.8 tokens/s. The prompt's 400 tokens/s is passed for
 8K prompts on the x8 card, not for 2K prompts and not on the x4 card.
 
+On the tree of this request with `main` of 2026-12-03 as of v1.1.94 merged in (2026-12-05), by the same method and
+the same settings, one start each unless said (decode; prompts of 2K and 8K tokens, tokens/s): the x8 card 11.6 (11.0
+to 12.5); 236; 547, against 11.7; 236; 546 on the engine of the day before; the x4 card 8.4 (8.3 to 9.1); 93; 325 and
+9.4 (8.4 to 9.8); 93; 321, against 8.7 (8.6 to 9.3); 93; 326; two B60s with an MI50 beside each 33.8 (31.1 to 34.8);
+167; 404. On two B60s by a layer split with drafting the merged engine read 15.4 to 17.8 tokens/s over five starts of
+a day, its prompts 164 to 165 at 2K and 391 to 401 at 8K in four of them: what one start to the next shows on this
+PC is wider than any difference between the engines seen that day, and the engine of the day before has no row on
+two cards from it (15.7 on 2026-12-04, 17.1 on 2026-12-03), so the two-card decode is not attributed either way.
+
 None of the three is reached by the port's defaults. What bounds each, by measurement:
 
 - **The prompt on one B60.** The profile of an 8K prompt on the x8 card (`MAYA_GLM_PROF`): 72.5 s of stream time, of which the experts'

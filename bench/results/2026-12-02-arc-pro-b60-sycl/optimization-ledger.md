@@ -716,3 +716,75 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   of it before the first layer, and a 1.3 s wait for the disk tier in the second prompt's first MoE layer; not
   explained. (3) The host's wait at `dpct::sync_barrier` in the stream hand-over. (4) The prestage count measured
   again with the deep ring: with the ring of three it was not the lever.
+
+## The merge of main (2026-12-05)
+
+Maya's main of 2026-12-03 as of v1.1.94 (cacbe736, 66 commits after 4c85ea5b) was merged into the port (d73f019f) and
+the migrated sources regenerated against it (f6b6c4a6). What changed for the port: nine twins have a source main
+changed - the six GLM files of the pipelined window's provisional routes (7cb3a7b2), generate.cpp (the role stop, the
+checkpoints of prompts with pictures), DeepSeek's kernels and main - and no rule had to learn main's new code, which
+is in the calls the rules already read. The clean regeneration, the first since the copy lane and the ring were
+written, found two faults of 2026-12-04: three anchors of the copy lane's rule in the finished form of a stream wait,
+which only pass 28 writes, after a unit's rules run; and the copy lane's members in the state header, written into
+the twin by hand, which the regeneration took out and the build named. Both are the rules' now (f6b6c4a6), with a test
+that reads every rule file for an anchor in that form and one that reads the tree's two twins for what one calls and
+the other declares; `sycl/README.md` says what a second run of the rules proves and what only a clean regeneration
+proves.
+
+### 25. The two-card decode after the merge: five starts, 15.4 to 17.8, and none of it the provisional routes
+
+- The gate read 15.5 (14.5 to 18.1) tokens/s on the merged engine on two B60s with drafting, and 17.8 (16.9 to 17.9)
+  on a row it named "the engine from before the merge". That row was the merged engine again: the gate's bench
+  function points every config at the build directory's engine, and the config meant for the old engine went through
+  it - the file was rewritten with the new engine's path in the second the first row ended. So the merged engine has
+  five starts that day and the engine of the day before none: 15.5, 17.8, 16.9 (16.8 to 17.7), 15.7 (15.0 to 16.2)
+  and 15.4 (15.3 to 16.2). The prompts of the first four are level (164 to 165 tokens/s at 2K, 391 to 401 at 8K);
+  the fifth start is slow as a whole (153 and 375). What one start to the next shows on this PC is 2.4 tokens/s of
+  the two-card decode, wider than any difference between the engines seen that day. The engine of the day before read
+  15.7 on 2026-12-04 and 17.1 in the first merge's row.
+- The provisional routes are not in play in these rows at all. Maya's pipelined window (`win_pipe_begin`), where
+  v1.1.94 holds them (`MAYA_GLM_WIN_PROV`), runs only under `MAYA_GLM_SPEC_WIN=1`, or unset on a split of three or
+  more Volta cards (`Glm5Model::spec_win_mode`); the two-card bench takes `decode_spec`, the two-group speculative
+  decode, whose verify window never enters it. The setting could not have moved a row of the day. For an afternoon
+  one of those rows against another was read as its cost (1.2 to 1.4 tokens/s), and a default of the port's own was
+  committed on that reading, the routes off (11d0c59f). Both are withdrawn: the commit is out of the branch, and the
+  port keeps Maya's default and its row in `docs/SETTINGS.md`. What found it: the proof of that default on the cards
+  printed none of its lines and read 15.4, and the binary, asked in its machine code, was right - the path was not
+  taken.
+- A row's engine is a fact of the process that ran it, not of its config. The x4 pair of the same afternoon stands:
+  its script wrote its two configs itself, the engine of the day before against the merged one (8.7 (8.6 to 9.3);
+  93; 326 and 9.4 (8.4 to 9.8); 93; 321, with the gate's 8.4 (8.3 to 9.1); 93; 325 a third start of the merged
+  engine): the 10.1 of the gate of the tree before the merge is the spread between starts, not the merge. On two
+  cards the engine of the day before has not been run against the merged one: until it is, the two-card decode is not
+  attributed either way.
+
+### The gate of the merged tree (f6b6c4a6, 12:07 to 13:26 UTC)
+
+- The whole build of both engines ahead of time (the first in this build directory for DeepSeek's); the pipeline's
+  three selftests; the port's three own tests on each card, 16 of 16 lengths each; the label's 15 on each card; the
+  hand-over with both cards named; DeepSeek's three tests on each card.
+- Two prompts with every setting on through the server: status 200 in 18.4 s and 15.1 s, 488 and 593 tokens/s in the
+  engine's clock.
+- The known-answer patterns against the engine from before the merge (`engine-84518c2f`, the gate's binary of
+  ee4b18bf, started as the second server from a config that named it): 12 of 15 against 12 with the port's settings on
+  the x8 card, 12 against 12 with everything on, 13 against 13 with everything on two B60s; none lost in any of the
+  three, the same counting patterns wrong on both engines, and 14, 14 and 13 of the fifteen answers word for word
+  the same. The others differ in wording only and both engines pass them.
+- Maya's serve and tools suites: 1260 and 1503 tests, failing the three tests main itself fails on this PC. The QA of
+  both engines through the server: 21 of 23 each, the two that fail expecting the base's behaviour, which main changed
+  (four backends in the help; an empty list of messages accepted).
+- The rows, once each unless said, under the port's settings of the prompt (decode; 2K; 8K, tokens/s):
+
+  | configuration | the merged tree | the engine of the day before |
+  |---|---|---|
+  | one B60, PCIe x8 | 11.6 (11.0 to 12.5); 236; 547 | 11.7; 236; 546 (the gate of that tree, the night before) |
+  | one B60, PCIe x4 | 8.4 (8.3 to 9.1); 93; 325, and 9.4 (8.4 to 9.8); 93; 321 | 8.7 (8.6 to 9.3); 93; 326 (paired, the same afternoon) |
+  | two B60s, drafting | 15.5 (14.5 to 18.1); 165; 392, and 17.8 (16.9 to 17.9); 164; 391 | 15.7 (2026-12-04); 17.1 (2026-12-03) |
+  | two B60s, an MI50 beside each | 33.8 (31.1 to 34.8); 167; 404 | 29.6; 97; 146 (2026-12-03, other settings) |
+
+- Noted for the build: on this toolchain a unit's compile makes its host object in seconds (the compiler cache
+  serves an unchanged one at once), and the link of an executable is where every kernel is compiled ahead of time:
+  about eighteen minutes for the GLM engine's and half an hour for DeepSeek's. So a commit costs the second engine's
+  link again (its build id, `cmake/build_id.cmake`, is a header its main unit includes), and a change to any GLM
+  unit costs the first engine's. A link that outlives the call which started it is lost; a link of this port goes
+  through a watch with no deadline, and the engine a series measures is copied beside its outputs.
