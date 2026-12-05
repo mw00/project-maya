@@ -132,12 +132,16 @@ def main() -> int:
             return 1
         rows.append((name, kind, src_off, src_bytes, ne0, ne1))
 
-    if not rows and not (native_only and args.model_gguf):
-        print("no native-dense tensors found in %s" % pack)
-        return 1
     if native_only and not args.model_gguf:
+        # A pack from an already-quantized model keeps its dense rows kind 0; without --model-gguf this file
+        # would be missing them, and the engine refuses the pack at load.  Writing a partial file would only
+        # move the failure somewhere less obvious, so refuse here.
         print("%d rows are served from the model GGUF itself (index kind 0); pass --model-gguf to copy them "
               "into this file, or the engine refuses them at load" % len(native_only))
+        return 1
+    if not rows:
+        print("no native-dense tensors found in %s" % pack)
+        return 1
 
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

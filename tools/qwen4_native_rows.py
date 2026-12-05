@@ -10,6 +10,11 @@ This rewrites those rows to the metadata-only native form (kind 0, code_bits 8, 
 serve them) and the S-form metadata is valid.  Run it on a pack that is started with --native and
 --native-dense-gguf; without those the skipped tensors have no data.
 
+**ORDER: run tools/qwen4_native_dense.py FIRST, this tool LAST.**  The rewrite zeroes these rows' dense.bin
+offsets, so the float bytes they converted from are the only copy in the pack - running the dense tool after
+this one leaves the pack with nothing to write (and a pack built from an already-quantized model must be
+rebuilt from its GGUF instead).
+
 Run: python tools/qwen4_native_rows.py --pack /path/to/qwen4-pack
 """
 from __future__ import annotations
