@@ -12,7 +12,7 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_fast_entry(const
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_fast_merge_entry(const q4a_attn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_attn_merge<NT>(q4_item(), lds, a);
+    q4k_attn_fast_merge<NT>(q4_item(), lds, a);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_router_fast_entry(const q4a_router a) {
@@ -27,7 +27,7 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
     const uint64_t lds = q4k_attn_fast_lds(a.nh / a.kv.nkv);
     {
         auto * k = &q4k_attn_fast_entry<q4k_attn_fast_nt>;
-        Q4_LAUNCH(k, dim3((unsigned) a.ns_max, (unsigned) a.kv.nkv, 1u), dim3((unsigned) q4k_attn_fast_nt),
+        Q4_LAUNCH(k, dim3((unsigned) q4a_attn_slots, (unsigned) a.kv.nkv, 1u), dim3((unsigned) q4k_attn_fast_nt),
                   (size_t) lds, s, a);
         Q4G_CHECK(Q4G(GetLastError)());
     }

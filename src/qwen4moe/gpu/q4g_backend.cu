@@ -37,6 +37,7 @@
 #include "q4k_hc.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
+#include "q4k_moefast.h"
 #include "q4k_norm.h"
 #include "q4k_pfil.h"
 #include "q4k_ple.h"
@@ -273,6 +274,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_gemv_exact_check();
             q4g_dec_mm_check();
             q4g_moevf_check();
+            q4g_moef_check();
             q4g_norm_check();
             q4g_elem_check();
             q4g_gdn_check();
@@ -591,6 +593,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         g.y   = a.act;  // the gate rows at act[slot][0 .. n_ff), the up rows at act[slot][n_ff .. 2 * n_ff)
         g.ldy = a.lda;
+        if (!mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
+            q4g_moef_gu_supported(ty, w.row_bytes)) {
+            q4g_moef_gu_swiglu(s, g, a.up, P);
+            return;
+        }
         q4g_moevf_rows(s, g, P);
         if (!mr) {
             g.mm.w = a.up;
