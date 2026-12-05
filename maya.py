@@ -4450,6 +4450,52 @@ def refresh_qwen(geometry: str = "flash_next") -> None:
     compile_qwen(want, src, soft=True, geometry=geometry)
 
 
+def move_to_maya_qwen(cfg_path: Path, cfg: dict) -> None:
+    """At a start: a Qwen-3.8 config of the `maya` engine (its setups before maya-qwen) moves to maya-qwen, its args
+    less the old engine's --experts-from-gguf, and is written back.  maya-qwen is compiled first when it is not there,
+    with the toolchain in the old engine's stamp.  A wave64 AMD GPU stops the start, the config as it was."""
+    if config_family(cfg) != "qwen" or Path(str(cfg.get("exe", ""))).name != EXE.name:
+        return
+    _, exe, _ = qwen_program("flash_next")
+    hip, title = cfg.get("backend") == "hip", FAMILY_TITLE["qwen"]
+    if hip:
+        try:
+            found = S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()
+        except Exception:  # noqa: BLE001 - no GPU list: the engine reads the GPU at its start
+            found = []
+        wave64 = sorted(config_amd_archs(cfg, found) & set(HIP_ARCHS_WAVE64))
+        if wave64:
+            fail(f"{cfg_path.name}: {title} runs on Maya's Qwen engine now, which takes AMD's wave32 GPUs (RDNA 2 to "
+                 f"4, Strix Halo), not {', '.join(wave64)}",
+                 f"{ME} --setup on an RDNA GPU or an NVIDIA card from V100 on")
+    if not exe.exists():
+        old = read_json(STAMP)
+        ids = cfg["gpu"] if isinstance(cfg.get("gpu"), list) else [0]
+        if hip:
+            root = Path(old.get("rocm") or "/opt/rocm")
+            archs = sorted(str(x) for x in old.get("archs") or [] if str(x) not in HIP_ARCHS_WAVE64)
+            want = {"backend": "hip", "archs": archs, "rocm": str(root), "gpu_ids": ids}
+            if WIN and old.get("lib_dirs"):
+                want["rocm_bin"] = old["lib_dirs"][0]
+            ready = old.get("backend") == "hip" and bool(archs) and hip_clang(root) is not None
+        else:
+            want = {"backend": "cuda", "archs": [int(x) for x in old.get("archs") or []], "gpu_ids": ids,
+                    "nvcc": old.get("nvcc"), "host_compiler": old.get("host_compiler")}
+            ready = bool(want["archs"]) and Path(old.get("nvcc") or "").is_file()
+        if not ready:
+            fail(f"{cfg_path.name}: {title} runs on Maya's Qwen engine now ({exe}), and the compiler the old engine "
+                 "was compiled with is gone", f"{ME} --setup compiles it")
+        say(f"  {title} runs on Maya's Qwen engine now: compiling it ...")
+        compile_qwen(want, S.source_hash(QWEN_SOURCES), soft=True)
+    args = list(cfg.get("args") or [])
+    if "--experts-from-gguf" in args[:-1]:
+        i = args.index("--experts-from-gguf")
+        del args[i:i + 2]
+    cfg["exe"], cfg["args"] = str(exe), args
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"{cfg_path.name}: {title} runs on Maya's Qwen engine now ({exe})")
+
+
 # ------------------------------------------------------------------------------------------------ 5. the model
 def shard_set(first: Path) -> list:
     """All files of a split GGUF from its first one (<name>-00001-of-0000N.gguf), or just the file."""
@@ -7801,6 +7847,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     select_build_backend(cfg.get("backend", "cuda"))
+    move_to_maya_qwen(cfg_path, cfg)
     args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"
     metal = cfg.get("backend") == "metal"

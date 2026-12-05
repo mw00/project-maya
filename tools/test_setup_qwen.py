@@ -681,5 +681,140 @@ class Engine(unittest.TestCase):
         self.assertEqual(json.loads((self.qbuild / "MAYA-BUILD.json").read_text())["src"], "v1")
 
 
+class OldEngineConfig(unittest.TestCase):
+    """A Qwen-3.8 config of the `maya` engine moves to maya-qwen at a start: its program and args written back,
+    maya-qwen compiled first with the old engine's toolchain when it is not there, and on a wave64 AMD GPU a stop with
+    the config as it was; cmake replaced."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.qbuild, build = self.d / "build-qwen", self.d / "build"
+        self.qbuild.mkdir()
+        build.mkdir()
+        self.nvcc = self.d / "nvcc"
+        self.nvcc.touch()
+        self.confs, self.said, self.amd = [], [], []
+
+        def steps(conf, build, env, bat, **kw):
+            self.confs.append(conf)
+            (Path(conf[conf.index("-B") + 1]) / "maya-qwen").touch()
+            return None
+
+        def stop(msg, hint=None, **kw):
+            raise SystemExit(f"{msg} ({hint})")
+
+        rocm = (Path("/opt/rocm"), Path("/opt/rocm/llvm/bin/clang++"), Path("/opt/rocm/bin"), {})
+        self.patches = [patch.object(maya, "QBUILD", self.qbuild),
+                        patch.object(maya, "QEXE", self.qbuild / "maya-qwen"),
+                        patch.object(maya, "QSTAMP", self.qbuild / "MAYA-BUILD.json"),
+                        patch.object(maya, "EXE", build / "maya"),
+                        patch.object(maya, "STAMP", build / "MAYA-BUILD.json"),
+                        patch.object(maya, "WIN", False),
+                        patch.object(maya, "say"), patch.object(maya, "ok", side_effect=self.said.append),
+                        patch.object(maya, "fail", side_effect=stop),
+                        patch.object(maya.S, "source_hash", return_value="v1"),
+                        patch.object(maya.S, "amd_gpus", side_effect=lambda *_: self.amd),
+                        patch.object(maya, "pick_cmake", return_value="cmake"),
+                        patch.object(maya, "venv_tool", return_value=None),
+                        patch.object(maya.shutil, "which", return_value=None),
+                        patch.object(maya, "toolkit_root_defs", return_value=[]),
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]),
+                        patch.object(maya, "hip_toolchain", return_value=rocm),
+                        patch.object(maya, "hip_clang", return_value=rocm[1]),
+                        patch.object(maya, "cmake_steps", side_effect=steps)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def config(self, **kw) -> tuple:
+        """An old setup's config (its exe build/maya), with the old engine's --experts-from-gguf."""
+        c = qwen_cfg(self.d)
+        c["args"] += ["--experts-from-gguf", "auto", "--kv", "int8"]
+        c.update(kw)
+        p = self.d / "maya-cyber-frost.json"
+        p.write_text(json.dumps(c, indent=1))
+        return p, c
+
+    def old_stamp(self, meta: dict) -> None:
+        (self.d / "build" / "MAYA-BUILD.json").write_text(json.dumps(meta))
+
+    def test_moves_to_maya_qwen(self):
+        """exe maya-qwen, --experts-from-gguf and its value gone, the other args in their order; one line says so."""
+        (self.qbuild / "maya-qwen").touch()
+        p, c = self.config()
+        want = c["args"][:c["args"].index("--experts-from-gguf")] + ["--kv", "int8"]
+        maya.move_to_maya_qwen(p, c)
+        out = json.loads(p.read_text())
+        self.assertEqual((out["exe"], out["args"]), (str(self.qbuild / "maya-qwen"), want))
+        self.assertEqual((c["exe"], c["args"]), (out["exe"], out["args"]))
+        self.assertEqual(self.confs, [])
+        self.assertEqual(len(self.said), 1)
+        self.assertIn(p.name, self.said[0])
+
+    def test_other_configs_stay(self):
+        """GLM on build/maya, Qwen-3.8 already on maya-qwen and Qwen4 on maya-qwen4: nothing written."""
+        (self.qbuild / "maya-qwen").touch()
+        glm = {"exe": str(self.d / "build" / "maya"), "args": ["--glm-pack", "/p", "--experts-from-gguf", "auto"]}
+        moved = {**qwen_cfg(self.d), "exe": str(self.qbuild / "maya-qwen")}
+        q4 = {"exe": "/b/maya-qwen4", "args": ["--pack", "/p", "--ple-gguf", "/g"], "installer": {"family": "qwen4"}}
+        for c in (glm, moved, q4):
+            with self.subTest(exe=c["exe"]):
+                p = self.d / "c.json"
+                p.write_text(json.dumps(c))
+                before = p.read_bytes()
+                maya.move_to_maya_qwen(p, json.loads(before))
+                self.assertEqual(p.read_bytes(), before)
+        self.assertEqual(self.said, [])
+
+    def test_compiled_with_the_old_engines_nvcc(self):
+        """maya-qwen not there: compiled for the old engine's cards with its nvcc, then the config moves."""
+        self.old_stamp({"src": "v0", "archs": [86], "nvcc": str(self.nvcc), "host_compiler": None})
+        p, c = self.config()
+        maya.move_to_maya_qwen(p, c)
+        conf = self.confs[0]
+        for flag in ("-DMAYA_QWEN_GEOMETRY=flash_next", "-DMAYA_QWEN_ENABLE_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=86",
+                     f"-DCMAKE_CUDA_COMPILER={self.nvcc}"):
+            self.assertIn(flag, conf)
+        self.assertEqual(json.loads(p.read_text())["exe"], str(self.qbuild / "maya-qwen"))
+
+    def test_compiled_for_the_old_engines_wave32_gpus(self):
+        """AMD: the old engine's ROCm and its wave32 archs."""
+        self.old_stamp({"backend": "hip", "src": "v0", "archs": ["gfx1100", "gfx942"], "rocm": "/opt/rocm"})
+        self.amd[:] = [{"index": 0, "arch": "gfx1100"}]
+        p, c = self.config(backend="hip")
+        maya.move_to_maya_qwen(p, c)
+        conf = self.confs[0]
+        self.assertIn("-DMAYA_QWEN_ENABLE_HIP=ON", conf)
+        self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)
+        self.assertEqual(json.loads(p.read_text())["exe"], str(self.qbuild / "maya-qwen"))
+
+    def test_wave64_gpu_stops_with_the_config_as_it_was(self):
+        (self.qbuild / "maya-qwen").touch()
+        self.amd[:] = [{"index": 0, "arch": "gfx942"}]
+        p, c = self.config(backend="hip")
+        before = p.read_bytes()
+        with self.assertRaises(SystemExit) as e:
+            maya.move_to_maya_qwen(p, c)
+        self.assertIn("gfx942", str(e.exception))
+        self.assertEqual((p.read_bytes(), self.confs), (before, []))
+
+    def test_no_compiler_stops_with_the_config_as_it_was(self):
+        """No old stamp, or its nvcc gone: a stop that names the setup."""
+        p, _ = self.config()
+        before = p.read_bytes()
+        for stamp in (None, {"src": "v0", "archs": [86], "nvcc": str(self.d / "gone" / "nvcc")}):
+            with self.subTest(stamp=stamp):
+                if stamp:
+                    self.old_stamp(stamp)
+                with self.assertRaises(SystemExit) as e:
+                    maya.move_to_maya_qwen(p, json.loads(before))
+                self.assertIn("--setup", str(e.exception))
+                self.assertEqual((p.read_bytes(), self.confs), (before, []))
+
+
 if __name__ == "__main__":
     unittest.main()
