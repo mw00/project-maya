@@ -567,6 +567,10 @@ refuses them together).
   reference's: on one B60 in six of ten starts, on two B60s in three of six, with the MI50 helpers in every start so far. A prompt
   read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"
   above).
+- A model too big for the cards together does not start with the helpers: Maya-M (116.0 GB) ends its start at the
+  first helper, "an expert outside the shared RAM tier", and on the two B60s alone reads a prompt of about 1450
+  tokens in four minutes ("A model too big for the cards together" above). The host tier holds a second copy of
+  every expert a helper holds; what a change would cost is the ledger's item 28.
 - Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
   tensor-core paths other than the prompt's attention (`sycl/README.md`, "Ported so far").
 
