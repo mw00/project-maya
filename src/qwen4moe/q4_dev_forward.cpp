@@ -396,10 +396,12 @@ struct runner {
         g.ld_y      = (int32_t) d.vd;
         g.wy        = nullptr;
         g.wy_floats = 0;
-        f.ops->gdn_conv(f.L, g);
-        f.ops->gdn_prep(f.L, g);
-        f.ops->gdn_scan(f.L, g);
-        f.ops->gdn_out(f.L, g);
+        if (!q4_dev_gdn_step_t1(*f.ops, f.L, g)) {
+            f.ops->gdn_conv(f.L, g);
+            f.ops->gdn_prep(f.L, g);
+            f.ops->gdn_scan(f.L, g);
+            f.ops->gdn_out(f.L, g);
+        }
         mmc(q4fast_gdn, L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
     }
 

@@ -29,6 +29,7 @@
 #include "q4k_elem.h"
 #include "q4k_fb.h"
 #include "q4k_gdn.h"
+#include "q4k_gdn_fast.h"
 #include "q4k_gemv.h"
 #include "q4k_gemvf.h"
 #include "q4k_gemvp.h"
@@ -278,6 +279,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_norm_check();
             q4g_elem_check();
             q4g_gdn_check();
+            q4g_gdn_fast_check();
             q4g_hc_check();
             q4g_hcfast_check();
             q4g_ple_check();
@@ -536,6 +538,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
         if (decmm_ && fast_ && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
             q4g_shexp_gu_swiglu(st(l), gate, up, y);
+            return true;
+        }
+        return false;
+    }
+    bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
+        if (gdnfast_ && any_fast_ && q4g_gdn_fast_supported(g)) {
+            q4g_gdn_step_t1(st(l), g);
             return true;
         }
         return false;
@@ -825,6 +834,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
     bool                  attnfast_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_ATTNFAST");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool                  gdnfast_  = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_GDNFAST");
         return e == nullptr || std::atoi(e) != 0;
     }();
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
