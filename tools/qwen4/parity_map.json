@@ -2100,7 +2100,8 @@
    "covers": [
     "setting:MAYA_LOOP_GUARD",
     "setting:MAYA_LOOP_GUARD_COLLAPSE_MAX",
-    "setting:MAYA_GLM_LOOP_*"
+    "setting:MAYA_GLM_LOOP_*",
+    "branch:serve/server.py:Service._qwen4moe_guard"
    ],
    "status": "done",
    "cuda": "n/a (server side)",
@@ -2114,9 +2115,10 @@
    ],
    "test": [
     "serve/test_qwen4moe_api.py",
-    "serve/test_qwen4moe_api_engine.py"
+    "serve/test_qwen4moe_api_engine.py",
+    "serve/test_qwen4moe_fragments.py"
    ],
-   "note": "all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF)"
+   "note": "all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF); the loop guard's one divergence - the fragment-storm detector and the answer-salad guard, only for an engine whose INFO engine_kind is qwen4moe (Service._qwen4moe_guard) - is serve/test_qwen4moe_fragments.py"
   },
   {
    "id": "qwen4-tokenizer",

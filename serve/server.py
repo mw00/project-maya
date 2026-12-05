@@ -610,6 +610,25 @@ LOOP_STOP = object()
 SEGMENT = object()          # separates one engine call's tokens from the next's in segments() (run's drain)
 # ... and the answer it gets when that happens before any answer text (never a silent end after the thinking)
 LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
+# An answer that came apart into its own markers (#Qwen4 at temperature 1.0): literal think/chat tags written as text,
+# among fragments.  Service.run ends the turn with LOOP_STOP_NOTE - this many of them, and most of what is left is
+# not letters (an answer about markers, code or a quoted template is mostly letters: no word salad).
+SALAD_TAGS = ("</think>", "<think>", "<|im_start|>")
+SALAD_TAGS_MIN = 3
+
+
+def answer_salad(text: str) -> bool:
+    """An answer that is a salad of literal think/chat markers and fragments: SALAD_TAGS_MIN or more markers in it,
+    and fewer than half of what is left (the markers taken out), white space aside, letters."""
+    markers = sum(text.count(tag) for tag in SALAD_TAGS)
+    if markers < SALAD_TAGS_MIN:
+        return False
+    for tag in SALAD_TAGS:
+        text = text.replace(tag, " ")
+    visible = sum(1 for c in text if not c.isspace())
+    return visible > 0 and sum(1 for c in text if c.isalpha()) * 2 < visible
+
+
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
 THINK_TINY_LIMIT = 1024
 # A reasoning block that reaches the thinking budget is closed at the end of its sentence or line, not mid-sentence
@@ -3218,6 +3237,7 @@ class Service:
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
+        self.loop_guard_storms = 0                       # (of them, the word storms the fragment detector saw)
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -4280,7 +4300,7 @@ class Service:
         maya:*."""
         with self.status_lock:
             s, t, active = dict(self.status), dict(self.totals), self.active
-            guard = dict(self.loop_guard_counts)
+            guard = dict(self.loop_guard_counts, storms=self.loop_guard_storms)
         stat = dict(getattr(self.engine, "stat", None) or {})
         prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
         prompt_s, decode_s = t["prompt_ms"] / 1000, t["decode_ms"] / 1000
@@ -4320,6 +4340,8 @@ class Service:
             ("maya:loop_guard_collapsed_total", "counter",
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
+            ("maya:loop_guard_storms_total", "counter",
+             "Word storms the fragment-storm detector saw in the thinking (Qwen4 at temperature 1.0)", guard["storms"]),
         ]
         rows += [(f"maya:{name}", "counter", help_, t[key]) for name, key, help_ in (
             ("drafts_offered_total", "drafts_offered", "Drafts verified (DSpark and prompt lookup)"),
@@ -4974,6 +4996,12 @@ class Service:
         d = Detokenizer(self.tok)
         return d.push if d.inc is not None else (lambda t: self.tok.decode([t]))
 
+    def _qwen4moe_guard(self) -> bool:
+        """This engine is Qwen4's (its INFO's engine_kind is qwen4moe): the fragment-storm detector (loop_guard) and
+        the answer-salad guard (answer_salad) are the model's own - no other engine's behaviour changes."""
+        info = getattr(self.engine, "info", None)
+        return isinstance(info, dict) and info.get("engine_kind") == "qwen4moe"
+
     def _block_suffixes(self, blocked, tools, kwargs):
         """{(name, args): (ToolRepeat, ids, thinks)}: for each blocked call (loop_guard.tool_blocked) the prompt that
         follows the model's completed tool-call block when the server answers it itself - its turn close, the tool
@@ -5089,6 +5117,8 @@ class Service:
             c["detected"] += 1
             c[{loop_guard.PENALTY: "penalised", loop_guard.CLOSE_THINKING: "thinking_closed",
                loop_guard.STOP: "stopped"}[act.kind]] += 1
+            if getattr(act, "storm", False):
+                self.loop_guard_storms += 1
 
     def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
@@ -5487,7 +5517,8 @@ class Service:
                     state and the request runs once more, its prompt read from token 0."""
                     for again in (False, True):
                         guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
-                                                         piece=self._guard_piece()) \
+                                                         piece=self._guard_piece(),
+                                                         storms=self._qwen4moe_guard()) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
                         sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard), 0
@@ -5542,6 +5573,8 @@ class Service:
                     return key if key in blocked else None
 
                 guard_on = self._loop_guard_on(sampling)
+                salad_on = guard_on and self._qwen4moe_guard()   # (an answer that came apart: answer_salad)
+                salad = False
                 gen = segments()
                 answered = bool(pre_events)             # any answer (text or a call) went out yet
                 said_note = False                       # (a stop that already explains itself: the loop guard's)
@@ -5754,6 +5787,8 @@ class Service:
                                     ev = dataclasses.replace(ev, text=t)
                             if ev.kind == "content":
                                 said.append(ev.text)
+                                if salad_on and not salad and "<" in ev.text:
+                                    salad = answer_salad("".join(said))
                             elif ev.kind == "reasoning":
                                 reason_said.append(ev.text)
                             elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
@@ -5769,6 +5804,14 @@ class Service:
                             if single_tool and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
                                 break
+                        if salad:                   # (the answer came apart: end it as the loop guard does)
+                            said_note = True
+                            answered = True
+                            finish = "stop"
+                            print("[maya] the answer came apart into its own think/chat markers and fragments: "
+                                  "the turn ends here", flush=True)
+                            yield "event", Event("content", LOOP_STOP_NOTE)
+                            break
                         if stopped:
                             finish = "stop"
                             break

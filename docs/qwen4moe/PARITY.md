@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 16, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 17, serve/models.py 52.
 
 Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 
@@ -119,7 +119,7 @@ Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 | `sampling` | Sampling per request: temperature, top_p, top_k, min_p, the repeat / frequency / presence penalties over penalty_last_n, seed | maya, ds4, mm3, hy4, ik2, ling | done | `gen:temperature`, `gen:top_p`, `gen:top_k`, `gen:min_p`, `gen:penalty_repeat`, `gen:penalty_freq`, `gen:penalty_present`, `gen:penalty_last_n`, `gen:seed` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `serve-own-protocol` | maya-ik2's second serve mode, its own protocol beside the server's | ik2 | n/a: maya-qwen4moe speaks only the server's protocol (docs/qwen4moe/PROTOCOL.md) | - | - | - | - | - | - | - |
 | `serve-protocol` | The server's stdio protocol (--serve): INFO, READY, GEN, PP, T, STAT, DONE, ERR, STOP, PAUSE, WRAP and QUIT | maya, ds4, mm3, hy4, ik2, ling | done | `--serve` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
-| `server-apis` | The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard | maya | done | `file:serve/qwen4moe_chat.py`, `file:serve/qwen4moe_fake_engine.py` | `serve/test_qwen4moe_api.py`, `serve/test_qwen4moe_api_engine.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
+| `server-apis` | The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard | maya | done | `file:serve/qwen4moe_chat.py`, `file:serve/qwen4moe_fake_engine.py` | `serve/test_qwen4moe_api.py`, `serve/test_qwen4moe_api_engine.py`, `serve/test_qwen4moe_fragments.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `server-engine-timing` | The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair slices between conversations (PAUSE) | - | done | `code:serve/server.py:MAYA_ENGINE_QUIT_S`, `code:serve/server.py:MAYA_FAIR_SLICE_S`, `--serve` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `server-family` | serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files | maya, hy4, ik2, ling | partial: set_context rewrites --max-context, the flag a Qwen4 config carries, so a context change restarts the engine with it, and the dashboard's reload is tested with a fake engine (serve/test_qwen4moe_restart.py); child_env passes no Qwen4 measured files yet and there is no hot file to read: 3B (serve/server.py: child_env with the measured files of 3A's calibration, ctx) | `code:serve/server.py:--max-context` | `serve/test_qwen4moe_restart.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `server-own` | The server's own settings, the same for every engine: HTTP, the web UI, model management, sensors | maya | n/a: the server's own setting; it does not depend on the engine | - | - | - | - | - | - | - |
@@ -785,9 +785,10 @@ The server's stdio protocol (--serve): INFO, READY, GEN, PP, T, STAT, DONE, ERR,
 
 ### server-apis
 
-The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard - all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF)
+The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard - all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF); the loop guard's one divergence - the fragment-storm detector and the answer-salad guard, only for an engine whose INFO engine_kind is qwen4moe (Service._qwen4moe_guard) - is serve/test_qwen4moe_fragments.py
 
 - docs/SETTINGS.md: 3 rows: `MAYA_GLM_LOOP_THINK, MAYA_GLM_LOOP_ANSWER`, `MAYA_LOOP_GUARD`, `MAYA_LOOP_GUARD_COLLAPSE_MAX`
+- Branches: 1 in `serve/server.py:Service._qwen4moe_guard`
 
 ### server-engine-timing
 
@@ -2546,6 +2547,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") == "ling" and "spec" in info [engine_kind]` | ling | drafting-mode |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
+| `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
 | `serve/server.py` | `main` | `len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2" [family]` | ik2 | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
