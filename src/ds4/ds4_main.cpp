@@ -4118,6 +4118,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: --part-serve needs --part-from <the first layer it runs>\n");
         return 2;
     }
+    // Prompt-only runs (--ppl without DS4_PPL_STEP=1, --profile-run) never decode a token;
+    // avoid reading or poisoning the shared <pack>/lane-times.txt with a sticky "lane off" verdict.
+    const bool ppl_step_mode = ds4_env("DS4_PPL_STEP") != nullptr && std::atoi(ds4_env("DS4_PPL_STEP")) != 0;
+    if (((!ppl.empty() && !ppl_step_mode) || !prof_run.empty()) && std::getenv("DS4_LANE_CAL") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("DS4_LANE_CAL", "none");
+#else
+        setenv("DS4_LANE_CAL", "none", 1);
+#endif
+    }
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
