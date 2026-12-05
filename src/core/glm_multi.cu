@@ -1,4 +1,4 @@
-// src/core/glm_multi.cu - several conversations at once (STRATA_GLM_SEQS=<n>); see glm_model.hpp (SeqCtx).
+// src/core/glm_multi.cu - several conversations at once (MAYA_GLM_SEQS=<n>); see glm_model.hpp (SeqCtx).
 //
 // Every per-sequence thing a part keeps lives in its state arena (the residual, the KDA states and conv histories, the
 // DSA latent / indexer caches) plus a handful of members (the position, the snapshot, the image rows).  A part holds n
@@ -18,7 +18,12 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::core {
+namespace maya::core {
+
+static bool multi_host_snap_on() {
+    const char* v = getenv("MAYA_GLM_MULTI_HOST_SNAP");
+    return v != nullptr && std::atoi(v) != 0;
+}
 
 void Glm5Model::seq_bind(int s) {
     ckpt_join();   // (ckpt_save_snapshot reads snap_ / snap_pool_)
@@ -28,6 +33,7 @@ void Glm5Model::seq_bind(int s) {
     o.pos = pos_;
     o.snap = snap_;
     o.snap_pool = snap_pool_;
+    o.snap_host = snap_host_;
     o.snap_pos = snap_pos_;
     o.kda_bak = kda_bak_;
     o.last_tok = last_tok_;
@@ -49,6 +55,7 @@ void Glm5Model::seq_bind(int s) {
     pos_ = n.pos;
     snap_ = n.snap;
     snap_pool_ = n.snap_pool;
+    snap_host_ = n.snap_host;
     snap_pos_ = n.snap_pos;
     kda_bak_ = n.kda_bak;
     last_tok_ = n.last_tok;
@@ -105,15 +112,15 @@ uint64_t Glm5Model::seq_layout(int64_t ctx, SeqCtx& c) const {
     return c.bytes;
 }
 
-// STRATA_GLM_SEQS=<n> (1..8): n - 1 more state arenas on this part, zeroed - each for STRATA_GLM_SEQ_CTX tokens
+// MAYA_GLM_SEQS=<n> (1..8): n - 1 more state arenas on this part, zeroed - each for MAYA_GLM_SEQ_CTX tokens
 // (default: the engine's context; at least 8320, at most the context).  Called by load_pack right after the first
 // arena, so the expert pool is sized from what is left.
 bool Glm5Model::seq_alloc_arenas(std::string& err) {
-    const char* v = getenv("STRATA_GLM_SEQS");
+    const char* v = getenv("MAYA_GLM_SEQS");
     const int n = v ? std::max(1, std::min(8, std::atoi(v))) : 1;
     if (n <= 1) return true;
     int64_t ctx = max_ctx_;
-    if (const char* c = getenv("STRATA_GLM_SEQ_CTX")) ctx = std::max<int64_t>(8320, std::min<int64_t>(max_ctx_, std::atoll(c)));
+    if (const char* c = getenv("MAYA_GLM_SEQ_CTX")) ctx = std::max<int64_t>(8320, std::min<int64_t>(max_ctx_, std::atoll(c)));
     cudaSetDevice(dev_);
     seq_.assign((size_t) n, SeqCtx{});
     // the first sequence's layout recomputed must be the one load_pack made, or the others' would be wrong
@@ -153,23 +160,29 @@ bool Glm5Model::seq_alloc_arenas(std::string& err) {
     int n_rec = 0;
     for (int il = l0_; il < l1_; ++il) n_rec += g.is_recr(il) ? 1 : 0;
     const size_t pool_floats = dsa_layers().size() * 2 * (size_t) ((g.idx_kpool - 1) * g.idx_key);
+    const bool host_snap = multi_host_snap_on();
     for (int s = 0; s < n; ++s) {
         float*& snap = s == 0 ? snap_ : seq_[(size_t) s].snap;
         float*& snap_pool = s == 0 ? snap_pool_ : seq_[(size_t) s].snap_pool;
-        if ((snap == nullptr && n_rec > 0 && cudaMalloc(&snap, (size_t) n_rec * run * sizeof(float)) != cudaSuccess) ||
-            (snap_pool == nullptr && pool_floats > 0 &&
-             cudaMalloc(&snap_pool, pool_floats * sizeof(float)) != cudaSuccess)) {
-            cudaGetLastError();
+        bool& sh = s == 0 ? snap_host_ : seq_[(size_t) s].snap_host;
+        if (snap == nullptr && snap_pool == nullptr) sh = host_snap;
+        if ((snap == nullptr && n_rec > 0 && !snap_buf_alloc(&snap, (size_t) n_rec * run, sh)) ||
+            (snap_pool == nullptr && pool_floats > 0 && !snap_buf_alloc(&snap_pool, pool_floats, sh))) {
             err = "pack: the snapshot of sequence " + std::to_string(s) + " of " + std::to_string(n) +
-                  " does not fit on CUDA" + std::to_string(dev_) + " - fewer conversations at once (--parallel)";
+                  (sh ? " does not fit in host pinned RAM" : " does not fit on CUDA" + std::to_string(dev_)) +
+                  " - fewer conversations at once (--parallel)";
             return false;
         }
-        more += (uint64_t) ((n_rec > 0 ? (size_t) n_rec * run : 0) + pool_floats) * sizeof(float);
+        if (!sh) more += (uint64_t) ((n_rec > 0 ? (size_t) n_rec * run : 0) + pool_floats) * sizeof(float);
     }
-    std::fprintf(stderr, "glm multi: CUDA%d %d sequence states: the first for %lld tokens (%.2f GB), %d more for %lld "
-                 "(%.2f GB in all, with every sequence's snapshot)\n", dev_, n, (long long) max_ctx_,
-                 (double) state_bytes_ / 1e9, n - 1, (long long) ctx, (double) more / 1e9);
-    // several conversations drafting at once (STRATA_GLM_MULTI_MTP): their windows' buffers, before the pool too
+    std::fprintf(stderr,
+                 host_snap ? "glm multi: CUDA%d %d sequence states: the first for %lld tokens (%.2f GB), %d more for %lld "
+                             "(%.2f GB in all; sequence snapshots in host pinned RAM)\n"
+                           : "glm multi: CUDA%d %d sequence states: the first for %lld tokens (%.2f GB), %d more for %lld "
+                             "(%.2f GB in all, with every sequence's snapshot)\n",
+                 dev_, n, (long long) max_ctx_, (double) state_bytes_ / 1e9, n - 1, (long long) ctx,
+                 (double) more / 1e9);
+    // several conversations drafting at once (MAYA_GLM_MULTI_MTP): their windows' buffers, before the pool too
     if (multi_mtp_setting() > 0 && !mtpw_alloc(err)) return false;
     // one GPU decodes the sequences together; opt-in split rows need the same activations on every part, before its pool
     if ((n_parts_ == 1 || split_rows_setting() > 0) && glm_rows_ok(g_.arch)) return rows_alloc(err);   // glm-dsa takes the pipelined path
@@ -203,7 +216,7 @@ bool Glm5Model::seq_pipe_ready(std::string& err) {
     return true;
 }
 
-bool Glm5Model::multi_issue(int s, int32_t token, const strata::kernels::SamplerParams& sp, std::string& err) {
+bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerParams& sp, std::string& err) {
     if (s < 0 || s >= seq_count() || seq_.empty()) {
         err = "glm multi: no sequence " + std::to_string(s);
         return false;
@@ -303,4 +316,4 @@ bool Glm5Model::multi_boundary(std::string& err) {
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace maya::core

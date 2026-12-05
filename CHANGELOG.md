@@ -4,6 +4,869 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.94 - 2026-12-04
+
+Hy4-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, with drafting. Inkling 2 Mini on Intel
+decodes faster after long prompts, and GLM-5.3-Flash gives the same answer on every start on splits of three or more
+GPUs. Plus fixes for Inkling 2, DeepSeek-V4.1 and GLM, and community PRs, most new behaviour behind switches you turn on
+yourself. With every new switch off, answers on NVIDIA and AMD cards are the same as in v1.1.93 in all our checks, except
+GLM on splits of three or more GPUs and Inkling 2 requests with a small `max_tokens` (see below).
+
+### Hy4-Flash on Intel Arc (experimental)
+- **Hy4-Flash Maya-XS runs on one discrete Intel Arc card, on Windows and on Linux through WSL2.**
+  `START-MAYA.bat --backend intel --model hy4-flash-maya-xs` (Windows) or
+  `./setup.sh --backend intel --model hy4-flash-maya-xs` (WSL2) sets it up; files you already have are used with
+  `--model-dir`. Text only for now (pictures and the MTP block are not run on Intel GPUs yet).
+- **Drafting with the size's DFly2 drafter**: `--drafting auto` measures it on the first start and keeps it where it
+  pays. Same answers with drafting on and off.
+- **Speed on an Arc B580 (12 GB) with 64 GB of RAM, Maya-XS, 16K context, measured with `--bench`:**
+  - Windows: decode 9.8 tokens/s, prompt reading 196 tokens/s on a 2K-token prompt and 197 on an 8K-token prompt;
+    with drafting, decode 11.6 tokens/s.
+  - WSL2 (55 GB of RAM given to Linux): decode 10.4 tokens/s, prompt reading 140 (2K) and 145 (8K) tokens/s; with
+    drafting, decode 12.7 tokens/s.
+- **The first start measures this PC** (how to route a prompt's experts, whether drafting pays) and remembers it, so
+  it can take up to ten minutes once; later starts skip it.
+- **Under WSL2 the setup copies the model and its drafter from a Windows drive to the Linux disk**, as for
+  GLM-5.3-Flash.
+- **Answers on Intel can differ slightly from the same model on an NVIDIA card**: same weights, sums done in another
+  order. In our checks the difference is inside what NVIDIA cards show between their own settings.
+
+### Inkling 2 Mini on Intel: faster decode after long prompts (#1513)
+- **A new attention kernel on Intel GPUs, on by default: decode after long prompts is faster on an Arc B580, on Windows
+  and on WSL2**; prompt reading is unchanged. Answers can differ slightly from v1.1.93's
+  (the kernel adds its sums in another order); in our checks they stayed correct and on topic. `IK2_XE_ATTN=4` gives
+  v1.1.93's kernel and its answers exactly. NVIDIA and AMD builds are unchanged. Thanks @harisraharjo.
+
+### GLM-5.3-Flash: the same answer on every start on GPU splits
+- **On splits of three or more GPUs, the same request now gets the same answer on every start**, with MTP or DFlash2
+  drafting. Before, the first answers of a start could differ from start to start. These answers can differ from
+  v1.1.93's; `MAYA_GLM_WIN_PROV=0` gives v1.1.93's behaviour. One GPU + RAM and two-GPU splits are unchanged (same
+  answers as v1.1.93). Same speed in our `--bench` checks.
+
+### Fixes
+- **Inkling 2, AMD: a ROCm whose BLAS library refuses a call no longer stops the start (#1514).** The drafter's setup
+  step no longer needs that library call, and if the library still refuses one while the drafter loads, Maya starts
+  without drafting and says so in one line. Same answers either way.
+- **Inkling 2: requests with a small `max_tokens` now keep room for the answer (#1397).** With no thinking budget set and
+  `max_tokens` of 1024 or less, part of the limit is held for the answer, so a short JSON request no longer comes back
+  empty. Answers to such requests can differ from v1.1.93's; larger limits are unchanged.
+- **Inkling 2: the session cache picks up resumed and branched conversations (#1497).** A cached session keeps a few
+  earlier points of the conversation; a request that leaves it before its end goes back to the latest point it shares
+  and reads only the rest. Needs `IK2_SESSION_CACHE_GB`, as before; same answers.
+- **The server no longer blames RAM when an engine stops with an error of its own (#1306)**; it shows the engine's
+  message.
+- **GLM-5.3: after a thinking budget closed the thinking, the model's own second `</think>` in the answer ends the
+  thinking there (#1286, on by default)**, so the text before it goes to the reasoning, not the answer.
+  `MAYA_LATE_CLOSE=0` turns it off.
+- **GLM: tool calls whose arguments carry raw GLM markup for parameters the tool does not declare are refused as errors
+  (#1412)** instead of being passed on. Thanks @jorphex.
+- **GLM: prompts with pictures reuse the conversation before the picture (#1334)**, so a changed last message no longer
+  reads the whole chat again. Thanks @jon-nielsen.
+- **DeepSeek-V4.1: thinking that goes on after an early close goes to the reasoning, not the answer (#1392, on by
+  default).** The first part of each answer (up to 400 characters) is held back a moment for this, so a
+  streaming client sees it arrive in one piece. `MAYA_THINK_RECLOSE_HOLD` sets the size; `0` turns it off.
+- **DeepSeek-V4.1: a CPU worker pool runs one caller's batch at a time (#1421)** and logs one line if two ever meet.
+- **Hy4-Flash `--tp`: three thread-safety fixes, one of them a deadlock at the first dispatch (#1371).** Same answers.
+  Thanks @oscarlius.
+- **Build: a plain `cmake` with no CUDA architecture named builds for this PC's own GPUs (#1241)**; a named
+  architecture or a `CUDAARCHS` environment variable still wins. The setup, Docker and CI name theirs, so they are
+  unchanged. Thanks @ClintMoody.
+
+### Faster
+- **Hy4-Flash decode on two cards with `--tp 2`: +3-4%, same answers (#1310, #1312, #1316)**, from work spread over more
+  of the GPU (`HY4_HC_SPLIT=0` / `HY4_RMS_SPLIT=0` turn the first two off). Measured with `--bench` on two V100s; one
+  GPU with drafting is level. Thanks @merbanan.
+
+### Opt-in switches (off by default; with them off nothing changes)
+- **`MAYA_GLM_ROLE_STOP=1` (#1474)**: a GLM answer also ends on a generated `<|assistant|>` or `<|system|>` token, so
+  the answer is not written a second time. Engine and server; also accepted in the run config's `env`. Thanks
+  @kaichri.
+- **`IK2_CHECKPOINTS=N` (#1396)**: while Inkling 2 reads a long prompt it keeps a point every N tokens or more (the
+  latest 4), so an edited tail goes back to the last point before the edit, also from the session cache.
+- **`IK2_LEND=1` and `--kv-streaming on` on two or more GPUs (#1482)**: Inkling 2's KV lending and KV streaming on
+  multi-GPU splits, plus a fix for multi-chunk KV streaming. One GPU is unchanged. Thanks @Cass67.
+- **`--layer-split N0,N1,...` for Ling (#1369)**: set each GPU's layer count by hand. Thanks @cobra91.
+- **`MAYA_LING_RAM_HEADROOM_GB` (#1326)**: the RAM Ling's engine leaves for the system. Thanks @Ajay9o9.
+- **`HY4_MTP_Q4K=1` now counts the smaller rounded MTP block at its real size (#1498)**, so the VRAM it frees holds
+  routed experts. Thanks @ErikOHiggins.
+- **`DS4_INDEX_TC=1` on NVIDIA logs which indexer kernel each GPU picked (#1365).** Thanks @rohan-patra.
+
+### Other
+- **DeepSeek-V4.1: a progress line as soon as a read starts, saying how much of the prompt was already held (#1351)**,
+  so clients and the dashboard show what is really left to read. Thanks @mgabor3141.
+- **docs/DGX_SPARK.md: the Maya-S v2 pack's MTP block, described as the engine uses it (#1452).** Thanks @atakann.
+- **README speed table: two GLM-5.3-Flash rows from users' `--bench` reports**: 2x A30 (#1517, thanks @privat) and a
+  Quadro P5200 laptop (#1440, thanks @Haukr777).
+- **New settings** (docs/SETTINGS.md): the switches named above.
+
+### What we did not run
+- Hy4-Flash on Intel: tested on one Arc B580 only (Windows and WSL2).
+- #1513: Intel Arc B580 only (Windows and WSL2).
+- GLM steady answers: run on three NVIDIA GPUs; Windows and AMD / Intel splits built but not run.
+- #1514: the reporter's ROCm nightly is not on our PCs; checked by making the BLAS call fail on purpose.
+- #1241 with CUDA 13 (we build with CUDA 12.4).
+- DeepSeek-V4.1 changes (#1392, #1421, #1351, #1365): built and tested by unit and stress tests, not with the model.
+- #1498 with the switch on (our test model has no MTP block).
+
+## v1.1.93 - 2026-12-03
+
+GLM-5.3-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, and a new Token usage page in
+Settings shows every token Maya read and wrote. Many community PRs land too, most of them as switches you turn on
+yourself. With every new switch off, answers on NVIDIA cards are the same as in v1.1.92 in all our checks, except
+DFlash2 drafting on one GPU + RAM (see GLM-5.3-Flash).
+
+### GLM-5.3-Flash on Intel Arc (experimental)
+- **GLM-5.3-Flash Maya-XS runs on one discrete Intel Arc card, on Windows and on Linux through WSL2.**
+  `START-MAYA.bat --backend intel --model glm-maya-xs` (Windows) or `./setup.sh --backend intel --model glm-maya-xs`
+  (WSL2) sets it up; files you already have are used with `--model-dir`. What does not fit in the card's VRAM and your
+  RAM is read from the SSD while it answers, so it starts on any PC with the disk space; it is faster with more RAM.
+  Text only, one conversation at a time, no drafting yet.
+- **Speed on an Arc B580 (12 GB) with 64 GB of RAM, Windows: decode 8.9 tokens/s, prompt reading 236 tokens/s on a
+  2K-token prompt and 391 tokens/s on an 8K-token prompt.** Measured with `--bench`, Maya-XS, 32K context, oneMKL
+  installed.
+- **Under WSL2 the setup copies the model to the Linux disk and tells you how to give Linux more RAM.** Files on a
+  Windows drive (/mnt/c) read much more slowly from Linux, so the setup offers to copy them to the models folder on the
+  Linux disk (yes by default). WSL2 gives Linux half of the PC's RAM unless `.wslconfig` says otherwise; the setup
+  prints the line to add. On Linux the prompt's CPU lane is off by default (`MAYA_GLM_PREFILL_CPU=1` turns it on).
+- **Answers on Intel can differ slightly from the same model on an NVIDIA card**: same weights, sums done in another
+  order. In our checks the difference is inside what NVIDIA cards show between their own settings.
+- **Setup under WSL2: no false "spinning hard disk" warning** (WSL2's virtual disk reported itself as a hard disk).
+- Inkling 2 Mini on Intel is unchanged.
+
+### Token usage page
+- **Settings > Usage > Token usage** shows every token Maya read and wrote, and how much came from the cache. View
+  today, the last 7 or 30 days, or everything; a chart shows each day's web chats and API clients, and a table splits
+  the totals by model and by client. Start over sets it back to 0 (the savings page keeps its own count). Counts are
+  stored beside your configs; no prompts, no addresses.
+
+### GLM-5.3-Flash
+- **Decode steps are leaner by default fused DFlash2 drafting steps run as one CUDA graph (#1443),
+  faster GEMV, hc and fetch kernels (#1445) and a route kernel that can use 16 scratch slots (#1402, opt-in
+  `MAYA_GLM_WIN_SCRATCH_16=1`).** Decode with DFlash2 on one GPU + RAM was 3% faster in our test. Same answers as v1.1.92 in our checks on NVIDIA and on an AMD Radeon 8065S, except that with DFlash2 on one GPU + RAM
+  the expert pool can hold one expert fewer, which can change those answers slightly. Thanks @Maxrio9.
+- **The verify window's work is shared out better (#1441, default) and can be batched (#1427, opt-in
+  `MAYA_GLM_WIN_FETCH_BATCH`, `MAYA_GLM_WIN_FETCH_OVERLAP`), with a fused KDA step (#1425, `MAYA_GLM_WIN_KDA_FUSED`),
+  CPU-lane pinning on one-socket PCs (#1446, `MAYA_GLM_CPU_PIN_1S`, `MAYA_GLM_X3_OVERSUB`) and host snapshots for
+  `--parallel` (#1496, `MAYA_GLM_MULTI_HOST_SNAP`).** Thanks @Maxrio9.
+- **Prompt reading on newer cards:** a one-pass DSA indexer on RTX 30/40/50 cards with 99 KB of shared memory a block
+  (#1485; cards with more keep the larger kernel), opt-in tensor-core prompt attention on sm_80+ (#1490,
+  `MAYA_GLM_PREFILL_ATTN=mma64`; it can change answers), and opt-in TF32 /
+  BF16 tensor-core products (#1492, `MAYA_GLM_SGEMM_TF32`, `MAYA_GLM_PREFILL_BF16_TC`; they can change answers).
+  Thanks @Maxrio9. We have no sm_80+ card: these ran on the author's cards.
+- **Opt-in: a smaller prompt prestage on one GPU + RAM (#1493, `MAYA_GLM_PRESTAGE_PROP=1`): +41% prompt reading on
+  2K-token prompts in our test with one GPU + RAM** (answers can change; off by default). `MAYA_GLM_PREFILL_CPU_BASE`
+  tunes the CPU lane's share. Thanks @Maxrio9.
+- **Opt-in: the CPU lane's row cost timed on your CPU (#1500, `MAYA_GLM_PREFILL_CPU_ROW_TIMED=1`).** Thanks
+  @PrimusInterParis.
+- **Opt-in: an answer reserve for thinking budgets (#1476, `MAYA_GLM_ANSWER_RESERVE`)**: when a request's thinking
+  budget would use up `max_tokens`, part is kept for the answer. It works for every model with a thinking budget,
+  Inkling 2 included. Thanks @kaichri.
+- **The verify-window commit code is shared by DFlash2 and MTP (#1475 follow-up).** Thanks @kaichri.
+- **GLM link mode with a discrete AMD helper card beside an NVIDIA lead (#1275; `MAYA_GLM_HELPER_REG_DISCRETE=1`
+  registers the helper's RAM tier, for an A/B).**
+  Checked on two NVIDIA cards standing in for the pair; we have no NVIDIA + Radeon PC, so please report in #1275.
+  Thanks @router0mail.
+
+### DeepSeek-V4.1
+- **Opt-in decode switches for two-card groups (#1388, #1461, #1462, #1463, #1464, #1472): `MAYA_DS4_MOE_LATE_PART`,
+  `MAYA_DS4_HC_MSN`, `DS4_ROUTE_WARP`, `MAYA_DS4_X_EARLY`, `DS4_PUB_FOLD`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_FIN_FOLD`,
+  `MAYA_DS4_ATTN_PF`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_AR_POST`; `DS4_ROUTER_ROWS=2` now covers the router pair
+  too.** With
+  `MAYA_DS4_MOE_LATE_PART=1` and the attention read-ahead or the fused all-reduce, decode was 6-7% faster on two cards
+  in our test. `MAYA_DS4_MOE_LATE_PART` changes answers slightly (the sums are added in another order); the others give
+  the same answers. Thanks @pepuscz.
+- **Expert copies: the staging buffer is reused in a safer order, which can shorten long waits on AMD cards
+  (#1382).** Thanks @LostVector.
+- **DeepSeek helper mode with a discrete AMD lead card (#1278)**, which also fixes a hang in helper mode when the
+  lead card cannot hold every expert. Checked on two NVIDIA cards standing in for the pair; please report in #1278. Thanks @router0mail.
+- **On PCs with two or more NUMA nodes, prompt readers run on the GPU's own node (#1477, on by default)**; same
+  answers. Thanks @yeze.
+- **Opt-in pipelined decode across a layer split (#1467, `MAYA_DS4_PIPE=1`, with `--threads off` and `--tp 1`).**
+  Thanks @danielwoz.
+- **`DS4_PROF=1` now reports each decode window (#1479).** Thanks @yeze.
+
+### EXL3
+- **Faster EXL3 decode and prompt kernels on sm_80+ cards (#1442, #1486), a new 6-bit decode kernel on by default on
+  RTX 50-series cards (#1494; `MAYA_EXL3_MV12_OPT=1` for other sm_80+ cards), an opt-in FP16 weight cache for GLM
+  EXL3 prompts (#1487, `MAYA_GLM_PREFILL_W16_CACHE=1`, can change answers), and a CPU check for the AVX-512 VBMI2
+  path (#1438).** Same outputs as v1.1.92 on the cards we have; the speed-ups were measured by the author on a
+  Blackwell card (sm_120). Thanks @Maxrio9.
+
+### Other
+- **Vision: the image encoder can run on a card you choose (#1050, `"vision": {"gpu": <n>}`).** Thanks @acs48.
+- **New settings** (docs/SETTINGS.md): the new switches named above.
+
+### What we did not run
+- GLM-5.3-Flash on Intel: tested on one Arc B580 only (Windows and WSL2).
+- Blackwell / sm_80+ kernels (#1442 #1485 #1486 #1490 #1492 #1494): built and checked for same outputs where our
+  cards can run them; their speed-ups come from the authors' cards.
+- NVIDIA + Radeon pairs (#1275, #1278): run on two NVIDIA cards standing in.
+- #1467 with `--parallel` on cards that hold every expert in VRAM (the author's setup).
+
+## v1.1.92 - 2026-12-02
+
+Fixes for crashes and load stops reported by users: Ling-3.2-air with drafting on one card, Hy4-Flash drafting on AMD Radeon cards, Inkling 2 and GLM-5.3-Flash loads on Windows with NVIDIA cards, and Intel Arc A-series cards on Linux. Answers on paths that already worked are the same as in v1.1.91. Nothing to switch on.
+
+- **Fix: Ling-3.2-air with drafting no longer stops with "an illegal memory access" on one card whose experts do not all fit in VRAM (#1398).** The draft step's experts are larger than the main model's in Maya-S, and a long answer could overrun the space set aside for copying them. We reproduced the crash on a Tesla V100 and checked that the fix runs clean with the same answers, with drafting on and off.
+- **Fix: Hy4-Flash drafting (DFly2) no longer crashes on AMD Radeon cards (#1384).** Since v1.1.84 the first drafting step ended with a GPU fault (HSA 0x1016) on every Radeon card. We checked the fixed GPU code on a Radeon 8065S; we have not run a Hy4-Flash model on a Radeon card, so please tell us in #1384 how it goes. NVIDIA cards run exactly the same code as before.
+- **Fix, not yet confirmed on Windows: GLM-5.3-Flash and Inkling 2 Small loads on Windows with an NVIDIA card no longer ask Windows to lock right up to its limit (#1366, #1378).** Windows sometimes refused a lock just under the limit it reports, which left the card unusable. The engine now keeps a margin under that limit, and if Windows still refuses, it locks less and goes on instead of stopping. `MAYA_GLM_RAM_GB` and `IK2_PIN_CAP_GB` still set it by hand. This is compiled and unit-tested on Windows; we have no Windows PC with an NVIDIA card and have not run it there.
+- **Inkling 2 with `--gpus 2` on Windows with NVIDIA cards: the second card gets its experts before the rest is locked in RAM, so the experts it holds take no RAM (#1381).** Not run by us on Windows with NVIDIA cards. Thanks @cobra91.
+- **Intel Arc A-series cards (A770, A750 and others) on native Linux: Inkling 2 Mini loads and runs without settings by hand (#1481).** These cards refuse one memory allocation above 4 GB, so the engine now splits a large one into pieces, and it sets the driver's faster kernel submission and the A-series' own kernel settings by itself (`IK2_ARC_TUNE=0` turns the kernel settings off). We have no A-series card: this is tested on an Arc B580 only (same answers and speed as v1.1.91 on Windows and WSL2), so please post your `--bench` line in #1481. A-series cards on Windows and WSL2, and B-series cards, are unchanged.
+- **Fix: GLM-5.3-Flash, a new prompt stopped while it was still being read no longer leaves the previous conversation with a wrong saved state (#1335).** Thanks @rushisan.
+- **Fix: GLM-5.3-Flash with drafting, an answer stopped or paused inside a drafting step keeps its saved state, so continuing it does not read the whole prompt again (#1475).** Thanks @kaichri.
+- **Fix: requests sent at the same moment right after the server starts no longer fail with an error 500 (#1466).** Thanks @danielwoz.
+- **README: three user speed reports added.** Thanks @atakann (#1430), @danexpo (#1481) and @pavelrzn (#1484).
+- **New settings** (docs/SETTINGS.md): `IK2_ARC_TUNE`, `IK2_SPLIT_EARLY`; for tests: `MAYA_SYCL_MAX_ALLOC_MB`.
+
+## v1.1.91 - 2026-12-02
+
+Inkling 2 runs much faster on AMD Radeon graphics. On a Radeon 8065S (Ryzen AI Max+ PRO 495, 192 GB of memory, Linux) Inkling 2 Small writes answers at 27.1 tok/s instead of 16.6 and reads prompts at 413 tok/s instead of 347; Inkling 2 Mini writes at 63.6 tok/s instead of 51.0. The answers of our tests are the same as before. Nothing to switch on.
+
+- **Inkling 2 Small on AMD: decode 16.6 -> 27.1 tok/s (+63%) with drafting, the default.** The model's experts and its drafter now run on GPU code written for Radeon, and the engine decides how far to trust each draft from how sure the drafter is of it. With drafting off: 15.2 -> 19.1 tok/s (+25%).
+- **Inkling 2 Small on AMD: prompt reading 347 -> 413 tok/s on a 2K-token prompt (+19%) and 335 -> 406 tok/s on an 8K-token prompt (+21%).** A long prompt's experts are worked through in larger pieces, and the attention step fetches what it needs earlier.
+- **Inkling 2 Mini on AMD: decode 51.0 -> 63.6 tok/s (+25%) with drafting, the default; prompt reading 1,244 -> 1,349 tok/s on a 2K-token prompt (+8%) and 1,132 -> 1,231 tok/s on an 8K-token prompt (+9%).** Mini's experts (NVFP4) and its drafter got the same Radeon code.
+- **How we measured.** `./maya.sh --bench`, v1.1.90 against v1.1.91 in alternated rounds, on one PC: AMD Ryzen AI Max+ PRO 495 with its Radeon 8065S and 192 GB of unified memory, Linux. Inkling 2 Small: the IQ1_S-mix file at 128K context. Inkling 2 Mini: the Maya-L file at 64K context. Default settings. Every answer of the test is identical to v1.1.90's, with drafting and without. The new expert code covers IQ1_S, IQ2_XXS and NVFP4 experts on the Radeon cards the engine runs on (RDNA 3 and newer); we have not measured other cards, other files, or Windows with a Radeon card.
+- **Inkling 2 Small: short prompts answer sooner on AMD.** A question of a few lines now goes through the Radeon code too, so the first text of the answer arrives much sooner.
+- **Inkling 2 drafting: the engine now sizes each drafting step from the drafter's own confidence.** On NVIDIA and Intel cards a start begins as in v1.1.90 and the new rule takes over once it has learned from your first answers. Inkling 2 Small with drafting: about 10% faster decode on our three-card NVIDIA server, same answers. `IK2_DRAFT_CONF=0` keeps v1.1.90's rule.
+- **Inkling 2 Mini on an NVIDIA card it does not fit: the part that runs on the CPU now sizes itself to your CPU.** The engine tries several numbers of CPU threads on your own answers and keeps the smallest that is as fast as the best; the CPU workers no longer all read the same block, and the lane gives CPUs back while other programs are busy. With our NVIDIA server held to 6 CPU cores and 10 GB of VRAM (Linux, drafting off) we measured about 20% faster decode, same tokens. The Windows build has the same code; we have not run it there. `IK2_LANE_THREADS` still sets it by hand, `IK2_LANE_TUNE=0` switches the trial off.
+- **Fix, Inkling 2 with thinking off: the answer's first words show as soon as they are written.** Since v1.1.86 the first line of an answer was held back until its line break; now it is held only while it still looks like a reasoning note.
+- **Follow-up to #1378, not yet confirmed on Windows: Inkling 2 Small on Windows with an NVIDIA card should no longer stop at load when Windows will not lock more memory.** The engine now reads how much Windows lets it lock, locks only that much and reads the other experts from the model files. On Linux, with a limit set by hand, this path loads and gives the same tokens; the Windows build compiles, and we have not run it on Windows.
+- **Fix: forcing the expert order (`IK2_TIER_ORDER`) no longer switches off the recent-experts feature.**
+- **New settings** (docs/SETTINGS.md): `IK2_LANE_TUNE`, `IK2_LANE_WAIT`, `IK2_DRAFT_CONF`, `IK2_DRAFT_START`, `IK2_DRAFT_LEARN`; opt-in: `IK2_DRAFT_REUSE`, `IK2_DRAFT_REST`, `IK2_SPEC_LOG`, `IK2_PIN_KEEP_RAM`, `IK2_PIN_BUDGET_GB`.
+
+## v1.1.90 - 2026-12-02
+
+Maya now runs on Intel Arc graphics cards (preview): Inkling 2 Mini on a discrete Arc card, on Windows and on Linux through WSL2. On an Arc B580 with 12 GB of VRAM it writes answers at 34.2 tok/s and reads a 2K-token prompt at 1,119 tok/s on Windows. Also in this release: an opt-in prompt kernel for AMD Instinct MI300 / MI350 cards from the community.
+
+- **Intel Arc support (preview): Inkling 2 Mini runs on discrete Intel Arc cards.** A-series and B-series cards with 8 GB of VRAM or more, one card, on Windows and on Linux through WSL2. We tested it on one card, an Arc B580 with 12 GB of VRAM. Other Arc cards have not been run by us yet: if you have one, please post your `--bench` line or tell us how it went in an issue. Thanks to X user `@_vkaku`, who supplied the Arc B580 this was developed and measured on.
+- **Speed on the Arc B580 (12 GB VRAM), Windows: decode 34.2 tok/s, prompt reading 1,119 tok/s on a 2K-token prompt and 1,043 tok/s on an 8K-token prompt.** Measured with `--bench`, the Maya-L model file, a 32K context, with oneMKL installed. The part of the model that does not fit in VRAM is kept in RAM (about 8.5 GB on this 12 GB card at a 32K context; 32 GB of RAM or more is the comfortable size).
+- **Speed on the same card on Linux through WSL2: decode 33.3 tok/s, prompt reading 889 tok/s on a 2K-token prompt and 847 tok/s on an 8K-token prompt.** The same `--bench`, model file, context and oneMKL.
+- **On Windows with an Arc card, the parts of the model kept in RAM are fetched while the card goes on working with the parts it already holds.** It is on by default there, gives the same answers, and the Windows decode figure above includes it; `IK2_HFETCH=0` switches it off (see docs/SETTINGS.md).
+- **Setup finds the Arc card by itself.** On a PC with a discrete Arc card and no NVIDIA card or supported AMD card, `START-MAYA.bat` (Linux: `./setup.sh`) picks the Intel engine and Inkling 2 Mini, compiles the engine and starts; `--backend intel` asks for it by name. PCs with an NVIDIA card or a supported AMD card are set up exactly as before, and nothing for Intel is downloaded or compiled there.
+- **What to install first.** Maya compiles its Intel engine on your PC with Intel's own compiler, which comes from Intel's installer (tested with the 2026.2 line):
+  - Windows: Visual Studio Build Tools 2022 or 2026 with "Desktop development with C++", and Intel's oneAPI Base Toolkit offline installer with two components ticked: "Intel oneAPI DPC++/C++ Compiler" and "Intel oneAPI Math Kernel Library" (oneMKL). It is one download for both.
+  - Linux (Ubuntu under WSL2), from Intel's apt repository: `sudo apt-get install --no-install-recommends intel-oneapi-compiler-dpcpp-cpp-2026.2 intel-oneapi-mkl-sycl-devel-2026.2`, with the GPU runtime packages `intel-opencl-icd libze-intel-gpu1 libze1`.
+  - Setup checks for the compiler and for oneMKL and says what is missing.
+- **For full prompt-reading speed, install oneMKL together with the compiler: it comes from the same Intel installer (Linux: the same apt command), so there is no extra step.** With oneMKL installed next to the compiler, prompt reading runs on the card's matrix engines (the figures above). oneMKL is optional and comes only from Intel's own installer: Maya downloads and ships nothing of Intel's. Without it, Maya runs the same model on its own kernels, and setup tells you how to add oneMKL later; run setup again afterwards and it is picked up. A first setup took about 5 minutes on Windows and about 3 under WSL2 on our PC, with the model already downloaded.
+- **Preview limits.** Inkling 2 Mini only - other models on Intel: not yet. Text only (no pictures yet), plain decoding (no drafting yet), one GPU, one conversation at a time. If you point setup at a model folder you downloaded yourself, add `--model inkling-2-mini`. Integrated Intel graphics are not supported: Maya needs a discrete Arc card. Linux without WSL2 has not been tested yet.
+- **Answers on Intel can differ slightly from the same model on an NVIDIA card, and between a setup with oneMKL and one without**: the same model and weights, with the sums done in a different order.
+- **AMD Instinct MI300 / MI350 (experimental): a matrix-core kernel for GLM prompt attention, off by default**; switch it on with `MAYA_GLM_PREFILL_ATTN=mfma`. Measured by its author on an MI350P; not run on an MI300 and not run by us (we have no such card). Thanks @zehm (#1048).
+- **Fix: the GLM-5.3-Flash engine builds on Pascal cards (GTX 10 series, Tesla P4 / P40) again (#1431).** Since v1.1.86 the build stopped with a compile error on these cards. We built the fixed engine on a Tesla P4; we did not run a model on it. Thanks @Haukr777 for the report and the patch.
+- **Fix: the Hy4-Flash engine compiles on Windows with an AMD card (#1368).** It did not build there from v1.1.84 to v1.1.89. We built the fix on Linux with an AMD card and compiled it on Windows with an NVIDIA card; Windows with an AMD card itself was not built by us (we have no such PC), so please tell us in #1368 how it goes. Thanks @zeppelin-24 for the report and @thomas9120 for building this fix on a second PC.
+- **Part-fix: Inkling 2 Small stopping at load on Windows with an NVIDIA card (#1378).** Where Windows will not lock in RAM the part of the model that stays outside VRAM, the load stopped with "the VRAM tier is too small for the cache path". The load now reads Windows' limit first and plans the VRAM for that case from the start (`IK2_TIER_CACHE_MIN=0` gives the old plan). This is compiled on Windows only - we could not run this model on Windows - and it may not cover every case: if you were affected, please update and post your load log in #1378.
+- **README: four user speed reports added.** Thanks @Thymos2027 (#1170), @gappoi001-droid (#1356), @PurPotato (#1383) and @ByteJuggler (#1429).
+
+## v1.1.89 - 2026-12-01
+
+Inkling 2 Mini decodes much faster on graphics cards that cannot hold the whole model: +46% to +74% on PCs that fetch the missing experts over PCIe and +18% to +28% on PCs that compute them on the CPU, with the same tokens as v1.1.88 in our runs; and the web page's three.js starter idea is now a complete scene.
+
+- **Inkling 2 Mini on a card that cannot hold the whole model, on PCs that fetch the missing experts over PCIe: decode +74% on a 10 GB layout and +46% on an 8 GB layout against v1.1.88**, with the same tokens as v1.1.88. Measured with `./maya.sh --bench` on one NVIDIA card limited to 10 GB and to 8 GB of VRAM, context 51,200, drafting off, with the engine set to fetch over PCIe (`IK2_LANE=0`). More of the experts a conversation needs now stay in VRAM. On by default on Linux and on Windows with one NVIDIA GPU, from a PC's second start on, for plain decoding of one conversation at a time (not with drafting or KV streaming in use on that card). On Windows the engine first checks that the experts this keeps pinned in RAM fit Windows' limit for the engine and the free RAM; where they do not, it says so in one line and starts as it did before. On AMD cards it is a pair of settings, `IK2_RECENT=1` and `IK2_WLEND=1`, that we have not run there yet. `IK2_RECENT=0` and `IK2_WLEND=0` switch them off.
+- **Inkling 2 Mini on PCs that compute the missing experts on the CPU: decode +28% on an 8 GB layout and +18% on a 10 GB layout against v1.1.88**, with the same tokens, in the same `--bench` runs on a two-socket PC. The CPU kernels for the default model file's experts are faster on AVX-512 and on AVX2 CPUs, and on Linux PCs with two or more CPU sockets the experts held in RAM are now spread over the sockets. A one-socket PC gets the faster kernels alone, so a smaller gain. `IK2_LANE_NUMA=0` switches the spreading off.
+- **Where the whole model fits in VRAM nothing changes**: same tokens and the same speed as v1.1.88 in our run.
+- **Fix: on PCs that compute the missing experts on the CPU, the first start of Inkling 2 Mini decoded slower than every later start.** The first start is now as fast as the next.
+- **Not tested here:** RTX 30, 40 and 50 cards (our measurements are from one older NVIDIA card limited to 8 GB and 10 GB) and Windows, where the new code is compiled but not run: we have no Windows PC with an NVIDIA card. If you run Inkling 2 Mini on an 8 to 12 GB card, on Linux or on Windows, please post your `--bench` line.
+- **New settings**, described in docs/SETTINGS.md: `IK2_RECENT`, `IK2_WLEND`, `IK2_KEEP_EST`, a wider `IK2_LANE_NUMA`, and an experimental `IK2_HEADROOM_MB` for cards with memory to spare (read its row before using it).
+- **Web page:** the three.js starter idea now asks for a complete scene - Neptune with its rings and moons, which you can rotate and zoom.
+
+## v1.1.88 - 2026-12-01
+
+GLM-5.3-Flash decodes about 8% faster on one GPU with part of the model in RAM and keeps its CUDA graphs with the DFlash2 drafter loaded; EXL3 gets updated GPU kernels and a bit-exact CPU kernel for AVX-512 VBMI2; DeepSeek gets an opt-in for two-GPU pairs with a small BAR1 and no longer reads a whole prompt again after a stopped read; and eight community PRs.
+
+- **GLM-5.3-Flash on one GPU with part of the model in RAM: decode about 8% faster than v1.1.87** in our `./maya.sh --bench` run (Maya-S, one GPU). GLM now keeps more of its experts in VRAM where the model does not fit there whole. On such a layout the answers can differ from v1.1.87's; they are the same from run to run. Where every expert is in VRAM nothing changes (#1347).
+- **GLM-5.3-Flash with the DFlash2 drafter (NVIDIA): the decode layers keep their CUDA graphs.** Loading the drafter used to switch the graphs off for every layer. The answers are the same with the graphs on or off. `MAYA_GLM_KDA_GRAPH=0` switches the graphs off (#1403).
+- **EXL3: updated GPU kernels for RTX 30 and newer NVIDIA cards and for AMD**, with settings of their own for RTX 50 cards and an opt-in `MAYA_EXL3_WIN_TOK=1` for drafting windows on NVIDIA. The kernel test gives the same results as before on AMD and, with the new kernels forced, on an older NVIDIA card; they were not run on an RTX 30, 40 or 50 card of ours, and the RTX 50 settings come from the contributor's card (#1423).
+- **EXL3 at 4 bpw: a new CPU kernel for CPUs with AVX-512 VNNI and VBMI2**, on by default on those CPUs. It gives bit for bit the same results as the path it replaces, checked on a CPU that has VBMI2. `MAYA_EXL3_NO_VBMI2=1` goes back to the previous path (#1422).
+- **GLM-5.3-Flash: new opt-ins, all off by default.** `MAYA_GLM_DFLASH_GPU_STAGE=1` keeps the DFlash2 drafter's staging in VRAM instead of RAM; it takes some VRAM, so answers can differ where part of the model is in RAM (#1424). `MAYA_GLM_WIN_CPU_MERGE=1`, for one-socket PCs with DFlash2, saves repeated expert reads in a drafting window, with the same answers; `MAYA_GLM_WIN_ALLCPU_MAX_T=<T>` sends the RAM-tier experts of short drafting windows to the CPU and can change answers; `MAYA_GLM_WIN_STAGGER_MIN_T=<T>` sets the smallest drafting window that is staggered (#1426). docs/SETTINGS.md describes each.
+- **DeepSeek on two GPUs (`--tp 2`, NVIDIA): opt-in `MAYA_DS4_PEER_VMM=1`** sets up the link between the two cards for only what the pair exchanges. It is meant for cards whose BAR1 is smaller than the VRAM the engine holds on each (the RTX 4090 D 48 GB case of #1202). Off by default. It runs on our test cards, which are not that case, so results from the cards it is for are welcome (#1238).
+- **Fix: DeepSeek read a whole prompt again after a stopped read.** The next turn now takes its kept conversation back when that conversation covers clearly more of the prompt (#1272).
+- **DeepSeek: a redundant step at start is skipped**, with the same answers (#1375).
+- **GLM on Windows with an NVIDIA card:** the RAM tier's pinning limit is now worked out from Windows' own budget for the process, for the RTX 3090 report where GLM could not start with the automatic RAM tier (#1366). We have no Windows PC with an NVIDIA card to run it on: if you were affected, please tell us in #1366 whether it starts now.
+- **Fix: Inkling 2 on Windows kept only the first saved list of its most-used experts.** The list is now saved again as you use the model, so the experts kept in VRAM follow your own use. Compiled on Windows; we have not run it there on an NVIDIA card.
+- **For testers:** `tools/ci` holds the quick check we run on a test box to compare the answers of two builds (README inside).
+- **Credits.** @Maxrio9 (#1403, #1422, #1423, #1424, #1426), @rushisan (#1347), @handmade0octopus (#1238), @LostVector (#1375).
+
+## v1.1.87 - 2026-11-30
+
+The dashboard no longer keeps offering an update you already have; Inkling 2 Small starts short prompts sooner on several GPUs and its Monitor page shows the right numbers; a Q8_0 drafter stays in 8 bits on every NVIDIA card; and five community PRs.
+
+- **Fix: the dashboard kept offering v1.1.86 after you had updated to it**, and each click on Update loaded the model again. The update check now skips a release the folder already holds (#1411).
+- **Inkling 2 Small on several GPUs: short prompts start sooner.** A prompt of 9 to 64 tokens now reads its experts through every GPU, as longer prompts already did, with the same answers.
+- **Inkling 2 Small on several GPUs: the Monitor page shows the right numbers.** Experts in VRAM are counted on every card, GPU 0's memory is listed part by part with the drafter named, and VRAM hit, From RAM and the decode figure with drafting are now true (#1415's first commit, and ours).
+- **Inkling 2: a Q8_0 drafter stays in 8 bits on older NVIDIA cards too** (it was expanded to 16 bits there), so it takes less VRAM and more experts fit, with the same answers. A Q8_0 drafter for Inkling 2 Small is in peasantsmith/Inkling-2-Small-GGUF (`dspark-Inkling-2-Small-Q8_0.gguf`); point `--draft` at it.
+- **Inkling 2: `--drafting auto` measures again after each update**, once, so a choice made by an older release is not reused.
+- **Fix: Inkling 2 tool results keep the tool's name and call id**, as the model's own template expects (#1395).
+- **Fix: a crash at load on builds made with gcc 13** (#1416).
+- **Fix: GLM answers that quote a `</think>` tag** keep it in the reasoning (#1407).
+- **Docs:** per-service GPU allowlisting with ROCm (#1408), and `MAYA_DS4_ARENA_THP=1` for systems where THP defrag is `defer` or `never` (#1391).
+- **Credits.** @needmorevram (#1415), @eddiefleurent (#1395), @yeze (#1416), @jorphex (#1407), @LostVector (#1408), @linus-aegu (#1391).
+
+## v1.1.86 - 2026-11-29
+
+Inkling 2 Small gets a smaller 129.7 GB file and runs on two GPUs under Linux without first filling the RAM; Inkling 2 Mini takes `--parallel` from the setup; answers with thinking off no longer show the model's reasoning; a Windows start fix; and 12 community changes.
+
+- **Inkling 2 Small: a smaller file, 129.7 GB** (IQ1_S-mix, from peasantsmith/Inkling-2-Small-GGUF) beside the 150 GB one, for PCs with about 20 GB less VRAM and RAM together, at slightly lower quality (docs/MODELS.md has both). The setup, its model list and the Models page offer it; `--model inkling-2-small` picks it by itself where the 150 GB file does not fit. The setup checks every file before use.
+- **Inkling 2 Small on two GPUs (NVIDIA, Linux).** The setup now counts every card it will use when it checks the RAM, and the engine keeps the experts the second card holds out of RAM, so the load no longer fills the RAM before the second card gets its share. Two 16 GB cards run it with about 118 GB of RAM. A PC whose RAM cannot hold the load gets one clear line before it starts instead of the load being stopped by the system. On Windows it still runs on one GPU, and the setup says how much RAM two cards would need under Linux.
+- **Inkling 2 Mini: `--parallel` from the setup** (`./maya.sh --setup --model inkling-2-mini --parallel 4`, or on a start). The setup says how many answers at once fit and how long each conversation can be, or why it will answer one at a time on that PC; each extra conversation also takes less VRAM, so more fit (#1385).
+- **Fix: with thinking off, Inkling 2 answers no longer show the model's reasoning.** A short reasoning note the model sometimes writes before its answer now goes to the reasoning field (reasoning_content, the thinking block) in every API, not into the answer's text. Answers without such a note are unchanged.
+- **Fix: Inkling 2 on Windows stopped at load** where the system would not pin every expert the VRAM does not hold. The experts are now pinned in pieces, and where some still cannot be pinned the load goes on; PCs where pinning works start exactly as before (#1378).
+- **Fix: Inkling 2 Mini GGUFs written by the newest llama.cpp** (unsloth's files since 23 Nov) now load (#1332, #1331).
+- **GLM-5.3:** the DSA indexer scores and selects in one call on RTX 30 and newer, with the same answers; every GPU is checked on its own, so older cards keep the old path (#1231, #1337).
+- **Hy4-Flash:** opt-in `HY4_KV_GROW=1` lends the cache's unused room to routed experts (#1299). An MTP block already quantized in the file is planned at its own size (#1295).
+- **DeepSeek:** new opt-ins, all off by default: `DS4_ROUTER_ROWS=2` (#1140), `DS4_EG_LATE=1` (#1030), `MAYA_DS4_CPU_LANE_CPUS` (#953) and `MAYA_DS4_LANE_JOBS` (#1336).
+- **Ling-3.2-air:** decode on Radeon RX 7000 without setting `MAYA_GLMD_MLA_DEC` (#1342).
+- **AMD Zen and Zen+ CPUs:** the CPU lane picks its row layout by itself (#996).
+- **Two GPUs without peer access:** the engine times both ways of copying between them at load and takes the faster one, or keeps the driver's copy (#1256).
+- **Docs:** docs/SETTINGS.md, docs/INKLING2.md and docs/MODELS.md cover the new settings and the new file, and the README has a new Hy4-Flash result on one V100.
+- **Credits.** @needmorevram (#1385), @Kanorin-chan (#1231, #1337), @cobra91 (#1256, #1332), @merbanan (#1299), @mgabor3141 (#996), @vdkcf (#1140), @pepuscz (#1030), @handmade0octopus (#953), @Noir-Lime (#1336), @Antero128 (#1342).
+
+## v1.1.85 - 2026-11-29
+
+Inkling 2 Small is fully supported: one setup command sets it up with pictures, its thinking levels, its own MTP drafter and contexts up to 1M, on NVIDIA and AMD PCs with about 150 GB of VRAM and RAM together. Inkling 2 Mini can now be split over three or more GPUs, and `--bench --compare` alternates which build opens each round.
+
+- **Inkling 2 Small through the setup** (`./maya.sh --setup --model inkling-2-small`, or its row in the setup's model list and on the Models page). Thinking Machines' 594B model (about 17B active) runs on the engine Inkling 2 Mini runs on, from its IQ2_XXS-mix GGUF (150 GB, every file checked before use). The setup works out the fit before it downloads anything and says in one line where a PC is too small, naming the VRAM and the RAM.
+- **Where Inkling 2 Small runs:** about 150 GB of VRAM and RAM together. NVIDIA V100 / RTX 20 and newer with 12 GB of VRAM or more: one GPU or more on Linux (up to 8: each further card holds more of the experts, the rest stay in RAM), one GPU on Windows. AMD under Linux: a Radeon with 12 GB or more, or a Ryzen AI Max with 192 GB, which holds the whole model in its memory.
+- **Inkling 2 Small's defaults:** pictures on (its vision tower is read only while a picture is encoded, so the model's fit does not change; `--no-vision` leaves them out), thinking High with the levels Off, Low, Medium, High and Max, the model's own sampling (temperature 1.0, top-p 1.0), the FP8 cache, and contexts up to its trained 1M where they fit (the setup recommends one for the PC). Drafting is auto with the model's own MTP block (3.4 GB) and the prompt lookup: the engine measures once on the PC which is fastest, and the answers are the same with drafting or without.
+- **Inkling 2 Mini on three or more GPUs** (NVIDIA, Linux, up to 8): `maya-ik2` splits its experts over every card given at setup (`--gpus 0,1,2`), each next card holding more of them. Where the first card holds every expert it still runs alone.
+- **Fix: `--bench --compare` handicapped the build that ran first in each round**, so close results could point the wrong way. The build that opens a round now alternates, so over the default two rounds each build opens once.
+- **Fix: `--bench` said "no drafting" for DeepSeek V4.1-Flash** although its DSpark drafter is on by default; it now names DSpark, with the share of drafts accepted.
+- **Fix: stopping Maya's server with SIGTERM on Linux** (a service manager or `kill`) ended in an abort instead of a clean exit; it now exits cleanly (code 0).
+- **Docs:** docs/MODELS.md, docs/MEMORY.md, docs/INKLING2.md and docs/SETTINGS.md cover Inkling 2 Small: where it runs, how much memory it needs and its settings.
+
+## v1.1.84 - 2026-11-28
+
+Hy4-Flash decodes about 9% faster and Ling-3.2-air keeps its decode speed deep into long contexts, both with the same answers; and 15 community changes for Hy4-Flash, Inkling 2 Mini, GLM-5.3 and DeepSeek.
+
+- **Faster matrix-vector kernels on NVIDIA, the same answers** (#1292, #1293, #1294, #1296, #1308, #1314, #1315), shared by Hy4-Flash, Ling-3.2-air and DeepSeek's GGUF quants: Hy4-Flash decodes about 9% faster on a V100.
+- **Ling-3.2-air: decode holds its speed deep into a long context** on NVIDIA, and long prompts read a little faster, with the same answers. With the bench's short prompts on two V100s: decode about 2% and 8K prompts about 4% faster.
+- **Hy4-Flash: conversations kept, opt-in (#1274).** Off by default; with `MAYA_HY4_SLOT_KEEP=1` a conversation is set aside when another one takes the model and comes back without reading its prompt again, also after a restart - for an agent's parent and its workers on one model. A conversation taken back gives the same answers as one continued in place. Settings in docs/SETTINGS.md.
+- **Inkling 2 Mini on RTX 20: long prompts much faster, opt-in (#1233).** Off by default: `IK2_FLASH_TURING=1` on one card, `IK2_PF_GPU1=1` (and `IK2_PF_PEER=1` with NVLink) on two. The defaults and their answers are unchanged; with `IK2_FLASH_TURING` some answers can differ in their wording. The measured rows and `tools/ik2_check.py` are in docs/INKLING2.md.
+- **Inkling 2 Mini on AMD under Windows (#1135).** `maya-ik2` builds with AMD's ROCm SDK (`tools\hip\build_ik2_windows.bat`) and runs with a config of your own; the setup does not offer it there yet.
+- **GLM-5.3: KV streaming opt-in (#1023).** Off by default, as the setup writes it; turn it on on the Models page with a window, or with `"--kv-streaming", "on", "--kv-resident", "20480"` in the config's `"args"`. See docs/GLM53.md.
+- **Fix: GLM-5.3 `--prefill auto` could fall back to token by token at the start (#1254, #1184)** where a smaller chunk would fit. It now picks the largest chunk that fits the measured expert pool, and `GET /metrics` reports `engine.prefill_batched`.
+- **Fix: Hy4-Flash pictures on AMD GPUs without BF16 matrix math (#1153)**, gfx906 (such as the MI50) and gfx10: the picture encoder runs in FP16 there by itself (`HY4_VISION_FP16=0` keeps BF16).
+- **Fix: Windows: a build check blocked by Smart App Control no longer gives a CPU build without AVX2.** The build asks the CPU itself which instructions it has, and the setup says so in one line when a blocked check had to be corrected or the CPU build still came out without AVX2.
+- **DeepSeek:** docs/SETTINGS.md says what the opt-in `DS4_FLOW_COPY_DMA=1` (off by default) does on one AMD GPU and when it is worth turning on (#910).
+- **Tools:** `tools/ik2/checkpoint_gguf.py` converts a checkpoint of the Inkling 2 family in its original format into a GGUF that `maya-ik2` reads (#1115).
+- **Docs:** docs/MEMORY.md has rows for Ling-3.2-air and Inkling 2 Mini, and docs/MODELS.md says where Hy4-Flash and Inkling 2 Mini run.
+- **Credits.** @merbanan (#1292, #1293, #1294, #1296, #1308, #1314, #1315), @mrsirg97-rgb (#1274), @coolio986 (#1233), @HermesVC (#1135), @BrandoB (#1023), @oscarlius (#1254), @nicholas631 (#1153), @linus-aegu (#910), @CDC6600 (#1115).
+
+## v1.1.83 - 2026-11-27
+
+Ling-3.2-air now runs on Windows with NVIDIA cards and on AMD under Linux; Inkling 2 Mini decodes much faster on 8-16 GB cards; and 32 community changes for Hy4-Flash, Inkling 2 Mini, DeepSeek and the server.
+
+- **Ling-3.2-air on Windows (NVIDIA).** `START-MAYA.bat` builds `maya-ling`, and the setup and the Models page offer Ling-3.2-air on NVIDIA cards from the V100 and RTX 20 series on, from 8 GB, with pictures, tool calls and drafting as on Linux. The setup notes that Windows' Smart App Control may block programs built on your PC.
+- **Ling-3.2-air on AMD under Linux.** One RDNA 3 / 3.5 / 4 GPU from 8 GB, or a Ryzen AI Max APU: `./maya.sh --setup --backend hip --model ling-3.2-air-maya-s`. It gives the same top token as NVIDIA almost every time (the differences are near-ties). AMD on Windows and several AMD GPUs are not supported yet; the setup says so in one line.
+- **Inkling 2 Mini: much faster decode where the experts don't all fit in VRAM.** The model runs its middle layers three times per token, so the VRAM now holds whole layers, those looped layers first. On 8 / 12 / 16 GB cards decode is about 1.5x to 1.8x faster, with the same answers. `IK2_TIER_ORDER=picks` gives v1.1.82's placement.
+- **Hy4-Flash: faster, the same answers.** The Engram table is read without the page cache's read-ahead and its pages are asked for first (#1291, #1305, Linux), and four engine steps are quicker (#1251, #1304): decode about 3% faster on our V100s.
+- **Fix: Hy4-Flash setup took another model's vision file (#1264)** when several models shared one `--model-dir`.
+- **Fix: DeepSeek `--tp 2` paired the wrong GPUs (#1276)** when the first card reports a few MiB less than its twin.
+- **Fix: Windows: the CPU lane's AVX-512 rows were built without AVX-512 (#1235)**, which cost about 40% of decode on AVX-512 CPUs. They are AVX-512 code again.
+- **Fix: GLM-5.3 on a GPU too small for its dense weights (#1169)** is now said plainly, by the setup before the download and by the engine.
+- **Fix: a request with no messages (#1290)** is a 400 on every API instead of a closed connection.
+- **Prompt progress per request (#1271):** with several conversations at once, each request reports its own prompt progress.
+- **DeepSeek:** `--ppl` and `--dump-logits` work through decode windows (#1197); CPU lane rows for AVX CPUs without AVX2 such as Sandy / Ivy Bridge (#1204; AVX2 CPUs pick the same rows as before); AVX-512 prompt rows reuse their unpacked weights across up to 16 tokens (#1252); DSpark and prompt-lookup drafts are counted apart in the log and on `/metrics` (#684); `DS4_PROF` per GPU on a tensor-parallel pair (#1239).
+- **GLM-5.3-Flash:** a repeated CUDA setup keeps your manual tuning (#1125); `MAYA_GLM_DUMP_LOGITS` for comparing two builds (#1146). `ref_gguf --workers N` for the reference tool (#1061).
+- **Opt-ins, off by default.** Hy4-Flash: `HY4_PSTREAM` (#1222, prompt reading up to 44% faster where experts stream from RAM; answers can differ slightly), `HY4_STREAM_PIPE` (#1300, up to 26%), `HY4_PP` (#1269, two-GPU prompt reading about 20% faster at 8K), `HY4_LAT16` (#1175, about 4-5%, the same tokens), `--snap-every N` restore points (#1123), and attention and FFN switches (#1298, #1301, #1302, #1303). Inkling 2 Mini: `IK2_SESSION_CACHE_GB` (#1130, a session cache in RAM: a conversation taking turns with others resumes about 6x faster), `IK2_BATCH_PREFILL=1` (#1144, prompts about 5% faster, the same tokens), `IK2_ATTN_RDNA=1` (#1283, AMD decode up to 4% faster; answers can differ slightly), `IK2_PAR_DECODE_PCT` (#1192, with `--parallel`), and `IK2_PEER_DIRECT_SIGNAL=1` (#1257, #1265, only for GPU pairs that cannot talk directly). Prompts: `MAYA_PREFILL_FAST_DEQUANT=1` (#1225). Details in docs/SETTINGS.md.
+- **Inkling 2 Mini:** on AMD the FP8 cache is read faster in a token's attention (#1282, the same tokens, decode about 1% faster), and the CPU lane uses Hy4's thread pool (#1240).
+- **`maya-ling --help`** prints its usage, and a wrong argument prints the reason instead of stopping the program.
+- **Linux: the CPU temperature is read from the CPU's own sensor only**, without scanning every device each second (matters on VMs and cloud machines without a CPU sensor).
+- **Credits.** @acochrane (#1290), @mgabor3141 (#1271), @vdkcf (#1197, #1146), @oscarlius (#1125, #1252), @handmade0octopus (#684, #1239), @sramteare (#1061), @PrimusInterParis (#1204), @Kanorin-chan (#1225), @merbanan (#1291, #1305, #1304, #1300, #1298, #1301, #1302, #1303), @lastbl0c (#1251, #1192), @lij768423-svg (#1222, #1123), @arpleasa (#1269), @gappoi001-droid (#1175), @Antero128 (#1282, #1283), @OscarSheng (#1240), @mrexodia (#1144 from @alesha-pro's engine, #1130), @cobra91 (#1257, #1265).
+
+## v1.1.82 - 2026-11-26
+
+Ling-3.2-air arrives on Maya: inclusionAI's model on its own engine, `maya-ling`, with Maya's own quants from 36.9 GB, thinking on or off, tool calls and drafting with the model's own MTP block, on NVIDIA cards under Linux.
+
+- **Ling-3.2-air, a new model (#1224).** inclusionAI's Ling-3.2-air (MIT licence) runs on its own engine, `maya-ling`. Set it up with `./maya.sh --setup --model ling-3.2-air-maya-s` or from the Models page. It runs on NVIDIA cards under Linux, from the V100 and RTX 20 series on, on one GPU or several; the experts that do not fit in VRAM are computed on the CPU. The context goes up to 262,144 tokens.
+- **Maya's own quants of it,** in [peasantsmith/Ling-3.2-air-Maya-GGUF](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF). Quality is how often the next token matches the original model's: Maya-S (IQ2_XXS, 36.9 GB) 88.1%, Maya-M (IQ2_S, 46.0 GB) 91.1%, Maya-L (IQ3_S, 59.2 GB) 93.8%.
+- **Speed,** measured with `./maya.sh --bench` on Tesla V100-PCIE-32GB cards (2x Xeon Gold 6138, PCIe 3.0), drafting on, median of 3 runs, decode and prompt reading at 2K / 8K: Maya-S on 1 GPU 107.8 tok/s, 1,875 / 1,823 tok/s (part of the experts run from RAM); Maya-S on 3 GPUs 124.7 tok/s, 1,908 / 3,561 tok/s; Maya-M on 2 GPUs 125.5 tok/s, 1,888 / 2,834 tok/s; Maya-M on 3 GPUs 124.1 tok/s, 1,893 / 3,498 tok/s; Maya-L on 3 GPUs 127.8 tok/s, 1,810 / 3,383 tok/s.
+- **Everything you use with the other models.** The OpenAI and Anthropic APIs and Maya's model API, streaming, tool calls, stop and the loop guard. Thinking is on (High) by default and can be turned off per chat or per request; the model keeps its own sampling defaults.
+- **Pictures.** The setup downloads the model's vision file (0.9 GB) with it, and Ling-3.2-air reads pictures in chat and through the APIs.
+- **Drafting with its own MTP block.** Ling-3.2-air drafts its next tokens with the model's own MTP block. The setup measures once on your PC whether drafting is faster and keeps the faster choice; the Models page switches it On or Off.
+- **The setup picks the faster options for each PC:** the context is recommended from your cards' VRAM and drafting is kept only where it is faster. The Models page shows Ling's own card (context, drafting, KV cache, prompt chunk, CPU threads) and the dashboard shows its figures.
+- **Inkling 2 Mini: new setups download Maya's own file.** A new Inkling 2 Mini setup now downloads Maya's own `Inkling-2-Mini-Maya-L-NVFP4` (17.6 GB). An existing install of unsloth's `UD-Q4_K_XL` keeps its file and downloads nothing again; both are on the Models page.
+- **Inkling 2 Mini: tool calls stream while the model writes them (#1134).** Coding agents see a call's name and arguments as they are written instead of waiting for the whole call.
+- **Inkling 2 Mini: more GGUF block types load (#1219):** IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S, IQ4_NL and Q4_K experts, so files such as unsloth's `UD-IQ3_XXS` load. Answers with the default file are unchanged.
+- **Inkling 2 Mini: "minimal" effort now means a little thinking (#1129).** A request with `reasoning_effort: "minimal"` now reaches the model as a thinking level of 0.1, as its template defines it, instead of thinking off. **This changes answers for clients that send "minimal"**; requests with no level or any other level are unchanged.
+- **Fix: Inkling 2 Mini after very short prompts with experts in RAM (#1263, fixes #1262).** With part of the experts kept in RAM, a turn that added 8 tokens or fewer - for example right after a tool call that returned nothing, such as an empty grep in a coding agent - could crash the engine (Windows) or give wrong tokens (Linux), and the agent stopped. Both are fixed; other setups give the same tokens as before.
+- **Inkling 2 Small:** engine support for Inkling 2 Small GGUFs, including IQ1_S and IQ1_M expert blocks.
+- **Credits.** @alesha-pro contributed the base engine for Ling-3.2-air, `maya-ling` (#1224), with split GGUF loading and the CUDA 13 build fix by @Ajay9o9; the setup, the web page and the quants are by @mw00 (peasantsmith). Inkling 2 Mini: @cobra91 (#1263, #1219, with decoders from @TokenTinkererAI's #1133), @HermesVC (#1134) and @mrexodia (#1129).
+
+## v1.1.81 - 2026-11-25
+
+Three fixes: the Hy4-flash settings can be saved again, the loop guard catches long loops, and the Windows setup avoids a compiler crash.
+
+- **Fix: Hy4-flash settings could not be saved on the Models page (#1249).** "Save" stayed disabled for every Hy4-flash config whose tensor parallel was left on auto, which is the default. It works again.
+- **Loop guard: loops of more than 12 different tool calls (#1220).** A model that ran the same round of 13 to 100 tool calls again and again, with the same results, was never stopped. The guard now sees a whole round repeated: a note to the model after 3 rounds, the calls blocked after 5. Shorter loops are handled as before, and a round with any different call or result does not count.
+- **Windows setup: a compiler crash with CUDA 13.3 and the newest Visual Studio toolset (#992).** With CUDA 13.3 or newer and MSVC toolset 14.52 or newer the build stopped in `cudafe++`. The setup now builds with the newest older toolset that is installed and says so; if only the newest one is installed, it names the component to add (MSVC v143, toolset 14.44). This follows two users' reports and was not compiled on Windows by us; if a build already failed, delete the `build` folder once.
+- **Docs:** the quant-making tools and recipes are no longer part of this repository.
+
+## v1.1.80 - 2026-11-25
+
+Inkling 2 Mini's thinking budget is now an option, not a default.
+
+- **Inkling 2 Mini: no thinking budget unless you set one.** v1.1.79 capped Inkling's thinking at 32,768 tokens by default. It now thinks as long as it needs, as before v1.1.79; set a budget in Settings > Chat defaults > Thinking budget or with `"thinking_budget"` in the config when you want one. A budget you already set is kept. The other models are unchanged.
+- **Fix: running the setup again dropped a thinking budget you had set** (DeepSeek, MiniMax, Hy4-flash and Inkling 2 Mini). The setup now keeps it, as it already did for GLM.
+
+## v1.1.79 - 2026-11-25
+
+Inkling 2 Mini becomes a fully supported model, with a thinking budget, the ablation option and forced tool calls.
+
+- **Inkling 2 Mini: a thinking budget.** Like the other models, Inkling now closes its thinking once it reaches the budget and goes on to the answer, so a long output limit is no longer spent on thinking alone. The default is 32,768 tokens; set it in Settings > Chat defaults > Thinking budget, with `"thinking_budget"` in the config, or `0` for no limit. Answers that think for less than the budget are unchanged.
+- **Inkling 2 Mini: the ablation option**, as for the other models: `--ablation on` in the setup, the switch on the Models page, or `"ablate"` in a request. It is off by default; the small file it needs comes from Maya's model repo.
+- **Inkling 2 Mini: `tool_choice: "required"` now always opens with a tool call (#1160).**
+- **Inkling 2 Mini is a supported model.** The "experimental preview" label is gone; the Models page and the engine's messages say plainly which hardware it runs on.
+- **Inkling 2 Mini: prompt progress on the dashboard.** Long prompts show "reading the prompt: N of M tokens" while they are read, and the finished answer shows the prompt speed.
+- **Fix: Inkling 2 Mini with `--parallel` could fail requests when VRAM was almost full (#1196).** It keeps running.
+- **Setup:** the Inkling drafter estimate now agrees with the engine at long contexts; a folder first set up for AMD and then for NVIDIA builds its picture reader correctly; for the full GLM-5.3 on one GPU the setup no longer says drafting is on when the engine keeps it off; the picture reader's build time is stated honestly.
+- **GLM, from the community:** `MAYA_GLM_NO_REUSE=0` now means off (#1210); warnings at start for two settings that slow GLM down on PCs with two CPU sockets (#1214); the one-time CPU timing uses a wider sample, so a fresh measurement is steadier (#1209); the `MAYA_GLM_PRESTAGE` documentation matches the code (#1213).
+- **Benchmark:** `--bench` keeps each round's engine log and prints a layout line per start, and `--compare` names what differed between rounds.
+- **Credits.** #1160 was contributed by @OscarSheng; #1209, #1210, #1213 and #1214 by @oscarlius. The rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.78 - 2026-11-24
+
+The full GLM-5.3 runs again, Inkling 2 Mini keeps its drafter with pictures on, and the setup is shorter and quieter.
+
+- **Fix: the full GLM-5.3 failed every request since v1.1.75 (#1200, #1191)** with "kernel launch(es) failed". It answers again. GLM-5.3-Flash was not affected. Maya now checks this at load, and every release is tested with the full model too.
+- **Fix: Inkling 2 Mini lost its drafter on 24 GB cards when pictures were on** (the setup's default), so it decoded at plain speed. The drafter now always loads; the picture reader uses the GPU when there is room at that moment and the CPU otherwise. Verified on a card limited to 24 GB - if you have a 24 GB RTX card, please report your `./maya.sh --bench` line.
+- **Fix: DeepSeek could end a turn empty after thinking (#1206, #1207).** The turn now gets its answer, and a tool call written inside the thinking is read out of it.
+- **Fix: stopping the server while a model was loading left the engine running (#1181).** The engine now ends with the server, on Linux and Windows.
+- **Fix: temporary picture folders piled up (#1180).** They are removed when the server ends, and old ones are cleaned at start.
+- **Fix: GLM on Linux kept several GB of file mappings in memory after loading (#1182).** They are released once the model is in VRAM: about 6.4 GB less on GLM-5.3-Flash, the same answers and speed.
+- **Fix: the DeepSeek speed calibration could be fooled by a kept conversation (#1203);** it now measures on a clean slot.
+- **DeepSeek across PCs on a slow link (#1143):** the choice near the 1 ms mark no longer flips between starts (`MAYA_DS4_RING_FAST_LINK=0` keeps the old mark).
+- **Setup: shorter and quieter.** The picture reader compiles only what Maya's models use (19-28% less time for that step, identical results), and each compile step shows one progress line; the full output goes to `build-engine.log` / `build-vision.log` (`--full-build-output` shows it as before). If the lean build fails, the setup falls back to the full one.
+- **A note at start** when NVIDIA-only DeepSeek switches are set on a single AMD GPU, where they do not apply (#1120).
+- **Benchmark:** `--bench` now starts the engine exactly as the server does, and `--bench --bench-smoke` gives a short check.
+- **Credits.** #1191 was contributed by @Cass67, and #1207 by @lmh555168. The rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.77 - 2026-11-24
+
+Fixes for PCs that could not run Maya, steadier answers, and a batch of same-answer speed-ups from the community.
+
+- **Fix: DeepSeek could read out of range when a routing row had no valid score (#1114).** It now stays in range and drops that pick.
+- **Fix: DeepSeek packs without an expert profile (#1161)** start from the profile Maya ships, and the load says which profile it read.
+- **Fix: GLM-5.3-Flash with the DFlash drafter (#1137):** the first answer token after a forced end of thinking continued the thinking.
+- **Fix: pictures (#915):** picture data is kept while a request is being prepared.
+- **Fix: Windows setup (#1128)** also finds Visual Studio through a standalone `vswhere` on the PATH.
+- **Fix: Inkling 2 Mini's engine could hang on exit after a fatal error (#1136);** it now ends at once.
+- **Fix: building with plain `cmake`** (without Maya's setup) failed since v1.1.75.
+- **Inkling 2 Mini on small NVIDIA cards: the first start runs at full speed.** The one-time drafting measurement no longer borrows VRAM from the experts for the rest of that session, and it times plain decoding on the real layout.
+- **GLM-5.3-Flash: answers stay the same after an update.** The CPU timing Maya measures once is now kept per PC, not per version; `--speed-calibration` measures again. On Linux PCs with two CPU sockets and three or more GPUs, the CPU helper threads are pinned one per core (`MAYA_GLM_CPU_PIN=0` turns it off), so a fresh measurement is the same every time; a fresh install there may word answers differently from a fresh v1.1.76 install, an updated one keeps its answers.
+- **Same-answer speed-ups from the community:** Hy4-Flash on AMD with the CPU helping under tensor parallel (#1168, the author measured +53% on Maya-M), faster sums on Radeon RDNA cards (#1164), Hy4-Flash on Radeon RX 7900-class cards (#1150, #1151), and GLM-5.3-Flash decoding (#1138, #1139). #1168, #1150 and #1151 run on hardware we do not own - please report how they do.
+- **A malformed request now gets a clear "400 bad request"** on all three APIs instead of an internal error.
+- **Benchmark and release checks:** `--bench` fixes (the first-start label, the Windows log, `--bench-lock-ok`), and new tools that test only what a release changed and compare every night against the last release (docs/RELEASE-CHECKS.md).
+- **Credits.** #1168, #1164, #1161, #1151 and #1150 were contributed by @Antero128; #1139, #1138 and #1137 by @vdkcf; #1128 by @Thymos2027; #915 by @jorphex. The rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.76 - 2026-11-23
+
+A fix release: since v1.1.73 some PCs could no longer load a model when a VRAM reserve was set. That is fixed, and the VRAM Maya keeps free is now always shown.
+
+- **Fix: a model that no longer loaded with a VRAM reserve (#1026).** Since v1.1.73 Maya keeps a measured amount of VRAM free on top of your reserve, so the reserve stays free while it runs. On cards with little room that amount could keep growing (up to a quarter of the card), and DeepSeek then refused to load a model that loaded before. It is now capped at 1 GB, DeepSeek lowers it instead of refusing, and amounts saved by earlier versions shrink by themselves.
+- **Nothing kept free silently (#1156).** Every engine now says at the start how much VRAM it keeps free beside the reserve and why, and `MAYA_VRAM_LATE_MB=0` turns it off (DeepSeek honours it too). When a model truly cannot fit, the message names `--vram-reserve-mib` where lowering it helps.
+- **AMD:** the reserve the setup writes by itself is treated as the default, so nothing extra is kept on top of it; a reserve you set keeps the measured extra as above. Existing configs get this at the next setup.
+- **Fix: a slow server start where the network's name lookups are slow or down.** The server looked up its own address's host name at every start (nothing used the answer); it no longer does.
+- **Without a reserve setting nothing changes:** the same placement, answers and speed as v1.1.75.
+
+## v1.1.75 - 2026-11-23
+
+Inkling 2 Mini drafting is the star of this release: on an RTX 3090 new code goes from 140 to about 200 tok/s with the same tokens, drafting now works at every context up to 1M, and Maya turns it on wherever your PC measures it faster. GLM-5.3-Flash gives the same answers on every start, and a standard benchmark compares two builds in minutes.
+
+- **Inkling 2 Mini drafting (#1154).** The drafter loads as a GGUF, fits beside the full 262,144-token context on a 24 GB card, and each drafting step is about 30% shorter, with the same tokens as without drafting.
+- **Drafting at every context, up to 1M.** Above 262K on a 24 GB card the experts that don't fit stay in RAM; drafting now works there too, with the same tokens.
+- **Drafting wherever it is faster.** `--drafting auto` (the default) measures your PC once - no drafting, earlier text of the chat, the drafter - and keeps the fastest, now also on V100 / RTX 20 cards, on two GPUs, and where the CPU helps with experts. Deep in a long chat the drafter steps aside while it is not winning.
+- **Inkling 2 Mini's drafter and picture file come from Maya's own repo.** The setup downloads the GGUF drafter (0.4 GB) at your next setup; existing copies are reused.
+- **Inkling 2 Mini on Radeon cards from 12 GB (Linux).** The experts that don't fit stay in RAM, as on NVIDIA. We tested it with a Gorgon Halo set as a 12 / 16 GB card; reports from Radeon owners are very welcome.
+- **GLM-5.3-Flash: the same answers on every start.** Choices that followed how fast something happened to run are now measured once on your PC and kept. Prompt reading is about 2% slower for it; answers may be worded differently from v1.1.74's. `MAYA_GLM_SAME_ANSWERS=0` brings back the old behaviour.
+- **GLM-5.3-Flash: faster decoding on three or more V100s.**
+- **Hy4-Flash: the first start answers like the rest.** Maya ships each size's expert-use file, so a fresh install places its experts the same way from the very first start.
+- **Hy4-Flash on the Monitor (#1127):** the Saved line, VRAM hit, what fills the GPUs and where the experts live, from the start.
+- **A standard benchmark.** `./maya.sh --bench` checks the PC is quiet, warms up and reports medians with one result line; `./maya.sh --bench --compare <folder or git ref>` compares two builds on the same PC, answers first, in a few minutes.
+- **Fix: Inkling 2 Mini on two GPUs through the server** stopped at the first request in v1.1.74.
+- **Maya's own names inside:** the engine's internal folders and build options are now Maya's (`include/maya`, `MAYA_*`); the old `STRATA_*` options and settings still work for now.
+- **Credits.** Inkling 2 Mini's drafting (#1154) and the Hy4-Flash Monitor (#1127) were contributed by @needmorevram. The rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.74 - 2026-11-22
+
+Inkling 2 Mini now runs on Windows, on two GPUs and with up to its full 1M-token context, and answers several chats at once. Hy4-Flash is faster on tensor parallel, and there are fixes for the VRAM reserve and GPU-to-GPU copies.
+
+- **Inkling 2 Mini on Windows (NVIDIA).** The same cards as on Linux: V100 / RTX 20 and newer from 8 GB, with the experts that don't fit in RAM.
+- **Inkling 2 Mini on two GPUs (Linux).** Where one card can't hold the model, the second holds the next experts before RAM, with the same answers as one card. Where one card holds everything, it runs alone.
+- **Long context for Inkling 2 Mini, up to 1M tokens.** The conversation cache stays on the GPU and experts move to RAM first, so long chats stay usable; the cache's still-empty space holds extra experts until the chat needs it. On V100 cards, new messages deep in a long chat are read much faster. The setup still recommends up to 262K and offers 512K and 1M.
+- **Several chats at once for Inkling 2 Mini** (Answers at once on the Models page, where every expert fits on one GPU). Each answer is the same as when it runs alone.
+- **Inkling 2 Mini on the Monitor:** where its experts live, what fills the GPU, and status lines; a watchdog names a stuck step, and the engine stops at once when asked.
+- **Hy4-Flash on tensor parallel: faster token windows (#1122)**, with the same tokens. The author measured 205 -> 267 tok/s at 256K with `--mtp` on eight RTX 5060 Ti and an RTX 3090.
+- **Fix: the VRAM reserve for GLM, MiniMax and Hy4-Flash (#1026).** Like DeepSeek in v1.1.73, they now keep the reserve free for the whole run; the first start after updating may restart the engine once by itself to measure it.
+- **Fix: MiniMax on two or more GPUs** now copies between them directly only where a test copy works, and otherwise through RAM (as Hy4-Flash in v1.1.73, #1100).
+- **Opt-ins:** `MAYA_DS4_AR2_DECODE=2` for DeepSeek on GPU pairs (#1094), and an RDNA 4 kernel for DeepSeek's indexer, `DS4_INDEX_TC_GFX12=1` (#1097, untested on our side - please report).
+- **Dashboard:** CPU temperature beside the GPU temperature (#893), and Qwen's completed expert promotions (#1103).
+- **Credits.** The Hy4-Flash tensor-parallel windows (#1122) were contributed by @needmorevram, the DeepSeek pair decode option (#1094) by @pepuscz, the RDNA 4 kernel (#1097) by @honozakka, the CPU temperature (#893) by @org-tekeli-borisp and Qwen's promotions (#1103) by @jaffer1979. The rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.73 - 2026-11-22
+
+Inkling 2 Mini runs on far more PCs: NVIDIA cards from 8 GB (the experts that do not fit stay in RAM), V100 and RTX 20
+cards, and AMD on Linux (Radeon RDNA 3 / 4 cards and the Strix / Gorgon Halo); it drafts with its official drafter and
+earlier text where that is faster, with the same answers. Fixes: `--vram-reserve-mib` is kept on every start and
+DeepSeek keeps the reserve for the whole run (#1026); Hy4-Flash on two GPUs copies between them only where that is safe
+(#1100) and no longer crashes at the start when a draft step gets invalid numbers (#1084).
+
+- **Inkling 2 Mini on cards from 8 GB (NVIDIA, Linux):** where the card does not hold every expert, the most-used experts stay in VRAM (from a profile shipped with Maya) and the others in RAM; for each token, the GPU copies the missing experts in or the CPU computes them beside it, split by rates measured once on the PC and saved (`~/.maya/ik2-offload-calib.txt`). An expert gives the same result wherever it runs, so the answers do not depend on the split. RAM holds only the experts the card does not keep: about 13 GB with an 8 GB card, 9 GB with 12 GB, 5 GB with 16 GB. The setup's verdict says what a PC needs and refuses in one line where RAM and VRAM together cannot hold the model. Where every expert fits, the v1.1.72 path runs unchanged.
+- **Inkling 2 Mini on V100 and RTX 20:** their own tensor-core kernels (Volta and Turing); the setup accepts them and refuses only older GPUs, with the reason.
+- **Inkling 2 Mini on AMD (Linux):** `maya-ik2` is built in HIP builds for RDNA 3 / 3.5 / 4 and runs where every expert fits: a Radeon with 24 GB or a Halo / APU with that much free memory. Prompts use the matrix cores and hipBLASLt picks measured once and kept beside the model (a read-only folder says so once). Tested on a Radeon 8065S; Radeon RX 7000 / 9000 cards are built but untested - please report.
+- **Inkling 2 Mini drafting (`--drafting auto`, the setup's default where it can run):** the official drafter (`mtp.safetensors`, 0.6 GB, downloaded and checked by the setup) and prompt lookup (earlier text of the conversation) propose tokens, and one window checks them with the same math as one token at a time, so drafting on and off give the same answers. The first start measures no drafting, lookup and the drafter once and keeps the fastest for the PC (`--speed-calibration` measures again; `--drafting off|on` by hand). A drafter that would change the context or the pictures is left out with a NOTE (on a 24 GB card it fits up to about 200K positions; the lookup still drafts). On V100 / RTX 20 and where experts stay in RAM since v1.1.75.
+- **Inkling 2 Mini: the looped layers' gate step is faster on every card**, with bit-identical results.
+- **Inkling 2 Mini: the Monitor** no longer shows a "0% of experts in VRAM" card for it.
+- **Fix: `--vram-reserve-mib` on a normal start (#1026):** `./maya.sh --vram-reserve-mib N` was only taken by the setup (GLM and DeepSeek); a start now writes it into the config as each engine's own setting, and the MiniMax, Hy4-Flash and Qwen setups take it too.
+- **Fix: DeepSeek kept less VRAM free than the reserve (#1026):** what the engine allocated after placing the experts came out of the reserve, so on an 8 GB card requests could fail for lack of memory. It now measures that once, keeps it free from then on (`vram-late.txt` beside the pack) and, on the start that measured it, restarts once by itself, so no request runs short.
+- **Fix: Hy4-Flash on two GPUs with the IOMMU translating (#1100):** the layer split copied between the GPUs directly, which faults on such PCs. Direct copies are now used only where the driver offers them, the IOMMU allows them and a test copy arrives intact; otherwise the hand-offs go through pinned RAM (`HY4_HOST_STAGE=1` forces it, `HY4_PEER=1` tries direct copies anyway). Tensor parallel no longer turns direct access on.
+- **Fix: Hy4-Flash crashed at the start on some two-GPU PCs (#1084):** a draft step whose numbers were all invalid read far outside the vocabulary; it now ends the draft, and a start whose model gives invalid numbers stops with a clear message.
+- **Credits:** Inkling 2 Mini's engine is @alesha-pro's (with @mrsirg97-rgb, @OscarSheng and @cobra91, v1.1.72), and the experts-in-RAM support builds on @OscarSheng's cache code; the rest of this release is by @mw00 (peasantsmith).
+
+## v1.1.72 - 2026-11-21
+
+Inkling 2 Mini arrives as an experimental preview on its own engine, `maya-ik2`: the whole model in the VRAM of one
+24 GB NVIDIA card on Linux, with thinking levels, tool calls and pictures.
+
+- **Inkling 2 Mini, an experimental preview (#1095):** a new engine, `maya-ik2`, for Inkling 2 Mini (26 B; its middle layers run three times, as a loop). Every expert stays in the VRAM of one 24 GB NVIDIA card (RTX 30 / A100 and newer, Linux) with an FP8 cache, up to a 262,144-token context. `./maya.sh --setup --model inkling-2-mini` (or the Models page, where it is marked experimental) downloads unsloth's `Inkling-2-Mini-UD-Q4_K_XL` (17.6 GB) and its vision tower (`mmproj-BF16`, 0.64 GB; Apache 2.0) and checks both. It answers through the OpenAI and Anthropic APIs and Maya's model API, with streaming, tool calls, stop and the loop guard, and greedy answers repeat across requests and starts. Its own defaults: temperature 1.0, top_p 1.0, thinking from Off to Max (High by default). On one RTX 3090 (the author's `./maya.sh --bench`): decode 124.6 tok/s and prompt reading 2,542 tok/s. See [docs/INKLING2.md](docs/INKLING2.md).
+- **Inkling 2 Mini reads pictures (on by default):** Maya's image encoder (`maya-vision`) now reads Inkling 2's pictures. It starts when a picture arrives - on the GPU where the card has room beside the model, otherwise on the CPU - and ends after that request, so the model's VRAM plan does not change. Images on the Models page turns it off.
+- **Where the preview does not run:** on AMD, on Windows, on cards with less than 24 GB, on GPUs older than the RTX 30 / A100 and with more than one GPU named, the setup and the engine stop with a one-line reason. The other engines build and run as before; Windows and older-GPU builds skip `maya-ik2` and say so.
+- **GLM-5.3-Flash and Qwen-3.8-Flash-Next pictures:** `maya-vision` is compiled once more at the next setup (about 10-20 minutes, once), because its source changed for Inkling 2; their pictures are read the same as before.
+- **Credits:** Inkling 2 Mini on `maya-ik2` (#1095) was contributed by @alesha-pro, built on @mrsirg97-rgb's file format and reference forward pass (#981) and @OscarSheng's engine and server wiring (#1079), with @cobra91's Windows, CUDA 13 and two-GPU work in the branch; the setup, the Models page and the pictures by @mw00 (peasantsmith).
+
+## v1.1.71 - 2026-11-21
+
+Hy4-Flash decodes faster where the CPU computes experts (the experts in VRAM follow the ones the answers use, and the
+CPU lane no longer stalls on a busy PC), reads long prompts faster on Radeon RDNA 3 / 3.5, keeps its prompt route and
+its first answers the same from start to start and as their repeats, picks the fastest drafting for each PC, measures
+a PC once at its first start so the first answers read their prompts at full speed, and can keep a long context's
+cache on an SSD; `--rebuild` compiles every engine and running the setup again keeps a config's choices and every
+server setting; an API-only server is one setting away; GLM-5.3 with drafting no longer stalls; DeepSeek no longer
+hangs on two AMD GPUs, places the CPU lane's copies on their own NUMA node, and keeps reading unbuffered after a
+refused read caused by the destination memory.
+
+- **Hy4-Flash: the experts in VRAM follow the answers (`HY4_HOT`, on by default):** where the GPU holds only some of a layer's experts, a start places each layer's most-used experts in VRAM first (from a file of the experts' use, written once and then kept unchanged, so every start begins the same), and between requests the coldest VRAM experts trade places with the busiest ones the CPU computes, counted from the tokens the answers kept (an answer runs on one placement, so drafting on or off gives the same answers; a swap round between requests takes well under a second). Decode on our test PCs against `HY4_HOT=0`: about +6% (16 GB of a Tesla V100 used) to +10% (32 GB) with Maya-XS, and more while serving on a V100 whose lane computes half the experts; no change where every expert or almost none fits in VRAM. `--speed-calibration` learns the file again; `HY4_HOT=0` turns it off. Tensor parallel keeps it off for now.
+- **Hy4-Flash: the CPU lane on a busy PC (#1082):** the CPU threads that compute the experts outside VRAM no longer wait for each other in a queue at every layer, and they gather the experts `HY4_HOT` moves in parallel. While other programs keep the PC busy, the lane now leaves a few cores to them (measured during the run, so an idle PC keeps every core). Decode on our test PC with one Tesla V100 and two busy CPU threads beside it: about 3.3x; idle about +2%. `HY4_LANE_RESERVE=0` / `1`: never / always.
+- **Hy4-Flash: long prompts on Radeon RDNA 3 / 3.5:** past 8,192 positions the indexed layers' attention over the picked keys and the indexer's scores run on the matrix cores (WMMA). Prompt reading on a Radeon 8065S (Maya-XS): about +11% at 16K, +17% at 32K, +23% at 64K tokens. `HY4_ATTN_WMMA=0` / `HY4_IX_WMMA=0` turn them off.
+- **Hy4-Flash: the prompt route measured once per PC:** where the GPU does not hold every routed expert, a prompt chunk's other experts are streamed to the GPU or computed on the CPU lane. The engine picked by the moment's timings, so two starts could take different routes; it now times both once on the PC (at the first start) and picks by those rates from then on, the faster route for each layer and chunk. It is remembered per PC, GPUs, model and layout; `--speed-calibration` measures again.
+- **Hy4-Flash: the first answer is the same as its repeats:** a repeated request found its prompt in the caches and read only the last token again, on another path than the first request's prompt read, so the first answer could differ from every repeat. The prompt's last token is now always read alone, the same way, on every layout - one GPU, the layer split and tensor parallel (the first prompt about 3% slower; decode and repeats unchanged; `HY4_LAST_ALONE=0` turns it off). Short prompt chunks of tensor parallel with the CPU lane follow the measured route, and a race between two GPUs' draft rows is gone.
+- **Hy4-Flash: the fastest drafting for each PC (`--drafting auto`, the setup's default for Maya's sizes):** the first start on a PC loads each choice once with its own VRAM plan - no drafting, the MTP block and the DFly2 drafter (one GPU) - times a short decode of each, and keeps the fastest (remembered per PC, GPUs, model and settings; `--speed-calibration` measures again). Only the drafter that runs keeps room in VRAM, so where drafting does not pay the routed experts get all of it, and a pack with both drafters keeps room for one. The starts after read the choice: the same answers from start to start, and drafting on or off within a start gives the same answers. A choice by hand (`--drafting off|on|mtp|dfly2`, Drafting on the Models page) plans the VRAM for that choice and may word an answer slightly differently. A drafter whose room would change the cache, the context or the pictures is left out (an INFO line says so); the automatic prompt chunk is chosen beside the drafter's room. On an 8 GB card `--mtp` no longer stops the start. The first start on a PC takes about one to two minutes longer for it, once - the setup and the server say so before it starts, with roughly how long, and then the time left at the PC's own pace.
+- **Hy4-Flash: a first start measures the PC before it is ready:** whether the CPU lane's 4-bit expert copies pay and the prompt route's rates were measured while the first answers read their prompts (2.5-3x slower then); a first start now measures them on Maya's own docs before it says ready (about half a minute to a minute and a half more, once - the setup and the log say "measuring this PC once"), so the first prompt is read at full speed, with the same choices and answers as the starts after.
+- **Hy4-Flash: a long context's cache on an SSD (`--kv-spill auto`):** where the RAM does not hold a streamed context's rows, the newest positions stay in RAM and the others go to a file on a drive (`--kv-spill-dir`, by default the model's folder; deleted when the engine stops); a drive slower than about 10 MB/s in small reads is not used. `HY4_KV_MORE=1` (opt-in) also streams where the cache fits but the freed VRAM gives every layer more experts.
+- **Hy4-Flash: the GPU fetch, opt-in (`--gpu-fetch` / `HY4_FETCH`, off by default):** the routed experts VRAM does not hold are copied into pinned RAM and the GPU fetches the ones a token needs itself; `auto` times the GPU, the CPU lane and a mix once at the first start and keeps the fastest.
+- **Windows with several NVIDIA cards:** the VRAM Windows keeps for itself is measured for each card in one start of all of them (v1.1.70 measured one card), and `--room-report` compares the cards together with what the setup claims.
+- **AMD: one build for every installed model's GPUs:** the HIP build compiles for the AMD GPUs every installed model uses, as the CUDA build does.
+- **`--rebuild` compiles every engine (#1066):** it compiled only the first model's engine; it now compiles every engine the PC uses (the ones the configs point to and any built before) and lists them.
+- **Setup again keeps the config (#1066):** running the setup again took the default answers for an existing config (all GPUs, the refusal direction loaded); it now keeps the config's GPUs as the default answer, leaves the refusal direction out if the config did not have it (`--ablation on|off` picks), keeps a copy of each config it changes (`<config>.json.bak-<date>`) and lists the changes.
+- **Setup again keeps every server setting (#1089):** running the setup again kept `host`, `api_key`, `cors_origins` and `mcp_servers` but dropped `model_management`, `idle_unload_s`, `loop_guard`, `fit_max_tokens` and a port of your own; every model's setup now keeps them, and a `--port` / `--host` / `--api-key` given to the setup wins.
+- **An API-only server (opt-in, #1089):** `"web_ui": false` in the config (or `MAYA_WEB_UI=0`) serves the API alone - `/`, `/web/*` and `/fonts/*` answer 404, the API, the model API and `/health` answer as before, and no browser opens at the start. Off by default.
+- **AMD: a read-only model folder's GEMM timings (#1090):** where the model's folder does not open for writing, the hipBLASLt picks measured at a start were timed again at every start without a word; the start now says so once, and `HY4_LT_STORE=<file>` (Hy4-Flash; `DS4_LT_STORE` DeepSeek, `MAYA_MM3_LT_STORE` MiniMax) keeps them in another place, so the next starts reuse them. The answers are the same.
+- **Fix: Hy4-Flash: wrong answers after an agent client rewound to different depths (#1091):** a client that rewinds a conversation (drops its last turns and sends it again) could, after an earlier rewind, resume deeper than the sliding-window caches still held and read rows a longer read had written over - the answer then turned to garbage. The engine now remembers what each rewind left behind and reads the prompt again where those rows are gone (the drafts' catch-up skips them too).
+- **Fix: GLM-5.3 (and GLM-5.3-Flash) with drafting stalled (#860):** when an expert had just moved from VRAM to RAM, drafting could wait for its copy and stall, then stop with an error (a regression since v1.1.53); the expert is now read where it still is, in its VRAM slot (the same data and answers), and on Windows those copies are sent at once. `MAYA_GLM_DRAIN_WAIT=1` / `MAYA_GLM_WIN_SUBMIT=0` turn each part off.
+- **Fix: DeepSeek hung on two AMD GPUs (#1086, #1027):** with the expert cache on, the update of the expert tables between windows waited for the whole stream of the second GPU, and on two AMD GPUs that wait never returned. It now waits only for the last reader of the table input it overwrites (`--no-expert-cache` is no longer needed). One GPU runs as before.
+- **Fix: DeepSeek after a refused unbuffered read caused by the destination memory:** a read the system refused with EFAULT (memory that unbuffered reads cannot use, not the file's doing) switched that file to the page cache for good (v1.1.70); the RAM store now keeps reading the file unbuffered and logs the refusal once.
+- **DeepSeek: the CPU lane's copies on their NUMA node (#1083):** on Linux PCs with two NUMA nodes or more, where a node is short of free memory but full of another model's file cache, the copies of the experts the CPU computes stay on their node, on huge pages (`MAYA_DS4_COPY_ROOM=0` turns it off). Also opt-in: `DS4_SPLIT n@g` puts the trunk's last layers back on a GPU group that ran earlier ones, and with `DS4_DSPARK_SAMPLE=1` a round with a prompt-lookup proposal keeps the drafter's best token.
+- **Credits:** the CPU lane's busy-PC fix (#1082) was contributed by @lastbl0c; the DeepSeek NUMA copies, `DS4_SPLIT n@g` and the lookup with `DS4_DSPARK_SAMPLE` (#1083) by @needmorevram; the read-only GEMM timings' message (#1090) by @Antero128; the fix for Hy4-Flash's answers after rewinds (#1092) by @lij768423-svg; the rest by @mw00 (peasantsmith).
+
+## v1.1.70 - 2026-11-20
+
+Hy4-Flash decodes faster where the CPU computes experts (small cards, one GPU with a big model, and tensor parallel
+with the CPU lane on three or more GPUs), runs on NVIDIA Blackwell cards built with CUDA 12.9 or 13.0, and setups on
+Windows count the VRAM the engine really gets; DeepSeek keeps restore points for prompts with pictures, stops dropped
+requests at once under `--parallel`, no longer hangs right after the load on two NVIDIA GPUs, and its EXL3 kernels are
+faster on AMD; Maya builds on Rocky Linux / RHEL 9; and fixes from the community and for the Monitor's GPU readings
+and the request statistics.
+
+- **Hy4-Flash: faster decoding where the CPU computes experts:** the CPU threads that compute the experts outside VRAM have new row kernels for every expert format Maya's sizes use (IQ2_XXS and IQ2_S for Maya-XS, IQ3_XXS for Maya-S and -M, IQ4_XS for Maya-L, and the 4-bit copies), in AVX2, AVX-VNNI and AVX-512 forms. At the start each form is checked against the reference results on that CPU and the fastest is kept, so the answers are exactly the same as before. A layer's shared expert is also computed on the GPU while the CPU works on its experts, and the attention heads' small products run in one launch on NVIDIA where that is faster. Decode against v1.1.69 on our test PCs: an RTX 3050 8 GB card with Maya-XS about +20-27% (every expert on the CPU), one Tesla V100 with Maya-M about +8%, two Tesla V100s with Maya-M about +10-14%, and a Tesla V100 beside the Gorgon Halo PC with every expert on the CPU about +10% (Maya-XS, -S) and +7% (Maya-M).
+- **Hy4-Flash: tensor parallel with the CPU lane (#1068):** where a group of three or more GPUs cannot hold every routed expert, `--tp auto` now runs tensor parallel anyway when the group holds half of the experts or more: each GPU keeps as many experts as its VRAM takes and the CPU computes the others. Its copies to the GPUs use the CPU's cores shared out over the GPUs. On our test PC with three Tesla V100s (Maya-M, a 16K-token prompt, a 1M context): decode about +12% and prompt reading up to +26% against v1.1.69. Two GPUs keep the layer split by default, which reads prompts faster there; `HY4_TP_LANE=1` turns tensor parallel with the CPU lane on for them (decode a few percent faster than the layer split), `HY4_TP_LANE=0` keeps the layer split for every group, and `--tp N` takes it wherever the GPUs' own parts fit.
+- **Hy4-Flash: tensor parallel on 4 or 5 GPUs (#1062):** where a slice of every expert on each GPU would leave part of each slice empty (4 or 5 GPUs), each routed expert stays whole on one GPU, so such groups need less VRAM and run faster, and the memory plan now counts the slices' empty part, so these groups load at the default chunk size. `HY4_TP_EXPERTS=slices` keeps slices.
+- **Hy4-Flash: `--tp auto` tries one GPU fewer (#1078):** where the largest group of GPUs cannot hold the model, `--tp auto` now tries tensor parallel on one GPU fewer (and so on down to two) before the layer split; the GPU left out holds the head, the drafts and a share of the experts. On a contributor's PC with three 24 GB cards (Maya-S with MTP) decode went from 91 to 166 tokens/s. `HY4_TP_DOWN=0` keeps the old choice; `--tp N` is unchanged.
+- **Fix: Hy4-Flash on NVIDIA Blackwell cards built with CUDA 12.9 or 13.0 (#1073):** the compiler of CUDA 12.9 and 13.0 built one of the hyper-connection kernels for Blackwell (sm_120) with a 32-bit address, so the engine stopped at its warm-up with "a GEMV the kernels do not take". The kernel now gives each stream its own thread, the same products in the same order (the same results on every other GPU), and compiles correctly for sm_120. After a GPU fault the engine's error now names the first launch that failed instead of a later message, and it stops printing launch failures after 8 (#1063, #1066).
+- **Fix: DeepSeek hung right after the load on two NVIDIA GPUs (#1006):** right after the load the engine warms up the prompt path's matrix products on background threads, and those first calls load the library's kernels into the GPUs. A short request sent at that moment (`--bench`, `--calibrate` and `--speed-calibration` send one at once) could run kernels on both cards that waited for each other behind that loading. Every request now waits for the warm-up first (well under a second, once per start). The answers are the same.
+- **Fix: DeepSeek after a failed peer all-reduce (#1059):** a request whose all-reduce between two GPUs failed left the engine refusing every later request. The engine now ends after that request's reply and the server starts a fresh one; the normal path is unchanged.
+- **DeepSeek EXL3 on AMD: faster kernels (#968, #1000, #1008):** the EXL3 kernels' byte sums, expert reads and lane exchanges on AMD (HIP) take fewer instructions, with the same bits. On a Radeon 8065S: the decode window's kernels 10-22% faster, the decode GEMV 10-20% faster, and DeepSeek EXL3 2.25 (one GPU, a 2.5K-token prompt) prompt reading about +11% and decode about +3%, the tokens the same as v1.1.69. NVIDIA is unchanged.
+- **DeepSeek: `MAYA_DS4_HC_FUSE` on EXL3 packs (#1001):** the opt-in fused hyper-connection step now also runs on EXL3 packs; its start-up check compares its outputs byte for byte and refuses the start on a difference. Off by default.
+- **DeepSeek: faster starts where the page cache is full (#1042):** the RAM copy of the experts no longer asks Linux for transparent huge pages by default (with a full page cache the kernel spent minutes compacting memory for them: on the contributor's PC the start went from 296 to 105 seconds). `MAYA_DS4_ARENA_THP=1` asks for them as before. The same bytes are copied.
+- **DeepSeek: `DS4_FLOW_COPY_DMA` across CPU sockets (#958):** the opt-in copy path now also covers RAM copies split across the CPU sockets of a two-socket PC.
+- **DeepSeek: the vision tower's streams at the first picture on AMD (#1070):** on AMD the vision tower's handle and streams are now made when the first picture arrives instead of at the load, so the engine's own streams get the GPU's hardware queues first (on the contributor's three RX 7900 XT cards, tensor parallel 3, prompts read about 25% slower with the vision tower loaded before). NVIDIA keeps them at the load.
+- **DeepSeek: a file whose unbuffered reads are refused is named once (#1076):** on Linux the experts read from the SSD past the page cache go through `O_DIRECT`; where the system refused such a read, Maya read the same bytes through the page cache, silently, and tried again on every read. It now logs the first refusal once, with the file and the error, and reads that file through the page cache from then on. The docs also note that a larger read-ahead on the SSD's block device can help PCs whose RAM does not hold the experts.
+- **DeepSeek serve: `cold=1` for benchmarks (#1012):** a request line's `cold=1` reads its prompt from the first token, keeping nothing from earlier requests; without it nothing changes.
+- **Build on Rocky Linux / RHEL 9 (#1080):** binutils 2.35 does not know the AVX-VNNI instructions, so `maya-ds4`, `maya-mm3` and the new CPU rows did not build there with GCC 11 or newer. CMake now checks whether the assembler takes them and otherwise builds those CPU kernels without their AVX-VNNI form (the AVX2 form runs in its place, the same results). Other toolchains build as before.
+- **Setup on Windows: Visual Studio 2026 Insiders / Preview (#1067):** the setup and the Windows AMD build script now also find the Insiders and Preview Build Tools; with CUDA older than 13.2 the setup still takes only Visual Studio 2019 or 2022.
+- **Setup: faster drafting on small cards, opt-in (`--fast-drafting on`):** where the small DFly2 drafter does not fit beside the cache at the chosen context, but fits beside the cache in 8-bit rows, the setup asks "Faster drafting?" (the default answer keeps the cache as it is). Decode on an RTX 3050 8 GB card at 8K: about +8% to +28%. With the 8-bit cache the wording can differ slightly from the default; the Models page has the KV cache as a setting (Auto / 8-bit).
+- **Setup on Windows: the VRAM the engine really gets:** on Windows the setup counted more free VRAM than Hy4-Flash's engine gets (Windows keeps part of each card), so on an 8 GB card it chose the DFly2 drafter at 8K and the engine then left it out. The setup now reads each NVIDIA card's free VRAM the way the engine does, and at the first start the engine measures the part Windows' CUDA keeps for itself on that card; Maya remembers it per PC, card and driver (the setup then says "measured" instead of "estimated"). Linux and AMD are unchanged.
+- **Hy4-Flash: the 4-bit expert copies decided once the CPU is warm, and remembered:** whether the CPU's 4-bit copies of the busiest experts are faster on a PC was timed at the start, sometimes while the experts were still coming from the disk, so one start kept them and the next dropped them (and one start built 16.8 GB of copies before deciding). The engine now times them during the first answers, once the experts are warm, and remembers the result for that PC, model and kernels. Where the copies are not faster it builds none (no RAM, no CPU time). The setup no longer loads the model for this check; `--speed-calibration` measures again. The answers are the same either way.
+- **Fix: the Monitor's GPU readings kept restarting:** one GPU reading that failed (for example a power reading a driver did not give) ended the whole NVML reader, over and over ("NVML reader stopped ... Broken pipe"). A reading that fails is now left out and the others go on; the error is written once to the log. `--report` has a new "GPU readings" section, and it shows Hy4-Flash's picture state correctly (it said "images off").
+- **DeepSeek: prompts with pictures keep their restore points (#1007):** a client that sends only its newest picture (the one before dropped from the conversation) had the whole conversation read again for every new picture: prompts with pictures got no restore points, so the engine went back to the shared start or to the beginning. They now get them like text prompts. In our test (a 24.7K-token agent conversation, newest picture only), a new picture read 284 tokens instead of 24,743.
+- **Fix: DeepSeek with `--parallel`, a request sent again after its client gave up (#1057):** the stop for the dropped request went out only with the engine's next line for it, or after 10 seconds, and the request sent again was placed in another conversation and read from the shared start. The stop now goes out as soon as the client goes away, and the engine ends the stopped requests before it places a new one, so the request sent again finds its own conversation.
+- **Fix: an engine that aborts is no longer blamed on RAM:** when an engine stopped mid-request with an abort (a check inside the engine or a library it uses that failed), Maya's note said it had probably run out of RAM. It now says the engine aborted and quotes the failed check's line from the engine's log (or points to the lines above it); the out-of-memory note stays for the case it fits.
+- **Fix: request statistics after a tool call or a resumed answer (#1058):** where the server runs the engine again within one request (after a blocked tool call, a keep or a thinking resume), the request's row and the /metrics totals counted only the last engine call (decode speeds far too high, a negative prompt-token total). They now count every call. Statistics only; the answers are unchanged.
+- **Fix: `HY4_EG_POPULATE` on Windows (#1069):** the setting that maps the Engram table's pages in the background did nothing on Windows. It now works there too (off by default as before).
+- **Dashboard:** Hy4-Flash shows Tencent Hunyuan's mark, like the other models' makers.
+- **Credits:** the fix for Hy4-Flash on Blackwell cards (#1073) was contributed by @wegvon; tensor parallel with the CPU lane (#1068) and whole experts on 4 or 5 GPU tensor-parallel groups (#1062) by @alesha-pro; community fixes: #1067 by @cobra91, #1059 by @LostVector, #968, #1000, #1001, #1008 and #1012 by @pepuscz, #958 by @PrimusInterParis, #1070 by @paltian, #1042 by @Licenser, #1078 by @Antero128, #1080 by @OscarSheng; the rest by @mw00 (peasantsmith).
+
+## v1.1.69 - 2026-11-20
+
+Hy4-Flash reads pictures without VRAM of their own (whole pictures on 8 GB cards too), reads long prompts faster, reaches
+longer contexts with KV streaming and drafts with a small DFly2 drafter on cards too small for the MTP block; the setup
+offers Hy4-Flash on AMD under Windows as experimental; and a fix for GLM on Windows with a Radeon card that did not start.
+
+- **Hy4-Flash: pictures take no VRAM of their own:** in v1.1.68 the engine kept up to 0.8 GB of VRAM free on the main GPU for a picture, and 8 GB cards read big pictures scaled down. A picture is now read in the engine's prompt buffers, which are idle while it is read, so no VRAM is kept for pictures: that room holds experts instead (on our one-V100 test PC, 53% of the routed experts in VRAM instead of 50%, as with pictures off), and 8 GB cards read pictures at full size (a 2048 x 2048 picture whole). On a PC where the experts do not all fit in VRAM, other experts now sit in VRAM, so answers can differ slightly from v1.1.68's with pictures on; they are the answers v1.1.68 gave with pictures off. `HY4_VISION_LEND=0` keeps the room free as before.
+- **Hy4-Flash: long prompts read faster:** past 8,192 tokens the indexer's scores run on the tensor cores, and with tensor parallel each card picks the positions for its share of the prompt and the cards swap their picks. Prompt reading (prefill) against v1.1.68 on our test PC with three Tesla V100s (Maya-XS, tensor parallel): about +8% at 16K tokens, +28% at 64K and +56% at 128K; with one V100 and the CPU computing the other experts: about +7% to +14% from 16K tokens. Prompts up to 8,192 tokens are read exactly as before. Past that the scores are rounded to 16 bits, so a long prompt's answer can differ slightly in wording (in our checks the top token matched as often as between two prompt chunk sizes). NVIDIA only; AMD reads prompts as before. `HY4_IX_GEMM=0 HY4_SPARSE=0` reads them as in v1.1.68.
+- **Hy4-Flash on AMD under Windows (experimental):** the setup no longer stops on a Windows PC with an AMD GPU (Strix Halo / Gorgon Halo, or a Radeon card): it builds Hy4-Flash's engine for AMD there as it does on Linux and says once that this is experimental - we have not run it on Windows ourselves. Tensor parallel is off there unless `--tp` asks for it, and on a Halo the engine counts only the memory Windows gives the GPU. If it misbehaves, please open an issue with the engine's log; [docs/AMD_MAYA.md](docs/AMD_MAYA.md#hy4-flash-under-windows-experimental) says how to fall back.
+- **Hy4-Flash: longer contexts with KV streaming:** where the cache of a long context does not fit in VRAM, the engine can keep only the newest positions of the indexed layers' cache in VRAM and every position in RAM, and read the few positions each token looks at from RAM. `--kv-streaming on|off|auto` (off by default; `auto` streams only where the context does not fit any other way and the RAM holds the rows). The setup and the Models page now offer the contexts that fit this way and show the RAM they take (for example an 8 GB card reaches 256K instead of 32K). The answers are the same as with the whole cache in VRAM; it costs a few percent of speed where it streams (about 3-5% on prompts and decode at 128K on our one-V100 test PC), and nothing where it does not.
+- **Hy4-Flash: DFly2 drafting:** besides Tencent's MTP block, Maya's sizes can draft with a small DFly2 drafter (one file a size, under 1 GB of VRAM where the MTP block takes about 4 GB), so cards too small for the block get drafting too. Where both fit, a short speed check at the first start keeps the faster of the two on that PC (`--speed-calibration` measures again); until then Maya-XS drafts with DFly2 and Maya-S, -M and -L with the MTP block. `--drafting on|off|mtp|dfly2|measure` picks by hand. As with the block, the model checks every drafted token, so Maya only writes tokens the model itself would pick. The drafter is loaded only where its room changes nothing else in the start (cache rows, picture size, prompt span, KV streaming); elsewhere the engine says so and decodes without drafts, so drafting on and off give the same answers. Decode against no drafting on our test PCs: an RTX 3050 8 GB card at a 4K context about +29% on code and +3% on chat (at 8K the drafter does not fit beside the F16 cache, and the setup says so and names the context that fits); a Radeon (Gorgon Halo) with Maya-XS about +40-85%; one Tesla V100 with the CPU computing the other experts about +38-41% on code and +6-13% on chat. DFly2 runs on one GPU (several GPUs keep the MTP block), and is off where the cache is streamed.
+- **Hy4-Flash on AMD: prompts read about 2-2.5x faster, drafting about 30% faster:** on AMD the prompt's large matrix products now run through hipBLASLt with the fastest kernel measured for each shape on the PC (as DeepSeek and MiniMax already do), and the attention, the window products and the conversions got faster kernels. On our Gorgon Halo (Radeon 8065S) with Maya-XS against v1.1.68: prompt reading about 2-2.5x faster from 2K to 16K tokens, decode about +10% without drafting and +27-31% with it. The new matrix products sum in another order, so wording can differ slightly from v1.1.68 (as much as a different prompt chunk does; same quality in our checks); `HY4_LT=0` uses hipBLAS as before.
+- **Fix: Hy4-Flash on AMD, drafting could change an answer's wording:** on AMD, the kernels that check drafted tokens rounded one term of the K-quant experts (Maya-L's) differently from the kernels that write a token alone, so an answer with drafting could differ from the same answer without it. They round alike now: drafting on gives exactly the answer of drafting off (checked with Maya-L and Maya-XS).
+- **Hy4-Flash: faster decoding where the CPU computes experts (small cards):** the CPU threads that compute the experts outside VRAM prepare each token's inputs once instead of once per expert, and take their cores from the whole process. Decode against v1.1.68 on our test PCs, the same answers: one Tesla V100 about +8-12%, the Gorgon Halo PC with every expert on the CPU about +6-18%, an RTX 3050 8 GB card about +3-4%. In addition, for the 2-bit (IQ2_XXS) experts, the CPU can keep 4-bit copies of the busiest ones, which give exactly the same results and are faster on some CPUs: Maya measures this once per PC at the first start (`--speed-calibration` measures again) and keeps the copies only where answers come faster (our RTX 3050 PC: kept, about +7-12% more; our V100 PC: not kept). `HY4_Q4X=1` / `0` keeps them on or off by hand.
+- **Hy4-Flash: faster decoding with drafts on tensor parallel, and on AMD (#1056):** where the main GPU is not one of the tensor-parallel GPUs, the output head and the drafts' head are split over the GPUs; a step can add a fourth draft while the drafts keep being right (`--draft-more`, `--draft-sure`, `--draft-streak`); the MTP block's passes skip the rows no draft needs; the Engram lookups run beside the GPUs; on newer GPUs (NVIDIA from Ampere on, AMD on Linux) a second GPU stream runs the indexer and the cache rows beside the rest (`HY4_IX_FORK` / `HY4_ATTN_FORK`; off on Tesla V100s, where it was slower); and the attention, indexer and low-bit matrix-vector kernels got faster. The same answers (greedy: every layout we checked, byte for byte). Decode on our test PCs with Maya-XS and the MTP block, against the same build without it: three Tesla V100s in tensor parallel about +9% on code, +10% on chat and +10% without drafts; two V100s about +10-12%; a main GPU outside the group (our three V100s with `--tp 2`) about +5-9%; the Gorgon Halo (Radeon 8065S) about +10% with drafts and +9% without; one V100 with the CPU lane about +1-3%; an RTX 3050 8 GB card unchanged.
+- **Fix: Hy4-Flash's engine could end with a crash when Maya stopped it** (seen on AMD under Linux): after its answers, the engine's input thread could touch memory already freed at the stop, and the engine ended with a glibc error and a core dump instead of a clean exit. It now exits cleanly; the answers were never affected.
+- **Monitor: Hy4-Flash's experts in VRAM under tensor parallel:** with two or more GPUs in tensor parallel, "Where the experts live" said no expert was in VRAM although every expert was on the cards (a user's report): the engine counted only one placeholder copy. It now counts every card's experts. Hover notes now explain Requests served, PCIe, System RAM and Disk read. The answers are unchanged.
+- **Fix: GLM on Windows with a discrete Radeon card did not start** (#1035, #924): the start ended with "warmed expert tables did not upload". Maya looked for how much memory Windows lets it lock while the card was already nearly full, and that search left the card unusable for the rest of the start. On Windows with one discrete Radeon card, Maya now measures that limit before the expert pool is placed and sizes the RAM tier under it. Linux, NVIDIA, the APUs and PCs with several GPUs are unchanged. `MAYA_GLM_PIN_MEASURE_FIRST=0` brings back the old order. We have no such PC; a user is testing it.
+- **Setup: a Hy4-Flash size too big for the card names itself:** for example "Hy4-Flash · Maya-S needs about 8.8 GB ...", and where a smaller size fits the card the setup names it and the command to set it up (Maya-XS for an 8 GB card). The engine's own message, when the model's parts do not fit at the smallest context, no longer suggests a smaller context.
+- **Hy4-Flash: experts in VRAM that follow the answers (`HY4_HOT=1`, opt-in):** on a PC whose GPU holds only some of a layer's experts, the experts kept in VRAM follow the ones the answers use, swapped in during long answers and between requests, and the start places last time's most-used ones first. Off by default; with it off nothing changes. On, other experts sit in VRAM, so wording can differ slightly (same quality in our checks). Decode on our one-V100 test PC: about +22% with 16 GB of VRAM for the model, +7% with 12 GB, nothing on an 8 GB card (no experts there to swap).
+- **Community fixes:**
+  - Windows + AMD, GLM: the expert prefetch's copies (`MAYA_GLM_PF_CE`) are submitted at once, so the prefetch no longer stalls decoding (#1015).
+  - AMD, EXL3: the matrix-vector kernel loads the next chunk's input before its weights - the same loads and the same results (#1013).
+  - DeepSeek on two AMD RDNA3 cards: the buffers the cards sum their parts through are read uncached, so each card sees the other's writes (#1053).
+  - The tokenizer says plainly when its token table is damaged, instead of a bare KeyError (#1014).
+  - DeepSeek: a GGUF expert-cache move that fails is discarded instead of being used (#935).
+  - Windows: the build log's text is no longer garbled, and MSVC's C4819 warnings are off (#894).
+  - Docs: `MAYA_GLM_DSA_FFN_GRAPH` documented, and the KDA graph rows match the code (#1041).
+  - AMD, GLM: switching conversations copies through one pinned buffer kept for the engine's life, so a switch no longer stops the answer (#1037).
+  - AMD, GLM: the FP16 weight scratch is sized for `MAYA_GLM_PREFILL_BLAS` when that setting is on (#1047).
+- **For developers:** when a GLM drafting step stalls, its log line now says what the stalled step waits for: a look-ahead read or a demoted expert's copy (#860). It only reports.
+- **Docs:** the README (all four languages), docs/MEMORY.md, docs/MODELS.md and docs/SETTINGS.md say pictures work on every card that runs Hy4-Flash; docs/AMD_MAYA.md and docs/WINDOWS.md have the new Windows + AMD section.
+- **Credits:** the faster Hy4-Flash decoding with MTP drafts on tensor parallel (#1056: the output and draft heads split over the GPUs, a fourth draft when the drafts are sure, leaner MTP passes, Engram lookups beside the GPUs, a second GPU stream on newer GPUs, faster attention, indexer and GEMV kernels) was contributed by @needmorevram. Faster long-prompt reading in Hy4-Flash (the indexer's scores on the tensor cores and the indexer's picks split over the cards) and the experts that follow the answers (`HY4_HOT`) build on ideas from @alesha-pro's Hy4-Flash engine work (the latter on an adaptive expert cache). Thank you both. The community fixes above are by @Mqrius, @pepuscz, @paltian, @TheArchitectit, @NektoDron, @Cayahuanca, @Andrey0710, @EncryptionLTD and @zehm. The rest of this release (the picture, prompt, drafting, KV streaming, AMD and Windows work, the GLM fix and the dashboard) is by @mw00 (peasantsmith).
+
+## v1.1.68 - 2026-11-19
+
+A new model: Hy4-Flash, Tencent's 220 B model, on an engine of its own, with Maya's own quants in four sizes for PCs from about 56 to 128 GB of RAM + VRAM and cards from 8 GB.
+
+- **New model: Hy4-Flash:** Tencent's [Hy4-flash](https://huggingface.co/tencent/Hy4-flash) (220 B parameters; the Tencent Hy License) runs on a new engine, `maya-hy4`. Set it up with `./maya.sh --setup --model hy4-flash-maya-xs` (Windows: `START-MAYA.bat`), or pick "Hy4-Flash" in the setup's model list.
+- **Maya's own quants of it:** four sizes are [available now](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF): **Maya-XS** (a model file of 44.8 GB, the routed experts in 2 bits; for PCs with about 56-64 GB of RAM + VRAM), **Maya-S** (53.0 GB, 2 bits on layers 1-23 and 3 bits on layers 24-41; 68-80 GB), **Maya-M** (68.4 GB, 3 bits; 80-96 GB) and **Maya-L** (89.5 GB, 4 bits; 104-128 GB). The setup lists them and recommends one by the PC's memory (`--model hy4-flash-maya-s`, `hy4-flash-maya-m`, `hy4-flash-maya-l` name one). Every size shares one n-gram table (63.4 GB, Tencent's own values): it is downloaded once, stays on the SSD and is read from there while the model answers, so it does not need to fit in memory. About 110 GB of disk in all for Maya-XS (116 GB for Maya-S, 132 GB for Maya-M, 153 GB for Maya-L); keep it on an SSD / NVMe, not a hard disk.
+- **Setup and model picker:** the setup checks the PC and picks the layout and the context that fit the card by itself (4K to the model's 1M, each offered where it fits the VRAM). For a card of 8 GB it picks a layout of Maya-XS made for small cards (slightly lower quality), with contexts up to 32K. A card with less than about 7 GB of free VRAM cannot run the model, and the setup says so. It downloads the files from Maya's repo, builds the engine's index of them and writes the config. `--model-dir <folder>` uses files you already have.
+- **Drafting on Maya's sizes:** Maya-XS, Maya-S, Maya-M and Maya-L draft with Tencent's MTP block, the block Tencent's own GGUF files carry: it guesses the next tokens and the model checks every one, so Maya only writes tokens the model itself would pick. The block is one extra file for every size (7.5 GB, in Maya's repo, downloaded once by the setup). It takes about 4 GB of VRAM, so the setup turns drafting on where that fits beside the model (cards from about 16 GB) and leaves it off on smaller cards; `--drafting off`, or Drafting on the Models page, turns it off. On our test PC (one Tesla V100, the other experts computed on the CPU), decode with drafting on against off was about 20-40% faster on code, thinking answers and tool calls and about 7-20% faster on plain chat, with Maya-XS and Maya-L; a long prompt is read up to about 20% slower with it, because the block reads the prompt too.
+- **Prompt reading sized to the cards:** the engine reads a prompt in chunks and picks the chunk at every start: the largest of 4096, 2048 and 1024 tokens that the VRAM holds beside the model, its cache and the pictures' room (pictures and the context always go first; a larger chunk never costs tensor parallel). Larger chunks read long prompts faster. Its start line says which; `--chunk N` (Prompt chunk on the Models page) sets one by hand, and a card of 8 GB keeps its own small chunk. See [docs/SETTINGS.md](docs/SETTINGS.md).
+- **Long prompts on NVIDIA:** on prompts beyond 8,192 tokens, twelve of the model's layers keep their attention on the tensor cores up to 16,384 or 24,576 tokens where that is the faster way. The engine picks the span at every start by what the VRAM holds beside everything else (0.1-0.3 GB a card; it never costs a start, the layout, the context, the pictures or an expert its place in VRAM). It applies where NVIDIA GPUs hold the whole model; a single card that shares the experts with the CPU, and AMD, keep 8,192 unless `HY4_DENSE_MAX` names a span. The model looks at the same positions either way.
+- **Tencent's own Q4_K_M, with drafting:** the same setup also offers Tencent's own Q4_K_M (AngelSlim's GGUF) after Maya's sizes, or directly with `--model hy4-flash-q4_k_m`: it carries the model's MTP block, so it drafts (`--drafting off` turns that off). It needs about 170 GB of RAM + VRAM and was run on Linux with NVIDIA RTX 30 / A100 and newer cards.
+- **The model's own defaults:** Tencent's sampling (temperature 0.9, top-p 1.0), the release's own chat template, and its two thinking levels: High (the default) and Off; any other level asked for runs at High. Tool calls work, and the loop guard is on as for every model.
+- **Pictures, and a 256K context for the Q4_K_M:** Hy4-Flash reads pictures with its own vision tower, run in the engine a picture at a time. The setup downloads the vision file with the model (Maya's sizes: Maya's own, 0.8 GB; `--no-vision` skips it), and Images on the Models page turns pictures on or off. The tower's weights stay in the file; a picture takes up to 0.8 GB of VRAM while it is read, kept free on the main GPU - a card with less room beside the model (8 GB cards) reads smaller pictures: big ones are scaled down to what fits. Tencent's own Q4_K_M is offered up to a 256K context (its cache in 8-bit rows where tensor parallel needs them to hold it).
+- **Dashboard:** Hy4-Flash has its entry on the Models page (load, unload, delete; context, GPUs, tensor parallel, prompt chunk, CPU threads, VRAM kept free), the chat offers its thinking levels High and Off, and the Monitor shows the experts on the GPU against those computed on the CPU and the n-gram table's read time.
+- **Engine work for our files and small cards:** the engine reads the token embeddings and matrices in the types Maya's files use, keeps the n-gram table on the disk instead of mapping it into memory in the background (`HY4_EG_POPULATE=1` restores that), and the pack ignores the model's other files. The CPU threads that compute the experts outside VRAM stay busy through an answer instead of sleeping between layers: decoding is faster, and the CPU runs hotter while the model answers (`HY4_LANE_WAITS=0` turns that off; docs/SETTINGS.md).
+- **Hy4-Flash on AMD (Linux), Strix Halo and Gorgon Halo first:** the engine builds for AMD GPUs too (`./maya.sh --setup --backend hip --model hy4-flash-maya-xs`). On a Strix Halo / Gorgon Halo the whole model sits in the GPU's memory where the PC's memory holds it (64 GB: Maya-XS, 96 GB: Maya-M, 128 GB: Maya-L), with pictures, tool calls and both thinking levels; the setup says what fits. Run on a Gorgon Halo with the Radeon alone. With an AMD GPU on Windows it has not been tested yet.
+- **Known limits:** NVIDIA on Linux and Windows, AMD on Linux (not AMD on Windows yet, not Mac); pictures need about 0.8 GB of VRAM beside the model for the largest ones, so 8 GB cards read them scaled down; one request at a time (no `--parallel`): concurrency is coming soon.
+- **Docs:** Hy4-Flash in the README (all four languages), docs/MODELS.md, docs/SETUP.md, docs/MEMORY.md and docs/SETTINGS.md.
+- **Credits:** the base NVIDIA engine for Hy4-Flash (`maya-hy4`) and vision support were contributed by @needmorevram (#1040, #1051). The AMD device code is from @Cass67. The Maya quants, the setup and model picker, drafting for Maya's sizes, small-card and Windows support, AMD and Halo support, the prompt-reading work and the dashboard integration are by @mw00 (peasantsmith).
+
+## v1.1.67 - 2026-11-18
+
+A correctness fix for GLM on PCs where the experts do not all fit in VRAM, GLM now starts on a small graphics card instead of refusing, a fix for fresh installs on Windows, a little more GLM speed on the AMD + NVIDIA pair, and more exact wording about drafting.
+
+- **Fix: GLM could compute an expert with another expert's weights:** on a PC where some of GLM's experts sit in RAM, Maya moves experts between RAM and VRAM while it writes. An expert could be moved into VRAM twice at the same moment; once both copies had left again, Maya could still look for it in a place in RAM that by then held a different expert, and used that one's weights under its name. There was no error, only answers that were slightly off, and how often it happened grew with the share of the experts kept in RAM. An expert is now in VRAM only once, and a place in RAM is never reused while anything still points at it. Who is affected: GLM (GLM-5.3-Flash and GLM-5.3) on PCs where part of the experts sit in RAM; a PC whose VRAM holds every expert is not. On an affected PC answers can differ from v1.1.66, because they are now correct. Speed is unchanged.
+- **GLM decode on the AMD APU + NVIDIA GPU pair, about 4% more:** about +4% decode on top of v1.1.66 with a Tesla V100 beside the APU, measured as an A/B on the same PC (GLM-5.3-Flash Maya-S), with the same answers. Between the NVIDIA card's calls the integrated GPU had nothing to do and its clock dropped; Maya now keeps the integrated GPU busy with a tiny task while an answer is written, so its clock stays up. This costs power while an answer is written: measured about 2 W more on the APU and about 2 W more on the NVIDIA card (it waits less), about 4 W for the pair. It stops when the answer ends, and the energy per token is about 2% lower, because the answer is finished sooner. Maya times both ways during the first answers and keeps the integrated GPU busy only where that is faster on your PC. `MAYA_GLM_HELPER_WARM=0` turns it off.
+- **What drafting guarantees, said exactly:** with drafting (the MTP block or a DFlash2 drafter) the model checks every drafted token, so Maya only writes tokens the model itself would pick. The docs and the setup text said "the same answers" as without drafting, which was too strong: a drafter takes VRAM, so on a PC where the experts do not all fit, other experts sit in VRAM, and answers can differ from a run without the drafter. The docs and the setup text now say this.
+- **Fix: the setup on Windows could stop while unpacking llama.cpp:** from a folder such as `C:\Users\<name>\project-maya` with a name of six letters or more, one file's path passed Windows' limit of 260 characters during the unpack, and the setup ended with "No such file or directory". The unpack no longer depends on that limit, so a fresh install works whether or not Windows' long paths are switched on.
+- **Setup: the model menu:** GLM-5.3 (744B) has a row of its own, after GLM-5.3-Flash, and each of the two rows then lists that model's files only. The MiniMax and Qwen rows no longer say "new", and the Qwen row is the model's name alone (Qwen-3.8-Flash-Next); its files are named on the next screen as before.
+- **GLM starts on a small graphics card instead of refusing:** on a card with too little VRAM left for GLM's experts (for example GLM-5.3-Flash on an 8 GB card that also drives the desktop), Maya stopped at start with "no room for the expert pool". It now starts anyway: the experts stay in RAM and are computed on the CPU, or sent to the card just for the token that needs them. The answers are the model's as before; writing and reading prompts are much slower than on a card that holds the experts, drafting is off there, and the start's log says so. One GPU only; PCs that started before start and run exactly as before.
+- **Setup: said before the download when GLM-5.3-Flash will be slow on your card:** on a PC with one NVIDIA card, the setup now works out whether the card can hold the quant you pick: the weights the card always holds, the context, the engine's working memory and the smallest expert pool, against the card's VRAM less what the desktop and other programs use on it now. Where the experts do not fit (an 8 GB card that also drives the desktop), the model menu marks the row "runs slowly on this PC's 8 GB card (experts on the CPU)", the setup says so before the download and names the quants that do fit, and it goes on. Where the card is too small even for the weights it always holds, the row says "does not fit" and the setup stops before any download (`--force-fit` sets it up anyway). Two GPUs or more, AMD and Mac are not judged, as before.
+- **For developers:** `MAYA_GLM_TIER_VERIFY=1` (off by default, a diagnostic) checks GLM's expert tables after every token and reports an entry that points at the wrong place. It only reports.
+
+## v1.1.66 - 2026-11-17
+
+GLM decodes about 19% faster on an AMD APU + NVIDIA GPU pair with the same answers, two DeepSeek sizes can be installed side by side, DeepSeek's drafter experts are placed by how much they are used, and the idle sleeps are settings.
+
+- **Faster GLM decode on the AMD APU + NVIDIA GPU pair:** about +19% decode with a Tesla V100 beside the APU, measured as an A/B on the same PC (GLM-5.3-Flash Maya-S). The NVIDIA card reads each weight once per layer instead of twice while it checks drafted tokens, and the pair exchanges a whole layer of that check in one call instead of one call per token. Maya times both ways on your PC during the first answers and keeps the faster one, and it only makes that choice where both ways give the same answers (every expert in VRAM or on the helper GPU); everywhere else it keeps the order used so far. Every answer is bit for bit the same as before.
+- **Fix: two DeepSeek sizes side by side:** setting up a second DeepSeek size (for example Maya-S beside Maya-XS) replaced the first one's config, so the Models page showed only one of them and listed the other's files under "Files no model uses". Each size now gets its own config and both stay on the Models page. If you already hit this: after updating, click Download once on the missing size - Maya finds its files complete, downloads nothing again and only writes its config.
+- **DeepSeek: the drafter's experts count in the expert profile (#501, @noonghunna):** experts used by DeepSeek's drafter were never counted, so they were placed wherever room was left, and VRAM could stay unused on a second GPU. They are now counted like all the others. The profile fills in as you use the model: once a start uses the new profile, which experts sit in VRAM can change, and with that DeepSeek's answers can differ slightly from v1.1.65.
+- **Idle CPU use: the idle sleeps are settings (#951, @vbooka1):** how long an idle engine sleeps between looks for work can now be set at run time: `MAYA_GLM_SERVICE_NAP_US` and `MAYA_GLM_SERVICE_SLEEP_MS` for GLM, `MAYA_DS4_SERVICE_NAP_US` and `MAYA_DS4_SERVICE_SLEEP_MS` for DeepSeek. Longer sleeps lower the CPU use of a waiting server; the first token after a pause can wait up to one sleep. The defaults are the lengths used so far, so nothing changes unless you set one (docs/SETTINGS.md).
+- **Finding a GLM prompt fault on many GPUs (#1004, @GravelRashNZ):** when a GPU fault stops GLM while it reads a prompt, the error now names the GPU and the layer. `MAYA_GLM_PREFILL_CHECK=1` (off by default, a diagnostic that slows prompts down) also names the step that failed. It only reports.
+- **Community fixes:**
+  - Web chat: Enter that confirms a Japanese or Chinese input conversion in Safari no longer sends the message (#927, @takahiro-blab).
+  - Setup: the vision files of a DeepSeek GGUF placed directly in the models folder stay inside that folder (#973, fixes #972, @mercant1982).
+  - Setup: AMD cards count in the model recommendation, and a card reporting 19.98 GB is treated as a 20 GB card (#923, @Mqrius).
+  - DeepSeek: stopping an answer during a shared start no longer disturbs the next request (#906, @markrussi).
+  - Server: `MAYA_PAR_MAX` caps a config's `--parallel` before the engine starts, opt-in (#880, @pietroMastro92).
+  - DeepSeek EXL3: `tools/ds4/reorder.py` reorders third-party shards into the order Maya reads fastest (#929, @gopinath87607).
+  - Docs: uneven GGUF splitting over PCIe can make prompt reading much slower (#940, @mercant1982).
+  - Tests: one test no longer leaves a global setting changed (#982, @mercant1982).
+- **README:** new speed rows from community reports (#938 @oscarlius, #978 @wairentiun, #997 @atollerus-tm, #999 @kai-r, #1005 @Andrey0710) and bench results for `--parallel` on three V100s (#989, @noahark), in all four languages.
+
+## v1.1.65 - 2026-11-16
+
+A stability release: fixes for start-up and loading failures on AMD and Windows, a steadier AMD + NVIDIA pairing, clearer errors when the engine fails, and a test suite where a red test always means something.
+
+- **Fix: GLM on two 16 GB AMD cards found no room for the experts (#899, @bob-u):** on Linux with AMD GPUs, the free VRAM read right after Maya's budget check could still count the checked memory as used, so the expert pool got 0 slots and the engine stopped at start. Maya now waits until the freed memory reads as free again (`MAYA_GLM_POOL_CHECK_WAIT_MS`, Linux HIP only). The automatic layer split works again; the manual split is no longer needed.
+- **Fix: DeepSeek on Windows with several NVIDIA GPUs failed with "0 MiB free" (#794, @wolfwoof88, @benjaminfphillips and @KuroNekoMaid):** pinning the RAM copy of the experts could leave every GPU without usable VRAM on Windows. Maya now reads each GPU's free VRAM before and after the pin, and undoes the pin by itself when it leaves a GPU nearly empty, so `DS4_COPY_PIN=0` is no longer needed. When the free VRAM cannot be read, the load line now says why instead of "0 MiB free".
+- **Steadier AMD + NVIDIA pairing:** the APU side now imports the shared expert memory in a way the AMD driver does not track, so Linux moving memory around no longer pauses it for seconds at a time. GLM-5.3 (744B) still starts on the APU alone unless you use `--mixed-gpus on`.
+- **The same answers on every install of the AMD + NVIDIA pairing:** how the pair splits prompt work between the CPU and the GPUs no longer depends on a few percent of difference in each build's measured CPU timing, so two installs of the same model on the same GPUs give the same answers (`MAYA_GLM_LANE_STEPS=0` restores the old behaviour). EXL3 answers on the pair can differ slightly from v1.1.64.
+- **Clearer errors when the engine fails (#827, @anbow1):** an answer the engine stops because of a GPU fault is now reported as an error, not as "length". Streamed answers keep the text already sent and end with the API's own error event; other requests get HTTP 422 with type `engine_error` (not retried automatically by the OpenAI and Anthropic SDKs), the reason, the position and the partial text. The console line now names the failed step, the position and the context size.
+- **Finding a GLM drafting stall (#860, @githug2024):** if one drafting step takes longer than 20 s, the log now prints a `glm stall:` line saying where each GPU is stuck (`MAYA_GLM_STALL_S`). It only reports.
+- **Smaller fixes:**
+  - The "use a smaller `--vram-reserve-mib`" hint now only appears when it can help, and says that setting the reserve by hand turns off its automatic shrinking.
+  - The help says which flags a start of an existing config ignores.
+  - A speed calibration you ask for by name now runs when a GPU only holds a display's memory, with a warning; it still refuses while another Maya model is loaded.
+  - AMD install docs: what to do when Ubuntu's rocWMMA package lacks headers.
+  - `strata-device` accepts GPUs from compute capability 6.0, like the rest of Maya.
+- **Tests:** every known failing or flaky test now has its cause fixed: tests that need model files skip with the reason instead of failing, slow GPU tests are 5-8 times faster, tests that clashed in parallel runs no longer do, and the Windows and `nohup` runs pass.
+
+## v1.1.64 - 2026-11-15
+
+EXL3 models now pair an AMD Strix Halo or Gorgon Halo APU with an NVIDIA GPU too, GLM-5.3-Flash EXL3 prefills up to 2.5 times faster on the pair, and DeepSeek on several GPUs decodes as fast as before v1.1.58 again.
+
+- **New: EXL3 on an AMD Halo APU + NVIDIA GPU (Linux, experimental):** GLM-5.3-Flash's EXL3 quants now run on both GPUs at once, like the GGUF quants since v1.1.62. Maya tunes itself: the first start measures the APU alone and the pair, and keeps the pair only where it is faster. `--mixed-gpus off` turns it off.
+
+  A/B on the same PC (tokens per second; A = the APU alone, B = the APU and the NVIDIA GPU together; GLM-5.3-Flash EXL3 3.05 bpw):
+
+  | | A | B | Change |
+  |---|---|---|---|
+  | Decode, question 1 | 21.3 | 24.7 | +16% |
+  | Decode, question 2 | 20.7 | 21.7 | +5% |
+  | Prefill, 512 tokens | 40 | 91 | +128% |
+  | Prefill, 1K tokens | 62 | 116 | +87% |
+  | Prefill, 2K tokens | 92 | 146 | +59% |
+  | Prefill, 8K tokens | 134 | 333 | +149% |
+
+  A short chat message now gets its first token in about 1 s instead of about 3 s on the pair.
+
+- **Steadier AMD + NVIDIA pairing:** the APU side now shares the model's memory with the NVIDIA card in 1 GB pieces. The AMD driver's pauses of the APU side (seconds to minutes when Linux moved memory) became much rarer. GLM-5.3 (744B) still stays on the APU alone unless you start it with `--mixed-gpus on`.
+- **Where the model lives on the pair:** the experts the NVIDIA card does not hold stay in ordinary system RAM, shared by both GPUs, not in the APU's BIOS VRAM carve-out. There is one copy of the model, only activations cross between the GPUs, and no large BIOS VRAM reserve is needed (now in docs/SETTINGS.md).
+- **Fix: DeepSeek decode on several GPUs (#956, @speja969 and @mgabor3141):** since v1.1.58, DeepSeek on a layer split or `--tp` could keep its PCIe expert lane on when it gained nothing, which cost about 4-5% decode on the reporters' PCs. On several GPUs the lane now turns off again unless it measures faster, as in v1.1.57; one GPU is unchanged. `DS4_STREAM_TIE=keep|off` forces either rule. The first start after the update measures again.
+- **Qwen GGUFs with mixed expert formats:** Maya now runs Qwen GGUF quants whose expert gate and up weights use different formats in a layer (for example unsloth's UD-IQ1_S of Qwen3.8-Flash-Next). Every other quant packs and answers exactly as before.
+- **MiniMax: damaged model files are caught (#672, @tanutanu56):** the setup now checks MiniMax GGUF files already in your model folder by their checksum, once, and says which file to download again if one does not match. Before, it checked their size only. If the router still meets broken numbers, the error now says where they come from instead of naming an impossible expert.
+
+## v1.1.63 - 2026-11-14
+
+Fixes for v1.1.62: the DeepSeek engine builds on Windows again, and GLM on an AMD APU paired with an NVIDIA GPU no longer restarts its engine before every request.
+
+- **Fix: DeepSeek on Windows with an NVIDIA GPU (#983, @pietroMastro92):** v1.1.62's DeepSeek engine did not compile on Windows, so the setup could not update it. The new two-GPU code used Linux-only calls; it compiles on Windows again, and nothing else changes there.
+- **Fix: GLM on an AMD APU + NVIDIA GPU (Linux):** after a context change, an engine restart or an idle unload, Maya started the engine again before every request, about a minute each. It now starts once and stays running.
+
+## v1.1.62 - 2026-11-13
+
+AMD Strix Halo and Gorgon Halo APUs (Ryzen AI Max) can now be paired with an NVIDIA GPU: Maya runs one model on both at once, with GLM-5.3-Flash prefilling up to 3 times faster and DeepSeek-V4.1-Flash decoding up to 18% faster than on the APU alone.
+
+- **New: an AMD Halo APU and an NVIDIA GPU sharing one model (Linux, experimental):** the AMD side runs on ROCm (HIP) and the NVIDIA side on CUDA, both drivers loaded side by side in one PC. The NVIDIA card can sit in a USB4/PCIe dock. The two GPUs share one copy of the model in the APU's system memory: each computes its own part of every layer, and while it runs only activations cross between them, not the model's weights. For GLM-5.3-Flash the NVIDIA card runs attention, the KV cache, drafting and the most-used experts, and the APU computes every other expert in place from its own memory. For DeepSeek-V4.1-Flash the APU runs the whole model and the NVIDIA card computes its most-used experts for it.
+  - **Maya tunes itself:** when it finds both GPUs, the setup builds both engines and the first start measures each model on the APU alone and on both. It keeps both only where that is more than 3% faster; the Models page then shows "AMD + NVIDIA". `--mixed-gpus off` (or `"mixed_gpus": "off"`) turns it off.
+  - **Answers** repeat run to run, and can differ slightly from the APU alone.
+  - **GLM-5.3 (744B)** stays on the APU alone unless you start it with `--mixed-gpus on`: on some starts it stalls for a while on this setup.
+  - **Tested on** a Gorgon Halo APU (Radeon 8065S) with a Tesla V100 32 GB in a USB4 dock, ROCm 7.14 and CUDA 12.4. Strix Halo uses the same AMD code.
+
+  **Biggest gains, A/B on the same PC** (tokens per second; A = the APU alone, B = the APU and the NVIDIA GPU together)
+
+  | | A | B | Change |
+  |---|---|---|---|
+  | GLM-5.3-Flash prefill, 32K tokens | 293 | 901 | +208% |
+  | GLM-5.3-Flash prefill, 8K tokens | 315 | 837 | +166% |
+  | GLM-5.3-Flash prefill, 2K tokens | 310 | 591 | +91% |
+  | GLM-5.3-Flash decode | 26.6 | 32.1 | +21% |
+  | DeepSeek-V4.1-Flash decode | 36.8 | 43.5 | +18% |
+  | DeepSeek-V4.1-Flash prefill, 32K tokens, `--mixed-gpus split` | 615 | 1,062 | +73% |
+
+  **All measurements**
+
+  GLM-5.3-Flash (Maya-S)
+
+  | | A | B | Change |
+  |---|---|---|---|
+  | Decode, question 1 | 30.2 | 34.4 | +14% |
+  | Decode, question 2 | 26.6 | 32.1 | +21% |
+  | Prefill, 2K tokens | 310 | 591 | +91% |
+  | Prefill, 8K tokens | 315 | 837 | +166% |
+  | Prefill, 32K tokens | 293 | 901 | +208% |
+
+  DeepSeek-V4.1-Flash (Maya-XS)
+
+  | | A | B | Change |
+  |---|---|---|---|
+  | Decode, question 1 | 36.8 | 43.5 | +18% |
+  | Decode, question 2 | 29.6 | 31.4 | +6% |
+  | Decode, question 3 | 44.7 | 49.6 | +11% |
+  | Prefill, 2K tokens | 283 | 322 | +14% |
+  | Prefill, 8K tokens | 475 | 528 | +11% |
+  | Prefill, 32K tokens | 615 | 696 | +13% |
+
+  DeepSeek-V4.1-Flash (Maya-XS) with `--mixed-gpus split`, for long documents: the NVIDIA card runs the first layers instead (decode is 1-4% slower than the APU alone)
+
+  | | A | B | Change |
+  |---|---|---|---|
+  | Prefill, 2K tokens | 283 | 348 | +23% |
+  | Prefill, 8K tokens | 475 | 674 | +42% |
+  | Prefill, 32K tokens | 615 | 1,062 | +73% |
+
+  With DeepSeek, requests with pictures, log-probabilities or refusal ablation run on the APU alone.
+
+- **Faster: GLM decode after a prefill on AMD APUs under Linux:** GLM-5.3-Flash (Maya-S) on the APU alone, v1.1.61 against v1.1.62. The answers now repeat run to run. Prefill and decode in a fresh chat are unchanged.
+
+  | Decode right after | v1.1.61 | v1.1.62 | Change |
+  |---|---|---|---|
+  | a 2K-token prefill | 20.9 | 29.2 | +40% |
+  | an 8K-token prefill | 19.7 | 20.7 | +5% |
+  | a 32K-token prefill | 16.6 | 21.0 | +27% |
+
+## v1.1.61 - 2026-11-12
+
+DeepSeek reads prompts up to 17% faster on AMD Ryzen AI Max APUs with the same answers, a fast prompt reading switch, faster EXL3 decode on AMD, and prompt lookup for MiniMax on one GPU.
+
+- **Faster: DeepSeek prompt reading on AMD Ryzen AI Max APUs:** Maya-XS reads prompts 14-17% faster than in v1.1.60 at every length from 2K to 128K tokens, and Maya-S 8-9% faster at 8K-32K, with identical answers. Each expert's weights are now unpacked once for more prompt rows, and the sparse attention handles all head groups of a token together without memory bank clashes. Measured on a Ryzen AI Max APU; other RDNA3 GPUs (Radeon RX 7000) use the same code.
+- **Faster: DeepSeek EXL3 decode on AMD:** EXL3 quants decode 5-8% faster than in v1.1.60 on a Ryzen AI Max APU, with identical answers (thanks @pepuscz for #945).
+- **DeepSeek: fast prompt reading (opt-in):** Models page > Speed > Fast prompt reading (or `"fast_prefill": true`, `--fast-prefill on`). For shorter prompts, the later layers also skip the rows that cannot affect the answer: on a Ryzen AI Max APU Maya-XS reads prompts about 14% faster at 2K and 12% faster at 8K than with it off. The answers can shift slightly, so it is off until you switch it on.
+- **MiniMax: prompt lookup on one GPU:** where an answer repeats earlier text (code edits, tool-call arguments, quoted text), the tokens that followed it earlier are checked in one step. On one GPU it is on: code and tool calls decoded about 6% faster than in v1.1.60 on our test PC, with the DSpark draft on. On several GPUs it is your choice (`--suffix-draft 3`).
+- **Setup: the speed calibration now measures code and tool calls too:** DeepSeek's and MiniMax's draft (DSpark) is kept or turned off by its speed on chat, code and tool calls together, not chat alone, so it stays on where it speeds up coding work. It applies the next time you run the setup.
+
+## v1.1.60 - 2026-11-11
+
+GLM-5.3-Flash decodes faster again on AMD Ryzen AI Max APUs (up to ~0.8% vs v1.1.59, back to v1.1.56's speed), turboderp's 2.25 bpw EXL3 quant of DeepSeek in the setup, DFlash2 drafting for GLM-5.3 (744B) as an opt-in, and fixes.
+
+- **Faster: GLM-5.3-Flash on AMD Ryzen AI Max APUs:** drafting decode is up to ~0.8% faster than in v1.1.59, back to v1.1.56's speed, with identical answers (how much depends on the system's state; sometimes there is no difference). Since v1.1.57 a routing buffer sized for GLM-5.3 (744B) slowed it; AMD builds now size it for the model. NVIDIA is unchanged.
+- **turboderp's DeepSeek-V4.1-Flash EXL3 at 2.25 bpw in the setup:** [turboderp's 2.25 bpw EXL3 quant](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw) of DeepSeek-V4.1-Flash-1017 is now in the setup's DeepSeek list (`--ds4-quant exl3-2.25`), the smallest of its EXL3 options: 158.6 GB of weights, about 160 GB of VRAM and RAM added together (192 GB recommended); 362 GB on disk with its Engram tables (an install of another EXL3 quant shares them). Every file is pinned and checked by size and sha256. Pictures work: the setup uses DeepSeek's own vision tower, shared with a GGUF install. DeepSeek's sampling and effort, DSpark drafting (chosen by the speed calibration) and the refusal ablation switch work as with the other EXL3 quants. It is listed, never recommended over Maya's own quants. Thanks to turboderp for the quant.
+- **GLM-5.3 (744B): DFlash2 drafting as an opt-in:** `--dflash GGUF` in a GLM-5.3 config's `"args"` is no longer refused: it drafts with Anbeeld's [GLM-5.3-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-DFlash2-GGUF) (CC BY-NC-ND 4.0: non-commercial use only) in place of the model's MTP block, and the engine checks that the drafter was made for GLM-5.3. The setup does not offer it: GLM-5.3 keeps drafting with its MTP block by default, which was faster at the default sampling everywhere we measured.
+- **README:** speed rows from community reports (#890 thanks @imaginitivename, #895 thanks @digitalhomesteader, #905 and #908 thanks @pepuscz, #934 thanks @bob-u, #939 thanks @scranst, #942 thanks @rim-jaynor), in all four languages.
+- **Fixes:**
+  - GLM-5.3 (744B) on AMD Ryzen AI Max APUs: the setup's context recommendation now keeps 4 GB more free for the engine's own buffers, so with GLM-5.3-Maya-XS on a 192 GB APU it recommends 32K instead of 64K, where a few experts were still read from the SSD. A longer context given with `--context` or kept from an earlier setup stays, with the warning.
+
+## v1.1.59 - 2026-11-11
+
+Refusal ablation for DeepSeek, MiniMax and GLM-5.3-Flash, Turbo for GLM-5.3 (744B), a setup that recommends the quant and context your PC's memory holds, and fixes.
+
+- **The setup recommends the quant your PC holds:** every model's list (GLM-5.3-Flash, GLM-5.3 (744B), DeepSeek and MiniMax) now recommends the largest quant, no larger than the model's usual pick, whose files plus the default context's cache fit in your VRAM and RAM together (with 6 GB left for the system), so no expert has to be read from the SSD while it answers. When less than a fifth of it would be in GPU memory, the next smaller one is recommended; when none fits, the smallest. An AMD Ryzen AI Max APU (Strix / Gorgon Halo) and a Mac count their shared memory once. Every quant stays in the list, and ids, names and downloads are unchanged. For GLM-5.3 (744B) the recommendation is at most GLM-5.3-Maya-XS; the larger quants stay listed.
+- **GLM-5.3 (744B) on unified-memory APUs: a context that keeps the whole model in memory:** on an AMD Ryzen AI Max APU the setup recommends the largest context whose cache still leaves room for all of the model in memory, and says so in one line. A longer context, given with `--context` or chosen by an earlier setup, is kept, with a warning that some experts are then read from the SSD.
+- **Turbo for GLM-5.3 (744B):** the Turbo button is now offered for GLM-5.3 too, with its own setting: when a token's experts are chosen, the ones already in VRAM are preferred (`MAYA_GLM_ROUTE_AFFINITY=0.2`), and the context is set to 32K. With GLM-5.3-Maya-XS, part of it outside VRAM, this decoded about 22-25% faster than without it on our test PC. Like every Turbo setting it changes the answers; it stays off until you switch it on, and switching it off restores your settings exactly. GLM-5.3-Flash's Turbo is unchanged.
+- **Dashboard: "Saved" for chat defaults:** Settings > Chat defaults shows a small "Saved" tick beside its title after every change.
+- **Refusal ablation for DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and GLM-5.3-Flash:** Maya's own direction files are now in each model's repo; the setup downloads the model's file and the Models page shows its switch. It is off until you switch it on (the Models page, or a request's `"ablate"`), and with it off the answers are the same as before. On our held-out test prompts the share of refused requests went from 98% to 1% (DeepSeek), 100% to 7% (MiniMax) and 100% to 4% (GLM-5.3-Flash), with no more refusals of ordinary requests than without it. Fitting your own direction with `tools/ablate_fit.py` now works on MiniMax (it stopped with an error before) and gives a usable direction on GLM-5.3.
+- **Fixes:**
+  - GLM-5.3 (744B) and GLM-5.3-Flash keep their own chat defaults on the dashboard: changing one no longer changes the other. GLM-5.3 starts once from the values you saved before.
+  - `--parallel` with fair slices (`MAYA_FAIR_SLICE_S`): one waiting request now pauses one running answer instead of every running answer, so the others keep going (thanks to @HTsulfuric, #883).
+  - DeepSeek with `DS4_LENT_RAM_GB`: a failed copy into the RAM copies no longer makes every request fail with HTTP 400; the copies turn themselves off and prompts run as they do without the setting, with the same answers (#884).
+  - DeepSeek on NVIDIA tensor-parallel pairs: `MAYA_DS4_HIP_PEER_AR=auto` / `1` reaches the direct GPU-to-GPU prompt all-reduce again, as in v1.1.54 (since v1.1.55 it was skipped whenever `MAYA_DS4_AR2` was not set); `auto` compares the transports at startup as before. The answers are the same.
+
+## v1.1.58 - 2026-11-10
+
+GLM-5.3-Maya-XS, Maya's own quant of GLM-5.3 (744B) at 170 GB, faster GLM-5.3 decode and drafting, DeepSeek's one-GPU decode back to speed (#920), and fixes.
+
+- **GLM-5.3-Maya-XS:** Maya's own quant of [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) (744B), the routed experts in ~1.6 bits: 170.0 GB in 4 files, and as close to the original as unsloth's UD-IQ1_S (the same mean KL divergence, 0.506; the same top token 81.8% of the time) at 78% of its size.
+  - **The files:** [peasantsmith/GLM-5.3-Maya-GGUF](https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF), pinned and checked shard by shard: `./maya.sh --setup --model glm-5.3-maya-xs` (Windows: `START-MAYA.bat --setup --model glm-5.3-maya-xs`), or pick it in the setup's list or on the dashboard's Models page (among Maya's quants). It is shown as "GLM-5.3 (744B) · Maya-XS".
+  - **Memory:** about 176 GB of VRAM and RAM together keeps every expert in memory (192 GB recommended, [docs/MEMORY.md](docs/MEMORY.md)); with less, the rest is read from the SSD while it answers. The setup counts its own dense weights when it offers the contexts that fit your GPUs.
+  - NVIDIA from the Tesla V100 on and AMD (the Strix and Gorgon Halo included), Linux and Windows; text only, as GLM-5.3 itself; drafting with its own NextN block.
+- **GLM-5.3: the GGUF's Q8_0 attention weights as they are:** the pack keeps GLM-5.3's Q8_0 attention weights (k_b / v_b) in Q8_0 instead of converting them to BF16 - the GGUF's own values, so answers can differ slightly from v1.1.57's. Fewer bytes are read per token, which helps most on a Gorgon Halo. An existing GLM-5.3 pack is rebuilt once by the next setup; `MAYA_PACK_NATIVE32=0` keeps the conversion.
+- **Faster CPU part of the decode, on by default:** where experts are computed on the CPU (x86-64 CPUs with AVX2, FMA and F16C), four rows of an expert's matrix are now computed at once - the same answers bit for bit. `MAYA_GLM_LANE_ROW4=0` turns it off.
+- **GLM-5.3 on an AMD Ryzen AI Max APU (Strix / Gorgon Halo):**
+  - **Drafting on one GPU, chosen by measurement:** drafting with the model's MTP block is now set by the speed calibration: the setup measures decode with drafting and without it on four short chats (code, an explanation, an email and a thinking answer) and keeps the faster. (Before, one-GPU drafting was always off for GLM-5.3.) Your own `MAYA_GLM_MTP_DECODE`, DFlash2, discrete GPUs and two GPUs are not touched.
+- **Reproducible GLM prompt reads (opt-in):** `MAYA_GLM_PREFILL_STABLE=1` computes every expert product of a prompt the same way whatever the expert cache holds at that moment, so the same prompt read again after other requests gives the same numbers (useful for A/B checks). It costs about 2-5% prompt speed; off by default (the launches of v1.1.57).
+- **GLM-5.3 and GLM-5.3-Flash drafting:**
+  - The multi-token GEMV now covers Q5_K weights too: draft verification and draft blocks read each weight once for all their tokens; the answers are unchanged.
+  - GLM-5.3 on several GPUs: the prompt's hand-over between GPUs copies a quarter of the bytes it did, and `"spec": 1` in a request now turns drafting off for it, as on one GPU.
+  - GLM-5.3 on three or more GPUs: answers in Chinese, Japanese, Korean and other scripts are drafted again (the drafts return to the whole vocabulary while the answer is outside the Latin/code one); on one GPU the same rule works again.
+  - GLM-5.3: `MAYA_GLM_SPEC_LOG` / `MAYA_GLM_SPEC_TRACE` now report the drafts' acceptance, and the n-gram drafts (`MAYA_GLM_NGRAM_DRAFT=1`) are chosen at every step. On three or more GPUs, `MAYA_GLM_SPEC_TUNE_PLAIN=1` (experimental) lets the speed tuner also try decoding without drafts and keep it where that is faster.
+- **DeepSeek on one NVIDIA GPU: decode as fast as v1.1.54 again where the CPU beats the GPU's link** (#920): the one-GPU decode path now stays on only where experts in RAM actually stream faster over PCIe. On a PC whose CPU lane is faster for every expert in RAM it turns itself off after one start, and the next start places the experts as v1.1.54 did (the reporter's RTX PRO 5000 eGPU + Ryzen AI Max+ 395: `--bench` decode 30.2 tokens/s on v1.1.57 against 47.8 on v1.1.54). On our test PC (DeepSeek on one GPU, RAM too small for every expert) decode was about 75% faster than v1.1.57 from the second start on; the first start after the update still runs the old layout once while it measures. PCs where streaming was measured faster keep it. `DS4_STREAM_ONE_WARM=0` keeps the old rule.
+- **GLM-5.3-Flash's quants are named with the model first** on screen: "GLM-5.3-Flash · Maya-S", "GLM-5.3-Flash · Maya-XS" and so on, apart from GLM-5.3 (744B) - the setup ids (`glm-maya-s` ...) are unchanged. GLM-5.3 (744B) is now named in every model list (READMEs, setup, models, Docker, issue forms).
+- **Refusal ablation per request, groundwork (off):** DeepSeek, MiniMax, GLM-5.3-Flash and GLM-5.3 can switch a refusal direction on and off per request, with no restart (`"ablate": true` / `false` on the OpenAI, Anthropic and Maya's model API requests), once the engine has a direction file (`--ablate FILE`). Maya's own direction files are not published yet: until a model has one, the dashboard shows no switch and its answers are the same as before. [docs/SETTINGS.md](docs/SETTINGS.md#refusal-ablation-per-request-ablate)
+- **Fixes:**
+  - Codex and other Responses API clients: pictures sent with any `detail` value (low, high, original) are accepted; it is a hint, handled like auto, and no longer fails the request (#914).
+  - Windows with an AMD Radeon graphics card: GLM's automatic RAM tier now leaves a tenth of the memory Windows lets a program pin free above it (at least 512 MB), so the start no longer fails with "the warmed expert tables did not upload"; `MAYA_GLM_PIN_ROOM_MB` sets that room on any PC (#924). On a Ryzen AI Max APU under Windows the tier keeps an eighth of the shared GPU memory limit free (1-4 GB) instead of 1 GB, for the same reason.
+  - DeepSeek EXL3 quants that ship their own vision tower in F16: the pack tool takes the BF16 tower from DeepSeek's shard 1 (model-00001-of-00048.safetensors) when it is in the model's folder, or from the vision folder a GGUF install made, so pictures turn on by themselves; without either it says what to add (#886).
+  - The loop guard no longer keeps a finished answer to the user going (a short reply such as "Loud and clear." in a long chat), and when it does keep an agent's answer going the continuation starts a new paragraph instead of being glued to the last sentence (#921, thanks to @TacoTakumi for #925).
+  - DeepSeek on one NVIDIA GPU: the PCIe lane's decode check no longer turns streaming off when it measures a tie, so a tie is no longer saved in lane-times.txt and later starts keep the faster one-GPU decode path; only a measured slowdown turns streaming off (#697).
+  - Setup: on a PC with a very small extra card (e.g. a 2 GB display card beside large ones), the automatic GPU choice leaves it out instead of splitting the model onto it, which stopped the engine with "pack: out of memory"; `--gpus` still uses any card.
+
 ## v1.1.57 - 2026-11-09
 
 GLM-5.3 (744B) joins Maya: Z.ai's full GLM-5.3 on Maya's GLM engine, with a new look for the project and fixes.

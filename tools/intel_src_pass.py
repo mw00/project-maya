@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""The Intel (SYCL) build's copy of the GLM engine's CUDA-shaped sources.
+
+The GLM engine's kernels spell a launch and a block's shared array the CUDA way (k<<<grid, block, bytes, stream>>>(...),
+__shared__ float v[N];).  Those are the two things include/maya/sycl_compat cannot map by itself
+(include/maya/gpu_kernel.h).  This pass writes a copy of the source folders in which exactly those two spellings are
+the compat layer's forms, line for line (every line keeps its number).  One more thing is decided here, for Intel
+alone: which side of a "not NVIDIA's compiler" condition it takes.  In the kernel folders (KERNEL_DIRS) a condition
+on MAYA_USE_HIP or __HIPCC__ picks the plain C++ form of a kernel (no PTX, no tensor-core instructions) - Intel's
+form too - so there it reads MAYA_GPU_PORTABLE in the copy, unless the line names something that is AMD's alone
+(AMD_ONLY).  In the host folders only "a GPU compiler" (__CUDACC__ or __HIPCC__) is widened.  Only the Intel build runs
+this (CMakeLists.txt, MAYA_ENABLE_SYCL) and compiles the copy; the NVIDIA and AMD builds read the sources as they are.
+
+    python tools/intel_src_pass.py --root . --out build-sycl/intel_src src/core src/kernels/cuda include/maya/kernels
+    python tools/intel_src_pass.py --selftest
+"""
+import argparse
+import os
+import re
+import sys
+
+EXTS = (".cu", ".cuh", ".cpp", ".hpp", ".h", ".inc")
+
+
+def code_mask(t: str) -> bytearray:
+    """1 where a character is code, 0 inside comments, string and character literals."""
+    m = bytearray(b"\x01") * len(t)
+    i, n = 0, len(t)
+    while i < n:
+        c = t[i]
+        if c == "/" and i + 1 < n and t[i + 1] == "/":
+            j = t.find("\n", i)
+            j = n if j < 0 else j
+            while j < n and t[j - 1] == "\\":            # a continued line comment
+                k = t.find("\n", j + 1)
+                j = n if k < 0 else k
+        elif c == "/" and i + 1 < n and t[i + 1] == "*":
+            j = t.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+        elif c == '"' or (c == "'" and not (i > 0 and t[i - 1].isalnum() and i + 1 < n and t[i + 1].isalnum())):
+            j = i + 1                                    # (a ' between digits is a digit separator, not a literal)
+            while j < n and t[j] != c:
+                j += 2 if t[j] == "\\" else 1
+            j = min(j + 1, n)
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if t[k] != "\n":
+                m[k] = 0
+        i = j
+    return m
+
+
+def split_top(s: str) -> list:
+    """s cut at its top-level commas."""
+    out, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def kernel_start(t: str, m: bytearray, end: int) -> int:
+    """Where the kernel's name (with its namespace and template arguments) starts; it ends before `end`."""
+    i = end
+    while i > 0 and t[i - 1].isspace():
+        i -= 1
+    while i > 0:
+        c = t[i - 1]
+        if c == ">":                                     # template arguments: back to their <
+            depth, j = 0, i - 1
+            while j >= 0:
+                if m[j]:
+                    if t[j] in ">)]":
+                        depth += 1
+                    elif t[j] in "<([":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j -= 1
+            if j < 0:
+                raise ValueError("unbalanced template arguments")
+            i = j
+        elif c.isalnum() or c in "_:":
+            i -= 1
+        else:
+            break
+    return i
+
+
+def flat(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def launches(t: str, name: str) -> str:
+    m = code_mask(t)
+    out, pos = [], 0
+    while True:
+        a = t.find("<<<", pos)
+        if a < 0:
+            break
+        if not m[a]:
+            out.append(t[pos:a + 3])
+            pos = a + 3
+            continue
+        b = t.find(">>>", a)
+        if b < 0:
+            raise ValueError(f"{name}: a launch without >>>")
+        k0 = kernel_start(t, m, a)
+        kern = flat(t[k0:a])
+        if not kern or kern[0] == ")":
+            raise ValueError(f"{name}: a launch whose kernel is not a name near offset {a}")
+        args = [flat(x) for x in split_top(t[a + 3:b])]
+        if len(args) == 2:
+            new = f"MAYA_LAUNCH0({args[0]}, {args[1]}, {kern})"
+        elif len(args) == 3:
+            new = f"MAYA_LAUNCH_DYN({args[0]}, {args[1]}, {args[2]}, nullptr, {kern})"
+        elif len(args) == 4 and args[2] == "0":
+            new = f"MAYA_LAUNCH({args[0]}, {args[1]}, {args[3]}, {kern})"
+        elif len(args) == 4:
+            new = f"MAYA_LAUNCH_DYN({args[0]}, {args[1]}, {args[2]}, {args[3]}, {kern})"
+        else:
+            raise ValueError(f"{name}: a launch with {len(args)} arguments")
+        out.append(t[pos:k0])
+        out.append(new + "\n" * t.count("\n", k0, b + 3))      # (the lines it took stay lines)
+        pos = b + 3
+    out.append(t[pos:])
+    return "".join(out)
+
+
+PDL = re.compile(r"\bpdl_launch\s*\(")
+
+
+def pdl_calls(t: str, name: str) -> str:
+    """maya-ds4's pdl_launch(kernel, grid, block, bytes, stream, args...) (src/ds4/ds4_pdl.cuh: a dependent launch on
+    CUDA, a plain one elsewhere) as the plain launch it is on Intel - kernel<<<grid, block, bytes, stream>>>(args...),
+    which launches() then converts: a kernel is named at its launch on Intel, never called through a pointer.  Only
+    the call's own text changes; every line break stays where it was."""
+    m = code_mask(t)
+    out, pos = [], 0
+    for mt in PDL.finditer(t):
+        a = mt.start()
+        if a < pos or not m[a] or re.search(r"\bvoid\s+$", t[max(0, a - 16):a]):   # (the template's own definition)
+            continue
+        i, depth, angle, commas = mt.end(), 0, 0, []
+        while i < len(t):
+            ch = t[i]
+            if m[i]:
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == "<" and (t[i - 1].isalnum() or t[i - 1] == "_") and t[i + 1] not in "<=":
+                    angle += 1
+                elif ch == ">" and angle > 0 and t[i + 1] != "=":
+                    angle -= 1
+                elif ch == "," and depth == 0 and angle == 0:
+                    commas.append(i)
+            i += 1
+        if i >= len(t) or len(commas) < 4:
+            raise ValueError(f"{name}: a pdl_launch call that is not (kernel, grid, block, bytes, stream, ...)")
+        end = i                                             # (the call's closing parenthesis)
+        c5 = commas[4] if len(commas) > 4 else end
+        out.append(t[pos:a])
+        out.append(t[mt.end():commas[0]] + "<<<" + t[commas[0] + 1:c5] + ">>>(" + (t[c5 + 1:end] if c5 < end else "")
+                   + ")")
+        pos = end + 1
+    out.append(t[pos:])
+    return "".join(out)
+
+
+SHARED = re.compile(r"(?P<ext>\bextern\s+)?\b__shared__\b")
+ALIGN = re.compile(r"\b(?:__align__|alignas)\s*\(([^()]|\([^()]*\))*\)\s*")
+
+
+def shared(t: str, name: str) -> str:
+    m = code_mask(t)
+    out, pos = [], 0
+    for hit in SHARED.finditer(t):
+        a = hit.start()
+        if a < pos or not m[hit.end() - 1]:
+            continue
+        ls = t.rfind("\n", 0, a) + 1
+        if t[ls:a].lstrip().startswith("#"):             # (a preprocessor line, e.g. a macro's text: left alone)
+            continue
+        e = hit.end()
+        while True:                                      # the statement's own ;
+            e = t.find(";", e)
+            if e < 0:
+                raise ValueError(f"{name}: __shared__ without ;")
+            if m[e]:
+                break
+            e += 1
+        body = "".join(ch if m[i] or ch == "\n" else " " for i, ch in enumerate(t[hit.end():e], hit.end()))
+        body = ALIGN.sub("", body)
+        decls = split_top_decl(body)
+        first = flat(decls[0])
+        # the first declarator carries the type: the type is everything up to its name
+        mm = re.match(r"^(?P<type>.*?)(?P<name>[A-Za-z_]\w*)\s*(?P<dims>(\[[^\]]*\]\s*)*)$", first, re.S)
+        if not mm:
+            raise ValueError(f"{name}: cannot read the shared declaration '{first}'")
+        typ = flat(mm.group("type"))
+        if not typ:
+            raise ValueError(f"{name}: shared declaration without a type: '{first}'")
+        items = [(mm.group("name"), mm.group("dims"))]
+        for d in decls[1:]:
+            dm = re.match(r"^\s*(?P<name>[A-Za-z_]\w*)\s*(?P<dims>(\[[^\]]*\]\s*)*)$", flat(d), re.S)
+            if not dm:
+                raise ValueError(f"{name}: cannot read the shared declarator '{flat(d)}'")
+            items.append((dm.group("name"), dm.group("dims")))
+        parts = []
+        for nm, dims in items:
+            dims = flat(dims)
+            if dims.replace(" ", "") == "[]":
+                parts.append(f"MAYA_SHARED_AS_(auto& {nm}_maya_dyn, ::maya::sycl_compat::DynShared); "
+                             f"{typ}* const {nm} = ({typ}*) &{nm}_maya_dyn.b[0]")
+            else:
+                parts.append(f"MAYA_SHARED_AS_(auto& {nm}, {typ}{dims})")
+        out.append(t[pos:a])
+        out.append("; ".join(parts) + ";" + "\n" * t.count("\n", a, e + 1))
+        pos = e + 1
+    out.append(t[pos:])
+    return "".join(out)
+
+
+def split_top_decl(s: str) -> list:
+    """Declarators cut at top-level commas (commas inside <>, () and [] belong to a type or a size)."""
+    out, depth, cur = [], 0, []
+    for i, ch in enumerate(s):
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+KERNEL_DIRS = ("src/kernels/cuda", "src/prefill", "include/maya/kernels",
+               # (maya-hy4 and the ds4_iq kernels it runs on: AMD's side of a "not NVIDIA" condition is the plain C++ or
+               #  "no tensor cores" one in host and kernel code alike - Intel's too, unless the line is AMD's alone)
+               "src/hy4", "src/ds4")
+# host files whose every "AMD" condition is "not NVIDIA's API" (CUDA's virtual memory calls, ...): read as the kernels'
+PORTABLE_FILES = ("src/core/expert_cache.cpp", "include/maya/core/expert_cache.hpp")
+GUARD_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|ifdef|ifndef)\b.*$", re.M)
+AMD_ONLY = re.compile(r"gfx|GFX|HIPBLASLT|MAYA_HIP_|BPERMUTE|udmabuf|kfd_|_WIN32|__linux__")
+# a table in device memory with its values in the source (`__device__ int8_t t[16] = {`): a constant on Intel
+DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?(?=[^\n;]*\[[^\]\n]*\][ \t]*=[ \t]*\{)", re.M)
+
+
+# kernel-folder conditions that stay AMD's (whole AMD kernels and AMD API calls behind a plain MAYA_USE_HIP): by line,
+# checked to be such a condition - a source that moved stops the pass instead of changing what Intel compiles
+KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
+            "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
+            "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2331, 5350, 5366, 5386, 5419, 5439, 5467, 5477, 5506, 5527, 5556,
+                                             6375, 6580, 6915, 6931, 7972, 8061, 8101, 8183, 8222, 8234)}
+# single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
+# directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A source that moved stops the
+# pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
+# properties that has no Intel answer.
+LINE_PATCH = {
+    "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
+        (2593, "__device__ unsigned g_top1_done = 0;",
+         "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
+        (2594, "__device__ float g_top1_part[kTop1Blocks * 3];",
+         "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
+        # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
+        #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
+        (3172, "if (tid < 8) {", "if (tid < 32) {"),
+        (3173, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (3186, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
+        (4105, "__device__ unsigned g_wait_timeouts = 0;",
+         "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
+        (4337, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+    ),
+    "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
+        (57, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
+         "    static_assert(sizeof...(P) + 1 == 0, \"Intel: a kernel is named at its launch (intel_src_pass.py pdl_calls)\");",
+         True),
+    ),
+    "src/hy4/hy4_tp.cpp": (   # (the CPU's features without compiler-rt: include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
+        (226, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
+         "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
+    ),
+    "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
+        (2161, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
+        (6165, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (11456, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
+        #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
+        #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
+        (6328, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
+        (6351, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+         "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
+         "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
+         "be[gi], r.prev_be[gi]));"),
+    ),
+    "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
+                             #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
+        (2095, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+    ),
+    "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
+        (1150, "const auto st = model.fast_stats();",
+         "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),
+    ),
+    "src/prefill/prefill.cpp": (   # (the products' entry points: src/platform/sycl_glm_prompt_q8.cpp, not the stub set)
+        (44, "#ifndef MAYA_PREFILL_MMQ", "#if 0   // (Intel: src/platform/sycl_glm_prompt_q8.cpp)", True),
+    ),
+    "src/core/glm_prefill.cu": (   # (the setup's "not built" exit: the Intel build has its own products)
+        (1306, "if (!mmq::built()) {", "if (false) {"),
+        # (--prefill auto: the largest chunk that keeps the minimum prestage slots, as glm-dsa on one GPU - not the
+        # largest beside a whole prestage ring; maya_glm_sycl.h, big_chunk)
+        (1525, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
+         "if ((g_.arch == GlmArch::GlmDsa || maya::sycl_compat::glm::big_chunk()) && n_parts_ == 1 && !ring_set && "
+         "ring_max > kPreMinSlots)"),
+        # (the prompt path's CPU lane: off on Linux unless asked - maya_glm_sycl.h, prefill_cpu_on)
+        (2814, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
+    ),
+    "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
+        (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
+        (901, "const int halves = ", "    const int halves = 0;", True),
+        (903, "glmd::q8_mmq_clamp(xq, ", "    (void) cols, (void) type, glmd::q8_mmq_clamp(xq, 0, 0,", True),
+    ),
+    "src/kernels/cuda/glmd_mixer.cu": (   # (a kernel picked through a pointer: named at the launch on Intel)
+        (123, "kern<<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);",
+         "if (a.key_f16) idx_score_kernel<true><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a); "
+         "else idx_score_kernel<false><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);"),
+    ),
+    "src/kernels/cuda/glm_batch.cu": (   # (the prompt attention in an Intel shape, the same sums: sycl_glm_prompt_attn.cpp)
+        (2949, "mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(",
+         "if (maya::sycl_compat::glm::prompt_attn(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8)) "
+         "return; mla_attn_kernel<<<grid, 256, kF32Smem, s>>>("),
+    ),
+    "src/kernels/cuda/glm_fast.cu": (   # (a counter in device memory: no Intel form yet - the count reads 0)
+        # (the waits for the host's answers: the polled value read from memory at every poll)
+        (5035, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (5064, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (5086, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (5142, "while (((r->ready[i] >> bit) & 1u) == 0u) {",
+         "while (((maya::sycl_compat::glm::host_written(r->ready[i]) >> bit) & 1u) == 0u) {"),
+        (5335, "while (a->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(a->seq) != s_need) {"),
+        # (the launching thread waits for the host's answer, then the wait kernel starts - maya_glm_sycl.h, host_gate)
+        # (... and, where the caller named the plan, copies the experts to fetch itself: host_gate_fetch)
+        (7857, "moe_wait_kernel<<<",
+         "maya::sycl_compat::glm::host_gate_fetch(s, d, (const MoeResponse*) d.resp); moe_wait_kernel<<<"),
+        (7935, "moe_fetch_kernel<<<",
+         "if (maya::sycl_compat::glm::host_fetch_done(d.fetch_src)) return; if (maya::sycl_compat::glm::plain_tier_on()) "
+         "{ maya::sycl_compat::glm::host_fetch_all(s, d, k, blob_bytes); return; } moe_fetch_kernel<<<"),
+        # (the RAM tier in ordinary memory: no kernel reads it - the wait, then the host's copies; the predicted ones too)
+        (7893, "moe_prefetch_kernel<<<",
+         "if (maya::sycl_compat::glm::plain_tier_on()) { maya::sycl_compat::glm::host_prefetch(s, d, blob_bytes); return; } "
+         "moe_prefetch_kernel<<<"),
+        # (the predicted experts' copies: awaited by the launching thread - host_gate_pf)
+        (7918, "moe_pf_wait_kernel<<<",
+         "if (maya::sycl_compat::glm::host_gate_pf(s, need, flag)) return; moe_pf_wait_kernel<<<"),
+        (7863, "moe_cpu_wait_streams_kernel<<<",
+         "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_streams_kernel<<<"),
+        (7873, "moe_cpu_wait_kernel<<<", "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_kernel<<<"),
+        (7962, "moe_wait_fetch_kernel<<<",
+         "if (maya::sycl_compat::glm::plain_tier_on()) { maya::sycl_compat::glm::host_fetch_hint(d.fetch_src, k, blob_bytes); "
+         "moe_wait(d, n_embd, s); if (!maya::sycl_compat::glm::host_fetch_done(d.fetch_src)) "
+         "maya::sycl_compat::glm::host_fetch_all(s, d, k, blob_bytes); return; } "
+         "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_fetch_kernel<<<"),
+        (6305, "atomicAdd(&g_argmax_nonfinite, 1u);", "(void) 0;"),
+        (8709, "cudaMemcpyFromSymbol(&n, g_argmax_nonfinite, sizeof n) != cudaSuccess", "true"),
+    ),
+    "src/core/glm_fast_path.cu": (
+        # (the RAM tier in ordinary memory - maya_glm_sycl.h, plain_tier_on: Windows' pinning budget does not size it,
+        # its blocks are not the card's to read, and they are released as they were taken)
+        (103, "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) {",
+         "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) { "
+         "if (maya::sycl_compat::glm::plain_tier_on()) return false;"),
+        (665, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
+         "const cudaError_t e = maya::sycl_compat::glm::tier_alloc(p, bytes, flags);"),
+        (670, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
+        (5523, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
+        (2441, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
+        # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
+        (2487, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
+         'if (const char* ah = maya::sycl_compat::glm::ahead_default(getenv("MAYA_GLM_AHEAD"))) F->n_ahead'),
+        # (the DXGI adapter that is the device: by its name - the Intel device properties carry no LUID)
+        (117, "std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0",
+         "maya::sycl_compat::glm::same_adapter(desc, prop)"),
+        (183, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
+        # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
+        (6398, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
+        (184, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
+        (185, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
+        (8459, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
+        (7778, "gf::moe_wait(md, g.n_embd, s);",
+         "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
+    ),
+}
+# maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins
+# and the K-quants' minimum forms its ROCm build chose; Intel takes NVIDIA's plain side
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu": (3248, 3365),
+                 "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)})
+
+
+def line_patch(t: str, name: str) -> str:
+    lines = t.split("\n")
+    for n, old, new, *whole in LINE_PATCH[name]:
+        cur = lines[n - 1]
+        if old not in cur:
+            raise ValueError(f"{name}:{n}: LINE_PATCH expects '{old}' there")
+        if whole or cur.lstrip().startswith(("#", "//")):
+            lines[n - 1] = new + ("\r" if cur.endswith("\r") else "")
+        else:
+            lines[n - 1] = cur.replace(old, new)
+    return "\n".join(lines)
+
+
+def guards(t: str, kernel_dir: bool, name: str = "") -> str:
+    keep = set(KEEP_AMD.get(name, ()))
+
+    def fix(m):
+        line = m.group(0)
+        if keep:
+            n = t.count("\n", 0, m.start()) + 1
+            if n in keep:
+                keep.discard(n)
+                if "MAYA_USE_HIP" not in line:
+                    raise ValueError(f"{name}:{n}: KEEP_AMD names a line that is no MAYA_USE_HIP condition")
+                return line
+        if AMD_ONLY.search(line):
+            return line
+        if kernel_dir:
+            return re.sub(r"\b(?:MAYA_USE_HIP|__HIPCC__)\b", "MAYA_GPU_PORTABLE", line)
+        return line.replace("__HIPCC__", "MAYA_GPU_PORTABLE") if "__CUDACC__" in line else line
+    r = GUARD_LINE.sub(fix, t)
+    if keep:
+        raise ValueError(f"{name}: KEEP_AMD lines {sorted(keep)} are no conditions any more")
+    return r
+
+
+def convert(t: str, name: str, kernel_dir: bool = False) -> str:
+    if name in LINE_PATCH:
+        t = line_patch(t, name)
+    if "MAYA_USE_HIP" in t or "__HIPCC__" in t:
+        t = guards(t, kernel_dir, name)                        # (within a line: the line count cannot change)
+    if "pdl_launch" in t:
+        t = pdl_calls(t, name)
+    if "__device__" in t:
+        t = DEVICE_TABLE.sub(lambda m: (f"alignas({m.group(1)}) " if m.group(1) else "") + "static const ", t)
+    if "<<<" not in t and "__shared__" not in t:
+        return t
+    r = shared(launches(t, name), name)
+    if r.count("\n") != t.count("\n"):
+        raise ValueError(f"{name}: the copy's line count differs")
+    return r
+
+
+def selftest() -> int:
+    src = ('__global__ void k(float* x) {\n    extern __shared__ float smem[];   // a, b\n'
+           '    __shared__ float acc[N], s2[2 * M][K];\n    __shared__ int flag;\n'
+           '    __shared__ __align__(16) half2 w[A < B ? A : B];\n}\n'
+           '// not a launch: k<<<1, 2>>>(x)\n'
+           'void f() {\n    k<<<(n + T - 1) / T, T, 0, (cudaStream_t) s>>>(x);\n    ns::kk<4, true><<<g, dim3(8, 8),\n'
+           '        bytes, st>>>(x,\n        y);\n    k<<<1, T>>>(x);\n}\n'
+           '#if !defined(MAYA_USE_HIP)\n#elif defined(__HIPCC__) && defined(__GFX11__)\n#endif\n')
+    want = ('__global__ void k(float* x) {\n'
+            '    MAYA_SHARED_AS_(auto& smem_maya_dyn, ::maya::sycl_compat::DynShared); float* const smem = (float*) '
+            '&smem_maya_dyn.b[0];   // a, b\n'
+            '    MAYA_SHARED_AS_(auto& acc, float[N]); MAYA_SHARED_AS_(auto& s2, float[2 * M][K]);\n'
+            '    MAYA_SHARED_AS_(auto& flag, int);\n'
+            '    MAYA_SHARED_AS_(auto& w, half2[A < B ? A : B]);\n}\n'
+            '// not a launch: k<<<1, 2>>>(x)\n'
+            'void f() {\n    MAYA_LAUNCH((n + T - 1) / T, T, (cudaStream_t) s, k)(x);\n'
+            '    MAYA_LAUNCH_DYN(g, dim3(8, 8), bytes, st, ns::kk<4, true>)\n(x,\n        y);\n'
+            '    MAYA_LAUNCH0(1, T, k)(x);\n}\n'
+            '#if !defined(MAYA_GPU_PORTABLE)\n#elif defined(__HIPCC__) && defined(__GFX11__)\n#endif\n')
+    got = convert(src, "selftest", True)
+    if got != want:
+        sys.stderr.write("intel_src_pass selftest FAILED\n--- got\n" + got + "--- want\n" + want)
+        return 1
+    print("intel_src_pass selftest ok")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root")
+    ap.add_argument("--out")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("dirs", nargs="*")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest()
+    files = changed = written = 0
+    for d in a.dirs:
+        one = None
+        if os.path.isfile(os.path.join(a.root, d)):          # (a file alone: only it, into its folder's copy)
+            d, one = os.path.dirname(d), os.path.basename(d)
+        sd, od = os.path.join(a.root, d), os.path.join(a.out, d)
+        os.makedirs(od, exist_ok=True)
+        for fn in ([one] if one else sorted(os.listdir(sd))):
+            p = os.path.join(sd, fn)
+            if not os.path.isfile(p) or not fn.endswith(EXTS):
+                continue
+            with open(p, "r", encoding="utf-8", newline="") as f:
+                t = f.read()
+            r = convert(t, d + "/" + fn, d.replace("\\", "/") in KERNEL_DIRS or d.replace("\\", "/") + "/" + fn in PORTABLE_FILES)
+            files += 1
+            changed += r != t
+            q = os.path.join(od, fn)
+            old = None
+            if os.path.exists(q):
+                with open(q, "r", encoding="utf-8", newline="") as f:
+                    old = f.read()
+            if old != r:                                 # (an unchanged copy keeps its time: nothing is rebuilt)
+                with open(q, "w", encoding="utf-8", newline="") as f:
+                    f.write(r)
+                written += 1
+    print(f"intel_src_pass: {files} files, {changed} changed, {written} written")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

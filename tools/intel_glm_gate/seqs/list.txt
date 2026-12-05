@@ -1,0 +1,10 @@
+s_prose 305 208
+s_code 300 203
+s_list 300 203
+s_tools 660 563
+s_nonen 383 286
+s_doc 300 203
+m_readme 1996 1803
+m_code 1997 1804
+m_notes 1999 1806
+l_readme 7998 7613

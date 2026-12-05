@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -125,6 +126,114 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False, echo=True):
             say(r.stdout[-4000:])
         fail(f"command failed (exit {r.returncode}): {Path(str(cmd[0])).name}")
     return r
+
+
+def full_build_output() -> bool:
+    """MAYA_BUILD_OUTPUT=full (or --full-build-output): every line of a compile on the screen, as before v1.1.78."""
+    return os.environ.get("MAYA_BUILD_OUTPUT", "").strip().lower() in ("full", "all", "1")
+
+
+def clock(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60}:{seconds % 60:02d} min" if seconds >= 60 else f"{seconds} s"
+
+
+class BuildLog:
+    """One compile step of the setup (CMake's configure and its build): ONE line that rewrites itself - what is being
+    built, files done of all, time so far - while every line the tools print goes to a log file in the install
+    folder.  When the step stops, the log's last lines and its path are printed."""
+    COUNT = re.compile(r"^\[\s*(\d+)\s*/\s*(\d+)\]")      # ninja's [12/208]
+    PERCENT = re.compile(r"^\[\s*(\d+)%\]")                # make's [ 12%]
+    TAIL = 30
+
+    def __init__(self, path: Path, what: str):
+        from collections import deque
+        self.path, self.what = Path(path), what
+        self.file = open(self.path, "w", encoding="utf-8", errors="replace", buffering=1)
+        self.tail = deque(maxlen=self.TAIL)
+        self.t0 = time.time()
+        self.done = self.total = 0
+        self.frac = None
+        self.shown = 0.0
+        # a terminal's line rewrites itself each second; a file or a pipe gets a line a minute (and the last one)
+        self.live = UI is not None or sys.stdout.isatty()
+
+    def line(self, text: str) -> None:
+        self.file.write(text + "\n")
+        if text.strip():
+            self.tail.append(text)
+        m = self.COUNT.match(text)
+        if m and int(m.group(2)) > 0:
+            self.done, self.total = int(m.group(1)), int(m.group(2))
+            self.frac = self.done / self.total
+        elif (m := self.PERCENT.match(text)):
+            self.frac = int(m.group(1)) / 100
+        self.show()
+
+    def text(self) -> str:
+        if self.total:
+            at = f"{self.done} of {self.total} files ({self.frac:.0%})"
+        else:
+            at = f"{self.frac:.0%}" if self.frac is not None else "getting ready"
+        return f"{self.what}: {at}, {clock(time.time() - self.t0)}"
+
+    def show(self) -> None:
+        now = time.time()
+        if now - self.shown < (1 if self.live else 60):
+            return
+        self.shown = now
+        if self.live:
+            progress(self.text(), self.frac)
+        elif now - self.t0 >= 60:
+            say("  " + self.text())
+
+    def run(self, cmd, env=None) -> int:
+        """`cmd` with its output into the log; its exit code."""
+        cmd = [str(c) for c in cmd]
+        self.file.write("> " + " ".join(cmd) + "\n")
+        r = UI.run(cmd, env=env, sink=self.line) if UI is not None else None
+        if r is not None:
+            return r.returncode
+        import queue
+        import threading
+        lines: queue.SimpleQueue = queue.SimpleQueue()
+        with subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as p:
+            def read():
+                for raw in p.stdout:
+                    lines.put(raw)
+                lines.put(None)
+            threading.Thread(target=read, daemon=True).start()
+            while True:
+                try:
+                    raw = lines.get(timeout=1)
+                except queue.Empty:
+                    self.show()                        # (a long file: the time goes on)
+                    continue
+                if raw is None:
+                    break
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:             # (MSVC writes in the console's code page)
+                    text = raw.decode("oem" if os.name == "nt" else "latin-1", "replace")
+                self.line(text.rstrip("\r\n"))
+        return p.returncode
+
+    def close(self, stopped: str | None = None) -> None:
+        """The step's last line: what was compiled and where its output is - or, when it `stopped`, the log's last
+        lines and its path."""
+        self.file.close()
+        if self.live:
+            progress(None)
+        took = clock(time.time() - self.t0)
+        if stopped is None:
+            ok(f"{self.what}: " + (f"{self.total} files, " if self.total else "") + f"{took} (the compilers' output: "
+               f"{self.path})")
+            return
+        say(f"  {self.what}: stopped while {stopped} after {took} - the last lines of {self.path}:")
+        for text in self.tail:
+            say("    " + text)
+        say(f"  (all of it: {self.path}; MAYA_BUILD_OUTPUT=full shows every line as it comes)")
 
 
 def out(cmd):
@@ -410,6 +519,43 @@ def _cpuid_avx2() -> bool:
         return False
 
 
+def win_simd_features() -> list:
+    """What ggml-cpu's Windows build checks (FindSIMD.cmake: AVX, AVX2 + FMA, AVX-512 F/CD/BW/DQ/VL), asked from the
+    CPU itself (CPUID + XGETBV through the stubs above) instead of by running freshly built test programs, which
+    Windows Smart App Control can block - a blocked check reads as "the CPU lacks it" and ggml-cpu is silently built
+    for AVX only.  ['avx', 'avx2', 'fma', 'f16c', 'avx512'] or a part of it; [] when the CPU cannot be asked."""
+    try:
+        def cpuid(leaf):
+            regs = (ctypes.c_uint32 * 4)()
+            _run_stub(bytes([0x53, 0x49, 0x89, 0xC8, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2,
+                             0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08,
+                             0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3]), ctypes.addressof(regs), leaf)
+            return list(regs)
+        top = cpuid(0)[0]
+        ecx1 = cpuid(1)[2]
+        if not (ecx1 >> 27) & 1 or not (ecx1 >> 28) & 1:             # OSXSAVE, AVX
+            return []
+        xcr0 = (ctypes.c_uint32 * 2)()
+        _run_stub(bytes([0x49, 0x89, 0xC8, 0x31, 0xC9, 0x0F, 0x01, 0xD0,
+                         0x41, 0x89, 0x00, 0x41, 0x89, 0x50, 0x04, 0xC3]), ctypes.addressof(xcr0))
+        if xcr0[0] & 6 != 6:                                           # the OS saves XMM and YMM
+            return []
+        found = ["avx"]
+        ebx7 = cpuid(7)[1] if top >= 7 else 0
+        if (ebx7 >> 5) & 1:
+            found.append("avx2")
+        if (ecx1 >> 12) & 1:
+            found.append("fma")
+        if (ecx1 >> 29) & 1:
+            found.append("f16c")
+        need = (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31)  # AVX-512 F, DQ, CD, BW, VL (/arch:AVX512)
+        if ebx7 & need == need and xcr0[0] & 0xE0 == 0xE0:             # and the OS saves the ZMM / mask state
+            found.append("avx512")
+        return found
+    except Exception:
+        return []
+
+
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use)."""
     s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version,pci.bus_id",
@@ -484,20 +630,65 @@ def find_vcvars(cuda=True, nvcc=None):
     Given `nvcc` of CUDA 13.2 or newer - the release whose install guide first supports VS 2026's toolset - 2026
     is taken as well, but an installed older VS stays the pick: such a PC often has a CUDA 12.x toolkit next to
     the 13.2+ one, and 12.x takes only the older VS - the older one fits every toolkit the PC has.
-    ROCm's clang (the HIP build: cuda=False) takes a newer one too, 2019/2022 first."""
+    ROCm's clang (the HIP build: cuda=False) takes a newer one too, 2019/2022 first.  A standalone vswhere on PATH
+    is used when the Visual Studio Installer's copy is missing; both use the same component and version filters."""
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    if not vswhere.exists():
-        return None
+    if not vswhere.is_file():
+        located = shutil.which("vswhere.exe")
+        if not located:
+            return None
+        vswhere = Path(located)
     ranges = [["-version", "[16.0,18.0)"]]
     if not cuda or nvcc_takes_vs2026(nvcc):
         ranges.append(["-version", "[18.0,)"])
     for versions in ranges:
-        p = out([str(vswhere), "-latest", "-products", "*", *versions, "-requires",
+        p = out([str(vswhere), "-latest", "-prerelease", "-products", "*", *versions, "-requires",
                  "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"]).strip()
         v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat" if p else None
         if v and v.exists():
             return v
     return None
+
+
+BAD_MSVC_CUDA = ((14, 52), (13, 3))     # MSVC toolset 14.52 or newer with CUDA 13.3 or newer: nvcc's cudafe++ dies with
+                                        # 0xC0000005 (issue #992; Build Tools 18.12.0).  14.50 and 14.44 build fine.
+
+
+def msvc_toolsets(vcvars) -> list[tuple[int, int]]:
+    """The (major, minor) of each MSVC toolset installed beside that vcvars64.bat (VC/Tools/MSVC/14.44.35207 ->
+    (14, 44)), oldest first."""
+    try:
+        root = Path(vcvars).parents[2] / "Tools" / "MSVC"
+        names = [d.name for d in root.iterdir() if d.is_dir()]
+    except (OSError, IndexError):
+        return []
+    found = set()
+    for n in names:
+        m = re.match(r"(\d+)\.(\d+)\.", n)
+        if m:
+            found.add((int(m.group(1)), int(m.group(2))))
+    return sorted(found)
+
+
+def vcvars_args(vcvars, nvcc) -> tuple[str, str | None]:
+    """(what to put after the vcvars64.bat call, one line for the screen or None): vcvars64.bat takes the newest
+    MSVC toolset, and CUDA 13.3 with 14.52 or newer crashes in cudafe++ (BAD_MSVC_CUDA).  Where that pair would be
+    built, the newest toolset that is not part of it is asked for (` -vcvars_ver=14.50`); where there is none, the
+    default stays and the line names the fix.  Anything else (no nvcc, an older CUDA, an older toolset): "", None."""
+    v = nvcc_version(nvcc)
+    if v is None or v < BAD_MSVC_CUDA[1]:
+        return "", None
+    sets = msvc_toolsets(vcvars)
+    if not sets or sets[-1] < BAD_MSVC_CUDA[0]:
+        return "", None
+    good = [t for t in sets if t < BAD_MSVC_CUDA[0]]
+    bad = f"{sets[-1][0]}.{sets[-1][1]}"
+    if good:
+        t = f"{good[-1][0]}.{good[-1][1]}"
+        return f" -vcvars_ver={t}", f"MSVC {bad} crashes CUDA {v[0]}.{v[1]}'s compiler: building with the MSVC {t} toolset"
+    return "", (f"MSVC {bad} crashes CUDA {v[0]}.{v[1]}'s compiler (cudafe++ 0xC0000005) and no older toolset is "
+                "installed: in the Visual Studio Installer add the 'MSVC v143 - VS 2022 C++ x64/x86 build tools' "
+                "component (toolset 14.44), then run this again")
 
 
 # ------------------------------------------------------------------------------------------------ downloads
@@ -595,6 +786,18 @@ def check_shards(shards):
                  "delete it and run setup again (or copy the whole file into --gguf-dir)")
 
 
+def long_path(p: Path) -> Path:
+    """p in Windows' extended form (two backslashes, a question mark, a backslash, then the drive), which a path longer
+    than 260 characters needs; p itself on other systems."""
+    if os.name != "nt":
+        return p
+    s = os.path.abspath(str(p))
+    ext = "\\\\?\\"
+    if s.startswith(ext):
+        return Path(s)
+    return Path(ext + "UNC" + s[1:] if s.startswith("\\\\") else ext + s)
+
+
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = ROOT / "third_party" / "llama.cpp"
@@ -605,7 +808,11 @@ def get_llama_cpp():
              f"check out llama.cpp {LLAMA_CPP_COMMIT[:7]} there, or move the folder away")
     z = ROOT / "third_party" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
     download(LLAMA_CPP_ZIP, z, "llama.cpp source")
-    tmp = ROOT / "third_party" / "_unpack"
+    # Windows: llama.cpp's longest file name is 161 characters, and under third_party/_unpack/llama.cpp-<40 hex>/ the
+    # whole path passes Windows' 260 from a folder as short as a 6-letter user's project-maya (FileNotFoundError in the
+    # middle of the unpack).  The unpack, its move and its clean-up use Windows' extended form, which has no such limit.
+    tmp = long_path(ROOT / "third_party" / "_unpack")
+    llama_to = long_path(llama)
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         with zipfile.ZipFile(z) as f:
@@ -615,18 +822,18 @@ def get_llama_cpp():
         z.with_name(z.name + ".done").unlink(missing_ok=True)
         fail(f"{z.name} is damaged (the download was cut short)", "run the setup again: it downloads it anew")
     top = next(tmp.iterdir())
-    shutil.rmtree(llama, ignore_errors=True)
+    shutil.rmtree(llama_to, ignore_errors=True)
     # PR #63: on Windows a rename can fail with PermissionError while an antivirus scanner still holds a file of the
     # fresh unpack; shutil.move falls back to copy-and-delete, and a few retries let the scanner finish.  The target
     # is `llama` itself - moving into its parent would keep the zip's `llama.cpp-<sha>` folder name.
     for attempt in range(5):
         try:
-            shutil.move(str(top), str(llama))
+            shutil.move(str(top), str(llama_to))
             break
         except PermissionError:
             if attempt == 4:
                 raise
-            shutil.rmtree(llama, ignore_errors=True)   # a partial copy from the failed attempt
+            shutil.rmtree(llama_to, ignore_errors=True)   # a partial copy from the failed attempt
             time.sleep(2)
     shutil.rmtree(tmp, ignore_errors=True)
     z.unlink(missing_ok=True)
@@ -824,6 +1031,40 @@ def is_wsl() -> bool:
     return sys.platform.startswith("linux") and "microsoft" in platform.uname().release.lower()
 
 
+def wsl_windows_drive(path, mounts: str | None = None) -> bool:
+    """Under WSL2: `path` is on a Windows drive (C:\\ as /mnt/c: a 9P / drvfs mount), which Linux reads through
+    WSL's file-sharing layer - several times slower than its own disk.  False anywhere else.  mounts: /proc/mounts'
+    text (tests)."""
+    if mounts is None:
+        if not is_wsl():
+            return False
+        try:
+            mounts = Path("/proc/mounts").read_text()
+        except OSError:
+            return False
+    p = str(path) if str(path).startswith("/") else os.path.abspath(str(path))
+    best, kind = "", ""
+    for line in mounts.splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        mnt = f[1].replace("\\040", " ")
+        if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+            best, kind = mnt, f[2]
+    return kind in ("9p", "drvfs", "v9fs")
+
+
+def wsl_host_ram_gb(exe: str = "powershell.exe") -> float:
+    """Under WSL2: the Windows PC's RAM in GiB (WSL2 gives Linux part of it - half by default); 0.0 when unknown."""
+    if not is_wsl() or not shutil.which(exe):
+        return 0.0
+    try:
+        return int(out([exe, "-NoProfile", "-Command",
+                        "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"]).strip()) / 2**30
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def hardware_key(cfg: dict) -> str:
     """What a calibration is valid for: this GPU, CPU and RAM, and the model with its context and images setting
     (the context's KV cache and the image encoder take VRAM from the expert cache)."""
@@ -868,3 +1109,144 @@ def calibrate_config(cfg_path: Path) -> bool:
 def saved_calibration(cfg: dict) -> dict | None:
     """The settings an earlier calibration found for this PC and model, if any."""
     return (load_settings().get("calibration") or {}).get(hardware_key(cfg))
+
+
+# ---- Intel GPUs (the SYCL engine, maya.py's --backend intel): which cards a PC has, and whether one can run it.
+# Discrete Arc cards only: Alchemist (A-series, PCI device 56xx) and Battlemage (B-series, e20x .. e22x).  A PC whose
+# only Intel GPU is the processor's own (UHD, Iris Xe, Arc Graphics of a Core Ultra) is told so in words.
+INTEL_ARC_FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
+INTEL_MIN_VRAM_GB = 8.0   # (below it the dense weights and a useful share of the experts do not fit)
+
+
+def intel_family(device_id: int):
+    """The discrete Arc family of a PCI device id (vendor 8086), None for an integrated GPU or an unknown one."""
+    for (lo, hi), name in INTEL_ARC_FAMILIES:
+        if lo <= device_id <= hi:
+            return name
+    return None
+
+
+def parse_intel_adapters(txt: str) -> list:
+    """Windows' display class entries (windows_intel_adapters' JSON) as GPUs: name, device id, family, memory."""
+    try:
+        rows = json.loads(txt) if txt and txt.strip() else []
+    except ValueError:
+        return []
+    found = []
+    for r in rows if isinstance(rows, list) else [rows]:
+        m = re.search(r"ven_8086&dev_([0-9a-f]{4})", str(r.get("MatchingDeviceId") or ""), re.I)
+        if not m:
+            continue
+        dev = int(m.group(1), 16)
+        try:
+            vram = int(r.get("HardwareInformation.qwMemorySize") or 0) / 2 ** 30
+        except (TypeError, ValueError):
+            vram = 0.0
+        fam = intel_family(dev)
+        found.append({"index": len(found), "name": str(r.get("DriverDesc") or f"Intel GPU ({dev:04x})"),
+                      "vram_gb": vram, "device": dev, "family": fam, "discrete": fam is not None,
+                      "driver": str(r.get("DriverVersion") or ""), "vendor": "intel"})
+    return found
+
+
+def windows_intel_adapters(exe: str = "powershell") -> list:
+    """Windows' display adapters of vendor 8086 (the registry's display class).  exe: WSL2 asks the Windows side's
+    powershell.exe."""
+    ps = ("Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
+          "\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.MatchingDeviceId -match 'ven_8086' } | "
+          "Select-Object DriverDesc, MatchingDeviceId, DriverVersion, 'HardwareInformation.qwMemorySize' | "
+          "ConvertTo-Json -Compress")
+    return parse_intel_adapters(out([exe, "-NoProfile", "-Command", ps]))
+
+
+def intel_gpus(drm=None) -> list:
+    """Intel GPUs: Windows' display adapters, on Linux the kernel's DRM cards (i915 / xe; no oneAPI needed).  A
+    card's memory on Linux is the size of its memory window (PCI resource 2), which a discrete Arc card with
+    Resizable BAR on shows whole.  Under WSL2 the kernel shows no card: Windows' own list is asked there (its
+    powershell.exe, where WSL runs Windows programs), else [] - the engine still finds the card."""
+    if WIN and drm is None:
+        return windows_intel_adapters()
+    base = Path(drm or "/sys/class/drm")
+    found = []
+    if drm is None and is_wsl() and shutil.which("powershell.exe"):
+        found = windows_intel_adapters("powershell.exe")
+        if found:
+            return found
+    if not base.is_dir():
+        return found
+    for card in sorted(p for p in base.iterdir() if re.fullmatch(r"card\d+", p.name)):
+        dev = card / "device"
+        try:
+            if int((dev / "vendor").read_text().strip(), 16) != 0x8086:
+                continue
+            did = int((dev / "device").read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        vram = 0.0
+        try:
+            lo, hi, _ = (int(x, 16) for x in (dev / "resource").read_text().splitlines()[2].split())
+            vram = (hi - lo + 1) / 2 ** 30 if hi > lo else 0.0
+        except (OSError, ValueError, IndexError):
+            pass
+        fam = intel_family(did)
+        found.append({"index": len(found), "name": f"Intel Arc ({fam}, {did:04x})" if fam else f"Intel GPU ({did:04x})",
+                      "vram_gb": vram if fam else 0.0, "device": did, "family": fam, "discrete": fam is not None,
+                      "driver": "", "vendor": "intel"})
+    return found
+
+
+def intel_verdict(gpus) -> tuple:
+    """(usable cards, the message for a PC without one - None when a card is there)."""
+    arc = [g for g in gpus if g["discrete"]]
+    ok = [g for g in arc if not g["vram_gb"] or g["vram_gb"] >= INTEL_MIN_VRAM_GB]
+    if ok:
+        return ok, None
+    if arc:
+        return [], (f"{arc[0]['name']} has {arc[0]['vram_gb']:.0f} GB of memory: Maya's Intel engine needs a discrete "
+                    f"Arc card with {INTEL_MIN_VRAM_GB:.0f} GB or more")
+    if gpus:
+        return [], (f"{gpus[0]['name']} is the processor's integrated GPU: not supported. Maya's Intel engine runs on "
+                    "discrete Arc cards (A-series and B-series); an NVIDIA or AMD GPU works too "
+                    "(--backend cuda / --backend hip)")
+    return [], "no Intel GPU found"
+
+
+def find_oneapi(roots=None):
+    """Intel's oneAPI DPC++ compiler for the Intel engine's build: {"root", "setvars", "compiler" (icx on Windows,
+    icpx on Linux), "lib_dirs" (the SYCL runtime the engine starts with)}, or None.  Looked for in ONEAPI_ROOT, then
+    the installer's own folders."""
+    if roots is None:
+        roots = [os.environ.get("ONEAPI_ROOT")]
+        if WIN:
+            roots += [os.path.join(os.environ.get(k) or d, "Intel", "oneAPI")
+                      for k, d in (("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("ProgramFiles", r"C:\Program Files"))]
+        else:
+            roots += ["/opt/intel/oneapi", str(Path.home() / "intel" / "oneapi")]
+    for r in [Path(x) for x in roots if x]:
+        setvars = r / ("setvars.bat" if WIN else "setvars.sh")
+        latest = r / "compiler" / "latest"
+        comp = latest / "bin" / ("icx.exe" if WIN else "icpx")
+        if setvars.is_file() and comp.is_file():
+            libs = [latest / "bin"] if WIN else [latest / "lib"]
+            return {"root": str(r), "setvars": str(setvars), "compiler": str(comp),
+                    "lib_dirs": [str(d) for d in libs if d.is_dir()]}
+    return None
+
+
+def oneapi_env(one: dict, vcvars=None) -> dict:
+    """The environment after oneAPI's setvars (on Windows after Visual Studio's vcvars64.bat first, whose linker and
+    headers icx uses): the build's.  {} when the script gave nothing."""
+    if WIN:
+        with tempfile.TemporaryDirectory() as t:
+            bat = Path(t) / "env.bat"
+            bat.write_text("@echo off\r\n" + (f'call "{vcvars}" >nul 2>&1\r\n' if vcvars else "") +
+                           f'call "{one["setvars"]}" >nul 2>&1\r\necho ==MAYA-ENV==\r\nset\r\n', encoding="utf-8")
+            txt = out(["cmd", "/c", str(bat)])
+    else:
+        txt = out(["bash", "-c", f'. "{one["setvars"]}" >/dev/null 2>&1; echo ==MAYA-ENV==; env'])
+    env = {}
+    for line in txt.split("==MAYA-ENV==", 1)[-1].splitlines() if "==MAYA-ENV==" in txt else []:
+        k, sep, v = line.partition("=")
+        if sep and k and not k.startswith("=") and re.fullmatch(r"[A-Za-z_()][A-Za-z0-9_()]*", k):
+            env[k] = v
+    return env

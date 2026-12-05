@@ -1,0 +1,58 @@
+# Tuning and settings
+
+Everything on this page is optional: the engine sizes itself for the PC it runs on. Back to the
+[README](../README.md).
+
+On Linux ROCm, see [device allowlisting](ROCM-DEVICE-ALLOWLIST.md) for running Maya on selected physical GPUs.
+
+The settings below are environment variables named `MAYA_*`: set them before a start, or keep them in the config
+with `./maya.sh --setup --env MAYA_NAME=value`.
+
+The switches that turn something off - `MAYA_GLM_NO_SPEC` (no drafting on a split: token by token), `MAYA_GLM_NO_MTP`
+(the NextN draft block not loaded) and `MAYA_GLM_NO_PREFILL` (prompts read token by token) - are on with `1`, and off
+when unset or set to `0`, `false`, `off`, `no` or nothing. (Before v1.1.56 any value turned them on, `0` included.)
+
+Responses API cache, background queue, event/reader limits and owner quotas are
+server settings under `MAYA_GLM_RESPONSES_*`, with defaults and units in
+[Responses settings](RESPONSES.md#settings-and-metrics). They can be set in the same
+config `env` block; response storage and background work remain request opt-ins.
+
+The engine sizes itself: it splits the layers across the GPUs it is given (up to 16; with more than two, each GPU
+takes layers in proportion to its free VRAM), fills each GPU's free VRAM with experts, sizes its RAM tier from the
+free RAM, and measures the CPU against the PCIe link at start to decide how many RAM experts the CPU computes itself.
+
+**Tuning for your PC** (`./maya.sh --calibrate`, also offered at the end of the setup): that start-up guess times one
+expert each way; the tuning measures the real output speed instead, in one engine run (about 10-15 minutes, most of
+it loading the model), with a few splits of the RAM-tier experts between the CPU and the PCIe link and with fewer CPU
+threads - more threads than the memory can feed only wait, and on a hybrid CPU the efficiency cores can hold the rest
+up - and, on one GPU whose CPUs show no SMT siblings, with more (up to the CPUs less two, while each count beats the
+best so far: a VM's vCPUs have no SMT siblings, so the engine takes two thirds of them, and a 16-vCPU guest decoded
+fastest with 14) - and, when part of the model is read from the SSD, with smaller disk reads (the best size depends on the drive and
+its driver). Every measurement answers prompts it has not answered before, as a chat's text is new to the expert tiers (the
+same few answers over and over left VRAM holding exactly their experts, and the speed it reported was one no chat
+reached), and the engine saves no learned expert profile (`--expert-profile-save`) and works on a copy of a usage
+file (`MAYA_GLM_USAGE`), so the tuning's answers do not change what the
+next start loads first. A setting is kept when it is more than 3% faster than the engine's own choice. The result
+goes into the config's `"env"` (`MAYA_GLM_PCIE_SHARE`, `MAYA_GLM_CPU_LANE`, `MAYA_GLM_READ_CHUNKS`) and into
+`~/.config/project-maya/calibration.json` for this PC, model and context, so setting up again keeps it. Stop a
+running server first: the tuning needs the GPU(s).
+
+**The CPUs the engine runs on.** The CPU lane's threads share the engine's CPUs with the thread that issues every
+decode step and with the expert tiers' service threads (one a GPU), which are busy most of the time while experts sit in
+RAM; the lane's idle workers also spin for a while after each batch. The default thread count leaves a third of the
+cores to them only when the engine may use every CPU of a PC whose cores have no SMT siblings. Confined to fewer CPUs
+(`taskset`, a container's cpuset), the lane takes a thread for every core it may use, and a decode step then waits for
+a time slice as well as for its experts. So give the engine all the CPUs you can, on a hybrid CPU the efficiency cores
+as well as the performance cores, or, where it has to stay confined, set `MAYA_GLM_CPU_LANE` (`MAYA_GLM_CPU_LANE<n>`)
+lower so a few of its cores stay free. The start log says how many threads each GPU's lane has and what an expert
+costs there (`glm fast: CUDA0 CPU lane: 8 threads, an expert ... ms on the CPU vs ... ms over PCIe`).
+
+These settings change what the engine chooses (put them in the config with `--env`, or into its `"env"` block):
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_GLM_EXPERT_HELPER` | unset (off) | Experimental native-GGUF expert helper: the visible GPU index (`1`, not a Boolean). GPU 0 keeps the trunk and MTP; the helper owns a complementary expert cache, with heat-coordinated replacement and GPU quantization/reduction. Alone: `MAYA_GLM_SPLIT=0`, without `--layer-split`. Beside a layer split (`MAYA_GLM_SPLIT=auto` or boundaries): the helper's device is left out of the split and each part owns its own share of the helper over its own layers - two cards and a Ryzen AI Max APU as the unified-memory helper; `MAYA_GLM_DEVS` may name the split's devices (never the helper's). Unset this variable to disable. UMA helpers alias the pinned RAM tier; discrete helpers use their VRAM. See [AMD helper setup and scope](AMD_MAYA.md#experimental-expert-helper) |
+| `MAYA_GLM_EXPERT_HELPER=link`, `MAYA_GLM_HELPER_EXE`, `MAYA_GLM_HELPER_DEVICE` | unset (off) | Experimental, Linux: the expert helper as a program of its own, so the two GPUs may be of different makers (an NVIDIA card leads in a CUDA build; an AMD APU helps with `maya-glm-helper` of a HIP build, named by `MAYA_GLM_HELPER_EXE`; `MAYA_GLM_HELPER_DEVICE` its GPU, default 0). The lead keeps its RAM tier in shared memory, which the helper maps and registers with its own GPU, so it reads the experts it owns in place; requests and answers pass through one shared block. One trunk GPU (`MAYA_GLM_SPLIT=0`), native GGUF experts. Prompts are unchanged (the lead streams its non-VRAM experts). Answers differ from one GPU alone in the last bits |
+| `MAYA_GLM_HELPER_DMABUF` | on (Linux, an AMD `maya-glm-helper`) | how an AMD helper maps the lead's shared RAM tier: on, its pages are wrapped in dma-bufs (`/dev/udmabuf`, pieces of the module's size limit, 64 MB by default) and imported at one GPU address range - pinned buffers the AMD driver does not track, so the kernel's memory compaction no longer stops the helper's queues (a registered 137 GB tier was stopped for seconds to minutes while the driver re-validated it: the GLM-5.3 744B link-mode freezes). The same pages and bytes: answers are unchanged. A `maya-glm-helper: a N GB RAM-tier block imported as K GPU buffers` line says so; without access to `/dev/udmabuf` (or any step failing) the block is registered as before (`... registered instead`). `0`: registered (in `MAYA_GLM_HELPER_REG_GB` pieces), as before |
+| `MAYA_GLM_HELPER_EXL3` | unset (off) | `1`: an EXL3 pack's experts may use `MAYA_GLM_EXPERT_HELPER` too (opt-in; without it an EXL3 pack refuses the helper, as before). The helper owns experts of the mul1 (`cb 2`) layers only, those the CPU lane's EXL3 kernel takes; the other layers' (and the MTP layer's) stay with the trunk's PCIe fetch, one `glm helper: layer N's EXL3 experts stay off` line each. It runs the same decode kernels as the trunk on its own GPU (`MAYA_GLM_EXL3_DECODE<n>`); a Pascal helper (sm_61/62: GTX 10, P4000, P40) takes `legacy-f32` unless `MAYA_GLM_EXL3_DECODE<n>` or `MAYA_GLM_EXL3_DECODE` names its kernels (a `glm helper: CUDA<n> (sm_61) decodes its EXL3 experts with ...` line). `MAYA_GLM_HELPER_CHECK` checks it against the part's GPU |
+| `MAYA_GLM_HELPER_OVERLAP` | unset (off) | `1`: in a decode route with experts for both the expert helper (`MAYA_GLM_EXPERT_HELPER`) and the CPU lane, the helper's cal

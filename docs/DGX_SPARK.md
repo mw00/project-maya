@@ -191,10 +191,12 @@ prompt, reported by @ericoh88 on v1.1.15); the row above it is this build, at 21
 
 ## Drafting (DFlash2) and several requests at once
 
-The pack this setup uses (Maya-S-v2-IQ2_XXS) has no MTP draft block, so a plain install decodes token by token. Two
-ways to get more out of the machine were measured here. **They are mutually exclusive**: with `--parallel` above 1 the
-several-conversation scheduler decodes without the drafter (`src/program/generate.cpp`: `glm dflash: not used with
-MAYA_GLM_SEQS=%d`), so each lives in its own config and only one runs at a time.
+The pack this setup uses (Maya-S-v2-IQ2_XXS) carries an MTP draft block (blk.45), but on CUDA the MTP decode is off
+unless `MAYA_GLM_MTP_DECODE=1`, and on GB10 it does not raise decode (16.9 vs 17.0 tok/s on v1.1.88), so a plain
+install decodes token by token. Two ways to get more out of the machine were measured here. **They are mutually
+exclusive**: with `--parallel` above 1 the several-conversation scheduler decodes without the drafter
+(`src/program/generate.cpp`: `glm dflash: not used with MAYA_GLM_SEQS=%d`), so each lives in its own config and only
+one runs at a time.
 
 ### DFlash2 - the default config
 
@@ -235,7 +237,7 @@ arguments, `--parallel 4`, no `--dflash` - the drafter is not used with it - and
 MAYA_CONFIG=$PWD/maya-maya-s-v2-iq2_xxs-parallel4.json ./serve-maya.sh
 ```
 
-Measured with the engine's own multi bench (`STRATA_GLM_MULTI_BENCH=4,512,256`: four synthetic 512-token prompts,
+Measured with the engine's own multi bench (`MAYA_GLM_MULTI_BENCH=4,512,256`: four synthetic 512-token prompts,
 256 greedy tokens each, sequence 0 alone first as the reference):
 
 | | tokens/s | |
@@ -259,7 +261,7 @@ the size): with four running, the VRAM hit was 99.8% and a token saw 0.67 disk r
 
 | | | |
 | --- | --- | --- |
-| DFlash2 drafter | **done** | +8% sampled / +26% greedy decode, the same answers; the default config drafts now |
+| DFlash2 drafter | **done** | +8% sampled / +26% greedy decode, every token checked by the model; the default config drafts now |
 | `--parallel 4` | **done** | 1.80x for four at once, identical tokens; the second config |
 | Vision | not used | `--no-vision`: the encoder builds for sm_121, but its 1.1 GB of files and ~320 MB on the GPU buy nothing here |
 | The 27-29 s load | skipped | agreed not worth the work: only the first start is slower, the steady state is not |

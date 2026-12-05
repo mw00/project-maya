@@ -1,0 +1,23 @@
+## The 8K sequence: chunk sizes (reference = a token path)
+V100 token path / V100 batched default, one chunk | j:jtok | j:jbat | tail
+V100 token path / V100 batched default, chunks of 2560 | j:jtok | j:jpf2560 | tail
+V100 token path / V100 batched all FP16, one chunk | j:jtok | j:jbat1 | tail
+V100 token path / V100 batched all FP16, chunks of 2560 | j:jtok | j:jpf2560b1 | tail
+V100 token path / V100 batched all FP16, chunks of 4096 | j:jtok | j:jpf4096b1 | tail
+V100 batched all FP16: one chunk / chunks of 2560 | j:jbat1 | j:jpf2560b1 | tail
+V100 batched default: one chunk / chunks of 2560 | j:jbat | j:jpf2560 | tail
+V100 token path / Intel token path | j:jtok | u:itok | tail
+V100 token path / Intel batched FP16, auto (2560: 4 chunks) | j:jtok | u:ibat | tail
+V100 token path / Intel batched FP16, --prefill 4096 (2 chunks) | j:jtok | u:ipf4096 | tail
+V100 token path / Intel batched FP16, --prefill 8192 (1 chunk) | j:jtok | u:ipf8192 | tail
+V100 token path / Intel batched 8-bit rows, auto | j:jtok | u:ibatq8 | tail
+V100 token path / Intel batched 8-bit rows, --prefill 4096 | j:jtok | u:ipf4096q8 | tail
+V100 token path / Intel batched 8-bit rows, --prefill 8192 | j:jtok | u:ipf8192q8 | tail
+Intel token path / Intel batched FP16, auto | u:itok | u:ibat | tail
+Intel token path / Intel batched FP16, --prefill 4096 | u:itok | u:ipf4096 | tail
+Intel token path / Intel batched FP16, --prefill 8192 | u:itok | u:ipf8192 | tail
+Intel batched FP16: auto / --prefill 4096 | u:ibat | u:ipf4096 | tail
+Intel batched FP16: auto / --prefill 8192 | u:ibat | u:ipf8192 | tail
+Intel batched FP16 auto, run twice | u:ibat | u:ibatB | tail
+V100 batched all FP16 one chunk / Intel batched FP16 --prefill 8192 | j:jbat1 | u:ipf8192 | tail
+V100 batched all FP16 chunks of 2560 / Intel batched FP16 auto | j:jpf2560b1 | u:ibat | tail

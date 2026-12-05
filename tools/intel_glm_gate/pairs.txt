@@ -1,0 +1,38 @@
+## Baselines: NVIDIA (V100) against itself
+V100 token path, run twice | j:jtok | j:jtokB | all
+V100 token path / the same with the CPU lane on | j:jtok | j:jtoklane | all
+V100 token path / V100 token path, F32 attention (MLA_V70=0) | j:jtok | j:jtokf32 | all
+V100 token path / the same with the FP16 latent cache (--kv fp16) | j:jtok | j:jtokfp | all
+V100 batched default, run twice | j:jbat | j:jbatB | tail
+V100 token path / V100 batched default | j:jtok | j:jbat | tail
+V100 token path / V100 batched 8-bit tiles | j:jtok | j:jbat0 | tail
+V100 token path / V100 batched all FP16 | j:jtok | j:jbat1 | tail
+V100 batched default / V100 batched 8-bit tiles | j:jbat | j:jbat0 | tail
+V100 batched default / V100 batched all FP16 | j:jbat | j:jbat1 | tail
+V100 batched 8-bit tiles / V100 batched all FP16 | j:jbat0 | j:jbat1 | tail
+## Intel token path
+V100 token path / Intel token path | j:jtok | u:itok | all
+V100 token path / Intel token path | j:jtok | u:itok | tail
+V100 token path F32 attention / Intel token path | j:jtokf32 | u:itok | all
+Intel token path, run twice | u:itok | u:itokB | all
+Intel token path / the same with the CPU lane on | u:itok | u:itoklane | all
+V100 token path / Intel token path with the CPU lane on | j:jtok | u:itoklane | all
+## Intel batched path against the NVIDIA token path
+V100 token path / Intel batched FP16 (default, oneMKL) | j:jtok | u:ibat | tail
+V100 token path / Intel batched 8-bit rows (oneMKL) | j:jtok | u:ibatq8 | tail
+V100 token path / Intel batched FP16, own kernels | j:jtok | u:iown | tail
+V100 token path / Intel batched 8-bit rows, own kernels | j:jtok | u:iownq8 | tail
+## Intel batched path against Intel's own token path and against itself
+Intel token path / Intel batched FP16 (default) | u:itok | u:ibat | tail
+Intel token path / Intel batched 8-bit rows | u:itok | u:ibatq8 | tail
+Intel token path / Intel batched FP16, own kernels | u:itok | u:iown | tail
+Intel batched FP16, run twice | u:ibat | u:ibatB | tail
+Intel batched FP16 oneMKL / own kernels | u:ibat | u:iown | tail
+Intel batched FP16 / Intel batched 8-bit rows | u:ibat | u:ibatq8 | tail
+## Batched against batched, like routes
+V100 batched all FP16 / Intel batched FP16 | j:jbat1 | u:ibat | tail
+V100 batched all FP16 / Intel batched 8-bit rows | j:jbat1 | u:ibatq8 | tail
+V100 batched 8-bit tiles / Intel batched 8-bit rows | j:jbat0 | u:ibatq8 | tail
+V100 batched 8-bit tiles / Intel batched FP16 | j:jbat0 | u:ibat | tail
+V100 batched default / Intel batched FP16 | j:jbat | u:ibat | tail
+V100 batched default / Intel batched 8-bit rows | j:jbat | u:ibatq8 | tail

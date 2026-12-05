@@ -57,7 +57,7 @@ class _Glm53Api(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # (each part undone by a class cleanup as soon as it exists: a start that fails half-way leaves nothing behind)
-        env_patch = mock.patch.dict(os.environ, {"STRATA_GPU_RELEASE_S": "0"})
+        env_patch = mock.patch.dict(os.environ, {"MAYA_GPU_RELEASE_S": "0"})
         env_patch.start()
         cls.addClassCleanup(env_patch.stop)
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=WIN)
@@ -485,15 +485,15 @@ class ThinkingBudget(_Glm53Api):
 # GLM-5.3-Flash's engine prints (src/program/generate.cpp: the glm-fast serve start, its decode loop's STAT every 8
 # tokens, the 10-field DONE)
 REAL_INFO = ("context kv kv_resident expert_slots expert_cache_mib engine_kind experts vram_slots vram_gb ram_slots "
-             "ram_gb mtp dflash vision_lend cpu_threads cpu_threads_max pcie_share logit_bias").split()
+             "ram_gb mtp dflash vision_lend cpu_threads cpu_threads_max pcie_share logit_bias prefill_batched").split()
 REAL_STAT = ("tok_s ms_tok vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb disk_gb "
              "draft_acc draft_off").split()
 REAL_VRAM = "dev pci total free weights kv kv_ram act drafter window pool tail borrow vision slots ctx layers".split()
 # what monitor.js reads from INFO that GLM's engine does not print: DeepSeek's (its n-gram memory, its helper GPU) and
 # the Windows-APU line (INFO gpu_commit_capped_gb / pagefile_hint_gb: printed beside the first only when the page file
-# keeps experts off the GPU) - and the server's own max_context
+# keeps experts off the GPU), Inkling 2's CPU lane (INFO lane=0: its mode without one) - and the server's own max_context
 NOT_GLM_INFO = {"engram_lookups", "helper_allocated_bytes", "helper_slots", "gpu_commit_capped_gb", "pagefile_hint_gb",
-                "max_context"}
+                "max_context", "lane"}
 
 
 def printf_keys(src: str, start: str, must: str = "") -> list[list[str]]:
@@ -561,6 +561,7 @@ class MonitorFigures(_Glm53Api):
                   "kv_ctx", "kv_gb", "max_context"):
             self.assertIsNotNone(eng.get(k), k)
         self.assertEqual(eng["speculation"], ["MTP"])                   # (INFO mtp=1: the drafting it runs)
+        self.assertEqual(eng["prefill_batched"], 0)
         now = m["tiers"]["now"]
         for k in REAL_STAT:
             self.assertIsInstance(now.get(k), float, k)

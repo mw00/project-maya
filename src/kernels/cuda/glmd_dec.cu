@@ -1,10 +1,10 @@
 // src/kernels/cuda/glmd_dec.cu - glm-dsa L1-4: the decode attention of mla2 shaped for the GPU (see
-// include/strata/kernels/glmd_dec.hpp).  glm-dsa only: mla2 (glmd_fast.cu) calls it.  CUDA and HIP builds; on HIP the
+// include/maya/kernels/glmd_dec.hpp).  glm-dsa only: mla2 (glmd_fast.cu) calls it.  CUDA and HIP builds; on HIP the
 // warps are hip_compat's 32-lane ones (wave64 cards: the half-wavefront mapping), and dev_cfg's device policy decides
 // where it runs (S7b).
-#include "strata/kernels/glmd_dec.hpp"
+#include "maya/kernels/glmd_dec.hpp"
 
-#include "strata/core/glm_env.hpp"
+#include "maya/core/glm_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -262,13 +262,13 @@ struct DevCfg {
     bool on = false;
 };
 
-// The device's default (STRATA_GLMD_MLA_DEC unset or auto).  A CUDA build: wherever it fits (L1-4's default,
+// The device's default (MAYA_GLMD_MLA_DEC unset or auto).  A CUDA build: wherever it fits (L1-4's default,
 // unchanged).  A HIP build: only on the archs where it was measured faster than mla2's own kernels, in the bench and in
 // GLM-5.3's decode - gfx1151 (Radeon 8060S / 8065S, Strix / Gorgon Halo; SUN-NOTES S7b) - and mla2's kernels on every
 // other AMD arch until someone measures it there (it builds and fits on all of them: 55 KB of LDS a block).
-// STRATA_GLMD_MLA_DEC=1 takes it on any device it fits; =0 keeps mla2's kernels everywhere (decode_mla's legacy_attn).
+// MAYA_GLMD_MLA_DEC=1 takes it on any device it fits; =0 keeps mla2's kernels everywhere (decode_mla's legacy_attn).
 bool auto_device(int dev) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
     return std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0;
@@ -312,17 +312,18 @@ const DevCfg& dev_cfg() {
         }
         cudaGetLastError();
     }
-    const int sw = strata::glmenv::parse(std::getenv("STRATA_GLMD_MLA_DEC"));
-    c.on = c.hpw > 0 && (sw == strata::glmenv::kOn || auto_device(dev));
+    const int sw = maya::glmenv::parse(std::getenv("MAYA_GLMD_MLA_DEC"));
+    c.on = c.hpw > 0 && (sw == maya::glmenv::kOn || auto_device(dev));
     return c;
 }
 
 }  // namespace
 
-bool mla_dec_ok(int n_head, int kv_lora, int qk_rope) {
+bool mla_dec_ok(int n_head, int kv_lora, int qk_rope, bool any_device) {
     if (kv_lora != kLora || qk_rope != kRope || n_head <= 0) return false;
     const DevCfg& c = dev_cfg();
-    return c.on && n_head % (kWarps * c.hpw) == 0;
+    // (any_device: where it fits - hpw > 0 - whatever auto_device and MAYA_GLMD_MLA_DEC say)
+    return (c.on || (any_device && c.hpw > 0)) && n_head % (kWarps * c.hpw) == 0;
 }
 
 int mla_dec_splits(int n_head) {
@@ -336,10 +337,10 @@ size_t mla_dec_part_bytes(int n_head) { return (size_t) kMaxSplits * n_head * kP
 
 bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
              const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
-             int qk_rope, float scale, float* part, float* ctx, void* stream) {
-    if (!mla_dec_ok(n_head, kv_lora, qk_rope) || !q_abs || !q || !lat || !k_pe || !part || !ctx || n_sel < 0 ||
-        (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) || ((uintptr_t) k_pe & 15u) ||
-        ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
+             int qk_rope, float scale, float* part, float* ctx, void* stream, bool any_device) {
+    if (!mla_dec_ok(n_head, kv_lora, qk_rope, any_device) || !q_abs || !q || !lat || !k_pe || !part || !ctx ||
+        n_sel < 0 || (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) ||
+        ((uintptr_t) k_pe & 15u) || ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
         return false;
     cudaStream_t s = (cudaStream_t) stream;
     const DevCfg& c = dev_cfg();

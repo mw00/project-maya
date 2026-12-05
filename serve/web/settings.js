@@ -2,17 +2,17 @@
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
 // shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
 // model's name, the API key and the examples on one page, as in v1.1.52; MCP tools), Usage (the API prices the sidebar's
-// Saved counts with), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
+// Saved counts with; Token usage: the tokens by day, model and client), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  Each page is inset groups of rows (the grouped look); on a phone the dialog opens
 // on the list of pages and a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, SUPPORT_URL, api, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
+import {MOD, SUPPORT_URL, api, cfmt, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {GLM_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
-import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
+import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {TurboButton} from "./turbo.js";
@@ -24,7 +24,8 @@ const GROUPS = [
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "tools", label: "MCP tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "savings", label: "Usage and savings", icon: "dollar"}]},
+  {label: "Usage", items: [{id: "usage", label: "Token usage", icon: "chart", badge: "new"},
+                           {id: "savings", label: "Usage and savings", icon: "dollar"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
   {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
 ];
@@ -45,7 +46,13 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
   <span class="set-row__ctl">${children}</span></div>`;
 
 // the engines by their INFO engine_kind
-const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)"};
+const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
+                 hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)"};
+// maya-ling's INFO spec=: what its start decided (the measurement where --drafting is auto)
+const LING_SPEC = {"mtp+lookup": "MTP and the prompt lookup: the model's draft block and text copied from the chat propose tokens, the full model checks them",
+                   mtp: "MTP: the model's draft block proposes the next tokens, the full model checks them",
+                   lookup: "The prompt lookup: text copied from the chat proposes tokens, the full model checks them",
+                   off: "off (the config's --drafting off, or faster without it on this PC, or no draft block in this model file)"};
 
 // ------------------------------------------------------------------ General
 function General() {
@@ -141,10 +148,23 @@ function ThinkBudget() {
 }
 
 // ------------------------------------------------------------------ Chat defaults (sampling)
+// a change saves at once: a small "Saved" after the title says so, then fades (it keeps its room on the title's line, so
+// nothing moves; the status region stays, so a screen reader hears each save)
+export const SAVED_MS = 1600;
+function useSaved() {
+  const [on, setOn] = useState(false), timer = useRef(null);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const flash = () => { setOn(true); clearTimeout(timer.current); timer.current = setTimeout(() => setOn(false), SAVED_MS); };
+  return [on, flash];
+}
+const Saved = ({on}) => html`<span class=${`set-saved${on ? " is-on" : ""}`}>
+  <span class="set-saved__mark" aria-hidden="true"><${Icon} name="check" sm/>Saved</span>
+  <span class="set-saved__say" role="status" aria-live="polite">${on ? "Saved" : ""}</span></span>`;
 function ChatDefaults() {
   const t = +P.temperature, greedy = t === 0, preset = presetOf(P);
   const titles = thinkTitles();
-  const set = (patch) => { savePrefs(patch); syncShared(); };
+  const [saved, flashSaved] = useSaved();
+  const set = (patch) => { savePrefs(patch); syncShared(); flashSaved(); };
   // the running model's recommended values (its run config: the model card's) say so
   const isDefault = (k) => !greedy && Math.abs(+P[k] - (+DEFAULTS[k] || 0)) < 1e-9;
   const sliders = [
@@ -167,7 +187,8 @@ function ChatDefaults() {
   const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
     ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
     : "API clients get them for anything they don't set themselves.";
-  return html`<${Head} title="Chat defaults" intro=${`How ${modelName(S.health.model)} writes new answers. Each model keeps its own.`}>
+  return html`<${Head} title=${html`Chat defaults<${Saved} on=${saved}/>`}
+      intro=${`How ${modelName(S.health.model)} writes new answers. Each model keeps its own.`}>
       <${TurboButton}/><//>
     <${ModelCtx}/>
     <${Group} cap="Sampling">
@@ -196,6 +217,9 @@ function ChatDefaults() {
           onInput=${(e) => set({seed: e.target.value.replace(/\D/g, "")})}/></label>
     </div>
     <${ThinkBudget}/>
+    ${(S.health.ablate || {}).available && html`<${Row} label="Refusal ablation (this chat)"
+        sub="Projects the model's refusal direction out of its answers. Off by default; the model's own default is on the Models page.">
+      <${Switch} label="Refusal ablation (this chat)" on=${ablateOf() === true} onChange=${setAblate}/><//>`}
     <div class="set-block set-block--pens"><span class="set-row__sub">Penalties: none by default (no model has any as a standard). Set one to discourage repeats.</span>
     <div class="set-pair set-pair--3">
       ${[["repetition_penalty", "Repetition", "1.0 off, e.g. 1.1"], ["frequency_penalty", "Frequency", "0 off, e.g. 0.3"],
@@ -289,7 +313,8 @@ function Data() {
   return html`<${Head} title="Data and privacy" intro=${`Chats, images and attached files are kept in this browser only (${fmt(n)} chat${n === 1 ? "" : "s"} now). The server keeps none of them. Model files are managed on Models.`}/>
     <${Group}>
     <${Row} label="Clear chats and settings" sub="Every chat and folder, these settings and the API key in this browser. The model, its files and the server's own settings are not touched.">
-      <button type="button" class="btn btn--danger" onClick=${clearBrowser}>Clear</button><//><//>`;
+      <button type="button" class="btn btn--danger" onClick=${clearBrowser}>Clear</button><//><//>
+    <p class="set-foot-note">Token usage: the server counts each request's tokens by day, model and API client name (no prompts, keys or addresses), in token-savings.json beside the model's config. Usage > Token usage > Start over clears it.</p>`;
 }
 
 // ------------------------------------------------------------------ Savings: the API prices the sidebar's Saved counts with
@@ -352,6 +377,86 @@ function Savings() {
           <button type="button" class="btn btn--danger" onClick=${reset}>Start over</button><//><//>`}`;
 }
 
+// ------------------------------------------------------------------ Token usage: every token Maya read and wrote
+// (serve/savings.py keeps it by local date in token-savings.json: the web page's chats per model, API clients per client
+// name; GET /api/usage?period=..., POST /api/usage/reset)
+const PERIODS = [{id: "today", label: "Today"}, {id: "7", label: "7 days"}, {id: "30", label: "30 days"}, {id: "all", label: "All"}];
+const SOURCES = [["web", "Web chats"], ["api", "API clients"]];
+const tok = (n) => `${fmt(n)} token${n === 1 ? "" : "s"}`;
+const dayOf = (key) => new Date(`${key}T12:00:00`);
+function barLabels(chart, today) {
+  const n = chart.bars.length;
+  return chart.bars.map((b, i) => {
+    if (chart.unit === "month") {
+      const d = dayOf(`${b.key}-01`);
+      return {short: d.toLocaleDateString([], {month: "short"}), long: d.toLocaleDateString([], {month: "long", year: "numeric"})};
+    }
+    const d = dayOf(b.key), long = d.toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
+    const short = b.key === today ? "Today" : n <= 7 ? d.toLocaleDateString([], {weekday: "short"})
+      : (n - 1 - i) % 7 === 0 ? d.toLocaleDateString([], {month: "short", day: "numeric"}) : "";
+    return {short, long: b.key === today ? `Today, ${long}` : long};
+  });
+}
+function UsageChart({chart, today}) {
+  const top = Math.max(1, ...chart.bars.map((b) => b.web + b.api));
+  const labels = barLabels(chart, today), many = chart.bars.length > 7;
+  return html`<section class="set-sec" aria-labelledby="use-chart-cap">
+    <div class="use-card">
+      <div class="use-card__head"><h4 id="use-chart-cap">${chart.unit === "month" ? "By month" : "By day"}</h4>
+        <span class="use-legend">${SOURCES.map(([k, l]) => html`<span><i class=${`use-key use-key--${k}`} aria-hidden="true"></i>${l}</span>`)}</span></div>
+      <div class=${`use-bars${many ? " use-bars--many" : ""}${chart.unit === "month" ? " use-bars--months" : ""}`} role="list">
+        ${chart.bars.map((b, i) => {
+          const tip = `${labels[i].long}: web chats ${tok(b.web)}, API clients ${tok(b.api)}`;
+          const edge = i < 2 ? " is-start" : i > chart.bars.length - 3 ? " is-end" : "";
+          return html`<div class=${`use-bar${edge}`} role="listitem" tabindex="0" aria-label=${tip} style=${`--h:${(b.web + b.api) / top}`}>
+            <span class="use-bar__stack" aria-hidden="true">
+              ${b.api ? html`<i class="use-bar__api" style=${`height:${(b.api / top) * 100}%`}></i>` : null}
+              ${b.web ? html`<i class="use-bar__web" style=${`height:${(b.web / top) * 100}%`}></i>` : null}
+              ${!b.web && !b.api ? html`<i class="use-bar__none"></i>` : null}</span>
+            <span class="use-bar__label" aria-hidden="true">${labels[i].short}</span>
+            <span class="use-tip" aria-hidden="true"><b>${labels[i].long}</b>
+              ${SOURCES.map(([k, l]) => html`<span><i class=${`use-key use-key--${k}`}></i>${l}<em>${fmt(b[k])}</em></span>`)}</span>
+          </div>`;
+        })}</div>
+      <p class="use-unit">Tokens read and written, ${chart.unit === "month" ? "per month" : `the last ${chart.bars.length} days`}.</p>
+    </div></section>`;
+}
+function Usage() {
+  const [period, setPeriod] = useState(() => { const p = String(store.get("usagePeriod", "today")); return PERIODS.some((x) => x.id === p) ? p : "today"; });
+  const [r, setR] = useState(null), [err, setErr] = useState("");
+  const load = (p = period) => api(`api/usage?period=${p}`).then((x) => { setR(x); setErr(""); }).catch((e) => setErr(e.message));
+  useEffect(() => { load(period); const t = setInterval(() => load(period), 15000); return () => clearInterval(t); }, [period]);
+  const pick = (p) => { setPeriod(p); store.set("usagePeriod", p); };
+  const reset = async () => {
+    if (!await confirmDialog("Start over from 0?", "<p>Every day's count of tokens read and written goes back to zero, for the web chats and every API client. Usage and savings keeps its own count. This cannot be undone.</p>", "Start over", true)) return;
+    try { setR(await api(`api/usage/reset?period=${period}`, {method: "POST", body: {}})); toast("success", "Started over", "Maya counts the tokens from 0 again."); }
+    catch (e) { toast("error", "Not reset", e.message, 6000); }
+  };
+  const t = r && r.totals, name = PERIODS.find((p) => p.id === period).label.toLowerCase();
+  const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"}) : "";
+  const tile = (label, n, note, extra) => html`<div class="use-tile"><span class="use-tile__label">${label}</span>
+    <span class="use-tile__value" title=${tok(n)}>${cfmt(n)}</span><span class="use-tile__note">${note}</span>${extra}</div>`;
+  return html`<${Head} title="Token usage" intro="Every token Maya read and wrote, from the web page's chats and from API clients.">
+      <${Seg} label="Period" options=${PERIODS} value=${period} onChange=${pick} cls="use-period"/><//>
+    ${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the counts…</p>`
+      : !t ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
+      : html`<div class="use-tiles" role="group" aria-label=${`Totals, ${name}`}>
+          ${tile("Read", t.read, "prompt tokens")}
+          ${tile("Written", t.written, "answer tokens")}
+          ${tile("From cache", t.cached, t.read ? `${fmt((t.cached / t.read) * 100)}% of read` : "prompt tokens reused")}</div>
+        ${r.first_day ? html`<${UsageChart} chart=${r.chart} today=${r.today}/>` : null}
+        <${Group} cap="By model and client">
+          ${r.rows.length ? html`<table class="use-table" aria-label=${`Tokens by model and client, ${name}`}>
+            <thead><tr><th scope="col">Who</th><th scope="col">Read</th><th scope="col">Written</th><th scope="col">Requests</th></tr></thead>
+            <tbody>${r.rows.map((x) => html`<tr>
+              <th scope="row"><b>${x.source === "web" ? "Web chats" : "API"}</b><span> · ${x.source === "web" ? modelName(x.name) : x.name}</span></th>
+              <td title=${tok(x.read)}>${cfmt(x.read)}</td><td title=${tok(x.written)}>${cfmt(x.written)}</td><td>${fmt(x.requests)}</td></tr>`)}</tbody>
+          </table>` : html`<p class="use-empty">${r.first_day ? `No requests ${period === "today" ? "today" : `in the ${name === "all" ? "count" : `last ${name}`}`}.`
+            : "Nothing yet: a chat here or a request from an API client is counted when its answer ends."}</p>`}<//>
+        <${Group}><${Row} label="Start over from 0" sub=${`Counting since ${since}. Prompts are never kept: only the numbers, by day.`}>
+          <button type="button" class="btn btn--danger" onClick=${reset}>Start over</button><//><//>`}`;
+}
+
 // ------------------------------------------------------------------ About and updates
 // supporting Maya (GitHub Sponsors): one warm line on About, never a popup (the sidebar's heart is the other way in).  No
 // leading heart icon: the line ends with one
@@ -410,7 +515,7 @@ function gpuNames(name, count) {
   }
   return count > 1 ? `${count} × ${name}` : name;
 }
-function facts() {
+export function facts() {   // (exported for serve/test_dashboard.py)
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
   const ver = eng.maya_version || S.health.version;
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
@@ -420,6 +525,10 @@ function facts() {
     kv = eng.kv_resident   // KV streaming (--kv-resident): the cache's VRAM is its window, not a cost per token
       ? `${k} attention cache, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM`
       : `${k} attention cache, in VRAM${kvPerTok ? ` (about ${fmt(kvPerTok / 1024)} KB a token, ${fmt(eng.kv_gb, 1)} GB at this size)` : ""}`;
+  } else if (eng.engine_kind === "ik2") {   // (maya-ik2's INFO: kv=fp8|f16 - the full layers' cache, all in VRAM)
+    kv = `${eng.kv === "fp8" ? "8-bit (FP8)" : "16-bit"}, all in VRAM (the layers without a window; the others keep 1,024 positions)`;
+  } else if (eng.engine_kind === "ling") {   // (maya-ling's INFO: kv=q8|f16 - the 7 attention layers' cache; the other 35 keep a fixed-size state)
+    kv = `${eng.kv === "q8" ? "8-bit" : "16-bit (F16)"}, all in VRAM (7 attention layers; the other 35 keep a fixed-size state)`;
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
       ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
@@ -442,10 +551,16 @@ function facts() {
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
-    ["Experts", eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
+    // (maya-hy4: the experts in VRAM, the others computed on the CPU from RAM - none read from the SSD)
+    ["Experts", eng.experts && eng.engine_kind === "hy4"
+                ? `${fmt(eng.experts)} routed; ${+eng.vram_slots >= +eng.experts ? "all of them in VRAM"
+                    : `${fmt(+eng.vram_slots || 0)} in VRAM, the others computed on the CPU from RAM`}`
+                : eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
                  `${eng.ram_slots ? ` and ${fmt(eng.ram_slots)} in RAM` : ""}` +
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
-    ["Speculation", eng.dspark != null
+    ["Speculation", eng.engine_kind === "ling" ? LING_SPEC[eng.spec] || null
+                  : eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
+                  : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
                   ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +
                                   (m.tiers && m.tiers.now && m.tiers.now.drafts != null ? ` (${fmt(100 * m.tiers.now.drafts)}% of them kept in the last answer)` : "")
                                 : "off (the config's --dspark, or no DSpark drafter in this pack)")
@@ -484,7 +599,7 @@ function About() {
 
 // ------------------------------------------------------------------ the dialog
 const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect,
-                tools: Tools, savings: Savings, data: Data, about: About};
+                tools: Tools, usage: Usage, savings: Savings, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), body = useRef(null);
   const want = OLD_IDS[S.settings] || S.settings;
@@ -516,7 +631,7 @@ export function SettingsDialog() {
           <span class="set-nav__group">${g.label}</span>
           <div class="set-nav__items">${g.items.map((s) => html`
           <button type="button" class="nav-item" aria-current=${s.id === sec && !list ? "page" : undefined}
-            onClick=${() => pick(s.id)}><${Icon} name=${s.icon}/><span>${s.label}</span>
+            onClick=${() => pick(s.id)}><${Icon} name=${s.icon}/><span>${s.label}${s.badge ? html`<em class="nav-item__new">${s.badge}</em>` : null}</span>
             ${s.id === "about" && newer ? html`<i class="nav-item__dot" title="A new version is available"></i>` : null}
             <${Icon} name="chevron-right" sm cls="set-nav__chev"/></button>`)}</div>`)}</nav>
         <div class="set-body" ref=${body}><div class="set-page"><${Body}/></div></div>
