@@ -483,5 +483,6 @@ void q4g_gemm_f16(q4g_stream_t s, const q4a_mm & a);
 void q4g_gemm_mma(q4g_stream_t s, const q4a_mm & a);
 bool q4g_gemm_supported(uint32_t type);
 bool q4g_gemm_mma_supported();
+void q4g_gemm_canonical_check();
 void q4g_gemm_check();
 #endif

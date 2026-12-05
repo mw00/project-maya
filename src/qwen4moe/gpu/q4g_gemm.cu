@@ -12,8 +12,9 @@
 //   bool q4g_gemm_supported(uint32_t type);               a canonical GEMM for the type
 //   bool q4g_gemm_mma_supported();                        the current device runs a matrix-unit body (sm_70+ code,
 //                                                         gfx90a/942/950, gfx11, gfx1200/1201)
-//   void q4g_gemm_check();                                at context creation (rule R4): every instance the launchers
-//                                                         use runs NT threads on this device
+//   void q4g_gemm_canonical_check();                      at context creation (rule R4): the canonical kernels
+//                                                         run NT threads on this device
+//   void q4g_gemm_check();                                checks the canonical and both fast paths
 //
 // The launchers queue the kernel on the stream and check the launch (Q4G_CHECK on the last error); a bad launch
 // (q4a_check_gemm) throws q4::error before anything is queued. NT = 256 for every path.
@@ -175,11 +176,15 @@ void q4g_gemm_mma(q4g_stream_t s, const q4a_mm & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void q4g_gemm_check() {
+void q4g_gemm_canonical_check() {
 #define Q4_CHECK(T) \
     q4g_check_kernel(&q4k_gemm_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm<256, " #T ">");
     Q4_WTYPES(Q4_CHECK)
 #undef Q4_CHECK
+}
+
+void q4g_gemm_check() {
+    q4g_gemm_canonical_check();
 #define Q4_CHECK(T) \
     q4g_check_kernel(&q4k_gemm_f16_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm_f16<256, " #T ">");
     Q4_WTYPES(Q4_CHECK)

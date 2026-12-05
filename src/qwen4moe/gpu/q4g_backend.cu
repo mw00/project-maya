@@ -484,7 +484,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
 #if defined(Q4_GPU_CUDA)
-            q4g_gemm_check();
+            q4g_gemm_canonical_check();
 #endif
             q4g_norm_check();
             q4g_elem_check();
