@@ -55,6 +55,9 @@
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
+#define cudaEventRecordExternal hipEventRecordExternal
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#define cudaEventWaitExternal hipEventWaitExternal
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
 #define cudaFree hipFree
@@ -118,6 +121,7 @@ inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
+#define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
@@ -150,6 +154,24 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, u
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                      hipGraphNode_t* error, char* log, size_t size) {
     return hipGraphInstantiate(exec, graph, error, log, size);
+}
+// (CUDA 12's update reports through one struct; HIP's through two out-parameters)
+struct maya_hip_graph_exec_update_info {
+    hipGraphExecUpdateResult result;
+    hipGraphNode_t errorNode;
+    hipGraphNode_t errorFromNode;
+};
+#define cudaGraphExecUpdateResultInfo maya_hip_graph_exec_update_info
+inline hipError_t cudaGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, cudaGraphExecUpdateResultInfo* info) {
+    hipGraphNode_t node = nullptr;
+    hipGraphExecUpdateResult result = hipGraphExecUpdateSuccess;
+    const hipError_t e = hipGraphExecUpdate(exec, graph, &node, &result);
+    if (info != nullptr) {
+        info->result = result;
+        info->errorNode = node;
+        info->errorFromNode = nullptr;
+    }
+    return e;
 }
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)

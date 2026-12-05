@@ -801,6 +801,9 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
+| `MAYA_DS4_GRAPH` | off (0) | `1` (with `--parallel` above 1, CUDA): each GPU's part of a multi-request decode step is recorded by stream capture and sent as CUDA graphs, the executable graphs kept and updated in place while a step's launches keep their shape. The same kernels with the same arguments in the same order, so the same answers. Not while `DS4_PROF` marks a step; a capture that keeps failing falls back to launches. On Windows each launch pays the driver's submit (WDDM / MCDM); on 2x RTX PRO 6000 under MCDM, 8 greedy requests x 1500 tokens at a 4K prompt: 209 tok/s without, ~253 with (chunks of 6) |
+| `MAYA_DS4_GRAPH_CHUNK` | 6 | with `MAYA_DS4_GRAPH=1`: a step captured and launched K layers at a time, each segment running while the next is captured (0: the whole step as one graph, launched at its end, the GPU idle while it is recorded). Measured as above: whole step 196-223, K = 1 242, 2 227-252, 3 ~245, 4 ~237, 6 ~253, 8 ~251, 16 212-227 tok/s |
+| `MAYA_DS4_GRAPH_TIME` | off | `1`: a log line every 256 steps per GPU - the graph's capture, update, instantiate and launch time, its GPU time, the step interval and the thread's user / kernel CPU - and the serve step's parts (prepare, forward, sync, after) |
 
 #### Pieces, restore points and the parts check
 
