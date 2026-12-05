@@ -9,7 +9,8 @@ the engine and a Qwen4 MoE GGUF (a tiny one from tools/qwen4/make_tiny_gguf.py i
 Optional: MAYA_TEST_CONTEXT (default: the GGUF's context_length, at most 4096), MAYA_TEST_READY_S (how long a start
 may take, default 300), MAYA_TEST_ARGS (more engine arguments), MAYA_TEST_LOG (keep the engine log there; it is
 opened for append, as the server opens a config's log), MAYA_ENGINE_QUIT_S (50, as the server),
-MAYA_TEST_Q4_EOF=0 (leave out the second start, whose stdin ends during a request).
+MAYA_TEST_Q4_EOF=0 (leave out the second start, whose stdin ends during a request),
+MAYA_TEST_Q4_BACKEND=cuda (the same contract on another backend: cpu, cuda, hip or sycl - the engine's --backend).
 
 Without MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF every test is skipped.  The engine never tokenizes, and neither
 does this test: its prompts are ids picked from the GGUF's own vocabulary, and the end ids, </think> and the
@@ -294,8 +295,11 @@ class Qwen4moeContract(unittest.TestCase):
         cls.ref = None
         cls.tmp = tempfile.TemporaryDirectory()
         cls.log_path = Path(os.environ.get("MAYA_TEST_LOG") or Path(cls.tmp.name) / "engine.log")
-        cls.args = [ENGINE, "--serve", "--serve", "--model", GGUF, "--max-context", str(cls.context),
-                    *shlex.split(os.environ.get("MAYA_TEST_ARGS", ""))]
+        cls.args = [ENGINE, "--serve", "--serve", "--model", GGUF, "--max-context", str(cls.context)]
+        backend = os.environ.get("MAYA_TEST_Q4_BACKEND")  # the same contract on a GPU backend (cuda, hip, sycl)
+        if backend:
+            cls.args += ["--backend", backend]
+        cls.args += shlex.split(os.environ.get("MAYA_TEST_ARGS", ""))
         cls.extra = []                                 # (the other engines started: [(process, log file)])
         cls.proc, cls.lines, cls.log, cls.log_start = cls.start()
         cls.ready, cls.before, cls.info, cls.info_lines = cls.wait_ready(cls.lines)

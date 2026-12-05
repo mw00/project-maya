@@ -173,10 +173,16 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         const uint64_t at = (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + h) * rb;
         q4fb_st(pg + a.kv.k_off + at, a.kv.kv_type, i % hd, a.a + (int64_t) r * a.n + (int64_t) h * hd);
         q4fb_st(pg + a.kv.v_off + at, a.kv.kv_type, i % hd, a.b + (int64_t) r * a.n + (int64_t) h * hd);
-    } else if (OP == q4fb_qsa_keep) {  // the raw keys of the cells after the last complete pool, rounded
-        const int32_t c = a.n0 + r;
+    } else if (OP == q4fb_qsa_keep) {  // the raw keys of the cells after the last complete pool, rounded; and of every
+                                       // cell of the step into the whole-cell rows (the state as bytes)
+        const int32_t  c  = a.n0 + r;
+        const uint64_t rb = q4fb_rb(a.kv.kv_type, a.n);
         if (c >= a.n_pools * a.kp) {
-            uint8_t * row = q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * q4fb_rb(a.kv.kv_type, a.n);
+            uint8_t * row = q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * rb;
+            q4fb_st(row, a.kv.kv_type, i, a.a + (int64_t) r * a.n);
+        }
+        if (a.ka.base != nullptr) {
+            uint8_t * row = q4a_state_at(a.ka, a.slot) + (uint64_t) c * rb;
             q4fb_st(row, a.kv.kv_type, i, a.a + (int64_t) r * a.n);
         }
     } else if (OP == q4fb_qsa_score) {  // i: pool, r: input

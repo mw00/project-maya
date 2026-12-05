@@ -30,7 +30,8 @@ enum : int32_t {
     q4fb_kv_write,     // K (a) and V (b) rows [T][nkv*hd] of cells n0.. into the pages (kv)
     q4fb_qsa_pool,     // the pools pool0 .. n_pools-1: mean of the raw keys (st: unfinished pool, a: kraw [T][idim]),
                        // RMSNorm (eps) * w, rotated with the record's pool rows, into the pages (kv)
-    q4fb_qsa_keep,     // the raw keys (a) of the step's cells after the last complete pool into the state (st)
+    q4fb_qsa_keep,     // the raw keys (a) of the step's cells after the last complete pool into the state (st), and of
+                       // every step cell into the whole-cell rows (ka, when its base is not null)
     q4fb_qsa_score,    // y[t][p] = sum_h max(q[t][h] . kpool[p], 0) * alpha for p < visible(t), -inf up to ldy
                        // a = qn [T][ih*idim]; n = ih (heads), kv.hd = idim
     q4fb_attn,         // attention of T queries (a = q [T][nh*hd]) over the kept cells, times sigmoid(b) (the gate,
@@ -62,6 +63,7 @@ struct q4a_fb {
     int32_t       kern = 0, dil = 0, hist = 0;  // ple_conv
     q4a_kv        kv{};                    // kv_write, qsa_pool, qsa_score, attn (pages, kp_off, k_off, v_off)
     q4a_state     st{};                    // qsa_pool / qsa_keep (the unfinished pool), ple_conv (the history)
+    q4a_state     ka{};                    // qsa_keep: the whole-cell raw keys of this layer (base null: none kept)
 };
 
 class q4_dev_fb {
@@ -93,6 +95,12 @@ struct q4_fwd {
     int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
     float *         logits = nullptr;     // [64][n_vocab]
+    // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
+    // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut
+    // into an already pooled block re-pools it from these rows (q4_dev_backend.cpp).
+    uint8_t *             kraw = nullptr;   // a slot's rows at kraw + slot*kraw_slot + kraw_off[layer]
+    uint64_t              kraw_slot = 0;
+    std::vector<uint64_t> kraw_off;         // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<float *> buf;              // named scratch, see q4_dev_forward.cpp (q4fwd_buf)
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;

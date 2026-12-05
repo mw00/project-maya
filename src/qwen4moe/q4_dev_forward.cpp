@@ -174,6 +174,19 @@ struct runner {
         return s;
     }
 
+    // the whole-cell raw keys of one QSA layer (state_io): the same addressing as the state block's pool, with the
+    // row index the cell (q4a_common.h q4a_pool_raw_key). Null when the backend keeps none.
+    q4a_state kraw_at(int il) const {
+        q4a_state s{};
+        if (f.kraw == nullptr || f.kraw_off.empty() || f.kraw_off[(size_t) il] == q4_none) {
+            return s;
+        }
+        s.base       = f.kraw;
+        s.slot_bytes = f.kraw_slot;
+        s.off        = f.kraw_off[(size_t) il];
+        return s;
+    }
+
     q4a_kv kv_of(int il) const {
         q4a_kv k{};
         k.pages      = f.pages;
@@ -353,6 +366,7 @@ struct runner {
             k.n_pools = st.n_pools;
             k.kv      = kv;
             k.st      = pst;
+            k.ka      = kraw_at(il);
             f.fb->fb(f.L, k);
             mm(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
             norm(B(B_QI), d.idim, B(B_QI), d.idim, T * d.ih, d.idim, L.idx_q_norm, 1, rope, (int32_t) d.ih);
