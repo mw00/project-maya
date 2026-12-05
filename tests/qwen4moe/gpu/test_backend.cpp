@@ -63,6 +63,7 @@
 #    include "gpu/q4g_gemvp.cu"
 #    include "gpu/q4g_gemv.cu"
 #    include "gpu/q4g_gemvx.cu"
+#    include "gpu/q4g_dec_mm.cu"
 #    include "gpu/q4g_hc.cu"
 #    include "gpu/q4g_hcfast.cu"
 #    include "gpu/q4g_moe.cu"

@@ -31,6 +31,7 @@
 #include "q4k_gemv.h"
 #include "q4k_gemvf.h"
 #include "q4k_gemvp.h"
+#include "q4k_dec_mm.h"
 #include "q4k_gemvx.h"
 #include "q4k_hc.h"
 #include "q4k_hcfast.h"
@@ -269,6 +270,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_gemv_fast_check();
             q4g_gemv_multi_check();
             q4g_gemv_exact_check();
+            q4g_dec_mm_check();
             q4g_moevf_check();
             q4g_norm_check();
             q4g_elem_check();
@@ -403,6 +405,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if defined(Q4_GPU_HIP)
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
 #endif
+        if (!canonical && decmm_ && fast_ && fast_cls_ != q4fast_head && q4g_dec_mm_supported(a)) {
+            q4g_dec_mm(s, a);
+            return;
+        }
         const bool gfast = !canonical && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                            q4g_gemv_fast_supported(a.w.type);
         const bool fast = !canonical && !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 &&
@@ -457,6 +463,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+        if (decmm_ && multi_ && fast_ && fast_cls_ != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
+            q4g_dec_mm_multi(st(l), a, n);
+            return;
+        }
         if (!multi_ || !fast_ || a == nullptr || n < 2 || n > 3 || !q4g_mm_multi_supported(a, n)) {
             for (int i = 0; i < n && a != nullptr; ++i) {
                 mm(l, a[i]);
@@ -518,6 +528,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         h.combine = c;
         hc_combine(l, h);
         norm(l, n);
+    }
+    bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
+        if (decmm_ && fast_ && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
+            q4g_shexp_gu_swiglu(st(l), gate, up, y);
+            return true;
+        }
+        return false;
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
@@ -783,6 +800,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
     bool                  hcfast_   = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_HCFAST");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool                  decmm_    = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_DECMM");
         return e == nullptr || std::atoi(e) != 0;
     }();
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)

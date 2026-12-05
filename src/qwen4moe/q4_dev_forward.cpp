@@ -635,8 +635,12 @@ struct runner {
             const int64_t nsh = L.up_sh.n_out;
             q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
                             mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
-            mm_multi(q4fast_shexp, gu, 2);
-            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            f.fb->set_fast_class(q4fast_shexp);
+            f.fb->set_fast((f.fast & q4fast_shexp) != 0);
+            if (!q4_dev_shexp_gu_swiglu(*f.ops, f.L, gu[0], gu[1], B(B_SHACT))) {
+                q4_dev_mm_multi(*f.ops, f.L, gu, 2);
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            }
             q4a_mm a{};
             a.w         = L.down_sh;
             a.x         = B(B_SHACT);

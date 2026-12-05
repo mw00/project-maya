@@ -7,13 +7,23 @@
 
 #include "q4_dev.h"
 #include "gpu/q4a_hc.h"
+#include "gpu/q4a_mm.h"
 #include "gpu/q4a_norm.h"
 
 class q4_dev_hcfast_ops {
   public:
     virtual ~q4_dev_hcfast_ops() = default;
     virtual void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) = 0;
+    virtual bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) = 0;
 };
+
+inline bool q4_dev_shexp_gu_swiglu(q4_dev_ops & ops, const q4_launch & l, const q4a_mm & gate, const q4a_mm & up,
+                                   float * y) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->shexp_gu_swiglu(l, gate, up, y);
+    }
+    return false;
+}
 
 inline void q4_dev_hc_combine_norm(q4_dev_ops & ops, const q4_launch & l, const q4a_hc_combine & c,
                                    const q4a_norm & n) {
