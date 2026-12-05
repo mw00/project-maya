@@ -7,9 +7,9 @@
 // fallback kernels for it instead (q4_dev_fb, below): small, correct, not fast. The same source builds as CUDA, as
 // HIP and under the CPU emulation (tests/qwen4moe/gpu/test_backend.cpp includes it).
 //
-// mm: T is cut into launches of at most 8 columns (the GEMV of G3; the GEMM of G4 replaces this when it lands). With
-// set_fast(true) the types of Q4_WQ8TYPES take G3's dp4a path (x quantised to q8 rows first), except gathered
-// columns (cols), which keep the canonical path.
+// mm: CUDA uses G4's canonical GEMM for large dense projections. Other shapes use launches of at most 8 columns.
+// With set_fast(true) the types of Q4_WQ8TYPES take G3's dp4a path (x quantised to q8 rows first), except gathered
+// columns (cols), which keep the canonical GEMV.
 
 #include "../q4_dev_forward.h"
 #include "../q4_exact.h"
@@ -18,6 +18,9 @@
 #include "q4k_decode.h"
 #include "q4k_elem.h"
 #include "q4k_gdn.h"
+#if defined(Q4_GPU_CUDA)
+#    include "q4k_gemm.h"
+#endif
 #include "q4k_gemv.h"
 #include "q4k_norm.h"
 #include "q4k_selftest.h"
@@ -480,6 +483,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         for (int d = 0; d < n_devices(); ++d) {
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
+#if defined(Q4_GPU_CUDA)
+            q4g_gemm_check();
+#endif
             q4g_norm_check();
             q4g_elem_check();
             q4g_gdn_check();
@@ -506,6 +512,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             return;
         }
         const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
+#if defined(Q4_GPU_CUDA)
+        const bool dense_type = a.w.type == q4::T_Q8_0 || a.w.type == q4::T_BF16 || a.w.type == q4::T_F32;
+        if (!fast && dense_type && a.cols == nullptr && a.T >= 32 && a.w.n_in >= 256 && a.w.n_out >= 256) {
+            q4g_gemm(s, a);
+            return;
+        }
+#endif
         q4a_mm     c    = a;
         if (fast) {
             const int64_t ldq = q4_q8_row_floats(a.w.n_in);
