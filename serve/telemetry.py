@@ -32,6 +32,10 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from serve import gpu_intel, pcie_counters  # noqa: E402
 
 HISTORY = 60
 IDLE_S = 3.0      # the sampler's pause while no request runs and nothing has read the numbers lately (else 1 s)
@@ -678,6 +682,7 @@ class _Amd:
     def __init__(self, index=0, sysfs=None):
         self.dev = amd_device_dir(index, sysfs)
         self.hwmon = None
+        self.pcie: pcie_counters.AmdPcieBw | None = None   # the driver's PCIe counters where it keeps them (Telemetry)
         if self.dev:
             try:
                 hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
@@ -774,10 +779,10 @@ class _Amd:
         return {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
                 "pcie_path": "%d/%d" % (read, len(hops))}
 
-    def read(self):
-        out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
-               "mem_used": self._int(os.path.join(self.dev, "mem_info_vram_used")),
-               "mem_total": self._int(os.path.join(self.dev, "mem_info_vram_total"))}
+    def read(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
+                                                   "mem_used": self._int(os.path.join(self.dev, "mem_info_vram_used")),
+                                                   "mem_total": self._int(os.path.join(self.dev, "mem_info_vram_total"))}
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
@@ -788,6 +793,9 @@ class _Amd:
             cap = self._int(os.path.join(self.hwmon, "power1_cap"))
             out["power_limit"] = cap / 1e6 if cap is not None else None
         out.update(self.link())
+        if self.pcie is not None:                    # (its file takes a second to read: its thread reads it, this takes
+            self.pcie.request()                     #  the pair that thread read last - received, then posted sent)
+            out["pcie_rx_mb"], out["pcie_tx_mb"] = self.pcie.latest()
         return out
 
 
@@ -1034,12 +1042,15 @@ class _WinIntelGpu(_WinGpu):
 
 
 class _IntelDrm:
-    """A discrete Intel Arc card on Linux (the kernel's DRM card, xe / i915): its name and memory size only - the
-    kernel gives no plain file for the memory in use or the load.  Under WSL2 there is no card: ok() False."""
+    """A discrete Intel Arc card on Linux (the kernel's DRM card, xe / i915): its name and memory size, and what else
+    the kernel's files say of it (serve/gpu_intel.py): the memory its processes hold, the time its engines give them,
+    its temperature and power, the link to the host.  `mem_total` is the engine's figure once told (note_total): the
+    window the card's BAR maps is larger than the card.  Under WSL2 there is no card: ok() False."""
     FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
 
     def __init__(self, index=0, drm="/sys/class/drm"):
         self.card = None
+        self.dev = self.total = None
         found = []
         try:
             names = sorted(n for n in os.listdir(drm) if n.startswith("card") and n[4:].isdigit())
@@ -1058,11 +1069,13 @@ class _IntelDrm:
                     continue
                 with open(os.path.join(dev, "resource")) as f:
                     lo, hi, _ = (int(x, 16) for x in f.read().splitlines()[2].split())
-                found.append(("Intel Arc (%s, %04x)" % (fam, did), hi - lo + 1 if hi > lo else 0))
+                found.append((dev, did, fam, hi - lo + 1 if hi > lo else 0))
             except (OSError, ValueError, IndexError):
                 continue
         if found:
-            self.card = found[index] if 0 <= index < len(found) else found[0]
+            self.dev, did, fam, window = found[index] if 0 <= index < len(found) else found[0]
+            self.card = (gpu_intel.product(did, "Intel Arc (%s, %04x)" % (fam, did)), window)
+            self.live = gpu_intel.Live(self.dev)
 
     def ok(self):
         return self.card is not None
@@ -1071,10 +1084,18 @@ class _IntelDrm:
         return self.card[0] if self.card else "Intel Arc"
 
     def pci(self):
-        return None
+        return gpu_intel.pci_of(self.dev)
+
+    def note_total(self, bytes):
+        """The memory the engine reports for this card (its VRAM line): the card's size, truer than its BAR's."""
+        self.total = bytes
 
     def read(self):
-        return {"mem_total": self.card[1] or None} if self.card else {}
+        if not self.card:
+            return {}
+        out = {"mem_total": self.total or self.card[1] or None}
+        out.update(self.live.read())
+        return out
 
 
 def intel_card(index=0):
@@ -1374,8 +1395,10 @@ class _CpuRamFallback:
 
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
+    SUMMED: tuple[str, ...] = ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb")
+
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None, intel=False):
+                 start=True, busy=None, intel=False, helpers: list[tuple[int, int]] | None = None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1386,7 +1409,10 @@ class Telemetry:
         (else sample() only); `busy()` -> whether a request is running: while none is and nobody has read the numbers
         for WATCH_S, the sampler pauses IDLE_S between readings instead of 1 s (issue #685: every reading wakes the
         server and the NVML process - for numbers nobody looks at); a reader of the numbers (snapshot) or touch()
-        returns it to once a second at once."""
+        returns it to once a second at once.  `helpers`: [(AMD index, the card it helps)] of the helper GPUs the fast
+        path runs beside the engine's own cards (another vendor's cards, read as the HIP backend reads its own):
+        sampled with the rest and told apart by the role "helper"; `copy_busy` (a card's copy engines' share of the
+        time, the Intel cards) and the temperature are the busiest card's."""
         self.extra = extra
         self.busy = busy
         self.watched_at = time.monotonic()           # (starts watched: the first readings come at the usual pace)
@@ -1399,6 +1425,8 @@ class Telemetry:
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
         self.nv = None
         self.amd = None                              # [(index, _Amd / _WinGpu)]: AMD cards (sysfs / Windows counters)
+        self.helpers: list[tuple[int, int, _Amd | _WinGpu]] = []   # [(AMD index, the engine's card it helps, the card)]
+        self.pcie_pollers: list[pcie_counters.AmdPcieBw] = []      # the AMD cards' (and the helpers'), a thread each
         cards = []
         if intel:   # (the Intel backend: an Arc card, read as an AMD one is - no NVML asked)
             self.amd = [(i, intel_card(i)) for i in idx]
@@ -1416,6 +1444,13 @@ class Telemetry:
         if self.amd is not None:
             self.amd = [(i, g) for i, g in self.amd if g.ok()]
             cards = [{"index": i, "pci": g.pci(), "name": g.name()} for i, g in self.amd]
+        if helpers:
+            self.helpers = [(i, of, g) for i, of in helpers for g in [amd_card(i)] if g.ok()]
+        self.helper_cards: list[tuple[int, int, str | None, str]] = [(i, of, g.pci(), g.name()) for i, of, g in self.helpers]
+        for g in [g for _, g in self.amd or []] + [g for _, _, g in self.helpers]:
+            if isinstance(g, _Amd) and (path := os.path.join(g.dev or "", "pcie_bw")) and os.path.exists(path):
+                g.pcie = pcie_counters.AmdPcieBw(path)
+                self.pcie_pollers.append(g.pcie)
         self.idx = [int(g["index"]) for g in cards]
         self.cards = [(int(g["index"]), g.get("pci"), g.get("name")) for g in cards]   # (the GPU map's)
         try:
@@ -1427,6 +1462,7 @@ class Telemetry:
         self.static = {
             "gpu_name": " + ".join(g.get("name") or "?" for g in cards) if cards else None,
             "gpu_count": len(cards) or 1,
+            "helper_names": [n for _, _, _, n in self.helper_cards],
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -1456,38 +1492,54 @@ class Telemetry:
         if not self.idx:
             return []
         if self.amd is not None:
-            return [(i, dict(g.read(), procs=None)) for i, g in self.amd]
+            return [(i, dict(g.read(), procs=None, role="trunk")) for i, g in self.amd]
         rep = self.nv.call({"op": "read", "idx": self.idx}) or {}
-        return [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+        return [(i, dict(r, role="trunk")) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+
+    def _helper_reads(self):
+        """[(AMD index, readings)] of the helper GPUs: the engine's cards' readings, with the role and the card helped."""
+        return [(i, dict(g.read(), procs=None, role="helper", helper_of=of)) for i, of, g in self.helpers]
 
     def sample(self):
         s = {}
         reads = self._gpu_reads()
-        if reads:
-            g = {k: v for k, v in reads[0][1].items() if k != "procs"}
-            if len(reads) > 1:
+        helpers = self._helper_reads()
+        every = reads + helpers
+        if every:
+            g = {k: v for k, v in every[0][1].items() if k not in ("procs", "role", "helper_of")}
+            if len(every) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
-                for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
+                    return [v for _, r in every if isinstance(v := r.get(k), (int, float))]
+                for k in self.SUMMED:
                     v = vals(k)
                     g[k] = sum(v) if v else None
                 u = vals("util")
                 g["util"] = sum(u) / len(u) if u else None
-                t = vals("temp")
-                g["temp"] = max(t) if t else None
-                s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
+                for k in ("temp", "copy_busy"):
+                    v = vals(k)
+                    g[k] = max(v) if v else None
+                trunk_at = dict((i, pci) for i, pci, _ in self.cards)
+                helper_at = {i: pci for i, _, pci, _ in self.helper_cards}
+                s["gpus"] = [{"index": i, "pci": (helper_at if r.get("role") == "helper" else trunk_at).get(i),
+                              "role": r.get("role"),
+                              "helper_of": r.get("helper_of"), "util": r.get("util"), "mem_used": r.get("mem_used"),
                               "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
                               "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
-                              "pcie_rx_mb": r.get("pcie_rx_mb")}
-                             for i, r in reads]
+                              "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
+                              "copy_busy": r.get("copy_busy")}
+                             for i, r in every]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
             by = dict(reads)
-            s["vram"] = [{"index": i, "pci": pci, "name": name, "used": by[i].get("mem_used"),
+            hby = {i: r for i, r in helpers}
+            s["vram"] = [{"index": i, "pci": pci, "name": name, "role": "trunk", "used": by[i].get("mem_used"),
                           "total": by[i].get("mem_total"),
                           "procs": None if by[i].get("procs") is None else {int(p): b for p, b in by[i]["procs"]}}
                          for i, pci, name in self.cards if i in by]
+            s["vram"] += [{"index": i, "pci": pci, "name": name, "role": "helper", "helper_of": of,
+                           "used": hby[i].get("mem_used"), "total": hby[i].get("mem_total"), "procs": None}
+                          for i, of, pci, name in self.helper_cards if i in hby]
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)
@@ -1514,9 +1566,19 @@ class Telemetry:
             self._wake.set()
 
     def stop(self) -> None:
-        """The sampler thread ends (its server stopped): no more readings."""
+        """The sampler thread ends (its server stopped): no more readings, the PCIe counters' threads with it."""
         self._stopped.set()
         self._wake.set()
+        for poller in self.pcie_pollers:
+            poller.close()
+
+    def note_totals(self, totals: dict[str, int | None]) -> None:
+        """`{pci address: bytes of memory}`, the sizes the engine reports its cards at (their VRAM lines): a card
+        whose own figure is an address window rather than its memory (the Intel ones) takes the engine's."""
+        for _, g in self.amd or []:
+            note, pci = getattr(g, "note_total", None), g.pci()
+            if note is not None and pci and totals.get(pci):
+                note(totals[pci])
 
     def pause(self) -> float:
         """The seconds to the next reading."""
