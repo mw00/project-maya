@@ -232,6 +232,24 @@ EXPERT_H16 = (
 )
 
 
+# The prompt path's staging ring: maya's is NG = 3 groups of GE = 4 slots, twelve experts in flight, and a group's
+# slot is free again only after its kernels have run. On this stack the kernels run in one order behind the prestaged
+# experts' kernels, so the copy lane ran out of slots ten milliseconds after each plan and every layer's staged
+# experts waited for their own copies: after every plan the bus stood idle for the 79 ms the prestaged experts'
+# kernels take, and a linear-attention layer ended 275 ms after its start whatever its attention cost (the next
+# layer's prestaging, 870 MB on a PCIe 3.0 link at eight lanes, began only when its staged copies were done). The
+# port's ring is 24 groups, 96 experts: a whole layer's staged experts (43 to 99) in flight at the plan, their copies
+# in the prestaged kernels' window; the largest depth that keeps maya's landing ring whole (its ceiling is 96 slots,
+# and maya holds it to at least NG * GE). The buffer is borrowed from the expert pool while a prompt runs: 596 MB
+# against 74. Measured on the x8 B60 (2026-12-05, two 8K prompts, the second, the attention kernel, the copy lane
+# and maya's BF16 route on): with three groups 15747 ms, with eight 15233, with 25 (the depth first tried) 14567;
+# a linear-attention layer 275, 262 and 240 ms.
+RING_DEPTH = (
+    "    static constexpr int NG = 3, GE = 4;\n",
+    "    static constexpr int NG = 24, GE = 4;   // the port: a layer's staged experts in flight (fixups.d: RING_DEPTH)\n",
+)
+
+
 def apply(edit, sub, replaced, calls):
     # No rule for MAYA_GLM_PREFILL_MIN_CHUNKS: maya's default, one chunk a prompt, stays. The port's was 4 for a day,
     # kept for the prompt's experts on MMQ alone (two B60s with an MI50 beside each, 134 tokens/s against 105 to 116 at
@@ -246,6 +264,7 @@ def apply(edit, sub, replaced, calls):
     # of 2K at 94 against 90; two B60s with an MI50 beside each 143 against 105 to 116 and 97 against 90 to 92, the x8
     # card's part of an 8K prompt in 21 s instead of 33; the x4 card's part little faster, its copies the limit there.
     # So the port's default is 128 rows when the setting is unset; the environment's word is still maya's.
+    edit(replaced(*RING_DEPTH))
     edit(replaced(*BLAS_DEFAULT))
     for old, new in EXPERT_H16:
         edit(replaced(old, new))

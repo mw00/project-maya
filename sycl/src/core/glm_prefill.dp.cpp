@@ -966,7 +966,7 @@ struct Glm5Model::PrefillState {
     float* w32 = nullptr;
     int64_t w32_elems = 0;
     // non-resident experts: a ring of NG staging groups of GE slots each (the layer's slot stride apart)
-    static constexpr int NG = 3, GE = 4;
+    static constexpr int NG = 24, GE = 4;   // the port: a layer's staged experts in flight (fixups.d: RING_DEPTH)
     uint8_t* gbuf = nullptr;
     size_t gstride = 0;
     // pinned: the disk reads' landing ring, nland slots of gstride - deep enough that the reader runs a layer's disk

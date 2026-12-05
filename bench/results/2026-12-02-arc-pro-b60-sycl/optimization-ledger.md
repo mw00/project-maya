@@ -578,8 +578,9 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   trace of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every other
   layer), the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what makes that
   first prestaging slow in some starts is not found. What
-  bounds the prompt now: the 11 recurrent layers' attention (503 ms from a layer's start to its plan against 117 in the
-  others), the expert kernels' fixed cost a call (0.30 ms, 266 calls a layer), and on the x4 card its bus (27.1 s an
+  bounds the prompt now: the 11 sparse-attention layers' attention (503 ms from a layer's start to its plan against 117 in
+  the 30 linear-attention ones; the two names are righted in item 24), the expert kernels' fixed cost a call (0.30 ms,
+  266 calls a layer), and on the x4 card its bus (27.1 s an
   8K prompt against 15.6 on the x8). The lane names a driver queue through Level Zero and was measured on two B60s of
   one PC.
 - The disk tier: a prompt reads 2.0 to 2.8 GB of its experts from the host's disk tier, and the prompt thread waits in
@@ -609,3 +610,44 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   patterns against the engine built before the change (the integration base's build): on the x8 card 12 of 15, none
   lost from the reference; on two B60s by a layer split 13 of 15, none lost. That older engine itself fails the
   change-word problem besides the counting patterns; this one answers it right on one card and on two.
+
+### 24. What pins a linear-attention layer, and the steps measured against it (2026-12-05)
+
+- The layers, named right: GLM-5.3-Flash has 11 sparse-attention layers (every fourth from 3 to 43), at 503 ms from a
+  layer's start to its plan with the attention kernel on (`dsa_attn` 369 of them), 30 linear-attention (the recurrent)
+  ones at 106 to 117 ms, and 3 dense. Item 22 and two other places of this record called the 503 ms layers the
+  recurrent ones.
+- The pin, from the engine's trace (the x8 card, the second of two 8K prompts): a linear-attention layer ends 275 ms
+  after its start whatever its attention costs. Its prestaging is up to 160 experts of 5.44 MB, 870 MB, copied in one
+  loop once the layer before's staged copies are done: 146 ms at the link's 6.9 GB/s (PCIe 3.0 at eight lanes). The
+  attention part hides all but the last 20 to 46 ms of it, and the expert kernels that read the last prestaged experts
+  end the layer. A faster attention moves the plan earlier and the wait longer. In the 11 sparse-attention layers the
+  copies are hidden whole, and a faster attention counts there.
+- Maya's BF16 route for the prompt (`MAYA_GLM_PREFILL_BF16_TC=1`, maya's own setting, compiled on the port and until
+  now never run on a card): the small products of the projections and the sparse layers' index products go to the matrix
+  units instead of weights widened to F32 and an FP32 product. The same engine, two 8K prompts each, the recurrence on
+  both sides, the second prompt: 15747 against 16091 ms, 550 against 538 tokens/s; in the two prompts' table `kda_proj`
+  3117 against 3516 ms, `dsa_proj` 962 against 1414, `dsa_qabs` 185 against 400. The gain is whole in the 11
+  sparse-attention layers (625 against 653 ms each) and lost to the pin in the 30 others (275 either way). The
+  known-answer patterns with the route on against the same engine with it off: 12 of 15, none lost, the same three
+  counting patterns wrong on both sides; 13 answers alike in what they say, two worded differently and both right, as
+  maya's document warns the route can.
+- The prestage count is not the lever. `MAYA_GLM_PRESTAGE=64` (the buffer 397 MB) takes the wait away (the plan's
+  windows 53 against 599 ms in two prompts) and costs far more: the experts not prestaged go through the staged path
+  after the plan (7171 against 3341 staged experts a prompt, `moe_staged` 10350 against 4444 ms), and the second
+  prompt is 17084 against 16002 ms. Maya's adaptive count (`MAYA_GLM_PRESTAGE_ADAPT=1`) does not fit here either: it
+  lowers a layer's count only when that layer staged nothing over the bus, and every layer stages 43 to 99. (160 is
+  also the twin's cap, `kPreSlots`.)
+- The staging ring's depth is the lever. Maya's ring holds three groups of four staged experts, and a group's slot is
+  free only after its kernels, which on this stack stand behind the prestaged experts' kernels: the copy lane ran out
+  of slots ten milliseconds after each plan, and the bus stood idle for the 79 ms those kernels take. The port's ring
+  holds 24 groups, 96 experts: a whole layer's staged experts (43 to 99) in flight at the plan, their copies in that
+  window (the rule `RING_DEPTH`; the largest depth that keeps maya's landing ring whole, 96 slots at its ceiling).
+  Measured on the x8 card with the BF16 route and the recurrence on, two 8K prompts, the second: three groups 15747
+  ms (550 tokens/s), eight 15233 (569), 25 (the depth first tried) 14567 (595); a linear-attention layer 274.9,
+  262.1 and 240.3 ms, the last prestaged expert landing 38, 38 and 15 ms after its plan; a sparse-attention layer
+  624.6, 612.9 and 611.9. The buffer, borrowed from the expert pool while a prompt runs: 74, 199 and 621 MB; the
+  prestage keeps its 160 experts; the resident experts fall from 1599 to 1517. By the bench's method, with the depth
+  of 24: the ring alone beside the attention kernel and the copy lane, against the ring of three - on the x8 card
+  11.7 / 236 / 546 against 11.5 / 204 / 513 (decode; 2K; 8K, tokens/s; the three 8K prompts of a row at 14704 to
+  14748 ms), on the x4 card 10.1 / 92 / 321 against 10.2 / 87 / 297 (25044 to 25242 ms).

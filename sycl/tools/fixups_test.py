@@ -1928,6 +1928,7 @@ class EngineHostCode(unittest.TestCase):
         old for old, new in runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["COPY_LANE"])
     EXPERT_H16 = "".join(
         old for old, new in runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["EXPERT_H16"])
+    RING_DEPTH = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["RING_DEPTH"][0]
 
     def test_a_prompts_experts_go_through_fp16_and_blas_by_default(self):
         # maya's FP16 expert path (MAYA_GLM_PREFILL_BLAS): an expert that many rows of a chunk route to is dequantized
@@ -1959,6 +1960,19 @@ class EngineHostCode(unittest.TestCase):
             "gb::swiglu_rows_h16(G2 + (size_t) c0 * ldg, H16, n, nff, g.swiglu_exp, s, nff);", fixed)
         self.assertNotIn("x3::rows_f16(G2 +", fixed)
 
+    def test_the_prompt_paths_staging_ring_holds_a_layers_staged_experts(self):
+        # maya's staging ring holds three groups of four experts, and a group's slot is free only after its kernels; on
+        # this stack those stand behind the prestaged experts' kernels, so the copy lane ran out of slots ten
+        # milliseconds after each plan and a layer's staged experts waited for their own copies while the bus stood
+        # idle. The port's ring is 24 groups: the whole of a layer's staged experts, and no more than maya's landing
+        # ring holds.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["RING_DEPTH"]
+        rule = helpers["replaced"](*pairs)
+        fixed = rule(self.RING_DEPTH)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertIn("static constexpr int NG = 24, GE = 4;", fixed)
+        self.assertNotIn("static constexpr int NG = 3, GE = 4;", fixed)
+
     def test_the_copy_lane_leaves_the_copy_stream_out_of_the_prestaging(self):
         # Every SYCL queue of a card under the xe driver runs its commands one after another, and a stream left waiting
         # holds the card's one compute queue (include/maya/sycl_copy_lane.hpp). The port's prestaging by the copy lane
@@ -1968,7 +1982,7 @@ class EngineHostCode(unittest.TestCase):
         # tool's read of them waits for the event.
         pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["COPY_LANE"]
         first, again, fixed = self.with_fragment(
-            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
             + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         prestage = "".join(new for old, new in pairs[:2])
@@ -2153,7 +2167,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_the_opt_in_bf16_products_are_the_ports_batch_too(self):
         twin = self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + self.bf16_calls() + \
-            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.BF16_PRODUCTS:
@@ -2164,7 +2178,7 @@ class EngineHostCode(unittest.TestCase):
         # One product in each of the tool's two forms: the port's call is the same for both
         first_product, second_product = self.PRODUCTS
         twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*first_product) + self.tool_batch(*second_product) + \
-            self.bf16_calls() + self.WARM_GEMM + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16
+            self.bf16_calls() + self.WARM_GEMM + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for product in self.PRODUCTS:
@@ -2175,7 +2189,7 @@ class EngineHostCode(unittest.TestCase):
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
             + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
@@ -2193,7 +2207,7 @@ class EngineHostCode(unittest.TestCase):
         # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
         # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
         twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + \
-            self.bf16_calls() + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16
+            self.bf16_calls() + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.PRODUCTS:
@@ -2203,7 +2217,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_a_rule_that_meets_no_form_of_its_call_stops_the_tool(self):
         twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*self.PRODUCTS[0]) + self.bf16_calls() + self.WARM_GEMM + \
-            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH
         first = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")[0]
         self.assertNotEqual(first.returncode, 0)
         self.assertIn("the rule is stale", first.stderr + first.stdout)

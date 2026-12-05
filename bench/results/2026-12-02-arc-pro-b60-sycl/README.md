@@ -185,10 +185,11 @@ one start each (decode; prompts of 2K and 8K tokens, tokens/s):
   still in flight at the plan (none before) and the layer's end 172 ms after its plan against 290.
 - **The answers:** the known-answer patterns with the lane on against the same engine with it off, in one start: 12 of
   15, none lost from the reference, the same twelve and the same three wrong answers on both sides.
-- **What bounds an 8K prompt now** (the engine's own per-stage profile and trace, 41 MoE layers): the expert kernels,
-  130 ms a layer, of which 0.30 ms a call before the first row (266 calls a layer); the 11 recurrent layers' attention,
-  503 ms from a layer's start to its plan against 117 in the 30 sparse-attention ones; and about 10 ms a layer the
-  compute stream waits for the last prestaged copies. The x4 card is the slower one for its bus: its three 8K prompts
+- **What bounds an 8K prompt then** (the engine's own per-stage profile and trace, 41 MoE layers): the expert kernels,
+  130 ms a layer, of which 0.30 ms a call before the first row (266 calls a layer); the 11 sparse-attention layers'
+  attention, 503 ms from a layer's start to its plan against 117 in the 30 linear-attention ones; and about 10 ms a
+  layer the compute stream waited for the last prestaged copies, until the staging ring of the next section. The x4
+  card is the slower one for its bus: its three 8K prompts
   take 27.1 s against 15.6 s on the x8 card, for the same bytes.
 - **Open:** the first prompt of a process cost 4.9 to 6.9 s more than a warm one in three starts that day (and 3.5 s in
   one with the lane off) and 0.1 to 0.9 s in the others: all of it before the copy lane's first mark (the chunk's lead,
@@ -213,6 +214,33 @@ one start each (decode; prompts of 2K and 8K tokens, tokens/s):
   start shows (16129 against 16141 ms on the x8 card, 533 tokens/s). The route's row threshold, measured the night
   before at 32, 64, 128, 256 and 640 rows (one start each, the second 8K prompt's chunk wall: 16393, 17106, 16141,
   22895 and 27882 ms): the default of 128 is the best of the five for the kernels as they are.
+
+## A fourth step on the prompt's speed (2026-12-05): the staging ring, with maya's BF16 route and the recurrence opt-in
+
+- **The layers, named right:** the 503 ms layers of the section above are the 11 sparse-attention ones (every fourth
+  from 3 to 43); the 30 linear-attention (recurrent) ones take 106 to 117 ms to their plan.
+- **The pin:** a linear-attention layer ended 275 ms after its start whatever its attention cost. Its prestaging (up
+  to 160 experts, 870 MB, 146 ms on PCIe 3.0 at eight lanes) was copied once the layer before's staged copies were
+  done and landed 20 to 46 ms after its plan; the expert kernels that read the last prestaged experts ended the
+  layer. A chunked recurrence kernel that took 10 ms out of every such layer's attention (116.5 to 106.0 ms) moved
+  the prompt's wall by 16066 to 16002 ms.
+- **The staging ring** (the port's default; the rule `RING_DEPTH` of the prefill twin): maya's ring holds three
+  groups of four staged experts, a group's slot free only after its kernels, which on this stack stand behind the
+  prestaged experts' kernels (79 ms after each plan, the bus idle). The copy lane ran out of slots ten milliseconds
+  after every plan. The port's holds 24 groups, 96 experts: a layer's staged experts all in flight at the plan, their
+  copies in that window; the largest depth that keeps maya's landing ring whole. The buffer is borrowed from the
+  expert pool while a prompt runs: 596 MB against 74, and 82 fewer resident experts on a 24 GB card. Measured on
+  the x8 card with maya's BF16 route and the recurrence on (two 8K prompts, the second): three groups 15747 ms (550
+  tokens/s), eight 15233 (569), 25 (the depth first tried) 14567 (595); a linear-attention layer 274.9, 262.1 and
+  240.3 ms, the last prestaged expert 38, 38 and 15 ms after its plan.
+- **Maya's BF16 route** (`MAYA_GLM_PREFILL_BF16_TC=1`, maya's own setting, compiled on the port and never run on a
+  card before; opt-in as maya has it): the projections' small products and the sparse layers' index products on the
+  matrix units. With the ring of three the second 8K prompt went 16091 to 15747 ms (538 to 550 tokens/s), the gain
+  whole in the 11 sparse-attention layers (653 to 625 ms each). The known-answer patterns against the same engine
+  with the route off: 12 of 15, none lost; 13 answers alike and two worded differently, both right.
+- **By the bench's method** (`maya.py --bench`, three 8K prompts a card): the ring alone beside the attention kernel
+  and the copy lane: on the x8 card 11.7 / 236 / 546 against 11.5 / 204 / 513 (decode; 2K; 8K, tokens/s), its three
+  8K prompts at 14704 to 14748 ms; on the x4 card 10.1 / 92 / 321 against 10.2 / 87 / 297, at 25044 to 25242 ms.
 
 ## How it was measured
 

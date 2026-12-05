@@ -184,9 +184,10 @@ None of the three is reached. What bounds each, by measurement:
   against 1.1 to 2.3) and in the process's first-time work before the chunk (a 31 s request against 17). In the trace
   of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every other layer),
   the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what makes that first
-  prestaging slow in some starts is not found. What bounds a warm prompt now: the 11 recurrent layers' attention (503 ms from a layer's start to its plan,
-  against 117 in the 30 sparse-attention ones), the expert kernels' fixed cost a call (0.30 ms, 266 calls a layer), and
-  about 10 ms a layer the compute stream waits for the last prestaged copies.
+  prestaging slow in some starts is not found. What bounds a warm prompt after the lane: the 11 sparse-attention layers'
+  attention (503 ms from a layer's start to its plan, against 117 in the 30 linear-attention ones), the expert kernels'
+  fixed cost a call (0.30 ms, 266 calls a layer), and about 10 ms a layer the compute stream waited for the last prestaged
+  copies, until the staging ring below.
 - **The FP16 expert call, one launch fewer.** An expert that a chunk routes by 128 rows or more
   (`MAYA_GLM_PREFILL_BLAS`) goes through FP16 and oneMKL in seven launches; the activation was written in place as F32
   rows and packed to FP16 in a call of its own. The port's `swiglu_rows_h16` writes the FP16 rows where the packing call stood (the rule
@@ -196,6 +197,30 @@ None of the three is reached. What bounds each, by measurement:
   start each (the second 8K prompt's chunk wall on the x8 card: 16393, 17106, 16141, 22895 and 27882 ms): 128 is the
   best of the five for the kernels as they are, and experts of 128 to 255 rows cost 6.7 s a prompt more on the integer
   route.
+- **The staging ring of the prompt path, a layer's staged experts deep.** (the port's default; the rule `RING_DEPTH`.)
+  Maya stages the experts a layer routes and does not hold in VRAM through a ring of three groups of four slots, a
+  group's slot free again only after its kernels. On this stack those kernels stand behind the prestaged experts'
+  kernels, 79 ms after each plan while the bus idles: the copy lane ran out of slots ten milliseconds after every plan,
+  each layer's staged experts waited for their own copies, and the prestaging of the layer after (870 MB on PCIe 3.0
+  at eight lanes, 146 ms) began only when they were done, so a linear-attention layer ended 275 ms after its start
+  whatever its attention cost. The port's ring holds 24 groups, 96 experts: the whole of a layer's staged experts (43
+  to 99) in flight at the plan, their copies in that window; the largest depth that keeps maya's landing ring whole
+  (96 slots at its ceiling, held to at least NG x GE). The buffer is borrowed from the expert pool while a prompt runs:
+  596 MB against 74, and 82 fewer resident experts on a 24 GB card. Measured on the x8 card with maya's BF16 route and
+  the recurrence (below) on, two 8K prompts, the second: three groups 15747 ms (550 tokens/s), eight 15233 (569),
+  25 (the depth first tried) 14567 (595); a linear-attention layer 274.9, 262.1 and 240.3 ms, a sparse-attention one
+  624.6, 612.9 and 611.9. By the bench's method, the ring alone beside the attention kernel and the copy lane:
+  on the x8 card 11.7 / 236 / 546 against 11.5 / 204 / 513 with the ring of three, on the x4 card 10.1 / 92 / 321
+  against 10.2 / 87 / 297 (decode; 2K; 8K, tokens/s); the three 8K prompts of a row within 0.3 % of each other on
+  the x8 card (14704 to 14748 ms) and 0.7 % on the x4 card (25044 to 25242 ms).
+- **Maya's BF16 route for the prompt, measured.** (opt-in: `MAYA_GLM_PREFILL_BF16_TC=1`, maya's own setting; compiled
+  on the port and never run on a card before.) The small products of the projections and the sparse layers' index
+  products go to the matrix units instead of weights widened to F32 and an FP32 product. With the ring of three the
+  second 8K prompt went 16091 to 15747 ms on the x8 card (538 to 550 tokens/s): the gain whole in the 11
+  sparse-attention layers (653 to 625 ms each), lost to the pin in the 30 others. The known-answer patterns against
+  the same engine with the route off: 12 of 15, none lost, the same three counting patterns wrong; 13 answers alike in
+  what they say and two worded differently, both right. Maya's document says the route can change greedy answers: it
+  does, in wording.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes
