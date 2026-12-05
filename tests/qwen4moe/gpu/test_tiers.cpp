@@ -27,6 +27,8 @@
 #include "gpu/q4g_ctx.cu"
 #include "gpu/q4g_decode.cu"
 #include "gpu/q4g_elem.cu"
+#include "gpu/q4g_fitq.cu"
+#include "gpu/q4g_gemm.cu"
 #include "gpu/q4g_gdn.cu"
 #include "gpu/q4g_gemv.cu"
 #include "gpu/q4g_norm.cu"

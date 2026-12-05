@@ -821,12 +821,18 @@
     "flag:--expert-cache-remote-placement",
     "key:gpus"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: experts split across GPUs, as maya-ik2 does with --gpus N)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: --gpus 0,1 places every routed expert in a VRAM slot of one of the GPUs, each layer's spread evenly, and each GPU computes the experts it holds (the same bits as one GPU); INFO's description names what each further GPU holds; no INFO gpus key yet",
+   "cuda": "expert parallel (q4w_options::ep_budget, q4_fwd_ep)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA) and the emulation (two devices)",
+   "qwen4moe": [
+    "--gpus"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "pcie-cpu-split",
@@ -1121,15 +1127,18 @@
     "flag:--device",
     "branch:maya.py:choose_gpus"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: qwen4moe's own --gpus takes the list the setup writes) and 3B; --gpus is accepted and ignored on the CPU path",
+   "status": "partial: --gpus lists the GPU backend's devices (q4_main.cpp); with two or more the routed experts spread over them (expert parallel, docs/qwen4moe/FITQ.md 5); maya.py does not write it yet",
    "qwen4moe": [
     "--gpus"
    ],
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "expert parallel over the listed devices (q4_dev_backend.cpp, q4_dev_forward.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ quant and UD-Q4_K_XL) and the emulation (two devices)",
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "layer-split",

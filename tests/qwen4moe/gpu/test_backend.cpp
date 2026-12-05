@@ -25,6 +25,10 @@
 //            K/V type's are refused and leave a sequence that holds state of its own as it was
 //   kept     a whole conversation set aside, written to its file and read back by the next start (q4_convo, the serve
 //            contract's test_32 without the protocol): the next prompt continues it with the reference's token
+//   ep       expert parallel (gpu_backend_options::devices {0, 1}: the routed experts spread over two devices, half
+//            of each layer's on the second): the prompt rows and greedy decode rows bit for bit those of one device
+//            (the same kernels on the same rows); the emulation runs it with two devices (Q4_EMU_DEVICES, set to 2
+//            here unless given), a GPU build when the machine has two
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
@@ -32,6 +36,8 @@
 #include "gpu/q4g_ctx.cu"
 #include "gpu/q4g_decode.cu"
 #include "gpu/q4g_elem.cu"
+#include "gpu/q4g_fitq.cu"
+#include "gpu/q4g_gemm.cu"
 #include "gpu/q4g_gdn.cu"
 #include "gpu/q4g_gemv.cu"
 #include "gpu/q4g_norm.cu"
@@ -44,6 +50,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -668,8 +676,49 @@ void test_budget(const std::string & name) {
 
 }  // namespace
 
+// Expert parallel on two devices against one device: the same bits (see the header).
+void run_ep(const std::string & name, int n_prompt, int n_dec) {
+    int n_dev = 0;
+    Q4G_CHECK(Q4G(GetDeviceCount)(&n_dev));
+    if (n_dev < 2) {
+        std::printf("expert parallel: skipped (one device; the emulation runs it with Q4_EMU_DEVICES=2)\n");
+        return;
+    }
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    q4::gpu_backend_options    go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto one      = q4::make_gpu_backend(*m, go);
+    go.devices    = {0, 1};
+    auto two      = q4::make_gpu_backend(*m, go);
+    std::printf("expert parallel (%s): %s\n", name.c_str(), two->info().description.c_str());
+    CHECK(two->info().description.find("expert parallel") != std::string::npos,
+          "%s: two devices given, no expert parallel in the description", name.c_str());
+    const std::vector<int32_t> p  = tokens(n_prompt, (uint32_t) V, 11);
+    const int32_t              s1 = one->seq_new(), s2 = two->seq_new();
+    std::vector<float>         r1 = append(*one, s1, p, q4::logits_mode::all);
+    std::vector<float>         r2 = append(*two, s2, p, q4::logits_mode::all);
+    CHECK(r1.size() == r2.size() && std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0,
+          "%s: expert parallel's prompt rows differ from one device's", name.c_str());
+    for (int i = 0; i < n_dec; ++i) {
+        const int32_t t = greedy(r1, V);
+        r1              = append(*one, s1, {t}, q4::logits_mode::last);
+        r2              = append(*two, s2, {t}, q4::logits_mode::last);
+        CHECK(r1.size() == r2.size() && std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0,
+              "%s: expert parallel's decode row %d differs from one device's", name.c_str(), i);
+    }
+    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits\n", "expert parallel", n_prompt, n_dec);
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(Q4_GPU_EMU)
+    setenv("Q4_EMU_DEVICES", "2", 0);  // expert parallel needs a second device (a value given wins)
+#endif
     std::vector<std::string> names = {"q4tiny-full", "q4tiny-split", "q4tiny-sparse", "q4tiny-wide"};
     if (argc > 1) {
         names.assign(argv + 1, argv + argc);
@@ -684,6 +733,11 @@ int main(int argc, char ** argv) {
         CHECK(false, "budget: %s", e.what());
     }
 #endif
+    try {
+        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3);
+    } catch (const std::exception & e) {
+        CHECK(false, "expert parallel: %s", e.what());
+    }
     for (const std::string & n : names) {
         try {
             const bool full = full_all || n == names[0];
