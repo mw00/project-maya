@@ -14,6 +14,7 @@
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
+#include "q4_dev_mm_multi.h"
 #include "q4_dev_tiers.h"
 #include "gpu/q4a_mm.h"
 #include "gpu/q4a_moe.h"
@@ -123,6 +124,26 @@ struct runner {
     // a plain projection of weight class cls (q4fast_*)
     void mmc(uint32_t cls, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy) {
         mm(w, x, ldx, Tn, y, ldy, 0, 1.0f, 0, nullptr, 0, nullptr, cls);
+    }
+
+    q4a_mm mka(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy) const {
+        if (w.data == nullptr) {
+            throw error("GPU backend: a weight the step needs is not on the device");
+        }
+        q4a_mm a{};
+        a.w   = w;
+        a.x   = x;
+        a.ldx = (int32_t) ldx;
+        a.y   = y;
+        a.ldy = (int32_t) ldy;
+        a.T   = (int32_t) Tn;
+        return a;
+    }
+
+    void mm_multi(uint32_t cls, const q4a_mm * a, int n) {
+        f.fb->set_fast_class(cls);
+        f.fb->set_fast((f.fast & cls) != 0);
+        q4_dev_mm_multi(*f.ops, f.L, a, n);
     }
 
     void norm(const float * x, int64_t ldx, float * y, int64_t ldy, int64_t rows, int64_t n, const q4w_vec & w,
@@ -276,8 +297,8 @@ struct runner {
     // ---- PLE (q4_ref.cpp ple_layer)
     void ple(const q4w_layer & L) {
         const float * emb = reinterpret_cast<const float *>(f.rec + st.off_ple);
-        mmc(q4fast_ple, L.ple_key, emb, d.E, T, B(B_PKEY), d.D);
-        mmc(q4fast_ple, L.ple_value, emb, d.E, T, B(B_PVAL), d.E);
+        q4a_mm pk[2] = {mka(L.ple_key, emb, d.E, T, B(B_PKEY), d.D), mka(L.ple_value, emb, d.E, T, B(B_PVAL), d.E)};
+        mm_multi(q4fast_ple, pk, 2);
         norm(B(B_PKEY), d.E, B(B_PKEYN), d.E, T * d.hc, d.E, L.ple_norm_key, groups_of(L.ple_norm_key));
         norm(B(B_RES), d.E, B(B_PQ), d.E, T * d.hc, d.E, L.ple_norm_query, groups_of(L.ple_norm_query));
         q4a_ple p{};  // G10: the gate, the gated value and its grouped norm; the conv, the residual add, the history
@@ -364,12 +385,13 @@ struct runner {
         const q4a_kv  kv = kv_of(il);
         const q4a_seq q  = seq();
         if (L.qsa) {
-            mmc(q4fast_qsa, L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
-            mmc(q4fast_qsa, L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
+                            mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
+            mm_multi(q4fast_qsa, iq, 2);
         }
-        mmc(q4fast_attn, L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq);
-        mmc(q4fast_attn, L.wk, B(B_CUR), d.E, T, B(B_K), nkv);
-        mmc(q4fast_attn, L.wv, B(B_CUR), d.E, T, B(B_V), nkv);
+        q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
+                         mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+        mm_multi(q4fast_attn, qkv, 3);
         q4a_attn_prep p{};
         p.seq    = q;
         p.kv     = kv;
@@ -459,14 +481,16 @@ struct runner {
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         float * const sgl  = B(B_SG);             // [T] the shared gate's logit
         float * const sg   = B(B_SG) + f.T_cap;   // [T] its sigmoid
-        mmc(q4fast_router, L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
         const bool sh = L.down_sh.data != nullptr;
         if (sh) {
             if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
                 throw error("GPU backend: a shared expert without its gate or gate projection is not built");
             }
-            mmc(q4fast_router, L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1);
+            q4a_mm rg[2] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
+                            mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1)};
+            mm_multi(q4fast_router, rg, 2);
         } else {  // no shared expert: G7 adds a zero row
+            mmc(q4fast_router, L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
             f.ops->fill(f.L, sgl, 0, (size_t) T * sizeof(float));
             f.ops->fill(f.L, B(B_SH), 0, (size_t) (T * d.E) * sizeof(float));
         }
@@ -582,8 +606,9 @@ struct runner {
         }
         if (sh) {
             const int64_t nsh = L.up_sh.n_out;
-            mmc(q4fast_shexp, L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-            mmc(q4fast_shexp, L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+            q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
+                            mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
+            mm_multi(q4fast_shexp, gu, 2);
             elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
             q4a_mm a{};
             a.w         = L.down_sh;

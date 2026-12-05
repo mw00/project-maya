@@ -627,7 +627,7 @@ Q4_DEV float q4f_unit_dot(const int (&c)[8], const float (&sc)[Q::NS], float off
 }
 
 template <int NT, uint32_t TYPE, int TC, int P>
-Q4_DEV void q4k_gemvf(const q4_item & it, unsigned char * lds, const q4a_gemvf & g) {
+Q4_DEV void q4k_gemvf(const q4_item & it, unsigned char * lds, const q4a_gemvf & g, int bx0 = 0) {
     static_assert(NT == 256, "q4k_gemvf: NT is 256 (16 groups of 16)");
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_gemvf: TC is 1, 2, 4 or 8");
     static_assert(P == 1 || P == 2, "q4k_gemvf: P is 1 or 2");
@@ -640,7 +640,7 @@ Q4_DEV void q4k_gemvf(const q4_item & it, unsigned char * lds, const q4a_gemvf &
     const int       nck    = g.nck;
     const int       n_out  = a.w.n_out;
     const int       nitems = (n_out + R - 1) / R * nck;  // (tile, chunk) pairs, tile-major
-    const int       item0  = it.bx() * g.tpw * nck;
+    const int       item0  = (it.bx() - bx0) * g.tpw * nck;
     const int       item1  = item0 + g.tpw * nck < nitems ? item0 + g.tpw * nck : nitems;
     if (base == nullptr || item0 >= item1) {
         return;  // the same for the whole work-group

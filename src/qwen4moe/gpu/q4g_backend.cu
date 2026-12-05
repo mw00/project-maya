@@ -17,6 +17,7 @@
 // MAYA_Q4_GPU_GEMM let it, and the canonical grouped GEMM otherwise.
 
 #include "../q4_dev_forward.h"
+#include "../q4_dev_mm_multi.h"
 #include "../q4_exact.h"
 #include "q4a_attn.h"
 #include "q4a_selftest.h"
@@ -28,6 +29,8 @@
 #include "q4k_gdn.h"
 #include "q4k_gemv.h"
 #include "q4k_gemvf.h"
+#include "q4k_gemvp.h"
+#include "q4k_gemvx.h"
 #include "q4k_hc.h"
 #include "q4k_moe.h"
 #include "q4k_norm.h"
@@ -252,13 +255,15 @@ void pf_fold() {
 // ================================================================================================================
 // the ops object
 
-class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
+class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops {
   public:
     explicit q4g_ops(const std::vector<int> & devices) : q4g_ops_base(devices) {
         for (int d = 0; d < n_devices(); ++d) {
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
             q4g_gemv_fast_check();
+            q4g_gemv_multi_check();
+            q4g_gemv_exact_check();
             q4g_moevf_check();
             q4g_norm_check();
             q4g_elem_check();
@@ -282,7 +287,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
     }
 
-    void set_fast(bool on) override { fast_ = on; }
+    void set_fast(bool on) override {
+        fast_ = on;
+        any_fast_ |= on;
+    }
     void set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void set_fast_class(uint32_t cls) override { fast_cls_ = cls; }
     void sync(const q4_launch & l) override {
@@ -355,6 +363,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         const int  P     = fast_prec();
         const bool gfast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_fast_supported(a.w.type);
         const bool fast  = !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
+        const bool xfast = gdnx_ && any_fast_ && !gfast && !fast && fast_cls_ == q4fast_gdn && a.cols == nullptr &&
+                           a.w.n_in % 32 == 0 && q4g_gemv_exact_supported(a.w.type);
         pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
@@ -393,12 +403,41 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             }
             if (gfast) {
                 q4g_gemv_fast(s, k, P);
+            } else if (xfast) {
+                q4g_gemv_exact(s, k);
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {
                 q4g_gemv(s, k);
             }
         }
+    }
+    void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+        if (!multi_ || !fast_ || a == nullptr || n < 2 || n > 3 || !q4g_mm_multi_supported(a, n)) {
+            for (int i = 0; i < n && a != nullptr; ++i) {
+                mm(l, a[i]);
+            }
+            return;
+        }
+        const q4g_stream_t s = st(l);
+        const int          P = fast_prec();
+        q4a_mm             c[3] = {};
+        for (int i = 0; i < n; ++i) {
+            c[i] = a[i];
+        }
+        if (q4f_quantised(a[0].w.type)) {
+            const int64_t ldq = q4_xq_row_floats(a[0].w.n_in, P);
+            float *       qx  = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) a[0].T);
+            q4a_mm        q   = a[0];
+            q.y               = qx;
+            q.ldy             = (int32_t) ldq;
+            q4g_quant_fast(s, q, P);
+            for (int i = 0; i < n; ++i) {
+                c[i].x   = qx;
+                c[i].ldx = (int32_t) ldq;
+            }
+        }
+        q4g_gemv_multi(s, c, n, P);
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
@@ -654,6 +693,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     bool                  fast_     = false;  // this class's decode GEMV (q4fast_*)
+    bool                  any_fast_ = false;  // set_fast(true) was called (never under --repeatable)
+    bool                  multi_    = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_MULTI");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool                  gdnx_     = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_GDNX");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     uint32_t              fast_cls_ = 0;  // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
