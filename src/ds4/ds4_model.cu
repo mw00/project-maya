@@ -22751,15 +22751,17 @@ struct Model::Impl {
     }
 
     // a source's new cache rows (src on device `from`, bytes of them) to the same place of its other devices' copies,
-    // through pinned memory: the copy out on the source's stream, each copy in on its device's stream after it
+    // through pinned memory: the copy out on the stream the rows were written on (the caller's - the ol path's second
+    // stream writes them there; a copy out on the device's own stream would race it and ship the rows a stale stage
+    // holds), each copy in on its device's stream after it
     bool replicate(std::vector<uint8_t*>& copies, uint8_t* stage, cudaEvent_t ev, const uint8_t* src, size_t at,
-                   size_t bytes, int from, std::string& err) {
+                   size_t bytes, int from, cudaStream_t s, std::string& err) {
         bool any = false;
         for (size_t od = 0; od < devs.size(); ++od) any = any || (copies[od] != nullptr && (int) od != from);
         if (!any) return true;
         Dev& d = devs[(size_t) from];
-        CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, d.st));
-        CK(cudaEventRecord(ev, d.st));
+        CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, s));
+        CK(cudaEventRecord(ev, s));
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
             Dev& o2 = devs[od];
@@ -22899,7 +22901,7 @@ struct Model::Impl {
                     //  the next run's copy out must not overwrite rows another device has not copied in yet)
                     if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst,
                                               (size_t) g_first * ik_rb(),
-                                              (size_t) ng * ik_rb(), l.dev, err))
+                                              (size_t) ng * ik_rb(), l.dev, s, err))
                         return false;
                 }
                 if (clen_max > 0) {
@@ -22984,7 +22986,7 @@ struct Model::Impl {
                 finish(d.latent, ng, HD, HD, fc, s);
                 if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst,
                                           (size_t) g_first * ckv_rb(),
-                                          (size_t) ng * ckv_rb(), l.dev, err))
+                                          (size_t) ng * ckv_rb(), l.dev, s, err))
                     return false;
                 if (wp.par && wp.nrow == 0 && mi == 0 && sr.remote) {   // the new rows for the other groups' readers
                     Xfer x;
