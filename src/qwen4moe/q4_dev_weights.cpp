@@ -338,8 +338,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         p.ple_scale     = w.ple_scale;
     }
 
-    // ---- the types the device decoders read
+    // ---- the types the device decoders read (EXL3: the CUDA and HIP kernels, gpu/q4k_exl3.h; not SYCL's yet)
     for (const q4w_tensor & e : p.tensors) {
+        if (e.kind == q4w_kind::raw && q4::is_exl3_type(e.t->type) && opt.backend == "sycl") {
+            throw error("tensor " + e.t->name + ": EXL3 models run on the CUDA, HIP and CPU backends, not yet on the " +
+                        opt.backend + " backend (Intel GPUs)");
+        }
         if (e.kind == q4w_kind::raw && !device_type(e.t->type)) {
             if (e.t == w.tok_embd && !w.output_tied && opt.embd != 1) {
                 continue;  // the token embedding can stay on the host, where q4::dequantize_row reads it
