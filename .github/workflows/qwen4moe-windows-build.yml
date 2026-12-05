@@ -10,10 +10,20 @@
 #
 #   job     toolchain                                                    targets
 #   cpu     MSVC (Visual Studio 2022), Ninja                             -
-#   cuda12  CUDA 12.4 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70
+#   cuda12  CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
 #   cuda13  CUDA 13.5, the same way                                      sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
 #   hip     ROCm 10.0.0 for Windows (the HIP SDK, AMD's wheels), Ninja   gfx1151 gfx1100 gfx1201
 #   sycl    oneAPI DPC++/C++ 2026.2 (icx), Intel's installer, cached     spir64
+#
+# Every job also packages what it built (tools/qwen4/ci/package_engine.ps1): maya-qwen4moe.exe, the runtime DLLs cmake
+# copies beside it (amdhip64*.dll, amd_comgr*.dll and rocm_kpack*.dll for HIP; sycl*.dll, ur_loader.dll,
+# ur_adapter_level_zero.dll, libmmd.dll and svml_dispmd.dll for SYCL; none for CUDA, whose runtime is linked
+# statically) and the Visual C++ runtime the exe imports (vcruntime140*.dll, msvcp140*.dll: these builds use the
+# dynamic CRT, which MAYA_PORTABLE makes static for MSVC only, not for the HIP job's clang or the SYCL job's icx), so
+# the zip starts on a PC that has neither the toolkit nor the Visual C++ redistributable installed.
+# maya-qwen4moe-windows-<job>.zip is uploaded as a workflow artifact for 30 days - long enough for a release to be cut
+# from the run - and is the release's Windows binary for the backend, taken from the run's page (Actions, the run,
+# Artifacts) or with `gh run download`.
 #
 # Each toolchain is installed as llama.cpp's Windows workflows install it (ggml-org/llama.cpp c1ba741:
 # .github/actions/windows-setup-cuda, .github/actions/windows-setup-rocm, scripts/install-oneapi.bat, and the
@@ -112,6 +122,9 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cpu')
     runs-on: windows-2022
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
     concurrency:
       group: qwen4moe-windows-build-cpu-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -141,6 +154,18 @@ jobs:
           MAYA_TEST_Q4_ENGINE: ${{ steps.build.outputs.engine }}
           MAYA_TEST_Q4_GGUF: ${{ github.workspace }}\bench\qwen4moe\q4tiny-full.gguf
         run: python -m unittest serve.test_qwen4moe_contract serve.test_qwen4moe_multi -v
+      - name: Package maya-qwen4moe.exe (the release's CPU binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
       - name: Job summary
         if: ${{ always() }}
         env:
@@ -162,6 +187,9 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cuda')
     runs-on: windows-2022
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
     concurrency:
       group: qwen4moe-windows-build-${{ matrix.name }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -169,12 +197,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # the archives as llama.cpp's windows-setup-cuda names them: <directory>/<version>
+          # the archives as llama.cpp's windows-setup-cuda names them: <directory>/<version>. CUDA 12.9 is the last
+          # 12.x line with both sm_70 and sm_120, so its exe is the release's single CUDA binary for sm_70 to sm_120
+          # (CUDA 13 dropped Volta); the 13.5 job proves the newer line.
           - name: cuda12
-            cuda: "12.4"
-            targets: "70"
+            cuda: "12.9"
+            targets: "70;75;80;86;89;90;100;120"
             archives: >-
-              cuda_cudart/12.4.127 cuda_nvcc/12.4.131 cuda_cccl/12.4.127
+              cuda_cudart/12.9.79 cuda_nvcc/12.9.86 cuda_cccl/12.9.27
           - name: cuda13
             cuda: "13.5"
             targets: "75;80;86;89;90;100;120"
@@ -225,6 +255,18 @@ jobs:
         env:
           TARGETS: ${{ matrix.targets }}
         run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 cuda "$env:TARGETS" "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's CUDA binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
       - name: Job summary
         if: ${{ always() }}
         env:
@@ -245,6 +287,9 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'hip')
     runs-on: windows-2022
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary)
     concurrency:
       group: qwen4moe-windows-build-hip-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -296,6 +341,18 @@ jobs:
       - name: Build and compile-check (tools/qwen4/ci/build_backend.ps1)
         id: build
         run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 hip "$env:TARGETS" "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's HIP binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
       - name: Job summary
         if: ${{ always() }}
         run: |
@@ -314,6 +371,9 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'sycl')
     runs-on: windows-2022
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary)
     concurrency:
       group: qwen4moe-windows-build-sycl-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -364,6 +424,18 @@ jobs:
       - name: Build and compile-check (tools/qwen4/ci/build_backend.ps1)
         id: build
         run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 sycl spir64 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's SYCL binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
       - name: Job summary
         if: ${{ always() }}
         env:

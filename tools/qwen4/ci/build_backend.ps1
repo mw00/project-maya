@@ -10,7 +10,8 @@
 #
 #   BACKEND    cpu, cuda, hip or sycl
 #   TARGETS    the backend's GPU targets, separated by ';' or ',' ('-' or '' for cpu):
-#                cuda  CUDA architectures: "70" (CUDA 12.x), "75;80;86;89;90;100;120" (CUDA 13.x)
+#                cuda  CUDA architectures: "70;75;80;86;89;90;100;120" (CUDA 12.9),
+#                      "75;80;86;89;90;100;120" (CUDA 13.x, which dropped 70)
 #                hip   AMD targets: "gfx1151;gfx1100;gfx1201" (the HIP SDK for Windows has no gfx9 runtime)
 #                sycl  SYCL targets: "spir64" (intel_gpu_* targets need ocloc)
 #   BUILD_DIR  the CMake build directory, created when missing (relative to the current directory)

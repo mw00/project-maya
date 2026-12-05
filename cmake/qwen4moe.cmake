@@ -13,6 +13,18 @@
 # CUDA 12.8, without 70 from CUDA 13), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;gfx950 (not on Windows);
 # gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows), Q4_SYCL_TARGETS (default
 # spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests under ASan and UBSan).
+# -DCMAKE_CUDA_ARCHITECTURES and -DCMAKE_HIP_ARCHITECTURES count when the build enables the language itself, which is
+# the engine-only build (top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON) and tests/qwen4moe - what the compile
+# gates configure; in a full Maya build the language is already enabled with Maya's own list for Maya's own kernels,
+# so the q4 defaults above apply. The Q4_* ones win over both. Nothing is cached, so a build directory re-reads it.
+#
+# Windows (docs/qwen4moe/GPU_DESIGN.md 1.4; .github/workflows/qwen4moe-windows-build.yml): the same sources with MSVC
+# + nvcc, the AMD HIP SDK for Windows, or icx. CUDA links CUDA::cudart_static there (no cudart DLL beside the exe) and
+# the nvcc host pass gets the gate's flags: /W4 /WX /permissive- /utf-8 /Zc:__cplusplus, with nvcc's own headers
+# external; the HIP runtime (amdhip64*.dll, amd_comgr*.dll, rocm_kpack*.dll) and the SYCL one (sycl*.dll, ur_loader.dll,
+# ur_adapter_level_zero.dll, libmmd.dll, svml_dispmd.dll) are copied beside maya-qwen4moe.exe, so a release zip runs
+# without the toolkit installed. The CRT defines apply to every Windows compiler, not only MSVC (ROCm's clang and icx
+# build the host code of their backend).
 
 option(MAYA_QWEN4MOE "Build maya-qwen4moe (the Qwen4 MoE engine)" ON)
 
@@ -79,8 +91,13 @@ if(MAYA_QWEN4MOE)
   target_compile_options(q4_core PUBLIC ${_q4_fp_host})
   if(MSVC)
     target_compile_options(q4_core PRIVATE /W4 /permissive- /utf-8)
+  endif()
+  if(WIN32)
+    # also when a compiler that is not MSVC builds the host code on Windows (ROCm's clang for the HIP backend,
+    # icx for SYCL): <windows.h> without NOMINMAX defines min and max, and the deprecated CRT calls would warn
     target_compile_definitions(q4_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  else()
+  endif()
+  if(NOT MSVC)
     # -ffp-contract=off: no fused a*b+c, so the CPU reference rounds like the specification (bit-exact decoders,
     # the same results on x86 and ARM)
     target_compile_options(q4_core PRIVATE -Wall -Wextra -ffp-contract=off)
@@ -181,33 +198,74 @@ if(MAYA_QWEN4MOE)
   # NVIDIA and AMD: one set of kernel sources, compiled by nvcc or by hipcc
   file(GLOB _q4_gpu_sources CONFIGURE_DEPENDS "${_q4_src}/gpu/*.cu")
   if(_q4_gpu_sources AND MAYA_ENABLE_CUDA)
+    set(_q4_cuda_archs_given "")
+    if(NOT CMAKE_CUDA_COMPILER_LOADED)
+      # -DCMAKE_CUDA_ARCHITECTURES, but only a choice of this configure: CMake keeps a command-line value
+      # UNINITIALIZED until enable_language (or a default) makes it a STRING, so a build directory's cached value
+      # from an earlier configure is not mistaken for one. With CUDA already enabled the list is the parent's (a full
+      # Maya build enables it long before this file, with Maya's own archs, not the q4 kernels'), so it is no choice
+      # here and the defaults below apply.
+      get_property(_q4_cuda_archs_type CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY TYPE)
+      if(_q4_cuda_archs_type STREQUAL "UNINITIALIZED")
+        set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
+      endif()
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     add_library(q4_gpu STATIC ${_q4_gpu_sources})
     target_include_directories(q4_gpu PUBLIC "${_q4_src}" "${_q4_src}/gpu")
     target_compile_definitions(q4_gpu PUBLIC Q4_WITH_CUDA=1)
-    target_link_libraries(q4_gpu PUBLIC CUDA::cudart q4_core)
+    # On Windows the runtime is linked statically (plan section 4): the release's exe needs no cudart DLL beside it.
+    if(WIN32)
+      target_link_libraries(q4_gpu PUBLIC CUDA::cudart_static q4_core)
+    else()
+      target_link_libraries(q4_gpu PUBLIC CUDA::cudart q4_core)
+    endif()
     # the kernel rules (docs/qwen4moe/GPU_DESIGN.md 5.2): no implicit FMA contraction (R8), warnings are errors, and an
     # implicit float -> double promotion in the host compiler's part is one too (R10, as the compile gate has it)
     target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false --Werror=all-warnings>)
-    if(NOT MSVC)
+    if(MSVC)
+      # the Windows host pass (GPU_DESIGN 1.4): the same flags as the compile gate's nvcc line, warnings as errors,
+      # nvcc's own headers external (tools/qwen4/ci/build_backend.ps1, kernels step)
+      target_compile_options(q4_gpu PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/WX,/permissive-,/utf-8,/Zc:__cplusplus,/external:anglebrackets,/external:W0,/wd4505>)
+    else()
       target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wdouble-promotion>)
     endif()
     # Q4_CUDA_ARCHITECTURES rather than CMAKE_CUDA_ARCHITECTURES, which enable_language(CUDA) always sets (to the
-    # compiler's default), so that a default cannot be told from a choice
+    # compiler's default), so that a default cannot be told from a choice: -DCMAKE_CUDA_ARCHITECTURES counts when this
+    # build enables the language itself (the engine-only and the standalone build), and the gates configure that way
+    # (-DCMAKE_CUDA_ARCHITECTURES=70, ...). Neither value is cached: a build directory reused for another card
+    # re-reads both.
     if(NOT Q4_CUDA_ARCHITECTURES)
-      set(_q4_cuda_archs 70 75 80 86 89 90)
-      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-        list(APPEND _q4_cuda_archs 100 120)
+      if(_q4_cuda_archs_given)
+        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs_given}")
+      else()
+        set(_q4_cuda_archs 70 75 80 86 89 90)
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+          list(APPEND _q4_cuda_archs 100 120)
+        endif()
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+          list(REMOVE_ITEM _q4_cuda_archs 70)  # CUDA 13 dropped Volta
+        endif()
+        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs}")
       endif()
-      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-        list(REMOVE_ITEM _q4_cuda_archs 70)  # CUDA 13 dropped Volta
-      endif()
-      set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs}" CACHE STRING "CUDA architectures of the qwen4moe kernels")
     endif()
+    message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES}")
     set_target_properties(q4_gpu PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   elseif(_q4_gpu_sources AND MAYA_ENABLE_HIP)
+    set(_q4_hip_archs_given "")
+    if(NOT CMAKE_HIP_COMPILER_LOADED)
+      # -DCMAKE_HIP_ARCHITECTURES, but only a choice of this configure (see the CUDA branch above: CMake keeps a
+      # command-line value UNINITIALIZED). A full Maya HIP build enables the language in cmake/hip_backend.cmake, with
+      # Maya's own gfx1100 default normalized there, before this file: that list is no choice for these kernels, and
+      # the q4 one below - gfx1151 among them - is what the engine needs.
+      get_property(_q4_hip_archs_type CACHE CMAKE_HIP_ARCHITECTURES PROPERTY TYPE)
+      if(_q4_hip_archs_type STREQUAL "UNINITIALIZED")
+        set(_q4_hip_archs_given "${CMAKE_HIP_ARCHITECTURES}")
+      endif()
+    endif()
     enable_language(HIP)
     find_package(hip REQUIRED)
     set_source_files_properties(${_q4_gpu_sources} PROPERTIES LANGUAGE HIP)
@@ -215,29 +273,39 @@ if(MAYA_QWEN4MOE)
     target_include_directories(q4_gpu PUBLIC "${_q4_src}" "${_q4_src}/gpu")
     target_compile_definitions(q4_gpu PUBLIC Q4_WITH_HIP=1)
     target_link_libraries(q4_gpu PUBLIC hip::host q4_core)
-    # kernel rules R8 (no contraction) and R10 (no implicit float -> double promotion)
+    # kernel rules R8 (no contraction) and R10 (no implicit float -> double promotion); on Windows warnings are
+    # errors too, as the compile gate has them (docs/qwen4moe/GPU_DESIGN.md 1.4)
     target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off -Wdouble-promotion>)
+    if(WIN32)
+      target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-Wall -Wextra -Werror>)
+    endif()
     # Q4_HIP_ARCHITECTURES: the list of docs/qwen4moe/GPU_DESIGN.md 1.4, plus the wave64 gfx9 targets on Linux only
     # (gfx906, gfx90a, gfx942, and gfx950 once the compiler knows it; the Windows HIP SDK has no gfx9 runtime),
-    # filtered by what the compiler accepts (gfx12 needs ROCm 6.3 or newer)
+    # filtered by what the compiler accepts (gfx12 needs ROCm 6.3 or newer). -DCMAKE_HIP_ARCHITECTURES counts when
+    # this build enables the language itself, as the gates configure. Neither value is cached (see the CUDA branch).
     if(NOT Q4_HIP_ARCHITECTURES)
-      set(_q4_hip_want gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
-      if(NOT WIN32)
-        set(_q4_hip_want gfx906 gfx90a gfx942 gfx950 ${_q4_hip_want})
-      endif()
-      set(_q4_hip_archs "")
-      set(_q4_probe "${CMAKE_CURRENT_BINARY_DIR}/q4_hip_arch_probe")
-      file(WRITE "${_q4_probe}.c" "int q4_probe;\n")
-      foreach(_a ${_q4_hip_want})
-        execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --target=amdgcn-amd-amdhsa -mcpu=${_a} -nogpulib -x c -c
-                                "${_q4_probe}.c" -o "${_q4_probe}.o"
-                        RESULT_VARIABLE _q4_rc OUTPUT_QUIET ERROR_QUIET)
-        if(_q4_rc EQUAL 0)
-          list(APPEND _q4_hip_archs ${_a})
+      if(_q4_hip_archs_given)
+        set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs_given}")
+      else()
+        set(_q4_hip_want gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
+        if(NOT WIN32)
+          set(_q4_hip_want gfx906 gfx90a gfx942 gfx950 ${_q4_hip_want})
         endif()
-      endforeach()
-      set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs}" CACHE STRING "AMD architectures of the qwen4moe kernels")
+        set(_q4_hip_archs "")
+        set(_q4_probe "${CMAKE_CURRENT_BINARY_DIR}/q4_hip_arch_probe")
+        file(WRITE "${_q4_probe}.c" "int q4_probe;\n")
+        foreach(_a ${_q4_hip_want})
+          execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --target=amdgcn-amd-amdhsa -mcpu=${_a} -nogpulib -x c -c
+                                  "${_q4_probe}.c" -o "${_q4_probe}.o"
+                          RESULT_VARIABLE _q4_rc OUTPUT_QUIET ERROR_QUIET)
+          if(_q4_rc EQUAL 0)
+            list(APPEND _q4_hip_archs ${_a})
+          endif()
+        endforeach()
+        set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs}")
+      endif()
     endif()
+    message(STATUS "maya-qwen4moe: HIP kernels for ${Q4_HIP_ARCHITECTURES}")
     set_target_properties(q4_gpu PROPERTIES HIP_ARCHITECTURES "${Q4_HIP_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   endif()
@@ -308,6 +376,41 @@ if(MAYA_QWEN4MOE)
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_q4_hip_dlls} "$<TARGET_FILE_DIR:maya-qwen4moe>"
       COMMENT "maya-qwen4moe: the HIP runtime DLLs beside the exe"
       VERBATIM)
+  endif()
+
+  # Windows SYCL builds: the DPC++ runtime the exe loads (sycl*.dll, the Unified Runtime loader and the Level Zero
+  # adapter) and the compiler runtime it needs (libmmd.dll, svml_dispmd.dll) go beside maya-qwen4moe.exe, so the zip
+  # runs on a PC that has the Arc driver - which brings Level Zero - but not oneAPI installed (GPU_DESIGN 1.4).
+  if(WIN32 AND MAYA_ENABLE_SYCL AND TARGET q4_sycl AND TARGET maya-qwen4moe)
+    set(Q4_SYCL_RUNTIME_DIR "" CACHE PATH "Windows SYCL builds: the folder of sycl*.dll (empty: the oneAPI compiler's bin)")
+    set(_q4_sycl_dirs ${Q4_SYCL_RUNTIME_DIR})
+    foreach(_q4_env CMPLR_ROOT ONEAPI_ROOT)
+      if(DEFINED ENV{${_q4_env}})
+        set(_q4_ev "$ENV{${_q4_env}}")
+        string(REPLACE "\\" "/" _q4_ev "${_q4_ev}")
+        list(APPEND _q4_sycl_dirs "${_q4_ev}/bin" "${_q4_ev}/compiler/latest/bin")
+      endif()
+    endforeach()
+    set(_q4_sycl_dlls "")
+    foreach(_q4_dir ${_q4_sycl_dirs})
+      file(GLOB _q4_sycl_rt "${_q4_dir}/sycl*.dll")
+      if(_q4_sycl_rt)
+        file(GLOB _q4_sycl_dlls "${_q4_dir}/sycl*.dll" "${_q4_dir}/ur_loader.dll"
+                                "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_opencl.dll"
+                                "${_q4_dir}/libmmd.dll" "${_q4_dir}/svml_dispmd.dll")
+        break()
+      endif()
+    endforeach()
+    if(_q4_sycl_dlls)
+      add_custom_command(TARGET maya-qwen4moe POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_q4_sycl_dlls} "$<TARGET_FILE_DIR:maya-qwen4moe>"
+        COMMENT "maya-qwen4moe: the SYCL runtime DLLs beside the exe"
+        VERBATIM)
+    else()
+      string(REPLACE ";" ", " _q4_sycl_shown "${_q4_sycl_dirs}")
+      message(WARNING "maya-qwen4moe: no sycl*.dll in ${_q4_sycl_shown}: the exe will load the oneAPI runtime of "
+              "the PC that runs it. Set Q4_SYCL_RUNTIME_DIR to the folder that holds them.")
+    endif()
   endif()
 
   # tests: one executable per tests/qwen4moe/test_*.cpp, registered with CTest

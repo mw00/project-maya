@@ -114,10 +114,17 @@ static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the su
 // loop unrolling hints: Q4_UNROLL before a loop with a constant trip count, Q4_UNROLL_N(4) for a factor. A macro
 // rather than #pragma unroll, and only in device passes: the host compilers (g++, MSVC) do not know the pragma and
 // warn about it (an error with -Werror or /WX) in Q4_HD functions, and the emulation compiles with -Wall -Werror too.
+// On Windows the device pass is preprocessed by nvcc's MS-compatible front end; the MSVC keyword __pragma(unroll)
+// is the form of it that GPU_DESIGN 1.4 names (the C99 _Pragma operator is not guaranteed there).
 #define Q4_PRAGMA(x) _Pragma(#x)
 #if defined(Q4_DEVICE_PASS) && !defined(Q4_GPU_EMU)
-#    define Q4_UNROLL      Q4_PRAGMA(unroll)
-#    define Q4_UNROLL_N(n) Q4_PRAGMA(unroll n)
+#    if defined(_MSC_VER) && !defined(__clang__)
+#        define Q4_UNROLL      __pragma(unroll)
+#        define Q4_UNROLL_N(n) __pragma(unroll n)
+#    else
+#        define Q4_UNROLL      Q4_PRAGMA(unroll)
+#        define Q4_UNROLL_N(n) Q4_PRAGMA(unroll n)
+#    endif
 #else
 #    define Q4_UNROLL
 #    define Q4_UNROLL_N(n)

@@ -151,7 +151,7 @@ TOOLKIT_INCLUDES = (
 )
 
 LINK_ALLOWLIST = (
-    "CUDA::cudart", "CUDA::cuda_driver",                         # NVIDIA
+    "CUDA::cudart", "CUDA::cudart_static", "CUDA::cuda_driver",   # NVIDIA (cudart_static: plan section 4, Windows)
     "hip::host", "hip::device",                                  # AMD
     "Threads::Threads",                                          # threads
     "IntelSYCL::SYCL_CXX", "sycl", "sycl7", "sycl8", "sycl9", "-fsycl",  # the SYCL runtime (Linux and Windows names)
