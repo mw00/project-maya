@@ -146,7 +146,7 @@ int main() {
         source = (Path(__file__).resolve().parents[1] / "src/ds4/ds4_model.cu").read_text()
         rows_start = source.index("    static int fl_rows(")
         rows_end = source.index("\n    }", rows_start) + len("\n    }")
-        start = source.index("            if (!c.fl_layers.empty()) {", source.index("    bool run_dev_chunks("))
+        start = source.index("            if (!c.fl_vis.empty()) {", source.index("    bool run_dev_chunks("))
         end = source.index("            if (c.lm)", start)
         fixture = r'''
 #include <cstdio>
@@ -154,7 +154,7 @@ int main() {
 #include <string>
 #include <vector>
 struct Chunk {
-    std::vector<int> fl_layers, fl_T;
+    std::vector<int> fl_vis, fl_T;
     int fl_yoco = -1;
     std::vector<int> fl_ck, fl_cr;   // (the skip's cut per layer: chunk, rows)
 };
@@ -173,7 +173,7 @@ SEED
 void check(int first, int yoco, int cut_k, int cut_r) {
     // (the same cut at every layer, as the skip before the per-layer cone)
     Run run; run.T.assign(8, 8192); run.yoco = yoco; run.ck.assign(64, cut_k);
-    Chunk c; c.fl_layers.push_back(first); c.fl_T = run.T;
+    Chunk c; c.fl_vis.push_back(first); c.fl_T = run.T;
     c.fl_yoco = yoco; c.fl_ck.assign(64, cut_k); c.fl_cr.assign(64, cut_r);
     Model m; std::string err;
     const bool suffix = yoco >= 0 && first >= yoco;

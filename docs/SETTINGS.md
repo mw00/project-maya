@@ -2262,6 +2262,42 @@ conversation was answering.
 | `MAYA_DS4_PREFIX_GB` | 2 | their RAM at most (a start bigger than this is not kept) |
 | `MAYA_DS4_PREFIX_MIN` | 1024 | the shortest start kept, in tokens |
 
+## DeepSeek: a looped core (`--loop-adapter`, experimental)
+
+`--loop-adapter LOOP.gguf` runs DeepSeek-V4.1-Flash's layers 24-35 more than once a token, as the looped
+adapter [sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+(R5-A, MIT) was trained to: the trunk runs once to layer 23, the core runs pass after pass, the coda (layers 36-39)
+once. Each later pass starts from the state before layer 24 and the state the pass before it left (a gated entry of
+rank 128), has rank-16 LoRA on eight matrices of each layer (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`, the shared
+expert's three) and its own window rings; the coda has its LoRA on every pass count but 1. `--loop-cd-omega F` adds
+LoopCD before layer 36: the last pass's output pushed away from the pass before it, `m + F (m - r)`, rescaled to
+`m`'s RMS. The pack is not changed; `--loop-passes 1` (or no `--loop-adapter`) is the stock model.
+
+Make the GGUF from the adapter's folder (`loop.json`, `entry.safetensors`, `core/`, `coda/`; its sha256 sums are
+checked):
+
+```
+python tools/ds4/loop_pack.py /path/to/r5a-000300 r5a-000300.gguf
+```
+
+`--zero` writes every value 0: at any pass count that adapter is the stock model's arithmetic in windows, and in chunks
+with `MAYA_DS4_LANE_PARITY=1` (a check of the engine, not a model; without it a later pass's experts may be summed in
+another order or on the other lane, a rounding-level difference). Prompts run in windows or in chunks as without the
+adapter; checkpoints, restore points and the kept conversations carry every pass's rings, and a kept conversation is
+taken back only by the same adapter, pass count and LoopCD. Refused at load: tensor parallel, a layer split, the pool,
+`--parallel` above 1, and an adapter whose core holds a layer with a compressor, a KV source, Engram, a DSpark tap or a
+selection from an earlier layer. Landings (`DS4_LAND`) are off with a loop.
+
+Measured on one A40 (atomicchat GSQ-RCO-IQ2_XS, r5a step 300, 2 passes): a 1517-token prompt 183 tokens/s against
+the stock model's 236, 6068 tokens 285 against 417; decode without the drafter 18.0 tokens/s against 23.3. Each pass's
+rings, the LoRA and the loop kernels' scratch take about 0.2 GB of VRAM, 17 experts fewer than the stock model.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `--loop-adapter FILE` (the config's engine `args`) | off | the adapter GGUF (`tools/ds4/loop_pack.py`'s) |
+| `--loop-passes N` | 0: the adapter's trained passes (R5-A: 3) | the core's passes; 1: the stock model |
+| `--loop-cd-omega F` | 0 (off) | LoopCD's strength before the coda |
+
 ## DeepSeek: tensor parallel groups of 3 with a GGUF pack (experimental)
 
 A GGUF pack's tensor parallel width must divide the attention heads (64) and the output groups (8), so `--tp 3`

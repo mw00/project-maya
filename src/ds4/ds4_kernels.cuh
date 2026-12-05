@@ -497,6 +497,24 @@ void init_pre(float* pre, int T, cudaStream_t s);
 void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_stride, cudaStream_t s);
 /// out[t][i] = i for i < n, rows `stride` apart (the drafter's block rows as every query's selection).
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s);
+
+/// LoRA on T rows, per group g: y[t] + g y_gs += scale ((x[t] + g x_gs) a[g]) b[g] in F32; a row's bytes the same at any T.
+constexpr int kLoraRank = 16;
+struct LoraSite {
+    const float* a = nullptr;
+    const float* b = nullptr;
+    int in = 0, out = 0, groups = 1;
+};
+size_t lora_part_floats(int T, int in, int groups);
+void lora_add(const LoraSite& w, float scale, const float* x, long long ldx, long long x_gs, float* y, long long ldy,
+              long long y_gs, int T, float* part, cudaStream_t s);
+/// The loop's workspace entry of anchor a and state st per stream row in F32; out may be st, a row's bytes the same at any rows.
+constexpr int kEntryRankMax = 256;
+size_t entry_part_floats(int rows, int dim, int R);
+void loop_entry(const float* a, const float* st, int rows, int hc, int dim, const float* gs, const float* gm,
+                const float* ea, const float* eb, int R, float* out, float* part, cudaStream_t s);
+/// LoopCD per row: h = m + omega (m - r), out = h rms(m) / rms(h); out may be m.
+void loop_cd(const float* m, const float* r, float omega, int rows, int dim, float* out, cudaStream_t s);
 /// The DSpark markov head: logits[v] += E[*tok] . H[v] for v < V (E BF16 [V][R], H F16 [V][R]).
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s);
 /// The markov bias over a head group: a member's rows [v0, v0 + vn) of it added to its share of a logits row (erow:

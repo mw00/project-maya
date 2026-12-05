@@ -138,6 +138,7 @@ void usage() {
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
+                 "           [--loop-adapter LOOP.gguf [--loop-passes N] [--loop-cd-omega F]]   (a looped core)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT)\n"
                  "maya-ds4 --pack <model>/maya-ds4 --pack-info [--expert-profile FILE]   the pack described: no GPU, no "
@@ -4007,6 +4008,9 @@ int main(int argc, char** argv) {
             }
             o.ablate_default = v == "on" || v == "1";
         }
+        else if (a == "--loop-adapter") o.loop_adapter = val("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = (int) num("--loop-passes", 1, 8, true);
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = (float) num("--loop-cd-omega", 0, 4, false);
         else if (a == "--serve") serve_mode = true;
         else if (a == "--remote-part") o.remote_part = val("--remote-part");   // the pool: host:port of the part server
         else if (a == "--part-from") o.part_from = (int) num("--part-from", 1, 1000, true);   // the pool: a part's first layer
@@ -4039,6 +4043,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         return maya::ds4::pack_info(o.pack, o.profile, kernel_types(), stdout);
+    }
+    if (o.loop_adapter.empty() && (o.loop_passes > 0 || o.loop_cd_omega > 0)) {
+        std::fprintf(stderr, "--loop-passes and --loop-cd-omega need --loop-adapter\n");
+        return 2;
     }
     if (marks_check && ids_s.empty()) {
         std::fprintf(stderr, "--marks-check needs --ids (a prompt of two chunks or more)\n");
