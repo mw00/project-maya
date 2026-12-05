@@ -91,26 +91,41 @@ const float * exl3_codebook(int cb) {
     return tab[cb].data();
 }
 
+namespace {
+
+// where position t's 16-bit state lies in a tile of K bits a weight: the words i0, i1 (circular) as one 64-bit value,
+// shifted right by sh - the same for every tile, so worked out once per K
+struct tile_layout {
+    uint8_t i0[256], i1[256], sh[256];
+    explicit tile_layout(int K) {
+        const int nw = 8 * K, nbits = 256 * K;
+        for (int t = 0; t < 256; ++t) {
+            const int b1 = (t + 1) * K + nbits;  // end (exclusive) of the window, unwrapped
+            const int b0 = b1 - 16;
+            i0[t]        = (uint8_t) ((b0 >> 5) % nw);
+            i1[t]        = (uint8_t) (((b1 - 1) >> 5) % nw);
+            sh[t]        = (uint8_t) ((((b1 - 1) >> 5) + 1) * 32 - b1);
+        }
+    }
+};
+
+const tile_layout & layout_of(int K) {
+    static const tile_layout k[8] = {tile_layout(1), tile_layout(2), tile_layout(3), tile_layout(4),
+                                     tile_layout(5), tile_layout(6), tile_layout(7), tile_layout(8)};
+    return k[K - 1];
+}
+
+}  // namespace
+
 void exl3_decode_tile(const uint8_t * tile, int K, const float * codebook, float * out256) {
     // the stream as 32-bit words, each the little-endian pair of two 16-bit words of the file; bits read MSB first
     const int nw = 8 * K;
     uint32_t  w[64];
-    for (int i = 0; i < nw; ++i) {
-        uint16_t lo, hi;
-        std::memcpy(&lo, tile + 4 * i, 2);
-        std::memcpy(&hi, tile + 4 * i + 2, 2);
-        w[i] = (uint32_t) lo | ((uint32_t) hi << 16);
-    }
-    const int nbits = 256 * K;
+    std::memcpy(w, tile, (size_t) nw * 4);  // (the pairs' little-endian order is the host's: x86, ARM)
+    const tile_layout & L = layout_of(K);
     for (int t = 0; t < 256; ++t) {
-        // position t's state: the 16 bits that end at bit (t + 1) K of the circular stream
-        const int end = ((t + 1) * K) % nbits;  // exclusive end; the window is [end - 16, end) mod nbits
-        uint32_t  s   = 0;
-        for (int b = 0; b < 16; ++b) {
-            const int bit = (end - 16 + b + nbits) % nbits;
-            s = (s << 1) | ((w[bit >> 5] >> (31 - (bit & 31))) & 1u);
-        }
-        out256[k_perm.p[t]] = codebook[s];
+        const uint64_t m = ((uint64_t) w[L.i0[t]] << 32) | w[L.i1[t]];
+        out256[k_perm.p[t]] = codebook[(m >> L.sh[t]) & 0xffffu];
     }
 }
 
