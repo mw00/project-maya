@@ -50,6 +50,10 @@ void gate_up_ref(int type, const uint8_t* gate, const uint8_t* up, int k, const 
 void down_ref(int type, const uint8_t* down, int k, const void* const* act, int nt, float* const* y, int r0, int r1);
 void down_band_ref(int type, const uint8_t* down, size_t rs, int k, const void* const* act, int nt, float* const* y,
                    int r0, int r1);
+// Flow-light raw dot sums only. Inputs already have the GPU's per-32 q/scales; nt <= 8.
+// Output pointers address raw gate OR up rows, not SwiGLU. The native 32-lane FMA/tree is retained.
+void flow_light_dots(int type, const uint8_t* w, int k, const void* const* act, int nt,
+                     float* const* out, int r0, int r1);
 const char* form();
 /// One row's sum with `lpr` lanes (the device's gate / up 32, down 16), scalar.
 float row_ref(int type, const uint8_t* row, int k, const void* act, int lpr);
