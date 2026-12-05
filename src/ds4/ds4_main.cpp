@@ -33,6 +33,7 @@
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
+#include "maya/core/slot_pieces.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
 #include "maya/platform/idle_gate.hpp"
@@ -909,14 +910,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // switch at ~930 tok/s).  MAYA_DS4_SLOT_KEEP=1 turns them on and keeps them across runs, in MAYA_DS4_SLOT_DIR
     // (default <pack>/slots): a slot is a .bin (the state) and a .meta (this model's identity, the conversation's
     // tokens and its size), both written under a temporary name first; a slot whose .meta is missing, foreign or does
-    // not match its file, or unused for MAYA_DS4_SLOT_DAYS (7) days, is removed at start.  MAYA_DS4_SLOT_CAP (4) is
+    // not match its file, or unused for MAYA_DS4_SLOT_DAYS (7) days, is removed at start.  What conversations with a
+    // common start share is in the folder once (maya/core/slot_pieces.hpp): a slot's rows of each full 4,096 tokens and
+    // each of its checkpoints (Model::slot_pieces) are files of their own, slot-<hash>-<bytes>.piece, named by their
+    // bytes and written when no such file is there; the .bin keeps the rest and the .meta lists the pieces.  Taken
+    // back, the slot is put together byte for byte (a slot whose piece is missing, of another size or without its
+    // magic at both ends does not load: its prompt is read again); a piece is removed when no slot lists it.  At
+    // start a slot that lists a piece which is not there with its size is removed like one whose .bin is not of its
+    // size, and so is any piece that no slot lists.  MAYA_DS4_SLOT_CAP (4) is
     // the conversations kept in RAM; past it the least recently used is written to the folder and read back from there
     // (RAM first, the folder past the cap), and the engine's end writes the ones in RAM to the folder, so the next run
     // reads on from them.  MAYA_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  MAYA_DS4_SLOT_GB
-    // (16) caps the folder's .bin files: at start, and after every write, the folder's least recently used conversation
-    // is removed while they are over it (never the one just written, so a conversation bigger than the cap stays).
+    // (16) caps the folder's .bin files and pieces (a piece counted once): at start, and after every write, the
+    // folder's least recently used conversation is removed, with the pieces no other one lists, while they are over it
+    // (never the one just written, so a conversation bigger than the cap stays).
     // MAYA_DS4_SLOT_MIN (1024) is the shortest conversation set aside (a
     // shorter one is read again in about the time its slot would take).  Pictures travel as their marks: where a span
     // starts, the fingerprint of its pixels, its length - not the pixels, not the rows (the KV of the span is what the
@@ -951,11 +960,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
         std::vector<Pic> pics;                        // the pictures it holds (start, hash; len once it is loaded)
+        std::vector<maya::core::Piece> pieces;        // what the folder holds of it apart: a file slot's own pieces; a
+                                                      // RAM slot's are those of the slots it superseded, until it is
+                                                      // written (they stay in the folder: most are its own again)
     };
     std::vector<Slot> slots;
+    maya::core::PieceStore piece_store;   // (the folder's pieces: maya/core/slot_pieces.hpp)
     uint64_t slot_clock = 0, slot_seq = 0;
     const std::string slot_identity = m.slot_identity();
-    constexpr uint64_t kMetaMagic = 0x334154454d345344ull;   // "DS4META3" (little endian)
+    constexpr uint64_t kMetaMagic = 0x344154454d345344ull;   // "DS4META4" (little endian)
+    constexpr uint64_t kMetaMagic3 = 0x334154454d345344ull;  // "DS4META3": no pieces, the .bin is the whole slot
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
         std::printf("NOTE sessions: %s\n", msg.c_str());
@@ -968,7 +982,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
     const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
-                                const std::vector<int64_t>& cks, const std::vector<Pic>& pics) -> bool {
+                                const std::vector<int64_t>& cks, const std::vector<Pic>& pics,
+                                const std::vector<maya::core::Piece>& pcs) -> bool {
         const std::string tmp = path + ".tmp";
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -988,6 +1003,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 f.write((const char*) &q.start, 8);
                 f.write((const char*) &q.hash, 8);
             }
+            const uint64_t nq = pcs.size();   // (the pieces: the hash of their bytes, and where those go in the slot,
+            f.write((const char*) &nq, 8);      //  as (offset, bytes) ranges - their sum is the count in a piece's name)
+            for (const maya::core::Piece& q : pcs) {
+                const uint64_t nr = q.at.size();
+                f.write((const char*) &q.hash, 8);
+                f.write((const char*) &nr, 8);
+                for (const auto& r : q.at) {
+                    f.write((const char*) &r.first, 8);
+                    f.write((const char*) &r.second, 8);
+                }
+            }
             f.write((const char*) &kMetaMagic, 8);
             f.flush();
             if (!f) return false;
@@ -996,13 +1022,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         fs::rename(tmp, path, ec);
         return !ec;
     };
-    // a .meta of this model -> its tokens, the slot's size and its pictures (false: foreign, damaged or not this
-    // model's)
+    // a .meta of this model -> its tokens, the slot's size, its pictures and its pieces (false: foreign, damaged or
+    // not this model's)
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               std::vector<int64_t>& cks, std::vector<Pic>& pics) -> bool {
+                               std::vector<int64_t>& cks, std::vector<Pic>& pics,
+                               std::vector<maya::core::Piece>& pcs) -> bool {
         std::ifstream f(path, std::ios::binary);
-        uint64_t m0 = 0, il = 0, nt = 0, nc = 0, np = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il != slot_identity.size())
+        uint64_t m0 = 0, il = 0, nt = 0, nc = 0, np = 0, nq = 0, m1 = 0;
+        if (!f.read((char*) &m0, 8) || (m0 != kMetaMagic && m0 != kMetaMagic3) || !f.read((char*) &il, 8) ||
+            il != slot_identity.size())
             return false;
         std::string id(il, '\0');
         if (!f.read(id.data(), (std::streamsize) il) || id != slot_identity) return false;
@@ -1022,7 +1050,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (q.start < 0 || (uint64_t) q.start >= nt || (k > 0 && q.start <= pics.back().start)) return false;
             pics.push_back(q);
         }
-        if (!f.read((char*) &m1, 8) || m1 != kMetaMagic) return false;
+        pcs.clear();
+        if (m0 == kMetaMagic && (!f.read((char*) &nq, 8) || nq > (1u << 20))) return false;
+        for (uint64_t k = 0; k < nq; ++k) {
+            maya::core::Piece q;
+            uint64_t nr = 0;
+            if (!f.read((char*) &q.hash, 8) || !f.read((char*) &nr, 8) || nr > 4096) return false;
+            q.at.resize(nr);
+            for (auto& r : q.at) {
+                if (!f.read((char*) &r.first, 8) || !f.read((char*) &r.second, 8)) return false;
+                q.bytes += r.second;
+            }
+            pcs.push_back(std::move(q));
+        }
+        if (!f.read((char*) &m1, 8) || m1 != m0) return false;
         for (int64_t c : cks)
             if (c <= 0 || (uint64_t) c > nt) return false;
         return true;
@@ -1041,6 +1082,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
         }
+        piece_store.drop(slots[i].pieces);   // (a piece no other conversation lists goes with it)
         slots.erase(slots.begin() + (long) i);
     };
     const auto slot_count = [&](int& ram, int& disk) {
@@ -1053,9 +1095,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (s.data) total += s.data->size();
         return total;
     };
-    // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
+    // the folder's conversations (their .bin and their pieces, a piece once; a .meta beside each is a few KB: identity
+    // and tokens)
     const auto slot_folder_bytes = [&]() {
-        uint64_t total = 0;
+        uint64_t total = piece_store.bytes();
         std::error_code ec;
         for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {
             const std::string fn = de.path().filename().string();
@@ -1088,7 +1131,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
         }
     };
-    // a RAM slot into the folder (its bytes, then its .meta); false: not written (its bytes go, then)
+    // a RAM slot into the folder (its pieces that are not there yet, the rest of its bytes, then its .meta); false: not
+    // written (its bytes go, then)
     const auto slot_write_file = [&](Slot& s) -> bool {
         std::error_code ec;
         const auto space = std::filesystem::space(slot_dir, ec);
@@ -1101,23 +1145,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                std::chrono::system_clock::now().time_since_epoch()).count();
         const std::string path =
             (slot_dir / ("slot-" + std::to_string(stamp) + "-" + std::to_string(++slot_seq) + ".bin")).string();
-        {
-            std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
-            f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
-            f.flush();
-            if (!f) {
-                std::filesystem::remove(path + ".tmp", ec);
-                std::fprintf(stderr, "ds4 slots: writing %s.tmp failed (disk full?)\n", path.c_str());
-                return false;
-            }
+        std::vector<maya::core::Piece> own;
+        for (auto& at : m.slot_pieces(s.data->data(), s.data->size())) own.push_back({0, 0, std::move(at)});
+        if (!piece_store.write(path, s.data->data(), s.data->size(), own)) {
+            std::fprintf(stderr, "ds4 slots: writing %s failed (disk full?)\n", path.c_str());
+            return false;
         }
-        fs::rename(path + ".tmp", path, ec);
-        if (ec || !meta_write(meta_of(path), s.tokens, s.data->size(), s.cks, s.pics)) {
-            std::filesystem::remove(path + ".tmp", ec);
+        if (!meta_write(meta_of(path), s.tokens, s.data->size(), s.cks, s.pics, own)) {
             std::filesystem::remove(path, ec);
+            piece_store.drop(own);
             std::fprintf(stderr, "ds4 slots: writing %s failed\n", path.c_str());
             return false;
         }
+        piece_store.drop(s.pieces);   // (what it kept of the slots it superseded: its own are listed now)
+        s.pieces = std::move(own);
         s.path = path;
         s.bytes = s.data->size();
         s.data.reset();
@@ -1144,10 +1185,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                      "when it comes back\n", e.c_str());
             return;
         }
+        std::vector<maya::core::Piece> taken;   // (the superseded slots' pieces stay in the folder until this one is
+                                                //  written there: what it holds up to where it left them)
         for (size_t i = slots.size(); i-- > 0;)   // an earlier state of this conversation is superseded
-            if (slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
+            if (slots[i].tokens.size() <= t.size() &&
+                std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin())) {
+                taken.insert(taken.end(), slots[i].pieces.begin(), slots[i].pieces.end());
+                slots[i].pieces.clear();
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}});
+            }
+        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}, std::move(taken)});
         slots.back().data = buf;
         slots.back().pics.clear();
         for (const auto& k : marks)
@@ -1221,20 +1268,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         bool back = false;
         std::vector<maya::ds4::PicMark> marks;
         if (ram) back = m.slot_load(slots[best].data->data(), slots[best].data->size(), (int64_t) whole_len, e, &marks);
-        else {
-            std::ifstream f(slots[best].path, std::ios::binary);
+        else {   // (its .bin and its pieces, put together as slot_save wrote them)
             std::vector<uint8_t> file;
-            if (f) {
-                f.seekg(0, std::ios::end);
-                const std::streamoff n = f.tellg();
-                f.seekg(0, std::ios::beg);
-                if (n > 0) {
-                    file.resize((size_t) n);
-                    if (f.read((char*) file.data(), n))
-                        back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
-                    else e = "reading " + slots[best].path + " failed";
-                } else e = slots[best].path + " is empty";
-            } else e = "cannot read " + slots[best].path;
+            if (piece_store.read(slots[best].path, slots[best].bytes, slots[best].pieces, file, e))
+                back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
         }
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
@@ -1371,12 +1408,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<int64_t> cks;
                 std::vector<Pic> pics;
                 fs::file_time_type t;
+                std::vector<maya::core::Piece> pieces;
             };
             std::vector<Found> found;
             size_t refused = 0;
+            piece_store.open(slot_dir);
             for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a previous run's slots
                 const std::string fn = de.path().filename().string(), p = de.path().string();
-                if (fn.rfind("slot-", 0) != 0) continue;
+                if (fn.rfind("slot-", 0) != 0 || maya::core::is_piece_file(fn)) continue;   // (the pieces: below)
                 const bool is_bin = fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0;
                 const bool is_meta = fn.size() > 10 && fn.compare(fn.size() - 5, 5, ".meta") == 0;
                 if (!is_bin && !is_meta) {   // a .tmp an interrupted write left
@@ -1385,10 +1424,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 if (!is_meta) continue;      // a .bin is judged by its .meta
                 const std::string bin = p.substr(0, p.size() - 5) + ".bin";
-                Found fd{bin, {}, 0, {}, {}, fs::last_write_time(de.path(), ec)};
+                Found fd{bin, {}, 0, {}, {}, fs::last_write_time(de.path(), ec), {}};
                 const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics) && have == fd.bytes && fd.bytes > 0 &&
-                    slot_age_days(p) <= slot_days)
+                // (the .bin holds the slot without its pieces: all of it when the .meta lists none - and every piece it
+                //  lists is there with its size: a list is not taken for what the folder holds)
+                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics, fd.pieces) && have > 0 &&
+                    have == maya::core::piece_rest_bytes(fd.bytes, fd.pieces) &&
+                    piece_store.missing(fd.pieces) == nullptr && slot_age_days(p) <= slot_days)
                     found.push_back(std::move(fd));
                 else {
                     ++refused;
@@ -1403,15 +1445,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     std::filesystem::remove(de.path(), ec);
             }
             std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t < b.t; });
-            uint64_t total = 0;
             for (auto& fd : found) {
-                total += fd.bytes;
                 slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks),
-                                 std::move(fd.pics)});
+                                 std::move(fd.pics), std::move(fd.pieces)});
+                piece_store.list(slots.back().pieces);
             }
+            const size_t unlisted = piece_store.sweep();   // (the pieces none of them lists, a write's leftover .tmp)
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
-                              " conversation(s) kept from earlier runs (" + gb(total) + ")";
+                              " conversation(s) kept from earlier runs (" + gb(slot_folder_bytes()) + ")";
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
+            if (unlisted) msg += ", " + std::to_string(unlisted) + " piece file(s) no conversation lists - removed";
             note(msg);
             slot_trim("");   // (the folder over MAYA_DS4_SLOT_GB: the least recently used conversation goes first)
         }
