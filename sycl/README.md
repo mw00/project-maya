@@ -651,7 +651,9 @@ the tables are plain `const` arrays that device code can index.
   `sycl_queue.hpp`, `elapsed_ms_test`). And a stream left waiting holds the card's one compute queue: the copy stream
   waited for the lane after every few copies and the next layer's attention stood behind the wait; the compute stream
   waits for the lane's mark now, at the batches that read the prestaged experts. `copy_lane_test` holds the lane to the
-  copy stream's bytes. A copy, a wait or a mark of an open lane that the driver refuses ends the process with its
+  copy stream's bytes; `lane_rate` measures the lane's rate for a size of copy, on one card at a time: on this
+  PC's two B60s (2026-12-05, 160 copies of 5.44 MB from host memory) 6.98 GB/s on the card on PCIe x8 and 2.18
+  on the card on PCIe x4. A copy, a wait or a mark of an open lane that the driver refuses ends the process with its
   reason: an answer read from a slot the lane did not fill would be wrong. The chunk line's `disk wait` is the prompt
   thread's wait for the disk reader between two marks of the lane, where it is not to be told from the lane's own time
   (4.7 s of a 20.8 s prompt; that field was never fed and read 0 until 2026-12-04). An 8K prompt on a B60 on PCIe x8: 16.2 s against 20.9 s with the lane as it first was and 22.3

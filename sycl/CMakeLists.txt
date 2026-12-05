@@ -504,6 +504,12 @@ if(MAYA_SYCL_PARITY)
     add_test(NAME elapsed_ms_test COMMAND elapsed_ms_test)
     set_tests_properties(elapsed_ms_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # the port's own: the copy lane's rate for a size of copy (a layer's prestaged experts' worth by default),
+    # run on one card at a time, for the record of what a card's link carries. It needs a GPU and no model,
+    # measures and prints (not a test), and skips where the card has no copy-only queue.
+    add_executable(lane_rate tests/lane_rate.cpp)
+    target_link_libraries(lane_rate PRIVATE maya_sycl_kernels)
+
     # --- the DeepSeek engine's GPU tests (the label sycl_ds4) ---------------------------------------------
     # maya's own, on twins of their sources, as maya registers them (root CMakeLists.txt): ds4_gguf_test, which maya
     # builds without a ctest of its own (its lanes are run by hand, docs/SETTINGS.md), ds4_route_count, and

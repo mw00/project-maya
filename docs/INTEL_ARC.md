@@ -431,7 +431,10 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
   tokens and 137 % of 8K, on the x4 card 23 % and 80 %; with the copy lane, maya's BF16 route and the recurrence too: 57 %
   and 140 %, 23 % and 82 %), a
   decode at 45 % of 20 tokens/s on one B60 and at a third of 45 on two, three quarters of 45 with an MI50 beside each
-  ("Measured against the targets" above).
+  ("Measured against the targets" above). On the x4 card the prompt is its bytes over the link: measured apart, the
+  copy lane carries 2.18 GB/s there (6.98 on the x8 card), and a warm 8K prompt copies about 9,470 experts, so the
+  link is busy nine tenths of that card's prompt and its 327 tokens/s is within about a tenth of what the link
+  allows.
 - With the prompt read in batches a first token that this model holds weakly can come out otherwise than the
   reference's: on one B60 in six of ten starts, on two B60s in three of six, with the MI50 helpers in every start so far. A prompt
   read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"

@@ -684,11 +684,35 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   prompt of each length). The route's call has nothing in it that waits (the weights are narrowed to FP16 into the
   state's scratch and one library product follows); what stalls is not found. Starts without the route stall at
   times too (the first prompt of some starts).
+- The x4 card traced with the ring of 24 (2026-12-05, two 8K prompts, the second warm: 25.7 s): a linear-attention
+  layer 553.6 ms - 133.5 to its plan, the last prestaged expert landing 244 ms after the plan (104 of 160 still to
+  land at it), the staged copies ending plan+420 and the layer at plan+421; a sparse-attention layer 750.5 ms (537
+  to its plan, its prestaging landed, its staged copies and the layer at plan+214). The run's first prompt took
+  68.6 s: the slow first prompt of some starts, at its worst yet.
+- The lane's own rate, measured apart (`sycl/tests/lane_rate.cpp`; the machine idle; 160 copies of 5.44 MB from
+  host memory, one card at a time): 6.98 GB/s on the x8 card, 0.78 ms a copy, and 2.18 GB/s on the x4 card, 2.49 ms
+  a copy - the same rate for a sixteenth of an expert, so no cost a copy: the link itself. Its root port is PCIe 3.0
+  at four lanes; the x8 card's is sixteen, narrowed to eight by a Broadcom PEX 8747. The trace agrees: in a
+  linear-attention layer the remaining prestaged and then the staged experts land back to back at 2.4 ms an
+  expert, with no gap between. The warm prompt copies 6560 prestaged and 2910 staged experts over the link (542
+  of its 3452 staged experts came from VRAM slots): 9470 copies, about 48 GB, 23.6 s at that rate, in a prompt of
+  25.5 s. On the x4 card the prompt is its bytes over the link, which is busy nine tenths of it; a 2K prompt costs
+  nearly the same there (21.9 s) because it routes nearly the same experts. The link idles about 2 s of the prompt (the
+  1.24 s lead and the sparse-attention layers' slack), which no schedule can take whole: the floor is about 23 to
+  24 s with the VRAM the pool has while a prompt runs (about 36 of each layer's 256 experts resident), 360 to 375
+  tokens/s, 3.7 to 3.9 times the first row. A gigabyte given to the pool while a prompt runs is about 180 experts
+  more resident, a gigabyte less to copy, 0.46 s.
+- Not understood: the same trace with maya's BF16 route and the recurrence on ran on the x4 card at 82.3 s and
+  65.0 s a prompt, a sparse-attention layer 870 ms to its plan, where the bench reads 24.7 s for the same settings
+  without the trace. Not run again.
 - What remains on this prompt, named and not done. (1) The x4 card: 327 against the 390 of four times its 97 tokens/s.
-  Its link, PCIe 3.0 at four lanes (3.8 GB/s), carries about 54 GB for an 8K prompt, 35.7 GB of it the prestaging;
-  where its linear-attention layers wait with the ring of 24 is not traced yet. A prestage buffer in two halves, the
-  layer after's copied while the layer's experts compute, is the step this points to; it wants about a gigabyte of
-  VRAM more while a prompt runs. (2) The first prompt of some starts: 20.7 s against 14.7 s in this tree's gate, 6.6 s
+  Its link, PCIe 3.0 at four lanes (3.8 GB/s by its lanes; 2.18 measured), carries about 48 GB for an 8K prompt:
+  that, not its schedule, holds the card (the two bullets above). A prestage buffer in two halves would let the next layer's
+  copies run in the sparse-attention layers' slack, 1.2 s at most, and its second buffer would cost a gigabyte of
+  VRAM: about 180 experts fewer resident, a gigabyte more to copy (0.46 s). On the x8 card it would take the last
+  15 ms of the pin in the 30 linear-attention layers (about 0.45 s, 3 %). Named, not done. What would move the x4
+  card: a slot with more lanes, or three gigabytes or more of VRAM for the pool while a prompt runs.
+  (2) The first prompt of some starts: 20.7 s against 14.7 s in this tree's gate, 6.6 s
   of it before the first layer, and a 1.3 s wait for the disk tier in the second prompt's first MoE layer; not
   explained. (3) The host's wait at `dpct::sync_barrier` in the stream hand-over. (4) The prestage count measured
   again with the deep ring: with the ring of three it was not the lever.
