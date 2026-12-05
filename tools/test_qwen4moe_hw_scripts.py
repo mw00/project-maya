@@ -236,7 +236,7 @@ class TestDryRun(unittest.TestCase):
 @unittest.skipUnless(shutil.which("pwsh"), "no pwsh on this PC (it cannot be installed from PyPI)")
 class TestPwshSyntax(unittest.TestCase):
     def test_the_windows_script_parses(self):
-        cmd = ("[System.Management.Automation.Language.Parser]::ParseFile('" + str(WINDOWS) +
+        cmd = ("$e = $null; [System.Management.Automation.Language.Parser]::ParseFile('" + str(WINDOWS) +
                "', [ref]$null, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Output $_.Message }; "
                "exit 1 }")
         r = run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd], timeout=120)
