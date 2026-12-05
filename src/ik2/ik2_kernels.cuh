@@ -200,6 +200,14 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 /// + res (hist [3][C], w [C][4]; res null: nothing added).
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s);
+/// T rows of moe_combine_conv (T <= 8). hist[t] is that row's [3][C]. res_mask bit t adds res[t * C]. The sum over k
+/// is moe_combine_conv_kernel's, then the same 4-tap conv. Passed by value: no device allocation.
+struct MoeConvPar {
+    float* hist[8];
+    int n;
+};
+void moe_combine_conv_par(const float* y, const int* inv, const float* wt, int T, int K, int C, const float* w,
+                          MoeConvPar slots, const float* res, unsigned res_mask, float* out, cudaStream_t s);
 
 /// Two GPUs (maya-ik2's split): GPU 0's table holds kHeldElsewhere for an expert GPU 1 runs, GPU 1's a null for one it
 /// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's
@@ -475,6 +483,35 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
                        float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
                        const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
                        float* sink_y = nullptr);
+/// T slots, each its own cache, one launch. The per-head math is prep_qkv_r_*_at's (T = 1, that slot's position).
+struct ParKvPtrs8 {
+    uint8_t* kc[8];
+    uint8_t* vc[8];
+};
+struct ParKvPtrs16 {
+    uint16_t* kc[8];
+    uint16_t* vc[8];
+};
+void prep_qkv_r_fp8_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs8 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y);
+void prep_qkv_r_f16_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs16 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
+                        const float* sink_x, int sink_k, float* sink_y);
+/// T slots of attn_decode_mma, one score launch and one combine. Each slot's cache, position, q, r, sink, gate and
+/// partials. scratch holds T x attn_decode_mma_scratch floats. The blocks and the reduction are the one-token kernel's.
+void attn_decode_mma_fp8_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKvPtrs8 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             float v_inv, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+void attn_decode_mma_f16_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                             ParKvPtrs16 kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                             float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
 /// attn_decode_f16 / _fp8 of the token at position *pos (device): the keys it may see follow from the position and
 /// the window (1 << 30: every one), split P ways whatever their number (P fixed, so the launches do not change from
 /// a token to the next).  scratch: H x P x 130 floats.
@@ -661,6 +698,19 @@ size_t attn_block_scratch(int H, int T, int n_split);
 void conv_block(const float* x, int x_ld, float* hist, const float* w, const float* dyn, int d_ld, int heads, int T,
                 int C, const float* res, int res_ld, float* y, int y_ld, float* rec_old, float* rec_x,
                 cudaStream_t s);
+/// T slots (T <= 8), each one token of conv_block, one launch. Pointers are the slot's row, its history and its
+/// output. dyn[t] null: no dynamic taps. Passed by value.
+struct ConvPar {
+    const float* x[8];
+    float* hist[8];
+    const float* dyn[8];
+    float* y[8];
+    int n;
+};
+/// Both K and V, every slot, one launch. heads 0: treated as 1 (sliding, dyn null).
+void conv_par_kv(ConvPar k, ConvPar v, const float* wk, const float* wv, int d_ld, int heads, int C, cudaStream_t s);
+/// One conv a slot (the attention or MoE residual conv). res_mask bit t: add res + t * C; clear: no residual.
+void conv_par_1(ConvPar j, const float* w, const float* res, unsigned res_mask, int C, cudaStream_t s);
 /// A conv's record of a window (conv_block's rec_old, rec_x) and its history.
 struct ConvRec {
     const float* old;
@@ -712,8 +762,9 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           const float* sink_x, int sink_k, float* sink_y);
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s);
-/// experts_block_gu / _down over Q8_0 experts (a block's sum scaled in FP32: the int8 values exact).
+                cudaStream_t s, const float* x = nullptr, int C = 0, uint16_t* limbs = nullptr);
+/// IK2_V70_Q8_MMA=1: opt-in to grouped mma.m8n8k4 for pure Q8_0 experts on sm_70. Default off (one-token loop).
+bool v70_q8_mma_on();
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
                          float gcap, float ucap, uint16_t* h, cudaStream_t s);
@@ -729,7 +780,8 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
 void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                  cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 /// ... whether rows with an input of their own (a0, a1: x [T][K], rows x_ld apart, the ranges multiples of 16 rows) go
-/// in the same launch - a layer's fused matrix whose q, k and v each have theirs: one launch, not four.
+/// in the same launch - a layer's fused matrix whose q, k and v each have theirs: one launch, not four. True for the
+/// ahead kernel's widths (default), and for IK2_COLS_AHEAD=0 whenever K is a multiple of 128.
 bool mv_q8p_cols_alts(int K, int T, const MvAlt& a0, const MvAlt& a1);
 /// experts_gate_up_swiglu / experts_down for group_route's groups: each member's h / y the one-token kernels' to the
 /// bit (x [T][C] F32; h [slot][F]; y [slot][C]), an expert's rows read once from memory for its members.
