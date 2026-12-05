@@ -709,5 +709,11 @@ the tables are plain `const` arrays that device code can index.
   lane's share of a batched step is not read from its log. The numbers and their method are in
   [Intel Arc](../docs/INTEL_ARC.md), "Several conversations at
   once".
+- The Monitor with the helpers (2026-12-05): Maya's sampler knew neither the Intel cards nor the AMD ones beside
+  them - it fell back to reading the two MI50s as the engine's cards. `serve/telemetry.py` takes the helpers now,
+  `serve/gpu_intel.py` reads an Intel card as the kernel's files show it (the memory its processes hold, the engines'
+  time, the energy counter, the link over the ports above the card) and `serve/pcie_counters.py` reads amdgpu's
+  `pcie_bw`; no twin of the port is involved. The page, its figures and what they mean are in
+  [Intel Arc](../docs/INTEL_ARC.md), "An AMD card as the expert helper".
 - Not yet: the twin's grouped gate-and-up product (`run_glu`), exl3's multi-token expert kernels (a 4 KB argument
   block by value), the tensor-core paths other than the prompt's attention, and any tuning for the card.

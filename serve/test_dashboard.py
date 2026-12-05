@@ -13,9 +13,11 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -441,6 +443,32 @@ class GpuMap(unittest.TestCase):
         self.assertEqual({g["tp_room"] for g in gs[1:]}, {min(g["free"] for g in gs[1:])})
         self.assertEqual(gs[1]["parts"]["kv"], 2 * GB)
 
+    def test_the_helpers_are_rows_of_their_own_after_the_engine_s_cards(self):
+        # the SYCL port's split: the telemetry lists the AMD cards beside the engine's Intel cards with the role
+        # "helper" - a row each after the engine's, with the engine card it helps and its memory in use as one part
+        lines = [part for d, bus, a in ((0, "03", 0), (1, "13", 24))
+                 if (part := self.gm.parse(f"VRAM dev={d} pci=0000:{bus}:00.0 total={48 * GB} free={24 * GB} weights={20 * GB} "
+                                          f"kv=0 kv_ram=0 act=0 drafter=0 window=0 pool={4 * GB} tail=0 borrow=0 "
+                                          f"vision=0 slots=100 ctx=32768 layers={a}-{a + 24}\n"))]
+        cards = [{"index": 0, "pci": "0000:03:00", "role": "trunk", "name": "Intel Arc Pro B60", "used": 22 * GB,
+                  "total": 48 * GB, "procs": None},
+                 {"index": 1, "pci": "0000:13:00", "role": "trunk", "name": "Intel Arc Pro B60", "used": 22 * GB,
+                  "total": 48 * GB, "procs": None},
+                 {"index": 0, "pci": "0000:0d:00", "role": "helper", "helper_of": 0,
+                  "name": "Radeon Instinct MI50 32GB", "used": 15 * GB, "total": 32 * GB, "procs": None},
+                 {"index": 1, "pci": "0000:0a:00", "role": "helper", "helper_of": 1,
+                  "name": "Radeon Instinct MI50 32GB", "used": 17 * GB, "total": 32 * GB, "procs": None}]
+        gs = self.gm.view(lines, cards, engine_pid=None)
+        self.assertEqual([(g["dev"], g["index"], g["pci"], g["name"], g["free"]) for g in gs[:2]],
+                         [(0, 0, "0000:03:00", "Intel Arc Pro B60", 24 * GB),
+                          (1, 1, "0000:13:00", "Intel Arc Pro B60", 24 * GB)])   # (a helper's number is theirs too)
+        self.assertEqual([(g["dev"], g["index"], g["role"], g["helper_of"], g["name"]) for g in gs[2:]],
+                         [(None, None, "helper", 0, "Radeon Instinct MI50 32GB"),
+                          (None, None, "helper", 1, "Radeon Instinct MI50 32GB")])
+        self.assertEqual([(g["total"], g["parts"], g["free"]) for g in gs[2:]],
+                         [(32 * GB, {"helper": 15 * GB}, 17 * GB), (32 * GB, {"helper": 17 * GB}, 15 * GB)])
+        self.assertEqual([g["role"] for g in self.gm.view(lines, cards[:2], engine_pid=None)], ["trunk", "trunk"])
+
     def test_helper_pool_is_accounted_separately_from_drafter_and_rest(self):
         helper = 20_000_000_000
         r = self.gm.parse(f"VRAM dev=2 pci=0000:0f:00.0 total={32 * GB} free={5 * GB} "
@@ -587,7 +615,8 @@ class GpuMap(unittest.TestCase):
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         card = self.card(24 * GB, {100: 23 * GB})
         svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"gpu_mem_used": 24 * GB, "vram": [card]},
-                                                          "history": {}, "static": {}})
+                                                          "history": {}, "static": {}},
+                                        note_totals=lambda totals: None)
         m = svc.metrics()
         self.assertNotIn("vram", m["hardware"])                  # (the processes stay in the server)
         self.assertEqual(m["gpu_map"][0]["slots"], 1231)
@@ -609,6 +638,58 @@ class GpuMap(unittest.TestCase):
         self.assertEqual(eng.vram, [self.r, other])
         StrataEngine._vram_line(eng, "VRAM nonsense\n")      # (not a GPU's line: nothing changes)
         self.assertEqual(eng.vram, [self.r, other])
+
+
+class SamplerStart(unittest.TestCase):
+    """What the server tells its hardware sampler to read (Service.start_telemetry) and what it hands back from the
+    engine's VRAM lines."""
+
+    def started(self, engine=None, **what) -> tuple[Service, unittest.mock.Mock]:
+        """(the service, the sampler the server built for it); `what`: the attributes main() gives the service."""
+        from serve import telemetry
+        tok = ByteTokenizer()
+        svc = Service(engine or MockEngine(tok, "x", max_context=4096), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.start_queue_watch = lambda: None
+        for k, v in what.items():
+            setattr(svc, k, v)
+        with unittest.mock.patch.object(telemetry, "Telemetry") as sampler:
+            svc.start_telemetry()
+            svc.start_telemetry()                     # (once: a second start leaves the sampler it built)
+        return svc, sampler
+
+    def test_the_sycl_build_reads_the_intel_cards_and_the_helpers(self):
+        _, sampler = self.started(backend="sycl", gpu_index=0, gpu_indices=[0, 1], helper_gpus=[1, 0])
+        sampler.assert_called_once()
+        kw = sampler.call_args.kwargs
+        self.assertEqual((kw["intel"], kw["amd"], kw["gpu_indices"], kw["helpers"]),
+                         (True, False, [0, 1], [(1, 0), (0, 1)]))
+
+    def test_the_other_backends_start_as_before(self):
+        for backend, intel, amd in (("hip", False, True), ("intel", True, False), ("cuda", False, False)):
+            with self.subTest(backend=backend):
+                _, sampler = self.started(backend=backend, gpu_index=0, gpu_indices=[0, 1])
+                kw = sampler.call_args.kwargs
+                self.assertEqual((kw["intel"], kw["amd"], kw["helpers"]), (intel, amd, []))
+
+    def test_the_engine_s_memory_sizes_reach_the_sampler(self):
+        from serve import gpu_map
+
+        class WithVram(MockEngine):
+            vram: list[dict[str, Any]] = []
+
+        eng = WithVram(ByteTokenizer(), "x", max_context=4096)
+        eng.vram = [part for d, bus in ((0, "03"), (1, "13"))
+                    if (part := gpu_map.parse(
+                        f"VRAM dev={d} pci=0000:{bus}:00.0 total=25669140480 free=751828992 weights=6678575104 "
+                        f"kv=665719603 kv_ram=0 act=107374182 drafter=751828992 window=246415360 pool=15536793108 "
+                        f"tail=0 borrow=0 vision=0 slots=1231 ctx=32768 layers=0-45\n"))]
+        sizes = {"0000:03:00": 25669140480, "0000:13:00": 25669140480}
+        svc, sampler = self.started(eng, backend="sycl")
+        self.assertEqual(sampler.call_args.kwargs["totals"], sizes)        # (known before the first reading)
+        svc.telemetry = unittest.mock.Mock()
+        svc._gpu_map([])
+        svc.telemetry.note_totals.assert_called_once_with(sizes)
 
 
 class GpuRelease(unittest.TestCase):
@@ -753,6 +834,25 @@ class PageLogic(unittest.TestCase):
                                timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_monitor_names_the_helpers_and_a_cards_pcie_traffic(self):
+        got = self.node("""
+const out = {};
+const m = await import(web + "/monitor.js");
+const rows = [{dev: 0, index: 0, role: "trunk"}, {dev: 1, index: 1, role: "trunk"},
+              {dev: null, index: null, role: "helper", helper_of: 0}, {dev: null, index: null, role: "helper", helper_of: 1}];
+out.keys = rows.map(m.gpuKey);
+out.labels = rows.map(m.gpuLabel);
+out.traffic = [[1.57958984375, 18.196533203125], [0.00048828125, 0], [1300, 300], [null, 5], [0.0810546875, 0.9],
+              [0.00048828125, 0.0029296875]]
+  .map(([rx, tx]) => m.pcieTraffic({pcie_rx_mb: rx, pcie_tx_mb: tx}));
+out.copies = [m.pcieTraffic({copy_busy: 95.0}), m.pcieTraffic({})];
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got, {"keys": ["0", "1", "h0", "h1"],
+                               "labels": ["GPU 0", "GPU 1", "GPU 0's helper", "GPU 1's helper"],
+                               "traffic": ["↓1.6 ↑18 MB/s", "↓0.5 ↑0.0 KB/s", "↓1.3 ↑0.3 GB/s", "↑5.0 MB/s",
+                                           "↓0.08 ↑0.9 MB/s", "↓0.5 ↑3.0 KB/s"],     # one unit a line: the busier way's
+                               "copies": ["copies 95%", ""]})
 
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own

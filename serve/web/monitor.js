@@ -370,8 +370,9 @@ const GPU_PARTS = [
   {key: "rest", label: "CUDA and the rest"}, {key: "other", label: "Other programs"},
 ];
 const GPU_PLAIN_FROM = 5;
-const gpuKey = (g) => String(g.index != null ? g.index : `d${g.dev}`);
-const gpuLabel = (g) => `GPU ${g.index ?? g.dev}`;
+const isHelper = (g) => g.role === "helper";
+export const gpuKey = (g) => isHelper(g) ? `h${g.helper_of}` : String(g.index != null ? g.index : `d${g.dev}`);
+export const gpuLabel = (g) => isHelper(g) ? `GPU ${g.helper_of}'s helper` : `GPU ${g.index ?? g.dev}`;
 const gpuName = (g) => (g.name || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
 const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
@@ -388,20 +389,34 @@ function gpuLayers(g, eng) {
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
 function gpuSegs(g, eng) {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (!isHelper(g) && (d.key === "pool" || d.key === "kv")))
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
-// a GPU's NVML readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
+// a card's PCIe traffic: both ways where its counters give both (AMD's is the driver's estimate - an idle card reads a
+// few packets a second, said in KB); a card without such a counter (an Intel one) shows its copy engines' share of
+// their time
+export function pcieTraffic(r) {
+  const ways = [["↓", r.pcie_rx_mb], ["↑", r.pcie_tx_mb]].filter(([, mb]) => mb != null);
+  if (!ways.length) return r.copy_busy == null ? "" : `copies ${fmt(r.copy_busy)}%`;
+  const busier = Math.max(...ways.map(([, mb]) => mb));
+  const [factor, name] = busier >= 1000 ? [1 / 1024, "GB/s"] : busier >= 0.1 ? [1, "MB/s"] : [1024, "KB/s"];
+  return `${ways.map(([arrow, mb]) => {
+    const n = mb * factor;
+    return `${arrow}${fmt(n, n > 0 && n < 0.1 ? 2 : n < 10 ? 1 : 0)}`;
+  }).join(" ")} ${name}`;
+}
+
+// a GPU's readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
 function GpuStats({r}) {
   if (!r) return null;
-  const gen = r.pcie_gen_max || r.pcie_gen, mb = r.pcie_rx_mb;
+  const gen = r.pcie_gen_max || r.pcie_gen, traffic = pcieTraffic(r);
   const heat = r.temp >= 87 ? "is-hot" : r.temp >= 80 ? "is-warm" : "";
   return html`<span class="gpustat num">
     ${r.util != null ? html`<span><b>${fmt(r.util)}%</b> load</span>` : null}
     ${r.power != null ? html`<span><b>${fmt(r.power)}</b>${r.power_limit ? ` / ${fmt(r.power_limit)}` : ""} W</span>` : null}
     ${r.temp != null ? html`<span class=${heat}><b>${fmt(r.temp)}</b> °C</span>` : null}
-    ${gen ? html`<span>PCIe <b>Gen${gen}</b>${r.pcie_width ? ` x${r.pcie_width}` : ""}${mb == null ? "" : ` · ${rate(mb)}`}</span>` : null}</span>`;
+    ${gen ? html`<span>PCIe <b>Gen${gen}</b>${r.pcie_width ? ` x${r.pcie_width}` : ""}${traffic ? ` · ${traffic}` : ""}</span>` : null}</span>`;
 }
 function gpuDetail(g, segs, m) {
   const eng = m.engine || {}, live = m.live || {}, last = (m.requests || [])[0];
@@ -454,17 +469,20 @@ function GpuMap({m}) {
   const plain = !map || !map.length;   // (no VRAM lines: NVML's memory in use, from five GPUs)
   if (plain && reads.length >= GPU_PLAIN_FROM) {
     const names = ((m.hardware_static || {}).gpu_name || "").split(" + ");
-    map = reads.map((r, i) => ({index: r.index, name: names.length === reads.length ? names[i] : "", total: r.mem_total || 0,
+    map = reads.map((r, i) => ({index: r.index, role: r.role, helper_of: r.helper_of, pci: r.pci,
+                                name: names.length === reads.length ? names[i] : "", total: r.mem_total || 0,
                                 free: Math.max(0, (r.mem_total || 0) - (r.mem_used || 0)), parts: {used: r.mem_used || 0}}));
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
-  const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
-  const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
+  const byIndex = Object.fromEntries(reads.filter((r) => !isHelper(r)).map((r) => [String(r.index), r]));
+  const byPci = Object.fromEntries(reads.filter((r) => r.pci).map((r) => [r.pci, r]));
+  const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byPci[g.pci] || byIndex[String(g.index)],
                                 segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng)}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
+  const trunk = map.filter((g) => !isHelper(g)).length, helpers = map.length - trunk;
   const reading = live.state === "reading";
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
@@ -502,7 +520,8 @@ function GpuMap({m}) {
   };
   return html`<section ref=${card} class=${`card gpumap${one ? " is-one" : ""}`} aria-label=${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}>
     <div class="card__head"><span class="card__title">${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}</span>
-      <span class="card__sub">${[one ? "" : `${map.length} GPUs`, `${gb(used)} of ${gb(total, 0)} GB in use`,
+      <span class="card__sub">${[one ? "" : `${trunk} GPU${trunk === 1 ? "" : "s"}${helpers ? ` + ${helpers} helper${helpers === 1 ? "" : "s"}` : ""}`,
+                                 `${gb(used)} of ${gb(total, 0)} GB in use`,
                                  map.some((g) => g.measured === "start") ? "as measured at the start" : ""].filter(Boolean).join(" · ")}</span></div>
     ${one || plain ? null : html`<div class="legend legend--sm" onPointerLeave=${() => setFocus(null)}>
       ${GPU_PARTS.map((d) => d.key).concat(["free"]).filter((k) => tot[k] > 0).map((k) => html`
@@ -540,7 +559,8 @@ const METRICS = [
   {key: "vram", label: "VRAM", series: "gpu_mem_used"},
   {key: "power", label: "Power", unit: "W", series: "gpu_power"},
   {key: "temp", label: "GPU temp", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "pcie", label: "PCIe", series: "gpu_pcie_rx_mb", tone: "info"},
+  {key: "pcie", label: "PCIe", series: "gpu_pcie_rx_mb", tone: "info",
+   tip: "NVIDIA and AMD cards: the traffic over the link (AMD's is the driver's estimate, from its packet counters). An Intel card has no such counter: it shows the share of time its copy engines move data."},
   {key: "cpu", label: "CPU", unit: "%", series: "cpu", max: 100},
   {key: "cputemp", label: "CPU temp", unit: "°C", series: "cpu_temp", max: 100, tone: "warn"},
   {key: "ram", label: "System RAM", series: "ram_used", tone: "info",
@@ -554,7 +574,7 @@ function Hardware({m, gpuEach}) {
   // unless the GPU card's rows have them (gpuEach), each figure shown once
   const gpus = hw.gpus || [];
   const multi = gpus.length > 1, each = multi && !gpuEach;
-  const per = (f) => gpus.map((g) => `GPU ${g.index} ${f(g)}`.replace(/ /g, " ")).join(" · ");
+  const per = (f) => gpus.map((g) => `${gpuLabel(g)} ${f(g)}`).join(" · ");
   const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
   const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
   const sameLink = gpus.every((g) => link(g) === link(gpus[0]));
@@ -568,8 +588,9 @@ function Hardware({m, gpuEach}) {
             each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
                  : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${multi ? ` (all ${gpus.length} cards)` : ""}` : ""],
     pcie: [gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
-           each ? per((g) => `${sameLink ? "" : `${link(g)} `}${rate(g.pcie_rx_mb)}`)
-                : hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")],
+           each ? per((g) => `${sameLink ? "" : `${link(g)} `}${pcieTraffic(g) || "–"}`)
+                : [hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
+                   hw.gpu_copy_busy == null ? "" : `copy engines ${fmt(hw.gpu_copy_busy)}%`].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
     ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
@@ -578,11 +599,13 @@ function Hardware({m, gpuEach}) {
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
   };
   const max = {vram: hw.gpu_mem_total, temp: 90, power: hw.gpu_power_limit, ram: hw.ram_total};
+  // (a card without a traffic counter: its copy engines' share is the series)
+  const series = (x) => x.key === "pcie" && hw.gpu_pcie_rx_mb == null && hw.gpu_copy_busy != null ? "gpu_copy_busy" : x.series;
   return html`<h2 class="mon__h2">Hardware</h2>
     <div class="hw">${METRICS.map((x) => html`<div class="card hw__card" title=${x.tip}>
       <span class="stat__label">${x.label}</span><${Num} v=${v[x.key][0]} unit=${v[x.key][1]}/>
       <span class=${`hw__sub${each && ["gpu", "vram", "temp", "power", "pcie"].includes(x.key) ? " is-each" : ""}`}>${v[x.key][2]}</span>
-      <${Spark} values=${h[x.series]} max=${x.max || max[x.key]} tone=${x.tone || ""}/></div>`)}</div>`;
+      <${Spark} values=${h[series(x)]} max=${series(x) === "gpu_copy_busy" ? 100 : x.max || max[x.key]} tone=${x.tone || ""}/></div>`)}</div>`;
 }
 
 // ------------------------------------------------------------------ recent requests

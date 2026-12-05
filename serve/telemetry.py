@@ -1398,7 +1398,8 @@ class Telemetry:
     SUMMED: tuple[str, ...] = ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb")
 
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None, intel=False, helpers: list[tuple[int, int]] | None = None):
+                 start=True, busy=None, intel=False, helpers: list[tuple[int, int]] | None = None,
+                 totals: dict[str, int | None] | None = None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1469,6 +1470,8 @@ class Telemetry:
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
+        if totals:
+            self.note_totals(totals)
         if start:
             threading.Thread(target=self._loop, daemon=True).start()
 
@@ -1601,8 +1604,8 @@ class Telemetry:
             last = now
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
-                          "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "gpu_copy_busy",
+                          "cpu", "cpu_temp", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)

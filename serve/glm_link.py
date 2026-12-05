@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 # engine settings tuned for the AMD GPU's own prompt reading: the NVIDIA lead reads the prompts in link mode
 AMD_ONLY_ENV = ("MAYA_HIPBLASLT_TUNING", "MAYA_GLM_PREFILL_SUB", "MAYA_GLM_PREFILL_MB")
@@ -89,6 +90,20 @@ def helper_cards(cfg: dict, listed: list[int]) -> list[int]:
     first helper's card, then the others the amdgpu driver lists, at most one a trunk card."""
     first = helper_gpu(cfg)
     return [first] + [i for i in listed if i != first][:max(0, len(cfg.get("gpu") or [0]) - 1)]
+
+
+def sycl_helpers(cfg: dict[str, Any]) -> list[int]:
+    """The AMD GPUs the helpers of a SYCL config run on, by HIP's index and in the lead's order (its n-th link starts
+    on the n-th): what link_config gave the engine; none where the link is off."""
+    env = cfg.get("env")
+    named = env.get("HIP_VISIBLE_DEVICES", "") if is_sycl(cfg) and cfg.get("mixed_gpus_active") and env else ""
+    return [int(i) for i in named.split(",") if i.strip().isdigit()]
+
+
+def pair_label(backend: str | None) -> str:
+    """What the model's label says of the two vendors' cards beside each other: the SYCL build's Intel cards with
+    AMD helpers, else an NVIDIA card with an AMD one."""
+    return " · Intel + AMD" if backend == "sycl" else " · AMD + NVIDIA"
 
 
 def why_not(cfg: dict, cards: list[int] | None = None) -> str | None:

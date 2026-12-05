@@ -3264,6 +3264,7 @@ class Service:
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
+        self.helper_gpus: list[int] = []                 # the AMD cards helping the Intel ones (the SYCL build: main() names them)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
         self.dspark = None                               # DeepSeek's: drafts with its DSpark blocks (its engine's INFO
@@ -4134,12 +4135,15 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            backend = getattr(self, "backend", None)
+            helpers = [(card, part) for part, card in enumerate(getattr(self, "helper_gpus", None) or [])]
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip",
-                                       intel=getattr(self, "backend", None) == "intel",
+                                       amd=backend == "hip",
+                                       intel=backend in ("intel", "sycl"),
+                                       helpers=helpers, totals=self._card_totals(),
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4288,12 +4292,19 @@ class Service:
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
                 "savings": self.savings.summary() if self.savings is not None else None}
 
+    def _card_totals(self) -> dict[str, int | None]:
+        """The memory the engine reports each of its cards at, by PCI address (its VRAM lines)."""
+        return {v.get("pci"): v.get("total") for v in getattr(self.engine, "vram", None) or []}
+
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
         vision encoder's processes told apart from other programs; None for an engine without VRAM lines."""
         report = getattr(self.engine, "vram", None)
         if not report:
             return None
+        tel = getattr(self, "telemetry", None)
+        if tel is not None:                             # (the memory the engine reports a card at is the card's own)
+            tel.note_totals(self._card_totals())
         proc = getattr(self.engine, "proc", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
@@ -8900,14 +8911,15 @@ def main() -> int:
         print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
+    svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, the kernel's files on
+    svc.helper_gpus = glm_link.sycl_helpers(cfg)        # the SYCL build's Intel cards; its AMD helpers beside them
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
-        svc.model_label += " · AMD + NVIDIA"
+        svc.model_label += glm_link.pair_label(cfg.get("backend"))
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged

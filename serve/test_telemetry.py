@@ -689,8 +689,9 @@ class HelperCards(unittest.TestCase):
         t.stop()
 
     def test_the_engine_s_memory_sizes_reach_the_intel_cards(self):
-        t = self.sampler(gpu_indices=[0, 1], intel=True, helpers=[(0, 0), (1, 1)])
-        t.note_totals({"0000:03:00": 25669140480, "0000:41:00": 1 << 30, "0000:13:00": None})
+        # (the engine's figure for the first card, none for the second, a helper's address that is not an engine card's)
+        t = self.sampler(gpu_indices=[0, 1], intel=True, helpers=[(0, 0), (1, 1)],
+                         totals={"0000:03:00": 25669140480, "0000:41:00": 1 << 30, "0000:13:00": None})
         s = t.sample()
         self.assertEqual([g["mem_total"] for g in s["gpus"]], [25669140480, 32 << 30, 16 << 30, 16 << 30])
         self.assertEqual(s["gpu_mem_total"], 25669140480 + (64 << 30))

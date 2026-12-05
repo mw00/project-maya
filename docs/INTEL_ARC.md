@@ -376,6 +376,20 @@ so the first card's part has the first MI50. A configuration that names two card
 shows them to the helpers, the configuration's `helper_gpu` first (`serve/glm_link.py`), and with fewer it starts
 without the helper and says why.
 
+**The Monitor shows the four cards.** With the helpers on, the dashboard's Monitor lists the two MI50s beside the two
+B60s: "What fills the GPUs" has four rows - `GPU 0` and `GPU 1` (Intel Arc Pro B60, the layers each holds) and
+`GPU 0's helper` and `GPU 1's helper` (Radeon Instinct MI50 32GB, the memory its expert pool holds), each with its
+load, power, temperature and PCIe line - and the Hardware strip's figures are over the four cards ("mean of 4
+cards", the power limit of all four). An AMD card's PCIe line is amdgpu's own estimate (`pcie_bw`: the packets the
+card received and the posted requests it sent in the last second, each taken at the largest payload a packet
+carries), shown in both directions. The Intel cards have no such counter - neither the `xe` driver nor Level Zero's
+sysman gives a throughput on this machine - so their line is the share of time their copy engines move data, from
+the kernel's per-process engine counters. Measured on 2026-12-05 through the Monitor while two conversations
+decoded at 15.4 tokens/s each: the B60s at 97 % with their copy engines at 97 %, the helpers at 29 % and 46 W, in the
+busiest second 1.8 MB/s received and 18.3 posted (in a frame of another run 94 received and 8.6 posted: the two
+directions follow what the cards move for a prompt or for a token). Without helpers the page is as before, with the cards' names and readings under their
+rows; on the HIP backend an AMD card's line has its traffic too.
+
 **On this PC the helper changes some answers, and beside one B60 it makes the decode slower, not faster.**
 
 - Answers: of the 15 known-answer patterns, three that the HIP build gets right came out differently with one

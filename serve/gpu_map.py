@@ -5,6 +5,8 @@ CUDA context and the small buffers (the conversation snapshots, the KV streaming
 driver keeps outside every process (its reserve), that is "CUDA and the rest"."""
 from __future__ import annotations
 
+from typing import Any
+
 # the VRAM line's byte counts (Glm5Model::VramReport, src/program/generate.cpp; strata-ds4's info_lines, whose vision
 # tower runs in the engine's own process: vision_own, and which also tells its prompt chunks' buffers apart (prompt)
 # and what its tensor parallel copies (tp, of a group of tp_n GPUs - out of its weights and kv))
@@ -72,6 +74,19 @@ def held_by(procs: dict, pids: set) -> int | None:
     return None if not b or None in b else sum(b)
 
 
+def helper_rows(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A row a helper GPU: the cards the telemetry lists with the role "helper" (another card's expert pool, its
+    memory read live).  The engine card it helps (helper_of) stands in for its number; what it holds is one part."""
+    out = []
+    for c in cards:
+        if c.get("role") == "helper":
+            total, used = c.get("total") or 0, c.get("used") or 0
+            out.append({"dev": None, "index": None, "role": "helper", "helper_of": c.get("helper_of"),
+                        "pci": c.get("pci"), "name": c.get("name"), "total": total, "free": max(0, total - used),
+                        "parts": {"helper": used}, "measured": "nvml"})
+    return out
+
+
 def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=None,
          vision_lent: bool = False) -> list[dict]:
     """Each GPU the engine reports, as the Monitor draws it: its NVML number and name, the total, and the bytes of each
@@ -80,8 +95,9 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
     measurement only); `engine_pid`, `vision_pid`: the pid - or the pids: a launcher and what it started - NVML may
     list the engine's and the encoder's process under; `vision_lent`: the on-demand encoder has the first GPU's pool
     tail now (the engine freed it).  A card that lists none of the engine's pids (NVML can't list processes, or names
-    them in a pid namespace the server does not share) is drawn from the start's measurement."""
-    cards = cards or []
+    them in a pid namespace the server does not share) is drawn from the start's measurement.  The cards the telemetry
+    lists with the role "helper" are rows of their own after the engine's (helper_rows)."""
+    listed, cards = cards or [], [c for c in cards or [] if c.get("role") != "helper"]
     mine, enc_pids = as_pids(engine_pid), as_pids(vision_pid)
     by_pci = {c.get("pci"): c for c in cards if c.get("pci")}
     out = []
@@ -119,6 +135,7 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
             parts[key] -= cut
             over -= cut
         out.append({"dev": r["dev"], "index": (card or {}).get("index"), "name": (card or {}).get("name"),
+                    "pci": r.get("pci"), "role": "trunk",
                     "total": total, "free": max(0, total - sum(parts.values())), "parts": parts,
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
@@ -126,7 +143,7 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})
-    return tp_rooms(out)
+    return tp_rooms(out + helper_rows(listed))
 
 
 def tp_rooms(gpus: list[dict]) -> list[dict]:

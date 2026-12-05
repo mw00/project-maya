@@ -85,13 +85,21 @@ class GlmLinkTest(unittest.TestCase):
             self.assertEqual((out["gpu"], out["env"]["HIP_VISIBLE_DEVICES"]), ([0, 1], "0,1"))
             self.assertNotIn("MAYA_GLM_SPLIT", out["env"])
             self.assertTrue(out["mixed_gpus_active"])
+            self.assertEqual(GL.sycl_helpers(out), [0, 1])      # (the Monitor reads the helpers by these)
             out, _ = GL.at_start(dict(c, helper_gpu=1))
             self.assertEqual(out["env"]["HIP_VISIBLE_DEVICES"], "1,0")
+            self.assertEqual(GL.sycl_helpers(out), [1, 0])
         four = dict(c, gpu=[0, 1, 2, 3])
         with mock.patch.object(GL, "amd_cards", return_value=[0]):
             out, line = GL.at_start(dict(four))
         self.assertIn("not this start - ", line)
         self.assertEqual(json.dumps(out, sort_keys=True), json.dumps(four, sort_keys=True))
+        self.assertEqual(GL.sycl_helpers(out), [])                 # (the link off: no helper to read)
+
+    def test_the_label_names_the_two_vendors(self):
+        self.assertEqual(GL.pair_label("sycl"), " · Intel + AMD")
+        self.assertEqual(GL.pair_label("hip"), " · AMD + NVIDIA")
+        self.assertEqual(GL.pair_label(None), " · AMD + NVIDIA")
 
     @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_a_sycl_lead_falls_back_saying_why(self):
