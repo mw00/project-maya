@@ -135,6 +135,9 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: a model without routed experts is not supported");
         }
         const q4_dev_info di = ops_->info(0);
+        if (m.file().is_fitq() && di.backend == "sycl") {  // (FITQ's kernels are CUDA / HIP's: gpu/q4k_fitq.h)
+            throw error("GPU backend: a FITQ model runs on the CUDA or HIP backend or the CPU, not on SYCL yet");
+        }
         fb_->set_fast(!opt.repeatable && std::getenv("MAYA_Q4_GPU_FAST") != nullptr);
         L_   = q4_launch{0, q4_queue_compute};
         Tc_  = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
