@@ -329,8 +329,20 @@ if(MAYA_QWEN4MOE)
     add_library(q4_sycl STATIC ${_q4_sycl_sources})
     target_include_directories(q4_sycl PUBLIC "${_q4_src}" "${_q4_src}/sycl")
     target_compile_definitions(q4_sycl PUBLIC Q4_WITH_SYCL=1)
-    target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
-                                           -Wdouble-promotion)  # kernel rule R10
+    set(_q4_sycl_xmx "${_q4_src}/sycl/q4s_xmx.cpp")
+    if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_targets MATCHES "intel_gpu_bmg_g21")
+      set(_q4_sycl_rest ${_q4_sycl_sources})
+      list(REMOVE_ITEM _q4_sycl_rest "${_q4_sycl_xmx}")
+      target_compile_definitions(q4_sycl PRIVATE Q4_SYCL_HAS_XMX=1)
+      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -Wdouble-promotion)
+      set_source_files_properties(${_q4_sycl_rest} PROPERTIES COMPILE_OPTIONS "-fsycl-targets=${_q4_sycl_targets}")
+      set_source_files_properties("${_q4_sycl_xmx}" PROPERTIES
+                                  COMPILE_DEFINITIONS "Q4_SYCL_XMX=1"
+                                  COMPILE_OPTIONS "-fsycl-targets=intel_gpu_bmg_g21")
+    else()
+      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
+                                             -Wdouble-promotion)  # kernel rule R10
+    endif()
     target_link_options(q4_sycl PUBLIC -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
     target_link_libraries(q4_sycl PUBLIC q4_core)
     if(MSVC)  # icx (cl mode) names the SYCL runtime only in objects compiled with -fsycl, but its -fsycl link registers

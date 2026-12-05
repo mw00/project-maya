@@ -23,6 +23,7 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_gemm.cpp"
+#    include "../../../src/qwen4moe/sycl/q4s_pfil.cpp"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemm.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_pfil.cu"
@@ -184,8 +185,21 @@ dispatch make_dispatch(const std::vector<int32_t> & counts, std::vector<int32_t>
 // ids (in a rotated order, so that the tiles do not line up with the inputs), and y/x row cols[t] = bucket[t]
 std::vector<int32_t> slot_order(int32_t n_slots, int32_t k0) {
     std::vector<int32_t> o((size_t) n_slots);
+    int64_t step = 7;
+    while (n_slots > 1) {
+        int64_t a = step, b = n_slots;
+        while (b != 0) {
+            const int64_t t = a % b;
+            a               = b;
+            b               = t;
+        }
+        if (a == 1) {
+            break;
+        }
+        step += 2;
+    }
     for (int32_t i = 0; i < n_slots; ++i) {
-        o[(size_t) i] = (int32_t) (((int64_t) i * 7 + 3) % n_slots);  // a permutation when gcd(7, n_slots) = 1
+        o[(size_t) i] = (int32_t) (((int64_t) i * step + 3) % n_slots);  // always a permutation (gcd(step, n_slots) = 1)
     }
     (void) k0;
     return o;

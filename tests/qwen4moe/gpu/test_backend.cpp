@@ -48,6 +48,7 @@
 #    include "sycl/q4s_head.cpp"
 #    include "sycl/q4s_moe.cpp"
 #    include "sycl/q4s_norm.cpp"
+#    include "sycl/q4s_pfil.cpp"
 #    include "sycl/q4s_ple.cpp"
 #    include "sycl/q4s_qsa.cpp"
 #    include "sycl/q4s_selftest.cpp"

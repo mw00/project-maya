@@ -1114,6 +1114,7 @@ void q4s_gemv_fast_check(sycl::queue & q);  // at context creation (rule R4)
 void q4s_moevf_rows(sycl::queue & q, const q4a_moevf & a, int prec);
 void q4s_moevf_down(sycl::queue & q, const q4a_moevf & a, int prec);
 bool q4s_moevf_supported(uint32_t type, uint64_t row_bytes);
+void q4s_moevf_check(sycl::queue & q);  // every moevf instance, at context creation (rule R4)
 #else
 void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g = 0, int force_nck = 0);
 void q4g_quant_fast(q4g_stream_t s, const q4a_mm & a, int prec);

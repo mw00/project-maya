@@ -834,6 +834,7 @@ Q4T_CASE(launcher) {
     try {
 #if defined(Q4_GPU_SYCL)
         q4s_gemv_fast_check(q4t::queue());
+        q4s_moevf_check(q4t::queue());
 #else
         q4g_gemv_fast_check();
         q4g_moevf_check();

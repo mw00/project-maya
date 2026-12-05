@@ -161,3 +161,16 @@ void q4s_gemv_fast_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_quantf<Q4_GEMV_NT, 1>>(q, Q4_GEMV_NT, "q4k_quantf<256, 1>");
     q4s_check_kernel<q4s_k_quantf<Q4_GEMV_NT, 2>>(q, Q4_GEMV_NT, "q4k_quantf<256, 2>");
 }
+
+void q4s_moevf_check(sycl::queue & q) {
+#define Q4_CHECK_MOE(T, P, DOWN)                                                                          \
+    q4s_check_kernel<q4s_k_moevf<Q4_GEMV_NT, q4::T_##T, P, DOWN>>(q, Q4_GEMV_NT,                         \
+                                                                  "q4k_moevf<256, " #T ", " #P ", " #DOWN ">");
+#define Q4_CASE(T) Q4_CHECK_MOE(T, 1, false) Q4_CHECK_MOE(T, 2, false) Q4_CHECK_MOE(T, 1, true) Q4_CHECK_MOE(T, 2, true)
+    Q4_WFTYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) Q4_CHECK_MOE(T, 1, false) Q4_CHECK_MOE(T, 1, true)
+    Q4_WFFLOATS(Q4_CASE)
+#undef Q4_CASE
+#undef Q4_CHECK_MOE
+}

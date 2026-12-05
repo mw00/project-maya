@@ -186,6 +186,7 @@ void q4a_check_pf_gemm(const q4a_mm & a, const char * what);
 // the launchers (gpu/q4g_pfil.cu for CUDA, HIP and the emulation)
 #if defined(Q4_GPU_SYCL)
 void q4s_pf_gemm(sycl::queue & q, const q4a_mm & a);
+void q4s_pf_check(sycl::queue & q);
 #else
 void q4g_pf_gemm(q4g_stream_t s, const q4a_mm & a);
 #endif
