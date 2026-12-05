@@ -402,6 +402,10 @@ the experts do not all fit in VRAM, answers with a drafter can differ from answe
 CPU-lane thread on the IQ and mixed IQ/MXFP4 expert paths. Small calls then use fewer rows per job, down to 8 rows for
 IQ and 32 for MXFP4. With it unset or `0`, jobs retain the stock 64 rows. The parity path is unchanged.
 
+`MAYA_DS4_LANE_WAVE` (or `DS4_LANE_WAVE`) is off by default. Set it to `1` (when `MAYA_DS4_LANE_JOBS` is unset or `0`)
+to pick wave-balanced row-block sizes for small GGUF CPU-lane calls (`1-2` experts per layer, across IQ, MXFP4, and
+mixed IQ/MXFP4) while keeping stock 64-row jobs for `3+` experts. Outputs are bit-for-bit identical; the parity path is unchanged.
+
 ## DeepSeek: an expert's bits wherever it sits
 
 DeepSeek's CPU lane does not give the bits the same expert gives in VRAM, so with any routed expert off VRAM a greedy
