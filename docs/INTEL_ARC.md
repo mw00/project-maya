@@ -1,15 +1,555 @@
-# Intel Arc: the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend
+# Intel Arc: Maya's engine on Intel GPUs, with its SYCL backend
 
-**This is outside Maya.** Maya's own Intel Arc backend (a preview from v1.1.90) runs Inkling 2 Mini only, not DeepSeek ([#37](https://github.com/mw00/project-maya/issues/37)),
-and we have not tested anything on this page: it is what @Jumbomuffin777 reported in
-[#401](https://github.com/mw00/project-maya/issues/401), written down so others with an Intel Arc card can find it.
-The setup, the dashboard, DSpark drafting and the other Maya features do not run on this path.
+Maya's engine has a backend for the Intel Arc Pro B60: `--backend sycl`. It is the CUDA engine's sources migrated
+to SYCL with Intel's SYCLomatic and corrected by a tool of the port's own, built on what Strata's SYCL port (Strata is
+the project Maya forked from) found out about these cards under Linux's `xe` driver. The port is the `sycl` folder of
+Maya's source, and `sycl/README.md` is its documentation for developers: the layout, how the twin of a CUDA source is
+made and corrected, what is ported and what is not. This page is for running it. Everything measured here is from
+one PC, described below.
 
-## What was reported
+Maya has two backends for Intel cards in this tree. `--backend sycl` is this page's: the engine's sources migrated to
+SYCL whole, built ahead of time for the B60 on Linux's `xe` driver. `--backend intel` is Maya's own, a preview from
+v1.1.90 for Inkling 2 Mini and from v1.1.93 for GLM-5.3-Flash Maya-XS on one card as an experiment (text only, no
+drafting; Windows, and Linux through WSL2). By each one's own numbers on different machines the `intel` backend reads
+a prompt faster than the `sycl` backend: 236 tokens/s on a 2K prompt and 391 on an 8K one on an Arc B580 with oneMKL
+installed (v1.1.93's notes), against 60 to 62 and 100 to 107 on a B60 on PCIe x4 and 89 to 99 and 127 to 147 on x8
+below. The `sycl` backend is the one that runs DeepSeek-V4.1-Flash, two cards by a layer split, drafting, and an AMD
+card as the expert helper.
 
-The Maya-XS DeepSeek-V4.1 GGUFs run on Intel Arc through llama.cpp's SYCL backend and the `deepseek41` pull request
-[ggml-org/llama.cpp#30817](https://github.com/ggml-org/llama.cpp/pull/30817) (closed unmerged on October 27, 2026), after
-a small patch to that pull request's model loader:
+## What runs (December 2026)
+
+- **GLM-5.3-Flash Maya-XS on one Arc Pro B60**, and on two with the model's layers split over them (`--gpus 0,1`).
+  Checked against Maya's own HIP build on an AMD MI50 with the same weights, four prompts read token by token
+  (`sycl/tests/glm_agreement.py --floor`): on every prompt the port's distance from the HIP build is within what one
+  build's distance from itself allows (on the 882-position passage a mean KL of 0.226, against the port's own 0.245
+  and the reference's own 0.217 from one run to the next); one real expert computed through the card agrees with a
+  double-precision reference as the HIP build's does; the first two layers' seams agree to 1e-6. A set of known-answer
+  patterns with programmatic checks (`sycl/tests/known_patterns.py`) holds beside the HIP build's with the prompt
+  read token by token (`--prefill 0`): in every run no answer the reference gets right is lost. With the prompt read
+  in batches (`--prefill auto`, the CUDA build's default, which the port takes as well) the rule held in four of
+  ten runs and not in the other six - the last three on the frozen tree's own build: each time on one or two of three
+  patterns whose first token this model holds weakly (`remainder-2027-by-7`, `count-primes-10-to-30`,
+  `change-word-problem`), which the token-by-token reference itself fails in some of the same runs, with 11 to 13 of
+  15 passing where the reference itself passes 11 to 13. On two B60s alone the rule held in three of six runs. Real
+  requests over Maya's server pass under their rule with either path.
+  On two cards against one, the next token is the same at 100 % of 599 positions and the loss is the same to four
+  decimals on four prompts.
+- **DeepSeek-V4.1-Flash-1017 Maya-XS on one Arc Pro B60.** The port repeats a prompt byte for byte from one start to
+  the next, with every expert on the processor and with the experts placed in the card. The known-answer patterns and
+  the real requests hold under the same rule as GLM's: nothing the HIP build gets right is lost.
+- **The MI50 cards as expert helpers of the two B60s**, one beside each (`"mixed_gpus": true`, opt-in): GLM-5.3-Flash's
+  decode doubles - 32 to 34 tokens/s against 15 to 16 for the two cards alone by the bench method - nothing is read
+  from the disk, and a prompt of 8K tokens is read at 141 to 147 tokens/s against 127 to 137. It changes some answers: of the fifteen
+  known-answer patterns twelve hold in every one of eight runs, and `change-word-problem`, a first-token near-tie that the
+  HIP build gets right, comes out differently in each (with the verify window batched or token by token). "An AMD card
+  as the expert helper" below has the measurements, and the rules of the port that make it work beside a layer split.
+
+No two implementations of either model agree token for token: the engine requantises its activations to 8-bit blocks
+between its products and routes the top 10 of each layer's experts, so two builds that are not bit for bit the same
+part from the first rounding step (for GLM, the same next token at 80 to 90 % of the positions and 0.5 to 0.7 nats
+between the port and the HIP build, measured on 2026-11-27). The port repeats itself. For GLM it is as close to the
+HIP build as that build is to itself. For DeepSeek the port is 0.23 nats (mean KL) from the HIP build at an equal
+placement of the experts, on a 45-token prompt, and the HIP build is 0.18 nats from itself once its placement differs.
+
+## The PC everything was measured on
+
+| | |
+| --- | --- |
+| Cards | 2 x Intel Arc Pro B60 (24 GB each), under the `xe` driver of the kernel |
+| Bus links | one B60 on PCIe 3.0 x4, the other on PCIe 3.0 x8; each MI50 on PCIe 3.0 x16. A run's numbers depend on which B60 it uses: a prompt's experts move over that link |
+| Other cards | 2 x AMD Radeon Instinct MI50 32 GB (gfx906): Maya's HIP build, the reference the port was compared with |
+| Processor, memory | 1 x Intel Xeon E5-2680 v4 (14 cores, 28 threads), 62 GB of RAM |
+| System | Arch Linux, kernel 7.3.6 |
+| Intel software | oneAPI 2026.2 (DPC++/C++ compiler 2026.2.1, oneMKL); compute runtime 26.40.40196, Level Zero loader 1.34.0 |
+| AMD software | ROCm 10.1 (for the HIP build) |
+
+## Build from source
+
+The setup needs Linux with the `xe` driver, an Arc Pro B60 (the port's device code is compiled ahead of time for it),
+Intel oneAPI with its DPC++ compiler and oneMKL (at `/opt/intel/oneapi`, or where `MAYA_ONEAPI_ROOT` or `ONEAPI_ROOT`
+points), CMake 3.24 or newer and Ninja (the setup puts Ninja into Maya's own `.venv`), and Python 3.10 or newer as for
+every backend. It installs nothing system-wide.
+
+```
+./setup.sh --backend sycl
+```
+
+The setup lists the cards as the SYCL runtime numbers them (each with its PCI address), asks the usual questions, and
+compiles the engine into `build-sycl-aot/` with oneAPI's compiler, ahead of time for the card (`-DMAYA_SYCL_AOT=bmg-g21`).
+With two cards, `--gpus 0,1` splits the model's layers over them; `--gpu 0` is one card. The link of the engine is the
+long step of the build, every kernel handed to the compiler's offline tool one after another: 904 s for the GLM engine
+with 14 jobs on the PC above, 24 to 28 minutes for DeepSeek's. Afterwards `./setup.sh` starts Maya as for the other
+backends, and `python3 maya.py --check` checks a PC, `python3 maya.py --bench` measures it.
+
+How the port's own tests are built and run is in `sycl/README.md`, "Build and test".
+
+Two pieces are optional:
+
+- **Held memory** (`MAYA_HOST_HELD`, on by default) needs the kernel's memory-file exporter, `/dev/udmabuf`, and the
+  account must be allowed to open it: a desktop session is, by its seat. Without it the RAM tier is the runtime's own
+  memory, as it was before, and the engine says so once.
+- **The Level Zero headers at build time** give a running kernel host memory it can poll for the processor's stores.
+  Without them it is `sycl::malloc_host`, which did not work on an Arc A750 under `i915`, where a kernel never saw
+  such a store.
+
+## Settings
+
+The port reads Maya's settings as the CUDA build does, and a few of its own; each has its row in
+[SETTINGS.md](SETTINGS.md): `MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`,
+`MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16` (the dequantizer to FP16 in its fast shape), `MAYA_SYCL_ATTN_XMX` (the prompt's
+attention on the matrix units, off by default), `MAYA_SYCL_COPY_LANE` (the prompt's expert copies beside the kernels on
+the card's copy engine, off by default), `MAYA_SYCL_KDA_CHUNK` (the linear-attention layers' recurrence over a chunk of
+tokens at a time on the prompt path, off by default),
+`MAYA_GLM_KDA_GRAPH` (off on this port),
+`MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
+
+## Measured against the targets
+
+The targets this port was measured against, set when the work began: a prompt read at 400 tokens/s on one B60, a
+decode of 20 tokens/s on one B60 and of 45 tokens/s on two. The rows are the bench method's on the PC above,
+GLM-5.3-Flash Maya-XS-IQ1_S, the setup's own settings, main's own build, six runs at most and two at least a row;
+every figure is the range over the row's runs.
+
+The rows, with how they were measured, are in the record of the work:
+[bench/results/2026-12-02-arc-pro-b60-sycl](../bench/results/2026-12-02-arc-pro-b60-sycl/README.md).
+
+| configuration | decode (tokens/s) | against 20, or 45 | prompt of 2K tokens (tokens/s) | prompt of 8K tokens (tokens/s) | against 400 | reads from the disk (a token) |
+|---|---|---|---|---|---|---|
+| one B60, PCIe x4 - the card the setup takes | 8.5 to 9.2 | missed: 43 to 46 % of 20 | 60 to 62 | 100 to 107 | missed: 25 to 27 % | 0.2 to 0.8 |
+| one B60, PCIe x8 | 9.2 to 9.3 | missed: 46 to 47 % of 20 | 89 to 99 | 127 to 147 | missed: 32 to 37 % | 0.5 to 1.3 |
+| two B60s, a layer split | 14.6 to 16.0 | missed: 32 to 36 % of 45 | 85 to 87 | 127 to 137 | - | 0.0 |
+| two B60s, an MI50 beside each (opt-in) | 32 to 34 | missed: 71 to 74 % of 45 | 98 | 141 to 147 | - | 0.0 |
+
+On main of 2026-12-03 (4c85ea5b), with the port's migrated sources regenerated against it (96fb9a4c), one start each
+on that day: decode 8.3, 11.7, 17.1 and 29.6 tokens/s in the four rows, and prompts of 8K tokens at 107, 145, 135 and
+146 tokens/s - against the ranges above two decodes higher than any figure of their row (the x8 card's and the two
+cards') and two lower (the x4 card's and the helper row's), the prompts within them or at their top but the helper
+row's 2K (97 against 98). One start each, on a port whose spread between starts is not explained. The known-answer
+patterns on that tree, in two starts: twelve of fifteen each, as in most
+starts before (one B60 on x8: `count-primes-10-to-30` "11"; two B60s: `remainder-2027-by-7` "1"), and the other
+fourteen answers those of the engine the rows above were measured on.
+
+On the tree of the request of 2026-12-05 (the attention kernel and the copy lane on, the staging ring the port's
+default), by the same method: prompts of 8K tokens on the x8 card at 546 tokens/s, 555 with the recurrence, 558 with
+maya's BF16 route, 561 with both; on the x4 card at 321, and at 327 with both; prompts of 2K tokens at 236 to 237 on
+the x8 card and 92 to 93 on the x4 card; the decodes at 9.9 to 11.8 tokens/s. The prompt's 400 tokens/s is passed for
+8K prompts on the x8 card, not for 2K prompts and not on the x4 card.
+
+On the tree of this request with `main` of 2026-12-03 as of v1.1.94 merged in (2026-12-05), by the same method and
+the same settings, one start each unless said (decode; prompts of 2K and 8K tokens, tokens/s): the x8 card 11.6 (11.0
+to 12.5); 236; 547, against 11.7; 236; 546 on the engine of the day before; the x4 card 8.4 (8.3 to 9.1); 93; 325 and
+9.4 (8.4 to 9.8); 93; 321, against 8.7 (8.6 to 9.3); 93; 326; two B60s with an MI50 beside each 33.8 (31.1 to 34.8);
+167; 404. On two B60s by a layer split with drafting the merged engine read 15.4 to 17.8 tokens/s over five starts of
+a day, its prompts 164 to 165 at 2K and 391 to 401 at 8K in four of them. Paired the same afternoon by the bench
+record's method (three starts a side, interleaved, each start's engine read from the process that ran it) against the
+engine of the tree before the merges: 16.7 to 17.2 tokens/s on the merged engine (a start 17.0; prompts 163 and 397)
+against 15.2 to 17.3 on the old one (a start 16.0; 158 and 385), so the merges cost the two-card decode nothing that
+three starts a side can see. `main` at v1.2.0 is merged in since (f82df99d): none of the port's 186 sources changed,
+and this engine's binary is the one these rows measured.
+
+None of the three is reached by the port's defaults. What bounds each, by measurement:
+
+- **The prompt on one B60.** The profile of an 8K prompt on the x8 card (`MAYA_GLM_PROF`): 72.5 s of stream time, of which the experts'
+  phases take 41 s - 30.5 s in the experts staged from the RAM tier for their product, 5.8 s prestaged, 4.7 s
+  resident in the card - the prompt's attention 26 s (2.9 ms a token) and the rest 5 s; the pure copies of the
+  same weights are 2.5 s at 6.3 GB/s.
+  On the x4 card the bus is not the limit: of an 8K prompt's 94 s with the experts on MMQ (82 s with BLAS) the
+  engine's own accounting puts 85 s (65 s) in the experts' products - the mixer's windows - against 2 to 5 s for the
+  pure copies of the same weights. The prompt waits for the card to multiply its experts into 8192 rows.
+- **The prompt's attention on the matrix units** (opt-in: `MAYA_SYCL_ATTN_XMX=1`). The prompt path's own profile of an
+  8K prompt on the x8 card with the experts on FP16 and the processor lane off (`MAYA_GLM_PREFILL_PROF`): 44.0 s of
+  stream time - the attention 24.9 s (57 %), the experts' phases 13.5 s, the rest 5.7 s. The same prompt with the
+  port's kernel for it (`sycl/native/prompt_attn.cpp`, held to the plain kernel's arithmetic by `prompt_attn_parity`):
+  the attention 4.1 s and the stream time 22.5 s; the bench's row that day, one start each, on the x8 card prompts of 2K
+  tokens at 153 against 130 tokens/s and of 8K tokens at 365 against 196, on the x4 card at 76 against 65 and at 224
+  against 133 (the same settings on both sides), the decodes as before. With it the experts are the larger part of an
+  8K prompt on the x8 card (57 %), then the attention (18 %) and the linear attention's layers (13 %); on the x4 card
+  the bus is: 34.5 s of its 36 s chunk is the copy lane.
+- **Two B60s by a layer split, the same settings and the kernel on** (2026-12-03, one start each): an 8K prompt at
+  325 against 126 tokens/s with the kernel off, 2K at 119 against 110 - both below the x8 card alone (365 and 153).
+  The split is layers 0 to 23 on the x4 card and 24 to 44 on the x8, and its parts run one after the other: an 8K
+  prompt takes 15.1 s on the first and 9.4 s on the second, 0.63 s a layer against 0.45. A split prestages no
+  experts (`MAYA_GLM_PRESTAGE` is 160 on one card and 0 on a multi-card GLM-5.3-Flash split): on the x4 card's part
+  3023 experts were staged and none prestaged, and 7.1 s of its 15.1 s is its bus carrying 15 GB at 2.1 GB/s. The
+  bench's two-card setup drafts with MTP, so its decode (14.8 tokens/s with the kernel on, 16.4 with it off, in one
+  start each) is not like for like with the one-card rows; the kernel takes a batch of any size, and which kernel is
+  the faster at a decode step's small batch is not yet measured.
+- **The prompt's expert copies beside the kernels** (opt-in: `MAYA_SYCL_COPY_LANE=1`). Every SYCL queue of a card on this
+  stack (oneAPI 2026.2, the `xe` driver, an Arc Pro B60) runs its commands one after another: 160 copies on one queue
+  beside 160 products on another, nothing ordering the two, left 0.0 ms of the products' time inside the copies'. A
+  stream left waiting holds that one queue as well: nothing submitted after the wait runs, on any stream, until it is
+  over (a short kernel on a second queue began 63.6 ms late, when the waiting queue passed the event it waited for). So
+  the port's copy stream never gave the overlap the CUDA streams do, and an 8K prompt on the x8 card was a third
+  copying: 160 prestaged experts and 43 to 99 staged ones a layer, 5.44 MB each at 6.9 GB/s. The driver gives a B60 a
+  second queue group, copy-only, and a command list of it runs beside the kernels: the port's copy lane
+  (`sycl/include/maya/sycl_copy_lane.hpp`) is such a list. The lane alone made 6 % (22.3 s against 20.9 s an 8K prompt):
+  the prestaging stayed in the card's way by two faults of the port that it exposed. The layer's end read the
+  prestaging's time through `get_profiling_info`, which returns when the event has (`cudaEventElapsedTime`, where the
+  read came from, does not wait): it stood there for every copy, 126 ms a layer, then failed, the port's streams having
+  no profiling. And the copy stream was left waiting for the lane after every few copies, a gate the next layer's
+  attention stood behind. With the reader reading only events that have completed (`elapsed_ms`) and the compute stream
+  waiting for the lane's mark at the batches that read the prestaged experts (2026-12-04, two prompts each): an 8K prompt
+  on the x8 card 16.2 s against 20.9 s with the lane as it first was and 22.3 to 23.0 s with it off (526 against 413 and
+  372 to 387 tokens/s); a warm MoE layer 288 ms against 402. By the bench's method, the attention kernel on both sides, one
+  start each: 8K prompts 365 tokens/s with the lane off and 513 with it on on the x8 card (2K: 153 and 204), 224 and
+  297 on the x4 card (2K: 76 and 87), two B60s by a layer split 325 and 345 (2K: 119 and 150). The known-answer patterns
+  with the lane on are those with it off: twelve of fifteen, the same twelve and the same three wrong answers; on two
+  B60s by a layer split thirteen of fifteen, none lost from the reference. A prompt waits as well for the host's disk
+  tier, 2.0 to 2.8 GB of one of 8K tokens that the reader thread lands: in thirteen of twenty starts that day the wait
+  was under 0.1 s in two prompts, in six 0.4 to 2.5 s and in one 4.7 s (20.8 s instead of 16.1), with the lane on or off
+  alike. The chunk line says it under `disk wait` (until 2026-12-04 that field was never fed and read 0). The first
+  prompt of a process cost 4.9 to 6.9 s more than a warm one in three starts that day (and 3.5 s in one with the lane
+  off) and 0.1 to 0.9 s in the others: all of it before the copy lane's first mark (the chunk's lead, 6.0 to 8.1 s
+  against 1.1 to 2.3) and in the process's first-time work before the chunk (a 31 s request against 17). In the trace
+  of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every other layer),
+  the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what makes that first
+  prestaging slow in some starts is not found. What bounds a warm prompt after the lane: the 11 sparse-attention layers'
+  attention (503 ms from a layer's start to its plan, against 117 in the 30 linear-attention ones), the expert kernels'
+  fixed cost a call (0.30 ms, 266 calls a layer), and about 10 ms a layer the compute stream waited for the last prestaged
+  copies, until the staging ring below.
+- **The FP16 expert call, one launch fewer.** An expert that a chunk routes by 128 rows or more
+  (`MAYA_GLM_PREFILL_BLAS`) goes through FP16 and oneMKL in seven launches; the activation was written in place as F32
+  rows and packed to FP16 in a call of its own. The port's `swiglu_rows_h16` writes the FP16 rows where the packing call stood (the rule
+  `EXPERT_H16`), and the down product's bits are the same. A small cut: 4 to 8 us a call at 128 to 256 rows of 0.33 to
+  0.37 ms; an 8K prompt's wall is the same within what one start shows (16129 against 16141 ms on the x8 card). The
+  route's row threshold (128 by default: maya's for a 7.0 device) was measured at 32, 64, 128, 256 and 640 rows, one
+  start each (the second 8K prompt's chunk wall on the x8 card: 16393, 17106, 16141, 22895 and 27882 ms): 128 is the
+  best of the five for the kernels as they are, and experts of 128 to 255 rows cost 6.7 s a prompt more on the integer
+  route.
+- **The staging ring of the prompt path, a layer's staged experts deep.** (the port's default; the rule `RING_DEPTH`.)
+  Maya stages the experts a layer routes and does not hold in VRAM through a ring of three groups of four slots, a
+  group's slot free again only after its kernels. On this stack those kernels stand behind the prestaged experts'
+  kernels, 79 ms after each plan while the bus idles: the copy lane ran out of slots ten milliseconds after every plan,
+  each layer's staged experts waited for their own copies, and the prestaging of the layer after (870 MB on PCIe 3.0
+  at eight lanes, 146 ms) began only when they were done, so a linear-attention layer ended 275 ms after its start
+  whatever its attention cost. The port's ring holds 24 groups, 96 experts: the whole of a layer's staged experts (43
+  to 99) in flight at the plan, their copies in that window; the largest depth that keeps maya's landing ring whole
+  (96 slots at its ceiling, held to at least NG x GE). The buffer is borrowed from the expert pool while a prompt runs:
+  596 MB against 74, and 82 fewer resident experts on a 24 GB card. Measured on the x8 card with maya's BF16 route and
+  the recurrence (below) on, two 8K prompts, the second: three groups 15747 ms (550 tokens/s), eight 15233 (569),
+  25 (the depth first tried) 14567 (595); a linear-attention layer 274.9, 262.1 and 240.3 ms, a sparse-attention one
+  624.6, 612.9 and 611.9. By the bench's method, the ring alone beside the attention kernel and the copy lane:
+  on the x8 card 11.7 / 236 / 546 against 11.5 / 204 / 513 with the ring of three, on the x4 card 10.1 / 92 / 321
+  against 10.2 / 87 / 297 (decode; 2K; 8K, tokens/s); the three 8K prompts of a row within 0.3 % of each other on
+  the x8 card (14704 to 14748 ms) and 0.7 % on the x4 card (25044 to 25242 ms).
+- **Maya's BF16 route for the prompt, measured.** (opt-in: `MAYA_GLM_PREFILL_BF16_TC=1`, maya's own setting; compiled
+  on the port and first run on a card on 2026-12-05.) The small products of the projections and the sparse layers' index
+  products go to the matrix units instead of weights widened to F32 and an FP32 product. With the ring of three the
+  second 8K prompt went 16091 to 15747 ms on the x8 card (538 to 550 tokens/s): the gain whole in the 11
+  sparse-attention layers (653 to 625 ms each), lost to the pin in the 30 others. The known-answer patterns against
+  the same engine with the route off: 12 of 15, none lost, the same three counting patterns wrong; 13 answers alike in
+  what they say and two worded differently, both right. Maya's document says the route can change greedy answers: it
+  does, in wording. By the bench beside the ring of 24, the route alone on the x8 card, in two clean rows:
+  11.6 / 237 / 558 and 11.5 / 237 / 562 (decode; 2K; 8K, tokens/s; their 8K prompts at 14276 to 14334 and
+  14300 to 14304 ms) against 11.7 / 236 / 546 with it off. A first row of it alone read 11.6 / 214 / 469: four of its six
+  prompts took 0.5 to 3.2 s longer than the quickest of their row. Over the bench's rows on this card 6 of 24 prompts with
+  the route on stalled so and 0 of 18 without it; a start stalls at times without the route too (the first prompt of some
+  starts).
+- **The linear-attention layers' recurrence, a chunk at a time** (opt-in: `MAYA_SYCL_KDA_CHUNK=1`). The batched prompt
+  path's recurrent split (`kda_rec_split`) runs its recurrence in the port's kernel (`sycl/native/kda_chunk.cpp`): the
+  recurrence a chunk of 8 tokens at a time, three barriers a chunk against the twin's token at a time with three a token;
+  the kernel 4.9 ms on 2048 tokens against the twin's whole call's 16.5, exact to 1.1e-07 against the recurrence in double
+  on the host at 16 lengths on each card (`kda_chunk_parity`). With the ring of three it gave the prompt nothing
+  (16066 against 16002 ms, the same engine): the pin held every such layer at 275 ms. With the ring 25 groups deep, the
+  recurrence off against on: the second 8K prompt 15443 against 14567 ms (561 against 595 tokens/s), a linear-attention
+  layer 251.3 against 240.3 ms. The known-answer patterns against the same engine with the kernel off: 12 of 15, none
+  lost; 13 answers alike, the two generated-code answers worded differently and longer, both right. By the bench beside
+  the ring of 24, on the x8 card 11.7 / 237 / 555 (decode; 2K; 8K, tokens/s; its three 8K prompts at 14421 to 14472 ms)
+  against 11.7 / 236 / 546. With maya's BF16 route too: on the x8 card 11.8 / 227 / 561 (one of its three 8K prompts
+  stalled at 16301 ms, the others at 14070 and 14090), on the x4 card 9.9 / 93 / 327, against 10.1 / 92 / 321 with the
+  ring alone.
+- **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
+  stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
+  fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes
+  (57 % on the x8 card): on the x4 card the processor's share of the experts is the limit, then the card's own layers.
+  On the x8 card a token is 88 ms of stream time: 33 ms (37 %) the fetch of the RAM tier's experts over the
+  bus, 12 ms (13 %) the wait for the processor lane, and 43 ms (49 %) the card's own kernels - 16 ms the
+  experts' products, 13 ms the attention, 11 ms the linear attention's projections. There the bus and the
+  card's kernels are the limit.
+- **The decode on two B60s.** The profile of a token, in four profiled starts (87 to 93 ms a token with
+  profiling, against 62 to 65 without): the first card's stream is busy 45 to 48 ms, 20 to 21 of them waiting for
+  its processor lane and the rest in its kernels; the second card's 41 to 44, of which 7.4 the fetch of the RAM
+  tier over its bus and 9 to 11 a wait that sits in the first mark of its full-attention layers - the same kernels
+  take 0.2 to 0.4 ms there on the first card. The wait follows the card, not the number of those layers (8.2 ms
+  with seven layers more on the second part, 66 ms with the PCIe x4 card as the second part): it is the second
+  card waiting on work of the first, and what it waits for there is not identified. The parts run mostly one
+  after the other: the engine prices this split for a pipelined token of 41 ms, and the token measured is 62 to
+  65.
+- **With an MI50 beside each.** The lane has nothing left to wait for (1 to 3 ms): the cards' kernels are 22 to
+  23 ms a token each and the token is 29 to 32 ms. The second card's wait is still there, 14.5 ms in the
+  profiled start - about a fifth of the token, and the largest single loss known in the two-card decode.
+
+One thing seen while measuring, for whoever goes on from here: two of the nine profiled starts of the two-B60
+configuration came up without a processor lane (the host's memory measured 24 GB/s at the start, against 58 to 66
+at the others; each began seconds after another engine had released its memory). Every expert the cards lack was
+then fetched over the buses, and a token cost 126 and 206 ms. None of the 37 bench rows of the two cards did.
+
+What moving the settings gave, in the order it was tried (the
+[optimization ledger](../bench/results/2026-12-02-arc-pro-b60-sycl/optimization-ledger.md), every attempt with its
+measurement and its decision, is beside that record):
+
+- The RAM tier's headroom at 8 GB with one card instead of 16 (the setup's default since): the decode 5.5 to 6.0
+  before, 8.3 to 8.5 tokens/s after, on the x4 card.
+- The busy experts of a prompt through FP16 and BLAS (the port's default): the prompt of 8K tokens at 87 before, 100
+  to 107 after on the x4 card, and at 124 before, 143 after on the x8 card (two of three runs).
+- A prompt on a layer split cut into four chunks: kept for a day and reverted. Beside BLAS it cost a tenth of the
+  prompt of 8K tokens (119 to 124 against 127 to 137 tokens/s), and two chunks gave nothing over one.
+- The split balanced for prompts instead of for the decode (`MAYA_GLM_SPLIT=17`, the x4 card first): the prompt of
+  8K tokens at 168 to 171 tokens/s against 127 to 137, the decode at 12.8 against 15 to 16 tokens/s. The engine's
+  automatic split is priced for the decode and stays the default; the setting is there for work where the prompts
+  matter more than the answers' length.
+- The verify window token by token (`MAYA_GLM_WIN_BATCH=0`, `MAYA_GLM_WIN_MULTI=0`): the decode is the same, and on
+  the landed tree the patterns come out as they do with the window batched. Not kept.
+
+**Exact answers, or speed.** A prompt read token by token (`--prefill 0`) follows the reference's first token on
+every pattern and reads at 8 to 10 tokens/s on one B60, against 100 to 147 in batches. The default reads in batches;
+on a first token this model holds weakly the two paths part in some starts ("What runs" above).
+
+## An AMD card as the expert helper
+
+Maya's GLM engine can give the experts its card lacks to a card of another maker through the helper link
+(`MAYA_GLM_EXPERT_HELPER=link`: `maya-glm-helper`, the HIP build's helper program, started by the lead; its row in
+[SETTINGS.md](SETTINGS.md)). Beside this port it works in two arrangements, **two B60s with an MI50 beside each** and
+**one B60 with one MI50**, both opt-in and both changing some answers. Measured with the bench method on the PC above,
+main's own build and the setup's own settings for the two-card rows (six runs and two runs); the rows of the one-helper
+arrangement are from before the two prompt defaults and the 8 GB headroom, both sides of that comparison on the same
+settings:
+
+| configuration | decode | prompt, 2K tokens | prompt, 8K tokens | disk reads a token |
+|---|---|---|---|---|
+| two B60s, no helper | 14.6 to 16.0 tokens/s | 85 to 87 tokens/s | 127 to 137 tokens/s | 0 |
+| **two B60s, an MI50 beside each** | **32 to 34 tokens/s** | 98 | 141 to 147 | 0 |
+| one B60 (PCIe x4), no helper - before the prompt defaults and the 8 GB headroom | 5.9 tokens/s | 53 | 79 to 87 | 8.5 |
+| one B60 (PCIe x4) + one MI50 - the same settings | 3.1 tokens/s | 53 | 87 | 54 |
+| one B60 (PCIe x8), no helper - before them | 6.7 tokens/s | 90 | 120 | 9 |
+| one B60 (PCIe x8) + one MI50 - the same settings | 3.1 tokens/s | 83 | 113 | 51 |
+
+**Two B60s with an MI50 beside each is the arrangement that pays.** Decode is twice what the two cards do alone and
+nothing is read from the disk: 32 to 34 against 15 to 16 tokens/s (in three interleaved pairs of the afternoon every
+run with the helpers was above every run without, 30.3 to 33.4 against 15.4 to 17.0). The prompt of 8K tokens reads
+3 to 16 % faster (141 to 147 against 127 to 137 tokens/s) and the prompt of 2K tokens an eighth (98 against 85 to
+87). Without a helper
+a two-B60 token of 62 to 65 ms waits 39 to 41 ms for the processor to compute the experts of the RAM tier; a helper
+takes that work on its own card, and the token is 29 to 32 ms. One B60 with one MI50 decodes at half the B60's rate, for
+the reason under that heading below.
+
+On the PC above a start takes three things, none of them a change to Maya's own sources:
+
+- **The helper alone runs under the port's aligning allocator.** With this C library (glibc 2.44) the AMD runtime's
+  (ROCm 10.1) first stream took a general-protection fault, and the lead ended with "the helper program ended". A
+  shell script that exports `LD_PRELOAD=` the library built from `sycl/tests/hip_heap_align.c` and then `exec`s the
+  helper, named as the configuration's `helper_exe`, gives the preload to the helper alone (in the lead's own
+  environment it would wrap the lead's allocator too).
+- **`MAYA_GLM_HELPER_REG_GB=0`.** The lead's RAM-tier blocks are handed to the helper whole. In pieces of 1 GiB the
+  MI50 refused an expert that ended 192 KiB past a piece's end (the fifth copy of a cache upload, `invalid
+  argument`), and the lead ended with "invalid cache insertion". The server sets it for a SYCL lead itself; a value
+  in the configuration's `env` is kept.
+- **A RAM tier the helper's card holds.** The lead hands a linked helper every expert of its tier and never learns
+  how much the helper's card holds (an MI50 keeps 512 MiB free and takes the rest, 30.8 GiB); a larger tier ends the
+  start with "invalid cache insertion". With two B60s each part's tier is its helper's - 16.0 and 17.7 GB at the
+  default headroom of 16 GB, both under an MI50's. With one B60 the whole tier is the one helper's and must be cut to
+  fit: `MAYA_GLM_RAM_HEADROOM_GB=30`, which leaves about 26 GiB against the 48 GB the engine takes with one card at
+  the setup's headroom of 8 GB (40 GB at 16).
+
+**Two B60s, an MI50 beside each.** A start says, for each part in turn:
+
+```
+glm helper link: started .../maya-glm-helper-aligned (pid 521988) over 15.97 GB of shared RAM tier, on helper GPU 0
+maya-glm-helper: GPU 0 (AMD Instinct MI60 / MI50) mapped 15.97 GB of the lead's RAM tier in 0.1 s
+glm helper: CUDA99 owns 2700 complementary experts in 13.52 GiB of mapped RAM (no extra weight copy) for part 0's layers [0, 24); CUDA0 keeps that part's trunk layers; prefill unchanged
+glm helper link: started .../maya-glm-helper-aligned (pid 522002) over 17.73 GB of shared RAM tier, on helper GPU 1
+maya-glm-helper: GPU 1 (AMD Instinct MI60 / MI50) mapped 17.73 GB of the lead's RAM tier in 0.1 s
+glm helper: CUDA99 owns 2996 complementary experts in 15.30 GiB of mapped RAM (no extra weight copy) for part 1's layers [24, 46); CUDA1 keeps that part's trunk layers; prefill unchanged
+glm split: layers [0, 24) on CUDA0, [24, 45) on CUDA1 (one 64 KB host hop per boundary per token)
+```
+
+and at the end of a run, once for each: `glm helper: CUDA99 computed 56645 experts in 18096 routes, 2913.4 ms` - 3.1
+experts a route, 0.16 ms a route, the processor lane with nothing left to do (`cpu lane 0.00/tok`).
+
+The link is a helper object a part of the engine: each card's part opens one over its own RAM tier. Maya's loader
+stops at a layer split ("GLM expert helper link: one trunk GPU only"), and its helper program takes its GPU from one
+setting that every started program inherits. Two rules of the port lift both, on the port's twins of those units:
+`sycl/tools/fixups.d/src/core/glm_model.dp.py` lets a split through with the link, and
+`sycl/tools/fixups.d/src/core/remote_experts.py` has the n-th link of the process hand its program
+`MAYA_GLM_HELPER_DEVICE` + n in an environment made for that child. The parts open their links one after the other,
+so the first card's part has the first MI50. A configuration that names two cards needs as many AMD GPUs: the server
+shows them to the helpers, the configuration's `helper_gpu` first (`serve/glm_link.py`), and with fewer it starts
+without the helper and says why.
+
+**On this PC the helper changes some answers, and beside one B60 it makes the decode slower, not faster.**
+
+- Answers: of the 15 known-answer patterns, three that the HIP build gets right came out differently with one
+  MI50 beside one B60 in the pattern run (`remainder-2027-by-7`: 1, `count-primes-10-to-30`: 11,
+  `csv-two-lines`: a code fence first); ten passed and the two the reference itself fails failed the same way. With
+  an MI50 beside each of two B60s, in eight runs, those three came out as the reference has them and twelve passed,
+  but one other that the reference gets right came out wrong every time (`change-word-problem`: 4.90 for 2.90). The
+  three of the one-helper run are decisions of the first token, and there this model holds its answers weakly. The
+  engine's own single-token computation on the helper
+  configuration puts the right token first on all three ("4" at 58 %, "6" at 40 %, "name" at 97 %). On two B60s
+  with an MI50 beside each the first token of `change-word-problem` is a near-tie turned: by the same computation the
+  reference has "2" ahead of "4" by 0.20 logits, the port on one B60 "2" ahead by 0.82, and the port with the
+  helpers "4" ahead by 0.29. A served
+  request decides its first token inside a speculative decoder's verify window instead, and there the answers
+  follow where the experts sit and which kernel computes them. With the same tier of 26 GiB and no helper the two
+  arithmetic patterns come out as the reference has them on a fresh start and "2" and "11" after twelve other
+  requests; with the helper they are "2" and "11" from the first request. With the engine's window run token by
+  token (`MAYA_GLM_WIN_BATCH=0`, `MAYA_GLM_WIN_MULTI=0`) the primes pattern passes again and the window's
+  fallback (below) is not needed; on the landed tree the token-by-token window leaves the decode as it is and does
+  not save `change-word-problem` with the helpers, and on one B60 the engine starts no drafter, so the setting is not
+  the port's default. The link itself carries experts and results: the needle, the code and tool-call
+  patterns pass with the helper. Measured: the engine with the helper against the same engine without it, on the
+  same tier and placement, teacher-forced on four prompts of 128 positions (the measures of
+  `sycl/tests/glm_agreement.py`): a mean KL of 0.223 (0.155 to 0.292 by prompt), the same next token at 86.6 % of
+  the positions, and the loss on the true next token the same within its error on all four; the engine beside
+  itself: 0 and 100 %. With an MI50 beside each of two B60s, against the same two cards without helpers, on the
+  same prompts: a mean KL of 0.167 (0.116 to 0.267 by prompt), the same next token at 87.8 % of the positions, and
+  the loss on the true next token the same within its error on all four. That is the distance between the port and
+  the HIP build (0.16 to 0.28 nats, 80 to 90 % of the positions): with the helper the experts it owns are computed
+  in the HIP build's numerics, on its card.
+- The verify window's fallback: with the helper's tier a window's tokens take more scratch slots than a layer has
+  (`glm window: ... that window runs again token by token`), in every server run with the helper and in none
+  without. The batched window is on for this port because the engine switches it off for AMD builds only.
+
+**One B60 and one MI50: slower on this PC.** A B60 holds 14.1 GiB of experts and an MI50 30.8, 45.8 against the
+model's 57.3 GB. The tier that fits the MI50 leaves about a quarter of the experts the B60 lacks on disk, read when
+they are routed: by the bench method 51 to 54 disk reads and 230 to 242 ms of a token (seven tenths of it), and 3.1
+tokens/s against 5.9 (PCIe x4) and 6.7 (PCIe x8) without the helper - measured before the prompt defaults and the 8 GB
+headroom, which took the disk out of a B60's own decode; the prompts read as before. A start says `glm
+helper link: started ... over 25.91 GB of shared RAM tier`, the helper names its card (`GPU 0 (AMD Instinct MI60 /
+MI50) mapped 25.91 GB of the lead's RAM tier in 0.2 s`).
+
+A HIP card cannot be the other kind of helper (`MAYA_GLM_EXPERT_HELPER=<device>`), which runs inside the
+lead's own process. The helper is opt-in (`"mixed_gpus": true` in a configuration, or `--mixed-gpus on`), as it is in
+Maya's own builds, and off by default.
+
+**A helper program that ends takes its link with it, and the server starts the engine again.** The request in
+flight fails with a clear message ("GLM expert helper link: the helper program ended", HTTP 400) and `/health` keeps
+answering. The engine itself starts no replacement: the lead started the program once and keeps the tables of what
+it held (`src/core/remote_experts.cpp`), as in Maya's other builds. So the server ends that engine after the
+request, and the next request starts it, and with it new helper programs - about 80 seconds on the PC above (the
+engine's load and the helpers' registration), which that request waits for, as a first one does. Measured with
+`SIGKILL` to the helper while it computed, through the server: two B60s with an MI50 beside each, each helper in
+turn, and one B60 with one MI50. In every run the request of the kill failed with that line, `/health` answered
+within a second, the next request was answered by the new engine (79 to 87 s), no process of the old engine or of
+its helpers was left, and the kernel's log had nothing on a reset or a fault.
+
+## Several conversations at once
+
+`--parallel N` at the setup (`./setup.sh --setup --backend sycl --parallel 2`), or in the installed config's
+`"args"`: the engine keeps N sequence states and decodes up to N conversations in one batched step on a card, and
+Maya's server gives each request a conversation of its own (`total_slots` is N; a request too many waits for a free
+place). The port's engine has had Maya's several-conversation scheduler since its first build; until 2026-12-05 the
+setup refused the flag. Measured on 2026-12-05 through Maya's server with GLM-5.3-Flash Maya-XS-IQ1_S, the port's
+settings for a prompt on and a context of 32768 tokens; the method and every row are in the bench record
+([bench/results/2026-12-02-arc-pro-b60-sycl](../bench/results/2026-12-02-arc-pro-b60-sycl/README.md), "Several
+conversations at once").
+
+**How fast** on the B60 on PCIe x8 (256 tokens for each conversation, the same prompt; tokens/s):
+
+| conversations answering | a conversation | in all |
+|---|---|---|
+| 1 | 13.5 to 17.3 | 13.5 to 17.3 |
+| 2 | 8.7 to 9.8 | 17.5 to 19.5 |
+| 4 | 4.8 to 5.4 | 19.1 to 21.6 |
+
+One conversation at a time on the engine without the flag: 14.0 and 17.0 by the server's own lines, the same prompt.
+
+**What a conversation costs.** Its state's room, taken from the expert cache: 2897 expert slots on the card with one
+state, 2749 with two and 2513 with four (the pool 14.70, 13.95 and 12.76 GB), that is about 0.3 to 0.5 GB a
+conversation at 32768 tokens. The 2 GiB of the reserve stay free as with one conversation.
+
+**Checked.** Four and six concurrent requests on `--parallel 2` and four on `--parallel 4` answer right, with the
+engine's process the same before and after; a stream left after its first chunks does not disturb the conversation
+beside it; Maya's own isolation check over the server (`tools/ds4/concurrent_check.py`, four clients, two rounds, two
+turns) exits 0: "8 of 8 ok, 0 leaked another client's code, 0 missed their own, 0 failed".
+
+**Answers**, the processor lane on. Arithmetic is answered right and no conversation sees another's. An answer the
+model holds weakly can differ from the one-conversation engine's: of six prompts that ask for text, three (a list of
+primes, a word count, a product) were answered identically in four runs - the one-conversation engine, the same
+engine in a second run (`MAYA_GLM_NO_MTP=1`, which changes nothing on one card: both engines' own lines say they
+load no drafter's block, `mtp=0`), the several-conversation engine with each prompt alone, and the six in pairs on
+it - and three (a Python function, why the sky is blue, three translations) by no two alike. That is the behaviour
+Maya's other builds show too ([SETTINGS.md](SETTINGS.md), "Repeatable answers"): with the lane on an expert of the
+RAM tier is computed on the processor or fetched over the link to the card by where it sits, and the two round
+differently; the several-conversation engine's expert pool is the smaller (2749 slots against 2897), and which
+experts sit where moves with what has run before.
+
+**With the processor lane off** (`MAYA_GLM_CPU_LANE=0`) both engines answered all six alike: the one-conversation
+engine, the several-conversation engine with each prompt alone, and the six in pairs on it. So a step of several
+conversations moves no answer by itself; what moved them is the lane. The price is the lane's share of the decode: on
+the three long answers 11.4 to 11.9 tokens/s with the lane on against 5.2 to 6.2 with it off (the one-conversation
+engine's own lines; every expert of the RAM tier then comes over the link, 149 against 22 fetches a token).
+
+**A prompt being read stops the other conversations** until it is read: 10 s for a prompt of 4045 tokens, 19 s for
+11,593 on the x8 card, and the long prompt's answer is the same beside two conversations as alone.
+`MAYA_GLM_PREFILL_INTERLEAVE` runs on the port but does not shorten the pause as the port is. In its default form a
+piece is a whole chunk of the uncut read, and on the port the uncut read is one chunk, so nothing changes. With
+`,cut` every piece is a call of its own, and every call of the port's prompt path moves about 22 GB of experts over
+the link whatever it reads: the prompt of 11,593 tokens took 19 s read whole, 27 s in two pieces of at most 8192
+tokens (the longest pause 17.7 s) and 172 s in 46 pieces of 256 (the longest pause 11.6 s, the other conversations
+decoding at about half their speed the while).
+
+**DeepSeek** takes the flag as well. On the B60 on PCIe x4 with `--parallel 2`, four concurrent requests answer
+right and Maya's isolation check (two clients, two rounds, two turns) exits 0: "4 of 4 ok, 0 leaked another
+client's code, 0 missed their own, 0 failed". One conversation decodes at 7.85 tokens/s and two at 13.4 in all
+(8.3 and 6.7); the engine's line: "2 conversations at once, each its own rings and KV (0.07 GB more VRAM for the
+other 1, from the experts' room)".
+
+**Two B60s** by a layer split (`--gpus 0,1`) take the flag too: with `--parallel 2` four concurrent requests answer
+right, and a conversation decodes at 8.7 to 11.4 tokens/s while two run (17.1 and 22.4 tokens/s in all) against
+14.5 and 19.1 for one alone. On a split a token of each conversation goes through the two cards one behind the
+other, as in Maya's other builds without `MAYA_GLM_SPLIT_ROWS` (the engine's line: "the pipelined decode: a token
+costs the slower part"), so the two share what the pair gives rather than adding to it; the rows of several
+conversations through a split (`MAYA_GLM_SPLIT_ROWS`) were not measured. Each state is 0.25 to 0.26 GB on a card
+at 32768 tokens.
+
+**The setup's list of contexts** does not change with `--parallel` for GLM-5.3-Flash Maya-XS: 8K, 32K (recommended),
+64K and 128K tokens, as for one conversation. (The list that narrows with the number of conversations is Maya's rule
+for the GLM-5.3 (744B) quants, which count a conversation's cache at 1.96 GB for 32768 tokens: on one 24 GB card up
+to 64K for one conversation, 32K for two, 8K for four.) The port's engine takes each state's room out of the expert
+pool itself, 0.49 GB for the first conversation at 32768 tokens and 0.3 to 0.5 GB for each more, and ran four
+conversations at 32768 tokens; no longer context with several conversations was measured.
+
+**Not with `--parallel`:** an AMD card as the expert helper and mixed GPUs, as in Maya's other builds (the server
+refuses them together).
+
+## Limits
+
+- Linux only, on the `xe` driver; compiled for the Arc Pro B60.
+- GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only.
+- With several conversations at once (`--parallel`, "Several conversations at once" above): with the processor lane
+  on, an answer the model holds weakly can differ from the one-conversation engine's, as between two starts of one
+  engine (with the lane off, `MAYA_GLM_CPU_LANE=0`, both engines answered six such prompts alike, at about half the
+  decode speed); and a prompt being read stops the other conversations until it is read (10 s for 4045 tokens, 19 s
+  for 11,593 on the x8 card) - `MAYA_GLM_PREFILL_INTERLEAVE` does not shorten that on this port as it is.
+- The targets of the work are not reached on this PC: a prompt at 23 to 137 % of 400 tokens/s on one B60 (with the
+  attention on the matrix units, `MAYA_SYCL_ATTN_XMX=1`, and the staging ring of this tree: on the x8 card 59 % of 2K
+  tokens and 137 % of 8K, on the x4 card 23 % and 80 %; with the copy lane, maya's BF16 route and the recurrence too: 57 %
+  and 140 %, 23 % and 82 %), a
+  decode at 45 % of 20 tokens/s on one B60 and at a third of 45 on two, three quarters of 45 with an MI50 beside each
+  ("Measured against the targets" above). On the x4 card the prompt is its bytes over the link: measured apart, the
+  copy lane carries 2.18 GB/s there (6.98 on the x8 card), and a warm 8K prompt copies about 9,470 experts, so the
+  link is busy nine tenths of that card's prompt and its 327 tokens/s is within about a tenth of what the link
+  allows.
+- With the prompt read in batches a first token that this model holds weakly can come out otherwise than the
+  reference's: on one B60 in six of ten starts, on two B60s in three of six, with the MI50 helpers in every start so far. A prompt
+  read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"
+  above).
+- Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
+  tensor-core paths other than the prompt's attention (`sycl/README.md`, "Ported so far").
+
+## The earlier route: Maya's GGUFs on llama.cpp's SYCL backend
+
+Maya's own Intel backends - `--backend intel` (a preview: Inkling 2 Mini, and GLM-5.3-Flash Maya-XS as an
+experiment) and `--backend sycl`, this page (GLM-5.3-Flash and DeepSeek-V4.1-Flash on an Arc Pro B60) - do not
+cover every model: Maya's DeepSeek GGUFs run on another Intel Arc card outside Maya, through llama.cpp's SYCL
+backend ([#37](https://github.com/mw00/project-maya/issues/37)). What follows is what
+@Jumbomuffin777 reported in [#401](https://github.com/mw00/project-maya/issues/401), on other Arc cards (an Arc Pro
+B70, a B65 and a B60); we have not tested it. The setup, the dashboard, DSpark drafting and the other Maya features do
+not run on this path.
+
+The Maya-XS DeepSeek-V4.1 GGUFs run there after a small patch to a pull request's model loader
+([ggml-org/llama.cpp#30817](https://github.com/ggml-org/llama.cpp/pull/30817), closed unmerged on October 27, 2026):
 
 - Maya's GGUFs store the Engram metadata as `deepseek41.engram.*` with u32 offsets and primes, one Engram table per
   layer (`blk.1/14.engram_embd`, with local offsets) and no `hash_layer_count`.
@@ -24,8 +564,6 @@ The reporter's branch with the patch and a longer write-up (build steps, flags, 
 [Jumbomuffin777:docs/intel-arc-llamacpp-sycl](https://github.com/mw00/project-maya/compare/main...Jumbomuffin777:project-maya:docs/intel-arc-llamacpp-sycl).
 We have not reviewed or built it; read the patch before you run it.
 
-## What was measured
-
 Their PC: Intel Arc Pro B70 32 GB + B65 32 GB + B60 24 GB, Ryzen 9 9950X, 64 GB DDR5, Linux. Model: Maya-XS IQ1_S,
 64K context.
 
@@ -36,20 +574,12 @@ Their PC: Intel Arc Pro B70 32 GB + B65 32 GB + B60 24 GB, Ryzen 9 9950X, 64 GB 
 
 Tool calls, streaming and an 11K-token recall check passed.
 
-## GLM-5.3-Flash Maya-S v2
+The Maya-S v2 IQ2_XXS GLM GGUFs (architecture `glm5-next`) load on stock llama.cpp
+[v0.8.0](https://github.com/ggml-org/llama.cpp/releases/tag/v0.8.0) with the SYCL backend and no patch. On the same PC,
+with the routed experts of six layers (about 11.4 GiB) in host RAM and the rest on the three cards, a 2,377-token prompt
+with 128 generated tokens read at 68.3 tok/s and generated at 13.6 tok/s. Other GLM quants were not measured.
 
-Reported later in [#401](https://github.com/mw00/project-maya/issues/401): the Maya-S v2 IQ2_XXS GLM GGUFs
-(architecture `glm5-next`) load on stock llama.cpp [v0.8.0](https://github.com/ggml-org/llama.cpp/releases/tag/v0.8.0)
-with the SYCL backend and no patch. On the same PC, with the routed experts of six layers (about 11.4 GiB) in host RAM
-and the rest on the three cards, a 2,377-token prompt with 128 generated tokens read at 68.3 tok/s and generated at
-13.6 tok/s. Other GLM quants were not measured. The command is in the reporter's write-up linked above.
-
-## Limits
-
-- Text only.
-- No DSpark drafting and no Engram streaming: the model is placed by llama.cpp's own rules.
-- DeepSeek depends on a llama.cpp pull request that was closed unmerged, plus the loader patch above.
-- The numbers are one person's, on three Arc cards, with the two quants above.
-
-The patch, the measurements and the write-up were prepared by the reporter with an AI coding agent on their own hardware;
-they reviewed them. Questions about this setup belong in [#401](https://github.com/mw00/project-maya/issues/401).
+This path is text only, without DSpark drafting or Engram streaming. The numbers are one person's, on three Arc cards,
+with the two quants above. The patch, the measurements and the write-up were prepared by the reporter with an AI coding
+agent on their own hardware; they reviewed them. Questions about that setup belong in
+[#401](https://github.com/mw00/project-maya/issues/401).

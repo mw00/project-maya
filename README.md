@@ -396,6 +396,7 @@ The setup shows every download before it starts it, builds everything once (20-4
   v1.1.90 entry in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
   Other models on Intel: not yet; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend:
   [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
+- **Intel Arc Pro B60 (experimental, Linux):** `./setup.sh --backend sycl` - see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017, on one card or with the layers split over two, with AMD cards as expert helpers beside them; measured on one PC.
 - **Updating:** the page's **Settings › About and updates**, or `git pull` then `./setup.sh`. The model isn't downloaded again.
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache): `./maya.sh --import-model FOLDER`
   finds Maya's files in FOLDER by size and checksum, whatever they are called, and moves them into place (`--copy` when

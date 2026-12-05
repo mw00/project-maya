@@ -1164,8 +1164,8 @@ def select_build_backend(backend: str) -> None:
     built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
     takes - no other engine of Maya is built there."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE
-    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
-        backend, "build")
+    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu",
+                    "sycl": "build-sycl-aot"}.get(backend, "build")
     QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
@@ -1202,6 +1202,37 @@ def hip_reserve_mib(gpus) -> int:
 # SETUP wrote by itself on an AMD GPU - the engines then keep the default rule (nothing extra kept unless that reserve
 # would be used up) - or "0": set by the user (--vram-reserve-mib), the measured extra is kept on top
 VRAM_RESERVE_SETUP = "MAYA_VRAM_RESERVE_SETUP_MB"
+
+
+def sycl_reserve_mib() -> int:
+    """The VRAM (MiB) an engine on an Intel GPU leaves free on each: on the xe driver a card does not refuse an
+    allocation past its memory - it pushes pages out instead - and one filled to its last GiB can wedge.  2048: the
+    first request takes about 330 MiB past the memory plan, and a program that comes to the card beside the engine
+    costs 150 to 300 MiB before it has anything of its own (measured on the Arc Pro B60 on 2026-11-29: a reader saw
+    0.94 GiB free with the 1536 the setup wrote before)."""
+    return 2048
+
+
+def sycl_ram_headroom_gb(cards: int = 1) -> int:
+    """The system RAM (GB) an engine on an Intel GPU leaves free when it sizes its expert tier.  The engine's own default
+    is 6, and a Linux desktop wants more (the tier is pinned and cannot be swapped; settings' row says the same for a
+    128 GB desktop).  Measured on the Arc Pro B60's PC (62 GB, KDE, 2026-12-01): started on a quiet machine, the GLM
+    engine pinned a 50.2 GB tier and the host thrashed - 3,918 major faults a second, 612 MB of the engine's own pages
+    on swap, and an 8,662-token prompt read in 183 s where 120 to 155 s were usual with a headroom of 10 or 16 GB.
+    16, as the HIP setup writes for the same reason; with one card 8.  Measured on the same PC on 2026-12-02, three
+    interleaved pairs on one B60: the tier holds every expert the card lacks (47.9 GB against 39.7), a decode token
+    reads from disk a thirtieth as often, and the card decodes at 8.2 to 8.5 tokens/s against 5.5 to 6.0 with the
+    prompts the same; 6.1 to 7.8 GB of RAM was still available to the system with the engine up, usually 7 to 7.8, and
+    nothing was swapped.  With two or more cards 16 stays: both read nothing from disk at 16, and their tiers are what
+    an MI50 helper maps."""
+    return 16 if cards > 1 else 8
+
+
+def sycl_env(cards: int = 1) -> dict[str, str]:
+    """The engine settings the SYCL setup writes by itself: its reserve (the setup's own, #1156) and the RAM tier's
+    headroom."""
+    return {"MAYA_GLM_RESERVE_MB": str(sycl_reserve_mib()), VRAM_RESERVE_SETUP: str(sycl_reserve_mib()),
+            "MAYA_GLM_RAM_HEADROOM_GB": str(sycl_ram_headroom_gb(cards))}
 
 
 def mark_reserve(env: dict, mib: int | None, hip: bool = True) -> None:
@@ -2123,6 +2154,230 @@ def check_metal_pc(a) -> dict:
     return {"backend": "metal", "gpus": [gpu]}
 
 
+# ------------------------------------------------------------------------------------------------ the SYCL backend
+# sycl/ is the port of the engine's CUDA code to Intel's SYCL (from Strata's backend, sycl/README.md).  It runs
+# GLM-5.3-Flash on Linux on an Intel Arc Pro B60, with the device code compiled ahead of time for that card
+# (SYCL_AOT); text only.
+SYCL_AOT = "bmg-g21"
+# Intel discrete GPUs by PCI device id -> (name, VRAM GB; the B60's is what the SYCL runtime reports for it, its
+# nominal 24 GB less what the card keeps).  lspci's database lags new cards (an Arc Pro B70 reads "Intel Corporation
+# Device [8086:e223]"), so the sysfs id is the reliable signal and the name table is ours.
+INTEL_ARC = {"e211": ("Arc Pro B60", 23.9), "e221": ("Arc Pro B60", 23.9), "e223": ("Arc Pro B70", 31.9),
+             "e222": ("Arc Pro B65", 23.9), "e212": ("Arc B50", 15.9), "e20b": ("Arc B580", 11.9),
+             "e20c": ("Arc B570", 9.9),
+             "56a0": ("Arc A770", 15.9), "56a1": ("Arc A750", 7.9), "56a2": ("Arc A580", 7.9),
+             "56a5": ("Arc A380", 5.9), "56a6": ("Arc A310", 3.9), "5690": ("Arc A770M", 15.9)}
+# the cards the SYCL port's device code is compiled for and has been measured on
+SYCL_DEVICE_IDS = frozenset({"e211", "e221"})
+DRM_CARDS = Path("/sys/class/drm")                      # a card is card<N>/device/{vendor,device,driver}
+ONEAPI_DEFAULT = Path("/opt/intel/oneapi")
+
+
+def intel_gpus() -> list:
+    """Intel GPUs from sysfs: vendor 0x8086 under the xe or i915 driver, named by PCI device id, numbered as sysfs lists
+    the cards, each with the PCI address that joins it to the device the SYCL runtime lists."""
+    found = []
+    # (connectors, card0-DP-1, share the card's device)
+    cards = [c for c in DRM_CARDS.glob("card[0-9]*") if "-" not in c.name]
+    for card in sorted(cards, key=lambda c: int(c.name[4:])):
+        dev = card / "device"
+        try:
+            vendor = (dev / "vendor").read_text().strip().lower()
+            devid = (dev / "device").read_text().strip().lower().replace("0x", "")
+            driver = os.path.basename(os.path.realpath(dev / "driver")) if (dev / "driver").exists() else ""
+            pci = os.path.basename(os.path.realpath(dev))
+        except OSError:
+            continue
+        # (i915 without a known Arc id is an integrated GPU; on xe an id Maya does not know is listed, to be refused)
+        if vendor != "0x8086" or driver not in ("xe", "i915") or (devid not in INTEL_ARC and driver != "xe"):
+            continue
+        name, vram = INTEL_ARC.get(devid, (f"GPU {devid}", 0.0))
+        found.append({"index": int(card.name[4:]), "sysfs": int(card.name[4:]), "pci": pci, "name": f"Intel {name}",
+                      "vram_gb": vram, "arch": driver, "devid": devid})
+    return found
+
+
+def intel_pci_of_uuid(uuid: str) -> tuple[str, str]:
+    """A card's PCI address ("0000:03:00.0") and device id ("e211") from an Intel GPU's device identifier, as Intel's
+    compute runtime writes it over Level Zero and OpenCL: the vendor and the device id, two bytes each little-endian,
+    then six zeros, the bus, the device, the function, and five zeros.  ("", "") when it is not of that shape."""
+    p = uuid.lower().split("-")
+    if [len(x) for x in p] != [8, 4, 4, 4, 12] or any(c not in "0123456789abcdef" for x in p for c in x):
+        return "", ""
+    if p[0][2:4] + p[0][0:2] != "8086" or p[1] != "0000" or p[2] != "0000" or p[4][2:] != "0" * 10:
+        return "", ""
+    return f"0000:{p[3][:2]}:{p[3][2:]}.{int(p[4][:2], 16)}", p[0][6:8] + p[0][4:6]
+
+
+def sycl_level_zero_gpus() -> list:
+    """The GPUs the SYCL runtime lists over Level Zero, numbered as the runtime numbers them (ONEAPI_DEVICE_SELECTOR's
+    level_zero:N): [(number, PCI address, device id)], the last two from each device's identifier.  [] without oneAPI,
+    or when the listing does not answer in the shape read here."""
+    root = oneapi_root()
+    if root is None:
+        return []
+    out = in_oneapi(root, "sycl-ls", "--verbose").stdout
+    numbers = [int(n) for n in re.findall(r"(?m)^\[level_zero:gpu\]\[level_zero:(\d+)\]", out)]
+    platforms = [b for b in re.split(r"(?m)^Platform \[#\d+\]:", out)[1:] if "Level-Zero" in b.split("Devices", 1)[0]]
+    devices = re.split(r"(?m)^\s+Device \[#\d+\]:", platforms[0])[1:] if len(platforms) == 1 else []
+    found = []
+    for number, d in zip(numbers, devices):
+        uuid = re.search(r"(?m)^\s+UUID\s*:\s*(\S+)", d)
+        if uuid and re.search(r"(?m)^\s+Type\s*:\s*gpu\s*$", d):
+            pci, devid = intel_pci_of_uuid(uuid.group(1))
+            if pci:
+                found.append((number, pci, devid))
+    return found if len(found) == len(numbers) else []
+
+
+def sycl_runtime_cards() -> list:
+    """Intel cards for a speed test's header: as the SYCL runtime numbers them (a config's numbers are those), named
+    from sysfs, each with the kernel's version and its xe driver's where the module has one - sycl-ls names a driver
+    version maya does not read."""
+    by_pci = {g["pci"]: g for g in intel_gpus()}
+    xe = Path("/sys/module/xe/version")
+    driver_text = " ".join(x for x in ("Linux " + os.uname().release, "xe " + xe.read_text().strip() if xe.exists() else "")
+                            if x)
+    return [dict(by_pci[pci], index=n, driver=driver_text) for n, pci, _ in sycl_level_zero_gpus() if pci in by_pci]
+
+
+def oneapi_root() -> Path | None:
+    """Where oneAPI is installed, as the SYCL backend needs it: MAYA_ONEAPI_ROOT, ONEAPI_ROOT, else /opt/intel/oneapi -
+    with its setvars.sh and its DPC++ compiler (icpx).  None when there is none."""
+    for base in (os.environ.get("MAYA_ONEAPI_ROOT"), os.environ.get("ONEAPI_ROOT"), ONEAPI_DEFAULT):
+        if base and (Path(base) / "setvars.sh").is_file() and \
+                (Path(base) / "compiler" / "latest" / "bin" / "icpx").is_file():
+            return Path(base)
+    return None
+
+
+def oneapi_child_env() -> dict[str, str]:
+    """This process's environment for a child that is to source oneAPI's setvars.sh: without SETVARS_COMPLETED, with
+    which that script answers "already been run. Skipping re-execution." and exits 3 (a shell profile that sources it
+    sets it)."""
+    return {k: v for k, v in os.environ.items() if k != "SETVARS_COMPLETED"}
+
+
+def in_oneapi(root: Path, *cmd: str) -> subprocess.CompletedProcess:
+    """A command run after oneAPI's setvars.sh, which puts its SYCL runtime on the library path: the way the backend's
+    tools and its engine run."""
+    line = " ".join(shlex.quote(c) for c in cmd)
+    return subprocess.run(["bash", "-c", f'source "{root}/setvars.sh" >/dev/null 2>&1 && exec {line}'],
+                          capture_output=True, text=True, check=False, env=oneapi_child_env())
+
+
+def check_sycl_pc(a, family: str) -> dict:
+    """The SYCL backend's PC check: Linux, an Intel Arc Pro B60 on the xe driver (the card its device code is compiled
+    for), oneAPI with the SYCL runtime seeing the card over Level Zero, CMake, RAM and free disk.  One GPU, numbered as
+    the runtime lists the cards over Level Zero (each shown with its PCI address: sysfs numbers them in another
+    order); text only."""
+    if not sys.platform.startswith("linux"):
+        fail("Maya's SYCL backend runs on Linux (built and measured there, on Intel's xe driver)",
+             "other PCs: --backend cuda (NVIDIA), --backend hip (AMD) or --backend metal (Apple Silicon)")
+    if family not in ("glm", "deepseek"):
+        fail("Maya's SYCL backend runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only so far",
+             "this model: --backend cuda (NVIDIA) or --backend hip (AMD)")
+    found = intel_gpus()
+    if not found:
+        fail("no Intel GPU found (none under the xe driver in /sys/class/drm)",
+             "an Intel Arc Pro B60, or another vendor's card: --backend cuda (NVIDIA) / --backend hip (AMD)")
+    oneapi = oneapi_root()
+    listed = sycl_level_zero_gpus()
+    for g in found:
+        g["l0"] = next((n for n, pci, devid in listed if (pci, devid) == (g["pci"], g["devid"])), None)
+    usable = []
+    say("  Intel GPUs:")
+    for g in sorted(found, key=lambda g: (g["devid"] not in SYCL_DEVICE_IDS or g["l0"] is None,
+                                          g["l0"] if g["l0"] is not None else g["sysfs"])):
+        if g["devid"] not in SYCL_DEVICE_IDS or g["l0"] is None:
+            why = ("cannot be used (Maya's SYCL port is compiled for the Arc Pro B60)" if g["devid"] not in SYCL_DEVICE_IDS
+                   else "cannot be used (oneAPI is not installed: its SYCL runtime runs Maya on the card)" if oneapi is None
+                   else "cannot be used (the SYCL runtime does not list it over Level Zero)")
+            say(f"    {g['name']} ({g['vram_gb']:.0f} GB) at {g['pci']}, sysfs card{g['sysfs']} - {why}")
+            continue
+        g["index"] = g["l0"]                            # Maya's GPU number for this backend: the runtime's
+        usable.append(g)
+        say(f"    {gpu_label(g)} at {g['pci']} - can be used")
+    byid = {g["index"]: g for g in usable}
+    # --gpu / --gpus: the cards the model runs on, one or a layer split, as on CUDA and HIP, in the order given.  (A
+    # split's hop between the parts goes through a host wait in the port: sycl/README.md, pass 28.)
+    want = None
+    if a.gpus or a.gpu is not None:
+        try:
+            want = [int(x) for x in str(a.gpus).split(",") if x.strip()] if a.gpus else [a.gpu]
+        except ValueError:
+            fail(f"--gpus takes GPU numbers as --check numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
+        if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
+            fail(f"Maya runs on one Intel GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
+                 "--gpus 0,1,2,3 (each number once)")
+        for i in want:
+            if i not in byid:
+                fail(f"GPU {i} cannot be used", "use one of: " + ", ".join(str(n) for n in sorted(byid)))
+    problems = []                                      # (what is wrong, how to fix it): all of them at once
+    if oneapi is None:
+        problems.append(("oneAPI is not installed (its DPC++ compiler builds the SYCL port, its SYCL runtime runs it)",
+                         "install the oneAPI Base Toolkit (https://www.intel.com/content/www/us/en/developer/tools/"
+                         "oneapi/base-toolkit-download.html), or name where it is with MAYA_ONEAPI_ROOT=<folder>"))
+    else:
+        icpx = (in_oneapi(oneapi, "icpx", "--version").stdout.splitlines() or [""])[0]
+        if not icpx:
+            problems.append((f"oneAPI's compiler at {oneapi} does not answer (icpx --version)",
+                             "install the oneAPI Base Toolkit again, or name a whole install with MAYA_ONEAPI_ROOT=<folder>"))
+        else:
+            ok(f"{icpx} ({oneapi})")
+        # the cards the SYCL runtime lists over Level Zero (the backend the engine runs on), each by its address
+        if not listed:
+            problems.append(("the SYCL runtime lists no GPU over Level Zero",
+                             "Intel's compute runtime and Level Zero loader are missing, or too old for the card: install "
+                             "intel-opencl-icd, libze1 and libze-intel-gpu1 (Intel's package repository), or reboot after "
+                             "installing them"))
+        else:
+            ok("the SYCL runtime sees " + ", ".join(f"GPU {n} at {pci}" for n, pci, _ in sorted(listed)) +
+               " over Level Zero")
+    sc = pick_cmake() or shutil.which("cmake")
+    scv = tool_version(sc) if sc else (0, 0)
+    if scv >= (3, 24):
+        ok(f"CMake {scv[0]}.{scv[1]}")
+    else:
+        ok((f"CMake {scv[0]}.{scv[1]} is older than 3.24" if sc else "no CMake on PATH") +
+           ": a current one goes into .venv in step 3 (pip)")
+    ok(f"Python {sys.version.split()[0]} ({sys.prefix})")
+    total, avail = mem_gb()
+    vram = usable[0]["vram_gb"] if usable else 0
+    ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now; with {vram:.0f} GB of VRAM the engine fills the card with "
+       "the most-used experts and serves the rest from RAM and the SSD")
+    cpu, avx2, avx512 = S.cpu_info()
+    ok(f"CPU: {cpu} ({'AVX-512' if avx512 else 'AVX2' if avx2 else 'no AVX2'}, {os.cpu_count()} threads)")
+    free = shutil.disk_usage(ROOT).free / 1e9
+    if free < 5:
+        problems.append((f"only {free:.0f} GB free disk in {ROOT}: the engine's build needs a few GB", "free some space"))
+    else:
+        ok(f"free disk: {free:.0f} GB here")
+    if problems:
+        say()
+        for what, how in problems:
+            say(f"  [X] {what}")
+            say(f"      {how}")
+        fail("something Maya needs for its SYCL backend is missing (above)",
+             f"install it and run {ME} again - the script installs nothing system-wide")
+    if not usable:
+        fail("none of the Intel GPUs can run Maya's SYCL backend (above)",
+             "an Intel Arc Pro B60, or --backend cuda / --backend hip for another vendor's card")
+    chosen = [byid[i] for i in want] if want else usable[:1]
+    if want is None and len(usable) > 1:
+        two = ",".join(str(g["index"]) for g in usable[:2])
+        say(f"    (Maya's SYCL backend runs on one Intel GPU by default: GPU {usable[0]['index']}, the first; --gpu N "
+            f"picks another, --gpus {two} splits the model's layers across the cards)")
+    cards = " + ".join(f"{gpu_label(g)} at {g['pci']}" for g in chosen)
+    ok(f"using {cards}" + (f" - a layer split over {len(chosen)} cards" if len(chosen) > 1 else "") +
+       " - experimental SYCL: GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017, text only; several conversations at once "
+       "with --parallel")
+    if family == "glm" and (getattr(a, "parallel", None) or 1) > 1:   # (DeepSeek's setup says it when it writes its config)
+        ok(f"answers at once: {a.parallel} (--parallel: the engine decodes several conversations together)")
+    select_build_backend("sycl")
+    return {"backend": "sycl", "gpus": chosen, "archs": [], "oneapi": str(oneapi)}
+
+
 def nvcc_range(archs) -> tuple:
     """The CUDA toolkit versions that can build for these GPUs: (lowest, first too new or None)."""
     lo = (12, 8) if max(archs) >= 100 else (12, 0)  # Blackwell needs 12.8
@@ -2351,6 +2606,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         warn(f"{HY4} on an AMD GPU under Windows is experimental: Maya's team has not tested it there (it runs on "
              "Linux) - if it does not start or its answers look wrong, docs/AMD_MAYA.md says how to report it and "
              "what to use instead")
+    if a.backend == "sycl":
+        return check_sycl_pc(a, family)
     if a.backend == "intel":
         if intel_glm_asked(a, family):                 # (GLM-5.3-Flash Maya-XS: experimental there)
             return check_intel_pc(a, glm=True)
@@ -3357,8 +3614,8 @@ def g53_cache_plan(a, pc: dict, choice: tuple) -> dict:
     have them (write_config): --parallel given now, else the one its config before has (keep_args keeps it - the Models
     page sets it there), else 1; the cache's formats an --env given now asks for (MAYA_GLM_KV_INT8=0: an FP16 latent,
     MAYA_GLM_IDX_FP16=1: FP16 index keys); the reserve: --vram-reserve-mib given now or kept (it wins over the
-    environment in the engine), else an --env MAYA_GLM_RESERVE_MB, else the HIP setup's (hip_reserve_mib), else
-    CUDA's default; the dense weights: the quant's (g53_figures)."""
+    environment in the engine), else an --env MAYA_GLM_RESERVE_MB, else the HIP setup's (hip_reserve_mib) or the
+    SYCL setup's (sycl_reserve_mib), else CUDA's default; the dense weights: the quant's (g53_figures)."""
     quant = choice[1] if choice[0] == "download" else quant_of(Path(choice[1]))
     old = read_json(glm_config_path(pc, quant)).get("args") or []
     env = parse_env(getattr(a, "env", None) or [])
@@ -3373,7 +3630,8 @@ def g53_cache_plan(a, pc: dict, choice: tuple) -> dict:
     if reserve is None:
         reserve = num(N.lookup(env, "MAYA_GLM_RESERVE_MB"))
     if reserve is None:
-        reserve = hip_reserve_mib(pc.get("gpus") or []) if pc.get("backend") == "hip" else G53.RESERVE_MIB
+        reserve = (hip_reserve_mib(pc.get("gpus") or []) if pc.get("backend") == "hip"
+                   else sycl_reserve_mib() if pc.get("backend") == "sycl" else G53.RESERVE_MIB)
     return {"parallel": max(1, num(getattr(a, "parallel", None) or flag_value(old, "--parallel")) or 1),
             "kv_bytes": G53.kv_bytes_of(G53.GEOMETRY, str(N.lookup(env, "MAYA_GLM_KV_INT8", "1")).strip() != "0",
                                         str(N.lookup(env, "MAYA_GLM_IDX_FP16", "")).strip() == "1"),
@@ -3889,6 +4147,69 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
+# the cards the SYCL port's device code is compiled ahead of time for (sycl/CMakeLists.txt, MAYA_SYCL_AOT)
+SYCL_PORT_AOT = {"e211": "bmg-g21", "e221": "bmg-g21"}
+# what the SYCL engine is built from: maya's sources, and the port's own tree (its twins, headers and project)
+SYCL_SOURCES = S.ENGINE_SOURCES + ("sycl/src", "sycl/include", "sycl/CMakeLists.txt")
+
+
+def oneapi_env(root: Path) -> dict:
+    """The environment after oneAPI's setvars.sh: its compiler on the path and its runtime on the library path, the way
+    the port's engine is compiled."""
+    out = subprocess.run(["bash", "-c", f'source "{root}/setvars.sh" >/dev/null 2>&1 && env -0'],
+                         capture_output=True, check=False, env=oneapi_child_env()).stdout.decode(errors="replace")
+    return dict(item.split("=", 1) for item in out.split("\0") if "=" in item)
+
+
+def oneapi_lib_dirs(root: Path) -> list:
+    """oneAPI's library folders the SYCL engine needs at run time: the SYCL runtime's and oneMKL's (the port's matrix
+    products go through it) - first on the library search path (serve/server.py, child_env)."""
+    return [str(root / part / "latest" / "lib") for part in ("compiler", "mkl")
+            if (root / part / "latest" / "lib").is_dir()]
+
+
+def compile_engine_sycl(pc: dict, llama: Path, src: str, soft=False, target: str = "maya", also=()) -> dict | None:
+    """The SYCL build of `target` - and of the targets in `also` (--rebuild: every engine the PC uses) - in
+    build-sycl-aot/: sycl/, the port of the engine's CUDA code (sycl/README.md), compiled ahead of time for the Intel
+    GPUs of this setup with oneAPI's DPC++ compiler.  The exact commands are printed as they run.  soft: an update's
+    rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before is not started
+    (#805)."""
+    cmake = pick_cmake()
+    if not cmake:
+        fail("CMake 3.24 or newer is needed")
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    if not ninja:
+        fail("Ninja is needed to compile the SYCL engine", f"run {ME} --setup again (pip puts it into .venv)")
+    oneapi = Path(pc["oneapi"])
+    devices = sorted(set(pc.get("aot") or [SYCL_PORT_AOT[g["devid"]] for g in pc["gpus"]]))
+    conf = [cmake, "-S", str(ROOT / "sycl"), "-B", str(BUILD), "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+            "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icpx",
+            f"-DMAYA_SYCL_AOT={';'.join(devices)}", "-DMAYA_SYCL_ENGINE=ON", f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+    jobs = max(1, (os.cpu_count() or 4) // 2)
+    targets = [target] + [t for t in also if t != target]
+    say("  Compiling Maya" + (" (" + ", ".join(targets) + ")" if len(targets) > 1 else "") + " for " +
+         (", ".join(gpu_label(g) + (f" at {g['pci']}" if g.get("pci") else "") for g in pc["gpus"] if g.get("name"))
+          or ", ".join(devices)) + " with oneAPI's DPC++ compiler ...")
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)], oneapi_env(oneapi), ""):
+        if soft:
+            # (not the engine compiled before: it is from the older source, and this version's server and config
+            # start it with settings it may not know or silently ignore - #805's start failed that way)
+            fail("Maya's SYCL engine changed with this update, and compiling it failed: the engine from before does "
+                 "not match this version, so it is not started",
+                 "the compiler's reason is above - fix it, then start Maya again (it compiles again)")
+        fail("the SYCL engine build failed", "see the compiler output above")
+    old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
+    same = old.get("backend") == "sycl" and old.get("src") == src and old.get("oneapi") == str(oneapi)
+    meta = {"backend": "sycl", "src": src, "oneapi": str(oneapi), "aot": devices, "archs": [],
+            "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
+            "lib_dirs": oneapi_lib_dirs(oneapi), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(("engines compiled: " if len(targets) > 1 else "engine compiled: ") +
+       ", ".join(str(exe_for_target(t)) for t in targets))
+    return meta
+
+
 def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4moe") -> dict:
     """maya-qwen4moe with no GPU backend, for a PC with no GPU its GPU build takes (check_pc's cpu backend): the CMake
     configure is MAYA_QWEN4MOE_ONLY=ON, which builds cmake/qwen4moe.cmake and no other target, in build-cpu/ - no
@@ -4019,7 +4340,7 @@ def nvcc_builds(nvcc, archs) -> bool:
 
 def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     step(4, "the engine")
-    src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
+    src = S.source_hash(SYCL_SOURCES if pc.get("backend") == "sycl" else S.ENGINE_SOURCES)   # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
     exe = exe_for_target(target)
     if pc.get("backend") == "metal":
@@ -4058,6 +4379,13 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_engine_hip(pc, llama, src, target=target, also=every[1:])
+    if pc.get("backend") == "sycl":
+        # (compiled for this setup's Intel cards: the port's device code is made ahead of time for one card type)
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "sycl" and meta.get("src") == src
+                and meta.get("oneapi") == pc["oneapi"] and target in (meta.get("targets") or ["maya"])):
+            ok(f"SYCL engine already compiled: {exe}")
+            return meta
+        return compile_engine_sycl(pc, llama, src, target=target, also=every[1:])
     archs = archs_in_use(pc["archs"])                  # (the other installed models' cards too)
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(archs) <= set(meta.get("archs", []))
             and target in (meta.get("targets") or ["maya"])
@@ -4175,7 +4503,7 @@ def refresh_engine(cfg: dict) -> None:
     if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve(), HY4_EXE.resolve(),
                                IK2_EXE.resolve(), LING_EXE.resolve(), QWEN4_EXE.resolve()):
         return
-    src = S.source_hash(S.ENGINE_SOURCES)
+    src = S.source_hash(SYCL_SOURCES if cfg.get("backend") == "sycl" else S.ENGINE_SOURCES)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
         return
     if cfg.get("backend") == "hip":
@@ -4192,6 +4520,18 @@ def refresh_engine(cfg: dict) -> None:
         if WIN and meta.get("lib_dirs"):
             pc["rocm_bin"] = meta["lib_dirs"][0]
         compile_engine_hip(pc, llama, src, soft=True, target=target)
+        return
+    if cfg.get("backend") == "sycl":
+        root = Path(meta.get("oneapi") or "/opt/intel/oneapi")
+        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+        if not (root / "setvars.sh").is_file() or not (llama / "ggml/CMakeLists.txt").exists():
+            # (the engine from before would run under this version's server and config: not started - #805)
+            fail(f"Maya's SYCL engine changed with this update, but oneAPI ({root}) or llama.cpp's source ({llama}) "
+                 "it was compiled with is gone: the engine from before does not match this version, so it is not "
+                 "started",
+                 f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+        compile_engine_sycl({"oneapi": str(root), "aot": meta.get("aot"),
+                             "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}, llama, src, soft=True, target=target)
         return
     if cfg.get("backend") == "intel":
         one = S.find_oneapi()
@@ -5460,6 +5800,9 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
     first start how much that is on this GPU (serve/server.py, vision_footprint).  On a Mac (Metal: one memory, no
     lending) it stays resident beside the model."""
     step(7, "images (the vision encoder)")
+    if pc.get("backend") == "sycl":
+        ok("the SYCL port has no vision encoder yet: the model reads text only")
+        return None
     # a GGUF of your own reads pictures with the same files: the vision tower and the tokenizer are the same in
     # every GLM-5.3-Flash quant
     spec = MODELS.get(quant) or MODELS[next(iter(MODELS))]
@@ -5616,7 +5959,7 @@ def g53_defaults(choice: tuple | None, quant: str) -> tuple:
 
 def glm_config_path(pc: dict, quant: str) -> Path:
     """The config write_config writes for `quant` on this PC's backend (and keeps settings from, when it is there)."""
-    return ROOT / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal', 'intel': '-intel'}.get(pc.get('backend'), ''))}.json"
+    return ROOT / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal', 'sycl': '-sycl', 'intel': '-intel'}.get(pc.get('backend'), ''))}.json"
 
 
 # the environment settings the GLM setup itself writes (or leaves out) by the PC and GPUs chosen - a setup again works
@@ -5739,6 +6082,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             # the OS's path-list separator: a ':' would also split a Windows drive letter (C:\...)
             hip_env["MAYA_HIPBLASLT_TUNING"] = os.pathsep.join(tables)
         env = {**hip_env, **env}
+    if pc.get("backend") == "sycl":                      # the server names the card to the SYCL runtime (its "gpu")
+        cfg["backend"] = "sycl"
+        env = {**sycl_env(len(pc["gpus"])), **env}         # (the reserve is the setup's own: #1156)
     if pc.get("backend") == "intel":                   # (GLM-5.3-Flash on an Arc card: intel_glm_config)
         env = intel_glm_config(cfg, env)
     cfg_path = glm_config_path(pc, quant)
@@ -6093,7 +6439,7 @@ def saved_calibration(cfg: dict, any_context=False) -> dict | None:
     any_context: else the ones tuned at the nearest other context, with that context in "context" - the CPU lane's
     split depends on the PC far more than on the context, and a setup for another context used to drop them (#57: the
     engine's own settings, half the speed on a two-socket DDR3 PC)."""
-    if cfg.get("backend") in ("hip", "metal"):
+    if cfg.get("backend") in ("hip", "metal", "sycl"):
         return None
     store, key = load_calibrations(), hardware_key(cfg)
     now = None
@@ -7204,22 +7550,28 @@ def set_glm_mixed_gpus(cfg: dict, value: str | None) -> None:
     """--mixed-gpus on|off into a GLM config ("mixed_gpus": true / false; serve/glm_link.py reads it at each start)."""
     if value is None:
         return
+    on_sycl = cfg.get("backend") == "sycl"
+    leads, alone = (("the Intel card(s) lead", "the Intel card(s) alone") if on_sycl
+                    else ("the NVIDIA card leads", "the AMD GPU alone"))
     if value == "off":
         cfg["mixed_gpus"] = False
-        ok("both GPUs: off (--mixed-gpus off: the model runs on the AMD GPU alone; --mixed-gpus on turns it on again)")
+        ok(f"both GPUs: off (--mixed-gpus off: the model runs on {alone}; --mixed-gpus on turns it on again)")
         return
     why = GL.why_not(cfg)
     cfg["mixed_gpus"] = True
-    ok("both GPUs: on (--mixed-gpus on: the NVIDIA card leads, the AMD GPU computes the other experts; answers can be "
-       "worded slightly differently from the AMD GPU alone; --mixed-gpus off turns it off)")
+    ok(f"both GPUs: on (--mixed-gpus on: {leads}, the AMD GPU computes the other experts; answers can be "
+       f"worded slightly differently from {alone}; --mixed-gpus off turns it off)")
     if why:
-        warn(f"both GPUs: not possible on this PC yet ({why}) - until then the model runs on the AMD GPU alone")
+        warn(f"both GPUs: not possible on this PC yet ({why}) - until then the model runs on {alone}")
 
 
 def needs_link_calibration(cfg: dict) -> bool:
     """A GLM or DeepSeek config on an AMD GPU with an NVIDIA card and the builds beside it, never measured both ways
     and with no "mixed_gpus" of the user's: its next attended start measures (link_calibration).  Not GLM-5.3 (744B)
-    while G53_BOTH_AUTO is off: it starts on the AMD GPU alone, --mixed-gpus on turns both on."""
+    while G53_BOTH_AUTO is off: it starts on the AMD GPU alone, --mixed-gpus on turns both on.  Not a SYCL lead: the link
+    mode is opt-in there (--mixed-gpus on), and this speed check is the NVIDIA lead's."""
+    if cfg.get("backend") == "sycl":
+        return False
     if not G53_BOTH_AUTO and mixed_family(cfg) == "glm" and G53.config_is_glm_dsa(cfg):
         return False
     return "mixed_gpus" not in cfg and "mixed_gpus_calibration" not in (cfg.get("installer") or {}) and \
@@ -8274,8 +8626,16 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
-            if backend == "intel" else S.gpus()
+        if backend == "hip":
+            found = S.amd_gpus()
+        elif backend == "sycl":
+            found = sycl_runtime_cards()
+        elif backend == "intel":
+            found = S.intel_gpus()
+        elif backend == "cpu":
+            found = []
+        else:
+            found = S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
@@ -8738,7 +9098,7 @@ def _set_up(a, prev: dict) -> Path | None:
     # answers (--yes and --no-start setups are not held up by it)
     tuned = None
     cfg = read_json(cfg_path)
-    offer = (cfg.get("backend") not in ("hip", "metal", "intel") and saved_calibration(cfg, any_context=True) is None
+    offer = (cfg.get("backend") not in ("hip", "metal", "sycl", "intel") and saved_calibration(cfg, any_context=True) is None
              and not a.yes and not a.no_start)
     if metal and a.calibrate:
         warn("--calibrate does not apply to Metal: there is no CPU lane to tune")
@@ -9658,12 +10018,13 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
 
 
 def ds4_config_path(pc: dict, quant: str) -> Path:
-    """The config write_config_ds4 writes for `quant` on this PC's backend: maya-ds4.json (maya-ds4-hip.json on AMD),
+    """The config write_config_ds4 writes for `quant` on this PC's backend: maya-ds4.json (maya-ds4-hip.json on AMD,
+    maya-ds4-sycl.json on Intel's SYCL backend),
     the name it always had - unless that config is another DeepSeek quant's, which stays as it is: then one of this
     quant's own (maya-deepseek-maya-s.json: maya-<its setup id>, as MiniMax's), so the quants are installed side by
     side (two used to share the one name, and the second's setup took the first off the Models page - its files then
     "files no model uses").  A quant that has a config of its own keeps it."""
-    suffix = "-hip" if pc.get("backend") == "hip" else ""
+    suffix = "-hip" if pc.get("backend") == "hip" else "-sycl" if pc.get("backend") == "sycl" else ""
     legacy = ROOT / f"maya-ds4{suffix}.json"
     own = ROOT / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
     if own.exists():
@@ -9682,8 +10043,10 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
+    sycl = pc.get("backend") == "sycl"   # the server names the card to the SYCL runtime by the config's "backend"
     cfg_path = ds4_config_path(pc, quant)
-    old = read_json(cfg_path if cfg_path.exists() else ROOT / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
+    old = read_json(cfg_path if cfg_path.exists() else
+                    ROOT / f"maya-ds4{'-hip' if hip else '-sycl' if sycl else ''}.json")
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
@@ -9722,16 +10085,23 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
         rmark = (mark_reserve, None, bool(hip))
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib)")
-    elif hip and "--reserve-mib" in args[:-1]:             # (kept from the config before)
-        rmark = (mark_kept_reserve, args[args.index("--reserve-mib") + 1], 1, hip_reserve_mib(pc["gpus"]))
+    elif (hip or sycl) and "--reserve-mib" in args[:-1]:     # (kept from the config before)
+        rmark = (mark_kept_reserve, args[args.index("--reserve-mib") + 1], 1,
+                 hip_reserve_mib(pc["gpus"]) if hip else sycl_reserve_mib())
     elif hip:
         mib = hip_reserve_mib(pc["gpus"])
         set_arg(args, "--reserve-mib", mib)
         rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB (the desktop and other programs on an AMD GPU allocate beside the "
            "engine; --vram-reserve-mib changes it)")
+    elif sycl:
+        mib = sycl_reserve_mib()   # (as the GLM setup's: on the xe driver a card filled to its last GiB can wedge)
+        set_arg(args, "--reserve-mib", mib)
+        rmark = (mark_reserve, mib, False)
+        ok(f"VRAM kept free on each GPU: {mib} MiB (on the xe driver a card does not refuse an allocation past its "
+           "memory - it pushes pages out instead - and one filled to its last GiB can wedge; --vram-reserve-mib changes it)")
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           **({"backend": "hip"} if hip else {}),
+           **({"backend": "hip"} if hip else {"backend": "sycl"} if sycl else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
@@ -14153,9 +14523,10 @@ def main() -> int:
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "sycl", "intel"],
                     help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: experimental, "
-                         "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
+                         "Apple Silicon Macs, text only; the default on a Mac; SYCL: experimental, an Intel Arc Pro "
+                         "B60 on Linux, GLM-5.3-Flash, text only; Intel: experimental, a discrete Arc "
                          "card, Inkling-2-Mini, Qwen4-35B-A3B (text only), and GLM-5.3-Flash Maya-XS as an experiment)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
@@ -14402,7 +14773,7 @@ def main() -> int:
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
     elif have:
-        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
+        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "sycl", "intel") else "cuda"
     else:
         # nothing set up yet (START-MAYA.bat / ./maya.sh without --backend): Metal on a Mac with Apple Silicon, HIP on
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
@@ -14531,6 +14902,11 @@ def main() -> int:
             pick = (f"--gpus {','.join(str(g['index']) for g in pc['gpus'])}" if len(pc["gpus"]) > 1
                     else f"--gpu {pc['gpus'][0]['index']}")
             say(f"HIP prerequisites found. Run {ME} --backend hip {pick} to set it up.")
+        elif a.backend == "sycl":
+            pick = (f"--gpus {','.join(str(g['index']) for g in pc['gpus'])}" if len(pc["gpus"]) > 1
+                    else f"--gpu {pc['gpus'][0]['index']}")
+            say(f"This PC can run Maya on Intel (SYCL: experimental, text only). Run {ME} --backend sycl {pick} "
+                "to set it up.")
         else:
             say(f"This PC can run Maya. Run {ME} without --check to set it up.")
         return 0

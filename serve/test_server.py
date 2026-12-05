@@ -1040,6 +1040,18 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
+    def test_intel(self):
+        """The SYCL backend: the config's cards reach the engine as the SYCL runtime's device selector, and as nothing
+        else."""
+        from serve.server import child_env
+        env = child_env({"gpu": 2, "backend": "sycl"})
+        self.assertEqual(env["ONEAPI_DEVICE_SELECTOR"], "level_zero:2")
+        self.assertEqual({k: v for k, v in env.items() if k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")},
+                         {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ})
+        # two cards: the backend named once (the runtime refuses it repeated: "Too many colons")
+        self.assertEqual(child_env({"gpu": [0, 2], "backend": "sycl"})["ONEAPI_DEVICE_SELECTOR"],
+                         "level_zero:0,2")
+
 
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -3108,6 +3120,89 @@ for line in sys.stdin:
             self.run_gen(2)
         self.assertLess(time.monotonic() - t0, 5.0)         # (a short wait for a DONE that does not come)
         self.assertEqual(self.run_gen(3), [66, 67])
+
+
+@unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")
+class HelperLinkLost(unittest.TestCase):
+    """MAYA_GLM_EXPERT_HELPER=link: the GLM engine's ERR line says its helper program ended.  The link stays closed for
+    that engine's life (nothing in the engine starts a replacement): the request fails with its line, the engine is
+    ended after it, and the next request starts it - and with it new helper programs - again.  Every request after the
+    first used to fail the same way, until the server itself was started again."""
+
+    ENGINE = r'''
+import sys
+print("READY 4096 stop", flush=True)
+for line in sys.stdin:
+    if not line.startswith("GEN"):
+        continue
+    if "seed=1" in line:      # the helper program was killed during this request
+        print("ERR GLM expert helper link: the helper program ended", flush=True)
+    else:
+        print("T 66", "T 67", "DONE 2 3 1.0 1.0 stop 0 0 0 0 0", sep="\n", flush=True)
+'''
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        exe = Path(self.tmp.name) / "engine"
+        exe.write_text(f"#!{sys.executable}\n" + self.ENGINE)
+        exe.chmod(0o755)
+        self.eng = StrataEngine(str(exe), [])
+        self.svc = Service(self.eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        if self.eng.alive():
+            self.eng.proc.kill()
+        self.eng.proc.wait()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def chat(self, seed=None):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
+        if seed is not None:
+            body["seed"] = seed
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode()
+
+    def test_the_engine_is_ended_and_started_again(self):
+        first = self.eng.proc.pid
+        code, text = self.chat(seed=1)
+        self.assertEqual(code, 400)
+        self.assertIn("GLM expert helper link: the helper program ended", text)
+        self.assertEqual(self.svc.metrics()["requests"][0]["finish"], "error")
+        self.assertFalse(self.eng.alive())             # (ended after the request, not a lead with a closed link)
+        self.assertEqual(self.svc.ended_for, "GLM expert helper link: the helper program ended")
+        code, text = self.chat()
+        self.assertEqual(code, 200, text)
+        self.assertNotEqual(self.eng.proc.pid, first)    # (a new engine: its link starts new helper programs)
+        self.assertTrue(self.eng.alive())
+        self.assertEqual(self.svc.ended_for, "")
+        code, text = self.chat()
+        self.assertEqual(code, 200, text)
+        self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 2)   # (the ids 66 and 67, answered)
+
+    def test_an_engine_without_a_process_is_left_as_it_is(self):
+        class LinkErrEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                raise ValueError("GLM expert helper link: the helper program is gone")
+
+        tok = ByteTokenizer()
+        svc = Service(LinkErrEngine(tok, ANSWER, max_context=CTX), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with self.assertRaises(ValueError) as cm:
+            for _ in svc.run(tok.encode("hi"), False, None, 16, {}, threading.Event()):
+                pass
+        self.assertEqual(str(cm.exception), "GLM expert helper link: the helper program is gone")
+        self.assertEqual(svc.ended_for, "")            # (nothing to end: the mock has no process)
 
 
 class ThinkTok(ByteTokenizer):

@@ -18,10 +18,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 17, serve/models.py 52.
+- docs/SETTINGS.md: 734 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 230, mm3 44, shared 59); 1 more names none and is not an item (`Models page: Refusal ablation`). 627 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (627).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 17, serve/models.py 52.
 
-Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
+Rows: 117 (done 31, partial 23, planned 36, open 3, n/a 24).
 
 ## 2. The rows
 
@@ -130,6 +130,8 @@ Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 | `standalone-run` | A run without the server: a prompt from the command line or a file (--ids, --tokens, --prompt-ids ...), N tokens written, the sampler set by flags | maya, ds4, mm3, hy4, ik2, ling | partial: a one-shot greedy run without the server is built - --ids / --prompt-ids / --tokens, -n / --n-predict, --dump-logits, --repeatable (src/qwen4moe/q4_modes.cpp, q4::run_ids) - and tested through it (tests/qwen4moe/test_serve.cpp test_modes); the other engines' command-line sampler (--temperature, --top-k, --greedy, --seed), --print-text, --no-stop and a text prompt (--prompt) are not, no test runs the binary with --ids, and no plan item names such a run: the owner decides the rest | `--ids`, `--prompt-ids`, `--tokens`, `--n-predict`, `--dump-logits` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `starts` | GEN starts=: the answer opens with one of these sequences (the server's required tool call); INFO starts | ik2 | done | `gen:starts`, `key:starts` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `stop-ids` | More stop tokens than the end set: GLM's role tokens (MAYA_GLM_ROLE_STOP); for Qwen4 the FIM pad, repo and file-separator ids | maya | done | `gen:stop_ids`, `key:eos` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_think_budget.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
+| `sycl-port` | The SYCL port (sycl/): GLM-5.3-Flash and DeepSeek-V4.1-Flash on Intel Arc Pro B60 cards, --backend sycl | maya, ds4 | open: the port runs two models today (check_sycl_pc names glm and deepseek); the plan does not say whether maya-qwen4moe comes to it. The owner decides | - | - | - | - | - | - | - |
+| `sycl-port-internals` | The SYCL port's own switches: its host memory, its arena checks, its fills and spins, the cards the runtime sees, its kernel paths (the prompt's expert products, the copy lane, the attention, the recurrence) and its profiling queues | - | n/a: the SYCL port's own kernel, host and lane switches, as maya's are under maya-internals; ONEAPI_DEVICE_SELECTOR is the oneAPI runtime's, naming the cards the port runs on; *_KPROF is the port's profiling-queue switch, claimed by pattern because the tool masks its name; maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
 | `tensor-parallel` | Tensor parallel (--tp N) with a main GPU (--main-gpu) | ds4, mm3, hy4, ik2 | planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `thinking-budget` | The thinking budget: think_budget closes the thinking with think_end | maya, ds4, mm3, hy4, ik2, ling | done | `gen:think_budget`, `gen:think_end` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `thinking-config` | The config's thinking budget and the server's answer reserve ("thinking_budget", MAYA_GLM_THINK_RESERVE, MAYA_GLM_ANSWER_RESERVE) | maya | done | `code:tools/maya_quants.py:default_thinking_budget`, `file:serve/test_glm_answer_reserve.py` | `serve/test_glm_answer_reserve.py`, `serve/test_qwen4moe_api.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
@@ -575,7 +577,7 @@ The positions one conversation holds (--max-context, also --ctx); INFO context /
 
 The maya binary's own switches (GLM-5.3 and Qwen3.8 paths): kernels, launches, lanes, prefill paths, I/O, traces
 
-- docs/SETTINGS.md: 107 rows: `MAYA_GLM_COMPLETE_POOL`, `MAYA_GLM_CPU_1T`, `MAYA_GLM_CPU_MT`, `MAYA_GLM_DEFER_CPU`, `MAYA_GLM_DRAIN_WAIT`, `MAYA_GLM_DSA_ALL`, `MAYA_GLM_DSA_FFN_GRAPH`, `MAYA_GLM_DSA_GRAPHS`, `MAYA_GLM_DSA_INDEXER`, `MAYA_GLM_DSA_SCORE`, `MAYA_GLM_DSA_SCORE2`, `MAYA_GLM_DUAL_PREFILL`, `MAYA_GLM_EVEN_GROUPS`, `MAYA_GLM_EXL3_DECODE`, `MAYA_GLM_EXL3_MMA_ROWS`, `MAYA_GLM_EXL3_MMA_ROWS_SHORT`, `MAYA_GLM_EXL3_ROT`, `MAYA_GLM_FETCH_SMS`, `MAYA_GLM_FLUSH, MAYA_GLM_PREFILL_FLUSH`, `MAYA_GLM_GROUP_EXPERTS`, `MAYA_GLM_GU22_TUNED`, `MAYA_GLM_GU_STAGE`, `MAYA_GLM_HEAD_SPLIT, MAYA_GLM_HEAD_SPLIT_CHECK`, `MAYA_GLM_IDX_FP16`, `MAYA_GLM_KDA_GRAPH`, `MAYA_GLM_KQ`, `MAYA_GLM_LANE_PROF`, `MAYA_GLM_LANE_ROW4`, `MAYA_GLM_MLA_ATTN2`, `MAYA_GLM_MLA_MMA`, `MAYA_GLM_MLA_V70`, `MAYA_GLM_MMQ_GLU`, `MAYA_GLM_MMQ_RESERVE_MB`, `MAYA_GLM_MULTI_BENCH`, `MAYA_GLM_MULTI_HOST_SNAP`, `MAYA_GLM_MV_BF16_W1`, `MAYA_GLM_MV_EXACT_COLS, MAYA_GLM_WIN_HC_ROWS`, `MAYA_GLM_MV_P100, MAYA_GLM_MV_P100_R`, `MAYA_GLM_MV_RDNA`, `MAYA_GLM_PF_CE`, `MAYA_GLM_PIN_MEASURE_FIRST`, `MAYA_GLM_POOL_CHECK_WAIT_MS`, `MAYA_GLM_PREFETCH_N`, `MAYA_GLM_PREFILL_ATTN`, `MAYA_GLM_PREFILL_BF16_TC`, `MAYA_GLM_PREFILL_BLAS`, `MAYA_GLM_PREFILL_CALC`, `MAYA_GLM_PREFILL_FUSED`, `MAYA_GLM_PREFILL_GAPS`, `MAYA_GLM_PREFILL_KEEP`, `MAYA_GLM_PREFILL_MIN_CHUNKS`, `MAYA_GLM_PREFILL_STABLE`, `MAYA_GLM_PREFILL_STAGES`, `MAYA_GLM_PREFILL_SUB`, `MAYA_GLM_PREFILL_TAIL_SKIP`, `MAYA_GLM_PREFILL_TRACE`, `MAYA_GLM_PREFILL_W16_CACHE`, `MAYA_GLM_PREFILL_WINDOW`, `MAYA_GLM_PRESTAGE`, `MAYA_GLM_PRESTAGE_PROP`, `MAYA_GLM_PROMPT_DSA`, `MAYA_GLM_PROMPT_DSA_CHECK`, `MAYA_GLM_ROUTE_AFFINITY`, `MAYA_GLM_ROUTE_FAST`, `MAYA_GLM_ROUTE_LOG`, `MAYA_GLM_ROUTE_PROF`, `MAYA_GLM_ROUTE_RANK`, `MAYA_GLM_SCORE_PREFILL`, `MAYA_GLM_SERVICE_DEEP_S`, `MAYA_GLM_SERVICE_IDLE_MS`, `MAYA_GLM_SERVICE_NAP_US`, `MAYA_GLM_SERVICE_SLEEP_MS`, `MAYA_GLM_SGEMM_TF32`, `MAYA_GLM_STREAM_FETCH`, `MAYA_GLM_TIMING, MAYA_GLM_POOL_STATS`, `MAYA_GLM_TRUNK_KEEP, MAYA_GLM_TRUNK_KEEP_MAP`, `MAYA_GLM_WARM_PROMPT`, `MAYA_GLM_WIN_ALLCPU_MAX_T`, `MAYA_GLM_WIN_BATCH`, `MAYA_GLM_WIN_COMMIT_WAIT`, `MAYA_GLM_WIN_CPU_MERGE`, `MAYA_GLM_WIN_DSA_PREP_BATCH`, `MAYA_GLM_WIN_FETCH_BATCH`, `MAYA_GLM_WIN_FETCH_OVERLAP, MAYA_GLM_WIN_FETCH_SMS`, `MAYA_GLM_WIN_FUSE_COMBINE`, `MAYA_GLM_WIN_KDA_FUSED`, `MAYA_GLM_WIN_LANES, MAYA_GLM_WIN_CPU, MAYA_GLM_WIN_STAGGER, MAYA_GLM_WIN_ALLCPU`, `MAYA_GLM_WIN_MULTI`, `MAYA_GLM_WIN_ONCE`, `MAYA_GLM_WIN_PIPE`, `MAYA_GLM_WIN_PROV`, `MAYA_GLM_WIN_REPLAY`, `MAYA_GLM_WIN_SCRATCH_16`, `MAYA_GLM_WIN_STAGGER_MIN_T`, `MAYA_GLM_WIN_SUBMIT`, `MAYA_GLM_WIN_THREADS, MAYA_GLM_WIN_SKIP`, `MAYA_GLM_WIN_WAIT_ROWS`, `MAYA_GLM_WIN_X3, MAYA_GLM_WIN_X3_POOLS`, `MAYA_GLM_X3_OVERSUB`, `MAYA_IQ2XXS_1T`, `MAYA_PF_WMMA`, `MAYA_PREFILL_FAST_DEQUANT`, `lane_row4`, `prefetch_at`, `prefetch_blocks`, `prefetch_n`, `prefetch_rank`
+- docs/SETTINGS.md: 108 rows: `MAYA_GLM_COMPLETE_POOL`, `MAYA_GLM_CPU_1T`, `MAYA_GLM_CPU_MT`, `MAYA_GLM_DEFER_CPU`, `MAYA_GLM_DRAIN_WAIT`, `MAYA_GLM_DSA_ALL`, `MAYA_GLM_DSA_FFN_GRAPH`, `MAYA_GLM_DSA_GRAPHS`, `MAYA_GLM_DSA_INDEXER`, `MAYA_GLM_DSA_SCORE`, `MAYA_GLM_DSA_SCORE2`, `MAYA_GLM_DUAL_PREFILL`, `MAYA_GLM_EVEN_GROUPS`, `MAYA_GLM_EXL3_DECODE`, `MAYA_GLM_EXL3_MMA_ROWS`, `MAYA_GLM_EXL3_MMA_ROWS_SHORT`, `MAYA_GLM_EXL3_ROT`, `MAYA_GLM_FETCH_SMS`, `MAYA_GLM_FLUSH, MAYA_GLM_PREFILL_FLUSH`, `MAYA_GLM_GROUP_EXPERTS`, `MAYA_GLM_GU22_TUNED`, `MAYA_GLM_GU_STAGE`, `MAYA_GLM_HEAD_SPLIT, MAYA_GLM_HEAD_SPLIT_CHECK`, `MAYA_GLM_IDX_FP16`, `MAYA_GLM_KDA_GRAPH`, `MAYA_GLM_KQ`, `MAYA_GLM_LANE_PROF`, `MAYA_GLM_LANE_ROW4`, `MAYA_GLM_MLA_ATTN2`, `MAYA_GLM_MLA_MMA`, `MAYA_GLM_MLA_V70`, `MAYA_GLM_MMQ_GLU`, `MAYA_GLM_MMQ_RESERVE_MB`, `MAYA_GLM_MULTI_BENCH`, `MAYA_GLM_MULTI_HOST_SNAP`, `MAYA_GLM_MV_BF16_W1`, `MAYA_GLM_MV_EXACT_COLS, MAYA_GLM_WIN_HC_ROWS`, `MAYA_GLM_MV_P100, MAYA_GLM_MV_P100_R`, `MAYA_GLM_MV_RDNA`, `MAYA_GLM_PF_CE`, `MAYA_GLM_PIN_MEASURE_FIRST`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_POOL_CHECK_WAIT_MS`, `MAYA_GLM_PREFETCH_N`, `MAYA_GLM_PREFILL_ATTN`, `MAYA_GLM_PREFILL_BF16_TC`, `MAYA_GLM_PREFILL_BLAS`, `MAYA_GLM_PREFILL_CALC`, `MAYA_GLM_PREFILL_FUSED`, `MAYA_GLM_PREFILL_GAPS`, `MAYA_GLM_PREFILL_KEEP`, `MAYA_GLM_PREFILL_MIN_CHUNKS`, `MAYA_GLM_PREFILL_STABLE`, `MAYA_GLM_PREFILL_STAGES`, `MAYA_GLM_PREFILL_SUB`, `MAYA_GLM_PREFILL_TAIL_SKIP`, `MAYA_GLM_PREFILL_TRACE`, `MAYA_GLM_PREFILL_W16_CACHE`, `MAYA_GLM_PREFILL_WINDOW`, `MAYA_GLM_PRESTAGE`, `MAYA_GLM_PRESTAGE_PROP`, `MAYA_GLM_PROMPT_DSA`, `MAYA_GLM_PROMPT_DSA_CHECK`, `MAYA_GLM_ROUTE_AFFINITY`, `MAYA_GLM_ROUTE_FAST`, `MAYA_GLM_ROUTE_LOG`, `MAYA_GLM_ROUTE_PROF`, `MAYA_GLM_ROUTE_RANK`, `MAYA_GLM_SCORE_PREFILL`, `MAYA_GLM_SERVICE_DEEP_S`, `MAYA_GLM_SERVICE_IDLE_MS`, `MAYA_GLM_SERVICE_NAP_US`, `MAYA_GLM_SERVICE_SLEEP_MS`, `MAYA_GLM_SGEMM_TF32`, `MAYA_GLM_STREAM_FETCH`, `MAYA_GLM_TIMING, MAYA_GLM_POOL_STATS`, `MAYA_GLM_TRUNK_KEEP, MAYA_GLM_TRUNK_KEEP_MAP`, `MAYA_GLM_WARM_PROMPT`, `MAYA_GLM_WIN_ALLCPU_MAX_T`, `MAYA_GLM_WIN_BATCH`, `MAYA_GLM_WIN_COMMIT_WAIT`, `MAYA_GLM_WIN_CPU_MERGE`, `MAYA_GLM_WIN_DSA_PREP_BATCH`, `MAYA_GLM_WIN_FETCH_BATCH`, `MAYA_GLM_WIN_FETCH_OVERLAP, MAYA_GLM_WIN_FETCH_SMS`, `MAYA_GLM_WIN_FUSE_COMBINE`, `MAYA_GLM_WIN_KDA_FUSED`, `MAYA_GLM_WIN_LANES, MAYA_GLM_WIN_CPU, MAYA_GLM_WIN_STAGGER, MAYA_GLM_WIN_ALLCPU`, `MAYA_GLM_WIN_MULTI`, `MAYA_GLM_WIN_ONCE`, `MAYA_GLM_WIN_PIPE`, `MAYA_GLM_WIN_PROV`, `MAYA_GLM_WIN_REPLAY`, `MAYA_GLM_WIN_SCRATCH_16`, `MAYA_GLM_WIN_STAGGER_MIN_T`, `MAYA_GLM_WIN_SUBMIT`, `MAYA_GLM_WIN_THREADS, MAYA_GLM_WIN_SKIP`, `MAYA_GLM_WIN_WAIT_ROWS`, `MAYA_GLM_WIN_X3, MAYA_GLM_WIN_X3_POOLS`, `MAYA_GLM_X3_OVERSUB`, `MAYA_IQ2XXS_1T`, `MAYA_PF_WMMA`, `MAYA_PREFILL_FAST_DEQUANT`, `lane_row4`, `prefetch_at`, `prefetch_blocks`, `prefetch_n`, `prefetch_rank`
 
 ### maya-measure
 
@@ -854,6 +856,18 @@ GEN starts=: the answer opens with one of these sequences (the server's required
 More stop tokens than the end set: GLM's role tokens (MAYA_GLM_ROLE_STOP); for Qwen4 the FIM pad, repo and file-separator ids - GEN stop_ids is parsed and honoured and INFO eos lists the end set (tests/qwen4moe/test_serve.cpp); the server takes eos_ids from INFO eos and joins the FIM pad, repo and file-separator ids to the stop ids (serve/qwen4moe_chat.py stop_sets, serve/test_qwen4moe_think_budget.py). GLM's role tokens are GLM's own setting
 
 - docs/SETTINGS.md: 1 row: `MAYA_GLM_ROLE_STOP`
+
+### sycl-port
+
+The SYCL port (sycl/): GLM-5.3-Flash and DeepSeek-V4.1-Flash on Intel Arc Pro B60 cards, --backend sycl
+
+- Branches: 2 in `maya.py:check_sycl_pc`
+
+### sycl-port-internals
+
+The SYCL port's own switches: its host memory, its arena checks, its fills and spins, the cards the runtime sees, its kernel paths (the prompt's expert products, the copy lane, the attention, the recurrence) and its profiling queues
+
+- docs/SETTINGS.md: 12 rows: `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_HELD`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_MMQ_SIMD`, `ONEAPI_DEVICE_SELECTOR`, `<masked>_KPROF`
 
 ### tensor-parallel
 
@@ -1449,6 +1463,19 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_GLM_CPU_CAL` | maya | calibration |
 | `MAYA_GLM_LANE_STEPS` | maya | pcie-cpu-split |
 | `MAYA_GLM_KDA_GRAPH` | maya | maya-internals |
+| `MAYA_HOST_HELD` | shared | sycl-port-internals |
+| `MAYA_ARENA_ALIAS_CHECK` | shared | sycl-port-internals |
+| `MAYA_CHUNKED_FILL` | shared | sycl-port-internals |
+| `MAYA_HOST_UNCACHED` | shared | sycl-port-internals |
+| `MAYA_SPIN_MAX` | shared | sycl-port-internals |
+| `MAYA_SYCL_MMQ_SIMD` | shared | sycl-port-internals |
+| `MAYA_SYCL_MMQ_F16` | shared | sycl-port-internals |
+| `MAYA_SYCL_ATTN_XMX` | shared | sycl-port-internals |
+| `MAYA_SYCL_COPY_LANE` | shared | sycl-port-internals |
+| `MAYA_SYCL_KDA_CHUNK` | shared | sycl-port-internals |
+| `ONEAPI_DEVICE_SELECTOR` | shared | sycl-port-internals |
+| `<masked>_KPROF` | shared | sycl-port-internals |
+| `MAYA_GLM_PIN_PIECE_MB` | maya | maya-internals |
 | `MAYA_GLM_DSA_FFN_GRAPH` | maya | maya-internals |
 | `MAYA_GLM_CPU_SPLIT` | maya | pcie-cpu-split |
 | `MAYA_GLM_PCIE_SHARE` | maya | pcie-cpu-split |
@@ -2407,6 +2434,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `choose_intel_model` | `len(picks) > 2 and config_family(prev) == "qwen4moe" [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
+| `maya.py` | `check_sycl_pc` | `family not in ("glm", "deepseek") [family]` | ds4, maya | sycl-port |
+| `maya.py` | `check_sycl_pc` | `family == "glm" and (getattr(a, "parallel", None) or 1) > 1 [family]` | maya | sycl-port |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "minimax" [family]` | mm3 | gpus |
 | `maya.py` | `choose_gpus` | `family == "hy4" [family]` | hy4 | gpus |

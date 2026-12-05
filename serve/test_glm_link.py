@@ -42,6 +42,81 @@ class GlmLinkTest(unittest.TestCase):
         self.assertEqual(out["exe"], str(self.exe))
 
     @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_a_sycl_build_leads_from_its_card(self):
+        """A SYCL build keeps its card and its build; the AMD GPU is the helper through the link's switches."""
+        exe = Path(self.tmp.name) / "build-sycl" / "maya"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        c = config(exe, backend="sycl", gpu=[1], mixed_gpus=True, env={"MAYA_GLM_RESERVE_MB": "2048"})
+        with mock.patch.object(GL, "amd_cards", return_value=[0, 1]):
+            out, line = GL.at_start(dict(c))
+        self.assertIn("both GPUs ON (mixed_gpus, link mode): Intel card 1 leads, the AMD GPU computes", line)
+        self.assertEqual((out["backend"], out["exe"], out["gpu"]), ("sycl", str(exe), [1]))
+        e = out["env"]
+        self.assertEqual((e["MAYA_GLM_EXPERT_HELPER"], e["HIP_VISIBLE_DEVICES"], e["MAYA_GLM_RESERVE_MB"]),
+                         ("link", "0", "2048"))
+        self.assertNotIn("MAYA_GLM_SPLIT", e)
+        self.assertEqual(e["MAYA_GLM_HELPER_REG_GB"], "0")      # (the lead's tier blocks go to the helper whole)
+        self.assertEqual(Path(e["MAYA_GLM_HELPER_EXE"]),
+                         Path(self.tmp.name).resolve() / "build-hip" / "maya-glm-helper")
+        self.assertTrue(out["mixed_gpus_active"])
+        other = self.tmp.name + "-elsewhere"
+        Path(other).mkdir()
+        (Path(other) / "maya-glm-helper").write_text("")
+        with mock.patch.object(GL, "amd_cards", return_value=[0, 1]):
+            out, _ = GL.at_start(dict(c, helper_gpu=1, helper_exe=other + "/maya-glm-helper"))
+        self.assertEqual((out["env"]["HIP_VISIBLE_DEVICES"], out["env"]["MAYA_GLM_HELPER_EXE"]),
+                         ("1", other + "/maya-glm-helper"))
+        with mock.patch.object(GL, "amd_cards", return_value=[0, 1]):
+            out, _ = GL.at_start(dict(c, env={"MAYA_GLM_HELPER_REG_GB": "1"}))
+        self.assertEqual(out["env"]["MAYA_GLM_HELPER_REG_GB"], "1")
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_a_sycl_split_starts_a_helper_a_card(self):
+        """A SYCL config that names several cards (the layer split) keeps its split and shows the helpers as many AMD
+        GPUs as it names cards, the first helper's card first (the lead's n-th link starts on the n-th); with fewer AMD
+        GPUs than cards the config starts untouched and without the helper."""
+        exe = Path(self.tmp.name) / "build-sycl" / "maya"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        c = config(exe, backend="sycl", gpu=[0, 1], mixed_gpus=True, env={"MAYA_GLM_RESERVE_MB": "2048"})
+        with mock.patch.object(GL, "amd_cards", return_value=[0, 1]):
+            out, _ = GL.at_start(dict(c))
+            self.assertEqual((out["gpu"], out["env"]["HIP_VISIBLE_DEVICES"]), ([0, 1], "0,1"))
+            self.assertNotIn("MAYA_GLM_SPLIT", out["env"])
+            self.assertTrue(out["mixed_gpus_active"])
+            out, _ = GL.at_start(dict(c, helper_gpu=1))
+            self.assertEqual(out["env"]["HIP_VISIBLE_DEVICES"], "1,0")
+        four = dict(c, gpu=[0, 1, 2, 3])
+        with mock.patch.object(GL, "amd_cards", return_value=[0]):
+            out, line = GL.at_start(dict(four))
+        self.assertIn("not this start - ", line)
+        self.assertEqual(json.dumps(out, sort_keys=True), json.dumps(four, sort_keys=True))
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_a_sycl_lead_falls_back_saying_why(self):
+        exe = Path(self.tmp.name) / "build-sycl" / "maya"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        c = config(exe, backend="sycl", mixed_gpus=True)
+        with mock.patch.object(GL, "amd_cards", return_value=[]):
+            out, line = GL.at_start(dict(c))
+        self.assertIn("no AMD GPU for the helper", line)
+        self.assertIn("Intel card(s) alone", line)
+        self.assertEqual(out["env"], c["env"])
+        (Path(self.tmp.name) / "build-hip" / "maya-glm-helper").unlink()
+        named_helper = Path(self.tmp.name) / "elsewhere" / "maya-glm-helper"
+        named_helper.parent.mkdir()
+        named_helper.write_text("")
+        with mock.patch.object(GL, "amd_cards", return_value=[0]):
+            self.assertIn("helper program", GL.why_not(c))
+            named = dict(c, helper_exe=str(named_helper))
+            self.assertIn("helper_gpu 3", GL.why_not(dict(named, helper_gpu=3)))
+            self.assertIn("not with --parallel", GL.why_not(dict(named, parallel=2)))
+            self.assertEqual(GL.why_not(dict(named, args=["--model", "x"])), "a GLM config only")
+            self.assertIsNone(GL.why_not(dict(named, helper_gpu=0)))
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_on_is_link(self):
         with mock.patch.object(GL, "nvidia_cards", return_value=[1]):
             out, line = GL.at_start(config(self.exe, mixed_gpus=True))
