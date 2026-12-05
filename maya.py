@@ -2277,9 +2277,6 @@ def check_sycl_pc(a, family: str) -> dict:
     if family not in ("glm", "deepseek"):
         fail("Maya's SYCL backend runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only so far",
              "this model: --backend cuda (NVIDIA) or --backend hip (AMD)")
-    if (getattr(a, "parallel", None) or 1) > 1:
-        fail("--parallel: Maya's SYCL backend serves one conversation at a time so far",
-             "remove --parallel; saved conversations do not enable simultaneous decoding")
     found = intel_gpus()
     if not found:
         fail("no Intel GPU found (none under the xe driver in /sys/class/drm)",
@@ -2373,7 +2370,10 @@ def check_sycl_pc(a, family: str) -> dict:
             f"picks another, --gpus {two} splits the model's layers across the cards)")
     cards = " + ".join(f"{gpu_label(g)} at {g['pci']}" for g in chosen)
     ok(f"using {cards}" + (f" - a layer split over {len(chosen)} cards" if len(chosen) > 1 else "") +
-       " - experimental SYCL: GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017, text only, one conversation at a time")
+       " - experimental SYCL: GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017, text only; several conversations at once "
+       "with --parallel")
+    if family == "glm" and (getattr(a, "parallel", None) or 1) > 1:   # (DeepSeek's setup says it when it writes its config)
+        ok(f"answers at once: {a.parallel} (--parallel: the engine decodes several conversations together)")
     select_build_backend("sycl")
     return {"backend": "sycl", "gpus": chosen, "archs": [], "oneapi": str(oneapi)}
 

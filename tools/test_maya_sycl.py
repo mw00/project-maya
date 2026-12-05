@@ -199,7 +199,7 @@ class SyclSetupTests(unittest.TestCase):
         self.assertIn(
             "using GPU 0 (Intel Arc Pro B60, 24 GB) at 0000:03:00.0 + GPU 2 (Intel Arc Pro B60, 24 GB) at "
             "0000:13:00.0 - a layer split over 2 cards - experimental SYCL: GLM-5.3-Flash and "
-            "DeepSeek-V4.1-Flash-1017, text only, one conversation at a time", said(noted))
+            "DeepSeek-V4.1-Flash-1017, text only; several conversations at once with --parallel", said(noted))
         for asked, refused in (("0,1", "[X]  GPU 1 cannot be used"), ("0,0", "each number once"),
                               ("x", "--gpus takes GPU numbers"), ("0,x", "--gpus takes GPU numbers")):
             m.a.gpus = asked
@@ -368,21 +368,34 @@ class SyclSetupTests(unittest.TestCase):
         self.assertIn("not started", stop.call_args.args[0])
         self.assertIn("--setup --rebuild", stop.call_args.args[1])
 
-    def test_other_models_and_other_systems_are_refused(self):
+    def test_other_models_and_systems_are_refused_and_parallel_is_taken(self):
         m = self.machine()
         with patch.object(maya.S, "say") as refused, self.assertRaises(SystemExit):
             maya.check_pc(m.a, "minimax")
         self.assertIn("[X]  Maya's SYCL backend runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only so far", said(refused))
         with patch.object(maya.sys, "platform", "win32"), patch.object(maya, "say"), self.assertRaises(SystemExit):
             maya.check_pc(m.a)
-        m.a.parallel = 2
-        with patch.object(maya.S, "say") as stopped, self.assertRaises(SystemExit):
-            maya.check_pc(m.a)
-        self.assertIn("[X]  --parallel: Maya's SYCL backend serves one conversation at a time so far", said(stopped))
-        m.a.parallel = None
         self.oneapi_installed(m)
+        m.a.parallel = 2
+        with patch.object(maya, "ok") as noted:
+            self.assertEqual(maya.check_pc(m.a)["backend"], "sycl")    # taken, as on the CUDA and HIP builds
+        self.assertIn("answers at once: 2 (--parallel: the engine decodes several conversations together)", said(noted))
+        with patch.object(maya, "ok") as noted:
+            maya.check_pc(m.a, "deepseek")
+        self.assertNotIn("answers at once", said(noted))    # (DeepSeek's setup says it when it writes its config)
+        m.a.parallel = None
         self.assertEqual(maya.check_pc(m.a, "glm")["backend"], "sycl")    # GLM-5.3-Flash: the model it takes
         self.assertEqual(maya.check_pc(m.a, "deepseek")["backend"], "sycl")    # and DeepSeek-V4.1-Flash-1017
+
+    def test_the_setup_writes_parallel_into_the_glm_config(self):
+        """--parallel above 1 is a setting of the SYCL backend too (measured on the Arc Pro B60 on 2026-12-05: four and
+        six conversations at once through Maya's server, every arithmetic answer right and no cross-talk in Maya's
+        concurrent check): given at a setup it is written into the config, as on the CUDA and HIP builds."""
+        m = self.machine()
+        self.oneapi_installed(m)
+        m.a.parallel = 2
+        p = maya.write_config(m.a, maya.check_pc(m.a, "glm"), {}, m.root / "pack", "test", 8192, m.root / "data", None)
+        self.assertEqual(maya.flag_value(maya.read_json(p)["args"], "--parallel"), "2")
 
     def test_check_through_the_command_line_names_the_setup(self):
         with patch.object(maya, "configs", return_value=[]), patch.dict(os.environ, MAYA_SH="1"), \
