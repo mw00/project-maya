@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 734 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 230, mm3 44, shared 59); 1 more names none and is not an item (`Models page: Refusal ablation`). 627 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (627).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 140, serve/server.py 17, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 17, serve/models.py 52.
 
 Rows: 117 (done 31, partial 23, planned 36, open 3, n/a 24).
 
@@ -861,7 +861,7 @@ More stop tokens than the end set: GLM's role tokens (MAYA_GLM_ROLE_STOP); for Q
 
 The SYCL port (sycl/): GLM-5.3-Flash and DeepSeek-V4.1-Flash on Intel Arc Pro B60 cards, --backend sycl
 
-- Branches: 1 in `maya.py:check_sycl_pc`
+- Branches: 2 in `maya.py:check_sycl_pc`
 
 ### sycl-port-internals
 
@@ -2435,6 +2435,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `check_sycl_pc` | `family not in ("glm", "deepseek") [family]` | ds4, maya | sycl-port |
+| `maya.py` | `check_sycl_pc` | `family == "glm" and (getattr(a, "parallel", None) or 1) > 1 [family]` | maya | sycl-port |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "minimax" [family]` | mm3 | gpus |
 | `maya.py` | `choose_gpus` | `family == "hy4" [family]` | hy4 | gpus |
