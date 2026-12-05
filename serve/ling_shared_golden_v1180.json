@@ -1447,10 +1447,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1460,6 +1464,7 @@
   "pack": null,
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1470,6 +1475,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1492,10 +1498,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1505,6 +1515,7 @@
   "pack": null,
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 32768,
    "draft": "none",
    "env": {},
@@ -1515,6 +1526,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1535,10 +1547,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1548,6 +1564,7 @@
   "pack": null,
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1558,6 +1575,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1578,10 +1596,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1591,6 +1613,7 @@
   "pack": "<d>/dspack",
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1601,6 +1624,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1621,10 +1645,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1634,6 +1662,7 @@
   "pack": null,
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1644,6 +1673,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1664,10 +1694,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1677,6 +1711,7 @@
   "pack": "<d>/model/m.gguf",
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1687,6 +1722,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null
@@ -1707,10 +1743,14 @@
    "auto"
   ],
   "choices": {
+   "adapters": [],
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "loops": [
+    1
+   ]
   },
   "family": "qwen",
   "gpus": [
@@ -1720,6 +1760,7 @@
   "pack": null,
   "settings": {
    "ablate": false,
+   "adapter": "",
    "context": 65536,
    "draft": "none",
    "env": {},
@@ -1730,6 +1771,7 @@
    ],
    "images": false,
    "kv": "fp16",
+   "loops": 1,
    "prefill": null,
    "ram_gb": null,
    "reserve_mib": null

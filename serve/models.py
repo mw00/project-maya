@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -49,6 +50,9 @@ DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepS
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (maya.py's MM3_CONTEXTS)
 QWEN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen (maya.py's QWEN_CONTEXTS)
 QWEN_TRAINED_CONTEXT = 262144   # Qwen3.8-Flash-Next's trained positions: a longer context runs YaRN (qwen_rope)
+QWEN_LOOP_ADAPTER = "looped-qwen38-flash-next/ckpt_final.safetensors"   # the Looped Qwen adapter, in the LoRA folder
+QWEN_LOOPS = [1, 2, 3]          # the passes over the core layers offered; 1 runs the model as it is
+QWEN_LOOKUP_MAX_T = 8           # the loop adapter's lookup window, as Strata's service runs it
 QWEN4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]  # ... Qwen4-35B-A3B (maya.py's QWEN4_CONTEXTS)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4-Flash (maya.py's HY4_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
@@ -90,7 +94,8 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
             "cpu_threads", "prompt_lookup", "dspark_conf", "fast_prefill")
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
-QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
+QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb",
+             "adapter", "loops")
 HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
@@ -406,6 +411,75 @@ def qwen_mtp(cfg: dict) -> Path | None:
     return None
 
 
+_heads: dict = {}
+
+
+def _head(path: Path, read):
+    """read(path), kept per file while its size and time stay (a model's GGUF header takes a fifth of a second)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    if key not in _heads:
+        try:
+            _heads[key] = read(path)
+        except Exception:  # noqa: BLE001 - a header it can't read: nothing offered from it
+            _heads[key] = None
+    return _heads[key]
+
+
+def _gguf_meta(path: Path) -> dict:
+    from gguf_reader import GGUFFile                    # (tools/, on the path above)
+    return GGUFFile(path).metadata
+
+
+def _router_width(path: Path) -> int | None:
+    """A loop adapter's router LoRA width (a *.mlp.gate.lora_b's rows): the experts it was trained for."""
+    with open(path, "rb") as f:
+        head = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    return next((int(v["shape"][0]) for k, v in head.items() if k.endswith(".mlp.gate.lora_b")), None)
+
+
+def lora_dir(cfg: dict) -> Path | None:
+    """The folder of a Qwen config's LoRA adapters: its "lora_dir", else lora/ in the setup's models folder."""
+    inst = cfg.get("installer") if isinstance(cfg.get("installer"), dict) else {}
+    if cfg.get("lora_dir"):
+        return Path(str(cfg["lora_dir"]))
+    return Path(str(inst["models_dir"])) / "lora" if inst.get("models_dir") else None
+
+
+def qwen_model_meta(cfg: dict) -> dict:
+    """The GGUF header of the model file a Qwen config runs (--native), or {}."""
+    native = flag(cfg.get("args") or [], "--native")
+    return (_head(Path(native), _gguf_meta) or {}) if native else {}
+
+
+def qwen_adapters(cfg: dict) -> list:
+    """The LoRA adapters a Qwen-3.8 config may load, by name: the GGUFs in its LoRA folder whose header says a LoRA
+    for its model's architecture."""
+    d, arch = lora_dir(cfg), None
+    if family(cfg) == "qwen" and d is not None and d.is_dir():
+        arch = qwen_model_meta(cfg).get("general.architecture")
+    out = []
+    for p in sorted(d.glob("*.gguf")) if arch else []:
+        md = _head(p, _gguf_meta) or {}
+        if [md.get(k) for k in ("general.type", "adapter.type", "general.architecture")] == ["adapter", "lora", arch]:
+            out.append(p.stem)
+    return out
+
+
+def qwen_loop_adapter(cfg: dict) -> Path | None:
+    """The Looped Qwen adapter in a Qwen-3.8 config's LoRA folder, its .json beside it, where its router is as wide as
+    the model's experts; else None."""
+    d = lora_dir(cfg)
+    if family(cfg) != "qwen" or d is None or not (d / QWEN_LOOP_ADAPTER).with_suffix(".json").is_file():
+        return None
+    md = qwen_model_meta(cfg)
+    experts = md.get(f"{md.get('general.architecture')}.expert_count")
+    return d / QWEN_LOOP_ADAPTER if experts and _head(d / QWEN_LOOP_ADAPTER, _router_width) == experts else None
+
+
 def hy4_has_mtp(cfg: dict) -> bool:
     """Hy4-flash's pack names the model's MTP block (hy4.txt: n_mtp 1) - its drafter."""
     pack = pack_of(cfg)
@@ -600,8 +674,9 @@ def ablate_args(cfg: dict, args: list) -> list:
 
 
 def choices(cfg: dict) -> dict:
-    """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC, and the
-    refusal-ablation switch (ablate_choice)."""
+    """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC,
+    Qwen-3.8's LoRA adapters and loops (qwen_adapters, qwen_loop_adapter), and the refusal-ablation switch
+    (ablate_choice)."""
     out = _choices(cfg)
     out["ablate"] = ablate_choice(cfg)
     return out
@@ -643,10 +718,11 @@ def _choices(cfg: dict) -> dict:
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
     if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: its MTP drafter, maya-vision)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
-                "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
+                "images": bool(cfg.get("vision") or cfg.get("vision_off")), "adapters": [], "loops": [1]}
     if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
-                "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
+                "images": bool(cfg.get("vision") or cfg.get("vision_off")),
+                "adapters": qwen_adapters(cfg), "loops": QWEN_LOOPS if qwen_loop_adapter(cfg) else [1]}
     if G53.config_is_glm_dsa(cfg):
         # GLM-5.3 (744B): text only (no vision tower), its NextN block drafts (DFlash2's drafter is GLM-5.3-Flash's),
         # and what its engine serves today - KV streaming, answers at once decoded together (glm_dsa_product)
@@ -718,6 +794,10 @@ def settings_of(cfg: dict) -> dict:
                    draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
+        lora = flag(args, "--lora") or (flag(args, "--lora-scaled") or "").rpartition(":")[0]
+        # (Strata's default: 2 passes once --loop-adapter is set)
+        out.update(adapter=Path(lora).stem if lora else "",
+                   loops=_int(flag(args, "--loop-passes"), 2) if flag(args, "--loop-adapter") else 1)
         return out
     if family(cfg) == "deepseek":
         dspark = flag(args, "--dspark")
@@ -965,6 +1045,23 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["env"] = env2
         else:
             out.pop("env", None)
+        # (LoRA and loops: written when they change, so a config's own --lora-scaled or lookup window stays)
+        cur, name, n = settings_of(cfg), s.get("adapter"), s.get("loops")
+        if not isinstance(name, str) or (name != cur["adapter"] and name and name not in can["adapters"]):
+            raise ValueError("Adapter: none, or one of the LoRA folder's for this model: " +
+                             (", ".join(can["adapters"]) or "none there"))
+        if isinstance(n, bool) or not isinstance(n, int) or (n != cur["loops"] and n not in can["loops"]):
+            raise ValueError("Loops: " + ("1 to 3" if len(can["loops"]) > 1 else
+                                          "1 (the Looped Qwen adapter is not in the LoRA folder for this model)"))
+        if name != cur["adapter"]:
+            args = drop_flag(drop_flag(args, "--lora"), "--lora-scaled")
+            args += ["--lora", str(lora_dir(cfg) / f"{name}.gguf")] if name else []
+        if n != cur["loops"]:
+            for f in ("--loop-adapter", "--loop-passes", "--lookup-max-t"):
+                args = drop_flag(args, f)
+            if n != 1:
+                args += ["--loop-adapter", str(qwen_loop_adapter(cfg)), "--loop-passes", str(n),
+                         "--lookup-max-t", str(QWEN_LOOKUP_MAX_T)]
     elif fam == "hy4":
         # (maya-hy4: --max-context above, the GPUs, drafting, tensor parallel, the VRAM kept free, the prompt chunk and
         #  the CPU lane's threads - empty: the engine's own.  --gpus counts the cards the config picks, in their order:

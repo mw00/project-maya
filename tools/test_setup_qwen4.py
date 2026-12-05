@@ -631,7 +631,7 @@ class Page(Quiet):
         from serve import models as M
         p, cfg = self.write()
         self.assertEqual(M.family(cfg), "qwen4")
-        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
+        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False, "adapters": [], "loops": [1],
                                           "ablate": {"available": False, "why": "not available for this model"}})
         s = M.settings_of(cfg)
         self.assertEqual((s["context"], s["draft"], s["images"], s["kv"], s["expert_cache"], s["prefill"],

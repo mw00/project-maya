@@ -228,6 +228,7 @@ class Dashboard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = qwen_cfg(Path(t))
             self.assertEqual(M.choices(cfg), {"draft": ["mtp", "none"], "images": False,   # (Qwen: no ablation)
+                                              "adapters": [], "loops": [1],
                                               "ablate": {"available": False, "why": "not available for this model"}})
             s = M.settings_of(cfg)
             self.assertEqual((s["draft"], s["kv"], s["expert_cache"]), ("none", "fp16", None))

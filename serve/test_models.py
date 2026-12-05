@@ -10,6 +10,8 @@ import contextlib
 import io
 import json
 import os
+import random
+import struct
 import sys
 import tempfile
 import time
@@ -1174,6 +1176,131 @@ class Settings(unittest.TestCase):
                "installer": {"family": "qwen", "quant": "CYBER-FROST-3.8-PS", "qwen_quant": "q5_k_m"}}
         self.assertEqual(M.quant_label(cfg, Path("maya-cyber-frost.json")), "Q5_K_M")
         self.assertEqual(M.maya_quants.config_label(cfg), "Qwen-3.8-Flash-Next (CYBER-FROST) · Q5_K_M")
+
+
+def gguf_header(path: Path, kv: dict) -> Path:
+    """A GGUF of `kv` alone (strings and 32-bit counts), no tensors: what the server reads of a header."""
+    def gstr(x: str) -> bytes:
+        return struct.pack("<Q", len(x.encode())) + x.encode()
+    out = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, 0, len(kv)))
+    for k, v in kv.items():
+        out += gstr(k) + (struct.pack("<I", 8) + gstr(v) if isinstance(v, str) else struct.pack("<II", 4, v))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+    return path
+
+
+def lora_gguf(path: Path, arch="qwen4exp", kind="adapter") -> Path:
+    """A LoRA adapter's GGUF header for `arch` (kind "model": a model's)."""
+    return gguf_header(path, {"general.architecture": arch, "general.type": kind,
+                              **({"adapter.type": "lora"} if kind == "adapter" else {})})
+
+
+def loop_adapter(lora: Path, width: int) -> Path:
+    """The Looped Qwen adapter in the LoRA folder: its router LoRA `width` experts wide, its .json beside it."""
+    f = lora / "looped-qwen38-flash-next" / "ckpt_final.safetensors"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    head = json.dumps({"coda.0.mlp.gate.lora_b": {"dtype": "F32", "shape": [width, 16], "data_offsets": [0, 0]}})
+    f.write_bytes(struct.pack("<Q", len(head)) + head.encode())
+    f.with_suffix(".json").write_text("{}")
+    return f
+
+
+def qwen_cfg(d: Path, lora: Path | None, experts=512, family="qwen") -> dict:
+    """A Qwen-3.8 config on maya-qwen in `d`, its model `experts` experts wide; `lora` its lora_dir, if any."""
+    shard = gguf_header(d / "Qwen" / "m-00001-of-00002.gguf",
+                        {"general.architecture": "qwen4exp", "qwen4exp.expert_count": experts})
+    (d / "Qwen" / "pack").mkdir()
+    (d / "Qwen" / "pack" / "index.txt").write_text("")
+    return {"exe": "/b/maya-qwen4" if family == "qwen4" else "/b/maya-qwen",
+            "args": ["--pack", str(d / "Qwen" / "pack"), "--native", str(shard), "--ple-gguf",
+                     str(d / "Qwen" / "m-00002-of-00002.gguf"), "--max-context", "262144", "--kv", "int8"],
+            "gpu": [1], **({"lora_dir": str(lora)} if lora else {}),
+            "installer": {"family": family, "models_dir": str(d / "models")}}
+
+
+class QwenAdapters(unittest.TestCase):
+    """Qwen-3.8's LoRA adapter and loops as settings: the LoRA folder's adapters for the model's architecture, and 1 to
+    3 loops where the Looped Qwen adapter's router is as wide as the model's experts; written as Strata's flags."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.lora = self.d / "lora"
+        lora_gguf(self.lora / "qwen-pi.gguf")
+        lora_gguf(self.lora / "ds4-style.gguf", arch="deepseek4")
+        lora_gguf(self.lora / "a-model.gguf", kind="model")
+        self.loop = loop_adapter(self.lora, 512)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cfg(self, name="m", **kw) -> dict:
+        return qwen_cfg(self.d / name, kw.pop("lora", self.lora), **kw)
+
+    def test_the_folder_s_adapters_for_the_model_and_loops_where_the_adapter_fits(self):
+        cfg = self.cfg()
+        can, cur = M.choices(cfg), M.settings_of(cfg)
+        self.assertEqual((can["adapters"], can["loops"]), (["qwen-pi"], [1, 2, 3]))
+        self.assertEqual((cur["adapter"], cur["loops"]), ("", 1))
+
+    def test_loops_need_the_adapter_as_wide_as_the_experts_and_its_json(self):
+        self.assertEqual(M.choices(self.cfg("narrow", experts=256))["loops"], [1])
+        self.loop.with_suffix(".json").unlink()
+        self.assertEqual(M.choices(self.cfg())["loops"], [1])
+
+    def test_the_lora_folder_is_lora_dir_else_lora_in_the_models_folder(self):
+        cfg = self.cfg(lora=None)
+        self.assertEqual((M.choices(cfg)["adapters"], M.choices(cfg)["loops"]), ([], [1]))
+        lora_gguf(self.d / "m" / "models" / "lora" / "own.gguf")
+        self.assertEqual(M.choices(cfg)["adapters"], ["own"])
+
+    def test_written_as_strata_s_flags_and_read_back(self):
+        cfg = self.cfg()
+        new = M.apply(cfg, {"adapter": "qwen-pi", "loops": 3})
+        a = new["args"]
+        self.assertEqual((M.flag(a, "--lora"), M.flag(a, "--loop-adapter"), M.flag(a, "--loop-passes"),
+                          M.flag(a, "--lookup-max-t")), (str(self.lora / "qwen-pi.gguf"), str(self.loop), "3", "8"))
+        self.assertEqual({k: M.settings_of(new)[k] for k in ("adapter", "loops")}, {"adapter": "qwen-pi", "loops": 3})
+        self.assertEqual(M.apply(new, {"adapter": "", "loops": 1})["args"], M.apply(cfg, {})["args"])
+
+    def test_any_run_of_saves_leaves_the_last_choices_and_every_other_argument(self):
+        # (saves of either choice or both, in any order: the config says the last choices sent, the rest untouched)
+        rnd = random.Random(1362)
+        cfg = self.cfg()
+        base, want = M.apply(cfg, {})["args"], {"adapter": "", "loops": 1}
+        for _ in range(200):
+            sent = {k: v for k, v in (("adapter", rnd.choice(["", "qwen-pi"])), ("loops", rnd.choice([1, 2, 3])))
+                    if rnd.random() < 0.7}
+            cfg, want = M.apply(cfg, sent), {**want, **sent}
+            self.assertEqual({k: M.settings_of(cfg)[k] for k in want}, want)
+            own = cfg["args"]
+            for f in ("--lora", "--loop-adapter", "--loop-passes", "--lookup-max-t"):
+                own = M.drop_flag(own, f)
+            self.assertEqual(own, base)
+
+    def test_an_unchanged_choice_keeps_the_config_s_own_flags(self):
+        cfg = self.cfg()
+        cfg["args"] += ["--lora-scaled", f"{self.lora / 'qwen-pi.gguf'}:0.5", "--loop-adapter", str(self.loop),
+                        "--loop-passes", "2", "--lookup-max-t", "4"]
+        self.assertEqual({k: M.settings_of(cfg)[k] for k in ("adapter", "loops")}, {"adapter": "qwen-pi", "loops": 2})
+        new = M.apply(cfg, {"context": 131072})
+        for f in ("--lora", "--lora-scaled", "--loop-adapter", "--loop-passes", "--lookup-max-t"):
+            self.assertEqual(M.flag(new["args"], f), M.flag(cfg["args"], f), f)
+
+    def test_a_choice_the_folder_or_the_model_lacks_is_refused(self):
+        cfg = self.cfg(experts=256)
+        for bad, what in (({"adapter": "ds4-style"}, "Adapter"), ({"adapter": "missing"}, "Adapter"),
+                          ({"adapter": 1}, "Adapter"), ({"loops": 2}, "Loops"), ({"loops": True}, "Loops"),
+                          ({"loops": "2"}, "Loops"), ({"loops": 9}, "Loops")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, what):
+                M.apply(cfg, bad)
+
+    def test_qwen4_offers_neither(self):
+        cfg = self.cfg(family="qwen4")
+        self.assertEqual((M.choices(cfg)["adapters"], M.choices(cfg)["loops"]), ([], [1]))
+        with self.assertRaisesRegex(ValueError, "Adapter"):
+            M.apply(cfg, {"adapter": "qwen-pi"})
 
 
 class PageValidity(unittest.TestCase):
