@@ -9,6 +9,9 @@
 //   chunked  the same prompt in steps of 5 inputs = one step (bit for bit)
 //   restore  a restore point taken inside the prompt, restored, the rest appended again = the first run (bit for bit)
 //   copy     seq_copy, then the same token on both = the same row (bit for bit)
+//   taps     the tap rows of a prompt and two inputs against the reference's: N(1e-5)
+//   graphs   steps of up to 8 inputs replay a captured graph (the emulation records and replays it as CUDA does), so
+//            the chunked check (steps of 5 against one eager step) also holds graphs to eager runs, bit for bit
 //   draft    with the model's MTP block on both: before each decode step draft_p (3 drafts, p_min 0) gives the
 //            reference's tokens and probabilities (within 1e-4), and leaves the sequence as it was (the decode rows
 //            after it still match); after a restore the drafts equal those of the first run (bit for bit)
@@ -29,12 +32,19 @@
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
 
-#include "gpu/q4g_ctx.cu"
+#include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
+#include "gpu/q4g_attn.cu"
 #include "gpu/q4g_decode.cu"
 #include "gpu/q4g_elem.cu"
 #include "gpu/q4g_gdn.cu"
+#include "gpu/q4g_gemm.cu"
+#include "gpu/q4g_gemvf.cu"
 #include "gpu/q4g_gemv.cu"
+#include "gpu/q4g_hc.cu"
+#include "gpu/q4g_moe.cu"
 #include "gpu/q4g_norm.cu"
+#include "gpu/q4g_ple.cu"
+#include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
 #include "gpu/q4g_backend.cu"
 
@@ -86,7 +96,7 @@ row_cmp compare(const std::vector<float> & y, const std::vector<float> & r, int6
             if (r[r0 + i] > r[r0 + ar]) {
                 ar2 = ar;
                 ar  = (int) i;
-            } else if (ar2 < 0 || (i != ar && r[r0 + i] > r[r0 + ar2])) {
+            } else if (i != ar && (ar2 < 0 || r[r0 + i] > r[r0 + ar2])) {  // never the best itself
                 ar2 = (int) i;
             }
         }
@@ -518,6 +528,8 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         std::vector<float> rc   = append(*cpu, sc, p, q4::logits_mode::all);
         std::printf("  cpu prompt done\n");
         std::vector<float> rg   = append(*gpu, sg, p, q4::logits_mode::all);
+        CHECK(rg.size() == rc.size() && rc.size() == p.size() * (size_t) V, "%s: prompt rows %zu, cpu %zu",
+              name.c_str(), rg.size() / (size_t) V, rc.size() / (size_t) V);
         check_n((std::string(kv) + " prompt rows").c_str(), compare(rg, rc, V), eps);
         // greedy decode from the reference's tokens
         std::vector<float> lc(rc.end() - V, rc.end()), lg;
@@ -613,6 +625,23 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         append(*gpu, s3, {5, 6}, q4::logits_mode::none);
         std::vector<float> tr;
         CHECK(gpu->tap_read(s3, tr) && tr.size() == (size_t) (2 * 2 * m->hp().n_embd), "%s: tap_read", name.c_str());
+        // the tap rows against the reference's: the prompt, then two inputs, on a fresh sequence of each
+        gpu->seq_free(s2);
+        const int32_t s4 = gpu->seq_new();
+        CHECK(cpu->tap_layers({0, 1}), "%s: the reference's tap_layers", name.c_str());
+        cpu->seq_clear(sc);
+        append(*cpu, sc, p, q4::logits_mode::none);
+        append(*gpu, s4, p, q4::logits_mode::none);
+        append(*cpu, sc, {5, 6}, q4::logits_mode::none);
+        append(*gpu, s4, {5, 6}, q4::logits_mode::none);
+        std::vector<float> tc, tg;
+        CHECK(cpu->tap_read(sc, tc) && gpu->tap_read(s4, tg) && tc.size() == tg.size() &&
+                  tg.size() == (size_t) (2 * 2 * m->hp().n_embd),
+              "%s: tap rows %zu, reference %zu", name.c_str(), tg.size(), tc.size());
+        if (tc.size() == tg.size() && !tc.empty()) {
+            check_n("f32 tap rows", compare(tg, tc, m->hp().n_embd), eps);
+        }
+        cpu->tap_layers({});
     }
 }
 
@@ -670,7 +699,8 @@ void test_budget(const std::string & name) {
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::vector<std::string> names = {"q4tiny-full", "q4tiny-split", "q4tiny-sparse", "q4tiny-wide"};
+    // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
+    std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     if (argc > 1) {
         names.assign(argv + 1, argv + argc);
     }
@@ -687,7 +717,8 @@ int main(int argc, char ** argv) {
     for (const std::string & n : names) {
         try {
             const bool full = full_all || n == names[0];
-            run_model(n, std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, full ? 3 : 2, full);
+            run_model(n, std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : (n == "q4tiny-sparse" ? 20 : 10),
+                      full ? 3 : 2, full);
         } catch (const std::exception & e) {
             CHECK(false, "%s: %s", n.c_str(), e.what());
         }

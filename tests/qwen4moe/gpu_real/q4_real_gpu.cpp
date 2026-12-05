@@ -9,16 +9,15 @@
 //   g++ -O2 -std=c++17 -Isrc/qwen4moe -Itests/qwen4moe tests/qwen4moe/gpu_real/q4_real_gpu.cpp build-cu/libq4_gpu.a
 //       build-cu/libq4_core.a -lcudart -lpthread -ldl -o build-cu/q4_real_gpu
 //
-// usage: q4_real_gpu MODEL.gguf GOLDEN.q4o [--threads N] [--kv f16|f32] [--tie X] [--kl X] [--no-cpu]
-//        [--fast|--repeatable] [--mtp]
+// usage: q4_real_gpu MODEL.gguf GOLDEN.q4o [--threads N] [--kv f16|f32] [--tie X] [--no-cpu] [--fast] [--mtp]
+//                    [--ref FILE] [--decode N] [--steps N] [--kl X] [--speed-only]
+// --ref FILE caches the CPU reference's logits (made on the first run). exit 1 on a failed check (RESULT: FAIL).
 //
-// The reference is the CPU backend with MAYA_Q4_CPU_LANE=off (its canonical FP32 arithmetic) unless the caller sets
-// that variable: its kernel lane rounds the activation rows to each weight type's 8-bit partner format, so a run
-// against the lane measures that rounding, not the GPU (see the note in main). The header line prints the lane the
-// reference resolved to and the path (repeatable, the default, or --fast), so the mode a run really took is in its
-// own output, and an unknown option is reported instead of silently ignored. A run fails when a next token differs
-// above --tie, and also when a position's KL(reference||gpu) exceeds --kl (default 1e-9 on the canonical path, 1e-2
-// with --fast): 0 flips with a drifted distribution is a failure, not a pass. Exit status 1 on FAIL, 0 otherwise.
+// The reference is the CPU backend's canonical FP32 arithmetic: its kernel lane (docs/qwen4moe/CPU_LANE.md) rounds
+// every activation row to the weight type's 8-bit partner before the integer dot, which is llama.cpp's CPU backend
+// arithmetic and not this engine's, so comparing against it measures that rounding and reads as a GPU defect.
+// MAYA_Q4_CPU_LANE=off is set below unless the caller sets it (the lane itself: set it to avx2, avx512, ...).
+// The run fails when a position's next token differs above --tie, or when its KL(reference || gpu) exceeds --kl.
 
 #include "q4_backend.h"
 #include "q4_dev.h"
@@ -34,17 +33,34 @@
 
 namespace {
 
-std::vector<float> run(q4::backend & b, const std::vector<int32_t> & tok, q4::logits_mode mode, double * sec) {
+// steps > 0: the tokens are appended `steps` at a time (a decode step of one, say), so that the rows a step of
+// T <= 8 produces are compared as well; 0: one append of them all
+std::vector<float> run(q4::backend & b, const std::vector<int32_t> & tok, q4::logits_mode mode, double * sec,
+                       int steps = 0) {
     const int32_t s = b.seq_new();
-    q4::seq_input in;
-    in.n      = (int64_t) tok.size();
-    in.tokens = tok.data();
-    q4::append_options o;
     std::vector<float> out;
-    o.logits     = mode;
-    o.logits_out = &out;
-    const auto t0 = std::chrono::steady_clock::now();
-    b.append(s, in, o);
+    const auto         t0 = std::chrono::steady_clock::now();
+    if (steps <= 0) {
+        q4::seq_input in;
+        in.n      = (int64_t) tok.size();
+        in.tokens = tok.data();
+        q4::append_options o;
+        o.logits     = mode;
+        o.logits_out = &out;
+        b.append(s, in, o);
+    } else {
+        for (size_t p = 0; p < tok.size(); p += (size_t) steps) {
+            q4::seq_input in;
+            in.n      = (int64_t) std::min<size_t>((size_t) steps, tok.size() - p);
+            in.tokens = tok.data() + p;
+            std::vector<float> part;  // this step's rows (the append fills its own output)
+            q4::append_options o;
+            o.logits     = mode;
+            o.logits_out = &part;
+            b.append(s, in, o);
+            out.insert(out.end(), part.begin(), part.end());
+        }
+    }
     *sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     b.seq_free(s);
     return out;
@@ -64,6 +80,78 @@ int argmax(const float * r, int64_t V, float * margin) {
     return a;
 }
 
+// KL(p_ref || p_test) of the softmax of two logit rows
+double kl_rows(const float * ref, const float * test, int64_t V) {
+    double mr = -1e300, mt = -1e300;
+    for (int64_t i = 0; i < V; ++i) {
+        mr = std::max(mr, (double) ref[i]);
+        mt = std::max(mt, (double) test[i]);
+    }
+    double zr = 0, zt = 0;
+    for (int64_t i = 0; i < V; ++i) {
+        zr += std::exp((double) ref[i] - mr);
+        zt += std::exp((double) test[i] - mt);
+    }
+    double kl = 0;
+    for (int64_t i = 0; i < V; ++i) {
+        const double lr = (double) ref[i] - mr - std::log(zr), lt = (double) test[i] - mt - std::log(zt);
+        kl += std::exp(lr) * (lr - lt);
+    }
+    return std::max(kl, 0.0);
+}
+
+// The cached reference's header (--ref FILE): everything its rows depend on, so a file another reference made (the
+// kernel lane on, another KV type, thread count, step size or model) is refused and rebuilt, not compared.
+struct ref_key {
+    size_t  n       = 0;  // logits rows
+    int64_t V       = 0;  // values of a row
+    int64_t lane    = 0;  // 1: the CPU kernel lane rounds the activations (MAYA_Q4_CPU_LANE set to a lane)
+    int64_t kv      = 0;  // 1 f16, 2 f32
+    int64_t threads = 0;
+    int64_t steps   = 0;  // the append size the rows were made with
+    int64_t n_layer = 0, n_embd = 0, n_expert = 0;
+};
+constexpr int64_t k_ref_tag = 0x0004514du;  // "q4M" + 1: the header's shape (a file without it is refused)
+
+// the CPU reference's logits rows, cached in a file (--ref FILE): the key above, then [n][V] floats. A file whose
+// header differs is refused (false) and the caller makes the reference again.
+bool ref_load(const std::string & path, const ref_key & k, std::vector<float> & out) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    int64_t hdr[10] = {};
+    bool    ok      = std::fread(hdr, sizeof(hdr), 1, f) == 1;
+    const int64_t want[10] = {k_ref_tag,           (int64_t) k.n, k.V,         k.lane,      k.kv,
+                              k.threads,           k.steps,         k.n_layer, k.n_embd,    k.n_expert};
+    if (ok) {
+        for (int i = 0; i < 10; ++i) {
+            ok = ok && hdr[i] == want[i];
+        }
+        if (!ok) {
+            std::printf("ref: %s was made by another reference (header differs), rebuilt\n", path.c_str());
+        }
+    }
+    if (ok) {
+        out.resize(k.n * (size_t) k.V);
+        ok = std::fread(out.data(), sizeof(float), out.size(), f) == out.size();
+    }
+    std::fclose(f);
+    return ok;
+}
+
+void ref_save(const std::string & path, const ref_key & k, const std::vector<float> & lc) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        return;
+    }
+    const int64_t hdr[10] = {k_ref_tag, (int64_t) k.n, k.V, k.lane, k.kv, k.threads, k.steps, k.n_layer, k.n_embd,
+                             k.n_expert};
+    std::fwrite(hdr, sizeof(hdr), 1, f);
+    std::fwrite(lc.data(), sizeof(float), lc.size(), f);
+    std::fclose(f);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -74,42 +162,49 @@ int main(int argc, char ** argv) {
     int         threads = 32;
     std::string kv      = "f16";
     double      tie     = 0.05;
+    double      kl_gate = 0;     // --kl: the most KL(reference || gpu) a position may reach and still pass
     bool        cpu_on  = true;
     bool        fast    = false;  // the default paths (fast GEMV) instead of the canonical ones (--repeatable)
     bool        mtp     = false;  // the MTP block on both; drafts compared after every 16 inputs
-    double      kl_max  = 0;      // the KL bar; 0: the default of the path taken (resolved below)
+    std::string ref;              // --ref FILE: the CPU reference's logits cached there (made when missing)
+    int         n_dec   = 64;     // --decode N: single-token steps timed
+    int         steps   = 0;      // --steps N: the goldens appended N tokens at a time (0: one append)
+    bool        speed_only = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--threads" && i + 1 < argc) {
+        if (a == "--ref" && i + 1 < argc) {
+            ref = argv[++i];
+        } else if (a == "--steps" && i + 1 < argc) {
+            steps = std::max(0, std::atoi(argv[++i]));
+        } else if (a == "--decode" && i + 1 < argc) {
+            n_dec = std::max(1, std::atoi(argv[++i]));
+        } else if (a == "--threads" && i + 1 < argc) {
             threads = std::atoi(argv[++i]);
         } else if (a == "--kv" && i + 1 < argc) {
             kv = argv[++i];
         } else if (a == "--tie" && i + 1 < argc) {
             tie = std::atof(argv[++i]);
         } else if (a == "--kl" && i + 1 < argc) {
-            kl_max = std::atof(argv[++i]);
+            kl_gate = std::atof(argv[++i]);
         } else if (a == "--fast") {
             fast = true;
-        } else if (a == "--repeatable") {
-            fast = false;
         } else if (a == "--mtp") {
             mtp = true;
+        } else if (a == "--speed-only") {  // only the speed runs (for a profiler)
+            speed_only = true;
+            cpu_on     = false;
         } else if (a == "--no-cpu") {
             cpu_on = false;
-        } else {
-            std::fprintf(stderr, "q4_real_gpu: unknown option %s (ignored)\n", a.c_str());
         }
     }
-    if (!(kl_max > 0)) {  // unset (or a NaN): the bar of the path, tight on the canonical one
-        kl_max = fast ? 1e-2 : 1e-9;
+    int fail = 0;
+    if (!(kl_gate > 0)) {  // unset: the bar of the path taken, tight on the canonical one
+        kl_gate = fast ? 1e-2 : 1e-9;
     }
-    // The parity reference is the CPU backend's canonical arithmetic: FP32 activations over rows decoded exactly.
-    // Its kernel lane (docs/qwen4moe/CPU_LANE.md) rounds every activation row to the weight type's 8-bit partner
-    // format, which is llama.cpp's CPU backend arithmetic, not this engine's: a comparison against it measures that
-    // rounding (5e-4 for a Q8_0 weight, 2e-2 for Q4_K/IQ1_S at the real model's widths) and reads as a GPU defect.
-    // MAYA_Q4_CPU_LANE=off unless the caller sets it (the lane itself: set the variable to avx2, avx512, ... ).
+    // The reference is the CPU backend's canonical FP32 arithmetic unless the caller picks a lane: the kernel lane
+    // rounds every activation row to the weight type's 8-bit partner format (llama.cpp's CPU arithmetic, not this
+    // engine's), and a comparison against it measures that rounding, not the GPU (docs/qwen4moe/CPU_LANE.md).
     setenv("MAYA_Q4_CPU_LANE", "off", 0);
-    int rc = 0;
     try {
         auto                       m   = q4::model::load(argv[1]);
         const int64_t              V   = m->hp().n_vocab;
@@ -172,54 +267,65 @@ int main(int argc, char ** argv) {
             }
             return 0;
         }
-        const char * lane = std::getenv("MAYA_Q4_CPU_LANE");
-        std::printf("%s: %zu tokens; reference lane %s; %s path; KL bar %.3g; %s\n", argv[2], tok.size(),
-                    lane ? lane : "(unset)", fast ? "fast" : "repeatable", kl_max, gpu->info().description.c_str());
-        const std::vector<float> lg = run(*gpu, tok, q4::logits_mode::all, &tg);
+        std::printf("%s: %zu tokens; %s\n", argv[2], tok.size(), gpu->info().description.c_str());
+        const std::vector<float> lg = speed_only ? std::vector<float>() : run(*gpu, tok, q4::logits_mode::all, &tg, steps);
         if (cpu_on) {
             q4::cpu_backend_options co;
             co.n_threads = threads;
             co.n_ctx     = 4096;
             co.n_seq_max = 1;
-            auto cpu     = q4::make_cpu_backend(*m, co);
-            const std::vector<float> lc = run(*cpu, tok, q4::logits_mode::all, &tc);
+            std::vector<float> lc;
+            ref_key            rk;
+            rk.n        = tok.size();
+            rk.V        = V;
+            rk.lane     = std::strcmp(std::getenv("MAYA_Q4_CPU_LANE"), "off") == 0 ? 0 : 1;
+            rk.kv       = kv == "f32" ? 2 : 1;
+            rk.threads  = threads;
+            rk.steps    = steps;
+            rk.n_layer  = (int64_t) m->hp().n_layer;
+            rk.n_embd   = (int64_t) m->hp().n_embd;
+            rk.n_expert = (int64_t) m->hp().n_expert;
+            if (ref.empty() || !ref_load(ref, rk, lc)) {
+                auto cpu = q4::make_cpu_backend(*m, co);
+                lc       = run(*cpu, tok, q4::logits_mode::all, &tc, steps);
+                if (!ref.empty() && lc.size() == tok.size() * (size_t) V) {
+                    ref_save(ref, rk, lc);
+                }
+            }
+            if (lg.size() != tok.size() * (size_t) V || lc.size() != lg.size()) {
+                std::printf("logits rows: gpu %zu, cpu %zu values, %zu expected\nRESULT: FAIL\n", lg.size(), lc.size(),
+                            tok.size() * (size_t) V);
+                return 1;
+            }
             int    bad = 0, ties = 0;
-            double worst = 0, worst_kl = 0;
+            double worst = 0, kl_sum = 0, kl_max = 0;
             for (size_t p = 0; p < tok.size(); ++p) {
                 float      mg = 0, mc = 0;
                 const int  ag = argmax(lg.data() + p * V, V, &mg), ac = argmax(lc.data() + p * V, V, &mc);
-                double     d2 = 0, r2 = 0, mxg = -1e300, mxc = -1e300;
+                double     d2 = 0, r2 = 0;
                 for (int64_t i = 0; i < V; ++i) {
                     const double d = (double) lg[p * V + i] - lc[p * V + i];
                     d2 += d * d;
-                    r2 += (double) lc[p * V + i] * (double) lc[p * V + i];
-                    mxg = std::max(mxg, (double) lg[p * V + i]);
-                    mxc = std::max(mxc, (double) lc[p * V + i]);
+                    r2 += (double) lc[p * V + i] * lc[p * V + i];
                 }
-                double sg = 0, sc = 0;
-                for (int64_t i = 0; i < V; ++i) {
-                    sg += std::exp((double) lg[p * V + i] - mxg);
-                    sc += std::exp((double) lc[p * V + i] - mxc);
-                }
-                const double lseg = mxg + std::log(sg), lsec = mxc + std::log(sc);
-                double       kl   = 0;  // KL(reference || gpu) over the full rows
-                for (int64_t i = 0; i < V; ++i) {
-                    const double lr = (double) lc[p * V + i] - lsec;
-                    kl += std::exp(lr) * (lr - ((double) lg[p * V + i] - lseg));
-                }
-                worst_kl = std::max(worst_kl, kl);
-                worst    = std::max(worst, std::sqrt(d2 / std::max(r2, 1e-30)));
+                worst          = std::max(worst, std::sqrt(d2 / std::max(r2, 1e-30)));
+                const double k = kl_rows(lc.data() + p * V, lg.data() + p * V, V);
+                kl_sum += k;
+                kl_max = std::max(kl_max, k);
                 if (ag != ac) {
                     (mc > tie ? bad : ties) += 1;
                     std::printf("  pos %zu: gpu %d, cpu %d (cpu margin %.4f)\n", p, ag, ac, mc);
                 }
             }
             std::printf("next tokens: %zu positions, %d differ above the %.3g margin, %d near-ties; worst row rel %.3e; "
-                        "KL(reference||gpu) max %.3e (bar %.3g); cpu %.1f s\n", tok.size(), bad, tie, ties, worst,
-                        worst_kl, kl_max, tc);
-            if (bad > 0 || worst_kl > kl_max) {
+                        "KL mean %.3e max %.3e (gate %.3g); cpu %.1f s\n", tok.size(), bad, tie, ties, worst,
+                        kl_sum / (double) tok.size(), kl_max, kl_gate, tc);
+            if (kl_max > kl_gate) {
+                std::printf("KL: max %.3e is above the gate %.3g\n", kl_max, kl_gate);
+            }
+            if (bad > 0 || kl_max > kl_gate) {
                 std::printf("RESULT: FAIL\n");
-                rc = 1;
+                fail = 1;
             }
             if (mtp) {  // drafts (3, p_min 0) after every 16 inputs, the next input as `last`, on both
                 co.mtp    = true;
@@ -253,6 +359,10 @@ int main(int argc, char ** argv) {
                 std::printf("drafts: %d of %d rounds equal; p diff %.3e; gpu %.1f ms per 3-draft round\n", n_same,
                             n_cmp, pd, n_cmp ? 1e3 * tdr / n_cmp : 0.0);
                 gpu->seq_free(sg);
+                if (n_same < n_cmp) {
+                    std::printf("RESULT: FAIL (drafts)\n");
+                    fail = 1;
+                }
             }
         }
         // speed: the prompt in one call (last row), then 32 single-token steps
@@ -267,18 +377,21 @@ int main(int argc, char ** argv) {
         gpu->append(s, in, o);
         const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         t0              = std::chrono::steady_clock::now();
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < n_dec; ++i) {
             const int32_t t = tok[(size_t) i % tok.size()];
             in.n            = 1;
             in.tokens       = &t;
             gpu->append(s, in, o);
         }
         const double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("gpu: prompt %.1f tok/s (%zu tokens), decode %.2f tok/s; teacher-forced all rows %.1f s\n",
-                    (double) tok.size() / tp, tok.size(), 32.0 / td, tg);
+        std::printf("gpu: prompt %.1f tok/s (%zu tokens), decode %.2f tok/s (%.2f ms/token); teacher-forced all rows "
+                    "%.1f s\n", (double) tok.size() / tp, tok.size(), n_dec / td, 1e3 * td / n_dec, tg);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "q4_real_gpu: %s\n", e.what());
         return 2;
     }
-    return rc;
+    if (fail == 0) {
+        std::printf("RESULT: PASS\n");
+    }
+    return fail;
 }

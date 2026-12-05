@@ -29,7 +29,8 @@ struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (n
 struct q4a_hc;      // gpu/q4a_hc.h (G6)
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
-struct q4a_attn;    // gpu/q4a_attn.h (G8): attention prep, attention, merge
+struct q4a_attn;    // gpu/q4a_attn.h (G8): attention, merge
+struct q4a_attn_prep;  // gpu/q4a_attn.h (G8): attention prep
 struct q4a_qsa;     // gpu/q4a_attn.h (G8): indexer pools, scores, top-k
 struct q4a_gdn;     // gpu/q4a_gdn.h (G9)
 struct q4a_ple;     // gpu/q4a_ple.h (G10)
@@ -123,7 +124,7 @@ class q4_dev_ops {
     virtual void moe_fill(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7 prefill: slot lists
     virtual void moe_up(const q4_launch & l, const q4a_moe & a)        = 0;  // 4.7
     virtual void moe_down(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7
-    virtual void attn_prep(const q4_launch & l, const q4a_attn & a)    = 0;  // 4.8.2
+    virtual void attn_prep(const q4_launch & l, const q4a_attn_prep & a) = 0;  // 4.8.2
     virtual void qsa_pool(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.3
     virtual void qsa_score(const q4_launch & l, const q4a_qsa & a)     = 0;  // 4.8.5
     virtual void qsa_topk(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.6
@@ -160,7 +161,7 @@ class q4_dev_ops {
     X(moe_fill, q4a_moe)   \
     X(moe_up, q4a_moe)     \
     X(moe_down, q4a_moe)   \
-    X(attn_prep, q4a_attn) \
+    X(attn_prep, q4a_attn_prep) \
     X(qsa_pool, q4a_qsa)   \
     X(qsa_score, q4a_qsa)  \
     X(qsa_topk, q4a_qsa)   \
