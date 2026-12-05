@@ -1,0 +1,303 @@
+// Project Maya - qwen4moe
+//
+// q4_exl3.cpp - EXL3 weights on the CPU, and an EXL3 model directory read as the GGUF it stands for (q4_exl3.h,
+// docs/qwen4moe/EXL3.md). Specification: exllamav3 (MIT, Copyright (c) 2025 turboderp), as EXL3.md states it; the
+// HF -> GGUF tensor map is llama.cpp's convert_hf_to_gguf.py for qwen4exp at c1ba741d (ref/llama.cpp-qwen4/conversion).
+
+#include "q4_exl3.h"
+
+#include "q4_check.h"
+#include "q4_os.h"
+#include "q4_quant.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+namespace q4 {
+
+namespace {
+
+// ---- FP16 rounding of an exact value (round to nearest, ties to even), returned as the float it rounds to -------
+
+float round_fp16(double v) {
+    if (v == 0.0 || !std::isfinite(v)) {
+        return (float) v;
+    }
+    int e = 0;
+    (void) std::frexp(std::fabs(v), &e);           // |v| in [2^(e-1), 2^e)
+    const int    ex  = std::max(e - 1, -14);        // the binade, subnormals at the bottom
+    const double ulp = std::ldexp(1.0, ex - 10);    // 11 significant bits
+    const double q   = std::nearbyint(v / ulp);     // the default rounding mode: to nearest, ties to even
+    return (float) (q * ulp);                       // (exact in float; an overflow is not reachable from a codebook)
+}
+
+float fp16f(uint16_t h) { return fp16_to_fp32(h); }
+
+// ---- codebooks (EXL3.md 3) -----------------------------------------------------------------------------------------
+
+float cb_mul1(uint32_t s) {
+    const uint32_t x   = s * 0x83DCD12Du;
+    const uint32_t sum = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+    // (1024 + sum) as FP16 times 0x1eee plus 0xc931, one rounding (the device's FP16 fma)
+    return round_fp16((double) (1024u + sum) * (double) fp16f(0x1eee) + (double) fp16f(0xc931));
+}
+
+float cb_lop3(uint32_t x) {  // (x & 0x8fff8fff) ^ 0x3b603b60 as two FP16 halves, their FP16 sum
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    return round_fp16((double) fp16f((uint16_t) (x & 0xffffu)) + (double) fp16f((uint16_t) (x >> 16)));
+}
+
+float cb_mcg(uint32_t s) { return cb_lop3(s * 0xCBAC1FEDu); }
+float cb_3inst(uint32_t s) { return cb_lop3(s * 89226354u + 64248484u); }
+
+// The tile permutation (EXL3.md 2): position t of the bitstream is element perm[t] (row-major r * 16 + c) of the tile
+struct tile_perm {
+    uint8_t p[256];
+    tile_perm() {
+        for (int t = 0; t < 32; ++t) {
+            const int r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
+            const int c0 = t / 4, c1 = c0 + 8;
+            const int v[8] = {r0 * 16 + c0, r1 * 16 + c0, r2 * 16 + c0, r3 * 16 + c0,
+                              r0 * 16 + c1, r1 * 16 + c1, r2 * 16 + c1, r3 * 16 + c1};
+            for (int k = 0; k < 8; ++k) {
+                p[t * 8 + k] = (uint8_t) v[k];
+            }
+        }
+    }
+};
+const tile_perm k_perm;
+
+}  // namespace
+
+const float * exl3_codebook(int cb) {
+    static std::once_flag    once[3];
+    static std::vector<float> tab[3];
+    if (cb < 0 || cb > 2) {
+        throw error("EXL3: unknown codebook " + std::to_string(cb));
+    }
+    std::call_once(once[cb], [cb] {
+        tab[cb].resize(65536);
+        for (uint32_t s = 0; s < 65536; ++s) {
+            tab[cb][s] = cb == 2 ? cb_mul1(s) : cb == 1 ? cb_mcg(s) : cb_3inst(s);
+        }
+    });
+    return tab[cb].data();
+}
+
+void exl3_decode_tile(const uint8_t * tile, int K, const float * codebook, float * out256) {
+    // the stream as 32-bit words, each the little-endian pair of two 16-bit words of the file; bits read MSB first
+    const int nw = 8 * K;
+    uint32_t  w[64];
+    for (int i = 0; i < nw; ++i) {
+        uint16_t lo, hi;
+        std::memcpy(&lo, tile + 4 * i, 2);
+        std::memcpy(&hi, tile + 4 * i + 2, 2);
+        w[i] = (uint32_t) lo | ((uint32_t) hi << 16);
+    }
+    const int nbits = 256 * K;
+    for (int t = 0; t < 256; ++t) {
+        // position t's state: the 16 bits that end at bit (t + 1) K of the circular stream
+        const int end = ((t + 1) * K) % nbits;  // exclusive end; the window is [end - 16, end) mod nbits
+        uint32_t  s   = 0;
+        for (int b = 0; b < 16; ++b) {
+            const int bit = (end - 16 + b + nbits) % nbits;
+            s = (s << 1) | ((w[bit >> 5] >> (31 - (bit & 31))) & 1u);
+        }
+        out256[k_perm.p[t]] = codebook[s];
+    }
+}
+
+void exl3_had128(float * x) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = 0; i < 128; i += 2 * h) {
+            for (int j = i; j < i + h; ++j) {
+                const float a = x[j], b = x[j + h];
+                x[j]     = a + b;
+                x[j + h] = a - b;
+            }
+        }
+    }
+    const float sc = 0.08838834764831845f;  // 1 / sqrt(128)
+    for (int i = 0; i < 128; ++i) {
+        x[i] *= sc;
+    }
+}
+
+namespace {
+
+struct exl3_dims {
+    int64_t         n_in, n_out, kt, nt;
+    int             K;
+    const uint8_t * trellis;
+    const uint16_t *suh, *svh;
+    const float *   cb;
+};
+
+exl3_dims dims_of(const gguf_tensor & w, int64_t slice) {
+    if (!is_exl3_type(w.type) || w.x3 == nullptr) {
+        throw error("tensor " + w.name + " is not an EXL3 matrix");
+    }
+    exl3_dims d;
+    d.n_in    = w.ne[0];
+    d.n_out   = w.ne[1];
+    d.kt      = d.n_in / 16;
+    d.nt      = d.n_out / 16;
+    d.K       = w.x3->K;
+    d.trellis = w.data + (uint64_t) slice * exl3_slice_bytes(d.K, d.n_in, d.n_out);
+    d.suh     = w.x3->suh + (uint64_t) slice * (uint64_t) d.n_in;
+    d.svh     = w.x3->svh + (uint64_t) slice * (uint64_t) d.n_out;
+    d.cb      = exl3_codebook(w.x3->cb);
+    return d;
+}
+
+// xh = H(x * suh) per block of 128, for T inputs
+void input_transform(const exl3_dims & d, const float * x, int64_t xs, int64_t T, float * xh) {
+    for (int64_t t = 0; t < T; ++t) {
+        float * o = xh + t * d.n_in;
+        for (int64_t i = 0; i < d.n_in; ++i) {
+            o[i] = x[t * xs + i] * fp16f(d.suh[i]);
+        }
+        for (int64_t b = 0; b < d.n_in; b += 128) {
+            exl3_had128(o + b);
+        }
+    }
+}
+
+// yr[t][o] for the output tile columns [nb0, nb1): sum over the inputs in order (tile rows, then rows in a tile)
+void tile_columns(const exl3_dims & d, const float * xh, int64_t T, int64_t nb0, int64_t nb1, float * yr) {
+    const uint64_t tb = exl3_tile_bytes(d.K);
+    float          tile[256];
+    std::vector<float> acc((size_t) (T * 16));
+    for (int64_t nb = nb0; nb < nb1; ++nb) {
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (int64_t kb = 0; kb < d.kt; ++kb) {
+            exl3_decode_tile(d.trellis + ((uint64_t) kb * (uint64_t) d.nt + (uint64_t) nb) * tb, d.K, d.cb, tile);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * xr = xh + t * d.n_in + kb * 16;
+                float *       a  = acc.data() + t * 16;
+                for (int r = 0; r < 16; ++r) {
+                    const float xv = xr[r];
+                    for (int c = 0; c < 16; ++c) {
+                        a[c] += tile[r * 16 + c] * xv;
+                    }
+                }
+            }
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            std::memcpy(yr + t * d.n_out + nb * 16, acc.data() + t * 16, 16 * sizeof(float));
+        }
+    }
+}
+
+// y = H(yr) * svh per block of 128
+void output_transform(const exl3_dims & d, float * yr, int64_t T, float * y, int64_t ys) {
+    for (int64_t t = 0; t < T; ++t) {
+        float * r = yr + t * d.n_out;
+        for (int64_t b = 0; b < d.n_out; b += 128) {
+            exl3_had128(r + b);
+        }
+        for (int64_t o = 0; o < d.n_out; ++o) {
+            y[t * ys + o] = r[o] * fp16f(d.svh[o]);
+        }
+    }
+}
+
+}  // namespace
+
+void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
+                 int n_threads) {
+    if (T <= 0) {
+        return;
+    }
+    const exl3_dims    d = dims_of(w, slice);
+    std::vector<float> xh((size_t) (T * d.n_in)), yr((size_t) (T * d.n_out));
+    input_transform(d, x, xs, T, xh.data());
+    const int nth = std::max(1, std::min<int>(n_threads, (int) d.nt));
+    if (nth == 1) {
+        tile_columns(d, xh.data(), T, 0, d.nt, yr.data());
+    } else {
+        std::vector<std::thread> th;
+        for (int k = 0; k < nth; ++k) {
+            const int64_t a = d.nt * k / nth, b = d.nt * (k + 1) / nth;
+            th.emplace_back([&, a, b] { tile_columns(d, xh.data(), T, a, b, yr.data()); });
+        }
+        for (std::thread & t : th) {
+            t.join();
+        }
+    }
+    output_transform(d, yr.data(), T, y, ys);
+}
+
+void exl3_matmul_parts(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y,
+                       int64_t ys, const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par) {
+    if (T <= 0) {
+        return;
+    }
+    const exl3_dims    d = dims_of(w, slice);
+    std::vector<float> xh((size_t) (T * d.n_in)), yr((size_t) (T * d.n_out));
+    input_transform(d, x, xs, T, xh.data());
+    par(d.nt, [&](int64_t a, int64_t b) { tile_columns(d, xh.data(), T, a, b, yr.data()); });
+    output_transform(d, yr.data(), T, y, ys);
+}
+
+void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out) {
+    // column by column of the identity: the matrix applied to every unit input
+    const exl3_dims    d = dims_of(w, slice);
+    std::vector<float> e((size_t) d.n_in, 0.0f), col((size_t) d.n_out);
+    for (int64_t i = 0; i < d.n_in; ++i) {
+        e[(size_t) i] = 1.0f;
+        exl3_matmul(w, slice, e.data(), d.n_in, 1, col.data(), d.n_out, 1);
+        e[(size_t) i] = 0.0f;
+        for (int64_t o = 0; o < d.n_out; ++o) {
+            out[o * d.n_in + i] = col[(size_t) o];
+        }
+    }
+}
+
+void exl3_ring_row(const gguf_tensor & t, uint64_t row, float * out) {
+    if (!is_exl3_ring_type(t.type) || t.x3 == nullptr) {
+        throw error("tensor " + t.name + " is not an EXL3 n-gram table");
+    }
+    const int       K   = t.x3->K;
+    const int64_t   dim = t.ne[0];
+    const uint64_t  rb  = row_bytes(t.type, dim);
+    const uint8_t * p   = t.data + row * rb;
+    uint16_t        sc;
+    std::memcpy(&sc, p, 2);
+    const float   scale = fp16f(sc);
+    const int64_t words = dim * K / 16;
+    // the symbol of every position: K bits at bit i K of the little-endian 16-bit words, read through two words
+    std::vector<uint32_t> sym((size_t) dim);
+    auto                  word = [&](int64_t i) {
+        uint16_t v;
+        std::memcpy(&v, p + 2 + 2 * (i % words), 2);
+        return (uint32_t) v;
+    };
+    for (int64_t i = 0; i < dim; ++i) {
+        const int64_t  bit = i * K;
+        const uint32_t win = word(bit >> 4) | (word((bit >> 4) + 1) << 16);
+        sym[(size_t) i]    = (win >> (bit & 15)) & ((1u << K) - 1u);
+    }
+    const auto &   off  = t.x3->head_offsets;
+    const int64_t  head = (int64_t) (std::upper_bound(off.begin(), off.end(), row) - off.begin()) - 1;
+    const float *  cb   = exl3_codebook(t.x3->cb);
+    const int      nj   = (15 + K) / K;
+    for (int64_t i = 0; i < dim; ++i) {
+        uint32_t s = 0;
+        for (int j = 0; j < nj; ++j) {
+            s |= sym[(size_t) ((i - j + dim * nj) % dim)] << (j * K);
+        }
+        s &= 0xffffu;
+        const float bias = head >= 0 ? fp16f(t.x3->head_bias[(uint64_t) head * (uint64_t) dim + (uint64_t) i]) : 0.0f;
+        out[i]           = cb[s] * scale + bias;
+    }
+}
+
+}  // namespace q4

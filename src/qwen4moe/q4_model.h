@@ -196,6 +196,10 @@ struct layer_tensors {
 
     // MTP block only
     const gguf_tensor * nextn_eh_proj = nullptr;       // [2 * n_embd, n_embd]
+    // eh_proj as two matrices whose outputs add, eh_proj([e ; h]) = eh_proj_embd(e) + eh_proj_hidden(h): an EXL3
+    // model's fc_embedding and fc_hidden (q4_exl3.h), which no one matrix holds. Set instead of nextn_eh_proj.
+    const gguf_tensor * nextn_eh_proj_embd = nullptr;    // [n_embd, n_embd]
+    const gguf_tensor * nextn_eh_proj_hidden = nullptr;  // [n_embd, n_embd]
     const gguf_tensor * nextn_enorm = nullptr;         // [n_embd]
     const gguf_tensor * nextn_hnorm = nullptr;         // [n_embd, hc]
     const gguf_tensor * nextn_hc_head_norm = nullptr;  // [n_embd, hc]

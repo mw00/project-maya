@@ -6,6 +6,7 @@
 // that each step reproduces; the code is written for this engine.
 
 #include "q4_ref.h"
+#include "q4_exl3.h"
 
 #include "q4_quant.h"
 #include "q4_rope_math.h"
@@ -110,6 +111,10 @@ struct wmat {
     int64_t         n_in  = 0;
     int64_t         n_out = 0;
     uint64_t        rb    = 0;
+    // an EXL3 matrix (q4_exl3.h): its tensor and slice, multiplied by exl3_matmul (its rows cannot be decoded alone);
+    // an n-gram ring table (T_EXL3_RING) keeps its tensor too, for exl3_ring_row
+    const gguf_tensor * x3t   = nullptr;
+    int64_t             slice = 0;
 
     explicit operator bool() const { return data != nullptr; }
     const uint8_t * row(int64_t o) const { return data + (uint64_t) o * rb; }
@@ -118,6 +123,16 @@ struct wmat {
 wmat view2d(const gguf_tensor * t, int64_t slice = 0) {
     wmat w;
     if (t == nullptr) {
+        return w;
+    }
+    if (is_exl3_type(t->type) || is_exl3_ring_type(t->type)) {
+        w.type  = t->type;
+        w.n_in  = t->ne[0];
+        w.n_out = t->ne[1];
+        w.rb    = row_bytes(t->type, t->ne[0]);
+        w.data  = t->data;
+        w.x3t   = t;
+        w.slice = slice;
         return w;
     }
     if (!quant_can_dequantize(t->type)) {
@@ -250,6 +265,7 @@ struct layer_w {
 
     // MTP block
     wmat eh_proj;
+    wmat eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (an EXL3 model's: q4_model.h)
     vecf enorm, hnorm, head_norm;
     wmat head_down, head_up;
 };
@@ -671,6 +687,8 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
 
         if (il >= hp.n_layer) {
             L.eh_proj   = view2d(t.nextn_eh_proj);
+            L.eh_proj_e = view2d(t.nextn_eh_proj_embd);
+            L.eh_proj_h = view2d(t.nextn_eh_proj_hidden);
             L.enorm     = load_vec(t.nextn_enorm);
             L.hnorm     = load_vec(t.nextn_hnorm);
             L.head_norm = load_vec(t.nextn_hc_head_norm);
@@ -763,6 +781,11 @@ void ref_engine::impl::dump_i(const char * name, int il, const int32_t * data, i
 // y[t*ys + o] = row o of w . x[t*xs ...]: split over output rows; each output is one dot product in a fixed order
 void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
     if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    if (w.x3t != nullptr) {  // EXL3 (q4_exl3.h): the output tiles spread over the pool
+        exl3_matmul_parts(*w.x3t, w.slice, x, xs, T, y, ys,
+                          [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); });
         return;
     }
     if (lane != nullptr) {  // [cpu lane]
@@ -1791,7 +1814,8 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
 
     // [cpu lane] the experts and the shared expert through the kernel lane: the float operations below around the
     // lane's products (the dumps need the path below; a shared expert without its gate is scaled by sigmoid(0) there)
-    if (lane != nullptr && !dumping() && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
+    const bool exl3_ffn = L.down_e.empty() ? false : L.down_e[0].x3t != nullptr;
+    if (lane != nullptr && !dumping() && !exl3_ffn && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
         auto view = [](const wmat & w) { return cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}; };
         std::vector<cpu::wmat_view> v[4];  // gate_up, gate, up, down
         const std::vector<wmat> *   src[4] = {&L.gate_up_e, &L.gate_e, &L.up_e, &L.down_e};
@@ -1988,7 +2012,11 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
                 if (r < 0 || r >= ple_tab.n_out) {
                     throw error("ref_engine: PLE row out of range");
                 }
-                dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                if (ple_tab.x3t != nullptr) {  // an EXL3 n-gram ring table (q4_exl3.h)
+                    exl3_ring_row(*ple_tab.x3t, (uint64_t) r, buf.data());
+                } else {
+                    dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                }
                 float * dst = ple_emb.data() + t * n_embd + h * ple_hd;
                 for (int64_t i = 0; i < ple_hd; ++i) {
                     dst[i] = has_ple_scale ? buf[i] * ple_scale : buf[i];
@@ -2138,7 +2166,22 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
 
     // eh_proj([enorm(e); hnorm(h_s)]) for every stream s
     vecf res((size_t) (T * hc_dim));
-    matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    if (L.eh_proj) {
+        matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    } else {
+        // eh_proj_embd(enorm(e)) once a token, eh_proj_hidden(hnorm(h_s)) a stream, added
+        vecf pe((size_t) (T * n_embd));
+        matmul(L.eh_proj_e, en.data(), n_embd, T, pe.data(), n_embd);
+        matmul(L.eh_proj_h, hn.data(), n_embd, T * hc, res.data(), n_embd);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t s = 0; s < hc; ++s) {
+                float * r = res.data() + (t * hc + s) * n_embd;
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    r[i] += pe[(size_t) (t * n_embd + i)];
+                }
+            }
+        }
+    }
     dump("mtp_eh_proj", il, res.data(), n_embd, hc, T);
 
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
