@@ -1,5 +1,6 @@
 """tools/test_setup_qwen4.py - Qwen4-35B-A3B's setup on maya-qwen4, as Strata v0.2.26 sets the model up: its names and
-ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, and the config.
+ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, the MTP drafter, and the
+config.
 
     python -m unittest tools.test_setup_qwen4
 """
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +30,7 @@ SHARD1 = {"ud-q4_k_xl": ("UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.
                          "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")}
 SHARD2 = ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240,
           "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")
+MTP_REPO = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/"
 
 
 class Failed(Exception):
@@ -229,6 +232,18 @@ class Plan(unittest.TestCase):
         got = maya.qwen4_plan("ud-q4_k_xl", 96, 128, 131072, unified=True)
         self.assertEqual((round(got[0], 4), round(got[1], 4), got[2]), (26.0254, 44.7544, "unified"))
 
+    def test_with_the_drafter(self):
+        """gguf_plan with mtp (its default): the drafter's 923 MiB on the card too, the figures Strata prints."""
+        for quant, vram, ram, ctx, need, ram_need, mode in (
+                ("ud-q4_k_xl", 48, 125, 131072, 26.9267, 16.7291, "resident"),
+                ("ud-q4_k_xl", 24, 64, 131072, 26.9267, 19.6558, "hybrid"),
+                ("ud-q4_k_xl", 24.5, 26, 131072, 26.9267, 19.1558, "hybrid"),
+                ("ud-iq3_xxs", 12, 32, 32768, 18.854, 23.5831, "hybrid")):
+            got = maya.qwen4_plan(quant, vram, ram, ctx, mtp=True)
+            self.assertEqual((round(got[0], 4), round(got[1], 4), got[2]), (need, ram_need, mode))
+        got = maya.qwen4_plan("ud-q4_k_xl", 96, 128, 131072, unified=True, mtp=True)
+        self.assertEqual((round(got[0], 4), round(got[1], 4), got[2]), (26.9267, 45.6558, "unified"))
+
     def test_kv_resident(self):
         """Strata's elastic K/V (gpu_fit.unsloth_kv_resident_default from 64K up): the older K/V pages in RAM."""
         for vram, ram, ctx, n in ((48, 125, 131072, 32768), (48, 125, 65536, None), (25, 64, 65536, None),
@@ -332,6 +347,63 @@ class Prepare(Quiet):
         self.assertTrue((self.m / "trunk40.gguf").exists())
 
 
+class Drafter(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.m = self.d / "Qwen4-35B-A3B"
+        self.m.mkdir()
+        self.cmds, self.fail_at = [], None
+
+    def run_(self, cmd, env=None, check=True, **k):
+        self.assertFalse(check)
+        self.assertTrue(env["MAYA_GGUF_PY"].endswith("gguf-py"))
+        name = Path(cmd[1]).name
+        self.cmds.append([name] + [str(c) for c in cmd[2:]])
+        out = Path(cmd[cmd.index("--out") + 1])
+        if name == self.fail_at:
+            return SimpleNamespace(returncode=1)
+        if name == "mtp_rt.py":
+            out.mkdir(parents=True)
+            for f in ("experts.bin", "experts.txt", "dense.bin", "dense.txt"):
+                (out / f).write_text("x")
+        elif name == "mtp_fetch.py":
+            (out / "tensors").mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(returncode=0)
+
+    def make(self):
+        with patch.object(maya, "run", self.run_):
+            return maya.qwen4_mtp_step(self.m, self.d / "llama")
+
+    def test_strata_chain(self):
+        """Strata v0.2.26's BF16 route: the `mtp.*` tensors of Qwen's repo at its pinned revision, the experts as
+        Q8_0, the runtime files; the fetched tensors go once the runtime is made."""
+        work, part = self.m / "mtp-bf16", self.m / "mtp-rt.part"
+        self.assertEqual(self.make(), self.m / "mtp-rt")
+        self.assertEqual(self.cmds, [
+            ["mtp_fetch.py", "fetch", "--out", str(work), "--repo", MTP_REPO],
+            ["mtp_pack.py", "--src", str(work), "--experts", "q8_0", "--out", str(work / "mtp-q8_0.gguf")],
+            ["mtp_rt.py", "--gguf", str(work / "mtp-q8_0.gguf"), "--out", str(part)]])
+        self.assertTrue((self.m / "mtp-rt" / "dense.txt").is_file())
+        self.assertFalse(work.exists() or part.exists())
+
+    def test_made_once(self):
+        self.make()
+        self.cmds.clear()
+        self.assertEqual(self.make(), self.m / "mtp-rt")
+        self.assertEqual(self.cmds, [])
+
+    def test_a_failing_step_means_no_drafting(self):
+        """One warning and no drafter: the model runs without it; what was fetched stays for the next setup."""
+        for tool in ("mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"):
+            with self.subTest(tool=tool):
+                self.fail_at, self.cmds, self.said[:] = tool, [], []
+                self.assertIsNone(self.make())
+                self.assertEqual(self.cmds[-1][0], tool)
+                self.assertFalse((self.m / "mtp-rt").exists())
+                self.assertTrue(any("without drafting" in s for s in self.said), self.said)
+        self.assertTrue((self.m / "mtp-bf16" / "tensors").is_dir())
+
+
 class Config(Quiet):
     def setUp(self):
         super().setUp()
@@ -341,11 +413,11 @@ class Config(Quiet):
         self.trunk, self.shard2, self.profile = (self.m / "trunk40.gguf", self.m / SHARD2[0],
                                                  self.m / "expert-profile-40x256.bin")
 
-    def write(self, a=None, pc=None, ctx=131072, vram=48.0, ram=125.0, unified=False, quant="ud-q4_k_xl"):
+    def write(self, a=None, pc=None, ctx=131072, vram=48.0, ram=125.0, unified=False, quant="ud-q4_k_xl", mtp=None):
         with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
             p = maya.write_config_qwen4(a or A(), pc or {"gpus": [{"index": 1}]}, {"lib_dirs": ["/l"]}, self.pack,
                                         self.trunk, self.shard2, self.profile, ctx, self.d, self.m, quant, vram, ram,
-                                        unified)
+                                        unified, mtp)
         return p, json.loads(p.read_text())
 
     def test_strata_args(self):
@@ -383,6 +455,23 @@ class Config(Quiet):
         _, c = self.write(a=A(vram_reserve_mib=2048))
         self.assertEqual(c["args"][c["args"].index("--vram-reserve-mib") + 1], "2048")
 
+    def test_with_the_drafter(self):
+        """Strata's mtp_engine_args for the GGUF build: --mtp <runtime> with its one --spec 3 and --spec-min-p 0.5."""
+        rt = self.m / "mtp-rt"
+        _, c = self.write(mtp=rt)
+        i = c["args"].index("--mtp")
+        self.assertEqual(c["args"][i:i + 6], ["--mtp", str(rt), "--spec", "3", "--spec-min-p", "0.5"])
+        self.assertEqual((c["args"].count("--spec"), c["args"][i - 2:i]), (1, ["--kv", "int8"]))
+
+    def test_again_keeps_drafting_off(self):
+        """The Models page's Drafting: none (--mtp-max-t 1) stays through a setup again that has the drafter."""
+        (self.d / "maya-qwen4-35b-a3b-ud-q4_k_xl.json").write_text(json.dumps({"exe": "x", "args": [
+            "--mtp", "old", "--mtp-max-t", "1"]}))
+        _, c = self.write(mtp=self.m / "mtp-rt")
+        self.assertEqual(c["args"][c["args"].index("--mtp-max-t") + 1], "1")
+        _, c = self.write()
+        self.assertNotIn("--mtp-max-t", c["args"])
+
 
 class Flow(Quiet):
     def steps(self, files, before=()):
@@ -398,6 +487,7 @@ class Flow(Quiet):
                                 lambda a, pc, geometry: calls.append(("build", geometry)) or {}),
                    patch.object(maya, "qwen4_model_step", lambda a, d, q, models=None: files),
                    patch.object(maya, "qwen4_prepare_step", lambda a, d, f, llama, q: (d / "t", d / "p", d / "e")),
+                   patch.object(maya, "qwen4_mtp_step", lambda d, llama: calls.append(("mtp", d)) or d / "mtp-rt"),
                    patch.object(maya, "write_config_qwen4", lambda *x: calls.append(("config",) + x[7:]) or
                                 self.d / "cfg.json")]
         for p in patches:
@@ -409,10 +499,10 @@ class Flow(Quiet):
         calls = self.steps([self.d / "s1", self.d / "s2"])
         self.assertEqual(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {}),
                          self.d / "cfg.json")
-        self.assertEqual(calls[:3], [("pc", "qwen4"), ("ctx", None, 131072), ("build", "q4_lite")])
-        self.assertEqual(calls[3],
-                         ("config", 131072, self.d, self.d / "Qwen4-35B-A3B", "ud-q4_k_xl", 44.4, 125.0, False))
-        self.assertTrue(any("video memory" in s and "26.0" in s for s in self.said), self.said)
+        m = self.d / "Qwen4-35B-A3B"
+        self.assertEqual(calls[:4], [("pc", "qwen4"), ("ctx", None, 131072), ("build", "q4_lite"), ("mtp", m)])
+        self.assertEqual(calls[4], ("config", 131072, self.d, m, "ud-q4_k_xl", 44.4, 125.0, False, m / "mtp-rt"))
+        self.assertTrue(any("video memory" in s and "26.9" in s for s in self.said), self.said)   # (with the drafter)
 
     def test_its_config_before(self):
         """The quant's own config on this PC gives the model folder and the context offered first."""
@@ -432,12 +522,12 @@ class Flow(Quiet):
     def test_declined_download(self):
         calls = self.steps(None)
         self.assertIsNone(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {}))
-        self.assertNotIn("config", [c[0] for c in calls])
+        self.assertEqual([c[0] for c in calls], ["pc", "ctx", "build"])
 
 
 class Page(Quiet):
-    """The Models page on the setup's config: Qwen's engine settings, the contexts up to the 1M of its GGUF header, no
-    drafter or picture reader yet."""
+    """The Models page on the setup's config: Qwen's engine settings, the contexts up to the 1M of its GGUF header, the
+    MTP drafter when the setup made it, text only."""
     write = Config.write
 
     def setUp(self):
@@ -484,6 +574,20 @@ class Page(Quiet):
         self.assertEqual((d["family"], d["quant"], d["contexts"]), ("qwen4", "unsloth UD-Q4_K_XL", maya.QWEN4_CONTEXTS))
         self.assertEqual((d["context_range"]["max"], d["context_range"]["tested"]), (1048576, 262144))
         self.assertEqual(M.trained_context_of(cfg), 1048576)
+
+    def test_drafting(self):
+        """With the drafter: MTP or none, none keeping it loaded with its windows at one token (--mtp-max-t 1)."""
+        from serve import models as M
+        rt = self.m / "mtp-rt"
+        rt.mkdir()
+        (rt / "dense.txt").write_text("x")
+        p, cfg = self.write(mtp=rt)
+        self.assertEqual((M.choices(cfg)["draft"], M.settings_of(cfg)["draft"]), (["mtp", "none"], "mtp"))
+        off = M.apply(cfg, {"draft": "none"})
+        self.assertEqual((M.flag(off["args"], "--mtp"), M.flag(off["args"], "--mtp-max-t")), (str(rt), "1"))
+        self.assertEqual(M.settings_of(off)["draft"], "none")
+        on = M.apply(off, {"draft": "mtp"})
+        self.assertEqual((M.flag(on["args"], "--mtp"), "--mtp-max-t" in on["args"]), (str(rt), False))
 
 
 if __name__ == "__main__":

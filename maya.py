@@ -797,6 +797,10 @@ QWEN4_STRATA_MANIFEST = ROOT / "tools" / "qwen4_strata" / "download.json"
 QWEN4_QUANTS = ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")   # (--qwen4-strata-quant; the first is the default)
 QWEN4_PACK_TOOLS = ("tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py")
 QWEN4_PROFILE = "expert-profile-40x256.bin"        # (beside the shards: every quant's experts are the same 40 x 256)
+QWEN4_MTP_RT = "mtp-rt"                            # (the MTP drafter beside the shards: one for every quant)
+QWEN4_MTP_WORK = "mtp-bf16"                        # (its fetched tensors and packed GGUF: gone once it is made)
+QWEN4_MTP_BYTES = 923 * 2**20                      # (Strata's qwen4_fit.GGUF_MTP_BYTES: the drafter on the card)
+QWEN4_MTP_SPEC = ["--spec", "3", "--spec-min-p", "0.5"]   # (Strata's K on every card, and its min-p with --mtp)
 QWEN4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (its trained positions: 1M)
 QWEN4_CONTEXT = 131072
 QWEN4_STRATA_MIN_CC = 60                           # (Pascal on; below Turing the plain kernels: QWEN4_TENSOR_CC)
@@ -12956,12 +12960,14 @@ def qwen4_card(backend: str, arch) -> str | None:
     return None if cc < QWEN4_STRATA_MIN_CC else "experimental" if cc < QWEN4_TENSOR_CC else "ok"
 
 
-def qwen4_plan(quant: str, vram_gib, ram_gib, ctx: int, unified: bool = False) -> tuple:
-    """Strata's qwen4_fit.gguf_plan, INT8 K/V and no drafter: (GiB of VRAM for the trunk, the K/V of `ctx` tokens and
-    the engine's working memory; GiB of RAM for the PLE table, what does not fit the card and the system; the mode -
-    "resident", "hybrid", "unified", or "drive" where the least-used parts are read from the drive)."""
+def qwen4_plan(quant: str, vram_gib, ram_gib, ctx: int, unified: bool = False, mtp: bool = False) -> tuple:
+    """Strata's qwen4_fit.gguf_plan with INT8 K/V: (GiB of VRAM for the trunk, the MTP drafter with `mtp`, the K/V of
+    `ctx` tokens and the engine's working memory; GiB of RAM for the PLE table, what does not fit the card and the
+    system; the mode - "resident", "hybrid", "unified", or "drive" where the least-used parts are read from the
+    drive)."""
     m = qwen4_entry(quant)
-    need = m["shard1_bytes"] / 2**30 + (ctx * QWEN4_KV_BYTES + QWEN4_STATE_BYTES) / 2**30 + QWEN4_WORK_GIB
+    need = (m["shard1_bytes"] + (QWEN4_MTP_BYTES if mtp else 0)) / 2**30 + \
+        (ctx * QWEN4_KV_BYTES + QWEN4_STATE_BYTES) / 2**30 + QWEN4_WORK_GIB
     ple = m["ple_bytes"] / 2**30
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
@@ -13086,20 +13092,55 @@ def qwen4_prepare_step(a, d: Path, files: list, llama: Path, quant: str) -> tupl
     return trunk, pack, profile
 
 
+def qwen4_mtp_step(d: Path, llama: Path) -> Path | None:
+    """The MTP drafter in d/mtp-rt, Strata v0.2.26's BF16 route: tools/mtp_fetch.py reads only the `mtp.*` tensors of
+    Qwen's checkpoint at its pinned revision (tools/qwen4_strata/download.json "mtp"), tools/mtp_pack.py packs its
+    experts as Q8_0, tools/mtp_rt.py writes the runtime files (923 MiB); the fetched tensors go once it is made.  A
+    drafter made before is kept.  A step that fails: one warning and None, the model runs without drafting."""
+    rt = d / QWEN4_MTP_RT
+    if (rt / "dense.txt").is_file():
+        ok(f"MTP drafter already made: {rt}")
+        return rt
+    src = read_json(QWEN4_STRATA_MANIFEST).get("mtp") or {}
+    work, part = d / QWEN4_MTP_WORK, rt.with_name(rt.name + ".part")
+    packed, tools = work / "mtp-q8_0.gguf", ROOT / "tools"
+    env = dict(os.environ, MAYA_GGUF_PY=str(llama / "gguf-py"))
+    say("  The MTP drafter: its tensors from Qwen's checkpoint (about 1.7 GB, only those), its experts as Q8_0, its "
+        "runtime files ...")
+    shutil.rmtree(part, ignore_errors=True)
+    for cmd in ([sys.executable, str(tools / "mtp_fetch.py"), "fetch", "--out", str(work), "--repo",
+                 f"https://huggingface.co/{src.get('repo')}/resolve/{src.get('revision')}/"],
+                [sys.executable, str(tools / "mtp_pack.py"), "--src", str(work), "--experts", "q8_0",
+                 "--out", str(packed)],
+                [sys.executable, str(tools / "mtp_rt.py"), "--gguf", str(packed), "--out", str(part)]):
+        if run(cmd, env=env, check=False).returncode != 0:
+            warn(f"the MTP drafter could not be made ({Path(cmd[1]).name} failed): {QWEN4} runs without drafting; "
+                 f"{ME} --setup again tries once more and keeps what was fetched")
+            return None
+    shutil.rmtree(rt, ignore_errors=True)
+    os.replace(part, rt)
+    shutil.rmtree(work, ignore_errors=True)
+    ok(f"MTP drafter: {rt}")
+    return rt
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Path, profile: Path, ctx: int,
-                       models: Path, d: Path, quant: str, vram, ram, unified: bool = False) -> Path:
+                       models: Path, d: Path, quant: str, vram, ram, unified: bool = False,
+                       mtp: Path | None = None) -> Path:
     """maya-qwen4-35b-a3b-<quant>.json (-hip.json on AMD) and its start script, with Strata's engine arguments
-    (qwen4_family.gguf_engine_args without the drafter).  A setup again keeps the K/V format and the VRAM kept free that
-    the config before has, where the server listens and its key; the model's own sampling and effort every setup."""
+    (qwen4_family.gguf_engine_args, and mtp_engine_args with the MTP drafter `mtp`).  A setup again keeps the K/V
+    format, the VRAM kept free and Drafting none (--mtp-max-t) that the config before has, where the server listens and
+    its key; the model's own sampling and effort every setup."""
     step(7, "the configuration and the start script")
     hip = pc.get("backend") == "hip"
     cfg_path = ROOT / f"{Q.config_stem('qwen4', quant)}{'-hip' if hip else ''}.json"
     old = read_json(cfg_path)
-    # (a native pack takes --spec 2 for a plain decode; the elastic K/V from 64K: qwen4_kv_resident)
+    # (a native pack takes --spec 2 for a plain decode, the drafter its own; the elastic K/V: qwen4_kv_resident)
+    spec = ["--mtp", str(mtp)] + QWEN4_MTP_SPEC if mtp else ["--spec", "2"]
     args = ["--pack", str(pack), "--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple),
             "--expert-profile", str(profile)] + QWEN4_RUN_ARGS + \
-        ["--kv", QWEN4_KV, "--spec", "2", "--max-context", str(ctx)] + qwen4_kv_resident(vram, ram, ctx, unified)
-    kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib"))
+        ["--kv", QWEN4_KV] + spec + ["--max-context", str(ctx)] + qwen4_kv_resident(vram, ram, ctx, unified)
+    kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib") + (("--mtp-max-t",) if mtp else ()))
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "qwen4", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
@@ -13131,7 +13172,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Pa
 def set_up_qwen4(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-7: the PC (NVIDIA from Pascal, AMD RDNA 2 to 4 and Strix Halo), the quant and the
     context with Strata's memory plan, the engine (build-qwen4/maya-qwen4), the two shards (pinned, sha256-checked), the
-    trunk view and the pack, the config."""
+    trunk view, the pack and the MTP drafter, the config."""
     inst = prev.get("installer") or {}
     quant = choose_qwen4_quant(a, prev)
     if inst.get("qwen4_quant") != quant:               # (the other quant's setup before: its own config's answers)
@@ -13149,7 +13190,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen4', quant, m['download_gb'])} - {m['about']}")
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, QWEN4_CONTEXT)
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == QWEN4_CONTEXT else ""))
-    need, ram_need, mode = qwen4_plan(quant, vram, ram, ctx, unified)
+    need, ram_need, mode = qwen4_plan(quant, vram, ram, ctx, unified, mtp=True)
     say(f"  Memory plan for this PC: {QWEN4_MODE_WORDS[mode]}")
     say(f"    about {need:.1f} GiB of video memory for the trunk, {ram_need:.1f} GiB of RAM (the PLE table in the "
         "second file and what does not fit the card)")
@@ -13174,8 +13215,9 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if files is None:
         return None
     trunk, pack, profile = qwen4_prepare_step(a, d, files, llama, quant)   # 6
+    mtp = qwen4_mtp_step(d, llama)
     return write_config_qwen4(a, pc, meta, pack, trunk, files[1], profile, ctx, models, d, quant, vram, ram,
-                              unified)                 # 7
+                              unified, mtp)            # 7
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini

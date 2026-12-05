@@ -396,8 +396,8 @@ def ds4_has_vision(cfg: dict) -> bool:
 
 
 def qwen_mtp(cfg: dict) -> Path | None:
-    """CYBER-FROST's MTP drafter: the one the config drafts with, else the one its setup built in the pack (<pack>/mtp,
-    tools/mtp_from_gguf.py), or None."""
+    """CYBER-FROST's or Qwen4-35B-A3B's MTP drafter: the one the config drafts with, else the one its setup built in the
+    pack (<pack>/mtp, tools/mtp_from_gguf.py), or None."""
     p = flag(cfg.get("args") or [], "--mtp")
     pack = pack_of(cfg)
     for d in ([Path(p)] if p else []) + ([pack / "mtp"] if pack else []):
@@ -641,8 +641,8 @@ def _choices(cfg: dict) -> dict:
         return {"draft": ["none"] if off else
                 ["auto"] + (["dspark"] if flag(cfg.get("args") or [], "--draft") else []) + ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
-    if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: plain decoding, text only)
-        return {"draft": ["none"], "images": False}
+    if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: its MTP drafter, text only)
+        return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"], "images": False}
     if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}

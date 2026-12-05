@@ -13,5 +13,7 @@
                  "file": ["Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"]}
  },
  "ple": {"folder": "UD-Q4_K_XL",
-         "file": ["Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"]}
+         "file": ["Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"]},
+ "mtp": {"_": "The MTP drafter, made at the setup as Strata v0.2.26 makes it (qwen4_family MTP_REPO, HF_REVISION: the BF16 route): only the 31 `mtp.*` tensors of the BF16 checkpoint (1.72 GB), read by range requests (tools/mtp_fetch.py --repo), their experts packed as Q8_0 (tools/mtp_pack.py), the runtime files (tools/mtp_rt.py).",
+         "repo": "Qwen/Qwen4-35B-A3B", "revision": "849378c8db0d4537b7c6731738147378729d8920"}
 }
