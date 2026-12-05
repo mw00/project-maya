@@ -94,6 +94,7 @@ struct q4a_mm {
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
     const int32_t * col_expert = nullptr;  // grouped FITQ product: the expert of each column position (with tiles)
+    int32_t       tile_max = 0;         // grouped FITQ product: the most columns a tile has (<= 8: the GEMV form)
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts

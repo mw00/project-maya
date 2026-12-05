@@ -861,3 +861,31 @@ Q4_DEV void q4k_fitq_gout(const q4_item & it, unsigned char * lds, const q4a_fit
         }
     }
 }
+
+// ================================================================================================================
+// The grouped GEMV of a layer's routed experts (a decode or verify step: tiles of at most tmax columns,
+// q4a_mm::tile_max <= q4k_fitq_tmax): grid (view rows / 128, ks, n_tiles); work-group z runs q4k_fitq_mm on tile z's
+// expert and columns (its code chosen at run time), the slices' sums of tile z at part + z * ks * tmax * view rows,
+// finished by q4k_fitq_out over grid (view rows / 128, 1, n_tiles) when ks > 1.
+Q4_DEV q4a_fitq_mm q4k_fitq_item(const q4a_fitq_group & g, int z, int ks, float * part) {
+    const int   e  = g.mm.tiles[3 * z];
+    const int   c0 = g.mm.tiles[3 * z + 1];
+    q4a_fitq_mm r;
+    r.mm            = g.mm;
+    r.mm.T          = g.mm.tiles[3 * z + 2];
+    r.mm.cols       = g.mm.cols + c0;
+    r.mm.tiles      = nullptr;
+    r.mm.col_expert = nullptr;
+    r.span          = g.experts[e];
+    r.off_s_row     = g.off_s_row;
+    r.off_out_signs = g.off_out_signs;
+    r.off_payload   = g.off_payload;
+    r.unit          = g.units[e];
+    r.K             = g.K;
+    r.rot_out       = g.rot_out;
+    r.rows_map      = nullptr;
+    r.xh            = g.xh + (int64_t) c0 * g.K;
+    r.ks            = ks;
+    r.part          = part + (int64_t) z * ks * q4k_fitq_tmax * g.mm.w.n_out;
+    return r;
+}

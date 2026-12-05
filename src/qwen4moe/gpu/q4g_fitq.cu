@@ -13,6 +13,7 @@
 
 #include "q4k_fitq.h"
 
+#include <algorithm>
 #include <string>
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_in_entry(const q4a_fitq_in a) {
@@ -55,12 +56,44 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_gout_entry(const
     q4k_fitq_gout<NT>(q4_item(), lds, g);
 }
 
-// the grouped product of a layer's routed experts (a.tiles; a.T column positions, a.col_expert their experts)
-static void q4g_fitq_grouped(q4g_stream_t s, const q4a_mm & a, float * xh, float * part) {
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_gmv_entry(const q4a_fitq_group g, int ks, float * part) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item     it;
+    const q4a_fitq_mm r = q4k_fitq_item(g, it.bz(), ks, part);
+    switch (g.codes[g.mm.tiles[3 * it.bz()]]) {  // one code a work-group
+        case 0: q4k_fitq_mm<NT, 0>(it, lds, r); break;
+        case 1: q4k_fitq_mm<NT, 1>(it, lds, r); break;
+        case 2: q4k_fitq_mm<NT, 2>(it, lds, r); break;
+        case 3: q4k_fitq_mm<NT, 3>(it, lds, r); break;
+        case 4: q4k_fitq_mm<NT, 4>(it, lds, r); break;
+        case 5: q4k_fitq_mm<NT, 5>(it, lds, r); break;
+        case 6: q4k_fitq_mm<NT, 6>(it, lds, r); break;
+        default: q4k_fitq_mm<NT, -1>(it, lds, r); break;
+    }
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_gmv_out_entry(const q4a_fitq_group g, int ks, float * part) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item     it;
+    const q4a_fitq_mm r = q4k_fitq_item(g, it.bz(), ks, part);
+    q4k_fitq_out<NT>(it, lds, r, g.codes[g.mm.tiles[3 * it.bz()]] >= 0);
+}
+
+// the words of one tile of a code (FORMAT.md 6.1 - 6.3; plain8: none)
+static int fitq_words(int code) {
+    static const int w[7] = {16, 20, 24, 28, 32, 40, 48};
+    return code >= 0 && code < 7 ? w[code] : 0;
+}
+
+// the grouped product of a layer's routed experts (a.tiles; a.T column positions, a.col_expert their experts); ks:
+// the GEMV form's input slices
+static void q4g_fitq_grouped(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part) {
     const q4_fitq_desc &  d  = *a.w.fq;
     const q4_fitq_slice & sl = d.slices[0];
+    const bool gmv = a.tile_max > 0 && a.tile_max <= q4k_fitq_tmax;  // the GEMV form
     if (a.w.experts == nullptr || d.codes == nullptr || d.units == nullptr || a.col_expert == nullptr ||
-        a.cols == nullptr || a.n_tiles <= 0 || part == nullptr || a.w.n_out % 128 != 0) {
+        a.cols == nullptr || a.n_tiles <= 0 || (part == nullptr && (!gmv || ks > 1)) || a.w.n_out % 128 != 0 ||
+        ks < 1) {
         throw q4::error("q4g_fitq_mm: a grouped FITQ product needs the expert table, the codes and units, the columns' "
                         "experts, the tiles and its scratch");
     }
@@ -81,6 +114,38 @@ static void q4g_fitq_grouped(q4g_stream_t s, const q4a_mm & a, float * xh, float
     Q4_LAUNCH(ki, dim3((unsigned) nsg, (unsigned) a.T, 1u), dim3((unsigned) q4k_fitq_in_nt), (size_t) seg * sizeof(float),
               s, h);
     Q4G_CHECK(Q4G(GetLastError)());
+    if (gmv) {  // the GEMV form: q4k_fitq_mm a tile, then the slices' sums
+        q4a_fitq_group g;
+        g.mm            = a;
+        g.experts       = a.w.experts;
+        g.codes         = d.codes;
+        g.units         = d.units;
+        g.off_s_row     = sl.off_s_row;
+        g.off_out_signs = sl.off_out_signs;
+        g.off_payload   = sl.off_payload;
+        g.K             = sl.K;
+        g.rot_out       = sl.rot_out;
+        g.n_cols        = a.T;
+        g.xh            = xh;
+        int wmax        = 0;  // the group memory of the widest code among the slices
+        bool p8         = false;
+        for (int32_t i = 0; i < d.n_slices; ++i) {
+            wmax = std::max(wmax, fitq_words(d.slices[i].code));
+            p8   = p8 || d.slices[i].code < 0;
+        }
+        const size_t lds = std::max(q4k_fitq_mm_lds_bytes(wmax), p8 ? q4k_fitq_mm_lds_bytes(-1) : (size_t) 0);
+        auto *       km  = &q4k_fitq_gmv_entry<q4k_fitq_mm_nt>;
+        Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) ks, (unsigned) a.n_tiles),
+                  dim3((unsigned) q4k_fitq_mm_nt), lds, s, g, ks, part);
+        Q4G_CHECK(Q4G(GetLastError)());
+        if (ks > 1) {
+            auto * ko = &q4k_fitq_gmv_out_entry<q4k_fitq_out_nt>;
+            Q4_LAUNCH(ko, dim3((unsigned) (a.w.n_out / 128), 1u, (unsigned) a.n_tiles), dim3((unsigned) q4k_fitq_out_nt),
+                      (size_t) q4k_fitq_tmax * 128 * sizeof(float), s, g, ks, part);
+            Q4G_CHECK(Q4G(GetLastError)());
+        }
+        return;
+    }
     float * raw = part;
     float * cs  = part + (uint64_t) a.T * (uint64_t) a.w.n_out;
     auto *  kc  = &q4k_fitq_colstat_entry<q4k_fitq_in_nt>;
@@ -143,7 +208,12 @@ static q4k_fitq_mm_fn q4k_fitq_mm_kernel(int code) {
 
 // the floats q4g_fitq_mm needs in xh and part for a launch of a (ks: q4g_fitq_slices' answer)
 void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t * part_floats) {
-    if (a.T > q4k_fitq_tmax) {  // the GEMM: every column transformed at once, the raw sums and the column statistics
+    if (a.tiles != nullptr && a.tile_max > 0 && a.tile_max <= q4k_fitq_tmax) {  // the grouped GEMV
+        *xh_floats   = (uint64_t) a.T * (uint64_t) a.w.n_in;
+        *part_floats = ks > 1 ? (uint64_t) a.n_tiles * (uint64_t) ks * q4k_fitq_tmax * (uint64_t) a.w.n_out : 0;
+        return;
+    }
+    if (a.T > q4k_fitq_tmax || a.tiles != nullptr) {  // the GEMM: every column transformed at once, the raw sums and the column statistics
         *xh_floats   = (uint64_t) a.T * (uint64_t) a.w.n_in;
         *part_floats = (uint64_t) a.T * (uint64_t) a.w.n_out + 2 * (uint64_t) a.T;
         return;
@@ -152,14 +222,8 @@ void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t *
     *part_floats = ks > 1 ? (uint64_t) ks * q4k_fitq_tmax * (uint64_t) a.w.n_out : 0;
 }
 
-// the words of one tile of a code (FORMAT.md 6.1 - 6.3; plain8: none)
-static int fitq_words(int code) {
-    static const int w[7] = {16, 20, 24, 28, 32, 40, 48};
-    return code >= 0 && code < 7 ? w[code] : 0;
-}
-
 int q4g_fitq_slices(const q4a_mm & a, int n_cu) {
-    const int nb   = a.w.n_out / 128;
+    const int nb   = a.w.n_out / 128 * (a.tiles != nullptr && a.n_tiles > 0 ? a.n_tiles : 1);
     const int kt   = a.w.n_in / 16;
     const int want = 4 * (n_cu > 0 ? n_cu : 32);
     int       ks   = (want + nb - 1) / nb;
@@ -176,7 +240,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
     }
     const q4_fitq_desc & d = *a.w.fq;
     if (a.tiles != nullptr) {
-        q4g_fitq_grouped(s, a, xh, part);
+        q4g_fitq_grouped(s, a, ks, xh, part);
         return;
     }
     if (a.w.fq_slice < 0 || a.w.fq_slice >= d.n_slices) {
@@ -311,4 +375,6 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4k_fitq_gemm_out_entry<q4k_fitq_out_nt, false>, q4k_fitq_out_nt, "q4k_fitq_gemm_out<128>");
     q4g_check_kernel(&q4k_fitq_ggemm_entry<q4k_fitq_mm_nt>, q4k_fitq_mm_nt, "q4k_fitq_ggemm<256>");
     q4g_check_kernel(&q4k_fitq_gout_entry<q4k_fitq_out_nt>, q4k_fitq_out_nt, "q4k_fitq_gout<128>");
+    q4g_check_kernel(&q4k_fitq_gmv_entry<q4k_fitq_mm_nt>, q4k_fitq_mm_nt, "q4k_fitq_gmv<256>");
+    q4g_check_kernel(&q4k_fitq_gmv_out_entry<q4k_fitq_out_nt>, q4k_fitq_out_nt, "q4k_fitq_gmv_out<128>");
 }

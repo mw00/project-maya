@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 
@@ -72,6 +73,10 @@ dims dims_of(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     (void) T_cap;
     return d;
 }
+
+// a grouped FITQ product's tile width: 8 columns (the GEMV form, each expert decoded once per 8 columns) when its
+// experts average fewer than 16 columns, else 64 (the matrix units' form)
+int64_t fitq_tile_cols(int64_t n_cols, int64_t n_experts) { return n_cols < 16 * std::max<int64_t>(n_experts, 1) ? 8 : 64; }
 
 // a 2-D view of expert e of a 3-D expert descriptor (an expert table: its address from the tiers, q4_dev_tiers.h)
 q4_wdesc expert_view(const q4_fwd & f, const q4_wdesc & w, int64_t e) {
@@ -131,7 +136,7 @@ struct runner {
     // tiles (expert, first column position, columns), column position c reading x row cols[c] into y row cols[c]
     void mm_grouped(const q4_wdesc & w, const float * x, int64_t ldx, int64_t n_cols, float * y, int64_t ldy,
                     const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert,
-                    const q4_launch * on = nullptr) {
+                    int32_t tile_max, const q4_launch * on = nullptr) {
         q4a_mm a{};
         a.w          = w;
         a.x          = x;
@@ -143,6 +148,7 @@ struct runner {
         a.tiles      = tiles;
         a.n_tiles    = n_tiles;
         a.col_expert = col_expert;
+        a.tile_max   = tile_max;
         f.ops->mm(on != nullptr ? *on : f.L, a);
     }
 
@@ -504,7 +510,7 @@ struct runner {
         const q4_launch LX{X.dev, q4_queue_compute};
         const bool      merged  = EL.gate_up_exps.experts != nullptr;
         const bool      grouped = merged && EL.gate_up_exps.fq != nullptr && EL.down_exps.fq != nullptr &&
-                             EL.down_exps.experts != nullptr && n1 > 64;
+                             EL.down_exps.experts != nullptr;
         auto view = [&](const q4_wdesc & w, int64_t e) {
             const auto it = X.slots.find(w.experts);
             if (it == X.slots.end() || (size_t) e >= it->second->size() || (*it->second)[(size_t) e] == nullptr) {
@@ -520,13 +526,14 @@ struct runner {
         };
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
         int32_t   n_tiles = 0;
+        const int64_t tw = fitq_tile_cols(n1, (int64_t) ex.size());
         if (grouped) {
             std::vector<int32_t> tiles, cexp((size_t) n1);
             for (size_t i = 0; i < ex.size(); ++i) {
-                for (int64_t b = q0[i]; b < q0[i + 1]; b += 64) {
+                for (int64_t b = q0[i]; b < q0[i + 1]; b += tw) {
                     tiles.push_back((int32_t) ex[i]);
                     tiles.push_back((int32_t) b);
-                    tiles.push_back((int32_t) std::min<int64_t>(64, q0[i + 1] - b));
+                    tiles.push_back((int32_t) std::min<int64_t>(tw, q0[i + 1] - b));
                 }
                 for (int64_t q = q0[i]; q < q0[i + 1]; ++q) {
                     cexp[(size_t) q] = (int32_t) ex[i];
@@ -537,7 +544,8 @@ struct runner {
             g_cexp  = X.grp + 3 * (f.T_cap * d.k0 + d.ne);
             f.ops->copy(LX, g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
             f.ops->copy(LX, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
-            mm_grouped(EL.gate_up_exps, X.x, d.E, n1, X.gu, 2 * nff, X.ident, g_tiles, n_tiles, g_cexp, &LX);
+            mm_grouped(EL.gate_up_exps, X.x, d.E, n1, X.gu, 2 * nff, X.ident, g_tiles, n_tiles, g_cexp, (int32_t) tw,
+                       &LX);
         } else {
             for (size_t i = 0; i < ex.size(); ++i) {
                 const int64_t n = q0[i + 1] - q0[i];
@@ -553,7 +561,7 @@ struct runner {
         }
         elem(q4_elem_swiglu, X.gu, 2 * nff, X.gu + nff, 2 * nff, X.act, nff, n1, nff, &LX);
         if (grouped) {
-            mm_grouped(EL.down_exps, X.act, nff, n1, X.y, d.E, X.ident, g_tiles, n_tiles, g_cexp, &LX);
+            mm_grouped(EL.down_exps, X.act, nff, n1, X.y, d.E, X.ident, g_tiles, n_tiles, g_cexp, (int32_t) tw, &LX);
         } else {
             for (size_t i = 0; i < ex.size(); ++i) {
                 mm_on(LX, view(EL.down_exps, ex[i]), X.act + q0[i] * nff, nff, q0[i + 1] - q0[i], X.y + q0[i] * d.E,
@@ -671,16 +679,25 @@ struct runner {
         // FITQ experts at a prompt's size: one grouped launch a projection (tiles of <= 64 columns a expert)
         const bool grouped = merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
                              L.gate_up_exps.experts != nullptr && L.down_exps.experts != nullptr &&
-                             f.dev_grp != nullptr && T * k0 > 64;
+                             f.dev_grp != nullptr;
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
         int32_t   n_tiles = 0;
+        int64_t   tw      = 64;
         if (grouped) {
+            int64_t n_here = 0, x_here = 0;  // this device's columns and experts
+            for (int64_t e = 0; e < ne; ++e) {
+                if (!elsewhere[(size_t) e] && first[(size_t) e + 1] > first[(size_t) e]) {
+                    n_here += first[(size_t) e + 1] - first[(size_t) e];
+                    ++x_here;
+                }
+            }
+            tw = fitq_tile_cols(n_here, x_here);
             std::vector<int32_t> tiles, cexp((size_t) (T * k0));
             for (int64_t e = 0; e < ne; ++e) {
-                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += 64) {
+                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += tw) {
                     tiles.push_back((int32_t) e);
                     tiles.push_back((int32_t) b);
-                    tiles.push_back((int32_t) std::min<int64_t>(64, first[(size_t) e + 1] - b));
+                    tiles.push_back((int32_t) std::min<int64_t>(tw, first[(size_t) e + 1] - b));
                 }
                 for (int64_t s = first[(size_t) e]; s < first[(size_t) e + 1]; ++s) {
                     cexp[(size_t) s] = (int32_t) e;
@@ -693,7 +710,7 @@ struct runner {
             f.ops->copy(f.L, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
             if (n_tiles > 0) {  // (none: every routed expert is on a further device)
                 mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles,
-                           g_cexp);
+                           g_cexp, (int32_t) tw);
             }
         }
         for (int64_t e = 0; e < ne && !grouped; ++e) {
@@ -711,7 +728,8 @@ struct runner {
         }
         elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
         if (grouped && n_tiles > 0) {
-            mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp);
+            mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp,
+                       (int32_t) tw);
         }
         for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;

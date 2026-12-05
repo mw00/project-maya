@@ -7,8 +7,9 @@
 //              the same launch twice gives the same bits
 //   gemm       T = 9, 17 and 70 (the prompt GEMM: q - its integer centre exact in F16, the columns at a power-of-two
 //              scale as two F16 parts, hi + lo), with a column gather: 2e-5 of max |y|, as the GEMV
-//   grouped    a layer's routed experts in one launch (tiles of up to 64 columns of one expert; each expert its own
-//              code and unit; shared and per-expert input signs): 2e-5 of max |y|
+//   grouped    a layer's routed experts in one launch (each expert its own code and unit; shared and per-expert input
+//              signs): the matrix units' form (tiles of up to 64 columns) and the GEMV form (tiles of up to 8, one and
+//              three input slices): 2e-5 of max |y|
 //   refusals   the launcher's checks
 //
 // Built as the CPU emulation at widths 16, 32 and 64 (cmake/qwen4moe.cmake), or for a GPU with nvcc -x cu.
@@ -129,10 +130,6 @@ void gpu_mm(const q4a_mm & a, int ks) {
     }
     uint64_t nx = 0, np = 0;
     q4g_fitq_scratch(a, ks, &nx, &np);
-    if (a.tiles != nullptr) {  // the grouped product: every column at once
-        nx = (uint64_t) a.T * (uint64_t) a.w.n_in;
-        np = (uint64_t) a.T * (uint64_t) a.w.n_out + 2 * (uint64_t) a.T;
-    }
     std::vector<float> xh((size_t) nx + 1), part((size_t) np + 1);
     q4g_fitq_mm((q4g_stream_t) 0, a, ks, xh.data(), np > 0 ? part.data() : nullptr);
     sync_dev();
@@ -273,7 +270,10 @@ Q4T_CASE(gemm) {
 Q4T_CASE(grouped) {
     q4t::rng r(0xf17c1003u);
     double   worst = 0.0;
-    for (bool shared_signs : {true, false}) {
+    for (int form = 0; form < 6; ++form) {
+        const bool shared_signs = form % 2 == 0;
+        const int  tw           = form < 2 ? 64 : 8;          // tile width: 64 the GEMM form, 8 the GEMV form
+        const int  ks           = form < 4 ? 1 : 3;           // the GEMV form's input slices
         const int                   E = 5, N = 256, K = 512, rot_in = 512, rot_out = 128;
         const int                   codes[E] = {4, 3, 6, 4, 5};
         std::vector<span_rec>       recs;
@@ -328,10 +328,10 @@ Q4T_CASE(grouped) {
                     cexp.push_back(e);
                 }
             }
-            for (int b = b0; b < (int) cols.size(); b += 64) {
+            for (int b = b0; b < (int) cols.size(); b += tw) {
                 tiles.push_back(e);
                 tiles.push_back(b);
-                tiles.push_back(std::min(64, (int) cols.size() - b));
+                tiles.push_back(std::min(tw, (int) cols.size() - b));
             }
         }
         std::vector<float> want((size_t) n_cols * N, 0.0f), got((size_t) n_cols * N, 0.0f);
@@ -353,10 +353,12 @@ Q4T_CASE(grouped) {
         a.tiles        = tiles.data();
         a.n_tiles      = (int32_t) (tiles.size() / 3);
         a.col_expert   = cexp.data();
-        gpu_mm(a, 1);
+        a.tile_max     = tw;
+        gpu_mm(a, ks);
         const double e = rel_err(got.data(), want.data(), n_cols, N, N);
         worst          = std::max(worst, e);
-        Q4T_CHECK(e <= 2e-5, "grouped (signs %s): %.3g", shared_signs ? "shared" : "per expert", e);
+        Q4T_CHECK(e <= 2e-5, "grouped (tiles %d, ks %d, signs %s): %.3g", tw, ks, shared_signs ? "shared" : "per expert",
+                  e);
     }
     q4t::record("FITQ grouped expert product vs fitq_matmul", "rel", worst, 2e-5, worst <= 2e-5);
 }
