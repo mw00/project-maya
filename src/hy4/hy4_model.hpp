@@ -100,6 +100,8 @@ struct Stats {
     double cpu_ms = 0;                       // the CPU lane's time
     int64_t streamed = 0;                    // experts a prompt's chunks copied to the GPUs (not in VRAM)
     double stream_ms = 0;                    // ... their copies into the pinned bounce
+    int64_t split = 0;                       // a prompt's layer chunks whose experts outside VRAM took both routes at
+                                             // once (HY4_SPLIT)
 };
 
 class Model {
