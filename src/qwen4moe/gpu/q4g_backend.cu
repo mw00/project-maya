@@ -3,7 +3,7 @@
 // gpu/q4g_backend.cu - the CUDA/HIP q4_dev_ops (docs/qwen4moe/GPU_DESIGN.md 3.1, 3.10; row G12 of section 8): the
 // device context of gpu/q4g_ctx.h plus a launcher per kernel family, and make_gpu_dev_ops / make_gpu_backend. The
 // families of the landed packages go to their launchers (G2 decode, G3 GEMV, G5 norms and elementwise, G6 HC,
-// G7 MoE, G8 attention and QSA, G9 GDN, G10 PLE; G7's prefill dispatch is not used yet: moe_up / moe_down take any T); a family whose
+// G7 MoE, G8 attention and QSA, G9 GDN, G10 PLE; the prefill dispatch (4.7) groups a chunk's slots by expert); a family whose
 // package has not landed throws "not built" here, and the schedule (q4_dev_forward.cpp) runs G12's own fallback
 // kernels for it instead (q4_dev_fb, below): small, correct, not fast. The same source builds as CUDA, as HIP and
 // under the CPU emulation (tests/qwen4moe/gpu/test_backend.cpp includes it).
@@ -12,7 +12,8 @@
 // or, for a weight class the fast mask lets through and from the size on where it wins, to q4g_gemm_f16 / q4g_gemm_mma
 // (4.3). Shorter cuts (T <= 8) go column by column: with set_fast(true) the fast GEMV family (gpu/q4k_gemvf.h) where
 // the type has one, else G3's dp4a path for Q4_WQ8TYPES (both quantise the activations once for the cut first).
-// Gathered columns (cols) keep the canonical path.
+// Gathered columns (cols) keep the canonical path; the grouped ones (tiles) take q4g_pf_gemm when the prompt switch and
+// MAYA_Q4_GPU_GEMM let it, and the canonical grouped GEMM otherwise.
 
 #include "../q4_dev_forward.h"
 #include "../q4_exact.h"
@@ -28,10 +29,16 @@
 #include "q4k_hc.h"
 #include "q4k_moe.h"
 #include "q4k_norm.h"
+#include "q4k_pfil.h"
 #include "q4k_ple.h"
 #include "q4k_qsa.h"
 #include "q4k_selftest.h"
 
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 // G9's launchers (gpu/q4g_gdn.cu; no header declares them)
@@ -48,6 +55,9 @@ void q4g_gemm_f16(q4g_stream_t s, const q4a_mm & a);
 void q4g_gemm_mma(q4g_stream_t s, const q4a_mm & a);
 bool q4g_gemm_supported(uint32_t type);
 bool q4g_gemm_mma_supported();
+// the batched prompt path's grouped expert GEMM (gpu/q4g_pfil.cu)
+void q4g_pf_gemm(q4g_stream_t s, const q4a_mm & a);
+void q4g_pf_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
 // ================================================================================================================
@@ -84,6 +94,19 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
             const int32_t * pin = q4a_pin(a.seq) + (int64_t) r * 4;
             a.yi[((int64_t) s.slot * a.n_ctx + s.n0 + r) * 3 + i] = pin[i];
         }
+    } else if (OP == q4fb_moe_x) {  // r: slot (s = r / k0 is its input)
+        if (i < a.n && r < s.T * a.k_il) {
+            a.y[(int64_t) r * a.n + i] = a.a[(int64_t) (r / a.k0) * a.n + i];
+        }
+    } else if (OP == q4fb_moe_comb) {  // r: input; the slots in slot order (mul then add, as the reference sums them)
+        if (i < a.n && r < s.T) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < a.k_il; ++j) {
+                const float v = a.a[(int64_t) (r * a.k0 + j) * a.n + i] * a.wts[(int64_t) r * a.lwt + j];
+                acc           = j == 0 ? v : acc + v;
+            }
+            a.y[(int64_t) r * a.n + i] = acc + a.b[(int64_t) r * a.n + i];
+        }
     }
 }
 
@@ -101,6 +124,8 @@ const char * q4fb_name(int32_t op) {
         case q4fb_tap: return "tap";
         case q4fb_mtp_cat: return "mtp_cat";
         case q4fb_cell_pos: return "cell_pos";
+        case q4fb_moe_x: return "moe_x";
+        case q4fb_moe_comb: return "moe_comb";
         default: return "unknown";
     }
 }
@@ -122,6 +147,8 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_tap, a.n, Tc)
         Q4FB_ELEM(q4fb_mtp_cat, (int64_t) 2 * a.n, Tc * a.hc)
         Q4FB_ELEM(q4fb_cell_pos, 3, Tc)
+        Q4FB_ELEM(q4fb_moe_x, a.n, Tc * std::max(a.k_il, 1))
+        Q4FB_ELEM(q4fb_moe_comb, a.n, Tc)
 #undef Q4FB_ELEM
         default:
             throw q4::error("GPU backend: unknown fallback op " + std::to_string(a.op));
@@ -139,8 +166,130 @@ void q4fb_check() {
     Q4FB_CK(q4fb_tap)
     Q4FB_CK(q4fb_mtp_cat)
     Q4FB_CK(q4fb_cell_pos)
+    Q4FB_CK(q4fb_moe_x)
+    Q4FB_CK(q4fb_moe_comb)
 #undef Q4FB_CK
 }
+
+// ================================================================================================================
+// the per-family profile (Q4_PROF=1): one timing event pair around each launch group, folded per family when the
+// queue is drained (q4g_ops::sync below). A debug tool only: it is off unless the variable is set, it records
+// nothing for a step of at most 8 inputs (a decode step may be a captured graph, which takes no events), and the
+// fold prints one line per family with the chunk's total. Not part of any result: a profile run's numbers do not
+// enter the tables as they are (the events cost a few microseconds each).
+
+
+enum : int {
+    PF_GEMM, PF_GEMM_GROUP, PF_GEMV, PF_QUANT, PF_MOE_DISP, PF_MOE_UP, PF_MOE_DOWN, PF_ROUTER,
+    PF_ATTN_PREP, PF_QSA_POOL, PF_QSA_SEL, PF_ATTN, PF_GDN, PF_NORM, PF_ELEM, PF_HC_MIX, PF_HC_COMB, PF_PLE, PF_FB,
+    PF_COPY, PF_N
+};
+
+const char * const pf_names[PF_N] = {"gemm",     "gemm_group", "gemv",    "quant",     "moe_dispatch",
+                                     "moe_up",   "moe_down", "router",  "attn_prep", "qsa_pool", "qsa_select",
+                                     "attn",     "gdn",      "norm",    "elem",      "hc_mix",   "hc_comb",
+                                     "ple",      "fallback", "copy"};
+
+struct pf_state {
+    bool         on      = false;
+    int          cap     = 0;
+    int          used    = 0;  // spans recorded since the last fold
+    q4g_event_t * ev     = nullptr;  // 2 events per span
+    int32_t *    slot    = nullptr;
+    float        ms[PF_N]    = {};
+    int64_t      calls[PF_N] = {};
+};
+
+pf_state & pf() {
+    static pf_state s = [] {
+        pf_state     p;
+        const char * e = std::getenv("Q4_PROF");
+        p.on           = e != nullptr && std::atoi(e) != 0;
+        if (p.on) {
+            p.cap  = 4096;
+            p.ev   = new q4g_event_t[2 * (size_t) p.cap]();
+            p.slot = new int32_t[(size_t) p.cap]();
+            for (int i = 0; i < 2 * p.cap; ++i) {
+                if (Q4G(EventCreate)(&p.ev[i]) != Q4G(Success)) {
+                    p.on = false;  // no timing events on this runtime: stay off
+                    break;
+                }
+            }
+        }
+        return p;
+    }();
+    return s;
+}
+
+// one launch group's span; records nothing when the profile is off, the ring is full, or the step is short (a decode
+// step may be a captured graph, and a graph takes no events)
+class pf_span {
+  public:
+    pf_span(q4g_ops_base & o, const q4_launch & l, int fam, bool live) {
+        pf_state & p = pf();
+        if (!p.on || !live || p.used >= p.cap) {
+            return;
+        }
+        i_      = p.used++;
+        s_      = (q4g_stream_t) o.stream(l);
+        p.slot[i_] = (int32_t) fam;
+        (void) Q4G(EventRecord)(p.ev[2 * (size_t) i_], s_);
+    }
+    ~pf_span() {
+        if (i_ >= 0) {
+            (void) Q4G(EventRecord)(pf().ev[2 * (size_t) i_ + 1], s_);
+        }
+    }
+    pf_span(const pf_span &)            = delete;
+    pf_span & operator=(const pf_span &) = delete;
+
+  private:
+    int          i_ = -1;
+    q4g_stream_t s_ = nullptr;
+};
+
+// the queue is drained: fold the chunk's spans and print one line per family, largest first
+void pf_fold() {
+    pf_state & p = pf();
+    if (!p.on || p.used == 0) {
+        return;
+    }
+    float tot = 0.0f;
+    for (int i = 0; i < p.used; ++i) {
+        float ms = 0.0f;
+        if (Q4G(EventElapsedTime)(&ms, p.ev[2 * (size_t) i], p.ev[2 * (size_t) i + 1]) != Q4G(Success)) {
+            continue;
+        }
+        p.ms[p.slot[i]] += ms;
+        ++p.calls[p.slot[i]];
+        tot += ms;
+    }
+    int order[PF_N];
+    for (int i = 0; i < PF_N; ++i) {
+        order[i] = i;
+    }
+    std::sort(order, order + PF_N, [&](int a, int b) { return p.ms[a] > p.ms[b]; });
+    std::printf("prof: %" PRId64 " us of device time in %d groups:\n", (int64_t) (tot * 1000.0f), p.used);
+    for (int k = 0; k < PF_N; ++k) {
+        const int i = order[k];
+        if (p.calls[i] == 0) {
+            continue;
+        }
+        const int64_t us   = (int64_t) (p.ms[i] * 1000.0f + 0.5f);           // microseconds, the group total
+        const int64_t pc   = (int64_t) (1000.0f * p.ms[i] / (tot > 0.0f ? tot : 1.0f) + 0.5f);  // tenths of a %
+        const int64_t each = p.calls[i] > 0 ? us / p.calls[i] : 0;
+        std::printf("  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64
+                    " us/group\n",
+                    pf_names[i], us, pc / 10, pc % 10, (int64_t) p.calls[i], each);
+    }
+    std::fflush(stdout);
+    for (int i = 0; i < PF_N; ++i) {
+        p.ms[i]    = 0.0f;
+        p.calls[i] = 0;
+    }
+    p.used = 0;
+}
+
 
 // ================================================================================================================
 // the ops object
@@ -159,6 +308,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_hc_check();
             q4g_ple_check();
             q4g_moe_check();
+            q4g_pf_check();
             q4g_attn_check();
             q4g_qsa_check();
             q4g_decode_check();
@@ -175,7 +325,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     void set_fast(bool on) override { fast_ = on; }
+    void set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void set_fast_class(uint32_t cls) override { fast_cls_ = cls; }
+    void sync(const q4_launch & l) override {
+        q4g_ops_base::sync(l);
+        pf_fold();
+    }
     void reserve_fast(int dev, uint64_t floats) override {
         if ((size_t) dev >= q8_.size()) {
             q8_.resize((size_t) dev + 1, nullptr);
@@ -190,7 +345,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
     }
 
-    void fb(const q4_launch & l, const q4a_fb & a) override { q4fb_launch(st(l), a); }
+    void fb(const q4_launch & l, const q4a_fb & a) override {
+        pf_span pf(*this, l, PF_FB, a.seq.T_cap > 8);
+        q4fb_launch(st(l), a);
+    }
 
     void mm(const q4_launch & l, const q4a_mm & a) override {
         const q4g_stream_t s = st(l);
@@ -201,17 +359,36 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         // class the fast mask lets through and from the size on where it wins, the matrix-unit body (4.3). The F16
         // body is the A/B (MAYA_Q4_GPU_GEMM=f16) and never chosen by itself: measured on a V100 at T = 65 .. 114 it
         // is the slowest of the three (108.2 tok/s of prompt against the canonical GEMM's 114.8 and the
-        // matrix-unit body's 113.3), and below T = 256 the canonical body wins (and it is the exact one)
-        const int gemm_k = gemm_env();
+        // matrix-unit body's 113.3), and below T = 256 the canonical body wins (and it is the exact one). The
+        // batched prompt switch (4.7) gates them as well: MAYA_Q4_GPU_PREFILL=0 leaves every prompt GEMM canonical
+        const int  gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
-            const int  g   = gemm_k;
-            const bool ok  = fast_ && q4g_gemm_mma_supported();  // the fast bodies only for a mask class
-            if (g == 1 || (g == 0 && (!ok || a.T < gemm_mma_min_))) {
+            const bool ok = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
+            pf_span pf(*this, l, PF_GEMM, true);
+            if (!ok || (gemm_k == 0 && a.T < gemm_mma_min_)) {
                 q4g_gemm(s, a);
-            } else if (g == 2) {
+            } else if (gemm_k == 2) {
                 q4g_gemm_f16(s, a);
             } else {
                 q4g_gemm_mma(s, a);
+            }
+            return;
+        }
+        // a grouped launch (tiles): the prefill MoE's expert blocks (4.7). The F16 grouped body (gpu/q4k_pfil.h,
+        // decodes each weight row once per 64-column tile) is opt-in: it is the one fast body whose F16 staging of
+        // the columns and the weights moves a prompt's logits measurably (a 25-prefix A/B against the canonical
+        // grouped body: KL max 1.5e-2, one flip at a 0.078 margin, for ~5% of a 512-token chunk), so the default
+        // keeps the canonical grouped GEMM (bit for bit the per-slot path) and MAYA_Q4_GPU_GEMM=f16|mma selects it.
+        if (a.tiles != nullptr && a.cols != nullptr && q4g_gemm_supported(a.w.type)) {
+            pf_span pf(*this, l, PF_GEMM_GROUP, true);
+            const int g = gemm_env();
+            // from four full tiles' worth of columns on (a chunk of 256 inputs at eight slots): below that the
+            // dispatch's tiles are narrower than a quarter of its 64 columns and the canonical grouped GEMM, which
+            // shares a decode between 4 columns only, is the better and the exact one
+            if (prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048) {
+                q4g_pf_gemm(s, a);
+            } else {
+                q4g_gemm(s, a);
             }
             return;
         }
@@ -220,6 +397,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         const int  P     = fast_prec();
         const bool gfast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_fast_supported(a.w.type);
         const bool fast  = !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
+        pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
             const int64_t ldq = q4_xq_row_floats(a.w.n_in, P);
@@ -265,15 +443,44 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
-    void norm(const q4_launch & l, const q4a_norm & a) override { q4g_norm(st(l), a); }
+    void norm(const q4_launch & l, const q4a_norm & a) override {
+        pf_span pf(*this, l, PF_NORM, a.rows > 8);
+        q4g_norm(st(l), a);
+    }
     void rope(const q4_launch & l, const q4a_rope & a) override { q4g_rope(st(l), a); }
-    void elem(const q4_launch & l, const q4a_elem & a) override { q4g_elem(st(l), a); }
-    void hc_up_mix(const q4_launch & l, const q4a_hc & a) override { q4g_hc_up_mix(st(l), a.mix); }
-    void hc_combine(const q4_launch & l, const q4a_hc & a) override { q4g_hc_combine(st(l), a.combine); }
-    void router(const q4_launch & l, const q4a_router & a) override { q4g_router(st(l), a); }
+    void elem(const q4_launch & l, const q4a_elem & a) override {
+        pf_span pf(*this, l, PF_ELEM, a.rows > 8);
+        q4g_elem(st(l), a);
+    }
+    void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
+        pf_span pf(*this, l, PF_HC_MIX, a.mix.T > 8);
+        q4g_hc_up_mix(st(l), a.mix);
+    }
+    void hc_combine(const q4_launch & l, const q4a_hc & a) override {
+        pf_span pf(*this, l, PF_HC_COMB, a.combine.T > 8);
+        q4g_hc_combine(st(l), a.combine);
+    }
+    void router(const q4_launch & l, const q4a_router & a) override {
+        pf_span pf(*this, l, PF_ROUTER, a.T > 8);
+        q4g_router(st(l), a);
+    }
+    // the prefill dispatch (4.7): the router's counts, the experts' prefix sums and tiles, the slot lists
+    void moe_count(const q4_launch & l, const q4a_moe & a) override {
+        pf_span pf(*this, l, PF_MOE_DISP, a.T > 8);
+        q4g_moe_count(st(l), a);
+    }
+    void moe_scan(const q4_launch & l, const q4a_moe & a) override {
+        pf_span pf(*this, l, PF_MOE_DISP, a.T > 8);
+        q4g_moe_scan(st(l), a);
+    }
+    void moe_fill(const q4_launch & l, const q4a_moe & a) override {
+        pf_span pf(*this, l, PF_MOE_DISP, a.T > 8);
+        q4g_moe_fill(st(l), a);
+    }
     // the routed experts: at T <= 8 the fast family where the mask's class lets it through and the shapes fit (one
     // launch per pass, the k_il slots looped inside the work-group), else G7's canonical kernels (bit for bit)
     void moe_up(const q4_launch & l, const q4a_moe & a) override {
+        pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
         const q4g_stream_t s = st(l);
         if (!moe_fast(a)) {
             q4g_moe_up(s, a);
@@ -322,6 +529,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     void moe_down(const q4_launch & l, const q4a_moe & a) override {
+        pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
         if (!moe_fast(a)) {
             q4g_moe_down(s, a);
@@ -353,26 +561,53 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         q4g_moevf_down(s, g, P);
     }
 
-    void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override { q4g_attn_prep(st(l), a); }
-    void qsa_pool(const q4_launch & l, const q4a_qsa & a) override { q4g_qsa_pool(st(l), a.pool, a.pools_cap); }
-    void qsa_score(const q4_launch & l, const q4a_qsa & a) override { q4g_qsa_select(st(l), a.sel, a.max_pools); }
-    void attn(const q4_launch & l, const q4a_attn & a) override { q4g_attn(st(l), a); }
-    void ple_gate(const q4_launch & l, const q4a_ple & a) override { q4g_ple_gate(st(l), a); }
-    void ple_conv(const q4_launch & l, const q4a_ple & a) override { q4g_ple_conv(st(l), a); }
-    void gdn_conv(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_conv(st(l), a); }
-    void gdn_prep(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_prep(st(l), a); }
-    void gdn_scan(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_scan(st(l), a); }
+    void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
+        pf_span pf(*this, l, PF_ATTN_PREP, a.seq.T_cap > 8);
+        q4g_attn_prep(st(l), a);
+    }
+    void qsa_pool(const q4_launch & l, const q4a_qsa & a) override {
+        pf_span pf(*this, l, PF_QSA_POOL, a.pool.seq.T_cap > 8);
+        q4g_qsa_pool(st(l), a.pool, a.pools_cap);
+    }
+    void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
+        pf_span pf(*this, l, PF_QSA_SEL, a.sel.seq.T_cap > 8);
+        q4g_qsa_select(st(l), a.sel, a.max_pools);
+    }
+    void attn(const q4_launch & l, const q4a_attn & a) override {
+        pf_span pf(*this, l, PF_ATTN, a.seq.T_cap > 8);
+        q4g_attn(st(l), a);
+    }
+    void ple_gate(const q4_launch & l, const q4a_ple & a) override {
+        pf_span pf(*this, l, PF_PLE, a.seq.T_cap > 8);
+        q4g_ple_gate(st(l), a);
+    }
+    void ple_conv(const q4_launch & l, const q4a_ple & a) override {
+        pf_span pf(*this, l, PF_PLE, a.seq.T_cap > 8);
+        q4g_ple_conv(st(l), a);
+    }
+    void gdn_conv(const q4_launch & l, const q4a_gdn & a) override {
+        pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        q4g_gdn_conv(st(l), a);
+    }
+    void gdn_prep(const q4_launch & l, const q4a_gdn & a) override {
+        pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        q4g_gdn_prep(st(l), a);
+    }
+    void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
+        pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        q4g_gdn_scan(st(l), a);
+    }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
-    void gdn_out(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_out(st(l), a); }
+    void gdn_out(const q4_launch & l, const q4a_gdn & a) override {
+        pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        q4g_gdn_out(st(l), a);
+    }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override { q4g_decode_rows(st(l), a); }
     void selftest(const q4_launch & l, const q4a_selftest & a) override { Q4G_CHECK(q4g_selftest(st(l), a)); }
 
     // the families whose packages have not landed (the schedule runs the fallbacks above instead)
 #define Q4G_NOT_BUILT(name, arg, pkg) \
     void name(const q4_launch &, const arg &) override { not_built(#name, pkg); }
-    Q4G_NOT_BUILT(moe_count, q4a_moe, "G7")
-    Q4G_NOT_BUILT(moe_scan, q4a_moe, "G7")
-    Q4G_NOT_BUILT(moe_fill, q4a_moe, "G7")
     Q4G_NOT_BUILT(qsa_topk, q4a_qsa, "G8 (qsa_score runs the top-k)")
     Q4G_NOT_BUILT(attn_merge, q4a_attn, "G8 (attn runs the merge)")
     Q4G_NOT_BUILT(embed, q4a_head, "G11")
@@ -460,7 +695,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         return m;
     }
 
-    bool                  fast_     = false;
+    bool                  fast_     = false;  // this class's decode GEMV (q4fast_*)
+    bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     uint32_t              fast_cls_ = 0;  // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
     std::vector<float *>  q8_;

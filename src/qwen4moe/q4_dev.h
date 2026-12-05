@@ -293,6 +293,8 @@ struct gpu_backend_options {
     std::string        kv_type      = "f16";          // "f16", "q8", "f32"
     bool               mtp          = false;          // MTP block alongside (draft())
     bool               repeatable   = false;          // canonical paths only (5.3)
+    int                prefill      = -1;             // batched prompt steps (4.7): -1 = with the fast paths, off
+                                                      // with --repeatable; 0 / 1 forces it (MAYA_Q4_GPU_PREFILL)
     bool               graphs       = true;           // capture decode steps (6.3)
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)

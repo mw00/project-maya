@@ -7,6 +7,7 @@
 //   logits   prompt rows (logits all) and greedy decode rows: N(1e-5) per row (||y - r|| <= 1e-5 ||r|| and
 //            max |y - r| <= 1e-4 max |r|); argmax equal wherever the reference's top-two margin is above 1e-3
 //   chunked  the same prompt in steps of 5 inputs = one step (bit for bit)
+//   prefill  the batched prompt path of the MoE (grouped experts, design 4.7) = the per-slot path (bit for bit)
 //   restore  a restore point taken inside the prompt, restored, the rest appended again = the first run (bit for bit)
 //   copy     seq_copy, then the same token on both = the same row (bit for bit)
 //   taps     the tap rows of a prompt and two inputs against the reference's: N(1e-5)
@@ -46,6 +47,7 @@
 #include "gpu/q4g_ple.cu"
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
+#include "gpu/q4g_pfil.cu"
 #include "gpu/q4g_backend.cu"
 
 #include "q4_convo.h"
@@ -589,6 +591,19 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         const int32_t s2 = gpu->seq_new();
         std::vector<float> rk = append(*gpu, s2, p, q4::logits_mode::all, 5);
         CHECK(compare(rk, rg, V).same, "%s: steps of 5 differ from one step", name.c_str());
+        // prefill: the batched prompt path (the slots grouped by expert, one grouped GEMM over each expert's slots,
+        // the down rows in the lane buffer, the slots summed in slot order) = the per-slot path, bit for bit: both
+        // run the canonical bodies, only the order the slots are computed in changes
+        {
+            q4::gpu_backend_options gp = go;
+            gp.prefill                 = 1;
+            auto               gpu2    = q4::make_gpu_backend(*m, gp);
+            const int32_t      s5      = gpu2->seq_new();
+            std::vector<float> rp      = append(*gpu2, s5, p, q4::logits_mode::all);
+            CHECK(compare(rp, rg, V).same, "%s: the batched prompt path differs from the per-slot one", name.c_str());
+            std::printf("  %-28s %s\n", "prefill = per-slot",
+                        compare(rp, rg, V).same ? "bit for bit" : "DIFFERS");
+        }
         // copy: s2 becomes sg's copy; the same token on both gives the same row
         gpu->seq_copy(sg, s2);
         CHECK(gpu->seq_len(s2) == gpu->seq_len(sg), "%s: seq_copy length", name.c_str());

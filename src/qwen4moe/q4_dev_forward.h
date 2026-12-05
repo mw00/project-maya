@@ -29,6 +29,8 @@ enum : int32_t {
     q4fb_tap,       // y[t][i] = (sum_s a[t][s][i]) * alpha                      T, n = E, hc (backend::tap_read)
     q4fb_mtp_cat,   // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]        (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
     q4fb_cell_pos,  // yi[slot][n0 + t][0..2] = the record's input positions (t, y, x) of input t; n_ctx: yi's cells
+    q4fb_moe_x,     // y[s][:] = a[s / k0][:] (row s of the prefill's gathered FFN input, s a slot) T * k_il, n = E
+    q4fb_moe_comb,  // y[t][:] = sum_j a[t * k0 + j][:] * wts[t][j] + b[t][:]    T, n = E, k_il slots
     q4fb_n_ops
 };
 
@@ -36,12 +38,15 @@ struct q4a_fb {
     int32_t       op = 0;
     q4a_seq       seq{};                  // the step record on the device; T_cap sizes the grid
     int32_t       n = 0, hc = 1;
-    const float * a = nullptr;
+    const float * a = nullptr;            // a row stride of n
     const float * b = nullptr;
     float *       y = nullptr;
     float         alpha = 1.0f;
     int32_t *     yi = nullptr;           // cell_pos: the cell position table [n_slots][n_ctx][3]
     int32_t       n_ctx = 0;
+    int32_t       k0 = 0, k_il = 0;       // moe_x, moe_comb: the slots per input, the slots summed (in slot order)
+    const float * wts = nullptr;          // moe_comb: the routing weights [T][lwt]
+    int32_t       lwt = 0;
 };
 
 class q4_dev_fb {
@@ -50,6 +55,10 @@ class q4_dev_fb {
     virtual void fb(const q4_launch & l, const q4a_fb & a) = 0;
     // the canonical GEMV only (no fast path) for the next mm calls: true while repeatable
     virtual void set_fast(bool on) = 0;
+    // the prompt-sized mm (T > 8) may take the fast GEMM bodies (4.3) whatever its weight class: true while the
+    // batched prompt path runs (the bodies themselves are opt-in, MAYA_Q4_GPU_GEMM=f16|mma). The decode GEMV stays
+    // per class (set_fast)
+    virtual void set_prompt_fast(bool on) { (void) on; }
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }
@@ -100,6 +109,7 @@ struct q4_fwd {
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
+    int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)

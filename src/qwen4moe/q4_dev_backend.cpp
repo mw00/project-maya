@@ -168,6 +168,11 @@ class dev_backend final : public q4::backend {
             fast = (uint32_t) std::strtoul(e, nullptr, 0);
         }
         f_.fast = opt.repeatable ? 0u : fast;
+        // the batched prompt steps (4.7): the option, or MAYA_Q4_GPU_PREFILL over it (-1: with the fast paths)
+        f_.prefill = opt.prefill;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_PREFILL")) {
+            f_.prefill = std::atoi(e);
+        }
         // decode steps as captured graphs (design 6.3) where the device runs them and the vendor gains from them: not
         // on HIP RDNA (gfx10xx-gfx12xx); MAYA_Q4_GPU_GRAPHS=0/1 overrides
         graphs_ = di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);

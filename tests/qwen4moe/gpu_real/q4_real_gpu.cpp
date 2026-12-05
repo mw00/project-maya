@@ -10,7 +10,9 @@
 //       build-cu/libq4_core.a -lcudart -lpthread -ldl -o build-cu/q4_real_gpu
 //
 // usage: q4_real_gpu MODEL.gguf GOLDEN.q4o [--threads N] [--kv f16|f32] [--tie X] [--no-cpu] [--fast] [--mtp]
-//                    [--ref FILE] [--decode N] [--steps N] [--kl X] [--speed-only]
+//                    [--ref FILE] [--decode N] [--steps N] [--kl X] [--speed-only] [--dump FILE]
+// --dump FILE writes the GPU's logits rows ([n][V] floats after the two counts: the same layout as the reference
+// file below, without its key) so that a run with the default paths can be compared against a canonical run's
 // --ref FILE caches the CPU reference's logits (made on the first run). exit 1 on a failed check (RESULT: FAIL).
 //
 // The reference is the CPU backend's canonical FP32 arithmetic: its kernel lane (docs/qwen4moe/CPU_LANE.md) rounds
@@ -152,6 +154,20 @@ void ref_save(const std::string & path, const ref_key & k, const std::vector<flo
     std::fclose(f);
 }
 
+// the GPU's logits rows (--dump FILE): [n][V] floats after the two counts, so that two runs' rows compare without a
+// reference (the lane's prefix A/B: the default paths against the canonical ones at the same inputs)
+void dump_save(const std::string & path, size_t n, int64_t V, const std::vector<float> & lg) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        std::printf("dump: cannot write %s\n", path.c_str());
+        return;
+    }
+    const int64_t hdr[2] = { (int64_t) n, V };
+    std::fwrite(hdr, sizeof(hdr), 1, f);
+    std::fwrite(lg.data(), sizeof(float), lg.size(), f);
+    std::fclose(f);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -167,6 +183,7 @@ int main(int argc, char ** argv) {
     bool        fast    = false;  // the default paths (fast GEMV) instead of the canonical ones (--repeatable)
     bool        mtp     = false;  // the MTP block on both; drafts compared after every 16 inputs
     std::string ref;              // --ref FILE: the CPU reference's logits cached there (made when missing)
+    std::string dump;             // --dump FILE: the GPU's logits rows there (for the A/B against a canonical run)
     int         n_dec   = 64;     // --decode N: single-token steps timed
     int         steps   = 0;      // --steps N: the goldens appended N tokens at a time (0: one append)
     bool        speed_only = false;
@@ -193,6 +210,8 @@ int main(int argc, char ** argv) {
         } else if (a == "--speed-only") {  // only the speed runs (for a profiler)
             speed_only = true;
             cpu_on     = false;
+        } else if (a == "--dump" && i + 1 < argc) {
+            dump = argv[++i];
         } else if (a == "--no-cpu") {
             cpu_on = false;
         }
@@ -269,6 +288,9 @@ int main(int argc, char ** argv) {
         }
         std::printf("%s: %zu tokens; %s\n", argv[2], tok.size(), gpu->info().description.c_str());
         const std::vector<float> lg = speed_only ? std::vector<float>() : run(*gpu, tok, q4::logits_mode::all, &tg, steps);
+        if (!dump.empty() && lg.size() == tok.size() * (size_t) V) {
+            dump_save(dump, tok.size(), V, lg);
+        }
         if (cpu_on) {
             q4::cpu_backend_options co;
             co.n_threads = threads;

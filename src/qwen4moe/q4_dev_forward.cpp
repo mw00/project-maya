@@ -46,6 +46,10 @@ uint32_t kpool_pad(uint32_t n_pool) {  // the reference's padded pool count (lla
     return std::max<uint32_t>(64u, p);
 }
 
+// The batched prompt path of the MoE (see moe()): q4_fwd::prefill (-1: on with the fast paths, and off with
+// --repeatable, which leaves f.fast 0 and so keeps the canonical per-slot path).
+bool prefill_on(const q4_fwd & f) { return f.prefill < 0 ? f.fast != 0 : f.prefill != 0; }
+
 struct dims {
     int64_t E, hc, D, nq_max, nkv_max, hd, ih, idim, cd, vd, Hv, ne, k0, nff_max, nsh, lo_max, kp, npad;
     int64_t max_pools, n_top_max, n_ctx;  // QSA: pools of a full context, pools picked per input at most
@@ -521,9 +525,61 @@ struct runner {
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
         }
         e.n_expert = (int32_t) ne;
-        f.fb->set_fast_class(q4fast_experts);
-        f.fb->set_fast((f.fast & q4fast_experts) != 0);
-        f.ops->moe_up(f.L, e);
+        // The batched prompt path (4.7, T > 8): the chunk's slots grouped by expert on the device (count, scan,
+        // fill: integer atomics, no host read), one grouped launch of the canonical GEMM over each expert's slots
+        // (4.3's tiles and cols: the expert's rows, its slots' columns), silu(gate) * up, the shared expert as
+        // before, one grouped launch of the down rows into the lane buffer, then the slots summed in slot order
+        // with the router weights and the shared expert added. A slot's result does not depend on where it lands,
+        // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
+        // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
+        // (above) and keeps the batched path: the read-back is accounting, not placement.
+        const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
+                        e.down.experts == nullptr && e.down.data != nullptr;
+        const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
+        int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
+        int32_t * const tiles  = counts + ne;
+        int32_t * const bucket = tiles + 3 * (int64_t) q4a_moe_tile_cap(f.T_cap, (int32_t) k0, (int32_t) ne);
+        if (pf) {
+            e.counts     = counts;
+            e.tiles      = tiles;
+            e.bucket     = bucket;
+            e.n_tiles    = ntile;
+            e.zero_counts = 1;
+            e.act        = B(B_GU);  // the gate | up rows side by side, then the swiglu result in the first half
+            e.lda        = (int32_t) (2 * nff);
+            f.ops->moe_count(f.L, e);
+            f.ops->moe_scan(f.L, e);
+            f.ops->moe_fill(f.L, e);
+            // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
+            q4a_fb g = fb0(q4fb_moe_x);
+            g.a      = B(B_CUR);
+            g.y      = B(B_DOWN);
+            g.n      = (int32_t) d.E;
+            g.k0     = (int32_t) k0;
+            g.k_il   = (int32_t) k_il;
+            f.fb->fb(f.L, g);
+            q4a_mm a{};
+            a.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
+            a.x      = B(B_DOWN);
+            a.ldx    = (int32_t) d.E;
+            a.y      = B(B_GU);
+            a.ldy    = (int32_t) (2 * nff);
+            a.T      = (int32_t) (T * k_il);
+            a.cols   = bucket;
+            a.tiles  = tiles;
+            a.n_tiles = ntile;
+            f.ops->mm(f.L, a);
+            if (!q4a_moe_merged(e)) {
+                a.w = e.up;
+                a.y = B(B_GU) + nff;
+                f.ops->mm(f.L, a);
+            }
+            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
+        } else {
+            f.fb->set_fast_class(q4fast_experts);
+            f.fb->set_fast((f.fast & q4fast_experts) != 0);
+            f.ops->moe_up(f.L, e);
+        }
         if (sh) {
             const int64_t nsh = L.up_sh.n_out;
             mmc(q4fast_shexp, L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
@@ -545,11 +601,39 @@ struct runner {
         // shared expert's mm above left both of its own behind
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
-        f.ops->moe_down(f.L, e);
+        if (pf) {
+            q4a_mm a{};
+            a.w       = e.down;
+            a.x       = B(B_GU);
+            a.ldx     = (int32_t) (2 * nff);
+            a.y       = B(B_DOWN);
+            a.ldy     = (int32_t) d.E;
+            a.T       = (int32_t) (T * k_il);
+            a.cols    = bucket;
+            a.tiles   = tiles;
+            a.n_tiles = ntile;
+            f.ops->mm(f.L, a);
+            q4a_fb c = fb0(q4fb_moe_comb);
+            c.a      = B(B_DOWN);
+            c.b      = B(B_SH);
+            c.y      = B(B_BLK);
+            c.n      = (int32_t) d.E;
+            c.k0     = (int32_t) k0;
+            c.k_il   = (int32_t) k_il;
+            c.wts    = f.dev_f32;
+            c.lwt    = (int32_t) k0;
+            f.fb->fb(f.L, c);
+        } else {
+            f.ops->moe_down(f.L, e);
+        }
     }
 
     void run() {
         const q4w_views & V = f.plan->dev;
+        // the prompt-sized GEMMs' fast bodies (4.3): the batched prompt switch, like the MoE's (4.7), and never in a
+        // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
+        // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
+        f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
         if (st.flags & q4_step_embd) {
             throw error("GPU backend: embedding rows are not built yet");
         }
@@ -711,7 +795,11 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     const dims d = dims_of(m, T_cap, n_ctx);
-    return (int64_t) T_cap * (std::max<int64_t>(d.k0, 1) + d.n_top_max + 1);
+    // the selection, the picked pools and their counts; then the prefill MoE's dispatch (4.7): the experts' counts,
+    // their tiles and the slot lists of the chunk
+    return (int64_t) T_cap * (std::max<int64_t>(d.k0, 1) + d.n_top_max + 1) + std::max<int64_t>(d.ne, 1) +
+           3 * (int64_t) q4a_moe_tile_cap(T_cap, (int32_t) std::max<int64_t>(d.k0, 1), (int32_t) d.ne) +
+           (int64_t) T_cap * std::max<int64_t>(d.k0, 1);
 }
 
 float * q4_dev_mtp_h(q4_fwd & f, int which) {
