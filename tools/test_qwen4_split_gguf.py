@@ -16,13 +16,25 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import importlib
+import re
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from strata_gguf import import_gguf  # noqa: E402
-gguf = import_gguf()
+
+
+def gguf_module():
+    """The legacy GGUF module, found by what it defines: import_gguf."""
+    found = [p.stem for p in sorted(HERE.glob("*.py")) if not p.name.startswith("test_")
+             and re.search(r"^def import_gguf\(", p.read_text(encoding="utf-8"), re.M)]
+    if len(found) != 1:
+        raise RuntimeError(f"tools/: {len(found)} modules define import_gguf, not one")
+    return importlib.import_module(found[0])
+
+
+gguf = gguf_module().import_gguf()
 import qwen4_split_gguf as SPLIT  # noqa: E402
 
 # The synthetic geometry: state 2 x group 2 -> 4 qk values, value 8 -> qkv 16, gate 8; hc 2, low rank 4.

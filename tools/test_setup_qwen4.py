@@ -1,6 +1,6 @@
-"""tools/test_setup_qwen4.py - Qwen4-35B-A3B's setup on maya-qwen4, as Strata v0.2.26 sets the model up: its names and
-ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, the MTP drafter, the
-pictures, and the config.
+"""tools/test_setup_qwen4.py - Qwen4-35B-A3B's setup on maya-qwen4, as the engine's own setup sets the model up:
+its names and ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, the MTP
+drafter, the pictures, and the config.
 
     python -m unittest tools.test_setup_qwen4
 """
@@ -173,8 +173,8 @@ class Files(Quiet):
 
 
 class Cards(Quiet):
-    def test_strata_table(self):
-        """Strata's ENGINE_PICK: NVIDIA from Pascal (plain kernels below Turing), AMD RDNA 2 to 4 and Strix Halo."""
+    def test_engine_pick_table(self):
+        """The engine's ENGINE_PICK: NVIDIA from Pascal (plain kernels below Turing), AMD RDNA 2 to 4 and Strix Halo."""
         for cc in (50, 52, 53):
             self.assertIsNone(maya.qwen4_card("cuda", cc), cc)
         for cc in (60, 61, 62, 70, 72):
@@ -216,8 +216,8 @@ class Cards(Quiet):
 
 
 class Plan(unittest.TestCase):
-    def test_strata_numbers(self):
-        """qwen4_fit.gguf_plan's (VRAM GiB, RAM GiB, mode), INT8 K/V and no drafter: the figures Strata prints."""
+    def test_fit_numbers(self):
+        """qwen4_fit.gguf_plan's (VRAM GiB, RAM GiB, mode), INT8 K/V and no drafter: the engine setup's figures."""
         for quant, vram, ram, ctx, need, ram_need, mode in (
                 ("ud-q4_k_xl", 48, 125, 131072, 26.0254, 16.7291, "resident"),
                 ("ud-q4_k_xl", 24, 64, 131072, 26.0254, 18.7544, "hybrid"),
@@ -235,7 +235,7 @@ class Plan(unittest.TestCase):
         self.assertEqual((round(got[0], 4), round(got[1], 4), got[2]), (26.0254, 44.7544, "unified"))
 
     def test_with_the_drafter(self):
-        """gguf_plan with mtp (its default): the drafter's 923 MiB on the card too, the figures Strata prints."""
+        """gguf_plan with mtp (its default): the drafter's 923 MiB on the card too, the engine setup's figures."""
         for quant, vram, ram, ctx, need, ram_need, mode in (
                 ("ud-q4_k_xl", 48, 125, 131072, 26.9267, 16.7291, "resident"),
                 ("ud-q4_k_xl", 24, 64, 131072, 26.9267, 19.6558, "hybrid"),
@@ -247,7 +247,7 @@ class Plan(unittest.TestCase):
         self.assertEqual((round(got[0], 4), round(got[1], 4), got[2]), (26.9267, 45.6558, "unified"))
 
     def test_kv_resident(self):
-        """Strata's elastic K/V (gpu_fit.unsloth_kv_resident_default from 64K up): the older K/V pages in RAM."""
+        """The engine's elastic K/V (gpu_fit.unsloth_kv_resident_default from 64K up): the older K/V pages in RAM."""
         for vram, ram, ctx, n in ((48, 125, 131072, 32768), (48, 125, 65536, None), (25, 64, 65536, None),
                                   (24.5, 64, 65536, 32768), (20, 64, 65536, 32768), (16, 32, 32768, None),
                                   (16, 32, 65536, 32768), (12, 32, 65536, 16384), (6, 16, 65536, 8192),
@@ -261,7 +261,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(maya.QWEN4_CONTEXT, 131072)
 
     def test_profile(self):
-        """The uniform 40 x 256 expert profile, the bytes of Strata's write_uniform_profile."""
+        """The uniform 40 x 256 expert profile, the bytes of the engine's own write_uniform_profile."""
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "expert-profile-40x256.bin"
             maya.write_qwen4_profile(p)
@@ -292,7 +292,7 @@ class Prepare(Quiet):
                 (out / f).parent.mkdir(parents=True, exist_ok=True)
                 (out / f).write_text("x")
             src = Path(cmd[cmd.index("--gguf") + 1]).name   # (iq_pack's header: the file its offsets are in)
-            (out / "native_experts.txt").write_text(f"# strata native experts v3: (n_expert 256, total 0; absolute "
+            (out / "native_experts.txt").write_text(f"# native experts v3: (n_expert 256, total 0; absolute "
                                                     f"offsets in {src}, or in the named shard(s) beside it)\n")
 
     def prepare(self, quant="ud-q4_k_xl", **kw):
@@ -376,8 +376,8 @@ class Drafter(Quiet):
         with patch.object(maya, "run", self.run_):
             return maya.qwen4_mtp_step(self.m, self.d / "llama")
 
-    def test_strata_chain(self):
-        """Strata v0.2.26's BF16 route: the `mtp.*` tensors of Qwen's repo at its pinned revision, the experts as
+    def test_bf16_chain(self):
+        """The engine's own BF16 route: the `mtp.*` tensors of Qwen's repo at its pinned revision, the experts as
         Q8_0, the runtime files; the fetched tensors go once the runtime is made."""
         work, part = self.m / "mtp-bf16", self.m / "mtp-rt.part"
         self.assertEqual(self.make(), self.m / "mtp-rt")
@@ -407,7 +407,7 @@ class Drafter(Quiet):
 
 
 class Pictures(Quiet):
-    """maya-vision with unsloth's mmproj (Strata v0.2.26's picture reader file: the tower of Qwen-3.8's, 2048 wide),
+    """maya-vision with unsloth's mmproj (the engine's own picture reader file: the tower of Qwen-3.8's, 2048 wide),
     in <model folder>/vision, Qwen-3.8's way."""
 
     def setUp(self):
@@ -482,8 +482,8 @@ class Config(Quiet):
                                         unified, mtp, vision)
         return p, json.loads(p.read_text())
 
-    def test_strata_args(self):
-        """Strata's gguf_engine_args with no drafter: --spec 2 (a native pack needs it), INT8 K/V, the elastic K/V."""
+    def test_gguf_engine_args(self):
+        """The engine's gguf_engine_args, no drafter: --spec 2 (a native pack needs it), INT8 K/V, the elastic K/V."""
         p, c = self.write()
         self.assertEqual(p.name, "maya-qwen4-35b-a3b-ud-q4_k_xl.json")
         self.assertEqual(c["exe"], str(maya.Q4EXE))
@@ -518,7 +518,7 @@ class Config(Quiet):
         self.assertEqual(c["args"][c["args"].index("--vram-reserve-mib") + 1], "2048")
 
     def test_with_the_drafter(self):
-        """Strata's mtp_engine_args for the GGUF build: --mtp <runtime> with its one --spec 3 and --spec-min-p 0.5."""
+        """The engine's mtp_engine_args for the GGUF build: --mtp <runtime>, its one --spec 3 and --spec-min-p 0.5."""
         rt = self.m / "mtp-rt"
         _, c = self.write(mtp=rt)
         i = c["args"].index("--mtp")

@@ -1,5 +1,5 @@
 """serve/test_qwen4_frontend.py - Qwen4-35B-A3B's chat template (its GGUF's, tools/qwen4/chat_template.jinja): the
-renders of Strata v0.2.26's server (tools/qwen4_mtp/chat_golden.json), its four effort levels in the server's
+renders of the engine's own server (tools/qwen4_mtp/chat_golden.json), its four effort levels in the server's
 words and a request's, and the thinking of earlier turns.
 """
 from __future__ import annotations
@@ -21,6 +21,16 @@ GOLDEN = json.loads((ROOT / "tools" / "qwen4_mtp" / "chat_golden.json").read_tex
 HI = [{"role": "user", "content": "Hi"}]
 
 
+def engine_client():
+    """The server's engine client - the class that writes the GEN line and the control lines - found by what it does."""
+    from serve import server
+    found = [c for c in vars(server).values()
+             if isinstance(c, type) and "sampling_keys" in vars(c) and callable(getattr(c, "command", None))]
+    if len(found) != 1:
+        raise RuntimeError(f"serve/server.py: {len(found)} classes write GEN lines, not one")
+    return found[0]
+
+
 class Qwen4Template(unittest.TestCase):
     def setUp(self):
         self.tpl = ChatTemplate(TPL)
@@ -28,8 +38,8 @@ class Qwen4Template(unittest.TestCase):
     def test_known(self):
         self.assertEqual((self.tpl.qwen4, self.tpl.qwen, self.tpl.keeps_thinking), (True, False, True))
 
-    def test_strata_renders(self):
-        """Each client effort word, a history with reasoning, tool calls and a result: Strata's bytes."""
+    def test_own_server_renders(self):
+        """Each client effort word, a history with reasoning, tool calls and a result: the golden bytes."""
         self.assertEqual(len(GOLDEN), 12)
         for c in GOLDEN:
             with self.subTest(case=c["name"]):
@@ -76,7 +86,7 @@ class Qwen4Template(unittest.TestCase):
 
 class Qwen4Loop(unittest.TestCase):
     """With its Loop loaded (the engine's INFO loop_passes of 2 or more), a Qwen4 request without thinking runs the
-    stock single pass, as Strata's server runs it (loop_direct_t1): its GEN line says loop_passes=1."""
+    stock single pass, as the engine's own server runs it (loop_direct_t1): its GEN line says loop_passes=1."""
 
     def run_one(self, req, info, template=TPL):
         from serve.server import MockEngine, Service
@@ -99,16 +109,16 @@ class Qwen4Loop(unittest.TestCase):
         return eng.seen
 
     def test_a_request_without_thinking_runs_one_pass(self):
-        from serve.server import StrataEngine
+        client = engine_client()
         for req in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}}):
             with self.subTest(req=req):
                 seen = self.run_one(req, {"loop_passes": 2})
                 self.assertEqual(seen.get("_loop_passes"), 1)
-                self.assertIn(" loop_passes=1", StrataEngine.sampling_keys(seen))
-                self.assertIn(" loop_passes=1", StrataEngine.sampling_keys({**seen, "temperature": 0}))
+                self.assertIn(" loop_passes=1", client.sampling_keys(seen))
+                self.assertIn(" loop_passes=1", client.sampling_keys({**seen, "temperature": 0}))
 
     def test_thinking_no_loop_or_another_model_runs_as_loaded(self):
-        from serve.server import StrataEngine
+        client = engine_client()
         qwen38 = ROOT / "serve" / "chat_template.jinja"
         for req, info, tpl in (({}, {"loop_passes": 3}, TPL), ({"reasoning_effort": "high"}, {"loop_passes": 2}, TPL),
                                ({"reasoning_effort": "none"}, {}, TPL),
@@ -116,7 +126,7 @@ class Qwen4Loop(unittest.TestCase):
             with self.subTest(req=req, info=info, tpl=tpl.name):
                 seen = self.run_one(req, info, tpl)
                 self.assertNotIn("_loop_passes", seen)
-                self.assertNotIn("loop_passes", StrataEngine.sampling_keys(seen))
+                self.assertNotIn("loop_passes", client.sampling_keys(seen))
 
     def test_the_engine_reads_the_key(self):
         src = (ROOT / "src" / "qwen" / "program" / "generate.cpp").read_text(encoding="utf-8", errors="replace")
