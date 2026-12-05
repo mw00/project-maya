@@ -20,9 +20,15 @@ the draft's phase log while the engine is still frozen; `tools/ci/stall_sweep.py
 at token 561 with the tail card at 100% and the main thread inside `GlmDflash::draft_finish`'s
 `cudaStreamSynchronize`; the serve watchdog ended the request after 180 s. With this change a later run froze too,
 at token 288, but the engine named the two waits after 20 s - `glm dflash draft_finish` and `glm window begin CUDA8` -
-and, with `MAYA_GLM_STREAM_WAIT_FAIL=1`, ended the request instead of hanging. Turning off `MAYA_GLM_DFLASH_GRAPH`
-did not prevent a freeze in a repeat run, so no launch default was changed. This is diagnostics and recovery; the
-root cause is still being bisected in #1448.
+and, with `MAYA_GLM_STREAM_WAIT_FAIL=1`, ended the request. Turning off `MAYA_GLM_DFLASH_GRAPH`, `MAYA_GLM_DFLASH_AHEAD`
+or `MAYA_GLM_WIN_THREADS` each looked like a cure in one or two runs, but none was reliable (a third run with the
+ahead thread off still froze); no launch default was changed for them.
+
+**Fix in this change:** with the FAIL mode on, a timed-out wait used to be followed by a hang in `decode_dflash`'s
+`drain` destructor - it waited again on the same stuck streams, so the engine still wedged after the request had been
+aborted. The drain now skips cleanup after a failed request and stops at the first failed wait. A stuck request ends
+in ~20 s and the engine stays available. The underlying reason a draft stream stops completing work on that box is
+still being investigated in #1448.
 
 ## v1.1.94 - 2026-12-04
 

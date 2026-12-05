@@ -2269,20 +2269,28 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                                                 : batched_split ? 0.9f : 0.0f;
     if (pipe) n_max = std::min(n_max, kPipeMax - 1);   // the pipelined window's slots
     // the last window's late tokens and the commit behind them done before the caller reads the state - on every
-    // way out, an error's too.  (A drain's bounded waits report; the message lands in drain_err - the destructor
-    // path has no err to fill.)
+    // way out, an error's too.  AFTER A FAILED REQUEST there is nothing safe to drain: a wait that timed out left its
+    // stream stuck, and waiting here again wedged the engine in this destructor (#1448, seen with the FAIL mode on).
     std::string drain_err;
     const auto drain = [&] {
         if (!pipe) return;
+        if (!err.empty()) {
+            std::fprintf(stderr, "glm dflash: skipping the drain after a failed request (its streams may be stuck)\n");
+            return;
+        }
         win_commit_wait();
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
             cudaSetDevice(m->dev_);
-            (void) maya::platform::wait_stream(m->fast_->cs,
-                                               (std::string("glm dflash drain CUDA") + std::to_string(m->dev_)).c_str(),
-                                               drain_err);
+            if (!maya::platform::wait_stream(m->fast_->cs,
+                                             (std::string("glm dflash drain CUDA") +
+                                              std::to_string(m->dev_)).c_str(), drain_err)) {
+                if (err.empty()) err = drain_err;
+                cudaSetDevice(dev_);
+                return;
+            }
         }
         cudaSetDevice(tail->dev_);
-        (void) maya::platform::wait_stream(ts, "glm dflash drain (drafter)", drain_err);
+        if (!maya::platform::wait_stream(ts, "glm dflash drain (drafter)", drain_err) && err.empty()) err = drain_err;
         cudaSetDevice(dev_);
     };
     struct Drain {
