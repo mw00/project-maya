@@ -786,6 +786,31 @@ QWEN_UD_DIR = "Qwen3.8-Flash-Next-UD-IQ2_XS"       # (its folder in the models f
 QWEN_UD_MANIFEST = ROOT / "tools" / "qwen" / "download_unsloth.json"
 QWEN_UD_MODEL_NAME = "qwen3.8-flash-next"
 QWEN_QUANTS = ("q5_k_m", QWEN_UD)
+# Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B: qwen4exp, 40 layers and an MTP block, 256 experts) on maya-qwen4 (src/qwen with
+# the q4_lite shape), set up as Strata v0.2.26 sets up its GGUF builds: unsloth's quants
+# (tools/qwen4_strata/download.json), the 40-layer trunk view (tools/qwen4_split_gguf.py), the pack of the trunk
+# (tools/iq_pack.py), shard 2's PLE table read in place (--ple-gguf), a uniform expert profile, and
+# strata_control/qwen4_family.gguf_engine_args's arguments.
+QWEN4_STRATA = Q.QWEN4_STRATA_IDS[0]               # "qwen4-strata" (--model; its folder and files: QWEN4's)
+QWEN4_STRATA_SHOWN = Q.SHOWN["qwen4"]
+QWEN4_STRATA_MANIFEST = ROOT / "tools" / "qwen4_strata" / "download.json"
+QWEN4_QUANTS = ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")   # (--qwen4-strata-quant; the first is the default)
+QWEN4_PACK_TOOLS = ("tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py")
+QWEN4_PROFILE = "expert-profile-40x256.bin"        # (beside the shards: every quant's experts are the same 40 x 256)
+QWEN4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (its trained positions: 1M)
+QWEN4_CONTEXT = 131072
+QWEN4_STRATA_MIN_CC = 60                           # (Pascal on; below Turing the plain kernels: QWEN4_TENSOR_CC)
+QWEN4_TENSOR_CC = 75
+QWEN4_GFX = ("gfx1030", "gfx1031", "gfx1032", "gfx1034", "gfx1100", "gfx1101", "gfx1102", "gfx1151", "gfx1200",
+             "gfx1201")                            # (RDNA 2 to 4 and Strix Halo: Strata's qwen4_fit.ENGINE_PICK)
+QWEN4_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512"]
+QWEN4_KV = "int8"
+# Strata's qwen4_fit memory plan: K/V and indexer bytes a token, the GatedDeltaNet state, the engine's working memory,
+# the RAM the system keeps (a discrete card; a unified pool)
+QWEN4_KV_BYTES = 10560 + 1280
+QWEN4_STATE_BYTES = 30 * 32 * 128 * 128 * 4
+QWEN4_WORK_GIB, QWEN4_OS_GIB, QWEN4_UMA_GIB = 1.5, 6.0, 8.0
+QWEN4_RAM_GIB = 64.0                               # (the RAM it runs best with: a warning below it)
 # Hy4-Flash (v1.1.68): Tencent's tencent/Hy4-flash (hy_v4_flash, 220B with its n-gram tables: 42 layers and an MTP
 # block, MLA attention with a sliding window and 12 indexed layers, 512 experts, 16 a token, 4 hyper-connection streams,
 # Engram) on its own engine maya-hy4 (src/hy4; NVIDIA: CUDA, Linux and Windows, V100 on; AMD: HIP, Linux - a
@@ -952,7 +977,7 @@ QWEN4 = Q4S.MODEL                                  # "Qwen4-35B-A3B" (its folder
 QWEN4_SHOWN = Q4S.SHOWN
 QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
 QWEN4_MIN_CC = 70                                  # (NVIDIA from V100 on: the engine's CUDA build starts at sm_70)
-FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
+FAMILIES =("glm", "deepseek", "minimax", "qwen", "qwen4", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -1440,8 +1465,9 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
-def check_hip_pc(a, installed=False, text_only=True) -> dict:
-    """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
+def check_hip_pc(a, installed=False, text_only=True, archs=None) -> dict:
+    """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them.  archs: the
+    cards a model runs on (Qwen4-35B-A3B's QWEN4_GFX), else Maya's HIP build's."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
@@ -1455,9 +1481,13 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     root, bindir = windows_rocm() if WIN else (None, None)
     hipinfo = hip_info(bindir) if WIN else None
     found = S.amd_gpus(hipinfo) if WIN else S.amd_gpus()
-    usable = [g for g in found if g["arch"] in HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64]
+    usable = [g for g in found if g["arch"] in (archs or HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64)]
     for g in found:
         say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else "not supported by Maya's HIP build"))
+    if not usable and archs == QWEN4_GFX:
+        fail(f"no AMD GPU here runs {QWEN4} (" + ", ".join(sorted({g['arch'] for g in found})) + ")",
+             "it runs on RDNA 2, 3 and 4 Radeon cards and Strix Halo (" + ", ".join(QWEN4_GFX) + "); the smaller "
+             "integrated Radeon GPUs (gfx1103, gfx1150, gfx1152) are not offered it")
     if not usable:
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
@@ -2377,11 +2407,15 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
         return check_intel_pc(a, glm=True) if family == "qwen4moe" else check_intel_pc(a)
     if a.backend == "hip":
+        if family == "qwen4":                          # (its own cards: Strata's table)
+            return check_hip_pc(a, archs=QWEN4_GFX)
         # (Inkling 2, Ling, Qwen4: pictures on AMD too)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family in ("ling", "qwen4moe")))
     if a.backend == "metal":
         if family != "glm":
-            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
+            other = ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == "qwen4moe" and QWEN4_SHOWN or \
+                family == "qwen4" and QWEN4_STRATA_SHOWN or QWEN_SHOWN
+            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {other})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
                  + "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -2395,8 +2429,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         fail("Project Maya runs on Linux and Windows (and on Apple Silicon: --backend metal)",
              "the engine needs an NVIDIA GPU and CUDA")
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
-              else QWEN_MIN_CC if family == "qwen" else QWEN4_MIN_CC if family == "qwen4moe" else HY4_MIN_CC if hy4
-              else IK2_MIN_CC if ik2 else MIN_CC)
+              else QWEN_MIN_CC if family == "qwen" else QWEN4_MIN_CC if family == "qwen4moe"
+              else QWEN4_STRATA_MIN_CC if family == "qwen4" else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
+    validated = QWEN4_TENSOR_CC if family == "qwen4" else VALIDATED_CC
     if S.is_wsl():
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
@@ -2420,7 +2455,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             fail(why)
     say("  NVIDIA GPUs:")
     for g in found:
-        say(f"    {gpu_label(g)} - " + ("can be used" if int(g["arch"]) >= max(min_cc, VALIDATED_CC) else
+        say(f"    {gpu_label(g)} - " + ("can be used" if int(g["arch"]) >= max(min_cc, validated) else
+                                       "can be used (experimental: plain kernels, no tensor cores)"
+                                       if int(g["arch"]) >= min_cc and family == "qwen4" else
                                        "can be used (Pascal: experimental)" if int(g["arch"]) >= min_cc else
                                        f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
     chosen = choose_gpus(a, found, min_cc, family)
@@ -2462,7 +2499,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         else:
             say(f"  {vram:.0f} GB of VRAM in total: the engine fills it with the most-used experts and serves the rest "
                 "from RAM and the SSD - give it a try (more VRAM is faster; tell us your speed)")
-    if min(archs) < VALIDATED_CC:
+    if family == "qwen4" and min(archs) < QWEN4_TENSOR_CC:
+        warn(f"{QWEN4} on a Pascal or Volta card is experimental: maya-qwen4 runs its plain kernels there (no tensor "
+             "cores), slower than on an RTX 20 or newer - tell us how it goes in an issue")
+    elif min(archs) < VALIDATED_CC:
         warn("Pascal (compute capability 6.x) is experimental: the engine builds for it with its portable kernels "
              "(the prompt attention on the F32 cores) and caches global loads in L1 there, but Maya has not been "
              "validated on such a card yet - tell us how it goes in an issue")
@@ -2735,7 +2775,8 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
-            ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else QWEN_SHOWN
+            ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
+            QWEN4_STRATA_SHOWN if family == "qwen4" else QWEN_SHOWN
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
@@ -2751,10 +2792,13 @@ def choose_family(a, prev: dict) -> str:
     is the default."""
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
+            "qwen4" if a.model == QWEN4_STRATA else \
             "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
             "qwen4moe" if a.model == QWEN4 else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
+    if getattr(a, "qwen4_strata_quant", None):         # (--qwen4-strata-quant alone: Qwen4-35B-A3B on Strata's engine)
+        return "qwen4"
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
         return "hy4"
     if getattr(a, "qwen4moe_quant", None):             # (--qwen4moe-quant alone: Qwen4-35B-A3B's)
@@ -2806,7 +2850,13 @@ def choose_family(a, prev: dict) -> str:
              "in peasantsmith's GGUF, on Maya's own Qwen path; NVIDIA from V100 on or AMD, Linux or Windows; all its "
              f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
-             f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB).")]
+             f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB)."),
+            (QWEN4_STRATA_SHOWN, None,
+             f"The Qwen team's {QWEN4} (35B, 3B active a token) on its own engine maya-qwen4, in unsloth's GGUF quants "
+             + ", ".join(f"{qwen4_entry(q)['tag']} ({qwen4_entry(q)['download_gb']:.0f} GB)" for q in QWEN4_QUANTS) +
+             "; NVIDIA from Pascal on (Pascal and Volta experimental) or AMD (RDNA 2 to 4, Strix Halo); the trunk on "
+             f"the card, the experts that do not fit and its PLE table in RAM (about {QWEN4_RAM_GIB:.0f} GB of RAM is "
+             "best); up to a 1M context; text only.")]
     keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
     # Qwen4-35B-A3B (maya-qwen4moe): its row just after Qwen-3.8's once its download list is published
     # (tools/qwen4/download.json), or where it was set up before; --model qwen4 and a folder that holds it name it either way
@@ -6053,7 +6103,7 @@ def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = No
     MiniMax's maya-mm3 and Qwen4's maya-qwen4moe --reserve-gb (GiB) and Hy4-Flash's maya-hy4 --reserve-gb (GB of 10^9
     bytes).  The flag and
     value written, for the setup's line; None where the engine has no such setting (Inkling, the Metal engine)."""
-    if family in ("glm", "qwen") and backend != "metal":
+    if family in ("glm", "qwen", "qwen4") and backend != "metal":
         flag, value = "--vram-reserve-mib", str(mib)
     elif family == "deepseek":
         flag, value = "--reserve-mib", str(mib)
@@ -8780,6 +8830,8 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_mm3(a, prev)
     if family == "qwen":
         return set_up_qwen(a, prev)
+    if family == "qwen4":
+        return set_up_qwen4(a, prev)
     if family == "hy4":
         return set_up_hy4(a, prev)
     if family == "ik2":
@@ -12865,6 +12917,267 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     return cfg_path
 
 
+# ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
+QWEN4_MODE_WORDS = {"resident": "the whole model in video memory",
+                    "hybrid": "video memory + RAM (part of the experts in RAM)", "unified": "one memory pool",
+                    "drive": "video memory, RAM and the drive: the least-used parts are read from the drive "
+                             "(replies are slower, never wrong)"}
+
+
+def qwen4_entry(quant: str = QWEN4_QUANTS[0]) -> dict:
+    """One quant's download as a MODELS entry (offer_download's form): its shard 1 from its own folder, shard 2 (the PLE
+    table, the same bytes in every quant) from the UD-Q4_K_XL folder; also_gb: the trunk view and the pack beside it."""
+    man = read_json(QWEN4_STRATA_MANIFEST)
+    q, ple = (man.get("quants") or {}).get(quant) or {}, man.get("ple") or {}
+    if not q.get("file") or not ple.get("file") or not man.get("revision"):
+        fail(f"{QWEN4_STRATA_MANIFEST} is missing or damaged, or has no {quant}",
+             "restore it (git checkout tools/qwen4_strata/download.json)")
+    (s1, b1, h1), (s2, b2, h2) = q["file"], ple["file"]
+    other = ple["folder"] != q["folder"]               # (shard 2 from another folder of the same repo)
+    return {"about": f"{QWEN4} in unsloth's {q['folder']} GGUF ({q['hint']}); {man.get('license', 'Apache 2.0')}",
+            "format": "qwen4-gguf", "repo": man["repo"], "revision": man["revision"], "folder": q["folder"],
+            "files": {s1: b1, s2: b2}, "sha256": {s1: h1, s2: h2},
+            **({"sources": {s2: (man["repo"], man["revision"])}, "source_folders": {s2: ple["folder"]}}
+               if other else {}),
+            "tag": q["folder"], "hint": q["hint"], "vram_min_gib": float(q["vram_min_gib"]),
+            "shard1_bytes": b1, "ple_bytes": b2, "download_gb": (b1 + b2) / 1e9,
+            "also_gb": float(q["extra_gb"]), "also_what": "the trunk view and the pack, written beside it"}
+
+
+def qwen4_card(backend: str, arch) -> str | None:
+    """Strata's card table for the model (qwen4_fit.ENGINE_PICK): "ok"; "experimental" on Pascal and Volta (the plain
+    kernels, no tensor cores); None where it is not offered (older NVIDIA cards, AMD cards outside QWEN4_GFX)."""
+    if backend == "hip":
+        return "ok" if str(arch).split(":")[0].lower() in QWEN4_GFX else None
+    try:
+        cc = int(arch)
+    except (TypeError, ValueError):
+        return None
+    return None if cc < QWEN4_STRATA_MIN_CC else "experimental" if cc < QWEN4_TENSOR_CC else "ok"
+
+
+def qwen4_plan(quant: str, vram_gib, ram_gib, ctx: int, unified: bool = False) -> tuple:
+    """Strata's qwen4_fit.gguf_plan, INT8 K/V and no drafter: (GiB of VRAM for the trunk, the K/V of `ctx` tokens and
+    the engine's working memory; GiB of RAM for the PLE table, what does not fit the card and the system; the mode -
+    "resident", "hybrid", "unified", or "drive" where the least-used parts are read from the drive)."""
+    m = qwen4_entry(quant)
+    need = m["shard1_bytes"] / 2**30 + (ctx * QWEN4_KV_BYTES + QWEN4_STATE_BYTES) / 2**30 + QWEN4_WORK_GIB
+    ple = m["ple_bytes"] / 2**30
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        return need, need + ple + QWEN4_UMA_GIB, "unified" if need + ple <= pool - QWEN4_UMA_GIB else "drive"
+    spill = max(0.0, need - float(vram_gib or 0.0))
+    mode = "drive" if float(ram_gib or 0.0) - QWEN4_OS_GIB < ple + spill else "resident" if spill <= 0 else "hybrid"
+    return need, ple + spill + QWEN4_OS_GIB, mode
+
+
+def qwen4_kv_resident(vram_gb, ram_gb, ctx: int, unified: bool = False) -> list:
+    """--kv-resident N, Strata's elastic K/V (gpu_fit.unsloth_kv_resident_default from 64K): on a discrete card with 16
+    GB of RAM or more, the K/V pages older than the last N tokens in pinned RAM, the card's memory left to experts."""
+    vram, c = float(vram_gb or 0.0), int(ctx or 0)
+    if unified or vram <= 0 or float(ram_gb or 0.0) < 16 or c < 65536:
+        return []
+    n = 4096 if vram <= 4.5 else 8192 if vram <= 6.5 else 16384 if vram <= 12.5 else \
+        32768 if vram <= 24.5 or c >= 131072 else None
+    return ["--kv-resident", str(n)] if n else []
+
+
+def write_qwen4_profile(path: Path, layers: int = 40, experts: int = 256) -> None:
+    """The uniform expert profile maya-qwen4 starts from (STRP v1, Strata's qwen4_family.write_uniform_profile): every
+    layer's expert 0 first, then every layer's expert 1, and so on."""
+    ranked = [(lay, e) for e in range(experts) for lay in range(layers)]
+    table = [[-1] * experts for _ in range(layers)]
+    for slot, (lay, e) in enumerate(ranked):
+        table[lay][e] = slot
+    with open(path, "wb") as f:
+        f.write(b"STRP" + struct.pack("<5I", 1, layers, experts, len(ranked), len(ranked)))
+        for lay, e in ranked:
+            f.write(struct.pack("<HH", lay, e))
+        for lay in range(layers):
+            f.write(struct.pack(f"<{experts}i", *table[lay]))
+
+
+def qwen4_dir(a, models: Path, prev: dict) -> Path:
+    """The model's folder: --model-dir, else the folder of the Qwen4 setup before (its trunk view is there), else
+    <models folder>/Qwen4-35B-A3B - every quant's shards side by side, shard 2 one file for all of them."""
+    if a.model_dir:
+        return Path(a.model_dir).expanduser().resolve()
+    args = prev.get("args") or []
+    if config_family(prev) == "qwen4" and "--native" in args[:-1]:
+        d = Path(args[args.index("--native") + 1]).parent
+        if d.is_dir():
+            return d
+    return models / QWEN4
+
+
+def choose_qwen4_quant(a, prev: dict) -> str:
+    """Which quant: --qwen4-strata-quant (or a --model id that names one), else asked - the one set up before the
+    default."""
+    given = getattr(a, "qwen4_strata_quant", None)
+    if given:
+        return given
+    before = (prev.get("installer") or {}).get("qwen4_quant")
+    default = before if before in QWEN4_QUANTS else QWEN4_QUANTS[0]
+    rows = []
+    for q in QWEN4_QUANTS:
+        m = qwen4_entry(q)
+        rows.append((Q.shown("qwen4", q, m["download_gb"]), None,
+                     f"{m['hint']}; the trunk on a card of about {m['vram_min_gib']:.0f} GB, the rest from RAM"))
+    return QWEN4_QUANTS[choose(f"Which {QWEN4}?", ["The files to set up:"], rows, QWEN4_QUANTS.index(default),
+                               getattr(a, "yes", False))]
+
+
+def qwen4_model_step(a, d: Path, quant: str) -> list | None:
+    """The quant's two shards in d (downloaded when they are not there, then checked against their published sha256):
+    [shard 1, shard 2], or None when nothing was downloaded."""
+    step(5, f"the model ({Q.shown('qwen4', quant)})")
+    m = qwen4_entry(quant)
+    files = [d / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in files) and \
+            not offer_download(a, Q.shown("qwen4", quant, m["download_gb"]), d, files, m):
+        return None
+    for f in files:                                    # (a file that was already there: checked once, then remembered)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                 f"let the download finish, or delete the file and run {ME} --download-model")
+    ok(f"{Q.shown('qwen4', quant)}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    if rotational(d):
+        warn(f"{d} is on a spinning hard disk: the engine reads the experts that do not fit in VRAM and RAM from it - "
+             "use an NVMe SSD (--models-dir)")
+    return files
+
+
+def qwen4_prepare_step(a, d: Path, files: list, llama: Path, quant: str) -> tuple:
+    """(the trunk view, the pack, the expert profile) in d: tools/qwen4_split_gguf.py's trunk view of shard 1 (the 40
+    layers, the merged tensors apart), tools/iq_pack.py's pack of it, the uniform profile - made again when their
+    tools or the shards changed."""
+    step(6, "the trunk view and the pack (the engine's index of the model)")
+    tag = qwen4_entry(quant)["tag"]
+    trunk = d / ("trunk40.gguf" if quant == QWEN4_QUANTS[0] else f"trunk40-{tag}.gguf")
+    pack, profile = d / f"pack-{tag}", d / QWEN4_PROFILE
+    tools = S.source_hash(QWEN4_PACK_TOOLS)
+    if not a.repack and trunk.is_file() and read_json(pack / PACK_SOURCES).get("tools") == tools and \
+            all((pack / f).exists() for f in PACK_FILES) and pack_stale(pack, files + [trunk]) is None:
+        ok(f"trunk view and pack already made: {trunk.name}, {pack.name}")
+    else:
+        if not os.access(d, os.W_OK):
+            fail(f"{d} is not writable: the trunk view and the pack are written next to the GGUF files")
+        env = dict(os.environ, MAYA_GGUF_PY=str(llama / "gguf-py"))
+        say(f"  The trunk view: shard 1 without the MTP block, its merged tensors apart (about "
+            f"{files[0].stat().st_size / 1e9:.0f} GB, a few minutes) ...")
+        part = trunk.with_name(trunk.name + ".part")
+        run([sys.executable, str(ROOT / "tools" / "qwen4_split_gguf.py"), "--gguf", str(files[0]), "--out", str(part)],
+            env=env)
+        os.replace(part, trunk)
+        say("  The pack: the index of every tensor, the small float weights and the tokenizer ...")
+        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack),
+             "--compat-bf16"], env=env)
+        missing = [f for f in PACK_FILES if not (pack / f).exists()]
+        if missing:
+            fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
+        stamp_pack(pack, files + [trunk])               # (the trunk view too: the pack's offsets are in it)
+        rec = read_json(pack / PACK_SOURCES)
+        rec["tools"] = tools
+        (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+        ok(f"trunk view: {trunk}")
+        ok(f"pack: {pack}")
+    if not profile.is_file():
+        write_qwen4_profile(profile)
+    return trunk, pack, profile
+
+
+def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Path, profile: Path, ctx: int,
+                       models: Path, d: Path, quant: str, vram, ram, unified: bool = False) -> Path:
+    """maya-qwen4-35b-a3b-<quant>.json (-hip.json on AMD) and its start script, with Strata's engine arguments
+    (qwen4_family.gguf_engine_args without the drafter).  A setup again keeps the K/V format and the VRAM kept free that
+    the config before has, where the server listens and its key; the model's own sampling and effort every setup."""
+    step(7, "the configuration and the start script")
+    hip = pc.get("backend") == "hip"
+    cfg_path = ROOT / f"{Q.config_stem('qwen4', quant)}{'-hip' if hip else ''}.json"
+    old = read_json(cfg_path)
+    # (a native pack takes --spec 2 for a plain decode; the elastic K/V from 64K: qwen4_kv_resident)
+    args = ["--pack", str(pack), "--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple),
+            "--expert-profile", str(profile)] + QWEN4_RUN_ARGS + \
+        ["--kv", QWEN4_KV, "--spec", "2", "--max-context", str(ctx)] + qwen4_kv_resident(vram, ram, ctx, unified)
+    kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib"))
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        put = set_vram_reserve(args, "qwen4", a.vram_reserve_mib)
+        ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
+    inst = {"family": "qwen4", "quant": QWEN4, "qwen4_quant": quant}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    cfg = {"exe": str(Q4EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+           **({"backend": "hip"} if hip else {}), "model_name": f"{QWEN4.lower()}-{quant}",
+           "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": a.port or 8080}
+    kept += keep_server_settings(cfg, old, a)
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
+    return cfg_path
+
+
+def set_up_qwen4(a, prev: dict) -> Path | None:
+    """Qwen4-35B-A3B's steps 1-7: the PC (NVIDIA from Pascal, AMD RDNA 2 to 4 and Strix Halo), the quant and the
+    context with Strata's memory plan, the engine (build-qwen4/maya-qwen4), the two shards (pinned, sha256-checked), the
+    trunk view and the pack, the config."""
+    inst = prev.get("installer") or {}
+    quant = choose_qwen4_quant(a, prev)
+    if inst.get("qwen4_quant") != quant:               # (the other quant's setup before: its own config's answers)
+        prev = next((c for c in map(read_json, configs()) if config_family(c) == "qwen4" and
+                     Q.config_key(c) == quant), {})
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    m = qwen4_entry(quant)
+    a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
+    pc = check_pc(a, "qwen4")                          # 1
+    ram, _ = mem_gb()
+    vram = sum(g["vram_gb"] for g in pc["gpus"])
+    unified = any(g.get("unified_memory") for g in pc["gpus"])
+    step(2, "your choices")                            # 2
+    ok(f"model: {Q.shown('qwen4', quant, m['download_gb'])} - {m['about']}")
+    ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, QWEN4_CONTEXT)
+    ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == QWEN4_CONTEXT else ""))
+    need, ram_need, mode = qwen4_plan(quant, vram, ram, ctx, unified)
+    say(f"  Memory plan for this PC: {QWEN4_MODE_WORDS[mode]}")
+    say(f"    about {need:.1f} GiB of video memory for the trunk, {ram_need:.1f} GiB of RAM (the PLE table in the "
+        "second file and what does not fit the card)")
+    tag = m["tag"]
+    if mode == "drive":
+        warn(f"{tag} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has "
+             "less, so it may not load or may be very slow. A smaller quant is better here.")
+    elif not unified and vram < m["vram_min_gib"]:
+        warn(f"A card of {vram:.0f} GB holds only part of {tag}; the rest of the model is read from RAM, which is "
+             "slower.")
+    if not unified and ram < QWEN4_RAM_GIB and mode != "drive":
+        warn(f"{tag} runs best with about {QWEN4_RAM_GIB:.0f} GB of RAM (the experts that do not fit the card and the "
+             f"{m['ple_bytes'] / 2**30:.1f} GiB PLE table are held there); this PC has {ram:.0f} GB, so it may be "
+             "slow.")
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
+    d = qwen4_dir(a, models, prev)
+    ok(f"model folder: {d}")
+    llama = tools_step(a)                              # 3
+    meta = qwen_build_step(a, pc, geometry="q4_lite")  # 4
+    files = qwen4_model_step(a, d, quant)              # 5
+    if files is None:
+        return None
+    trunk, pack, profile = qwen4_prepare_step(a, d, files, llama, quant)   # 6
+    return write_config_qwen4(a, pc, meta, pack, trunk, files[1], profile, ctx, models, d, quant, vram, ram,
+                              unified)                 # 7
+
+
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini
 def ik2_entry(key: str | None = None) -> dict:
     """Inkling-2-Mini's download as a MODELS entry (offer_download's form): tools/ik2/download.json's file set `key`
@@ -14271,7 +14584,8 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, "
+                f"{QWEN4_STRATA} = {QWEN4_STRATA_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
                 f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -14284,6 +14598,15 @@ def model_option(a) -> str | None:
         a.model = QWEN
         if key is not None:
             a.qwen_quant = key
+        return None
+    if family == "qwen4":                              # (the model; a quant by its id: --qwen4-strata-quant)
+        given = getattr(a, "qwen4_strata_quant", None)
+        if key is not None and given and given != key:
+            return (f"--model {a.model} is {Q.shown(family, key)}, but --qwen4-strata-quant says {given}: give one "
+                    "of them")
+        a.model = QWEN4_STRATA
+        if key is not None:
+            a.qwen4_strata_quant = key
         return None
     if family == "ik2":                                  # (Inkling-2-Mini; a file set by its id: ik2_quant_pick)
         a.ik2_small_auto = a.model.strip().lower() not in Q.IK2_SMALL_FILE_IDS   # (Small by its name: by the PC)
@@ -14414,6 +14737,9 @@ def main() -> int:
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
                          "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
                          "is downloaded yet")
+    ap.add_argument("--qwen4-strata-quant", choices=list(QWEN4_QUANTS),
+                    help=f"{QWEN4_STRATA_SHOWN}'s files, unsloth's GGUF quants: ud-q4_k_xl (the default), ud-iq4_xs "
+                         "(fits a 24 GB card), ud-iq3_xxs (the smallest; the same as --model qwen4-strata-ud-iq3_xxs)")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
