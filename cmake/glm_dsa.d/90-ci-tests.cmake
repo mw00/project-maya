@@ -14,20 +14,16 @@ enable_testing()
 # Every Maya test below allocates device memory or launches a kernel and fails (not skips) without a GPU: listed from
 # a `ctest -LE gpu` run on a GPU-less sm_70 build (2026-10-12).  The HIP names are here so a HIP tree is labelled too.
 set(_maya_maya_gpu_tests
-  glm_layer_graph_test dequant_s2_parity s2_gemv_parity iq1_s_parity shared_expert_parity gr_parity glm_hc_parity
-  router_sigmoid_parity glm_kda_parity glm_ffn_parity glm_dsa_parity glm_layer_parity glm_model_test
-  glm_model_big_test gdn_parity s2_gemv_q8_parity sampler_parity rope_parity quantize_act_parity router_top10_parity
-  s_gemv_parity elementwise_parity bf16_gemv_parity s_gemv_q8k_parity qsa_parity ple_parity kv_q8_parity
-  kv_stream_parity kv_hybrid_parity kv_q4_parity cvec_parity cuda_device_selftest
+  glm_layer_graph_test dequant_s2_parity s2_gemv_parity iq1_s_parity glm_hc_parity router_sigmoid_parity
+  glm_kda_parity glm_ffn_parity glm_dsa_parity glm_layer_parity glm_model_test glm_model_big_test sampler_parity
+  quantize_act_parity s_gemv_parity s_gemv_q8k_parity cuda_device_selftest
   # the setup of glm_model_big_test (GPU): it writes a 1.2 GB GGUF into the build tree, useless on a CPU box
   glm_model_big_gen
   # registered only when their sources or options exist (not in this tree today)
   glm_mv_parity native_mmvq_multi graph_registry_test pinned_capture hip_device_selftest hip_expert_kernel_parity
-  hip_expert_cache_staging hip_intrinsics hip_handoff hip_glm_handoff hip_glm_prefill_attention hip_native_qsa_score
-  hip_prefill_native_batch hip_prefill_hipblaslt_gemm hip_prefill_mmq_parity)
-foreach(_parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops
-                         native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope
-                         native_ple_postops native_flash_attn native_qsa_indexer native_qsa_score)
+  hip_expert_cache_staging hip_intrinsics hip_glm_handoff hip_glm_prefill_attention hip_prefill_hipblaslt_gemm
+  hip_prefill_mmq_parity)
+foreach(_parity IN ITEMS native_mmvq native_shared native_gdn_pipeline)
   list(APPEND _maya_maya_gpu_tests ${_parity}_parity)   # the MAYA_ORACLE_BUILD_DIR parity set
 endforeach()
 foreach(_t IN LISTS _maya_maya_gpu_tests)

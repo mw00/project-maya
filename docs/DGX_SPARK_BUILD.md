@@ -120,10 +120,10 @@ paths instead.
 | File | Change | Why |
 | --- | --- | --- |
 | `include/maya/platform/cpu_relax.hpp` | **new**: `maya_cpu_pause()` and `maya_store_fence()` | the doorbell spin used `_mm_pause` and the store fence `_mm_sfence`, both x86-only. aarch64 takes `yield` and `dmb oshst` - the outer-shareable store barrier is what makes host stores visible to a coherent device before the doorbell it polls |
-| `src/core/graph.cpp`, `session.cpp`, `verify.cpp`, `src/kernels/cpu/pool.cpp` | use the two helpers above | four spin loops and three store fences, all previously x86-only |
+| `src/core/graph.cpp`, `src/kernels/cpu/pool.cpp` | use the two helpers above | their spin loops and store fences, all previously x86-only |
 | `src/kernels/cpu/portable.cpp` | **new**: stubs for every x86 kernel (Q2_0, i-quant, k-quant, EXL3, the IQ4_NL multi-token kernel) | a build must not silently compute something else. Each stub prints what is missing and stops; the engine refuses a Q2_0 pack at startup (`cpu_require_expert_support()`) instead of crashing at token 4000 |
 | `include/maya/kernels/cpu/expert_layout.hpp`, `src/kernels/cpu/expert_layout.cpp` | `q2_own_kernels()`; the AVX-512 checks answer "no" on non-x86 | the same refusal, and no CPUID on ARM |
-| `src/kernels/cpu/native_expert.cpp`, `src/core/expert_source.cpp` | gate the Q2_0 and IQ4_NL kernels on x86 | the native packs go through ggml-cpu's NEON dot products instead |
+| `src/kernels/cpu/native_expert.cpp` | gate the Q2_0 and IQ4_NL kernels on x86 | the native packs go through ggml-cpu's NEON dot products instead |
 | `src/ds4/ds4_iq_cpu.cpp` | `IQ_X86` guard around the timing/variant code | the AVX-512 variants are x86-only |
 | `src/core/glm_fast_path.cu`, `glm_fast_state.hpp` | **the unified-memory policy for CUDA**: a device whose memory is the system's sizes its pool from `MemAvailable`, and the RAM-tier headroom is 16 GB there | the runtime's free figure counts the model's page cache as used - it read ~2 GB free with the 90 GB pack cached, so the pool came out at 5 slots a layer and the start failed. `cudaDevAttrIntegrated` is 1 on a GB10, so this is now a device property, not an AMD-only branch |
 | `CMakeLists.txt` | `MAYA_CPU_X86`; the x86-only sources, flags, tests and benchmarks gated on it; `GGML_NATIVE` off on ARM with `GGML_CPU_ARM_ARCH` | the x86 kernels are compiled with `-mavx512f...`; on aarch64 ggml-cpu needs its own arch string |
@@ -170,11 +170,10 @@ lendable region and only printed a warning** - an out-of-bounds pointer.
 | File | Change |
 | --- | --- |
 | `include/maya/prefill/failure.hpp` | **new**: `maya::prefill::Failure` (a `std::runtime_error`), `fail()`, and `is_allocation_failure()` |
-| `src/prefill/kernels.cu`, `moe_mmq.cu`, `gemm.cu` | every `std::exit(1)` becomes a thrown `Failure` |
+| `src/prefill/moe_mmq.cu`, `gemm.cu` | every `std::exit(1)` becomes a thrown `Failure` |
 | `src/prefill/ggml_cuda_host.cu` | the scratch pool's `cudaMalloc` failure throws (with the bytes it wanted and the bytes free) instead of aborting |
 | `src/core/glm_prefill.cu` | `prefill_carve` returns false when the layout does not fit; `Glm5Model::prefill` reads the prompt again with a **smaller chunk** (down to 256 tokens) when it does not; `prefill_run` is guarded so the expert pool's tail is given back either way |
 | `src/program/generate.cpp` | `guarded()` catches a request's failure; `cuda_context_broken()` still ends the engine for a sticky CUDA error; the serve loops end the *request* (not the process) and lower the chunk for the requests that follow |
-| `src/prefill/prefill.cpp` | the same chunk-halving retry for the borrowed layout, with the `MAYA_PREALLOC_FAIL` test hook |
 | `serve/server.py`, `serve/test_server.py` | a memory failure is a **503** (the client can try again), a wrong request still a **400** |
 | `src/prefill/failure_test.cpp`, `tools/test_alloc_recovery.py` | **new tests**: the classification (no GPU), and both injected failures against the real engine - the request fails, the engine answers the next one |
 
@@ -200,15 +199,12 @@ curl http://127.0.0.1:8080/v1/models
 .venv/bin/python -m unittest tools.test_alloc_recovery      # the recovery, on the real engine
 ```
 
-The C++ tests (`build-tests`, `ctest`): 68 of 69 pass; `ple_parity` needs the maintainer's fixtures
-(the Qwen3.8-Flash-Next GGUF and `bench/micro/ple_*.bin`), which no machine has outside the project. The Python
-tests: 392 tools and 360 server tests pass.
+The C++ tests (`build-tests`, `ctest`) pass. The Python tests: 392 tools and 360 server tests pass.
 
 ## 6. What is still missing
 
 - **Images**: the encoder compiles for aarch64, but its 1.1 GB of files were not downloaded on the machine this was
   brought up on - that install is text only.
-- **`ple_parity`** needs the maintainer's fixtures (see above).
 - The **canonical Q2_0 pack** and the **DeepSeek EXL3 quants** are x86-only (the setup refuses EXL3 on ARM now; a
   Q2_0 pack is refused at the engine's startup).
 

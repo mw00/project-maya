@@ -308,32 +308,26 @@ if(MAYA_ENABLE_SYCL)
   set_tests_properties(glm_layer_parity PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # step 2: the engine's libraries (as maya_core / maya_kernels / maya_engine / maya_prefill below, from the copy).
   # Not in `all` until every file compiles for Intel; EXL3 is not part of the Intel build yet.
-  maya_glm_sycl_sources(_glm_sycl_core core/device.cu core/pinned.cu platform/memory.cpp core/graph.cpp core/weights.cpp
-                        core/layout.cpp)
+  maya_glm_sycl_sources(_glm_sycl_core core/device.cu core/pinned.cu platform/memory.cpp core/graph.cpp)
   add_library(glm_sycl_core STATIC EXCLUDE_FROM_ALL ${_glm_sycl_core})
   target_link_libraries(glm_sycl_core PUBLIC maya_plan glm_sycl_base)
-  set(_glm_sycl_kernel_names dequant_s2 s2_gemv s_gemv s2_gemv_quads router_top10 router_sigmoid
-      quantize_act rope sampler s2_gemv_q8 s2_expert_grouped shared_expert gr gdn glm_hc glm_kda glm_ffn glm_dsa qsa
-      elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe native_gdn native_gr_postops
-      native_router native_gdn_preprocess native_qsa native_rope native_ple_postops native_flash_attn
-      native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn qsa_prompt_attn
-      fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels glm_fast glm_batch glm_kv_stream)
+  set(_glm_sycl_kernel_names dequant_s2 s2_gemv s_gemv s2_gemv_quads router_sigmoid quantize_act sampler
+      s2_expert_grouped glm_hc glm_kda glm_ffn glm_dsa native_mmvq kv_stream dequant_bf16 iq_kernels glm_fast
+      glm_batch glm_kv_stream)
   set(_glm_sycl_kernel_files)
   foreach(_k IN LISTS _glm_sycl_kernel_names)
     list(APPEND _glm_sycl_kernel_files kernels/cuda/${_k}.cu)
   endforeach()
-  maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
+  maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files})
   # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
-  add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
-                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
+  add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/platform/sycl_glm_exl3_none.cpp
                                                        src/platform/sycl_glm_prompt_attn.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
   set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
                               INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
-  maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
-                        core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
-                        core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
+  maya_glm_sycl_sources(_glm_sycl_engine core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp
+                        core/glm_model.cu core/glm_fast_path.cu
                         core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu core/glm_window.cu core/glm_dflash.cu
                         core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu
                         # (what cmake/glm_dsa.d adds to maya_engine on a GPU build)
@@ -362,7 +356,7 @@ if(MAYA_ENABLE_SYCL)
     target_link_libraries(glm_sycl_engine PRIVATE dxgi)
   endif()
   target_link_libraries(glm_sycl_engine PUBLIC glm_sycl_core glm_sycl_kernels maya_kernels_cpu)
-  maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
+  maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/prefill.cpp)
   add_library(glm_sycl_prefill STATIC EXCLUDE_FROM_ALL ${_glm_sycl_prefill})
   target_link_libraries(glm_sycl_prefill PUBLIC glm_sycl_engine)
   # (s2_gemv_fast.cu is not in the list: its code table is filled at run time in constant memory - no Intel form yet)
@@ -802,8 +796,7 @@ target_link_libraries(strata-plan PRIVATE maya_plan)
 # ---- maya_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-  add_library(maya_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp src/core/weights.cpp
-                               src/core/layout.cpp)
+  add_library(maya_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp)
   target_include_directories(maya_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
   # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -843,58 +836,23 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/s_gemv.cu
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
-                          src/kernels/cuda/router_top10.cu
                           src/kernels/cuda/router_sigmoid.cu
                           src/kernels/cuda/quantize_act.cu
-                          src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
-                          src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
-                          src/kernels/cuda/shared_expert.cu
-                          src/kernels/cuda/gr.cu
-                          src/kernels/cuda/gdn.cu
                           src/kernels/cuda/glm_hc.cu
                           src/kernels/cuda/glm_kda.cu
                           src/kernels/cuda/glm_ffn.cu
                           src/kernels/cuda/glm_dsa.cu
-                          src/kernels/cuda/qsa.cu
-                          src/kernels/cuda/elementwise.cu
-                          src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
-                          src/kernels/cuda/native_bf16.cu
-                          src/kernels/cuda/native_gr_norm.cu
-                          src/kernels/cuda/native_moe.cu
-                          src/kernels/cuda/native_gdn.cu
-                          src/kernels/cuda/native_gr_postops.cu
-                          src/kernels/cuda/native_router.cu
-                          src/kernels/cuda/native_gdn_preprocess.cu
-                          src/kernels/cuda/native_qsa.cu
-                          src/kernels/cuda/native_rope.cu
-                          src/kernels/cuda/native_ple_postops.cu
-                          src/kernels/cuda/native_flash_attn.cu
-                          src/kernels/cuda/native_qsa_indexer.cu
-                          src/kernels/cuda/native_qsa_score.cu
-                          src/kernels/cuda/ple.cu
-                          src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
-                          src/kernels/cuda/kv_q4.cu
-                          src/kernels/cuda/fused_gr.cu
-                          src/kernels/cuda/cvec.cu
-                          src/kernels/cuda/qsa_decode_attn.cu
-                          src/kernels/cuda/qsa_prompt_attn.cu
-                          src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
-                          src/kernels/cuda/qsa_select.cu
-                          src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/glm_fast.cu
                           src/kernels/cuda/glm_batch.cu
                           src/kernels/cuda/exl3.cu
                           src/kernels/cuda/exl3_legacy.cu
-                          src/kernels/cuda/glm_kv_stream.cu
-                          src/kernels/ngram.cpp
-                          src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+                          src/kernels/cuda/glm_kv_stream.cu)
   target_link_libraries(maya_kernels PUBLIC maya_core maya_artifact)
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     add_executable(glm_layer_graph_test tests/glm_layer_graph_test.cu)
@@ -964,13 +922,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_test(NAME dp4a_sm60_test COMMAND dp4a_sm60_test)
     set_tests_properties(dp4a_sm60_test PROPERTIES TIMEOUT 60)
   endif()
-  # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
-  # the tests, or alone with -DMAYA_PARITY_PROMPT_ATTN=ON
-  if(MAYA_BUILD_TESTS OR MAYA_PARITY_PROMPT_ATTN)
-    add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
-    target_include_directories(qsa_prompt_attn_parity PRIVATE ${_maya_gpu_include_directories})
-    target_link_libraries(qsa_prompt_attn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  endif()
   # the Volta grouped-WMMA prompt experts (MAYA_PF_WMMA) against a double reference over the same FP16 weights
   # (GPU, synthetic, no model); skips with 77 below sm_70
   if(MAYA_BUILD_TESTS AND MAYA_ENABLE_CUDA)
@@ -986,24 +937,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_include_directories(maya_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(MAYA_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
-      src/kernels/cuda/native_gr_norm.cu
-      src/kernels/cuda/native_moe.cu
-      src/kernels/cuda/native_gdn.cu
-      src/kernels/cuda/native_gr_postops.cu
-      src/kernels/cuda/native_router.cu
-      src/kernels/cuda/native_gdn_preprocess.cu
-      src/kernels/cuda/native_qsa.cu
-      src/kernels/cuda/native_rope.cu
-      src/kernels/cuda/native_ple_postops.cu
-      src/kernels/cuda/native_flash_attn.cu
-      src/kernels/cuda/native_qsa_indexer.cu
-      src/kernels/cuda/native_qsa_score.cu
-      PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    set_source_files_properties(src/kernels/cuda/native_mmvq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   elseif(MAYA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
-    set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+    # FMA changes tie results.
+    set_source_files_properties(src/kernels/cuda/quantize_act.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     # EXL3: multiply-adds fused where the source writes them, not after inlining - otherwise a kernel's rounding
     # depends on where the compiler inlined its GEMV, and a verify window's bits stop matching the token path's
@@ -1014,7 +952,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   set(MAYA_ORACLE_BUILD_DIR "" CACHE PATH "Matching existing shared llama.cpp build")
   # This oracle is a CUDA ggml build; do not pull CUDA libraries into a HIP build.
   if(MAYA_ENABLE_CUDA AND MAYA_ORACLE_SOURCE_DIR AND MAYA_ORACLE_BUILD_DIR)
-    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_flash_attn native_qsa_indexer native_qsa_score)
+    foreach(parity IN ITEMS native_mmvq native_shared native_gdn_pipeline)
     add_executable(${parity}_parity bench/micro/${parity}_parity.cpp)
     target_include_directories(${parity}_parity PRIVATE
       "${MAYA_ORACLE_SOURCE_DIR}/ggml/include" ${_maya_gpu_include_directories})
@@ -1036,12 +974,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 
   # ---- maya_engine (P2.S5) -----------------------------------------------------
-  # The COMPOSED layer lives here and not in `maya_core`, because it calls kernels and `maya_kernels`
-  # already links `maya_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
-  # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
-  # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(maya_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp src/core/glm_helper_link.cpp
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+  # The models call kernels in order, so this library sits above `maya_kernels` (which links `maya_core`).
+  add_library(maya_engine STATIC src/core/remote_experts.cpp src/core/glm_helper_link.cpp src/core/expert_cache.cpp
     src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu src/core/glm_ablate.cu
     src/core/glm_tp.cu)
@@ -1084,13 +1018,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(glm_prefill_probe PRIVATE ${_maya_gpu_include_directories})
     target_link_libraries(glm_prefill_probe PRIVATE maya_engine ${_maya_gpu_runtime_target})
   endif()
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
-    enable_testing()
-    add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
-    target_link_libraries(file_expert_source_test PRIVATE maya_engine)
-    add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
-    set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
-  endif()
   # the expert cache's tail lent to the on-demand vision encoder and taken back (needs a GPU: 77 skips)
   if(MAYA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_cache_lend_test.cpp")
     enable_testing()
@@ -1125,7 +1052,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(maya_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(maya_prefill STATIC src/prefill/gemm.cu src/prefill/prefill.cpp)
   target_include_directories(maya_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_maya_gpu_include_directories})
   target_link_libraries(maya_prefill PUBLIC maya_engine ${_maya_gpu_blas_target} ${_maya_gpu_runtime_target})
   if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
@@ -1766,11 +1693,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       add_test(NAME hip_intrinsics COMMAND hip_intrinsics)
       list(APPEND _maya_hip_tests hip_intrinsics)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/handoff.cpp")
-      add_executable(hip_handoff tests/hip/handoff.cpp)
-      target_link_libraries(hip_handoff PRIVATE maya_kernels maya_hip_runtime)
-      add_test(NAME hip_handoff COMMAND hip_handoff)
-      list(APPEND _maya_hip_tests hip_handoff)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/glm_handoff.cpp")
       add_executable(hip_glm_handoff tests/hip/glm_handoff.cpp)
       target_link_libraries(hip_glm_handoff PRIVATE maya_kernels maya_hip_runtime)
       add_test(NAME hip_glm_handoff COMMAND hip_glm_handoff)
@@ -1781,18 +1704,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(hip_glm_prefill_attention PRIVATE maya_kernels maya_hip_runtime)
       add_test(NAME hip_glm_prefill_attention COMMAND hip_glm_prefill_attention)
       list(APPEND _maya_hip_tests hip_glm_prefill_attention)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/native_qsa_score.cpp")
-      add_executable(hip_native_qsa_score tests/hip/native_qsa_score.cpp)
-      target_link_libraries(hip_native_qsa_score PRIVATE maya_kernels maya_hip_runtime)
-      add_test(NAME hip_native_qsa_score COMMAND hip_native_qsa_score)
-      list(APPEND _maya_hip_tests hip_native_qsa_score)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/prefill_native_batch.cpp")
-      add_executable(hip_prefill_native_batch tests/hip/prefill_native_batch.cpp)
-      target_link_libraries(hip_prefill_native_batch PRIVATE maya_kernels maya_hip_runtime)
-      add_test(NAME hip_prefill_native_batch COMMAND hip_prefill_native_batch)
-      list(APPEND _maya_hip_tests hip_prefill_native_batch)
     endif()
     if(MAYA_HIPBLASLT_AVAILABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/prefill_hipblaslt_gemm.cpp")
       add_executable(hip_prefill_hipblaslt_gemm tests/hip/prefill_hipblaslt_gemm.cpp)
@@ -1837,16 +1748,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   add_executable(peer_probe src/kernels/peer_probe.cu)
   target_include_directories(peer_probe PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(peer_probe PRIVATE ${_maya_gpu_runtime_target})
-  add_executable(shared_expert_parity src/kernels/shared_expert_parity.cpp)
-  target_include_directories(shared_expert_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(shared_expert_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
-
-  add_executable(gr_parity src/kernels/gr_parity.cpp)
-  target_include_directories(gr_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(gr_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME gr_parity COMMAND gr_parity --selftest)
-
   add_executable(glm_hc_parity src/kernels/glm_hc_parity.cpp)
   target_include_directories(glm_hc_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(glm_hc_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
@@ -1934,106 +1835,25 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                          FIXTURES_REQUIRED glm5_big_gguf)
   endif()
 
-  add_executable(gdn_parity src/kernels/gdn_parity.cpp)
-  target_include_directories(gdn_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(gdn_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
-
-  add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
-  target_include_directories(s2_gemv_q8_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(s2_gemv_q8_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME s2_gemv_q8_parity COMMAND s2_gemv_q8_parity --selftest)
-
   add_executable(sampler_parity src/kernels/sampler_parity.cpp)
   target_include_directories(sampler_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(sampler_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
-
-  add_executable(rope_parity src/kernels/rope_parity.cpp)
-  target_include_directories(rope_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(rope_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME rope_parity COMMAND rope_parity --selftest)
 
   add_executable(quantize_act_parity src/kernels/quantize_act_parity.cpp)
   target_include_directories(quantize_act_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(quantize_act_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
-  add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
-  target_include_directories(router_top10_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(router_top10_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
-
   add_executable(s_gemv_parity src/kernels/s_gemv_parity.cpp)
   target_include_directories(s_gemv_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(s_gemv_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME s_gemv_parity COMMAND s_gemv_parity --selftest)
 
-  add_executable(elementwise_parity src/kernels/elementwise_parity.cpp)
-  target_include_directories(elementwise_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(elementwise_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
-
-  add_executable(bf16_gemv_parity src/kernels/bf16_gemv_parity.cpp)
-  target_include_directories(bf16_gemv_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(bf16_gemv_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
-
   add_executable(s_gemv_q8k_parity src/kernels/s_gemv_q8k_parity.cpp)
   target_include_directories(s_gemv_q8k_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(s_gemv_q8k_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME s_gemv_q8k_parity COMMAND s_gemv_q8k_parity --selftest)
-
-  add_executable(qsa_parity src/kernels/qsa_parity.cpp)
-  target_include_directories(qsa_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(qsa_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
-
-  # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
-  # `ngram.cpp` is host-only but lives in `maya_kernels` because `ple.cu` shares its geometry constants, and
-  # splitting them across two libraries would only add a layer.
-  #
-  # The pack, the original GGUF and the ggml capture are all REQUIRED inputs: this test's oracles are real
-  # artifacts, so the working directory is pinned to the source tree and a missing input is checked INSIDE the
-  # test: an absent file makes it a SKIP that names the file (exit 77), a truncated or incompatible one a failure.
-  # A test that passes by finding nothing to compare is the failure mode this project keeps re-learning.
-  add_executable(ple_parity src/kernels/ple_parity.cpp)
-  target_include_directories(ple_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(ple_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  set(MAYA_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
-      "Directory containing required ple_in.bin and ple_out.bin parity fixtures")
-  add_test(NAME ple_parity COMMAND ple_parity --selftest
-    --in "${MAYA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${MAYA_PLE_FIXTURE_DIR}/ple_out.bin"
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  # an input that is not on the PC: skipped (77, the missing file named - never a pass); a broken one still fails
-  set_tests_properties(ple_parity PROPERTIES SKIP_RETURN_CODE 77)
-
-  # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
-  add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
-  target_include_directories(kv_q8_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(kv_q8_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME kv_q8_parity COMMAND kv_q8_parity)
-
-  # KV streaming (docs/kv-streaming-design.md): streamed vs resident attention, bitwise (GPU, synthetic, no model).
-  add_executable(kv_stream_parity src/kernels/kv_stream_parity.cpp)
-  target_include_directories(kv_stream_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(kv_stream_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
-
-  # PR #120: the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
-  add_executable(kv_hybrid_parity src/kernels/kv_hybrid_parity.cpp)
-  target_include_directories(kv_hybrid_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(kv_hybrid_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME kv_hybrid_parity COMMAND kv_hybrid_parity)
-  # PR #21: Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
-  add_executable(kv_q4_parity src/kernels/kv_q4_parity.cpp)
-  target_include_directories(kv_q4_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(kv_q4_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
-  add_executable(cvec_parity src/kernels/cvec_parity.cpp)
-  target_include_directories(cvec_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(cvec_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME cvec_parity COMMAND cvec_parity)
 
   # Plan v0.3 P3: native MMVQ for 1..8 tokens (bitwise selftest + --bench timing); synthetic data, no model.
   if(MAYA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/native_mmvq_multi.cpp")
@@ -2047,12 +1867,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   add_executable(platform_memory_test src/platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE maya_core ${_maya_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
-
-  # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
-  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
-  target_include_directories(ple_reader_test PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(ple_reader_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
@@ -2120,10 +1934,6 @@ if(MAYA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE maya_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
-  # the serve loop's conversation-cache retention policy (header-only, no library to link)
-  add_executable(conv_cache_test src/program/conv_cache_test.cpp)
-  target_include_directories(conv_cache_test PRIVATE include)
-  add_test(NAME conv_cache_test COMMAND conv_cache_test)
   # the allocation failures the recovery recognizes: a prompt-path failure ends the request, not the process
   # (header-only, no library to link)
   add_executable(prefill_failure_test src/prefill/failure_test.cpp)
@@ -2583,12 +2393,6 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME ds4_copy_cache_windows_test COMMAND ds4_copy_cache_windows_test)
   endif()
 
-  if(UNIX AND NOT APPLE)
-    add_executable(direct_file_async_test tests/platform/direct_file_async.cpp src/platform/direct_file.cpp)
-    target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
-    add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
-  endif()
   # Failed expert-cache reads or member transfers must not publish a partially filled spare (host-only injection).
   add_executable(ds4_cache_swap_test tests/ds4_cache_swap_test.cpp)
   target_include_directories(ds4_cache_swap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
