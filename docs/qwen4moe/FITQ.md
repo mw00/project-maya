@@ -100,13 +100,30 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
 
 - **VRAM, RAM, drive.** Experts that do not fit VRAM go to the RAM tier (pinned, read in place by the GPU) and past it
   to the drive (the ring, read when picked): `MAYA_Q4_GPU_EXPERTS_RAM=0` or `50` give the same tokens as the default.
-- **KV pages in RAM** (`MAYA_Q4_GPU_KV_RAM=1`, the default from a 64K context when VRAM is short): the same tokens.
+- **KV streaming** (`--kv-streaming auto|on|off`, `--kv-resident N` cells, default 16384; any weight format): the KV
+  pages in pinned RAM, read in place by the GPU, and every sequence's newest N cells in VRAM - as a sequence grows its
+  older pages move out (q4_kv_pages' two pools and window). A prompt step stages each attention layer's part of the
+  sequence's pages in VRAM once (score and attention read it there, not every row across PCIe for every query); a
+  decode step too while that part is 64 MiB or less. `auto` streams where the memory plan would put every page in
+  RAM (a long context VRAM is short for: a 256K context on one 16 GB card keeps an 863 MiB window). The same tokens
+  with and without it, prefix reuse and MTP drafting included; a 512-cell window at a 4K context costs the prompt
+  nothing and decode about 10 %. INFO `kv_streaming`, `kv_resident`, `kv_host_gb`.
 - **Expert parallel** (`--gpus 0,1`, two GPUs or more; any weight format). The layers stay on the first GPU; every
   routed expert takes a VRAM slot on one of the GPUs, each in hot order to the GPU with the fewest of its layer's experts
   that has room, so a token's experts split evenly. At an MoE layer the step gathers the input rows of the columns
   routed to the other GPU's experts, copies them over, runs that GPU's products while the first computes its own, and
   scatters the results back into the rows the combine reads: the same kernels on the same rows, the same bits as one
   GPU. INFO's description says how many experts each further GPU holds.
+- **Tensor parallel** (`--tp N` with `--gpus`; any weight format but EXL3's matrices): the large dense matrices -
+  attention q / o, the linear layers' qkv / z / out projections, the shared expert, the output head - split by rows
+  over the first N GPUs, in whole blocks of 128 rows. A FITQ matrix's part is a record of its own on its GPU: its
+  view blocks' scales, output signs and tiles packed in view order, the input signs and permutation copied. A product
+  on a split matrix copies its input to each part's GPU, runs the parts at once and puts their rows back into the
+  output; the step's state, the attention and the recurrence stay on the first GPU (the main one), and the routed
+  experts spread as with expert parallel. On two RTX 5060 Ti without peer access each split product crosses PCIe
+  twice, so `--tp 2` is slower there than expert parallel alone (a 4K prompt 16.5 s against 14.7 s, decode 19.5
+  tokens/s against 22) at the same quality (the same greedy tokens; KLD 0.0615, the split sums' order aside); it
+  spreads the dense weights' memory over the GPUs.
 - **Drafting and several conversations.** `--drafting mtp`, `mtp+lookup` (the MTP block is FITQ too) and
   `--parallel N` work as with a GGUF, with the same greedy tokens.
 
