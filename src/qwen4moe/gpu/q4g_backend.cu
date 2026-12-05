@@ -33,7 +33,8 @@ void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 // EXL3 (gpu/q4g_exl3.cu)
-void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, float * xh);
+int  q4g_exl3_slices(const q4a_mm & a, int n_cu);
+void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
 void q4g_exl3_check();
 
 // ================================================================================================================
@@ -504,6 +505,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
+        for (size_t d = 0; d < x3p_.size(); ++d) {
+            try {
+                release((int) d, x3p_[d], q4_mem::device);
+            } catch (...) {
+            }
+        }
     }
 
     void set_fast(bool on) override { fast_ = on; }
@@ -516,7 +523,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             return;
         }
         if (q4::is_exl3_type(a.w.type)) {  // gpu/q4g_exl3.cu: its own input transform, product and output transform
-            q4g_exl3_mm(s, a, x3_buf(l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in));
+            const int ks = q4g_exl3_slices(a, n_cu(l.dev));
+            float *   xh = x3_buf(l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in);
+            float *   pt = ks > 1 ? x3_part(l.dev, (uint64_t) ks * 8 * (uint64_t) a.w.n_out) : nullptr;
+            q4g_exl3_mm(s, a, ks, xh, pt);
             return;
         }
         const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
@@ -626,11 +636,36 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return x3_[(size_t) dev];
     }
+    int n_cu(int dev) {  // the device's compute units, asked once (info() also asks the free memory)
+        if ((size_t) dev >= cu_.size()) {
+            cu_.resize((size_t) dev + 1, -1);
+        }
+        if (cu_[(size_t) dev] < 0) {
+            cu_[(size_t) dev] = info(dev).n_cu;
+        }
+        return cu_[(size_t) dev];
+    }
+    float * x3_part(int dev, uint64_t floats) {  // and the split products' partial sums
+        if ((size_t) dev >= x3p_.size()) {
+            x3p_.resize((size_t) dev + 1, nullptr);
+            x3p_n_.resize((size_t) dev + 1, 0);
+        }
+        if (x3p_n_[(size_t) dev] < floats) {
+            release(dev, x3p_[(size_t) dev], q4_mem::device);
+            x3p_[(size_t) dev]   = nullptr;
+            x3p_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
+            x3p_n_[(size_t) dev] = floats;
+        }
+        return x3p_[(size_t) dev];
+    }
     bool                  fast_ = false;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
     std::vector<float *>  x3_;
     std::vector<uint64_t> x3_n_;
+    std::vector<int>      cu_;
+    std::vector<float *>  x3p_;
+    std::vector<uint64_t> x3p_n_;
 };
 
 }  // namespace

@@ -37,6 +37,15 @@ struct q4a_exl3_had {
     int32_t          T    = 0;
 };
 
+// the product's arguments: the GEMV's (w, y, epilogue, column gather: T <= 8), the transformed input, and the split of
+// the inputs over grid y (ks slices of whole tiles; ks > 1: each slice's sums go to part, q4k_exl3_out adds them)
+struct q4a_exl3_mm {
+    q4a_mm        mm;
+    const float * xh   = nullptr;  // [T][n_in]
+    int32_t       ks   = 1;
+    float *       part = nullptr;  // ks > 1: [ks][T][n_out]
+};
+
 Q4_DEV float q4k_exl3_inv_sqrt128() { return 0.08838834764831845f; }
 
 // one codebook entry: the FP16 value of a 16-bit state, as a float (q4_exl3.cpp's tables bit for bit)
@@ -54,29 +63,42 @@ Q4_DEV float q4k_exl3_cb(uint32_t s, int cb) {
     return q4_f16_to_f32(q4_f32_to_f16(v));
 }
 
-// the eight 16-bit states of positions p0 .. p0 + 7 of a tile of K bits a weight (w: its 8K words, MSB first)
-Q4_DEV void q4k_exl3_states8(const uint32_t * w, int K, int p0, uint32_t * st) {
-    const int nw = 8 * K;
-    const int e0 = (p0 + 1) * K + 256 * K;  // end (exclusive) of the first state's window, unwrapped
-    const int iw = (e0 - 16) >> 5;
-    uint32_t  q[4];
+// Where the eight 16-bit states of positions p0 .. p0 + 7 lie in a tile of K bits a weight (8K words, MSB first):
+// the same for every tile, so a lane works it out once. Each state is the 16 bits that end at (p + 1) K of the
+// circular stream: from the words idx[0..3] taken as three overlapping pairs, pair sel[k] shifted right by sh[k].
+struct q4k_exl3_run {
+    int idx[4];
+    int sel[8];
+    int sh[8];
+};
+
+template <int K>
+Q4_DEV q4k_exl3_run q4k_exl3_run_of(int p0) {
+    constexpr int nw = 8 * K;
+    const int     e0 = (p0 + 1) * K + 256 * K;  // end (exclusive) of the first state's window, unwrapped
+    const int     iw = (e0 - 16) >> 5;
+    q4k_exl3_run  r;
+    Q4_UNROLL
     for (int j = 0; j < 4; ++j) {
-        q[j] = w[(iw + j) % nw];
+        r.idx[j] = (iw + j) % nw;
     }
-    const uint64_t w01 = ((uint64_t) q[0] << 32) | q[1];
-    const uint64_t w12 = ((uint64_t) q[1] << 32) | q[2];
-    const uint64_t w23 = ((uint64_t) q[2] << 32) | q[3];
+    Q4_UNROLL
     for (int k = 0; k < 8; ++k) {
         const int e = e0 + k * K - iw * 32;  // local end: 16 .. 103
-        uint64_t  v;
-        if (e <= 64) {
-            v = w01 >> (64 - e);
-        } else if (e <= 96) {
-            v = w12 >> (96 - e);
-        } else {
-            v = w23 >> (128 - e);
-        }
-        st[k] = (uint32_t) v & 0xffffu;
+        r.sel[k]    = e <= 64 ? 0 : e <= 96 ? 1 : 2;
+        r.sh[k]     = (r.sel[k] == 0 ? 64 : r.sel[k] == 1 ? 96 : 128) - e;
+    }
+    return r;
+}
+
+// the eight states of a run in the tile w
+Q4_DEV void q4k_exl3_states(const uint32_t * w, const q4k_exl3_run & r, uint32_t * st) {
+    const uint32_t q0 = w[r.idx[0]], q1 = w[r.idx[1]], q2 = w[r.idx[2]], q3 = w[r.idx[3]];
+    const uint64_t p0 = ((uint64_t) q0 << 32) | q1, p1 = ((uint64_t) q1 << 32) | q2, p2 = ((uint64_t) q2 << 32) | q3;
+    Q4_UNROLL
+    for (int k = 0; k < 8; ++k) {
+        const uint64_t p = r.sel[k] == 0 ? p0 : r.sel[k] == 1 ? p1 : p2;  // selects, not an indexed array
+        st[k]            = (uint32_t) (p >> r.sh[k]) & 0xffffu;
     }
 }
 
@@ -106,8 +128,34 @@ constexpr size_t q4k_exl3_mm_lds_bytes() {
     return sizeof(float) * ((size_t) q4k_exl3_tmax * q4k_exl3_kc + 2u * q4k_exl3_tmax * 128u);
 }
 
+// the output transform of 128 raw sums ys[t][128] (group memory) and the store: threads 0 .. 127 own an output
 template <int NT>
-Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * xh) {
+Q4_DEV void q4k_exl3_finish(const q4_item & it, const q4a_mm & a, float * ys, int ob) {
+    const int tid = it.tid();
+    const int T   = a.T;
+    for (int h = 1; h < 128; h <<= 1) {
+        if (tid < 128 && (tid & h) == 0) {
+            for (int t = 0; t < T; ++t) {
+                const float u = ys[t * 128 + tid], v = ys[t * 128 + tid + h];
+                ys[t * 128 + tid]     = u + v;
+                ys[t * 128 + tid + h] = u - v;
+            }
+        }
+        q4_sync(it);
+    }
+    if (tid < 128) {
+        const int   r  = ob * 128 + tid;
+        const float sv = q4_f16_to_f32(a.w.svh[r]);
+        for (int t = 0; t < T; ++t) {
+            q4k_mm_store<q4::T_F32>(a, r, t, (ys[t * 128 + tid] * q4k_exl3_inv_sqrt128()) * sv);
+        }
+    }
+}
+
+template <int NT, int K>
+Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_mm & ar) {
+    const q4a_mm & a  = ar.mm;
+    const float *  xh = ar.xh;
     static_assert(NT == 256, "q4k_exl3_mm: 16 groups of 16 lanes");
     float *        xs   = reinterpret_cast<float *>(lds);           // [tmax][kc]
     float *        part = xs + q4k_exl3_tmax * q4k_exl3_kc;        // [2][tmax][128]
@@ -117,12 +165,12 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & 
     const int      tc   = g & 7;      // the tile column of this work-group's 8
     const int      half = g >> 3;     // which alternate tiles down the inputs
     const int      T    = a.T;
-    const int      K    = (int) (a.w.type - q4::T_EXL3_BASE);
     const int      n_in = a.w.n_in;
     const int      nt   = a.w.n_out / 16;
     const int      ob   = it.bx();                // 128-output block
     const int      col_tile = ob * 8 + tc;      // tile column in the matrix
     const uint64_t tb   = 32u * (uint64_t) K;   // bytes of a tile
+    const q4k_exl3_run run_lay[2] = {q4k_exl3_run_of<K>(L * 8), q4k_exl3_run_of<K>((L + 16) * 8)};
     const int      r0   = (L & 3) * 2;          // the lane's rows: r0, r0 + 1, r0 + 8, r0 + 9
     // the lane's columns, in the order the runs give them: run L (c, c + 8), run L + 16 (c + 4, c + 12), c = L / 4
     float acc[4][q4k_exl3_tmax];
@@ -133,8 +181,12 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & 
             acc[c][t] = 0.0f;
         }
     }
-    for (int k0 = 0; k0 < n_in; k0 += q4k_exl3_kc) {
-        const int kn = (n_in - k0) < q4k_exl3_kc ? (n_in - k0) : q4k_exl3_kc;
+    const int kt   = n_in / 16;
+    const int tps  = (kt + ar.ks - 1) / ar.ks;  // tiles a slice
+    const int kb0  = it.by() * tps;
+    const int kb1  = kb0 + tps < kt ? kb0 + tps : kt;
+    for (int k0 = kb0 * 16; k0 < kb1 * 16; k0 += q4k_exl3_kc) {
+        const int kn = (kb1 * 16 - k0) < q4k_exl3_kc ? (kb1 * 16 - k0) : q4k_exl3_kc;
         q4_sync(it);
         for (int j = tid; j < T * q4k_exl3_kc; j += NT) {
             const int t = j / q4k_exl3_kc, i = j % q4k_exl3_kc;
@@ -148,7 +200,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & 
             Q4_UNROLL
             for (int run = 0; run < 2; ++run) {
                 uint32_t st[8];
-                q4k_exl3_states8(w, K, (L + 16 * run) * 8, st);
+                q4k_exl3_states(w, run_lay[run], st);
                 float v[8];
                 Q4_UNROLL
                 for (int k = 0; k < 8; ++k) {
@@ -194,7 +246,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & 
         }
     }
     q4_sync(it);
-    // the sums of the two halves, then the output transform, per column of x: threads 0 .. 127 own an output
+    // the sums of the two halves; then the output transform (one slice) or the slice's sums into part
     float * ys = part;  // [tmax][128]: half 0's place
     if (tid < 128) {
         for (int t = 0; t < T; ++t) {
@@ -202,21 +254,31 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_mm & 
         }
     }
     q4_sync(it);
-    for (int h = 1; h < 128; h <<= 1) {
-        if (tid < 128 && (tid & h) == 0) {
-            for (int t = 0; t < T; ++t) {
-                const float u = ys[t * 128 + tid], v = ys[t * 128 + tid + h];
-                ys[t * 128 + tid]     = u + v;
-                ys[t * 128 + tid + h] = u - v;
-            }
-        }
-        q4_sync(it);
-    }
-    if (tid < 128) {
-        const int   r  = ob * 128 + tid;
-        const float sv = q4_f16_to_f32(a.w.svh[r]);
+    if (ar.ks == 1) {
+        q4k_exl3_finish<NT>(it, a, ys, ob);
+    } else if (tid < 128) {
         for (int t = 0; t < T; ++t) {
-            q4k_mm_store<q4::T_F32>(a, r, t, (ys[t * 128 + tid] * q4k_exl3_inv_sqrt128()) * sv);
+            ar.part[((int64_t) it.by() * T + t) * a.w.n_out + ob * 128 + tid] = ys[t * 128 + tid];
         }
     }
+}
+
+// the slices' sums added in slice order, then the output transform and the store: grid (n_out / 128, T)... one
+// work-group of 128 threads per output block, all T columns
+template <int NT>
+Q4_DEV void q4k_exl3_out(const q4_item & it, unsigned char * lds, const q4a_exl3_mm & ar) {
+    float *   ys  = reinterpret_cast<float *>(lds);  // [T][128]
+    const int tid = it.tid();
+    const int ob  = it.bx();
+    const int T   = ar.mm.T;
+    const int n   = ar.mm.w.n_out;
+    for (int t = 0; t < T; ++t) {
+        float v = 0.0f;
+        for (int s = 0; s < ar.ks; ++s) {
+            v += ar.part[((int64_t) s * T + t) * n + ob * 128 + tid];
+        }
+        ys[t * 128 + tid] = v;
+    }
+    q4_sync(it);
+    q4k_exl3_finish<NT>(it, ar.mm, ys, ob);
 }
