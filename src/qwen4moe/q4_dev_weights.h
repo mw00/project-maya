@@ -102,7 +102,7 @@ struct q4w_layer {
 
     // MTP block
     q4_wdesc eh_proj;
-    q4_wdesc eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (a FITQ model's)
+    q4_wdesc eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (a FITQ or EXL3 model's)
     q4w_vec  enorm, hnorm, head_norm;
     q4_wdesc head_down, head_up;
 };
@@ -131,6 +131,8 @@ struct q4w_tensor {
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots (on dev)
     std::vector<uint8_t *>  ep_ptrs;             // expert parallel: the slots of experts on other devices
     std::vector<void *>     ep_dtable;           // and each device's table ([n_dev]; nullptr: none there)
+    bool                    x3_side = false;     // an EXL3 matrix's suh / svh (raw F16): expert parallel copies it
+    std::vector<uint8_t *>  ep_copy;             //   to every further device ([n_dev]; q4w_upload)
     // tensor parallel: the row parts (the plan sets dev, row0, rows; q4w_upload the parts' views); empty: not split
     std::vector<q4_tp_part> tp_parts;
     const q4_tp_split *     tp_split = nullptr;  // (q4w_upload) the device views' split, over tp_parts
@@ -207,6 +209,7 @@ struct q4w_plan {
     std::deque<std::vector<uint32_t>>      fq_signs;
     std::deque<std::vector<int32_t>>       fq_ints;
     std::deque<q4_tp_split>                tp_splits;  // tensor parallel: one per split tensor (stable addresses)
+    std::deque<q4::gguf_tensor>            side_tensors;  // EXL3 matrices' suh / svh as tensors of their own (raw F16)
     std::deque<std::vector<q4_tp_part>>    tp_part_store;
     std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
 

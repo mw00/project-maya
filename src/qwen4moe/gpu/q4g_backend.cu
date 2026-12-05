@@ -33,6 +33,10 @@ void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
+// EXL3 (gpu/q4g_exl3.cu)
+int  q4g_exl3_slices(const q4a_mm & a, int n_cu);
+void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
+void q4g_exl3_check();
 // FITQ (gpu/q4g_fitq.cu)
 int  q4g_fitq_slices(const q4a_mm & a, int n_cu);
 void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t * part_floats);
@@ -510,6 +514,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_gdn_check();
             q4g_decode_check();
             q4g_fitq_check();
+            q4g_exl3_check();
             q4fb_check();
         }
     }
@@ -520,7 +525,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
-        for (std::vector<float *> * v : {&fq_x_, &fq_p_}) {
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_}) {
             for (size_t d = 0; d < v->size(); ++d) {
                 try {
                     release((int) d, (*v)[d], q4_mem::device);
@@ -546,6 +551,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             float *   xh = grow(fq_x_, fq_xn_, l.dev, nx);
             float *   pt = np > 0 ? grow(fq_p_, fq_pn_, l.dev, np) : nullptr;
             q4g_fitq_mm(s, a, ks, xh, pt);
+            return;
+        }
+        if (q4::is_exl3_type(a.w.type)) {  // gpu/q4g_exl3.cu: its own input transform, product and output transform
+            const int ks = q4g_exl3_slices(a, n_cu(l.dev));
+            float *   xh = grow(x3_x_, x3_xn_, l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in);
+            float *   pt = ks > 1 ? grow(x3_p_, x3_pn_, l.dev, (uint64_t) ks * 8 * (uint64_t) a.w.n_out) : nullptr;
+            q4g_exl3_mm(s, a, ks, xh, pt);
             return;
         }
         if (a.T > 8 && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
@@ -603,8 +615,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_out(st(l), a); }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override {
-        if (q4::is_fitq_type(a.w.type)) {
-            throw q4::error("GPU backend: the rows of a FITQ matrix cannot be decoded alone");
+        if (q4::is_fitq_type(a.w.type) || q4::is_exl3_type(a.w.type)) {
+            throw q4::error("GPU backend: the rows of a FITQ or EXL3 matrix cannot be decoded alone");
         }
         q4g_decode_rows(st(l), a);
     }
@@ -677,6 +689,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
     std::vector<float *>  fq_x_, fq_p_;
     std::vector<uint64_t> fq_xn_, fq_pn_;
+    std::vector<float *>  x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
+    std::vector<uint64_t> x3_xn_, x3_pn_;
     std::vector<int>      cu_;
     bool                  fast_ = false;
     std::vector<float *>  q8_;

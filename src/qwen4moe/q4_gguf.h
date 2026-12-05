@@ -54,6 +54,15 @@ constexpr uint32_t T_FITQ       = 0x120;
 constexpr uint32_t T_FITQ_TABLE = 0x121;
 inline bool is_fitq_type(uint32_t t) { return t == T_FITQ; }
 inline bool is_fitq_table_type(uint32_t t) { return t == T_FITQ_TABLE; }
+// EXL3 trellis weights (q4_exl3.h, docs/qwen4moe/EXL3.md): not GGUF types, so their ids lie above the GGUF range.
+// T_EXL3_BASE + K is a matrix of K bits a weight (1..8): every 16 inputs of an output cost 2K bytes, so row_bytes()
+// times the outputs is a slice's trellis. T_EXL3_RING + K is an n-gram table of trellis rings: a row of ne0 values is
+// an FP16 scale and ne0 * K bits.
+constexpr uint32_t T_EXL3_BASE = 0x100;
+constexpr uint32_t T_EXL3_RING = 0x110;
+inline bool is_exl3_type(uint32_t t) { return t > T_EXL3_BASE && t <= T_EXL3_BASE + 8; }
+inline bool is_exl3_ring_type(uint32_t t) { return t > T_EXL3_RING && t <= T_EXL3_RING + 8; }
+inline int  exl3_bits(uint32_t t) { return is_exl3_type(t) ? (int) (t - T_EXL3_BASE) : (int) (t - T_EXL3_RING); }
 
 struct type_info {
     const char * name;
@@ -84,6 +93,7 @@ struct gguf_kv {
 };
 
 struct fitq_side;  // q4_fitq.h
+struct exl3_side;  // q4_exl3.h
 
 struct gguf_tensor {
     std::string     name;
@@ -95,6 +105,7 @@ struct gguf_tensor {
     const uint8_t * data   = nullptr;       // mapped bytes
     uint64_t        nbytes = 0;
     const fitq_side * fq = nullptr;  // a FITQ tensor's side data (q4_fitq.h), else null
+    const exl3_side * x3 = nullptr;  // an EXL3 tensor's side data (q4_exl3.h), else null
 
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
@@ -130,6 +141,12 @@ public:
     // open_file() take such a folder too (or its .fitq file, or its config.json). Throws q4::error.
     static std::unique_ptr<gguf_model_file> open_fitq(const std::string & dir);
     bool is_fitq() const { return fitq_; }  // a model folder read through open_fitq()
+    // Opens an EXL3 model directory (exllamav3's safetensors; q4_exl3.h) as the qwen4exp GGUF it stands for: the
+    // metadata llama.cpp's converter would write, and the tensors under their GGUF names - those it stores
+    // unquantized as they are or converted to F32, the trellis matrices as EXL3 tensors. open() and open_file() take
+    // such a directory too (or its config.json). Throws q4::error.
+    static std::unique_ptr<gguf_model_file> open_exl3(const std::string & dir);
+    bool is_exl3() const { return exl3_; }  // a model directory read through open_exl3()
     ~gguf_model_file();
 
     gguf_model_file(const gguf_model_file &) = delete;
@@ -137,8 +154,9 @@ public:
 
     uint32_t            version() const { return version_; }
     const std::string & path() const { return path_; }
-    size_t              n_parts() const { return fitq_ ? part_paths_.size() : parts_.size(); }  // files read (a
-                                                         // skipped part is not one; FITQ: its .fitq file)
+    size_t              n_parts() const { return fitq_ || exl3_ ? part_paths_.size() : parts_.size(); }  // files
+                                                         // read (a skipped part is not one; FITQ: its .fitq
+                                                         // file; EXL3: its safetensors files)
     const std::string & part_path(size_t i) const { return part_paths_.at(i); }
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
@@ -192,7 +210,8 @@ private:
     std::vector<gguf_tensor>                     tensors_;
     std::unordered_map<std::string, size_t>      tensor_index_;
     bool                                         fitq_ = false;
-    std::shared_ptr<void>                        keep_;  // what open_fitq's tensors point into (mapping, buffers)
+    bool                                         exl3_ = false;
+    std::shared_ptr<void>                        keep_;  // what open_fitq's / open_exl3's tensors point into
 };
 
 // The names of the regular files in a directory (UTF-8 on every OS), sorted; empty when it cannot be read.

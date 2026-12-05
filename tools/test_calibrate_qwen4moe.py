@@ -138,6 +138,9 @@ class Store(TempDir):
         p = model_file(self.root / "m", name="my model=1.gguf", size=1234)
         self.assertEqual(cal.model_key(p), "my_model_1.gguf:1234")
         self.assertEqual(cal.model_key(self.root / "nothere.gguf"), "nothere.gguf:0")
+        exl3 = self.root / "EXL3-4.0bpw"                 # (an EXL3 model's folder: no size, as file_size reports it)
+        exl3.mkdir()
+        self.assertEqual(cal.model_key(exl3), "EXL3-4.0bpw:0")
 
     def test_round_trip(self):
         store = self.root / "maya-qwen4moe" / "qwen4moe-calibration.txt"

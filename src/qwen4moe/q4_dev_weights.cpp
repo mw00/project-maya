@@ -6,6 +6,7 @@
 #include "q4_dev_weights.h"
 
 #include "q4_dev.h"
+#include "q4_exl3.h"
 #include "q4_fitq.h"
 #include "q4_quant.h"
 
@@ -42,6 +43,9 @@ bool device_type(uint32_t type) {
     if (q4::is_fitq_type(type)) {
         return true;  // gpu/q4k_fitq.h
     }
+    if (q4::is_exl3_type(type)) {
+        return true;  // gpu/q4k_exl3.h
+    }
     switch (type) {
 #define Q4_CASE(T) case q4::T_##T:
         Q4_WTYPES(Q4_CASE)
@@ -57,9 +61,13 @@ struct builder {
     const q4::model &                         m;
     q4w_plan &                                p;
     std::unordered_map<const gguf_tensor *, size_t> index;  // tensor -> plan.tensors
+    std::unordered_map<const uint16_t *, bool>      sides;  // EXL3 suh / svh already planned
 
     // the reference's check (view2d, load_vec): the host can decode the type
     static void check_host(const gguf_tensor * t) {
+        if (q4::is_exl3_type(t->type) || q4::is_exl3_ring_type(t->type)) {
+            return;  // q4_exl3.h decodes them on the host
+        }
         if (q4::is_fitq_type(t->type) || q4::is_fitq_table_type(t->type)) {
             return;  // q4_fitq.h decodes them on the host
         }
@@ -133,7 +141,35 @@ struct builder {
             e.experts       = true;
             e.expert_bytes  = w.expert_stride;
         }
+        if (q4::is_exl3_type(t->type)) {  // its sign-scale vectors: small device tensors of their own, always resident
+            if (t->x3 == nullptr || t->x3->suh == nullptr || t->x3->svh == nullptr) {
+                throw error("tensor " + t->name + ": an EXL3 matrix without its suh / svh");
+            }
+            w.cb  = t->x3->cb;
+            w.suh = side(t, t->x3->suh, t->ne[0], layer);
+            w.svh = side(t, t->x3->svh, t->ne[1], layer);
+        }
         return w;
+    }
+
+    // an EXL3 vector of n FP16 values a slice (expert), for every slice of t, as a raw F16 tensor of the plan
+    const uint16_t * side(const gguf_tensor * t, const uint16_t * data, int64_t n, int layer) {
+        if (!sides.emplace(data, true).second) {
+            return data;
+        }
+        q4::gguf_tensor s;
+        s.name   = t->name + (data == t->x3->suh ? ".suh" : ".svh");
+        s.n_dims = 2;
+        s.ne[0]  = n;
+        s.ne[1]  = t->ne[2];
+        s.type   = q4::T_F16;
+        s.data   = reinterpret_cast<const uint8_t *>(data);
+        s.nbytes = (uint64_t) n * (uint64_t) t->ne[2] * 2;
+        p.side_tensors.push_back(s);
+        q4w_tensor & e = add(&p.side_tensors.back(), q4w_kind::raw, layer);
+        e.bytes        = s.nbytes;
+        e.x3_side      = true;
+        return data;
     }
 
     // the kernels' descriptor of a FITQ tensor over host memory: its slices, sign vectors (one shared, or one a
@@ -271,7 +307,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
     p.n_planned = opt.mtp ? hp.n_layer_all : hp.n_layer;
 
-    builder b{m, p, {}};
+    builder b{m, p, {}, {}};
 
     // ---- the layers (q4_ref.cpp, the layer loop of ref_engine::impl's constructor)
     p.host.layers.resize(p.n_planned);
@@ -384,8 +420,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         p.ple_scale     = w.ple_scale;
     }
 
-    // ---- the types the device decoders read
+    // ---- the types the device decoders read (EXL3: the CUDA and HIP kernels, gpu/q4k_exl3.h; not SYCL's yet)
     for (const q4w_tensor & e : p.tensors) {
+        if (e.kind == q4w_kind::raw && q4::is_exl3_type(e.t->type) && opt.backend == "sycl") {
+            throw error("tensor " + e.t->name + ": EXL3 models run on the CUDA, HIP and CPU backends, not yet on the " +
+                        opt.backend + " backend (Intel GPUs)");
+        }
         if (e.kind == q4w_kind::raw && !device_type(e.t->type)) {
             if (e.t == w.tok_embd && !w.output_tied && opt.embd != 1) {
                 continue;  // the token embedding can stay on the host, where q4::dequantize_row reads it
@@ -409,7 +449,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
         auto mark = [&](const q4_wdesc & v) {
             const auto it = v.data != nullptr ? by_data.find(v.data) : by_data.end();
-            if (it == by_data.end() || !it->second->tp_parts.empty() || v.n_out % 128 != 0 || v.n_out < 128 * opt.tp) {
+            if (it == by_data.end() || !it->second->tp_parts.empty() || v.n_out % 128 != 0 || v.n_out < 128 * opt.tp ||
+                q4::is_exl3_type(v.type)) {  // (an EXL3 matrix's sign-scale vectors live with its whole tensor)
                 return;
             }
             const int32_t nb = v.n_out / 128;
@@ -533,6 +574,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
     if (w.output_tied && embd != nullptr) {
         need[(size_t) p.head_dev] += alloc_bytes(*embd);  // one tensor: the head's matrix and the embedding
+    }
+    for (const q4w_tensor & e : p.tensors) {  // expert parallel: the EXL3 sign-scale vectors' copies (q4w_upload)
+        for (int d = n_ldev; d < n_dev && e.x3_side; ++d) {
+            tp_need[(size_t) d] += round_up(e.bytes, k_align);
+        }
     }
     for (int d = n_ldev; d < n_dev; ++d) {  // expert parallel: routed experts only (and tensor parallel's parts)
         if (tp_need[(size_t) d] > opt.ep_budget[(size_t) (d - n_ldev)]) {
@@ -934,6 +980,38 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
+        // the routed experts with VRAM slots and their address tables: one pool per device. An allocation each
+        // (tens of thousands of experts of a few hundred KiB) loses a share of every one to the allocator's
+        // granularity - on a 24 GB card about 4.7 GB, enough to fail a plan that fits. The pool holds this device's
+        // own tensors' slots and tables, and (expert parallel) the slots and tables of the experts it holds of others
+        uint64_t slot_pool = 0;
+        for (const q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || !e.experts || e.layer < 0) {
+                continue;
+            }
+            const q4w_layer & L    = p.host.layers[(size_t) e.layer];
+            bool              here = false;
+            for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+                if (L.expert_tier[x] == q4w_tier::vram && L.expert_dev[x] == d && (e.slots || e.dev != d)) {
+                    slot_pool += round_up(e.expert_size(x), k_align);
+                    here = true;
+                }
+            }
+            if ((e.dev == d && e.slots) || (here && e.dev != d)) {
+                slot_pool += round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+            }
+        }
+        uint8_t * slot_base = slot_pool > 0 ? take(d, slot_pool) : nullptr;
+        uint64_t  slot_off  = 0;
+        auto      carve     = [&](uint64_t n) {
+            uint8_t * q = slot_base + slot_off;
+            slot_off += round_up(n, k_align);
+            if (slot_off > slot_pool) {
+                throw error("q4w_upload: the expert slot pool is short (" + std::to_string(slot_off) + " of " +
+                            std::to_string(slot_pool) + " bytes)");
+            }
+            return q;
+        };
         // tensor parallel: the parts this device holds (a GGUF part: its rows as stored; a FITQ part: a record of its own)
         for (q4w_tensor & e : p.tensors) {
             for (q4_tp_part & pt : e.tp_parts) {
@@ -993,7 +1071,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.expert_ptrs.assign(n_expert, nullptr);
             for (size_t x = 0; x < n_expert; ++x) {
                 if (L.expert_tier[x] == q4w_tier::vram && L.expert_dev[x] == d) {
-                    e.expert_ptrs[x] = take(d, e.expert_size(x));
+                    e.expert_ptrs[x] = carve(e.expert_size(x));
                     st.put(e.expert_ptrs[x], e.expert_src(x), e.expert_size(x));
                 }
             }
@@ -1001,8 +1079,16 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             for (size_t x = 0; x < n_expert; ++x) {
                 table[x] = (uint64_t) (uintptr_t) e.expert_ptrs[x];
             }
-            e.dtable = take(d, 8 * (uint64_t) n_expert);
+            e.dtable = carve(8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
+        }
+        // expert parallel: the EXL3 matrices' sign-scale vectors (small) copied here too, for its experts' products
+        for (q4w_tensor & e : p.tensors) {
+            if (d >= p.n_layer_dev && e.x3_side && e.kind == q4w_kind::raw) {
+                e.ep_copy.resize((size_t) p.n_dev, nullptr);
+                e.ep_copy[(size_t) d] = take(d, e.bytes);
+                st.put(e.ep_copy[(size_t) d], e.t->data, e.bytes);
+            }
         }
         // expert parallel: the slots and the table of the routed experts this device holds, of every layer
         for (q4w_tensor & e : p.tensors) {
@@ -1020,14 +1106,14 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 if (e.ep_ptrs.size() != n_expert) {
                     e.ep_ptrs.assign(n_expert, nullptr);
                 }
-                e.ep_ptrs[x] = take(d, e.expert_size(x));
+                e.ep_ptrs[x] = carve(e.expert_size(x));
                 st.put(e.ep_ptrs[x], e.expert_src(x), e.expert_size(x));
                 table[x] = (uint64_t) (uintptr_t) e.ep_ptrs[x];
                 any      = true;
             }
             if (any) {
                 e.ep_dtable.resize((size_t) p.n_dev, nullptr);
-                e.ep_dtable[(size_t) d] = take(d, 8 * (uint64_t) n_expert);
+                e.ep_dtable[(size_t) d] = carve(8 * (uint64_t) n_expert);
                 st.put(e.ep_dtable[(size_t) d], table.data(), 8 * (uint64_t) n_expert);
             }
         }
@@ -1118,6 +1204,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         if (e->fq_host != nullptr) {
             v.fq = e->dev >= 0 && (size_t) e->dev < e->fq_dev.size() ? e->fq_dev[(size_t) e->dev] : nullptr;
         }
+        if (h.suh != nullptr) {  // EXL3: the sign-scale vectors' device copies
+            v.suh = reinterpret_cast<const uint16_t *>(raw.at(reinterpret_cast<const uint8_t *>(h.suh))->dptr);
+            v.svh = reinterpret_cast<const uint16_t *>(raw.at(reinterpret_cast<const uint8_t *>(h.svh))->dptr);
+        }
         return v;
     };
     auto vec = [&](const q4w_vec & h) {
@@ -1165,6 +1255,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                                        ? static_cast<const uint8_t * const *>(e->ep_dtable[(size_t) d])
                                        : nullptr;
             v.fq = e->fq_host != nullptr && (size_t) d < e->fq_dev.size() ? e->fq_dev[(size_t) d] : nullptr;
+            if (h.suh != nullptr) {  // EXL3: the sign-scale vectors' copies on this device
+                v.suh = reinterpret_cast<const uint16_t *>(
+                    raw.at(reinterpret_cast<const uint8_t *>(h.suh))->ep_copy.at((size_t) d));
+                v.svh = reinterpret_cast<const uint16_t *>(
+                    raw.at(reinterpret_cast<const uint8_t *>(h.svh))->ep_copy.at((size_t) d));
+            }
             return v;
         };
         for (const q4w_layer & h : p.host.layers) {
@@ -1208,6 +1304,7 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.expert_ptrs.clear();
         e.ep_ptrs.clear();
         e.ep_dtable.clear();
+        e.ep_copy.clear();
         e.tp_split = nullptr;
         for (q4_tp_part & pt : e.tp_parts) {
             pt.w = q4_wdesc{};

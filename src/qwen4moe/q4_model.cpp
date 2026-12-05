@@ -713,7 +713,7 @@ void load_nextn(binder & b, const hparams & hp, uint32_t il, bool required, laye
     const int64_t hc     = hp.hc_mult;
     const int64_t hc_dim = hp.hc_dim();
     const int64_t hc_lr  = hp.hc_low_rank;
-    if (b.has(wname(blk(il, "nextn.eh_proj_embd")))) {  // the two halves of a FITQ model (q4_fitq.h)
+    if (b.has(wname(blk(il, "nextn.eh_proj_embd")))) {  // the two halves of a FITQ or EXL3 model
         lt.nextn_eh_proj_embd   = b.get(wname(blk(il, "nextn.eh_proj_embd")), {E, E}, required);
         lt.nextn_eh_proj_hidden = b.get(wname(blk(il, "nextn.eh_proj_hidden")), {E, E}, required);
     } else {

@@ -91,6 +91,10 @@ q4_wdesc expert_view(const q4_fwd & f, const q4_wdesc & w, int64_t e) {
         v.data = w.data + (uint64_t) e * w.expert_stride;
     }
     v.fq_slice      = (int32_t) e;  // a FITQ tensor's slice (its record's parameters: gpu/q4k_fitq.h)
+    if (w.suh != nullptr) {  // EXL3: expert e's sign-scale vectors
+        v.suh = w.suh + (uint64_t) e * (uint64_t) w.n_in;
+        v.svh = w.svh + (uint64_t) e * (uint64_t) w.n_out;
+    }
     v.expert_stride = 0;
     return v;
 }
@@ -615,6 +619,10 @@ struct runner {
             v.experts       = nullptr;
             v.fq_slice      = (int32_t) e;
             v.expert_stride = 0;
+            if (w.suh != nullptr) {  // EXL3: expert e's sign-scale vectors (this device's copies)
+                v.suh = w.suh + (uint64_t) e * (uint64_t) w.n_in;
+                v.svh = w.svh + (uint64_t) e * (uint64_t) w.n_out;
+            }
             return v;
         };
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
@@ -962,7 +970,7 @@ struct runner {
         if (L.eh_proj.data != nullptr || L.eh_proj.experts != nullptr) {
             mm(L.eh_proj, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);  // eh_proj per stream: the block's residual
         } else {
-            // eh_proj in two halves whose outputs add (a FITQ model's: q4_model.h), over the two halves of each row
+            // eh_proj in two halves whose outputs add (a FITQ or EXL3 model's: q4_model.h), over the two halves of each row
             // of [e; h]; B_XN (hnorm, already in B_CAT) takes the second product
             mm(L.eh_proj_e, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);
             mm(L.eh_proj_h, B(B_CAT) + d.E, 2 * d.E, T * d.hc, B(B_XN), d.E);

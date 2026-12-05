@@ -49,6 +49,12 @@ struct q4_wdesc {
     // tensor parallel (host memory; the step reads it, never a kernel): the matrix's rows in parts on several devices;
     // this view is then the whole matrix's shape over part 0's bytes
     const struct q4_tp_split *  tp       = nullptr;
+    // EXL3 matrices (type T_EXL3_BASE + K, q4_exl3.h; gpu/q4k_exl3.h): the FP16 sign-scale vectors of the input and
+    // output Hadamard transforms (expert 0 of a 3-D tensor: experts n_in / n_out values apart) and the codebook.
+    // data holds the trellis tiles; row_bytes * n_out is a matrix's trellis.
+    const uint16_t *        suh = nullptr;
+    const uint16_t *        svh = nullptr;
+    int32_t                 cb  = 2;  // 0 3INST, 1 MCG, 2 MUL1
 };
 
 // Tensor parallel: rows row0 .. row0 + rows - 1 of a matrix on device dev, as their own matrix there (w: n_out = rows;

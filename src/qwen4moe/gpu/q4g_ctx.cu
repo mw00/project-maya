@@ -356,10 +356,23 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     }
     if (e != Q4G(Success) || p == nullptr) {
         (void) Q4G(GetLastError)();
+        uint64_t held = 0, n_held = 0;  // what this context holds of that kind there, and what is free
+        for (const auto & kv : p_->allocs) {
+            if (kv.second.dev == dev && kv.second.kind == kind) {
+                held += (uint64_t) (kv.second.end - kv.first);
+                ++n_held;
+            }
+        }
+        size_t fr = 0, tot = 0;
+        (void) Q4G(MemGetInfo)(&fr, &tot);
+        (void) Q4G(GetLastError)();
         throw q4::error("q4g_ctx: out of memory: " + std::to_string(bytes) + " bytes of " +
                         (kind == q4_mem::device ? "device" : kind == q4_mem::host_pinned ? "pinned" : "mapped") +
                         " memory on device " + std::to_string(dev) + " (" + p_->devs[(size_t) dev].info.name +
-                        "): " + Q4G(GetErrorString)(e));
+                        "): " + Q4G(GetErrorString)(e) + " (this backend holds " + std::to_string(held >> 20) +
+                        " MiB of it in " + std::to_string(n_held) + " allocations; the device has " +
+                        std::to_string((uint64_t) fr >> 20) + " of " + std::to_string((uint64_t) tot >> 20) +
+                        " MiB free)");
     }
     impl::alloc_entry a;
     a.end  = reinterpret_cast<uintptr_t>(p) + n;
