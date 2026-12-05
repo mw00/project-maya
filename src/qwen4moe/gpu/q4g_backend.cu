@@ -188,7 +188,7 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
     } else if (OP == q4fb_qsa_score) {  // i: pool, r: input
         const int32_t rank = a.n0 + r;
         const int32_t vis  = (rank + 1) / a.kp < a.n_pools ? (rank + 1) / a.kp : a.n_pools;
-        float         s    = -INFINITY;
+        float         s    = q4_neg_inf();
         if (i < vis) {
             const int32_t  idim = a.kv.hd, ppp = a.kv.page_cells / a.kp;
             const uint8_t * kp  = q4fb_page(a.kv, a.slot, i * a.kp) + a.kv.kp_off +
@@ -339,10 +339,10 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
         n_keep = cnt * a.kp + (rank + 1) % a.kp;
     }
     q4_sync(it);
-    float m = -INFINITY, l = 0.0f, acc[q4fb_dpt] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = q4_neg_inf(), l = 0.0f, acc[q4fb_dpt] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int32_t j0 = 0; j0 < n_keep; j0 += NT) {
         const int32_t j = j0 + tid;
-        float         s = -INFINITY;
+        float         s = q4_neg_inf();
         int32_t       c = -1;
         if (j < n_keep) {
             if (pk == nullptr) {
@@ -358,7 +358,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
         }
         const float tmax = q4_block_max<NT>(it, s, red);
         const float mn   = m > tmax ? m : tmax;
-        const float corr = m == -INFINITY ? 0.0f : q4x_expf(m - mn);
+        const float corr = m == q4_neg_inf() ? 0.0f : q4x_expf(m - mn);
         const float p    = j < n_keep ? q4x_expf(s - mn) : 0.0f;
         ps[tid]          = p;
         cs[tid]          = c;

@@ -67,7 +67,7 @@ std::string g_part;
 
 void set_env(const char * name, const char * value) {
 #if defined(_WIN32)
-    _putenv_s(name, value);
+    _putenv_s(name, value != nullptr ? value : "");  // ("" removes it; a null value is an invalid-parameter abort)
 #else
     if (value == nullptr) {
         unsetenv(name);
@@ -374,7 +374,7 @@ void part_fair() {
         return;
     }
     q4::thread_pool    pool(q4::physical_core_count(), q4::numa::mode::off);
-    const int64_t      n = 64;
+    const int64_t      n = (int64_t) pool.size() * 4;  // parallel_for cuts threads x 4 chunks: one index per chunk
     // one sleeping chunk per thread, so every thread is asleep at the same moment: a shared queue takes ~200 ms, a
     // per-thread share of the work (a serial run) `sleeping` x 200 ms
     const int64_t      sleeping = std::min<int64_t>(n, pool.size());

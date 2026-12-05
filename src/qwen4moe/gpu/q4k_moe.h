@@ -94,7 +94,7 @@ Q4_DEV q4m_pick q4m_pick_block(const q4_item & it, q4m_pick p, float * redf, int
     q4_sync(it);
     const int l = q4_lane16(it);
     q4m_pick  q;
-    q.v = l < NG ? redf[l] : -INFINITY;
+    q.v = l < NG ? redf[l] : q4_neg_inf();
     q.i = l < NG ? redi[l] : 0x7fffffff;
     for (int g = l + 16; g < NG; g += 16) {
         q4m_pick o;
@@ -128,7 +128,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
     const float * lg = a.logits + (int64_t) t * a.ld;
 
     // the softmax: the max (exact, any order), the canonical sum of the exponentials, p = e * (1 / sum)
-    float mx = -INFINITY;
+    float mx = q4_neg_inf();
     for (int i = it.tid(); i < a.ne; i += NT) {
         mx = fmaxf(mx, lg[i]);
     }
@@ -155,7 +155,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
         for (int gi = 0; gi < a.n_groups; ++gi) {
             const int base = gi * per;
             q4m_pick  p1;
-            p1.v = -INFINITY;
+            p1.v = q4_neg_inf();
             p1.i = 0x7fffffff;
             for (int k = it.tid(); k < per; k += NT) {
                 q4m_pick c;
@@ -165,7 +165,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
             }
             p1 = q4m_pick_block<NT>(it, p1, redf, redi);
             q4m_pick p2;
-            p2.v = -INFINITY;
+            p2.v = q4_neg_inf();
             p2.i = 0x7fffffff;
             for (int k = it.tid(); k < per; k += NT) {
                 if (k == p1.i) {
@@ -195,7 +195,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
         q4_sync(it);
         for (int i = it.tid(); i < a.ne; i += NT) {
             if (gkeep[i / per] == 0) {
-                pm[i] = -INFINITY;
+                pm[i] = q4_neg_inf();
             }
         }
         q4_sync(it);
@@ -204,7 +204,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
     // the top k0 in the total order: k0 rounds of the block arg-max; the chosen slot leaves the mask
     for (int j = 0; j < a.k0; ++j) {
         q4m_pick c;
-        c.v = -INFINITY;
+        c.v = q4_neg_inf();
         c.i = 0x7fffffff;
         for (int i = it.tid(); i < a.ne; i += NT) {
             q4m_pick x;
@@ -219,7 +219,7 @@ Q4_DEV void q4k_router(const q4_item & it, unsigned char * lds, const q4a_router
         }
         for (int i = it.tid(); i < a.ne; i += NT) {
             if (i == c.i) {
-                pm[i] = -INFINITY;
+                pm[i] = q4_neg_inf();
             }
         }
         q4_sync(it);

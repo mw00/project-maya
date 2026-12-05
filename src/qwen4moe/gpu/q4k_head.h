@@ -268,7 +268,7 @@ Q4_DEV void q4k_draft_pick(const q4_item & it, unsigned char * lds, const q4a_he
     float   ov[Q4A_DRAFT_K], mv[Q4A_DRAFT_K];
     int32_t oi[Q4A_DRAFT_K], mi[Q4A_DRAFT_K];
     for (int j = 0; j < k; ++j) {
-        ov[j] = -INFINITY;
+        ov[j] = q4_neg_inf();
         oi[j] = -1;
     }
     for (int i = it.tid(); i < n; i += NT) {

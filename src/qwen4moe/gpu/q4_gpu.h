@@ -424,6 +424,15 @@ Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
     return v;
 }
 
+// minus infinity for the kernels. MSVC's INFINITY is (float)(1e+300 * 1e+300), which nvcc rejects when MSVC is the
+// host compiler (error #221-D), so the value is made from its bits.
+Q4_DEV float q4_neg_inf() {
+    const uint32_t u = 0xff800000u;
+    float          f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
 // work-group max (order-free). `red` is group-local memory of Q4_RED_FLOATS(NT) = NT / 16 floats, like
 // q4_block_sum16's: this function uses the first NT / Q4_WARP of them, which is NT / 16 on 16-wide sub-groups only.
 // Every thread gets the max; called by all threads of the group.
@@ -436,7 +445,7 @@ Q4_DEV float q4_block_max(const q4_item & it, float v, float * red) {
         red[q4_warp_id(it)] = v;
     }
     q4_sync(it);
-    v = -INFINITY;
+    v = q4_neg_inf();
     for (int w = 0; w < NW; ++w) {
         v = fmaxf(v, red[w]);
     }

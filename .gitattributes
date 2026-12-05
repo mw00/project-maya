@@ -23,3 +23,6 @@ serve/fixtures/deepseek_v41/** -text
 serve/fixtures/minimax_m31/chat_template.jinja -text
 # GLM-5.3's data (the official chat template's sha256, the hashed corpora, the float fixtures): byte for byte
 data/glm-dsa/** -text
+
+# the built-in chat template is hashed byte for byte (q4_check, tests/qwen4moe/test_check_file.cpp)
+tools/qwen4/chat_template.jinja -text
