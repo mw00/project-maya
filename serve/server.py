@@ -1737,6 +1737,9 @@ class StrataEngine:
             if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
                 tune_keys += f" spec_n_min={sn}"
             tune_keys += glm_dsa_tune.engine_keys(tune)   # GLM-5.3's engine knobs (nothing without them)
+        lp = sampling.get("_loop_passes")     # (run(): the Loop's passes for this request, maya-qwen's GEN loop_passes)
+        if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 1:
+            tune_keys += f" loop_passes={lp}"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
@@ -5322,6 +5325,10 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        # Qwen4 with its Loop loaded: a request without thinking runs the stock single pass (Strata's loop_direct_t1)
+        loaded = (getattr(self.engine, "info", None) or {}).get("loop_passes")
+        if getattr(self.template, "qwen4", False) and not thinking and isinstance(loaded, int) and loaded >= 2:
+            sampling = {**(sampling or {}), "_loop_passes": 1}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)

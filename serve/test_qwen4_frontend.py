@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -71,6 +72,56 @@ class Qwen4Template(unittest.TestCase):
             p.write_text("{% for m in messages %}{% generation %}[{{ m.content }}]{% endgeneration %}{% endfor %}",
                          encoding="utf-8")
             self.assertEqual(ChatTemplate(p).render(HI, add_generation_prompt=False), "[Hi]")
+
+
+class Qwen4Loop(unittest.TestCase):
+    """With its Loop loaded (the engine's INFO loop_passes of 2 or more), a Qwen4 request without thinking runs the
+    stock single pass, as Strata's server runs it (loop_direct_t1): its GEN line says loop_passes=1."""
+
+    def run_one(self, req, info, template=TPL):
+        from serve.server import MockEngine, Service
+        from serve.test_prompt_memo import MODELS, make_tokenizer
+        _, pre, control, user = MODELS["qwen"]
+        tok = make_tokenizer(pre, control, user)
+
+        class Seen(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.seen = dict(sampling or {})
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        eng = Seen(tok, "ok")
+        eng.info.update(info)
+        svc = Service(eng, tok, ChatTemplate(template))
+        msgs, tools, kw = openai_to_messages({"messages": HI, **req})
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 64)
+        for _ in svc.run(ids, thinking, tools, max_new, {}, threading.Event()):
+            pass
+        return eng.seen
+
+    def test_a_request_without_thinking_runs_one_pass(self):
+        from serve.server import StrataEngine
+        for req in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}}):
+            with self.subTest(req=req):
+                seen = self.run_one(req, {"loop_passes": 2})
+                self.assertEqual(seen.get("_loop_passes"), 1)
+                self.assertIn(" loop_passes=1", StrataEngine.sampling_keys(seen))
+                self.assertIn(" loop_passes=1", StrataEngine.sampling_keys({**seen, "temperature": 0}))
+
+    def test_thinking_no_loop_or_another_model_runs_as_loaded(self):
+        from serve.server import StrataEngine
+        qwen38 = ROOT / "serve" / "chat_template.jinja"
+        for req, info, tpl in (({}, {"loop_passes": 3}, TPL), ({"reasoning_effort": "high"}, {"loop_passes": 2}, TPL),
+                               ({"reasoning_effort": "none"}, {}, TPL),
+                               ({"reasoning_effort": "none"}, {"loop_passes": 2}, qwen38)):
+            with self.subTest(req=req, info=info, tpl=tpl.name):
+                seen = self.run_one(req, info, tpl)
+                self.assertNotIn("_loop_passes", seen)
+                self.assertNotIn("loop_passes", StrataEngine.sampling_keys(seen))
+
+    def test_the_engine_reads_the_key(self):
+        src = (ROOT / "src" / "qwen" / "program" / "generate.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('else if (key == "loop_passes")', src)
+        self.assertIn('" loop_passes=%d loop_cd_omega=%g loop_cd_thinking=%d"', src)      # (its INFO line)
 
 
 if __name__ == "__main__":
