@@ -690,5 +690,24 @@ the tables are plain `const` arrays that device code can index.
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and
   passes each element into its row's expression as it is read; `mmq_parity` holds the two products against each other
   on every product, which is what catches a slip.
+- Several conversations at once (2026-12-05): `--parallel N` is Maya's several-conversation scheduler, the twin of
+  `generate.cpp`'s multi path (`MAYA_GLM_SEQS`), unchanged since its first build; the setup's check of the PC refused
+  the flag until 17cdfc37. On one GPU a step of several conversations runs maya's migrated row kernels (`multi_rows`,
+  `glm_rows.dp.cpp`), the processor lane included. Neither engine loads a drafter's block on one card (`INFO ...
+  mtp=0` in their first lines, taken at their own surface: `READY 32768 stop pause`, and with `--parallel 2`
+  `READY 32768 stop pause multi=2`). Through the server: on one B60 on PCIe x8 one conversation 13.5 to 17.3
+  tokens/s, two 17.5 to 19.5 in all, four 19.1 to 21.6, each state 0.3 to 0.5 GB out of the expert pool at a 32K
+  context; on two B60s by a layer split the step is the pipelined decode (a token of each through the cards one
+  behind the other), two conversations 17.1 and 22.4 tokens/s in all against 14.5 and 19.1 for one. DeepSeek's engine
+  takes the flag too (`ds4_main.cpp`'s own multi path: on the x4 B60 7.85 tokens/s for one conversation, 13.4 in all
+  for two). With the processor lane on, an answer the model holds weakly can differ from the one-conversation
+  engine's, as between two starts of one engine; with the lane off (`MAYA_GLM_CPU_LANE=0`) both engines answered six
+  such prompts alike, at about half the decode speed. What is the port's own here, measured: the prompt path reads a
+  prompt in one call whatever its length, so `MAYA_GLM_PREFILL_INTERLEAVE` in its exact form has no chunk boundary
+  to cut at, and in its cut form every piece pays the call's fixed 22 GB of copies (a prompt of 11.6K tokens: 19 s
+  whole, 172 s in pieces of 256); and the several-conversation engine prints no `glm stat` line, so the processor
+  lane's share of a batched step is not read from its log. The numbers and their method are in
+  [Intel Arc](../docs/INTEL_ARC.md), "Several conversations at
+  once".
 - Not yet: the twin's grouped gate-and-up product (`run_glu`), exl3's multi-token expert kernels (a 4 KB argument
   block by value), the tensor-core paths other than the prompt's attention, and any tuning for the card.

@@ -851,3 +851,85 @@ The server's QA of both engines, 23 checks each: 21 pass; the two that fail are 
 - The afternoon's wrong readings, kept for the method: a row's engine is read from the process that ran it; a
   difference between two single starts is not a cause; and the setting that was blamed acts only in a window this
   decode never enters.
+
+## Several conversations at once (2026-12-05)
+
+### 27. `--parallel` on the port: the scheduler was there, the setup refused it; measured through the server
+
+- What changed: nothing in the engine. `--parallel N` is Maya's several-conversation scheduler, the twin of
+  `generate.cpp`'s multi path (`MAYA_GLM_SEQS`): N sequence states, a batched step on one GPU through maya's migrated
+  row kernels (`multi_rows`, `glm_rows.dp.cpp`), the processor lane included. Neither engine loads a drafter's block
+  on one card (`INFO ... mtp=0` in their first lines, taken at the engines' own surface: `READY 32768 stop pause`,
+  and with `--parallel 2` `READY 32768 stop pause multi=2`). The setup's check of the PC refused the flag, and two
+  documents said so (docs/INTEL_ARC.md's limits, CHANGELOG.md's "Not yet"). 17cdfc37 takes the refusal away and keeps
+  the flag in the config as the CUDA and HIP setups do. The engine is the one the gate of 16:48 UTC measured
+  (cc2e4d2aff66); every number below is its own.
+- The decode, on the x8 B60 through the server, the engine of `--parallel 4` (the README's table: 256 tokens a
+  conversation, the same prompt, two rounds a row): one conversation 13.5 and 17.3 tokens/s; two 17.5 and 19.5 in
+  all (9.8 and 8.7, then 9.8 and 9.7); four 19.1 and 21.6 in all (4.8 to 5.4 each). The engine without the flag,
+  the same prompt, by the server's lines: 14.0 and 17.0. So with two answering a conversation keeps 56 to 69% of its
+  speed and with four 31 to 37%, and the card gives 17.5 to 19.5 tokens/s in all to two and 19.1 to 21.6 to four:
+  the experts a token reads are the same work over the link whether one conversation or four ask for them, and four
+  conversations do not ask for four times the experts.
+- What a state costs (the engines' lines at their starts, context 32768; three engines, of one, two and four
+  states): 7.21 GB in use before the expert pool on the first, 7.96 on the second, 9.15 on the third; the pool
+  14.70, 13.95 and 12.76 GB (2897, 2749 and 2513 slots); 2031 to 2034 MiB free with everything loaded on each, the
+  reserve. By the engines' own count the states are 0.49 GB for the first, 0.79 GB in all for two and 2.07 GB for
+  four. About 0.3 to 0.5 GB a conversation.
+- Isolation and the edges: four and six concurrent requests on `--parallel 2` and four on `--parallel 4` answer
+  right (391, 899, 156 and 437; six of six), the engine's process the same before and after and `GET /v1/models`
+  200; a stream left after its first chunks does not disturb the conversation beside it; Maya's own check
+  (`tools/ds4/concurrent_check.py`, four clients, two rounds, two turns): "8 of 8 ok, 0 leaked another client's
+  code, 0 missed their own, 0 failed".
+- Answers, the lane on: of six prompts that ask for text, three (the first primes, a word count, 45 * 47) were
+  answered identically in four runs - the one-conversation engine, the same engine in a second run
+  (`MAYA_GLM_NO_MTP=1`, which changes nothing on one card: `mtp=0` either way, the memory plan the same, 7.21 GB
+  before the pool and 2897 slots), the several-conversation engine with each prompt alone, and the six in pairs on
+  it - and three (a Python function, why the sky is blue, three translations) by no two alike. Every request greedy.
+  That is the behaviour docs/SETTINGS.md names ("Repeatable answers"): with the lane on an expert of the RAM tier is
+  computed on the processor or fetched over the link by where it sits, and the two round differently; the
+  several-conversation engine's pool is the smaller by what the states take, and which experts sit where moves with
+  what has run before. The first token of the Python answer is a near-tie of this model's (a code fence against
+  `def`), and it went both ways.
+- Answers, the lane off (`MAYA_GLM_CPU_LANE=0`; runs p1-nolane and p2-nolane, the same engine and prompts): the
+  one-conversation engine, the several-conversation engine with each prompt alone and the six in pairs on it answered
+  all six alike (6 of 6 in both comparisons), so a step of several conversations moves no answer by itself. The lane's
+  split was the same line in every lane-on start (its times from the calibration file, not timed), so the split is
+  not what moved them. The price is the lane's share of the decode: by the one-conversation engine's `glm stat`
+  lines on the three long answers 11.45, 11.35 and 11.87 tokens/s with the lane on against 5.54, 5.22 and 6.15 with
+  it off (148.84 against 22.43 fetches over the link a token on the first).
+- A prompt beside conversations: a prompt being read stops the others until it is read (4045 tokens in 10.2 s,
+  11,593 in 19.0 s on the x8 card), and its answer is the same beside two conversations as alone.
+  `MAYA_GLM_PREFILL_INTERLEAVE` in its exact form changes nothing on the port: its pieces are whole chunks of the
+  uncut read, and the port reads a prompt in one chunk whatever its length. In its cut form every piece is a call
+  of its own, and a call of the prompt path moves about 22 GB of experts over the link whatever it reads: 11,593
+  tokens took 27.2 s in two pieces of at most 8192 (the others' longest pause 17.7 s against 19.6 s) and 171.2 s
+  in 46 pieces of 256 (11.6 s, the others decoding at about half their speed). To cut a prompt's pause on this port
+  is work on the prompt path's cost a call, not a setting.
+- DeepSeek (the tree's own `maya-ds4`, 78a7b102, on the x4 B60, `--parallel 2`): four concurrent requests answer
+  right; the same prompt of 256 tokens, one conversation 7.85 tokens/s, two 13.44 in all (8.27 and 6.72); Maya's
+  isolation check (two clients, two rounds, two turns): "4 of 4 ok, 0 leaked another client's code, 0 missed their
+  own, 0 failed". The engine sizes the second conversation itself: "2 conversations at once, each its own rings and
+  KV (0.07 GB more VRAM for the other 1, from the experts' room)".
+- Two B60s by a layer split (`--gpus 0,1`, `--parallel 2`): four concurrent requests answer right; the same prompt:
+  one conversation 14.5 and 19.1 tokens/s, two 17.1 and 22.4 in all (8.67 and 9.68, then 11.40 and 11.24). "The
+  pipelined decode: a token costs the slower part": a token of each conversation through the two cards one behind
+  the other, so two share what the pair gives (17.1 and 22.4 against 14.5 and 19.1 for one). Each state 0.25 to
+  0.26 GB on a card. The rows of several conversations through a split (`MAYA_GLM_SPLIT_ROWS`) were not measured.
+- Three wrong readings of mine, kept for the method: a streamed chunk is not a token (the server sends several in a
+  chunk; the first rows said 129 "tokens" where the engine wrote 256), so a stream that ends at the length limit is
+  counted as the limit; "the six prompts answered identically with one conversation at a time" was the wrong test to
+  set with the lane on, since three of the six are weakly held by this model and two runs of the one engine differ on
+  them as well - the isolation check and the arithmetic answer what "working" means there, and the lane off gives
+  answers that do not move; and two sentences of a first text said that a request alone keeps the drafter's path and
+  had the drafter explain the differences, where both engines' own INFO lines say mtp=0 on one card: no
+  drafter takes part in any of these runs, and the differences are the lane's (above).
+- Left as it is, on purpose: the setup's list of contexts does not change with `--parallel` for GLM-5.3-Flash
+  Maya-XS - 8K, 32K recommended, 64K, 128K; the setup's own run with `--parallel 2` printed that list - since the
+  list that narrows with the number of conversations (`g53_contexts`; by maya's functions on one 24 GB card up to
+  64K for one conversation, 32K for two, 8K for four) is the rule for the GLM-5.3 (744B) quants and this model takes
+  the ordinary one (`g53_choice` is false for it, as your files and as the download). The engine sizes the states
+  out of its pool itself; no context above 32768 with several conversations was measured; `--context` is taken as
+  given. (A first text here gave the 744B rule's lists as this model's: wrong, replaced by the run's.) The
+  several-conversation engine prints no `glm stat` line, so the processor lane's share of a batched step is not
+  read from its log.

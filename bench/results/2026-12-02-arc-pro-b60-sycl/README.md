@@ -313,6 +313,76 @@ ran it. "Before" is the engine of the tree before the first merge (ee4b18bf, the
 - **The prompts.** 163 and 397 a start on the merged engine against 158 and 385 on the old one, and steadier: 163 to
   164 and 392 to 400 against 151 to 163 and 377 to 399.
 
+## Several conversations at once (2026-12-05): `--parallel 2` and `4` on one B60
+
+`--parallel N` on the port's engine is Maya's several-conversation scheduler, twinned with the rest of
+`generate.cpp` and unchanged since the first build; what refused the flag was the setup's check of the PC (taken
+away in 17cdfc37). Measured through Maya's server on the B60 on PCIe x8 with the engine of 6d3de330 (cc2e4d2aff66),
+GLM-5.3-Flash Maya-XS-IQ1_S, the port's settings for a prompt on, a context of 32768 tokens: each conversation asks
+for 256 tokens of one prompt ("Write the numbers from 1 to 2000, one number on each line", answered to the length
+limit every time), two rounds a row on one engine start, the rate from the first token to the last of the slowest
+conversation, the tokens counted as the 256 the limit allows (a streamed chunk carries several).
+
+| the engine | conversations answering | tokens/s in all | tokens/s a conversation |
+|---|---|---|---|
+| `--parallel 4` | 1 | 13.5 and 17.3 | 13.5 and 17.3 |
+| `--parallel 4` | 2 | 17.5 and 19.5 | 9.8 and 8.7, then 9.8 and 9.7 |
+| `--parallel 4` | 4 | 19.1 and 21.6 | 4.8, 5.4, 4.8 and 5.1, then 5.4 each |
+| no flag | 1 | 14.0 and 17.0 (the server's own lines, the same prompt) | the same |
+
+- **What a conversation costs.** Its state's room, taken from the expert pool (`--expert-cache auto`): on the x8
+  B60, by the engines' own lines at their starts (p1-baseline, p2-abc, p4-measure), 7.21 GB in use before the pool
+  on the engine of one state, 7.96 on the engine of `--parallel 2` and 9.15 on that of `--parallel 4`; the pool
+  14.70, 13.95 and 12.76 GB (2897, 2749 and 2513 slots); 2031 to 2034 MiB free with everything loaded on each; the
+  states 0.49 GB for the first, 0.79 GB in all for two, 2.07 GB for four. About 0.3 to 0.5 GB a conversation at
+  32768 tokens.
+- **Checked.** Four and six concurrent requests on `--parallel 2` and four on `--parallel 4` answer right (391,
+  899, 156 and 437; six of six; the engine's process the same before and after; `GET /v1/models` 200); a stream
+  left after its first chunks does not disturb the conversation beside it; Maya's own isolation check over the
+  server (`tools/ds4/concurrent_check.py`, four clients, two rounds, two turns, seed 996576277): "8 of 8 ok, 0 leaked
+  another client's code, 0 missed their own, 0 failed", exit 0 in 122 s. The engines' own `READY` lines, each engine
+  started by hand with the server's own command and environment (`serve.server`'s `child_env`, `vision_plan` and
+  `engine_args`): `READY 32768 stop pause` without the flag, `... multi=2` with `--parallel 2`, `... multi=4` with
+  `--parallel 4`, and DeepSeek's `READY 65536 stop multi=2`. (The server reads that line from the engine's stdout
+  and keeps it to itself: it prints "N conversations at once (--parallel)", and no log holds the line.)
+- **Answers**, the processor lane on. Of six prompts that ask for text, three (the first primes, a word count,
+  45 * 47) were answered identically in four runs - the one-conversation engine, the same engine in a second run
+  (`MAYA_GLM_NO_MTP=1`, which changes nothing on one card: both engines' lines say `mtp=0`), the
+  several-conversation engine with each prompt alone, and the six in pairs on it - and three (a Python function, why
+  the sky is blue, three translations) by no two alike. Every request greedy (`temperature` 0). That is the
+  behaviour Maya's other builds show too
+  ([docs/SETTINGS.md](../../../docs/SETTINGS.md), "Repeatable answers"): with the lane on an expert of the RAM tier
+  is computed on the processor or fetched over the link to the card by where it sits, and the two round differently;
+  the several-conversation engine's pool is the smaller (2749 slots against 2897), and which experts sit where moves
+  with what has run before. No conversation saw another's.
+- **Answers**, the processor lane off (`MAYA_GLM_CPU_LANE=0` in the server's environment; runs p1-nolane and
+  p2-nolane, the same engine and prompts): the one-conversation engine, the several-conversation engine with each
+  prompt alone (`--parallel 2`), and the six in pairs on it answered all six alike (6 of 6 in both comparisons),
+  where the lane-on runs agree on three. The price is the lane's share of the decode: by the one-conversation
+  engine's `glm stat` lines on the three long answers 11.45, 11.35 and 11.87 tokens/s with the lane on against
+  5.54, 5.22 and 6.15 with it off (148.84 against 22.43 expert fetches over the link a token on the first).
+- **A prompt being read stops the other conversations** until it is read: a prompt of 4045 tokens for 10.2 s beside
+  two conversations, one of 11,593 for 19.0 s; the long prompt's answer is the same beside them as alone.
+  `MAYA_GLM_PREFILL_INTERLEAVE`: in its default form nothing changes on the port (a piece is a whole chunk of the
+  uncut read, and the uncut read is one chunk: "1 chunk of 11648 tokens"); with `,cut` every piece is a call of
+  its own, and every call of the port's prompt path moves about 22 GB of experts over the link whatever it reads.
+  The prompt of 11,593 tokens (the engine's lines): 19.0 s read whole with the others' longest pause 19.6 s; in
+  two pieces of at most 8192, 27.2 s and pauses of 17.7 s; in 46 pieces of 256, 171.2 s, pauses of 11.6 s, and the
+  others decoding at about half their speed the while.
+
+- **DeepSeek** (the x4 B60, the tree's own `maya-ds4`, `--parallel 2`): four concurrent requests answer right (391,
+  "29 * 31 = 899.", Paris, Pacific Ocean); Maya's isolation check (two clients, two rounds, two turns, seed
+  399725087): "4 of 4 ok, 0 leaked another client's code, 0 missed their own, 0 failed", exit 0 in 169 s; the same
+  prompt of 256 tokens: one conversation 7.85 tokens/s, two 13.4 in all (8.3 and 6.7). The engine: "ds4: --parallel 2:
+  2 conversations at once, each its own rings and KV (0.07 GB more VRAM for the other 1, from the experts' room)".
+
+- **Two B60s** by a layer split (`--gpus 0,1`, `--parallel 2`): four concurrent requests answer right (391 in 4.9 s,
+  899 in 8.7, 156 in 8.6, 437 in 4.9); the same prompt: one conversation 14.5 and 19.1 tokens/s, two 17.1 and 22.4
+  in all (8.7 and 9.7, then 11.4 and 11.2). The engine: "the pipelined decode: a token costs the slower part" - a
+  token of each conversation through the two cards one behind the other (`MAYA_GLM_SPLIT_ROWS` off, as by default;
+  its rows were not measured); "2 sequence states: the first for 32768 tokens (0.26 GB), 1 more for 32768 (0.43 GB
+  in all, with every sequence's snapshot)" on the first card, 0.25 and 0.40 GB on the second.
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the

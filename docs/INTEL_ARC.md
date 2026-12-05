@@ -433,11 +433,95 @@ turn, and one B60 with one MI50. In every run the request of the kill failed wit
 within a second, the next request was answered by the new engine (79 to 87 s), no process of the old engine or of
 its helpers was left, and the kernel's log had nothing on a reset or a fault.
 
+## Several conversations at once
+
+`--parallel N` at the setup (`./setup.sh --setup --backend sycl --parallel 2`), or in the installed config's
+`"args"`: the engine keeps N sequence states and decodes up to N conversations in one batched step on a card, and
+Maya's server gives each request a conversation of its own (`total_slots` is N; a request too many waits for a free
+place). The port's engine has had Maya's several-conversation scheduler since its first build; until 2026-12-05 the
+setup refused the flag. Measured on 2026-12-05 through Maya's server with GLM-5.3-Flash Maya-XS-IQ1_S, the port's
+settings for a prompt on and a context of 32768 tokens; the method and every row are in the bench record
+([bench/results/2026-12-02-arc-pro-b60-sycl](../bench/results/2026-12-02-arc-pro-b60-sycl/README.md), "Several
+conversations at once").
+
+**How fast** on the B60 on PCIe x8 (256 tokens for each conversation, the same prompt; tokens/s):
+
+| conversations answering | a conversation | in all |
+|---|---|---|
+| 1 | 13.5 to 17.3 | 13.5 to 17.3 |
+| 2 | 8.7 to 9.8 | 17.5 to 19.5 |
+| 4 | 4.8 to 5.4 | 19.1 to 21.6 |
+
+One conversation at a time on the engine without the flag: 14.0 and 17.0 by the server's own lines, the same prompt.
+
+**What a conversation costs.** Its state's room, taken from the expert cache: 2897 expert slots on the card with one
+state, 2749 with two and 2513 with four (the pool 14.70, 13.95 and 12.76 GB), that is about 0.3 to 0.5 GB a
+conversation at 32768 tokens. The 2 GiB of the reserve stay free as with one conversation.
+
+**Checked.** Four and six concurrent requests on `--parallel 2` and four on `--parallel 4` answer right, with the
+engine's process the same before and after; a stream left after its first chunks does not disturb the conversation
+beside it; Maya's own isolation check over the server (`tools/ds4/concurrent_check.py`, four clients, two rounds, two
+turns) exits 0: "8 of 8 ok, 0 leaked another client's code, 0 missed their own, 0 failed".
+
+**Answers**, the processor lane on. Arithmetic is answered right and no conversation sees another's. An answer the
+model holds weakly can differ from the one-conversation engine's: of six prompts that ask for text, three (a list of
+primes, a word count, a product) were answered identically in four runs - the one-conversation engine, the same
+engine in a second run (`MAYA_GLM_NO_MTP=1`, which changes nothing on one card: both engines' own lines say they
+load no drafter's block, `mtp=0`), the several-conversation engine with each prompt alone, and the six in pairs on
+it - and three (a Python function, why the sky is blue, three translations) by no two alike. That is the behaviour
+Maya's other builds show too ([SETTINGS.md](SETTINGS.md), "Repeatable answers"): with the lane on an expert of the
+RAM tier is computed on the processor or fetched over the link to the card by where it sits, and the two round
+differently; the several-conversation engine's expert pool is the smaller (2749 slots against 2897), and which
+experts sit where moves with what has run before.
+
+**With the processor lane off** (`MAYA_GLM_CPU_LANE=0`) both engines answered all six alike: the one-conversation
+engine, the several-conversation engine with each prompt alone, and the six in pairs on it. So a step of several
+conversations moves no answer by itself; what moved them is the lane. The price is the lane's share of the decode: on
+the three long answers 11.4 to 11.9 tokens/s with the lane on against 5.2 to 6.2 with it off (the one-conversation
+engine's own lines; every expert of the RAM tier then comes over the link, 149 against 22 fetches a token).
+
+**A prompt being read stops the other conversations** until it is read: 10 s for a prompt of 4045 tokens, 19 s for
+11,593 on the x8 card, and the long prompt's answer is the same beside two conversations as alone.
+`MAYA_GLM_PREFILL_INTERLEAVE` runs on the port but does not shorten the pause as the port is. In its default form a
+piece is a whole chunk of the uncut read, and on the port the uncut read is one chunk, so nothing changes. With
+`,cut` every piece is a call of its own, and every call of the port's prompt path moves about 22 GB of experts over
+the link whatever it reads: the prompt of 11,593 tokens took 19 s read whole, 27 s in two pieces of at most 8192
+tokens (the longest pause 17.7 s) and 172 s in 46 pieces of 256 (the longest pause 11.6 s, the other conversations
+decoding at about half their speed the while).
+
+**DeepSeek** takes the flag as well. On the B60 on PCIe x4 with `--parallel 2`, four concurrent requests answer
+right and Maya's isolation check (two clients, two rounds, two turns) exits 0: "4 of 4 ok, 0 leaked another
+client's code, 0 missed their own, 0 failed". One conversation decodes at 7.85 tokens/s and two at 13.4 in all
+(8.3 and 6.7); the engine's line: "2 conversations at once, each its own rings and KV (0.07 GB more VRAM for the
+other 1, from the experts' room)".
+
+**Two B60s** by a layer split (`--gpus 0,1`) take the flag too: with `--parallel 2` four concurrent requests answer
+right, and a conversation decodes at 8.7 to 11.4 tokens/s while two run (17.1 and 22.4 tokens/s in all) against
+14.5 and 19.1 for one alone. On a split a token of each conversation goes through the two cards one behind the
+other, as in Maya's other builds without `MAYA_GLM_SPLIT_ROWS` (the engine's line: "the pipelined decode: a token
+costs the slower part"), so the two share what the pair gives rather than adding to it; the rows of several
+conversations through a split (`MAYA_GLM_SPLIT_ROWS`) were not measured. Each state is 0.25 to 0.26 GB on a card
+at 32768 tokens.
+
+**The setup's list of contexts** does not change with `--parallel` for GLM-5.3-Flash Maya-XS: 8K, 32K (recommended),
+64K and 128K tokens, as for one conversation. (The list that narrows with the number of conversations is Maya's rule
+for the GLM-5.3 (744B) quants, which count a conversation's cache at 1.96 GB for 32768 tokens: on one 24 GB card up
+to 64K for one conversation, 32K for two, 8K for four.) The port's engine takes each state's room out of the expert
+pool itself, 0.49 GB for the first conversation at 32768 tokens and 0.3 to 0.5 GB for each more, and ran four
+conversations at 32768 tokens; no longer context with several conversations was measured.
+
+**Not with `--parallel`:** an AMD card as the expert helper and mixed GPUs, as in Maya's other builds (the server
+refuses them together).
+
 ## Limits
 
 - Linux only, on the `xe` driver; compiled for the Arc Pro B60.
 - GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only.
-- One conversation at a time: `--parallel` is refused.
+- With several conversations at once (`--parallel`, "Several conversations at once" above): with the processor lane
+  on, an answer the model holds weakly can differ from the one-conversation engine's, as between two starts of one
+  engine (with the lane off, `MAYA_GLM_CPU_LANE=0`, both engines answered six such prompts alike, at about half the
+  decode speed); and a prompt being read stops the other conversations until it is read (10 s for 4045 tokens, 19 s
+  for 11,593 on the x8 card) - `MAYA_GLM_PREFILL_INTERLEAVE` does not shorten that on this port as it is.
 - The targets of the work are not reached on this PC: a prompt at 23 to 137 % of 400 tokens/s on one B60 (with the
   attention on the matrix units, `MAYA_SYCL_ATTN_XMX=1`, and the staging ring of this tree: on the x8 card 59 % of 2K
   tokens and 137 % of 8K, on the x4 card 23 % and 80 %; with the copy lane, maya's BF16 route and the recurrence too: 57 %
