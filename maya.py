@@ -1615,8 +1615,9 @@ def intel_model_dir(a) -> Path | None:
 
 
 def choose_intel_model(a, prev: dict) -> str:
-    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer, as before), then
-    GLM-5.3-Flash Maya-XS (experimental there; the default where it was set up before)."""
+    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer), then GLM-5.3-Flash
+    Maya-XS (experimental there; the default where it was set up before), then Qwen4-35B-A3B (its setup compiles
+    maya-qwen4moe with the SYCL backend)."""
     rows = [(IK2_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time."),
             (INTEL_GLM_SHOWN, "experimental on Intel",
              f"{MODELS[INTEL_GLM_QUANT]['download_gb']:.0f} GB of files. What does not fit in the card's VRAM and "

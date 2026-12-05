@@ -68,9 +68,8 @@ template <int NT> void q4s_draft_pick_t(sycl::queue & q, const q4a_head & a) {
 
 void q4s_embed(sycl::queue & q, const q4a_head & a) {
     q4a_check_embed(a);
-    if (a.seq.step->T <= 0) {
-        return;
-    }
+    // T is not read here: the record is device memory on a GPU (q4a_common.h: the live sizes are read on the device),
+    // and the kernel returns for every work-group past the live inputs - the grid is the record's capacity.
     // Without a table on the device the record carries the rows and nothing is decoded; the F32 instance then only
     // copies (q4k_embed reads the record's flags first), so a type without a decoder is no refusal here.
     int            qk   = 0, bytes = 0;
@@ -89,9 +88,7 @@ void q4s_embed(sycl::queue & q, const q4a_head & a) {
 
 void q4s_mtp_in(sycl::queue & q, const q4a_head & a) {
     q4a_check_mtp_in(a);
-    if (a.seq.step->T <= 0) {
-        return;
-    }
+    // T as q4s_embed: the record is device memory, the kernel's work-groups past T * hc return themselves
     q4s_mtp_in_t<q4s_mtp_in_nt>(q, a);
 }
 

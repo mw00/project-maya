@@ -88,10 +88,9 @@ SOURCES = "sources.json"                  # beside tokenizer/: what it was made 
 # the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
 PLE_FLAG, MTP_FLAG, MMPROJ_FLAG = "--ple", "--mtp", "--mmproj"
 # The compute backends maya-qwen4moe is built with: the CPU reference always, and the GPU backends its build carries
-# (src/qwen4moe/q4_main.cpp: --backend cuda / hip, one of them a build; the SYCL kernels are in the tree but the
-# program has no --backend sycl path yet, so a SYCL build computes on the CPU and sycl is not listed).  A build asks
+# (src/qwen4moe/q4_main.cpp: --backend cuda / hip / sycl, one of them a build).  A build asks
 # the built program itself (engine_backends, its --backends line); ENGINE_BACKENDS stands for a build not made yet.
-ENGINE_BACKENDS = ("cpu", "cuda", "hip")
+ENGINE_BACKENDS = ("cpu", "cuda", "hip", "sycl")
 GPU_BACKENDS = ("cuda", "hip", "sycl")     # what a --backend may name; the engine's own list is ENGINE_BACKENDS
 BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's backend -> the engine's --backend
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
@@ -632,14 +631,12 @@ def engine_backend(backend: str | None, exe=None) -> str:
 
 def cpu_note(backend: str | None, exe=None) -> str:
     """Why a config runs on the CPU, in one clause for the setup's line: the PC's backend is not in the engine's build
-    (an Intel card's SYCL kernels are not in the program yet, or a build from another PC), or the PC has no GPU.
+    (a build from another PC, or one made without that backend), or the PC has no GPU.
     exe: the built program - its own --backends line words the last clause after the build that was read; a build
     from before that line answers nothing (built_backends: None) and the clause is as it was."""
     b = BACKEND_OF.get(str(backend or ""))
     if b is None:
         return "this PC has no GPU the engine computes on"
-    if b == "sycl":
-        return "its SYCL kernels are not in the program yet (there is no --backend sycl path in it)"
     said = built_backends(exe)                     # (the program's own answer: the backends this build carries)
     if said is not None:
         if b in said:                              # (it carries it: this config runs on the CPU as it asks)

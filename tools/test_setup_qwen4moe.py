@@ -426,7 +426,7 @@ class Backends(TempDir):
         self.assertEqual(Q4S.engine_backend("cuda", sycl), "cpu")
         nothing = self.root / "none"
         self.assertEqual(Q4S.engine_backend("cuda", nothing), "cuda")     # (not built yet: ENGINE_BACKENDS)
-        self.assertEqual(Q4S.engine_backend("intel", nothing), "cpu")
+        self.assertEqual(Q4S.engine_backend("intel", nothing), "sycl")    # (its SYCL backend is one of them now)
 
     def test_why_the_cpu(self):
         self.assertIn("SYCL", Q4S.cpu_note("intel"))
@@ -1209,11 +1209,12 @@ class IntelAndMixed(TempDir):
             rows[:] = opts
             return len(opts) - 1
         with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False):
-            self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-            self.assertEqual(len(rows), 2)                            # (no SYCL kernels yet: not offered)
-            with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):
-                self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
+            self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
+            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B computes on Intel now)
             self.assertEqual(rows[-1][0], "Qwen4-35B-A3B")
+            with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
+                self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
+                self.assertEqual(len(rows), 2)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"

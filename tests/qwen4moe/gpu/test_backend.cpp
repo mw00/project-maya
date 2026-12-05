@@ -31,24 +31,45 @@
 //            contract's test_32 without the protocol): the next prompt continues it with the reference's token
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
-// Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
+// Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>; through
+// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>). Usage: run
+// from the repository root.
 
-#include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
-#include "gpu/q4g_attn.cu"
-#include "gpu/q4g_decode.cu"
-#include "gpu/q4g_elem.cu"
-#include "gpu/q4g_gdn.cu"
-#include "gpu/q4g_gemm.cu"
-#include "gpu/q4g_gemvf.cu"
-#include "gpu/q4g_gemv.cu"
-#include "gpu/q4g_hc.cu"
-#include "gpu/q4g_moe.cu"
-#include "gpu/q4g_norm.cu"
-#include "gpu/q4g_ple.cu"
-#include "gpu/q4g_qsa.cu"
-#include "gpu/q4g_selftest.cu"
-#include "gpu/q4g_pfil.cu"
-#include "gpu/q4g_backend.cu"
+#if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
+#    include "sycl/q4s_ctx.cpp"
+#    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_elem.cpp"
+#    include "sycl/q4s_gdn.cpp"
+#    include "sycl/q4s_gemm.cpp"
+#    include "sycl/q4s_gemv.cpp"
+#    include "sycl/q4s_gemvf.cpp"
+#    include "sycl/q4s_hc.cpp"
+#    include "sycl/q4s_head.cpp"
+#    include "sycl/q4s_moe.cpp"
+#    include "sycl/q4s_norm.cpp"
+#    include "sycl/q4s_ple.cpp"
+#    include "sycl/q4s_qsa.cpp"
+#    include "sycl/q4s_selftest.cpp"
+#    include "sycl/q4s_backend.cpp"
+#else
+#    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
+#    include "gpu/q4g_attn.cu"
+#    include "gpu/q4g_decode.cu"
+#    include "gpu/q4g_elem.cu"
+#    include "gpu/q4g_gdn.cu"
+#    include "gpu/q4g_gemm.cu"
+#    include "gpu/q4g_gemvf.cu"
+#    include "gpu/q4g_gemv.cu"
+#    include "gpu/q4g_hc.cu"
+#    include "gpu/q4g_moe.cu"
+#    include "gpu/q4g_norm.cu"
+#    include "gpu/q4g_ple.cu"
+#    include "gpu/q4g_qsa.cu"
+#    include "gpu/q4g_selftest.cu"
+#    include "gpu/q4g_pfil.cu"
+#    include "gpu/q4g_backend.cu"
+#endif
 
 #include "q4_convo.h"
 #include "q4_model.h"

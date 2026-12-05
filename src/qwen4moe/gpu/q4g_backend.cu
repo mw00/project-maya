@@ -5,8 +5,9 @@
 // families of the landed packages go to their launchers (G2 decode, G3 GEMV, G5 norms and elementwise, G6 HC,
 // G7 MoE, G8 attention and QSA, G9 GDN, G10 PLE; the prefill dispatch (4.7) groups a chunk's slots by expert); a family whose
 // package has not landed throws "not built" here, and the schedule (q4_dev_forward.cpp) runs G12's own fallback
-// kernels for it instead (q4_dev_fb, below): small, correct, not fast. The same source builds as CUDA, as HIP and
-// under the CPU emulation (tests/qwen4moe/gpu/test_backend.cpp includes it).
+// kernels for it instead (q4_dev_fb, below; their bodies in gpu/q4k_fb.h, shared with sycl/q4s_backend.cpp): small,
+// correct, not fast. The same source builds as CUDA, as HIP and under the CPU emulation
+// (tests/qwen4moe/gpu/test_backend.cpp includes it); its SYCL twin is sycl/q4s_backend.cpp.
 //
 // mm: a prompt (T > 8, contiguous columns) of a type G4's GEMM takes goes to q4g_gemm (bit for bit the GEMV's column),
 // or, for a weight class the fast mask lets through and from the size on where it wins, to q4g_gemm_f16 / q4g_gemm_mma
@@ -23,6 +24,7 @@
 #include "q4k_decode.h"
 #include "q4k_attn.h"
 #include "q4k_elem.h"
+#include "q4k_fb.h"
 #include "q4k_gdn.h"
 #include "q4k_gemv.h"
 #include "q4k_gemvf.h"
@@ -61,54 +63,10 @@ void q4g_pf_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
 // ================================================================================================================
-// the fallback kernels (q4a_fb, q4_dev_forward.h): grids sized for seq.T_cap, the live T, n0 and slot read from the
-// device record, so a captured graph replays them (6.3)
+// the fallback kernels (q4a_fb, q4_dev_forward.h; the bodies in gpu/q4k_fb.h, shared with sycl/q4s_backend.cpp):
+// grids sized for seq.T_cap, the live T, n0 and slot read from the device record, so a captured graph replays them
 
 namespace {
-
-constexpr int q4fb_nt = 256;  // elementwise and per-row kernels
-
-template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb & a) {
-    const int      i  = it.bx() * it.nt() + it.tid();
-    const int      r  = it.by();
-    const q4_step & s = *a.seq.step;
-    const int64_t  E = a.n, hc = a.hc;
-    if (OP == q4fb_embed) {  // r: input * hc + stream
-        if (i < a.n && r < s.T * hc) {
-            a.y[(int64_t) r * E + i] = a.a[(r / hc) * E + i];
-        }
-    } else if (OP == q4fb_tap) {
-        if (i < a.n && r < s.T) {
-            float acc = a.a[(int64_t) r * hc * E + i];
-            for (int64_t k = 1; k < hc; ++k) {
-                acc = acc + a.a[((int64_t) r * hc + k) * E + i];
-            }
-            a.y[(int64_t) r * E + i] = acc * a.alpha;
-        }
-    } else if (OP == q4fb_mtp_cat) {  // r: input * hc + stream
-        if (i < 2 * a.n && r < s.T * hc) {
-            a.y[(int64_t) r * 2 * E + i] = i < E ? a.a[(r / hc) * E + i] : a.b[(int64_t) r * E + (i - E)];
-        }
-    } else if (OP == q4fb_cell_pos) {  // i: t, y, x; r: input
-        if (i < 3 && r < s.T) {
-            const int32_t * pin = q4a_pin(a.seq) + (int64_t) r * 4;
-            a.yi[((int64_t) s.slot * a.n_ctx + s.n0 + r) * 3 + i] = pin[i];
-        }
-    } else if (OP == q4fb_moe_x) {  // r: slot (s = r / k0 is its input)
-        if (i < a.n && r < s.T * a.k_il) {
-            a.y[(int64_t) r * a.n + i] = a.a[(int64_t) (r / a.k0) * a.n + i];
-        }
-    } else if (OP == q4fb_moe_comb) {  // r: input; the slots in slot order (mul then add, as the reference sums them)
-        if (i < a.n && r < s.T) {
-            float acc = 0.0f;
-            for (int32_t j = 0; j < a.k_il; ++j) {
-                const float v = a.a[(int64_t) (r * a.k0 + j) * a.n + i] * a.wts[(int64_t) r * a.lwt + j];
-                acc           = j == 0 ? v : acc + v;
-            }
-            a.y[(int64_t) r * a.n + i] = acc + a.b[(int64_t) r * a.n + i];
-        }
-    }
-}
 
 template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_elem_entry(const q4a_fb a) {
     q4fb_elementwise<OP>(q4_item(), a);

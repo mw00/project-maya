@@ -393,9 +393,11 @@ if(MAYA_QWEN4MOE)
       VERBATIM)
   endif()
 
-  # Windows SYCL builds: the DPC++ runtime the exe loads (sycl*.dll, the Unified Runtime loader and the Level Zero
-  # adapter) and the compiler runtime it needs (libmmd.dll, svml_dispmd.dll) go beside maya-qwen4moe.exe, so the zip
-  # runs on a PC that has the Arc driver - which brings Level Zero - but not oneAPI installed (GPU_DESIGN 1.4).
+  # Windows SYCL builds: the DPC++ runtime the exe loads (sycl*.dll, the Unified Runtime loader and its proxy loader
+  # - a direct import of sycl*.dll - and the Level Zero adapter) and the compiler runtime it needs (libmmd.dll,
+  # svml_dispmd.dll) go beside maya-qwen4moe.exe, so the zip runs on a PC that has the Arc driver - which brings
+  # Level Zero - but not oneAPI installed (GPU_DESIGN 1.4). The compiler's bin also holds the debug and preview
+  # runtimes of the same version (sycl9d.dll, sycl9-preview*.dll): they need the debug CRT, so they are not copied.
   if(WIN32 AND MAYA_ENABLE_SYCL AND TARGET q4_sycl AND TARGET maya-qwen4moe)
     set(Q4_SYCL_RUNTIME_DIR "" CACHE PATH "Windows SYCL builds: the folder of sycl*.dll (empty: the oneAPI compiler's bin)")
     set(_q4_sycl_dirs ${Q4_SYCL_RUNTIME_DIR})
@@ -411,8 +413,10 @@ if(MAYA_QWEN4MOE)
       file(GLOB _q4_sycl_rt "${_q4_dir}/sycl*.dll")
       if(_q4_sycl_rt)
         file(GLOB _q4_sycl_dlls "${_q4_dir}/sycl*.dll" "${_q4_dir}/ur_loader.dll"
+                                "${_q4_dir}/ur_win_proxy_loader.dll"
                                 "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_opencl.dll"
                                 "${_q4_dir}/libmmd.dll" "${_q4_dir}/svml_dispmd.dll")
+        list(FILTER _q4_sycl_dlls EXCLUDE REGEX "/sycl[0-9]+d\\.dll$|/sycl[0-9]+-preview")
         break()
       endif()
     endforeach()
