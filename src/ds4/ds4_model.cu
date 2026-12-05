@@ -970,7 +970,7 @@ struct Layer {
     struct Half {
         size_t trellis[3], suh[3], svh[3], bytes;
         int k[3], n[3];
-    } hl;
+    } hl, hls[4];
     std::vector<std::array<uint8_t*, 4>> hh;     // expert -> its parts on the nodes
     // the expert cache: one VRAM slot and one set of host parts kept free, so an expert can move in while the one it
     // replaces moves out; heat is how much each expert was used lately (the profile's share to start with)
@@ -3751,15 +3751,19 @@ struct Model::Impl {
             for (int m = 0; m < l.nm; ++m) blob_to_half(l, blob.data(), m, dst + (size_t) m * l.hblob);
             return;
         }
+        const auto& h = l.hls[X];
         for (int r = 0; r < 3; ++r) {
             const size_t tile = (size_t) 16 * l.lay.k2[r];
-            const int k = l.hl.k[r], nt = l.hl.n[r] * NH / 16, nth = l.hl.n[r] / 16;
+            const int k = h.k[r], nt = (r < 2 ? g.ff : g.dim) / 16, nth = h.n[r] / 16;
+            int f0, fn;
+            split128(g.ff, NH, X, f0, fn);
+            const int first = r < 2 ? f0 : X * (g.dim / NH);
             const uint8_t* tr = region + l.piece_src[r][0];
             for (int sl = 0; sl < k / 16; ++sl)
-                std::memcpy(dst + l.hl.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) X * nth) * tile,
+                std::memcpy(dst + h.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) first / 16) * tile,
                             (size_t) nth * tile);
-            std::memcpy(dst + l.hl.suh[r], region + l.piece_src[r][1], (size_t) k * 2);
-            std::memcpy(dst + l.hl.svh[r], region + l.piece_src[r][2] + (size_t) X * l.hl.n[r] * 2, (size_t) l.hl.n[r] * 2);
+            std::memcpy(dst + h.suh[r], region + l.piece_src[r][1], (size_t) k * 2);
+            std::memcpy(dst + h.svh[r], region + l.piece_src[r][2] + (size_t) first * 2, (size_t) h.n[r] * 2);
         }
     }
 
@@ -5097,14 +5101,16 @@ struct Model::Impl {
             for (const os::Core& c : n) cores.back().push_back(c.cpus[0]);
         }
         NH = file_experts ? 1 : (int) std::min<size_t>(2, cores.size());
-        if (NH > 1 && ((g.ff / NH) % 128 != 0 || (g.dim / NH) % 128 != 0)) NH = 1;
+        if (!file_experts) if (const char* v = std::getenv("DS4_COPY_NUMA"))
+            NH = std::max(1, std::min(kMaxNH, std::atoi(v)));
+        if (NH > 1 && (g.ff % 128 != 0 || (g.dim / NH) % 128 != 0)) NH = 1;
         if (!pk.gguf) make_pools();   // (a GGUF's after its experts: copy_experts decides NH)
         for (const Layer& l : L) lane_nm = std::max(lane_nm, l.nm);   // (a group's members: an expert's parts)
         {
             const size_t E = (size_t) g.dim, FF = (size_t) g.ff, GQ = E / 256, DQ = FF / 128, S = kSlots;
             c_xh.resize((size_t) NH * S * 2 * E);
             c_xsb.resize((size_t) NH * S * 2 * (E / 128));
-            c_acc.resize((size_t) NH * S * 2 * GQ * (FF / NH));
+            c_acc.resize((size_t) NH * S * 2 * GQ * ((FF / 128 + NH - 1) / NH * 128));
             c_xhd.resize(S * FF);
             c_xsd.resize(S * (FF / 128));
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
@@ -6212,43 +6218,50 @@ struct Model::Impl {
                      cp(dst + x.hlay.suh[2], p + l.hl.suh[2] + (size_t) f0 * 2, (size_t) fn * 2) &&
                      cp(dst + x.hlay.svh[2], p + l.hl.svh[2], (size_t) D * 2);
             }
-        } else if (l.nm == 1) {   // the full blob: each matrix's columns from the two parts side by side
+        } else if (l.nm == 1) {   // the full blob: each matrix's columns from the NUMA parts side by side
             for (int r = 0; r < 3; ++r) {
                 const size_t tile = (size_t) 16 * l.lay.k2[r];
-                const int k = l.hl.k[r], nh = l.hl.n[r];   // part: k x nh
-                for (int X = 0; X < 2; ++X) {
-                    ok = ok && cp2(dst + l.lay.trellis[r] + (size_t) X * (nh / 16) * tile, (size_t) (2 * nh / 16) * tile,
-                                   parts[(size_t) X] + l.hl.trellis[r], (size_t) (nh / 16) * tile, (size_t) (nh / 16) * tile,
+                const int k = l.hl.k[r], full = r < 2 ? FF : D;
+                for (int X = 0; X < NH; ++X) {
+                    const auto& h = l.hls[X];
+                    int f0, fn;
+                    split128(FF, NH, X, f0, fn);
+                    const int first = r < 2 ? f0 : X * (D / NH), nh = h.n[r];
+                    ok = ok && cp2(dst + l.lay.trellis[r] + (size_t) (first / 16) * tile, (size_t) (full / 16) * tile,
+                                   parts[(size_t) X] + h.trellis[r], (size_t) (nh / 16) * tile, (size_t) (nh / 16) * tile,
                                    (size_t) (k / 16));
-                    ok = ok && cp(dst + l.lay.svh[r] + (size_t) X * nh * 2, parts[(size_t) X] + l.hl.svh[r], (size_t) nh * 2);
+                    ok = ok && cp(dst + l.lay.svh[r] + (size_t) first * 2, parts[(size_t) X] + h.svh[r], (size_t) nh * 2);
                 }
                 ok = ok && cp(dst + l.lay.suh[r], parts[0] + l.hl.suh[r], (size_t) k * 2);
             }
         } else {   // member m (FFN columns [f0, f0 + fn)): gate / up from the parts holding them; down rows [f0, ..) of
-                   // both parts' columns
+                   // all parts' columns
             const Layer& x = member(l, m);
             const int f0 = x.ff0, fn = x.ffn;
             for (int r = 0; r < 2; ++r) {
                 const size_t tile = (size_t) 16 * l.lay.k2[r];
-                const int hn = l.hl.n[r];   // part X: columns [X hn, (X + 1) hn)
-                for (int X = 0; X < 2; ++X) {
-                    const int a = std::max(f0, X * hn), b = std::min(f0 + fn, (X + 1) * hn);
+                for (int X = 0; X < NH; ++X) {
+                    const auto& h = l.hls[X];
+                    int first, hn;
+                    split128(FF, NH, X, first, hn);
+                    const int a = std::max(f0, first), b = std::min(f0 + fn, first + hn);
                     if (a >= b) continue;
                     ok = ok && cp2(dst + x.hlay.trellis[r] + (size_t) ((a - f0) / 16) * tile, (size_t) (fn / 16) * tile,
-                                   parts[(size_t) X] + l.hl.trellis[r] + (size_t) ((a - X * hn) / 16) * tile,
+                                   parts[(size_t) X] + h.trellis[r] + (size_t) ((a - first) / 16) * tile,
                                    (size_t) (hn / 16) * tile, (size_t) ((b - a) / 16) * tile, (size_t) (D / 16)) &&
-                         cp(dst + x.hlay.svh[r] + (size_t) (a - f0) * 2, parts[(size_t) X] + l.hl.svh[r] + (size_t) (a - X * hn) * 2,
+                         cp(dst + x.hlay.svh[r] + (size_t) (a - f0) * 2, parts[(size_t) X] + h.svh[r] + (size_t) (a - first) * 2,
                             (size_t) (b - a) * 2);
                 }
                 ok = ok && cp(dst + x.hlay.suh[r], parts[0] + l.hl.suh[r], (size_t) D * 2);
             }
             const size_t tile = (size_t) 16 * l.lay.k2[2];
-            const int nh = D / 2;
-            for (int X = 0; X < 2; ++X) {
+            const int nh = D / NH;
+            for (int X = 0; X < NH; ++X) {
+                const auto& h = l.hls[X];
                 ok = ok && cp2(dst + x.hlay.trellis[2] + (size_t) X * (nh / 16) * tile, (size_t) (D / 16) * tile,
-                               parts[(size_t) X] + l.hl.trellis[2] + (size_t) (f0 / 16) * (nh / 16) * tile,
+                               parts[(size_t) X] + h.trellis[2] + (size_t) (f0 / 16) * (nh / 16) * tile,
                                (size_t) (nh / 16) * tile, (size_t) (nh / 16) * tile, (size_t) (fn / 16));
-                ok = ok && cp(dst + x.hlay.svh[2] + (size_t) X * nh * 2, parts[(size_t) X] + l.hl.svh[2], (size_t) nh * 2);
+                ok = ok && cp(dst + x.hlay.svh[2] + (size_t) X * nh * 2, parts[(size_t) X] + h.svh[2], (size_t) nh * 2);
             }
             ok = ok && cp(dst + x.hlay.suh[2], parts[0] + l.hl.suh[2] + (size_t) f0 * 2, (size_t) fn * 2);
         }
@@ -7419,15 +7432,19 @@ struct Model::Impl {
             for (int m = 0; m < l.nm; ++m) blob_to_half(l, blob, m, dst + (size_t) m * l.hblob);
             return;
         }
+        const auto& h = l.hls[X];
         for (int r = 0; r < 3; ++r) {
             const size_t tile = (size_t) 16 * l.lay.k2[r];
-            const int k = l.hl.k[r], nt = l.hl.n[r] * NH / 16, nth = l.hl.n[r] / 16;
+            const int k = h.k[r], nt = (r < 2 ? g.ff : g.dim) / 16, nth = h.n[r] / 16;
+            int f0, fn;
+            split128(g.ff, NH, X, f0, fn);
+            const int first = r < 2 ? f0 : X * (g.dim / NH);
             const uint8_t* tr = blob + l.lay.trellis[r];
             for (int sl = 0; sl < k / 16; ++sl)
-                std::memcpy(dst + l.hl.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) X * nth) * tile,
+                std::memcpy(dst + h.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) first / 16) * tile,
                             (size_t) nth * tile);
-            std::memcpy(dst + l.hl.suh[r], blob + l.lay.suh[r], (size_t) k * 2);
-            std::memcpy(dst + l.hl.svh[r], blob + l.lay.svh[r] + (size_t) X * l.hl.n[r] * 2, (size_t) l.hl.n[r] * 2);
+            std::memcpy(dst + h.suh[r], blob + l.lay.suh[r], (size_t) k * 2);
+            std::memcpy(dst + h.svh[r], blob + l.lay.svh[r] + (size_t) first * 2, (size_t) h.n[r] * 2);
         }
     }
     void parts_to_blob(const Layer& l, const std::array<uint8_t*, 4>& parts, uint8_t* blob) const {
@@ -7437,16 +7454,20 @@ struct Model::Impl {
         }
         for (int r = 0; r < 3; ++r) {
             const size_t tile = (size_t) 16 * l.lay.k2[r];
-            const int k = l.hl.k[r], nt = l.hl.n[r] * NH / 16, nth = l.hl.n[r] / 16;
+            const int k = l.hl.k[r], nt = (r < 2 ? g.ff : g.dim) / 16;
             uint8_t* tr = blob + l.lay.trellis[r];
-            for (int X = 0; X < NH; ++X)
+            for (int X = 0; X < NH; ++X) {
+                const auto& h = l.hls[X];
+                const int nth = h.n[r] / 16;
+                int f0, fn;
+                split128(g.ff, NH, X, f0, fn);
+                const int first = r < 2 ? f0 : X * (g.dim / NH);
                 for (int sl = 0; sl < k / 16; ++sl)
-                    std::memcpy(tr + ((size_t) sl * nt + (size_t) X * nth) * tile,
-                                parts[(size_t) X] + l.hl.trellis[r] + (size_t) sl * nth * tile, (size_t) nth * tile);
+                    std::memcpy(tr + ((size_t) sl * nt + (size_t) first / 16) * tile,
+                                parts[(size_t) X] + h.trellis[r] + (size_t) sl * nth * tile, (size_t) nth * tile);
+                std::memcpy(blob + l.lay.svh[r] + (size_t) first * 2, parts[(size_t) X] + h.svh[r], (size_t) h.n[r] * 2);
+            }
             std::memcpy(blob + l.lay.suh[r], parts[0] + l.hl.suh[r], (size_t) k * 2);
-            for (int X = 0; X < NH; ++X)
-                std::memcpy(blob + l.lay.svh[r] + (size_t) X * l.hl.n[r] * 2, parts[(size_t) X] + l.hl.svh[r],
-                            (size_t) l.hl.n[r] * 2);
         }
     }
 
@@ -8462,19 +8483,25 @@ struct Model::Impl {
             }
             const int n_host = l.n_exp - l.n_vram;
             {   // the CPU lane's parts of an expert (in place: the whole expert, its pieces where the file has them)
-                size_t off = 0;
-                for (int r = 0; r < 3; ++r) {
-                    const int k = r < 2 ? g.dim : g.ff, nf = r < 2 ? g.ff : g.dim, n = nf / NH;
-                    l.hl.k[r] = k;
-                    l.hl.n[r] = n;
-                    l.hl.trellis[r] = file_experts ? l.piece_src[r][0] : off;
-                    off += align256((size_t) (k / 16) * (n / 16) * 16 * l.lay.k2[r]);
-                    l.hl.suh[r] = file_experts ? l.piece_src[r][1] : off;
-                    off += align256((size_t) k * 2);
-                    l.hl.svh[r] = file_experts ? l.piece_src[r][2] : off;
-                    off += align256((size_t) n * 2);
+                for (int X = 0; X < NH; ++X) {
+                    auto& h = l.hls[X];
+                    size_t off = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        int f0, fn;
+                        split128(g.ff, NH, X, f0, fn);
+                        const int k = r < 2 ? g.dim : g.ff, n = r < 2 ? fn : g.dim / NH;
+                        h.k[r] = k;
+                        h.n[r] = n;
+                        h.trellis[r] = file_experts ? l.piece_src[r][0] : off;
+                        off += align256((size_t) (k / 16) * (n / 16) * 16 * l.lay.k2[r]);
+                        h.suh[r] = file_experts ? l.piece_src[r][1] : off;
+                        off += align256((size_t) k * 2);
+                        h.svh[r] = file_experts ? l.piece_src[r][2] : off;
+                        off += align256((size_t) n * 2);
+                    }
+                    h.bytes = off;
                 }
-                l.hl.bytes = off;
+                l.hl = l.hls[0];
                 const char* packed = std::getenv("DS4_EXL3_PACKED_HOST");
                 bool eligible = packed && std::atoi(packed) != 0 && !file_experts && NH == 1 &&
                                 l.lay.fmt != gg::kFmtMXFP4 && l.n_cls == 1 && l.nm == 2 &&
@@ -8488,9 +8515,10 @@ struct Model::Impl {
                     const size_t bytes = (size_t) l.nm * l.hblob;
                     const size_t slots = (size_t) n_host + (l.spare_vram >= 0 ? 1 : 0);
                     const uint64_t avail = ram_room();
-                    if (bytes >= off && (avail == ~uint64_t{0} ||
+                    if (bytes >= l.hl.bytes && (avail == ~uint64_t{0} ||
                         (avail > ram_margin() && slots <= (avail - ram_margin()) / bytes))) {
                         l.hl.bytes = bytes;
+                        l.hls[0].bytes = bytes;
                         l.packed_host = true;
                         if (o.verbose)
                             std::fprintf(stderr, "ds4: packed EXL3 TP host layer %d: %d members, %zu bytes/slot\n",
@@ -8515,8 +8543,8 @@ struct Model::Impl {
                     }
             } else if (n_host > 0) {
                 const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
-                const size_t bytes = (size_t) n_parts * l.hl.bytes;
                 for (int X = 0; X < NH; ++X) {
+                    const size_t bytes = (size_t) n_parts * l.hls[X].bytes;
                     void* m = node_map(bytes, X, NH);
                     if (m == nullptr) {
                         err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
@@ -8526,8 +8554,8 @@ struct Model::Impl {
                     host_maps.emplace_back(m, bytes);
                     int hi = 0;
                     for (int e = 0; e < l.n_exp; ++e)
-                        if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hl.bytes;
-                    if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hl.bytes;
+                        if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hls[X].bytes;
+                    if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hls[X].bytes;
                 }
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = l.hh[(size_t) e][0];
@@ -9177,7 +9205,7 @@ struct Model::Impl {
                             }
                         }
                     }
-                    // Both NUMA halves of all three matrices must be copied before releasing any source pages.
+                    // All NUMA parts of all three matrices must be copied before releasing any source pages.
                     // Partial edge pages are retained, so adjacent experts/tensors are never discarded by this hint.
                     // (#434's MAYA_DS4_LOAD_DROP_CACHE, on by default, and DS4_COPY_DROP_CACHE=1 both take this release:
                     // without it the pack's copies and their cache held twice reclaim in this thread)
@@ -10083,8 +10111,9 @@ struct Model::Impl {
     };
     std::vector<LaneCfg> lane_cfgs() const {
         std::vector<std::vector<os::Core>> parts = core_threads;
-        if ((int) parts.size() < NH && !parts.empty()) {   // (DS4_COPY_NUMA=2 on one node, a test: its cores split in NH)
-            std::vector<os::Core> all = parts[0];
+        if ((int) parts.size() < NH && !parts.empty()) {   // (DS4_COPY_NUMA above the host's nodes: split its cores)
+            std::vector<os::Core> all;
+            for (const auto& p : parts) all.insert(all.end(), p.begin(), p.end());
             parts.assign((size_t) NH, {});
             for (size_t i = 0; i < all.size(); ++i) parts[i * (size_t) NH / all.size()].push_back(all[i]);
         }
@@ -12173,6 +12202,9 @@ struct Model::Impl {
         c.E = E;
         c.FF = FF;
         c.NH = NH;
+        c.ff_stride = (FF / 128 + NH - 1) / NH * 128;
+        for (int X = 0; X < NH; ++X)
+            split128(FF, NH, X, c.ff_off[X], c.ff_n[X]);
         c.slots = kSlots;
         c.lim = g.lim;
         c.xh = c_xh.data();
@@ -12182,7 +12214,7 @@ struct Model::Impl {
         c.xsd = c_xsd.data();
         c.accd = c_accd.data();
         c.yd = c_yd.data();
-        if (!c.cnt) c.alloc_counters(2);
+        if (!c.cnt) c.alloc_counters(kMaxNH);
         // DS4_CPU_SPLIT_COLS=1 (MAYA_DS4_CPU_SPLIT_COLS): a call of few entries (a decoded token's one or two experts a
         // layer) has its gate / up and down pieces cut by columns too, so more of the lane's threads share it
         // (ds4_cpu_exl3.hpp, exl3_split_runs: the threads of the smallest node's batch) - every sum the same, bit for
@@ -12198,12 +12230,13 @@ struct Model::Impl {
         }
         auto part = [&](int e, int X, int r) {
             const uint8_t* b = l.hh[(size_t) e][(size_t) X];
+            const auto& h = l.hls[X];
             kc::Exl3Part p;
-            p.trellis = (const uint32_t*) (b + l.hl.trellis[r]);
-            p.suh = (const uint16_t*) (b + l.hl.suh[r]);
-            p.svh = (const uint16_t*) (b + l.hl.svh[r]);
-            p.k = l.hl.k[r];
-            p.n = l.hl.n[r];
+            p.trellis = (const uint32_t*) (b + h.trellis[r]);
+            p.suh = (const uint16_t*) (b + h.suh[r]);
+            p.svh = (const uint16_t*) (b + h.svh[r]);
+            p.k = h.k[r];
+            p.n = h.n[r];
             p.k2 = l.lay.k2[r];
             return p;
         };
@@ -12457,7 +12490,7 @@ struct Model::Impl {
                     for (int X = 0; X < NH; ++X) blob_to_part(l, B.b, X, l.spare_host[(size_t) X]);
             }
             if (check_swaps) {   // DS4_CHECK_SWAPS: both moves against the model file, byte for byte
-                std::vector<uint8_t> reg, blob(l.blob), part(l.hl.bytes);
+                std::vector<uint8_t> reg, blob(l.blob), part;
                 bool ok = true;
                 for (int pass = 0; pass < (file_experts ? 1 : 2); ++pass) {   // (in place: no host copy of `out`)
                     const int e = pass == 0 ? sw.in : sw.out;
@@ -12490,12 +12523,14 @@ struct Model::Impl {
                                  std::memcmp(actual.data() + l.lay.svh[r], blob.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
                     } else {
                         for (int X = 0; X < NH; ++X) {
+                            const auto& h = l.hls[X];
+                            part.resize(h.bytes);
                             repack_part(l, reg.data(), X, part.data());
                             for (int r = 0; r < 3; ++r) {
-                                const size_t tb = (size_t) (l.hl.k[r] / 16) * (l.hl.n[r] / 16) * 16 * l.lay.k2[r];
-                                ok = ok && std::memcmp(part.data() + l.hl.trellis[r], l.spare_host[(size_t) X] + l.hl.trellis[r], tb) == 0 &&
-                                     std::memcmp(part.data() + l.hl.suh[r], l.spare_host[(size_t) X] + l.hl.suh[r], (size_t) l.hl.k[r] * 2) == 0 &&
-                                     std::memcmp(part.data() + l.hl.svh[r], l.spare_host[(size_t) X] + l.hl.svh[r], (size_t) l.hl.n[r] * 2) == 0;
+                                const size_t tb = (size_t) (h.k[r] / 16) * (h.n[r] / 16) * 16 * l.lay.k2[r];
+                                ok = ok && std::memcmp(part.data() + h.trellis[r], l.spare_host[(size_t) X] + h.trellis[r], tb) == 0 &&
+                                     std::memcmp(part.data() + h.suh[r], l.spare_host[(size_t) X] + h.suh[r], (size_t) h.k[r] * 2) == 0 &&
+                                     std::memcmp(part.data() + h.svh[r], l.spare_host[(size_t) X] + h.svh[r], (size_t) h.n[r] * 2) == 0;
                             }
                         }
                     }
@@ -24541,7 +24576,7 @@ struct Model::Impl {
                          (long long) rc_ticks, rc_tick_ms / rc_ticks, (double) rc_fills_started / rc_ticks,
                          (double) rc_fills_done / rc_ticks, (double) rc_lands / rc_ticks);
         if (std::getenv("DS4_CPU_STATS") != nullptr && cpu_calls > 0) {
-            const int thr = pools.empty() ? 1 : (int) (pools[0]->size() + (pools.size() > 1 ? pools[1]->size() : 0));
+            const int thr = cpu_threads();
             for (int i = 0; i < 4; ++i)
                 std::fprintf(stderr, "  phase %d: %.1f jobs a call, %.1f us a job; the jobs' time %.0f%% of %d threads x the "
                                      "phase's wall\n", i, (double) cpu_job_n[i] / cpu_calls,
