@@ -98,7 +98,8 @@ The port reads Maya's settings as the CUDA build does, and a few of its own; eac
 [SETTINGS.md](SETTINGS.md): `MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`,
 `MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16` (the dequantizer to FP16 in its fast shape), `MAYA_SYCL_ATTN_XMX` (the prompt's
 attention on the matrix units, off by default), `MAYA_SYCL_COPY_LANE` (the prompt's expert copies beside the kernels on
-the card's copy engine, off by default),
+the card's copy engine, off by default), `MAYA_SYCL_KDA_CHUNK` (the linear-attention layers' recurrence over a chunk of
+tokens at a time on the prompt path, off by default),
 `MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
@@ -128,7 +129,13 @@ patterns on that tree, in two starts: twelve of fifteen each, as in most
 starts before (one B60 on x8: `count-primes-10-to-30` "11"; two B60s: `remainder-2027-by-7` "1"), and the other
 fourteen answers those of the engine the rows above were measured on.
 
-None of the three is reached. What bounds each, by measurement:
+On the tree of the request of 2026-12-05 (the attention kernel and the copy lane on, the staging ring the port's
+default), by the same method: prompts of 8K tokens on the x8 card at 546 tokens/s, 555 with the recurrence, 558 with
+maya's BF16 route, 561 with both; on the x4 card at 321, and at 327 with both; prompts of 2K tokens at 236 to 237 on
+the x8 card and 92 to 93 on the x4 card; the decodes at 9.9 to 11.8 tokens/s. The prompt's 400 tokens/s is passed for
+8K prompts on the x8 card, not for 2K prompts and not on the x4 card.
+
+None of the three is reached by the port's defaults. What bounds each, by measurement:
 
 - **The prompt on one B60.** The profile of an 8K prompt on the x8 card (`MAYA_GLM_PROF`): 72.5 s of stream time, of which the experts'
   phases take 41 s - 30.5 s in the experts staged from the RAM tier for their product, 5.8 s prestaged, 4.7 s
@@ -214,13 +221,31 @@ None of the three is reached. What bounds each, by measurement:
   against 10.2 / 87 / 297 (decode; 2K; 8K, tokens/s); the three 8K prompts of a row within 0.3 % of each other on
   the x8 card (14704 to 14748 ms) and 0.7 % on the x4 card (25044 to 25242 ms).
 - **Maya's BF16 route for the prompt, measured.** (opt-in: `MAYA_GLM_PREFILL_BF16_TC=1`, maya's own setting; compiled
-  on the port and never run on a card before.) The small products of the projections and the sparse layers' index
+  on the port and first run on a card on 2026-12-05.) The small products of the projections and the sparse layers' index
   products go to the matrix units instead of weights widened to F32 and an FP32 product. With the ring of three the
   second 8K prompt went 16091 to 15747 ms on the x8 card (538 to 550 tokens/s): the gain whole in the 11
   sparse-attention layers (653 to 625 ms each), lost to the pin in the 30 others. The known-answer patterns against
   the same engine with the route off: 12 of 15, none lost, the same three counting patterns wrong; 13 answers alike in
   what they say and two worded differently, both right. Maya's document says the route can change greedy answers: it
-  does, in wording.
+  does, in wording. By the bench beside the ring of 24, the route alone on the x8 card, in two clean rows:
+  11.6 / 237 / 558 and 11.5 / 237 / 562 (decode; 2K; 8K, tokens/s; their 8K prompts at 14276 to 14334 and
+  14300 to 14304 ms) against 11.7 / 236 / 546 with it off. A first row of it alone read 11.6 / 214 / 469: four of its six
+  prompts took 0.5 to 3.2 s longer than the quickest of their row. Over the bench's rows on this card 6 of 24 prompts with
+  the route on stalled so and 0 of 18 without it; a start stalls at times without the route too (the first prompt of some
+  starts).
+- **The linear-attention layers' recurrence, a chunk at a time** (opt-in: `MAYA_SYCL_KDA_CHUNK=1`). The batched prompt
+  path's recurrent split (`kda_rec_split`) runs its recurrence in the port's kernel (`sycl/native/kda_chunk.cpp`): the
+  recurrence a chunk of 8 tokens at a time, three barriers a chunk against the twin's token at a time with three a token;
+  the kernel 4.9 ms on 2048 tokens against the twin's whole call's 16.5, exact to 1.1e-07 against the recurrence in double
+  on the host at 16 lengths on each card (`kda_chunk_parity`). With the ring of three it gave the prompt nothing
+  (16066 against 16002 ms, the same engine): the pin held every such layer at 275 ms. With the ring 25 groups deep, the
+  recurrence off against on: the second 8K prompt 15443 against 14567 ms (561 against 595 tokens/s), a linear-attention
+  layer 251.3 against 240.3 ms. The known-answer patterns against the same engine with the kernel off: 12 of 15, none
+  lost; 13 answers alike, the two generated-code answers worded differently and longer, both right. By the bench beside
+  the ring of 24, on the x8 card 11.7 / 237 / 555 (decode; 2K; 8K, tokens/s; its three 8K prompts at 14421 to 14472 ms)
+  against 11.7 / 236 / 546. With maya's BF16 route too: on the x8 card 11.8 / 227 / 561 (one of its three 8K prompts
+  stalled at 16301 ms, the others at 14070 and 14090), on the x4 card 9.9 / 93 / 327, against 10.1 / 92 / 321 with the
+  ring alone.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes
@@ -401,9 +426,10 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
 - Linux only, on the `xe` driver; compiled for the Arc Pro B60.
 - GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only.
 - One conversation at a time: `--parallel` is refused.
-- The targets of the work are not reached on this PC by the default settings: a prompt at a quarter to a third of 400
-  tokens/s on one B60 (with the attention on the matrix units, `MAYA_SYCL_ATTN_XMX=1`: on the x8 card 38 % of 2K tokens
-  and 91 % of 8K, on the x4 card 19 % and 56 %), a
+- The targets of the work are not reached on this PC: a prompt at 23 to 137 % of 400 tokens/s on one B60 (with the
+  attention on the matrix units, `MAYA_SYCL_ATTN_XMX=1`, and the staging ring of this tree: on the x8 card 59 % of 2K
+  tokens and 137 % of 8K, on the x4 card 23 % and 80 %; with the copy lane, maya's BF16 route and the recurrence too: 57 %
+  and 140 %, 23 % and 82 %), a
   decode at 45 % of 20 tokens/s on one B60 and at a third of 45 on two, three quarters of 45 with an MI50 beside each
   ("Measured against the targets" above).
 - With the prompt read in batches a first token that this model holds weakly can come out otherwise than the

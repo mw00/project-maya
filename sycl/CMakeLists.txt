@@ -344,6 +344,14 @@ if(MAYA_SYCL_ENGINE)
   # the twin that asks the door is in the kernels library: every program linking that library links the kernel's
   target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_attn)
 
+  # --- maya_sycl_kda: the KDA recurrence a chunk of tokens at a time -------------------------------------------------
+  # The port's kernel for the batched path's recurrent split (native/kda_chunk.cpp), behind the twin's kda_rec_split:
+  # with MAYA_SYCL_KDA_CHUNK=1 the twin asks its door first and launches its own kernel only when the door answers
+  # false (the default).
+  add_library(maya_sycl_kda STATIC native/kda_chunk.cpp)
+  target_link_libraries(maya_sycl_kda PUBLIC maya_sycl_includes maya_sycl_build)
+  target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_kda)
+
   maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
   add_library(maya_sycl_spec STATIC ${_spec})
   target_include_directories(maya_sycl_spec PUBLIC ${MAYA_ROOT}/include)
@@ -533,5 +541,13 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(prompt_attn_parity PRIVATE maya_sycl_attn)
     add_test(NAME prompt_attn_parity COMMAND prompt_attn_parity)
     set_tests_properties(prompt_attn_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    # The chunked recurrence's (native/kda_chunk.cpp): the recurrence in double on the host at eight lengths, both
+    # chunk sizes, and that the buffers it writes moved; then its rate on 2048 tokens x 64 heads.  It needs a GPU and
+    # no model.
+    add_executable(kda_chunk_parity tests/kda_chunk_parity.cpp)
+    target_link_libraries(kda_chunk_parity PRIVATE maya_sycl_kda)
+    add_test(NAME kda_chunk_parity COMMAND kda_chunk_parity)
+    set_tests_properties(kda_chunk_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
   endif()
 endif()

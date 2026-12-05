@@ -238,9 +238,27 @@ one start each (decode; prompts of 2K and 8K tokens, tokens/s):
   matrix units. With the ring of three the second 8K prompt went 16091 to 15747 ms (538 to 550 tokens/s), the gain
   whole in the 11 sparse-attention layers (653 to 625 ms each). The known-answer patterns against the same engine
   with the route off: 12 of 15, none lost; 13 answers alike and two worded differently, both right.
+- **The chunked recurrence** (`MAYA_SYCL_KDA_CHUNK=1`, the port's own kernel `sycl/native/kda_chunk.cpp` behind the twin
+  kernel's door; opt-in): the recurrence a chunk of 8 tokens at a time, three barriers a chunk against the twin's token at
+  a time with three a token; the kernel 4.9 ms on 2048 tokens against the twin's whole call's 16.5, exact to 1.1e-07
+  against the recurrence in double on the host at 16 lengths on each card. With the ring of three it gave the prompt
+  nothing (16066 against 16002 ms): the pin held every such layer at 275 ms. With the ring 25 groups deep, the recurrence
+  off against on: the second 8K prompt 15443 against 14567 ms (561 against 595 tokens/s), a linear-attention layer
+  251.3 against 240.3 ms. The known-answer patterns against the same engine with the kernel off: 12 of 15, none lost; 13
+  answers alike, the two generated-code answers worded differently and longer, both right.
 - **By the bench's method** (`maya.py --bench`, three 8K prompts a card): the ring alone beside the attention kernel
   and the copy lane: on the x8 card 11.7 / 236 / 546 against 11.5 / 204 / 513 (decode; 2K; 8K, tokens/s), its three
   8K prompts at 14704 to 14748 ms; on the x4 card 10.1 / 92 / 321 against 10.2 / 87 / 297, at 25044 to 25242 ms.
+- **Each opt-in setting alone on the x8 card, beside the ring** (a clean row each): the recurrence 11.7 / 237 / 555 (its
+  three 8K prompts at 14421 to 14472 ms), maya's BF16 route 11.6 / 237 / 558 and 11.5 / 237 / 562 in two rows (14276 to
+  14334 and 14300 to 14304 ms). Both together: on the x8 card 11.8 / 227 / 561 (two of its three 8K prompts at 14070 and
+  14090 ms, the third at 16301), on the x4 card 9.9 / 93 / 327 (24670 to 24810 ms), against 10.1 / 92 / 321 with the ring
+  alone. Neither costs a 2K prompt.
+- **The stalls.** A first row of the BF16 route alone read 11.6 / 214 / 469: its 2K prompts 8385, 8949 and 11595 ms, its
+  8K prompts 14314, 15866 and 17490, four of the six over their row's quickest. By one rule over the bench's rows on this
+  card - a prompt more than 2 % over the quickest of its row at that length - 6 of 24 prompts with the route on stalled so
+  (by 0.5 to 3.2 s) and 0 of 18 without it; the ring alone read 11.7 / 236 / 546 twice. A start stalls at times without
+  the route too (the first prompt of some starts).
 
 ## How it was measured
 

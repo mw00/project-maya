@@ -49,6 +49,9 @@ the people who run the engine on this port: what runs, how it is built and start
   - `sycl_compiled_out.hpp` - `compiled_out<Kernel>()`: the constant false a twin answers where its CUDA source
     dispatches to kernels that cannot be compiled for an Intel GPU (exl3's multi-token prompt kernels; see "What the
     port assumes about the device").
+  - `sycl_kda_chunk.hpp` - the chunked recurrence of the linear-attention layers (`native/kda_chunk.cpp`):
+    `kda_rec_chunked()`, the door the twin's `kda_rec_split` asks (`MAYA_SYCL_KDA_CHUNK=1`), and
+    `kda_rec_chunked_forced()`, the same naming the chunk size (8 or 16) for the test.
 - `third_party/ggml/ggml-common.h` is never written here. The twins that read ggml's IQ tables name the header's
   own SYCL declaration mode (pass 17 of `tools/fixups.py`), and the CPU reference kernels read its plain one, as in
   maya's build.
@@ -655,6 +658,21 @@ the tables are plain `const` arrays that device code can index.
   to 23.0 s with it off (526 tokens/s against 413 and 372 to 387), by the bench's method 513 against 365 on PCIe x8 and
   297 against 224 on PCIe x4; a warm MoE layer 288 ms against 402 ([Intel
   Arc](../docs/INTEL_ARC.md), "Measured against the targets").
+- The prompt path's staging ring (2026-12-05, the port's default): the rule `RING_DEPTH` of
+  `fixups.d/src/core/glm_prefill.dp.py` makes the ring 24 groups of four staged experts where maya's is three: a
+  layer's staged experts (43 to 99) all in flight at its plan, their copies in the prestaged experts' kernels'
+  window. With three groups the copy lane ran out of slots ten milliseconds after every plan, and a
+  linear-attention layer ended 275 ms after its start whatever its attention cost. The largest depth that keeps
+  maya's landing ring whole (96 slots at its ceiling); the buffer is borrowed from the expert pool while a prompt
+  runs. By the bench's method an 8K prompt on one B60: 546 tokens/s on PCIe x8 (513 with three groups) and 321 on
+  PCIe x4 (297).
+- The linear-attention layers' recurrence, a chunk at a time (2026-12-05): `native/kda_chunk.cpp`, behind the
+  twin's `kda_rec_split` kernel's door (`MAYA_SYCL_KDA_CHUNK=1`, off by default): a chunk of 8 tokens at a time
+  with three barriers a chunk, where the twin's runs a token at a time with three a token; a work-group is one
+  head (512 work-items, 32 sub-groups), a work-item 32 state values. `kda_chunk_parity` holds it to the recurrence
+  in double on the host at 16 lengths (the largest error 1.1e-07). On one B60, 2048 tokens x 64 heads: the kernel
+  4.9 ms against the twin's whole call's 16.5; by the bench's method an 8K prompt on PCIe x8 555 tokens/s against
+  546 with it off ([Intel Arc](../docs/INTEL_ARC.md), "Measured against the targets").
 - The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
   and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and

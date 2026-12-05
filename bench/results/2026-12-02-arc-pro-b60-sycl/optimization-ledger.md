@@ -651,3 +651,44 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
   of 24: the ring alone beside the attention kernel and the copy lane, against the ring of three - on the x8 card
   11.7 / 236 / 546 against 11.5 / 204 / 513 (decode; 2K; 8K, tokens/s; the three 8K prompts of a row at 14704 to
   14748 ms), on the x4 card 10.1 / 92 / 321 against 10.2 / 87 / 297 (25044 to 25242 ms).
+- The chunked recurrence, kept as opt-in (`MAYA_SYCL_KDA_CHUNK=1`, `sycl/native/kda_chunk.cpp` behind the twin
+  kernel's door): the recurrence a chunk of 8 tokens at a time, three barriers a chunk against the twin's token at a
+  time with three a token; the kernel 4.9 ms on 2048 tokens against the twin's whole call's 16.5; held to the
+  recurrence in double on the host at 16 lengths on each card (`kda_chunk_parity`, the largest error 1.1e-07). In
+  the engine the phase `kda_rec` 1361 against 1005 ms a prompt. With the ring of three it gave the prompt nothing
+  (16066 against 16002 ms, the same engine): the pin held every such layer at 275 ms. With the ring 25 groups deep,
+  the recurrence off against on, two 8K prompts, the second: 15443 against 14567 ms (561 against 595 tokens/s), a
+  linear-attention layer 251.3 against 240.3. The known-answer patterns with the kernel on against the same engine
+  with it off: 12 of 15, none lost; 13 answers word for word the same, the two generated-code answers worded
+  differently and longer, both right. With the ring of 24 and maya's BF16 route on too, this tree's gate: the second
+  8K prompt 16679 ms in a bad start (the first 20.7 s; a 1.3 s wait for the disk tier in the second's first MoE
+  layer), every other layer as with the ring of 25, a linear-attention layer 241.1 ms.
+- What the tree reads by the bench's method (decode; 2K; 8K, tokens/s; `maya.py --bench`, three 8K prompts a card),
+  beside the attention kernel and the copy lane:
+
+  | | x8 card | x4 card |
+  |---|---|---|
+  | the ring of three (the request before this item) | 11.5 / 204 / 513 | 10.2 / 87 / 297 |
+  | and the ring of 24, the port's default | 11.7 / 236 / 546 | 10.1 / 92 / 321 |
+  | and the recurrence alone (`MAYA_SYCL_KDA_CHUNK=1`) | 11.7 / 237 / 555 | - |
+  | and maya's BF16 route alone (`MAYA_GLM_PREFILL_BF16_TC=1`) | 11.6 / 237 / 558 | - |
+  | and both | 11.8 / 227 / 561 | 9.9 / 93 / 327 |
+
+  The recurrence gives 1.6 % on an 8K prompt and maya's BF16 route 2.2 %, neither at a 2K prompt's cost (236 to
+  237); on the x4 card both give 1.9 % (321 against 327). The two settings alone were measured on the x8 card, each
+  in a clean row; the route's second clean row read 11.5 / 237 / 562, and its first is the stalled row below.
+- The stalls, by one rule - a prompt more than 2 % over the quickest of its row at that length - over the bench's
+  rows on the x8 card: 6 of 24 prompts with the BF16 route on took 0.5 to 3.2 s longer than the quickest of their
+  row, and 0 of 18 without it. The stalled rows: the first of the route alone (11.6 / 214 / 469: its 2K prompts
+  8385, 8949 and 11595 ms, its 8K prompts 14314, 15866 and 17490) and the row with both on (16301 and 8905 ms in one
+  prompt of each length). The route's call has nothing in it that waits (the weights are narrowed to FP16 into the
+  state's scratch and one library product follows); what stalls is not found. Starts without the route stall at
+  times too (the first prompt of some starts).
+- What remains on this prompt, named and not done. (1) The x4 card: 327 against the 390 of four times its 97 tokens/s.
+  Its link, PCIe 3.0 at four lanes (3.8 GB/s), carries about 54 GB for an 8K prompt, 35.7 GB of it the prestaging;
+  where its linear-attention layers wait with the ring of 24 is not traced yet. A prestage buffer in two halves, the
+  layer after's copied while the layer's experts compute, is the step this points to; it wants about a gigabyte of
+  VRAM more while a prompt runs. (2) The first prompt of some starts: 20.7 s against 14.7 s in this tree's gate, 6.6 s
+  of it before the first layer, and a 1.3 s wait for the disk tier in the second prompt's first MoE layer; not
+  explained. (3) The host's wait at `dpct::sync_barrier` in the stream hand-over. (4) The prestage count measured
+  again with the deep ring: with the ring of three it was not the lever.

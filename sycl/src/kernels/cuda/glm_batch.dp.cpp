@@ -40,6 +40,7 @@
 #include <dpct/dpct.hpp>
 #include "maya/sycl_queue.hpp"
 #include "maya/sycl_attn.hpp"
+#include "maya/sycl_kda_chunk.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "dsa_topk.dp.hpp"
 #include "glm_lat8.dp.hpp"
@@ -3958,7 +3959,9 @@ void kda_rec_split(float *q, float *k, float *v, float *g1_raw,
                                 n_head);
             });
     }
-    if (kv_split == 8)
+    if (maya::gpuport::kda_rec_chunked(q, k, v, g1_raw, beta_raw, state, n_head, T, s)) {
+        // the port's kernel wrote the raw outputs over the values and the state
+    } else if (kv_split == 8)
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

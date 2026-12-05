@@ -1469,6 +1469,74 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(fixed.count("cgh.parallel_for<dpct_kernel_name<class idx_score_kernel_, "
                                      "std::integral_constant<bool, KF16>>>("), 1)
 
+    # kda_rec_split as the tool writes it: the fragment the rule for its door reads.  Both tests of this file's two
+    # doors carry both functions: a rule that finds neither its text nor what it writes is stale, by design.
+    KDA_REC_SPLIT = ("void kda_rec_split(float *q, float *k, float *v, float *g1_raw,\n"
+            "                   const float *dt_bias, const float *ssm_a, float lower_bound,\n"
+            "                   const float *beta_raw, float *state, const float *g2_raw,\n"
+            "                   const float *norm_w, float eps, int n_head, int T,\n"
+            "                   void *out16, dpct::queue_ptr s, int kv_split) {\n"
+            "    if (T <= 0) return;\n"
+            "    {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "\n"
+            "        s->parallel_for<dpct_kernel_name<class kda_prep_kernel_95daa3>>(\n"
+            "            sycl::nd_range<3>(sycl::range(1, (unsigned)n_head, (unsigned)T) *\n"
+            "                                  sycl::range(1, 1, 128),\n"
+            "                              sycl::range(1, 1, 128)),\n"
+            "            exp_props,\n"
+            "            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {\n"
+            "                kda_prep_kernel(q, k, g1_raw, dt_bias, ssm_a, lower_bound,\n"
+            "                                n_head);\n"
+            "            });\n"
+            "    }\n"
+            "    if (kv_split == 8)\n"
+            "    {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "\n"
+            "        s->parallel_for<dpct_kernel_name<class kda_rec_split_kernel_564753,\n"
+            "                                         dpct_kernel_scalar<16>>>(\n"
+            "            sycl::nd_range<3>(sycl::range(1, 8, (unsigned)n_head) *\n"
+            "                                  sycl::range(1, 1, 256),\n"
+            "                              sycl::range(1, 1, 256)),\n"
+            "            exp_props, [=](sycl::nd_item<3> item_ct1) {\n"
+            "                kda_rec_split_kernel<16>(q, k, v, g1_raw, beta_raw, state,\n"
+            "                                         n_head, T);\n"
+            "            });\n"
+            "    } else {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "\n"
+            "        s->parallel_for<dpct_kernel_name<class kda_rec_split_kernel_dd5afd,\n"
+            "                                         dpct_kernel_scalar<32>>>(\n"
+            "            sycl::nd_range<3>(sycl::range(1, 4, (unsigned)n_head) *\n"
+            "                                  sycl::range(1, 1, 256),\n"
+            "                              sycl::range(1, 1, 256)),\n"
+            "            exp_props, [=](sycl::nd_item<3> item_ct1) {\n"
+            "                kda_rec_split_kernel<32>(q, k, v, g1_raw, beta_raw, state,\n"
+            "                                         n_head, T);\n"
+            "            });\n"
+            "    }\n"
+            "    {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "        dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});\n"
+            "\n"
+            "        s->parallel_for<dpct_kernel_name<class kda_out_kernel_7e346c>>(\n"
+            "            sycl::nd_range<3>(sycl::range(1, (unsigned)n_head, (unsigned)T) *\n"
+            "                                  sycl::range(1, 1, 128),\n"
+            "                              sycl::range(1, 1, 128)),\n"
+            "            exp_props,\n"
+            "            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {\n"
+            "                kda_out_kernel(v, g2_raw, norm_w, eps, n_head,\n"
+            "                               (sycl::half *)out16);\n"
+            "            });\n"
+            "    }\n"
+            "    check(\"kda_rec_split\");\n"
+            "}\n")
+
     def test_the_batched_attention_asks_the_port_kernel_before_its_own(self):
         """glm_batch.dp.cpp: mla_attn asks maya::gpuport::prompt_attn_xmx before it launches its plain F32 kernel."""
         first, again, fixed = self.with_fragment(
@@ -1493,7 +1561,7 @@ class EngineHostCode(unittest.TestCase):
             "        });\n"
             "    }\n"
             "    check(\"mla_attn\");\n"
-            "}\n", "src/kernels/cuda/glm_batch.dp.cpp")
+            "}\n" + self.KDA_REC_SPLIT, "src/kernels/cuda/glm_batch.dp.cpp")
         self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
         door = ("    if (maya::gpuport::prompt_attn_xmx(q_abs, lat, cells, n_sel, n_sel_max, T, n_head, scale, ctx, "
                 "lat_q8, s)) {\n"
@@ -1503,6 +1571,25 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(fixed.count(door), 1)
         self.assertLess(fixed.index(door), fixed.index("cgh.parallel_for<dpct_kernel_name<class mla_attn_kernel_"))
         self.assertIn("#include \"maya/sycl_attn.hpp\"\n", fixed)
+
+    def test_the_recurrent_split_asks_the_port_kernel_before_its_own(self):
+        """glm_batch.dp.cpp: kda_rec_split asks maya::gpuport::kda_rec_chunked after its preparation kernel and before its own."""
+        first, again, fixed = self.with_fragment(
+            # the head of mla_attn: the rule for its door is to find its text here too
+            "void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells, const int *n_sel, int n_sel_max,\n"
+            "              int n_head, int kv_lora, float scale, int T, float *ctx, dpct::queue_ptr s, bool lat_q8) {\n"
+            "#endif\n    {\n        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n    }\n}\n" +
+            self.KDA_REC_SPLIT, "src/kernels/cuda/glm_batch.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        door = ("    if (maya::gpuport::kda_rec_chunked(q, k, v, g1_raw, beta_raw, state, n_head, T, s)) {\n"
+                "        // the port's kernel wrote the raw outputs over the values and the state\n"
+                "    } else if (kv_split == 8)\n    {\n")
+        self.assertEqual(fixed.count(door), 1)
+        self.assertLess(fixed.index("kda_prep_kernel(q, k, g1_raw"), fixed.index(door))
+        self.assertLess(fixed.index(door), fixed.index("kda_rec_split_kernel<16>(q, k, v, g1_raw"))
+        self.assertLess(fixed.index("kda_rec_split_kernel<32>(q, k, v, g1_raw"), fixed.index("kda_out_kernel(v, g2_raw"))
+        self.assertIn("#include \"maya/sycl_kda_chunk.hpp\"\n", fixed)
 
     def test_a_header_the_tool_cut_out_of_its_guards(self):
         """glmd_rope.dp.hpp: the tool's host and device copies of two functions, their guards left in tatters."""
