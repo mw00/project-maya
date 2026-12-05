@@ -78,6 +78,11 @@ class ChatTemplate:
         # Qwen4 (qwen4moe, tools/qwen4/chat_template.jinja): told apart first - the Qwen3.x heuristics below would claim
         # it, and their <think>\n rules do not hold for it.  Its prompt is its template's own (serve/qwen4moe_chat.py)
         self.qwen4 = qwen4moe_chat.is_qwen4_template(self.source)
+        # the variant build's compatibility template (the pack's tokenizer/chat_template.jinja) passes that test too,
+        # but its levels are the model card's four - off / low / high / xhigh - not qwen4moe's; keep it off that path
+        self.qwen4_variant = self.qwen4 and self.source.startswith(
+            "{#- Qwen4 Jinja chat template for compatibility only.")
+        self.qwen4 = self.qwen4 and not self.qwen4_variant
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn
@@ -141,9 +146,12 @@ class ChatTemplate:
 
     def thinking_levels(self) -> list | None:
         """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
-        "thinking_levels".  Qwen4: none, low, high and max.  None for every other model."""
+        "thinking_levels".  Qwen4: none, low, high and max; the variant: off, low, high and xhigh.  None for every
+        other model."""
         if self.qwen4:
             return list(qwen4moe_chat.LEVELS)
+        if self.qwen4_variant:
+            return ["off", "low", "high", "xhigh"]
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -168,6 +176,17 @@ class ChatTemplate:
             return self.template.render(messages=messages, tools=qwen4moe_chat.template_tools(tools),
                                         add_generation_prompt=add_generation_prompt,
                                         **qwen4moe_chat.template_kwargs(kwargs))
+        if self.qwen4_variant and kwargs.get("reasoning_effort") is not None:
+            # the template's own four levels; OpenAI's medium / max / none land on the nearest it knows.
+            # "off" also means thinking is off - the template refuses enable_thinking=true with effort off
+            # (the generic default below hands every template enable_thinking=True).
+            lvl = {"none": "off", "max": "xhigh", "medium": "high"}.get(
+                str(kwargs["reasoning_effort"]), str(kwargs["reasoning_effort"]))
+            if lvl == "off":
+                kwargs = dict(kwargs, enable_thinking=False)
+                kwargs.pop("reasoning_effort", None)
+            else:
+                kwargs = dict(kwargs, reasoning_effort=lvl)
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
@@ -255,7 +274,8 @@ class ChatTemplate:
         elif self.glm_dsa and self.dialect.kind == "glm":
             off = kwargs.pop("enable_thinking", True) is False
             kwargs.update(self.dialect.template_kwargs(kwargs.pop("reasoning_effort", None), off))
-        elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek:
+        elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek and not self.qwen4 \
+                and not self.qwen4_variant:
             kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
         if add_generation_prompt and not self.glm_effort:
             # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
