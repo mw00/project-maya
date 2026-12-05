@@ -44,13 +44,31 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) maya::kernels::NG_HIST * maya::kernels::NG_HC_DIM * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
+namespace {
+/// The QSA ordinals of the layers [lb, le): a stage's session holds only these (le < 0: the last layer).
+void qsa_range(const ModelGeometry& g, int64_t lb, int64_t le, int64_t& lo, int64_t& hi) {
+    if (le < 0 || le > g.n_layers) le = g.n_layers;
+    if (lb < 0) lb = 0;
+    lo = hi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        if (l < lb) ++lo;
+        if (l < le) ++hi;
+    }
+}
+}  // namespace
+
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t lb, int64_t le) {
     uint64_t n = 0;
+    int64_t qlo = 0, qhi = 0;
+    qsa_range(g, lb, le, qlo, qhi);
+    const int64_t nq = qhi - qlo;
     n += gdn_buffers_bytes(g);
+    // the GDN state stays whole-model: its slices are addressed by each layer's GLOBAL ordinal
     n += (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
-    if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
+    if (nq > 0)
+        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (nq - 1) * qsa_state_bytes(g, max_cells, false);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -58,7 +76,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s, int64_t lb,
+                      int64_t le) {
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -77,16 +96,21 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
     // same way, which is a coupling with nothing to gain.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (g.n_qsa_layers() - 1) * rest : 0);
+    int64_t qlo = 0, qhi = 0;
+    qsa_range(g, lb, le, qlo, qhi);
+    const int64_t nq = qhi - qlo;
+    s.qsa_lo = qlo;
+    s.qsa_hi = qhi;
+    s.qsa_state_arena = take(nq > 0 ? first + (uint64_t) (nq - 1) * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()];
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
-        if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
-                           i == 0 ? nullptr : &s.qsa_states[0]) == 0)
+    for (int64_t i = qlo; i < qhi; ++i)
+        if (qsa_state_init(g, max_cells, qp + (i == qlo ? 0 : first + (uint64_t) (i - 1 - qlo) * rest), s.qsa_states[i],
+                           i == qlo ? nullptr : &s.qsa_states[qlo]) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -115,7 +139,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_zero(s.qsa_states[i], g, stream);
+    for (int64_t i = s.qsa_lo; i < s.qsa_hi; ++i) qsa_state_zero(s.qsa_states[i], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
@@ -146,7 +170,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     sh.head_dim = g.head_dim;
     sh.idx_n_head = g.idx_q_heads;
     sh.idx_dim = g.idx_key_dim;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+    for (int64_t i = s.qsa_lo; i < s.qsa_hi; ++i) {
         QsaState& q = s.qsa_states[i];
         qsa_step_fill(q.host_step, pos, sh);
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
@@ -175,7 +199,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     for (int64_t l = 0; l < g.n_layers; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
+        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_lo];
 
         // **TWO GRAPHS PER LAYER, SPLIT AT THE ROUTER.**  `pre` ends with the doorbell rung; the host then runs
         // the CPU pool on what it published; `post` combines those experts with THIS layer's weights.  Capturing
@@ -819,7 +843,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
+        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_lo];
         err.clear();
         ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
                              s.ple.ready() ? &s.ple : nullptr);

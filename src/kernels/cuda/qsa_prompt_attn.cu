@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/maya/kernels/qsa_prompt_attn.hpp.
 #include "maya/kernels/qsa_prompt_attn.hpp"
+#include "maya/core/qwen_variant.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/kv_q4.hpp"
 
@@ -15,7 +16,7 @@ namespace maya::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+constexpr int G = qwen_geom::qsa_gqa;   // query heads per KV head
 #ifndef D1_CH
 #define D1_CH 32
 #endif

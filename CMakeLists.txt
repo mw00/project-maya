@@ -32,6 +32,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The qwen4exp engine is compiled for ONE model geometry (include/maya/core/qwen_variant.hpp).  The default is
+# Qwen3.8-Flash-Next; this option builds the same sources for Qwen4-35B-A3B (40 layers, hidden 2048, 256
+# experts / 8 used, 16 heads, a 128-wide PLE table).  Use a SEPARATE build directory: the compile definitions
+# change every library this build produces, so one build/ cannot hold both.
+option(MAYA_QWEN_VARIANT_35B "compile the qwen4exp engine for Qwen4-35B-A3B instead of Qwen3.8-Flash-Next" OFF)
+if(MAYA_QWEN_VARIANT_35B)
+  add_compile_definitions(MAYA_QWEN_VARIANT_35B=1)
+endif()
+
 # x86 gets the AVX-512/AVX2 expert kernels; other architectures (aarch64: DGX Spark / Grace) take the
 # portable fallbacks and ggml-cpu's own NEON dot products for the native packs.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86")

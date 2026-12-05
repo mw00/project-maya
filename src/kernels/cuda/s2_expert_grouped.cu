@@ -15,6 +15,7 @@
 // the same reason.  `bench/micro/moe_hit_parity.cu` is the check.
 #include "maya/kernels/s2_expert_grouped.hpp"
 
+#include "maya/core/qwen_variant.hpp"
 #include "maya/kernels/quantize_act.hpp"
 
 #include <cuda_fp16.h>
@@ -28,11 +29,11 @@
 namespace maya::kernels {
 namespace {
 
-// THE BLOB'S OWN GEOMETRY, from `include/maya/kernels/cpu/expert.hpp`.  Restated as literals because that
-// header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
-// are what the CPU kernel's indexing computes, and `moe_hit_parity` compares the two end to end.
-constexpr int H = 2560;
-constexpr int FF = 640;
+// THE BLOB'S OWN GEOMETRY, from `include/maya/core/qwen_variant.hpp` - the ONE place the compiled-in model
+// geometry lives (the CPU path's `cpu/expert.hpp` takes the same values).  `moe_hit_parity` compares the two
+// paths end to end.
+constexpr int H = qwen_geom::expert_h;
+constexpr int FF = qwen_geom::expert_ff;
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
 constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)
 constexpr int ROW_D = FF / 4;                // 160 B per down row

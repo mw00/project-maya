@@ -244,8 +244,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             continue;
         }
         if (r.code_bits != 0 && r.dst_bytes == 0) {
-            // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
-            err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
+            // plan v0.3 P6: a native pack's row that carries a shape only - a GGUF form must serve it, from the
+            // native-dense file (tools/qwen4_native_dense.py; --model-gguf copies the rows of a pack built from
+            // an already-quantized model) or from the --native input itself
+            err = r.name + ": this pack holds the tensor only in its GGUF form; it must be in the "
+                  "--native-dense-gguf file (run tools/qwen4_native_dense.py --model-gguf on this pack) or in "
+                  "--native SHARD1";
             cudaFreeHost(stage_in); cudaFreeHost(stage_out);
             return false;
         }

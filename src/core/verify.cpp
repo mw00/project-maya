@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/maya/core/verify.hpp.
 #include "maya/core/verify.hpp"
+#include "maya/core/qwen_variant.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -156,7 +157,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!maya::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+    if (!maya::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != (int64_t) qwen_geom::n_expert_used ||
+        g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -173,7 +175,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     const maya::kernels::QsaShapes s = shapes_of(g);
     cap_ = maya::kernels::qsa_selection_width(maya::kernels::kTopkMaxCells, s);
-    max_blocks_ = ss.qsa_states[0].max_cells / s.idx_block + 2;
+    max_blocks_ = ss.max_cells / s.idx_block + 2;   // (a layer split's stage: its session, not state 0)
     attn_scratch_floats_ = (int64_t) maya::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -976,7 +978,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    if (pos0 + T > ss.qsa_states[0].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (pos0 + T > ss.max_cells) { err = "verify: the window runs past the context"; return false; }
     // (v1.1.32) Windows' HIP runtime submits queued GPU work only at a host wait (#133's lesson): a window that does
     // not continue the last committed one - the first after a prompt was read, a conversation taken back - waits for
     // the device first, so it reads what the prompt path and the expert-cache refills wrote.  MAYA_QWEN_SYNC: 0 off,
