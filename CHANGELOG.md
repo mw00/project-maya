@@ -4,6 +4,37 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.0 - 2026-12-05
+
+Qwen4-35B-A3B arrives on Maya with an engine of its own, maya-qwen4moe. It runs on NVIDIA cards from the V100 on,
+AMD Radeon (Linux) and on the CPU, on Linux and Windows, and every unsloth GGUF quant of it is in the picker. Nothing changes for
+the other models.
+
+### Qwen4-35B-A3B (new)
+- **In the picker with all 23 of unsloth's GGUF quants**, from UD-IQ1_S (21.3 GB) to BF16. The setup suggests the
+  largest one that fits this PC's GPUs with room for a 256K context. `./maya.sh --setup --model qwen4` (Windows:
+  `START-MAYA.bat --model qwen4`); a quant by name with `--model qwen4-ud-q4_k_xl`.
+- **The drafter, the n-gram table and the vision projector come from Maya's own repo**
+  ([peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF)).
+- **On NVIDIA and AMD GPUs this is a preview**: answers there can differ slightly from the CPU's.
+- **Runs where the memory is**: the experts that don't fit in VRAM stay in RAM and are read in place, and when RAM is
+  short too, they are read from the SSD. A PC without a supported GPU computes on the CPU.
+- **8-bit KV cache on the GPU** by default, so long contexts fit in less VRAM.
+- **The n-gram table stays on the SSD**: the engine reads only the rows each token needs and never loads the table
+  into RAM or VRAM.
+- **Drafting with the model's own MTP block and n-gram lookup**: `--drafting mtp`, `lookup` or `both`. Same answers
+  with drafting on and off.
+- **Pictures in chat** (the vision part computes on the CPU for now), **tool calls**, thinking on or off, and saved
+  conversations that resume where they stopped.
+
+### The Qwen4 engine's licence
+- The Qwen4 engine's folders (`src/qwen4moe`, `tests/qwen4moe`, `tools/qwen4`, `docs/qwen4moe`) carry the
+  **Project Maya Attribution License 1.0**. It is MIT plus one condition: anyone who ships this engine credits
+  Project Maya prominently (in their README's first section, their app's About or `--version`, and their release
+  notes), not only in a licence file. The rest of Maya stays under MIT, unchanged.
+- `maya-qwen4moe --version` prints the notice, `--licence` prints the licence in full.
+- Engine pull requests now carry a contributor checkbox (CONTRIBUTING.md).
+
 ## v1.1.94 - 2026-12-04
 
 Hy4-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, with drafting. Inkling 2 Mini on Intel
