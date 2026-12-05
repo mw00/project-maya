@@ -2198,6 +2198,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
+        // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
+        // a piece each, which makes every one's first token wait them all - the oldest READ_SLOTS read instead, one
+        // at a time, and each one of them is through before the next begins (a piece a turn still, beside the answers)
+        std::deque<Act*> read_bench;
         // serve's maya_names.env_in keeps the MAYA_ alias of a config's MAYA_ setting. Accept that alias here too;
         // reading MAYA_ alone silently restored piece reads for a config that asked for arrival order.
         const auto read_env = [](const char* name) {
@@ -2222,6 +2226,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
+        // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
+        // over many long prompts is every one's first token behind them all: 8 x 128K read a piece each finish
+        // together at the whole read's end, none earlier (the fair split of one serve step's budget, the thing
+        // Strata's burst prefill scheduling names).  <n> at most that many of them - the oldest, their conversations
+        // held - share the turn; the rest wait whole in the order they came until one of them is read to its end,
+        // stopped or ended.  With 1 the oldest reads alone (no other prompt in the turn, no answer running: the rest
+        // of its prompt in one run, the pipeline full throughout, as a lone request's read); a prompt that fits one
+        // piece is never made to wait - it goes ahead of the longer reads as before.  0, the default: every reading
+        // prompt a piece a cycle, as before.  MAYA_DS4_READ_PROF=1 prints a line a piece (the read's request, how
+        // much of it is read, the piece's ms, the turn's shape).
+        int read_slots = 0;
+        if (const char* v = read_env("MAYA_DS4_READ_SLOTS")) read_slots = std::max(0, std::atoi(v));
+        const bool read_prof = read_env("MAYA_DS4_READ_PROF") != nullptr;
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -2233,6 +2251,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::string err;
         std::fprintf(stderr, "maya ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>\n",
                      nseq);
+        if (read_slots > 0)
+            std::fprintf(stderr, "maya ds4 serve: at most %d of the prompts being read take turns a piece at a time "
+                                 "(MAYA_DS4_READ_SLOTS); the older rest wait whole, in the order they came\n",
+                         read_slots);
         std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
         const auto bind = [&](int s) {
             if (pipe_drain_fn) pipe_drain_fn();
@@ -2329,14 +2351,42 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts: it
         // is through in its turn, so a short question does not wait a round of long reads' pieces
         const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        // the prompts of more than a piece reading at once (the turn's long members, READ_SLOTS's count)
+        const auto multi_reading = [&] {
+            return (int) std::count_if(read_line.begin(), read_line.end(),
+                                       [&](const Act* a) { return !one_piece(a); });
+        };
         const auto join_read = [&](Act* a) {
             if (!read_pieces || !one_piece(a)) {   // (arrival: in the order they came)
+                // the turn's width: a long prompt waits whole for a place when READ_SLOTS long ones read already
+                // (0: no width, every reading prompt in the turn, as before)
+                if (read_pieces && read_slots > 0 && !one_piece(a) && multi_reading() >= read_slots) {
+                    read_bench.push_back(a);
+                    if (read_prof)
+                        std::fprintf(stderr, "maya ds4 serve: request %lld waits for the read turn (%d reading, %zu "
+                                             "waiting): %zu tokens to read\n",
+                                     a->r.rid, multi_reading(), read_bench.size(), a->r.ids.size() - a->P.done);
+                    return;
+                }
                 read_line.push_back(a);
                 return;
             }
             auto at = read_line.begin();
             while (at != read_line.end() && one_piece(*at)) ++at;
             read_line.insert(at, a);
+        };
+        // the waiting long prompts into the places the reading ones left (their prompt read to its end, stopped or
+        // ended): the oldest first, in the order they came
+        const auto promote_reads = [&] {
+            if (read_slots <= 0) return;   // (nothing was ever benched)
+            while (!read_bench.empty() && multi_reading() < read_slots) {
+                Act* a = read_bench.front();
+                read_bench.pop_front();
+                read_line.push_back(a);   // (behind the one-piece prompts ahead of it: a piece a turn, as the rest)
+                if (read_prof)
+                    std::fprintf(stderr, "maya ds4 serve: request %lld joins the read turn (%d reading, %zu waiting)\n",
+                                 a->r.rid, multi_reading(), read_bench.size());
+            }
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
         const auto admit = [&](const std::string& ln) {
@@ -2832,10 +2882,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
+            const double tp = now_ms();
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            if (read_prof)
+                std::fprintf(stderr, "maya ds4 serve: read turn: request %lld %s, %zu of %zu read (%.1f ms this turn, "
+                                     "%d reading, %zu waiting)\n",
+                             a->r.rid, alone ? "alone" : "a piece", a->P.done, a->r.ids.size(), now_ms() - tp,
+                             multi_reading(), read_bench.size());
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);
                 else read_line.push_front(a);
+            } else {
+                promote_reads();   // (its prompt read to its end or ended: a waiting long one takes its place)
             }
         };
         std::function<void()> settle;
@@ -2884,6 +2942,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::unique_ptr<Act> a = std::move(acts[i]);
                 acts.erase(acts.begin() + (long) i);
                 read_line.erase(std::remove(read_line.begin(), read_line.end(), a.get()), read_line.end());
+                read_bench.erase(std::remove(read_bench.begin(), read_bench.end(), a.get()), read_bench.end());
                 if (a->ended) release(*a);   // (its DONE written as its prompt was read)
                 else finish_act(*a);
                 freed = true;
@@ -2895,6 +2954,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // then the next turn - or, none running, idle
         settle = [&] {
             if (reap(false)) admit_waiting();
+            promote_reads();   // (the waiting long prompts into places freed since the turn's last look)
             if (!acts.empty()) {
                 queue_turn();
                 return;

@@ -727,6 +727,18 @@ context shares the memory beside the model among the N conversations.
   piece's (a prompt that fits in one piece still goes after one token). A share helps a short answer beside a long
   read (on 3 GPUs, 20: a 24-token answer beside a 101K read done in 15-30 s, not 56 s) but delays the next long
   reads, so it is off: in `tools/ds4/agent_bench.py` it made a turn's first token later.
+  `MAYA_DS4_READ_SLOTS=<n>` bounds how many of the prompts being read take turns a piece at a time when several long
+  ones came at once. The round robin is fair, but fair over many long prompts is every one's first token behind them
+  all: 8 x 128K documents read a piece each finish together at the whole read's end, none earlier. At most the oldest
+  `<n>` of them share the turn, the rest wait whole in the order they came until one of them is read to its end,
+  stopped or ended; with `1` the oldest reads alone, the rest of its prompt in one run, as a lone request's read. A
+  prompt that fits in one piece is never made to wait, and the answers' rounds between the pieces are unchanged
+  (`_ROUNDS`/`_SHARE` above are the turn's time; `_SLOTS` is its width). `0`, the default: every reading prompt a
+  piece a cycle, as before. `MAYA_DS4_READ_PROF=1` prints a line a read turn (the request, how much of it is read,
+  the turn's ms, the turn's shape). On 8x L40S (8 documents of ~128K tokens poured at once, each then decoding), `1`
+  against the default: the first token p50 238.8 s against 357.3 (-33%), p90 -14%, the earliest user's 55.8 s
+  against 212.6 (-74%), the whole run 2679 against 2456 tok/s (+9%), the first document alone at its full lone
+  reading speed; `2` gave the earliest users back most of the wait and was left out.
   `MAYA_DS4_READ_ORDER=arrival` reads each prompt in the order it came, the others waiting (as v1.1.34 did); with an answer running, the prompt is read in pieces and the answer writes between them, so it never stalls for a whole read. On 3 GPUs
   (2x RTX 5090 + RTX 3090, GSQ IQ2_XXS, about half the experts in RAM), `tools/ds4/agent_bench.py` - 4 agents x 8
   turns, 4-12K-token first prompts, tool results of 150-2,000 tokens with one in ten of 5-20K: a turn's first token
