@@ -286,7 +286,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
         x.ks            = ks;
         x.part          = part;
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) ks, 1u), dim3((unsigned) q4k_fitq_mm_nt),
-                  q4k_fitq_mm_lds_bytes(fitq_words(sl.code)), s, x);
+                  q4k_fitq_mm_lds_bytes(sl.code < 0 ? -1 : fitq_words(sl.code)), s, x);
         Q4G_CHECK(Q4G(GetLastError)());
         if (ks > 1) {
             Q4_LAUNCH(ko, dim3((unsigned) (a.w.n_out / 128), 1u, 1u), dim3((unsigned) q4k_fitq_out_nt),

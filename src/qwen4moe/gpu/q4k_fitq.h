@@ -168,11 +168,20 @@ Q4_DEV void q4k_fitq_in(const q4_item & it, unsigned char * lds, const q4a_fitq_
     }
 }
 
-// group memory of q4k_fitq_mm: xh staging [tmax][kc], the two halves' sums [2][tmax][128], and the payload of the
-// work-group's 8 bands for kc inputs [8][kc / 16][W] (W: the code's words a tile; 0 for plain8)
+// group memory of q4k_fitq_mm: xh staging [tmax][kc], then one region that holds the payload of the work-group's 8
+// bands for kc inputs while the product runs - packed: [8][kc / 16][W] words (W: the code's words a tile); plain8:
+// the 128 rows' kc bytes each, rows q4k_fitq_p8_row bytes apart - and the two halves' sums [2][tmax][128] after it
+constexpr int q4k_fitq_p8_row = q4k_fitq_kc + 16;  // a staged plain8 row (16 bytes more: the lanes' banks differ)
+
+constexpr size_t q4k_fitq_mm_stage_bytes(int W) {  // W < 0: plain8
+    return W < 0 ? (size_t) 128 * q4k_fitq_p8_row : sizeof(uint32_t) * 8u * (size_t) (q4k_fitq_kc / 16) * (size_t) W;
+}
+
 constexpr size_t q4k_fitq_mm_lds_bytes(int W) {
-    return sizeof(float) * ((size_t) q4k_fitq_tmax * q4k_fitq_kc + 2u * q4k_fitq_tmax * 128u) +
-           sizeof(uint32_t) * 8u * (size_t) (q4k_fitq_kc / 16) * (size_t) W;
+    return sizeof(float) * (size_t) q4k_fitq_tmax * q4k_fitq_kc +
+           (q4k_fitq_mm_stage_bytes(W) > sizeof(float) * 2u * q4k_fitq_tmax * 128u
+                ? q4k_fitq_mm_stage_bytes(W)
+                : sizeof(float) * 2u * q4k_fitq_tmax * 128u);
 }
 
 // the stored block of view block ob
@@ -221,8 +230,8 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
     const q4a_mm & a = ar.mm;
     static_assert(NT == 256, "q4k_fitq_mm: 16 groups of 16 lanes");
     float *        xs   = reinterpret_cast<float *>(lds);        // [tmax][kc]
-    float *        part = xs + q4k_fitq_tmax * q4k_fitq_kc;      // [2][tmax][128]
-    uint32_t *     ps   = reinterpret_cast<uint32_t *>(part + 2 * q4k_fitq_tmax * 128);  // [8][kc / 16][W]
+    float *        part = xs + q4k_fitq_tmax * q4k_fitq_kc;      // [2][tmax][128] (after the product)
+    uint32_t *     ps   = reinterpret_cast<uint32_t *>(part);    // the staged payload (during it)
     const int      tid  = it.tid();
     const int      g    = tid >> 4;    // group 0 .. 15
     const int      L    = tid & 15;    // lane: the row of the band
@@ -249,7 +258,15 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
             const int t = j / q4k_fitq_kc, i = j % q4k_fitq_kc;
             xs[j]       = i < kn ? ar.xh[(int64_t) t * K + k0 + i] : 0.0f;
         }
-        if (CODE >= 0) {  // the 8 bands' tiles of these inputs, read with consecutive words (one run a band)
+        if (CODE < 0) {  // plain8: the 128 rows' bytes of these inputs, read with consecutive words (one run a row)
+            const int        wpr = kn / 4;  // words a row
+            const uint32_t * pay = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload);
+            for (int j = tid; j < 128 * wpr; j += NT) {
+                const int r = j / wpr, i = j % wpr;
+                ps[r * (q4k_fitq_p8_row / 4) + i] =
+                    pay[((uint64_t) (sb * 128 + r) * (uint64_t) K + (uint64_t) k0) / 4u + (uint64_t) i];
+            }
+        } else {  // the 8 bands' tiles of these inputs, read with consecutive words (one run a band)
             constexpr int    CI    = CODE < 0 ? 0 : CODE;
             constexpr int    W     = q4k_fitq_code<CI>::W;
             const int        words = (kn / 16) * W;
@@ -265,10 +282,15 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
             const int xr = kb * 16 - k0;  // the tile's first input in xs
             float     v[16];
             if (CODE < 0) {  // plain8: the row's 16 bytes, u - 128
-                const uint8_t * u = ar.span + ar.off_payload + (uint64_t) srow * (uint64_t) K + (uint64_t) kb * 16;
+                const uint32_t * u = ps + ((band * 16 + L) * q4k_fitq_p8_row + (kb - k0 / 16) * 16) / 4;
+                (void) srow;
                 Q4_UNROLL
-                for (int c = 0; c < 16; ++c) {
-                    v[c] = (float) ((int) u[c] - 128);
+                for (int w4 = 0; w4 < 4; ++w4) {
+                    const uint32_t q = u[w4];  // bytes 4 w4 .. 4 w4 + 3 (little-endian)
+                    Q4_UNROLL
+                    for (int b = 0; b < 4; ++b) {
+                        v[4 * w4 + b] = (float) ((int) ((q >> (8 * b)) & 255u) - 128);
+                    }
                 }
             } else {
                 constexpr int    CI = CODE < 0 ? 0 : CODE;
