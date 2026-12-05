@@ -13896,7 +13896,7 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         reserve = apu_margin_gb(mem_gb()[0]) if apu else hip_reserve_mib(pc.get("gpus") or []) / 1024.0
     cal = Q4S.cal_path(d, key)
     backend = Q4S.engine_backend(pc.get("backend"), QWEN4_EXE)   # (what the built program carries: its --backends)
-    args = Q4S.engine_args(first, ctx, kv, len(gpus), drafting, cal, reserve, files.get("table"), files.get("mtp"),
+    args = Q4S.engine_args(first, ctx, kv, gpus, drafting, cal, reserve, files.get("table"), files.get("mtp"),
                            files.get("mmproj"), backend)
     ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, backend)}")
     kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
@@ -14011,9 +14011,13 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     else:
         # (a quant is never refused as too big: the verdict names the mode - resident, hybrid, unified memory or
         #  drive - and says roughly how fast it is; owner, 4 Dec 2026)
+        whole = main if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or main)
+        cards = Q4S.engine_cards(vrams)                    # (one card: the GPU backend runs one device)
         (warn if verdict["mode"] == "drive" else ok)(
-            f"fit: {verdict['line']} - {main:.1f} GB of main file, {verdict['cache_gb']:.1f} GB of cache at "
-            f"{context_label(ctx)}, {sum(vrams):.0f} GB of GPU memory here")
+            f"fit: {verdict['line']} - {whole:.1f} GB of files, {verdict['cache_gb']:.1f} GB of cache at "
+            f"{context_label(ctx)}, {sum(cards):.0f} GB of GPU memory here" +
+            (f" (of {sum(vrams):.0f} GB in {len(vrams)} cards: the engine's GPU backend computes on one device, its "
+             f"experts go to RAM where the model does not fit it)" if len(vrams) > 1 else ""))
     drafting = Q4S.drafting_of(getattr(a, "drafting", None), prev_args)
     if intel and drafting != "off":                    # (plan D3: drafting on Intel GPUs comes later)
         drafting = "off"

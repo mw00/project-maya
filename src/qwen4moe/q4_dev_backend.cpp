@@ -42,6 +42,22 @@ std::string fmt_mib(uint64_t b) {
     return std::to_string((b + (1u << 19)) >> 20) + " MiB";
 }
 
+// A placement that failed for want of device memory (q4_dev_ops::alloc's own words: q4g_ctx "out of memory", the CUDA
+// runtime's "out of memory", HIP's hipErrorOutOfMemory), the one failure a start recovers from: the plan is made
+// again with more of the card left free (dev_backend::place), which keeps fewer routed experts in VRAM.
+bool is_out_of_memory(const std::exception & e) {
+    const std::string w = e.what();
+    return w.find("out of memory") != std::string::npos || w.find("OutOfMemory") != std::string::npos;
+}
+
+// What each retry leaves more of the device free than opt.vram_reserve (0, 256 MiB, 768 MiB, 1792 MiB): enough for a
+// browser or a compositor on the card the display is on, and for the case where the card was already short.
+constexpr uint64_t k_retry_step = 256ull << 20;
+
+uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1) / a * a;
+}
+
 // ---- the state records (docs/qwen4moe/STATE.md): the reference's little-endian bytes ------------------------------
 
 constexpr uint32_t k_state_magic   = 0x53523451u;  // "Q4RS", a whole sequence state
@@ -257,29 +273,10 @@ class dev_backend final : public q4::backend {
         so.n_slots  = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
-        const int64_t  k0      = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
-        out_cap_               = std::min<int32_t>(64, Tc_);
-        const uint64_t b_state = sl_.slot_bytes * (uint64_t) n_s_;
-        const uint64_t b_pages = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
-        const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
-        const int64_t  n_i32   = q4_dev_forward_ints(m, Tc_, opt.n_ctx);
-        const uint64_t b_i32   = sizeof(int32_t) * (uint64_t) n_i32;
-        const uint64_t cpos    = sizeof(int32_t) * 3u * (uint64_t) n_s_ * (uint64_t) opt.n_ctx;
-        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
-        const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
-        const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_);
+        out_cap_ = std::min<int32_t>(64, Tc_);
+        const uint64_t kv_bytes = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
         rec_h_.assign(lay.bytes + 16, 0);
-        const uint64_t kv_bytes = b_pages;
 
-        // weights on device 0 (the token embedding stays on the host: its rows come in the record); the routed
-        // experts that do not fit VRAM in RAM or on the drive (q4_dev_tiers.h), the KV pages in RAM from 64K up
-        q4w_options wo;
-        wo.mtp     = mtp_;
-        wo.embd    = 0;
-        wo.backend = di.backend;
-        const q4_mem_knobs knobs = q4_mem_knobs_env();
-        const q4_mem_split ms =
-            q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, dev_need(m, lay.bytes, kv_bytes), knobs, plan_);
         struct undo {  // a throw from here on frees what the constructor took (the destructor does not run)
             dev_backend * b;
             bool          armed;
@@ -289,67 +286,31 @@ class dev_backend final : public q4::backend {
                 }
             }
         } guard{ this, true };
-        q4w_upload(*ops_, plan_);
-        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt.lane_threads));
-        tiers_->profile_out = knobs.profile_out;
-        // a step that reads its selection back to the host (the routing profile, the experts on the drive)
-        f_.host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
-
-        // the raw indexer keys' rows (see above), now that the plan names the QSA layers
-        uint64_t kraw_at = 0;
-        kraw_off_.assign(hp.n_layer_all, q4_none);
-        for (size_t il = 0; il < kraw_off_.size() && il < plan_.dev.layers.size(); ++il) {
-            if (!plan_.dev.layers[il].qsa) {
-                continue;
+        // The placement: the plan of this one device, its upload and every allocation that depends on them. A device
+        // whose free memory has shrunk since the plan was made - another program took it (a browser or the desktop on
+        // the card the display is on) - refuses an allocation; the start does not die there: the plan is made again
+        // with more of the card left free, so fewer routed experts stay in VRAM and the rest are served from RAM
+        // (q4_dev_tiers.h). Only a device that is still short after the last attempt refuses the start, with the
+        // message of what was being placed and what to change (take()).
+        q4_mem_split ms;
+        std::string  refused;
+        for (const uint64_t extra : {uint64_t{0}, k_retry_step, 3 * k_retry_step, 7 * k_retry_step}) {
+            try {
+                ms = place(lay, kv_bytes, di, extra);
+                refused.clear();
+                break;
+            } catch (const std::exception & e) {
+                if (!is_out_of_memory(e)) {
+                    throw;
+                }
+                refused = e.what();
+                unplace();
             }
-            if (kl_.k_off[il] == q4_none) {
-                throw error("GPU backend: the indexer keys of layer " + std::to_string(il) + " have no KV pages");
-            }
-            kraw_off_[il] = kraw_at;
-            kraw_at       = align(kraw_at + (uint64_t) opt.n_ctx * kraw_row_bytes(), 256);
         }
-        if (kraw_at > 0) {
-            kraw_slot_   = align(kraw_at, 256);
-            f_.kraw      = static_cast<uint8_t *>(take(kraw_slot_ * (uint64_t) n_s_));
-            f_.kraw_slot = kraw_slot_;
-            ops_->fill(L_, f_.kraw, 0, (size_t) (kraw_slot_ * (uint64_t) n_s_));
+        if (!refused.empty()) {
+            throw error("GPU backend: " + di.name + " has no room for this start after planning again with more of " +
+                        "it left free: " + refused);
         }
-        f_.kraw_off = kraw_off_;
-
-        f_.ops       = ops_.get();
-        f_.fb        = fb_;
-        f_.m         = &m;
-        f_.plan      = &plan_;
-        f_.lay       = &lay;
-        f_.sl        = &sl_;
-        f_.kl        = &kl_;
-        f_.L         = L_;
-        f_.T_cap     = Tc_;
-        f_.n_ctx     = (int32_t) opt.n_ctx;
-        f_.max_pages = max_pg_;
-        f_.n_slots   = n_s_;
-        f_.mtp       = mtp_;
-        f_.tiers     = tiers_.get();
-        f_.rec       = static_cast<uint8_t *>(take(lay.bytes));
-        f_.state     = static_cast<uint8_t *>(take(b_state));
-        ops_->fill(L_, f_.state, 0, (size_t) b_state);
-        if (kl_.page_bytes > 0) {
-            f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
-        }
-        f_.page_tab = static_cast<int32_t *>(take(b_ptab));
-        upload_pages(true);
-        f_.dev_i32       = static_cast<int32_t *>(take(b_i32));
-        f_.cell_pos      = static_cast<int32_t *>(take(cpos));
-        ops_->fill(L_, f_.cell_pos, 0, (size_t) cpos);
-        f_.dev_f32 = static_cast<float *>(take(b_f32));
-        f_.logits  = static_cast<float *>(take(b_logit));
-        for (uint64_t n : b_bufs) {
-            f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
-        }
-        if (f_.fast != 0) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
-            fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
-        }
-        ops_->sync(L_);
         guard.armed = false;
 
         seqs_.resize((size_t) n_s_);
@@ -1406,8 +1367,140 @@ class dev_backend final : public q4::backend {
         std::memcpy(state.data() + off, src, (size_t) (count * sizeof(float)));
     }
 
-    void * take(uint64_t bytes) {
-        void * p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+    // One placement attempt: the memory plan of this device (extra: bytes left free beyond opt_.vram_reserve, 0 for
+    // the first), the weights' upload, the expert tiers and every buffer the step reads, into f_.  Throws when the
+    // device refuses one of them; unplace() then gives back what the attempt took.
+    //
+    // weights on device 0 (the token embedding stays on the host: its rows come in the record); the routed experts
+    // that do not fit VRAM in RAM or on the drive (q4_dev_tiers.h), the KV pages in RAM from 64K up
+    q4_mem_split place(const q4_step_layout & lay, uint64_t kv_bytes, const q4_dev_info & di, uint64_t extra) {
+        const q4::hparams & hp = m_.hp();
+        const int64_t       k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const uint64_t b_state = sl_.slot_bytes * (uint64_t) n_s_;
+        const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
+        const int64_t  n_i32   = q4_dev_forward_ints(m_, Tc_, opt_.n_ctx);
+        const uint64_t b_i32   = sizeof(int32_t) * (uint64_t) n_i32;
+        const uint64_t cpos    = sizeof(int32_t) * 3u * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx;
+        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
+        const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
+        const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, mtp_);
+
+        q4w_options wo;
+        wo.mtp     = mtp_;
+        wo.embd    = 0;
+        wo.backend = di.backend;
+        const q4_mem_knobs knobs = q4_mem_knobs_env();
+        const q4_mem_split ms    = q4_mem_plan(m_, wo, di, opt_.vram_reserve + extra, opt_.ram_experts,
+                                               dev_need(m_, lay.bytes, kv_bytes), knobs, plan_);
+        try {
+            q4w_upload(*ops_, plan_);
+        } catch (const std::exception & e) {
+            throw error(std::string("GPU backend: while placing the weights: ") + e.what());
+        }
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt_.lane_threads));
+        tiers_->profile_out = knobs.profile_out;
+        // a step that reads its selection back to the host (the routing profile, the experts on the drive)
+        f_.host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
+
+        // the raw indexer keys' rows (see above), now that the plan names the QSA layers
+        uint64_t kraw_at = 0;
+        kraw_off_.assign(hp.n_layer_all, q4_none);
+        for (size_t il = 0; il < kraw_off_.size() && il < plan_.dev.layers.size(); ++il) {
+            if (!plan_.dev.layers[il].qsa) {
+                continue;
+            }
+            if (kl_.k_off[il] == q4_none) {
+                throw error("GPU backend: the indexer keys of layer " + std::to_string(il) + " have no KV pages");
+            }
+            kraw_off_[il] = kraw_at;
+            kraw_at       = align_up(kraw_at + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+        }
+        if (kraw_at > 0) {
+            kraw_slot_   = align_up(kraw_at, 256);
+            f_.kraw      = static_cast<uint8_t *>(take(kraw_slot_ * (uint64_t) n_s_, "the indexer keys"));
+            f_.kraw_slot = kraw_slot_;
+            ops_->fill(L_, f_.kraw, 0, (size_t) (kraw_slot_ * (uint64_t) n_s_));
+        }
+        f_.kraw_off = kraw_off_;
+
+        f_.ops       = ops_.get();
+        f_.fb        = fb_;
+        f_.m         = &m_;
+        f_.plan      = &plan_;
+        f_.lay       = &lay;
+        f_.sl        = &sl_;
+        f_.kl        = &kl_;
+        f_.L         = L_;
+        f_.T_cap     = Tc_;
+        f_.n_ctx     = (int32_t) opt_.n_ctx;
+        f_.max_pages = max_pg_;
+        f_.n_slots   = n_s_;
+        f_.mtp       = mtp_;
+        f_.tiers     = tiers_.get();
+        f_.rec       = static_cast<uint8_t *>(take(lay.bytes, "the step record"));
+        f_.state     = static_cast<uint8_t *>(take(b_state, "the sequences' state"));
+        ops_->fill(L_, f_.state, 0, (size_t) b_state);
+        if (kl_.page_bytes > 0) {
+            f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes)
+                                                       : take(kv_bytes, "the KV pages"));
+        }
+        f_.page_tab = static_cast<int32_t *>(take(b_ptab, "the KV page table"));
+        upload_pages(true);
+        f_.dev_i32       = static_cast<int32_t *>(take(b_i32, "the step's expert columns"));
+        f_.cell_pos      = static_cast<int32_t *>(take(cpos, "the sequences' cell positions"));
+        ops_->fill(L_, f_.cell_pos, 0, (size_t) cpos);
+        f_.dev_f32 = static_cast<float *>(take(b_f32, "the step's routing weights"));
+        f_.logits  = static_cast<float *>(take(b_logit, "the logits rows"));
+        for (uint64_t n : b_bufs) {
+            f_.buf.push_back(static_cast<float *>(take(n * sizeof(float), "the step's scratch")));
+        }
+        if (f_.fast != 0) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
+            fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
+        }
+        ops_->sync(L_);
+        return ms;
+    }
+
+    // Gives back everything a failed place() took: its device allocations, the expert tiers (their RAM chunks, the
+    // drive tier's ring, the KV pages in RAM) and the plan's own device memory. The ops object outlives the attempt,
+    // so the next one starts from the device as this one found it.
+    void unplace() {
+        for (void * p : allocs_) {
+            try {
+                ops_->release(0, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
+        allocs_.clear();
+        alloc_bytes_ = 0;
+        f_           = q4_fwd();
+        if (tiers_) {
+            try {
+                tiers_.reset();
+            } catch (...) {
+            }
+        }
+        if (plan_.uploaded || !plan_.allocs.empty()) {
+            try {
+                q4w_release(*ops_, plan_);
+            } catch (...) {
+            }
+        }
+        plan_ = q4w_plan();
+        kraw_off_.clear();
+        kraw_slot_ = 0;
+    }
+
+    void * take(uint64_t bytes, const char * what) {
+        void * p = nullptr;
+        try {
+            p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+        } catch (const std::exception & e) {
+            // what the start was doing and what changes the number: the message a user can act on
+            throw error(std::string("GPU backend: while placing ") + what + " (" + fmt_mib(bytes) + "): " + e.what() +
+                        " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the room (the routed "
+                        "experts that no longer fit are kept in RAM)");
+        }
         allocs_.push_back(p);
         alloc_bytes_ += bytes;
         return p;
