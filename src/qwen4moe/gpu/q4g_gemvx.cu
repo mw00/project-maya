@@ -78,13 +78,12 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         Q4G_CHECK(Q4G(GetLastError)());
         return;
     }
-    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q4_K && a.T == 1 && a.w.n_in <= 8192 &&
-        a.w.n_in % 256 == 0) {
+    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q4_K && a.T == 1 && a.w.n_in % 256 == 0) {
         const int    nb   = a.w.n_in / 256;
         const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        const size_t lds  = 16u * sizeof(float);
         void (*k)(const q4a_mm) = g32 == 1 ? &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 1>
                                 : g32 == 2 ? &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 2>
                                            : &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 4>;

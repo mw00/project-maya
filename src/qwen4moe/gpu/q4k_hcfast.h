@@ -241,8 +241,8 @@ Q4_DEV void q4k_hc_up_mix_q4k(const q4_item & it, unsigned char * lds, const q4a
         if (live) {
             const uint8_t * b    = a.w_up.data + (uint64_t) (s * a.n_embd + i) * 144u;
             const uint32_t  dm   = aligned4 ? q4q_ld32(b) : q4d_le32(b);
-            const float     d    = q4d_f16(dm & 0xffffu);
-            const float     dmin = q4d_f16(dm >> 16);
+            const float     d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float     dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
             const uint32_t  q4   = aligned4 ? q4q_ld32(b + 16 + 4 * lane) : q4d_le32(b + 16 + 4 * lane);
             int             sc0, mn0, sc1, mn1;
             q4d_k4_scale_min(b + 4, s0_idx, sc0, mn0);

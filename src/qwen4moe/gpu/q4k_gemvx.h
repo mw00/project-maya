@@ -328,35 +328,20 @@ template <int NT, int G32>
 Q4_DEV void q4k_gemvx_q4k_t1(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     static_assert(NT == 256, "q4k_gemvx_q4k_t1: NT is 256");
     static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_gemvx_q4k_t1: G32 is 1, 2 or 4");
-    constexpr int  R    = 8 / G32;
-    const int      n    = a.w.n_in;
-    const int      tid  = it.tid();
-    float *        xs   = (float *) lds;
-    float *        red  = xs + n;
-    const float *  x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
-    if (((uintptr_t) x & 15u) == 0u) {
-        for (int i = tid; i < n / 4; i += NT) {
-            const q4f_w4 v = q4f_ld16(x + 4 * i);
-            xs[4 * i]      = q4_as_f32(v.v[0]);
-            xs[4 * i + 1]  = q4_as_f32(v.v[1]);
-            xs[4 * i + 2]  = q4_as_f32(v.v[2]);
-            xs[4 * i + 3]  = q4_as_f32(v.v[3]);
-        }
-    } else {
-        for (int i = tid; i < n; i += NT) {
-            xs[i] = x[i];
-        }
-    }
-    q4_sync(it);
-
-    const uint8_t * base     = q4d_expert(a.w, 0);
-    const int       w32      = tid >> 5;
-    const int       lane     = tid & 31;
-    const int       rho      = w32 / G32;
-    const int       gi       = w32 - rho * G32;
-    const int       r        = it.bx() * R + rho;
-    const bool      live     = base != nullptr && r < a.w.n_out;
-    float           acc      = 0.0f;
+    constexpr int   R    = 8 / G32;
+    const int       n    = a.w.n_in;
+    const int       tid  = it.tid();
+    float *         red  = (float *) lds;
+    const float *   x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    const bool      xa16 = ((uintptr_t) x & 15u) == 0u;
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       rho  = w32 / G32;
+    const int       gi   = w32 - rho * G32;
+    const int       r    = it.bx() * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float           acc  = 0.0f;
     if (live) {
         const uint8_t * row      = base + (uint64_t) r * a.w.row_bytes;
         const bool      aligned4 = ((uintptr_t) row & 3u) == 0u;
@@ -368,8 +353,8 @@ Q4_DEV void q4k_gemvx_q4k_t1(const q4_item & it, unsigned char * lds, const q4a_
         for (int bi = gi; bi < nb; bi += G32) {
             const uint8_t * b    = row + (uint64_t) bi * 144u;
             const uint32_t  dm   = aligned4 ? q4q_ld32(b) : q4d_le32(b);
-            const float     d    = q4d_f16(dm & 0xffffu);
-            const float     dmin = q4d_f16(dm >> 16);
+            const float     d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float     dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
             const uint32_t  q4   = aligned4 ? q4q_ld32(b + 16 + 4 * lane) : q4d_le32(b + 16 + 4 * lane);
             int             sc0, mn0, sc1, mn1;
             q4d_k4_scale_min(b + 4, s0_idx, sc0, mn0);
@@ -378,29 +363,35 @@ Q4_DEV void q4k_gemvx_q4k_t1(const q4_item & it, unsigned char * lds, const q4a_
             const float   ml0 = dmin * (float) mn0;
             const float   dl1 = d * (float) sc1;
             const float   ml1 = dmin * (float) mn1;
-            const float * xlo = xs + bi * 256 + 64 * j64 + o;
-            const q4f_w4  vlo = q4f_ld16(xlo);
-            const q4f_w4  vhi = q4f_ld16(xlo + 32);
-            const float   l0  = q4_as_f32(vlo.v[0]);
-            const float   l1  = q4_as_f32(vlo.v[1]);
-            const float   l2  = q4_as_f32(vlo.v[2]);
-            const float   l3  = q4_as_f32(vlo.v[3]);
-            const float   h0  = q4_as_f32(vhi.v[0]);
-            const float   h1  = q4_as_f32(vhi.v[1]);
-            const float   h2  = q4_as_f32(vhi.v[2]);
-            const float   h3  = q4_as_f32(vhi.v[3]);
-            float         slo = (float) (q4 & 15u) * l0;
-            slo               = q4_fma((float) ((q4 >> 8) & 15u), l1, slo);
-            slo               = q4_fma((float) ((q4 >> 16) & 15u), l2, slo);
-            slo               = q4_fma((float) ((q4 >> 24) & 15u), l3, slo);
-            float shi         = (float) ((q4 >> 4) & 15u) * h0;
-            shi               = q4_fma((float) ((q4 >> 12) & 15u), h1, shi);
-            shi               = q4_fma((float) ((q4 >> 20) & 15u), h2, shi);
-            shi               = q4_fma((float) ((q4 >> 28) & 15u), h3, shi);
-            acc               = q4_fma(dl0, slo, acc);
-            acc               = q4_fma(-ml0, (l0 + l1) + (l2 + l3), acc);
-            acc               = q4_fma(dl1, shi, acc);
-            acc               = q4_fma(-ml1, (h0 + h1) + (h2 + h3), acc);
+            const float * xlo = x + bi * 256 + 64 * j64 + o;
+            float         l0, l1, l2, l3, h0, h1, h2, h3;
+            if (xa16) {
+                const q4f_w4 vlo = q4f_ld16(xlo);
+                const q4f_w4 vhi = q4f_ld16(xlo + 32);
+                l0 = q4_as_f32(vlo.v[0]);
+                l1 = q4_as_f32(vlo.v[1]);
+                l2 = q4_as_f32(vlo.v[2]);
+                l3 = q4_as_f32(vlo.v[3]);
+                h0 = q4_as_f32(vhi.v[0]);
+                h1 = q4_as_f32(vhi.v[1]);
+                h2 = q4_as_f32(vhi.v[2]);
+                h3 = q4_as_f32(vhi.v[3]);
+            } else {
+                l0 = xlo[0]; l1 = xlo[1]; l2 = xlo[2]; l3 = xlo[3];
+                h0 = xlo[32]; h1 = xlo[33]; h2 = xlo[34]; h3 = xlo[35];
+            }
+            float slo = (float) (q4 & 15u) * l0;
+            slo       = q4_fma((float) ((q4 >> 8) & 15u), l1, slo);
+            slo       = q4_fma((float) ((q4 >> 16) & 15u), l2, slo);
+            slo       = q4_fma((float) ((q4 >> 24) & 15u), l3, slo);
+            float shi = (float) ((q4 >> 4) & 15u) * h0;
+            shi       = q4_fma((float) ((q4 >> 12) & 15u), h1, shi);
+            shi       = q4_fma((float) ((q4 >> 20) & 15u), h2, shi);
+            shi       = q4_fma((float) ((q4 >> 28) & 15u), h3, shi);
+            acc       = q4_fma(dl0, slo, acc);
+            acc       = q4_fma(-ml0, (l0 + l1) + (l2 + l3), acc);
+            acc       = q4_fma(dl1, shi, acc);
+            acc       = q4_fma(-ml1, (h0 + h1) + (h2 + h3), acc);
         }
     }
     const float s16 = q4_sum16(it, acc);

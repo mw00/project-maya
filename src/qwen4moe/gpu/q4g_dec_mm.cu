@@ -59,14 +59,14 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
         const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        const size_t lds  = 16u * sizeof(float);
         auto *       k    = g32 == 1 ? &q4k_dec_f32_entry<1> : &q4k_dec_f32_entry<4>;
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
     } else if (a.w.type == q4::T_BF16) {
         const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        const size_t lds  = 16u * sizeof(float);
         auto *       k    = g32 == 1 ? &q4k_dec_bf16_entry<1> : &q4k_dec_bf16_entry<4>;
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
     } else if (a.w.type == q4::T_Q5_K) {
@@ -74,7 +74,7 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
         const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        const size_t lds  = 16u * sizeof(float);
         auto *       k    = g32 == 1 ? &q4k_dec_q5k_entry<1>
                           : g32 == 2 ? &q4k_dec_q5k_entry<2>
                                      : &q4k_dec_q5k_entry<4>;
@@ -98,7 +98,7 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
         tot_out += a[i].w.n_out;
     }
     const uint32_t ty  = a[0].w.type;
-    const size_t   lds = (size_t) (a[0].w.n_in + 16) * sizeof(float);
+    const size_t   lds = 16u * sizeof(float);
     if (ty == q4::T_F32) {
         const int g32 = tot_out >= 2048 ? 1 : 4;
         const int rpb = 8 / g32;
@@ -138,7 +138,7 @@ void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up,
     const int    g32  = 4;
     const int    rpb  = 8 / g32;
     const int    grid = (gate.w.n_out + rpb - 1) / rpb;
-    const size_t lds  = (size_t) (gate.w.n_in + 32) * sizeof(float);
+    const size_t lds  = 32u * sizeof(float);
     auto *       k    = &q4k_shexp_gu_swiglu_q5k_entry<g32>;
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, gate, up, y);
     Q4G_CHECK(Q4G(GetLastError)());
