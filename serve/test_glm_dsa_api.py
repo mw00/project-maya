@@ -524,7 +524,7 @@ class MonitorFigures(_Glm53Api):
     def test_the_engine_source_prints_them(self):
         src = (Path(__file__).resolve().parents[1] / "src/program/generate.cpp").read_text(encoding="utf-8")
         self.assertEqual(printf_keys(src, "INFO context=", "engine_kind=glm-fast"), [REAL_INFO])
-        stats = printf_keys(src, "STAT tok_s=", " ram_slots=")  # (the GLM engine's: the Qwen path's has no RAM tier)
+        stats = printf_keys(src, "STAT tok_s=", " ram_slots=")
         self.assertEqual(len(stats), 2)                      # one answer, and answers at once (--parallel)
         self.assertEqual(stats[0], REAL_STAT)
         self.assertEqual(stats[1], REAL_STAT + ["active"])

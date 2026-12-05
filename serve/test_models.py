@@ -1806,7 +1806,7 @@ class Ablate(unittest.TestCase):
 
     def test_qwen_greyed_out(self):
         cfg = M.read(glm_cfg(self.d))
-        cfg["installer"]["family"] = "qwen"   # (CYBER-FROST: the `maya` engine without the projection)
+        cfg["installer"]["family"] = "qwen"   # (CYBER-FROST: maya-qwen without the projection)
         f = self.d / "x.gguf"
         f.write_bytes(b"GGUF")
         cfg["ablate"] = {"file": str(f)}

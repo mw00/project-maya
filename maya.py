@@ -754,7 +754,7 @@ MM3_VISION_FILES = ("config.json", "preprocessor_config.json", "model-vision-000
 MM3_GGUF_MIN_CC = 70                               # (maya-ds4's GGUF kernels' reach: V100 on)
 # CYBER-FROST-3.8-PS (v1.1.32): Blackfrost-AI's fine-tune of Qwen/Qwen3.8-Flash-Next (qwen4exp: 512 experts, 10 a token;
 # GatedDeltaNet and sparse-attention layers; hyper-connections; an n-gram table; an MTP block) in peasantsmith's one
-# GGUF (tools/qwen/download.json: pinned, sha256-checked).  It runs on the `maya` engine's own Qwen path from the file
+# GGUF (tools/qwen/download.json: pinned, sha256-checked).  It runs on maya-qwen, Strata v0.2.26's engine, from the file
 # in place: the experts in VRAM, the next-most-used in RAM as far as this PC's RAM goes, the rest read from the SSD; the
 # 52 GB n-gram table read from the SSD row by row (never in RAM).  Pictures: the base model's vision tower (the fine-tune
 # kept it byte for byte) as llama.cpp's mmproj, read by maya-vision when a picture arrives (download.json's "vision").  Its chat
@@ -2851,7 +2851,8 @@ def choose_family(a, prev: dict) -> str:
                                      if any(map(mm3_gguf_published, ("gguf-xs", "gguf-s"))) else "") + "."),
             ("Qwen-3.8-Flash-Next", None,
              "Qwen-3.8-Flash-Next: 180B, 10 of 512 experts a token; Blackfrost-AI's cybersecurity fine-tune of Qwen3.8-Flash-Next "
-             "in peasantsmith's GGUF, on Maya's own Qwen path; NVIDIA from V100 on or AMD, Linux or Windows; all its "
+             "in peasantsmith's GGUF, on maya-qwen, Strata v0.2.26's engine; NVIDIA from V100 on or AMD, "
+             "Linux or Windows; all its "
              f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
              f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB)."),
@@ -5288,7 +5289,7 @@ def exl3_folder_family(path) -> str | None:
 def qwen4_family(where) -> str | None:
     """"qwen4moe" for a folder or GGUF (--model-dir / --gguf-dir) that holds a Qwen4 MoE model, by
     tools/qwen4moe_detect.py (qwen4_own: the folder, then its subfolders one level down); a dense Qwen4 there alone is
-    refused with the detector's line.  None for anything else - a Qwen3.8 GGUF (it stays on the `maya` engine), another
+    refused with the detector's line.  None for anything else - a Qwen3.8 GGUF (it runs on maya-qwen), another
     model, no GGUF: the setup goes on as before."""
     own = qwen4_own(where)
     if own is None:

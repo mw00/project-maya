@@ -22,12 +22,12 @@ import sys
 from pathlib import Path
 
 FAMILIES = ("glm", "deepseek", "minimax", "qwen", "qwen4", "hy4", "ik2", "ling", "qwen4moe")
-# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
+# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on maya-qwen, Strata v0.2.26's engine)
 # ("qwen4": Qwen4-35B-A3B in unsloth's GGUF quants on maya-qwen4, Strata v0.2.26's engine: qwen4-strata[-<quant>])
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 # ("qwen4moe": Qwen4-35B-A3B on maya-qwen4moe, the Qwen4 MoE engine.  Its own key, never "qwen": Qwen3.8 and
-#  CYBER-FROST keep "qwen" and the `maya` engine, though both GGUFs say qwen4exp.  The same word everywhere the family
+#  CYBER-FROST keep "qwen" and maya-qwen, though both GGUFs say qwen4exp.  The same word everywhere the family
 #  is named: the engine (maya-qwen4moe), its INFO engine_kind, the setup's installer record and --qwen4moe-quant,
 #  tools/qwen4moe_detect.py's FAMILY; the configs say qwen4 - maya-qwen4-<key>.json)
 QWEN4 = "qwen4moe"
@@ -520,7 +520,7 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
+    """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (maya-qwen with its
     n-gram table, --ple-gguf), "qwen4moe" for Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place), "hy4" for
     Hy4-flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
     Inkling-2-Mini and Inkling-2-Small), "deepseek" for a
@@ -528,7 +528,7 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
-    if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
+    if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, maya-qwen)
         return QWEN4
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):
         return "hy4"

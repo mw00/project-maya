@@ -1122,7 +1122,7 @@ console.log(JSON.stringify(out));""")
 
     # Qwen4-35B-A3B (maya-qwen4moe) by every name it has: the API's id, Qwen's and unsloth's names, Maya's names for
     # them (tools/maya_quants.py QWEN4_NAMES: the full names, shown names and config stems; the setup ids of the ones
-    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, the `maya` engine's Qwen path), which keep their "qwen"
+    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, on maya-qwen), which keep their "qwen"
     # family
     @staticmethod
     def qwen4_names():
