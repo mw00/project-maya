@@ -18,7 +18,14 @@
 
 #include "q4k_pfil.h"
 
+#include "q4k_pfil_amd.h"
+
 #include <string>
+
+#if defined(Q4_GPU_HIP)
+// G4's device query (gpu/q4g_gemm.cu): whether the current device runs a matrix-unit body
+bool q4g_gemm_mma_supported();
+#endif
 
 namespace {
 
@@ -28,6 +35,13 @@ template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pf_gem
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_pf_gemm<NT, TYPE>(q4_item(), lds, a);
 }
+
+#if defined(Q4_GPU_HIP)
+template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pf_gemm_mma_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_pf_gemm_mma<NT, TYPE>(q4_item(), lds, a);
+}
+#endif
 
 }  // namespace
 
@@ -68,6 +82,12 @@ void q4a_check_pf_gemm(const q4a_mm & a, const char * what) {
 
 void q4g_pf_gemm(q4g_stream_t s, const q4a_mm & a) {
     q4a_check_pf_gemm(a, "gemm_pf");
+#if defined(Q4_GPU_HIP)
+    if (q4g_pf_gemm_mma_supported()) {  // the wave32 matrix-unit body where the device runs one (4.3)
+        q4g_pf_gemm_mma(s, a);
+        return;
+    }
+#endif
     void (*k)(const q4a_mm) = nullptr;
 #define Q4PF_CASE(T) \
     case q4::T_##T: k = &q4k_pf_gemm_entry<q4g_pf_nt, q4::T_##T>; break;
@@ -84,4 +104,45 @@ void q4g_pf_gemm(q4g_stream_t s, const q4a_mm & a) {
 void q4g_pf_check() {
     q4g_check_kernel(&q4k_pf_gemm_entry<q4g_pf_nt, q4::T_IQ1_S>, q4g_pf_nt, "q4k_pf_gemm<256, IQ1_S>");
     q4g_check_kernel(&q4k_pf_gemm_entry<q4g_pf_nt, q4::T_Q4_K>, q4g_pf_nt, "q4k_pf_gemm<256, Q4_K>");
+#if defined(Q4_GPU_HIP)
+    if (q4g_pf_gemm_mma_supported()) {
+        q4g_check_kernel(&q4k_pf_gemm_mma_entry<q4g_pf_nt, q4::T_IQ1_S>, q4g_pf_nt, "q4k_pf_gemm_mma<256, IQ1_S>");
+        q4g_check_kernel(&q4k_pf_gemm_mma_entry<q4g_pf_nt, q4::T_Q8_0>, q4g_pf_nt, "q4k_pf_gemm_mma<256, Q8_0>");
+    }
+#endif
 }
+
+#if defined(Q4_GPU_HIP)
+bool q4g_pf_gemm_mma_supported() {
+    // MAYA_Q4_GPU_PF=f16 (or 0): the F16 body even where the device runs the matrix units (the A/B of the two, and
+    // what a test compares this body against)
+    static const bool ok = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_PF");
+        if (e != nullptr && (std::strcmp(e, "f16") == 0 || std::strcmp(e, "canon") == 0 || std::strcmp(e, "0") == 0)) {
+            return false;
+        }
+        return q4g_gemm_mma_supported();
+    }();
+    return ok;
+}
+
+void q4g_pf_gemm_mma(q4g_stream_t s, const q4a_mm & a) {
+    q4a_check_pf_gemm(a, "gemm_pf");
+    void (*k)(const q4a_mm) = nullptr;
+#define Q4PFM_CASE(T) \
+    case q4::T_##T: k = &q4k_pf_gemm_mma_entry<q4g_pf_nt, q4::T_##T>; break;
+    switch (a.w.type) {
+        Q4_WTYPES(Q4PFM_CASE)
+        default: throw q4::error("gemm_pf: no decoder for type " + std::to_string(a.w.type));
+    }
+#undef Q4PFM_CASE
+    const dim3 grid((unsigned) ((a.w.n_out + Q4_PFA_M - 1) / Q4_PFA_M), (unsigned) a.n_tiles, 1u);
+    Q4_LAUNCH(k, grid, dim3((unsigned) q4g_pf_nt), q4k_pf_mma_lds(), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#else
+bool q4g_pf_gemm_mma_supported() { return false; }
+void q4g_pf_gemm_mma(q4g_stream_t, const q4a_mm &) {
+    throw q4::error("gemm_pf_mma: the matrix-unit body is a HIP build's");
+}
+#endif

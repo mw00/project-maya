@@ -46,6 +46,9 @@
 #include <cstring>
 #include <string>
 
+// G4's activation-column scales (gpu/q4g_gemm.cu): one pass over the activation tile a launch
+void q4g_csx(q4g_stream_t s, const q4a_mm & a);
+
 // G9's launchers (gpu/q4g_gdn.cu; no header declares them)
 void q4g_gdn_conv(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_prep(q4g_stream_t s, const q4a_gdn & a);
@@ -336,7 +339,24 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             } else if (gemm_k == 2) {
                 q4g_gemm_f16(s, a);
             } else {
+#if defined(Q4_GPU_HIP)
+                // the AMD prompt body: its activation-column scales once for the launch, in the same scratch the
+                // fast GEMV's quantised inputs use (q8_buf: per context, reserved for T_cap columns of the widest
+                // input)
+                if (!csx_on()) {
+                    q4g_gemm_mma(s, a);
+                } else {
+                    q4a_mm c = a;
+                    q4a_mm q = a;
+                    q.y      = q8_buf(l.dev, (uint64_t) a.T);
+                    q.ldy    = 1;
+                    q4g_csx(s, q);
+                    c.csx = q.y;
+                    q4g_gemm_mma(s, c);
+                }
+#else
                 q4g_gemm_mma(s, a);
+#endif
             }
             return;
         }
@@ -352,7 +372,22 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // dispatch's tiles are narrower than a quarter of its 64 columns and the canonical grouped GEMM, which
             // shares a decode between 4 columns only, is the better and the exact one
             if (prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048) {
+#if defined(Q4_GPU_HIP)
+                // the column scales once for the launch, as for the dense bodies above
+                if (!csx_on()) {
+                    q4g_pf_gemm(s, a);
+                } else {
+                    q4a_mm c = a;
+                    q4a_mm q = a;
+                    q.y      = q8_buf(l.dev, (uint64_t) a.T);
+                    q.ldy    = 1;
+                    q4g_csx(s, q);
+                    c.csx = q.y;
+                    q4g_pf_gemm(s, c);
+                }
+#else
                 q4g_pf_gemm(s, a);
+#endif
             } else {
                 q4g_gemm(s, a);
             }
@@ -360,11 +395,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         // T <= 8 column by column: the fast GEMV family (gpu/q4g_gemvf.cu) for a class the mask lets through and a
         // type it has; else G3's dp4a path for a mask class of Q4_WQ8TYPES; else the canonical GEMV (bit for bit)
-        const int  P     = fast_prec();
-        const bool gfast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_fast_supported(a.w.type);
-        const bool fast  = !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
-        const bool xfast = gdnx_ && any_fast_ && !gfast && !fast && fast_cls_ == q4fast_gdn && a.cols == nullptr &&
-                           a.w.n_in % 32 == 0 && q4g_gemv_exact_supported(a.w.type);
+        const int P = fast_prec();
+        bool      canonical = false;
+#if defined(Q4_GPU_HIP)
+        canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
+#endif
+        const bool gfast = !canonical && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 &&
+                           q4g_gemv_fast_supported(a.w.type);
+        const bool fast = !canonical && !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 &&
+                          q4g_gemv_q8_supported(a.w.type);
+        const bool xfast = !canonical && gdnx_ && any_fast_ && !gfast && !fast && fast_cls_ == q4fast_gdn &&
+                           a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_exact_supported(a.w.type);
         pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
@@ -662,6 +703,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }();
         return k;
     }
+    // MAYA_Q4_GPU_CSX=0 makes the AMD prompt bodies compute the activation columns' scales themselves (the A/B of the
+    // once-a-launch pass above)
+    static bool csx_on() {
+        static const bool k = [] {
+            const char * e = std::getenv("MAYA_Q4_GPU_CSX");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+        return k;
+    }
     float *      q8_buf(int dev, uint64_t floats) {  // reserve_fast took it at creation
         if ((size_t) dev >= q8_.size() || q8_n_[(size_t) dev] < floats) {
             throw q4::error("GPU backend: the fast GEMV's input scratch was not reserved for " +
@@ -673,7 +723,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     // overrides the per-class choice
     int fast_prec() const {
         const int p = fast_prec_env();
-        return p == 1 || p == 2 ? p : (fast_cls_ != 0 && fast_cls_ & prec2_ ? 2 : 1);
+        if (p == 1 || p == 2) {
+            return p;
+        }
+#if defined(Q4_GPU_HIP)
+        if (fast_cls_ == q4fast_attn) {
+            return 2;
+        }
+#endif
+        return fast_cls_ != 0 && fast_cls_ & prec2_ ? 2 : 1;
     }
     static int fast_prec_env() {
         static const int p = [] {

@@ -3,7 +3,9 @@
 // q4g_hc.cu - the CUDA / HIP / emulation entry points and launchers of the hyper-connection kernels
 // (gpu/q4k_hc.h, docs/qwen4moe/GPU_DESIGN.md 4.6). The SYCL twin is sycl/q4s_hc.cpp.
 //
-//   void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);      the stream mixer; grid (ceil(n_embd/16), T)
+//   void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);      the stream mixer; grid (ceil(n_embd/16), T), or, on
+//                                                                  the AMD body (gpu/q4k_hc_amd.h: a gate row read
+//                                                                  once for 16 tokens), grid (ceil(n_embd/16), ceil(T/16))
 //   void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a); the residual scatter; grid T*hc*n_embd/256
 //   void q4g_hc_check();                                           at context creation (rule R4): every instance the
 //                                                                  launchers use runs NT threads on this device
@@ -12,7 +14,10 @@
 // error); a type without a decoder or a bad shape throws q4::error before anything is queued.
 
 #include "q4k_hc.h"
+#include "q4k_hc_amd.h"  // the AMD body of the stream mixer (a HIP build only; nothing else sees it)
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 // the work-group size of every hyper-connection launch (rule R4: the launchers launch exactly NT threads). 256 gives
@@ -31,8 +36,45 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_entry(cons
     q4k_hc_combine<NT>(q4_item(), lds, a);
 }
 
+#if defined(Q4_HCA)
+template <int NT, uint32_t TYPE>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_b_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_b<NT, TYPE>(q4_item(), lds, a);
+}
+#endif
+
 void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a) {
     q4a_check_hc_mix(a);
+#if defined(Q4_HCA)
+    // The AMD body (gpu/q4k_hc_amd.h): a gate row read once for 16 tokens, bit for bit the canonical result. It needs
+    // the 16-segments-of-16 rank and a chunk of at least 16 tokens; a shorter chunk keeps the canonical body, where the
+    // row is read once a token anyway and there is nothing to share. MAYA_Q4_GPU_HC16=0: the canonical body everywhere.
+    static const bool b16 = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_HC16");
+        return e == nullptr || (std::strcmp(e, "0") != 0 && std::strcmp(e, "old") != 0);
+    }();
+    if (b16 && a.w_up.n_in == Q4_HCA_K && a.ldl % 4 == 0 && a.T >= Q4_HCA_T) {
+        void (*kb)(const q4a_hc_mix) = nullptr;
+        switch (a.w_up.type) {
+#define Q4_CASE_B(T)                                          \
+    case q4::T_##T:                                           \
+        kb = &q4k_hc_up_mix_b_entry<q4g_hc_mix_nt, q4::T_##T>; \
+        break;
+            Q4_WTYPES(Q4_CASE_B)
+#undef Q4_CASE_B
+            default:
+                break;
+        }
+        if (kb != nullptr) {
+            const unsigned gx = (unsigned) ((a.n_embd + 15) / 16);
+            const unsigned gy = (unsigned) ((a.T + Q4_HCA_T - 1) / Q4_HCA_T);
+            Q4_LAUNCH(kb, dim3(gx, gy, 1u), dim3((unsigned) q4g_hc_mix_nt), 0, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+    }
+#endif
     void (*k)(const q4a_hc_mix) = nullptr;
     switch (a.w_up.type) {
 #define Q4_CASE(T)                                                \
@@ -64,5 +106,12 @@ void q4g_hc_check() {
                      "q4k_hc_up_mix<256, " #T ">");
     Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
+#if defined(Q4_HCA)
+#    define Q4_CASE_B(T)                                                                                       \
+        q4g_check_kernel(&q4k_hc_up_mix_b_entry<q4g_hc_mix_nt, q4::T_##T>, q4g_hc_mix_nt,                    \
+                         "q4k_hc_up_mix_b<256, " #T ">");
+    Q4_WTYPES(Q4_CASE_B)
+#    undef Q4_CASE_B
+#endif
     q4g_check_kernel(&q4k_hc_combine_entry<q4g_hc_combine_nt>, q4g_hc_combine_nt, "q4k_hc_combine<256>");
 }

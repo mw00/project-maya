@@ -760,8 +760,13 @@ Q4T_CASE(epilogues) {
 // ----------------------------------------------------------------------------------------------------------------
 // parity: the hash of every result of "types" at T = 1, 3, 8 (cases run in the order of the file)
 
-// Recorded on the emulation at width 32; 0 = not recorded yet (the case then only prints the value).
+// Recorded on the emulation at width 32; HIP has its own value because its default launcher keeps a long row whole
+// (a different, fixed reduction from the chunked generic plan). 0 = not recorded yet (the case then only prints it).
+#if defined(Q4_GPU_HIP)
+constexpr uint64_t k_parity_hash = 0x562e658f5a99c515ull;
+#else
 constexpr uint64_t k_parity_hash = 0x63df6d7f8970e4abull;
+#endif
 
 Q4T_CASE(parity) {
     q4t::note("  hash of the fast results: 0x%016" PRIx64 "\n", g_hash);

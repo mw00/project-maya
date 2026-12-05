@@ -112,7 +112,17 @@ bool q4g_moevf_supported(uint32_t type, uint64_t row_bytes) {
 
 void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int force_nck) {
     q4f_check(a, prec, "gemv_fast");
-    const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck);
+    q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck);
+#if defined(Q4_GPU_HIP)
+    // RDNA: use the whole row in one item when halving the rows per work-group makes it fit. The default plan chunks
+    // first; on gfx1151 that needlessly repeats the staging barriers of every 2048-value projection.
+    if (force_g == 0 && force_nck == 0 && p.nck > 1 && p.G < 16) {
+        const q4f_plan whole = q4f_plan_of(a, q4_gemv_tc(a.T), 2 * p.G, 1);
+        if (whole.stage <= (int) q4f_budget) {
+            p = whole;
+        }
+    }
+#endif
     q4f_check(a, prec, "gemv_fast", &p);
     if (a.w.n_out == 0) {
         return;

@@ -64,6 +64,10 @@ struct q4a_mm {
     const int32_t * cols = nullptr;     // gather/scatter: column t reads x row cols[t] and writes y row cols[t]
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
+    // The activation columns' power-of-two scales, one per column, when the caller has already computed them (the AMD
+    // prompt bodies' fast path): csx[t] scales column t of x (the column q4k_mm_col gives, the one the fast GEMV's
+    // quantisation would use) so that its values fit an F16. A null pointer leaves each body computing its own.
+    float * csx = nullptr;
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts
