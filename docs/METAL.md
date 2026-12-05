@@ -6,7 +6,7 @@ Experimental: GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Meta
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`maya-vision`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
-DeepSeek-V4.1-Flash and Qwen-3.8-Flash-Next are NVIDIA / AMD only for now. MiniMax-M3.1-Flash has its own
+DeepSeek-V4.1-Flash, Qwen-3.8-Flash-Next and Qwen4-35B-A3B (Strata) are NVIDIA / AMD only for now. MiniMax-M3.1-Flash has its own
 Metal engine (below): newer and rougher than GLM's, text only, and not wired into the setup yet.
 
 **Status: experimental.** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
