@@ -14,6 +14,9 @@ namespace maya::kernels::cpu::iq3v {
 /// AVX-VNNI, 5 AVX-512 F BW VL DQ VBMI BITALG VNNI (grid codes in registers).
 void rows_iq3xxs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                  int r1);
+/// IQ3_S, v: 1 AVX-512 F BW VL DQ VBMI BITALG VNNI (nibble-packed 512B vpermi2b grid tables + L1 scale table).
+void rows_iq3s(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
+               int r1);
 /// IQ4_XS, v: 1 AVX2, 2 AVX2 + AVX-VNNI, 3 AVX-512 F BW VL DQ VBMI BITALG VNNI.
 void rows_iq4xs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                 int r1);
