@@ -1012,8 +1012,8 @@ int g_iq2v = 0, g_iq2sv = 0;
 bool g_iq2v_multi = false, g_iq2sv_multi = false;
 // IQ3_XXS's / IQ4_XS's second-generation rows (maya/kernels/cpu/iq3v_rows.hpp): the form own() took (0: IQ3_XXS the
 // rows above, IQ4_XS the native lane's), and whether a call of several tokens takes it too (else those rows)
-int g_iq3v = 0, g_iq4v = 0;
-bool g_iq3v_multi = false, g_iq4v_multi = false;
+int g_iq3v = 0, g_iq3sv = 0, g_iq4v = 0;
+bool g_iq3v_multi = false, g_iq3sv_multi = false, g_iq4v_multi = false;
 
 template <int TY, int NT>
 void x512_pass(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
@@ -1156,7 +1156,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
         if (g_x512_18) return x512_rows<18>(w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<18>(w, rb, n, act, nt, out, r0, r1);
     }
-    if (type == GGML_TYPE_IQ3_S) return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ3_S) {
+        if (g_iq3sv > 0 && (nt == 1 || g_iq3sv_multi)) return kc::iq3v::rows_iq3s(g_iq3sv, w, rb, n, act, nt, out, r0, r1);
+        return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
@@ -1332,10 +1335,12 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
     const bool keep = gflag != nullptr && *gflag;
     if (gflag != nullptr) *gflag = variant == 2;
     int* gv = type == GGML_TYPE_IQ2_XXS ? &g_iq2v : type == GGML_TYPE_IQ2_S ? &g_iq2sv :
-              type == GGML_TYPE_IQ3_XXS ? &g_iq3v : type == GGML_TYPE_IQ4_XS ? &g_iq4v : nullptr;
-    const int keep_v = gv != nullptr ? *gv : 0;   // (IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS: variant 2 + v = the second-
+              type == GGML_TYPE_IQ3_XXS ? &g_iq3v : type == GGML_TYPE_IQ3_S ? &g_iq3sv :
+              type == GGML_TYPE_IQ4_XS ? &g_iq4v : nullptr;
+    const int keep_v = gv != nullptr ? *gv : 0;   // (IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS: variant 2 + v = the second-
     if (gv != nullptr) *gv = variant >= 3 ? variant - 2 : 0;   //  generation form v, for every call while timed)
-    bool* gm = type == GGML_TYPE_IQ3_XXS ? &g_iq3v_multi : type == GGML_TYPE_IQ4_XS ? &g_iq4v_multi : nullptr;
+    bool* gm = type == GGML_TYPE_IQ3_XXS ? &g_iq3v_multi : type == GGML_TYPE_IQ3_S ? &g_iq3sv_multi :
+               type == GGML_TYPE_IQ4_XS ? &g_iq4v_multi : nullptr;
     const bool keep_m = gm != nullptr && *gm;
     if (gm != nullptr) *gm = true;
     double best = 1e30;
@@ -1759,12 +1764,47 @@ bool own(int type) {
                     g_iq3v_multi = true;   // (the rows above differ from ggml-cpu's dot here: the form for every call)
                 }
             }
+        } else if (k == 1) {   // (IQ3_S: second-generation AVX-512 VBMI+VNNI nibble-vpermi2b form, checked & timed)
+            static const bool v_on = [] {   // (DS4_IQ3SV=0: disable second-generation IQ3_S form)
+                const char* e = std::getenv("DS4_IQ3SV");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            bool vok1 = v_on && isa().z512;
+            if (vok1) {
+                g_iq3sv = 1;
+                g_iq3sv_multi = true;
+                vok1 = own_check(type);
+                g_iq3sv = 0;
+                g_iq3sv_multi = false;
+            }
+            double tv1 = 1e30;
+            if (vok1) {
+                for (int it = 0; it < 5; ++it) tv1 = std::min(tv1, time_variant(type, 3, nt, &big));
+                tv = tv1;
+            }
+            vrep += " v1 " + (vok1 ? std::to_string((int) tv1) : std::string("-"));
+            if (vok1 && tv < std::min(tb, tg)) {
+                g_iq3sv = 1;
+                const bool g2 = gflag != nullptr && *gflag;
+                if (g2 ? good_g : good) {
+                    double to4 = 1e30, tv4 = 1e30;
+                    for (int it = 0; it < 3; ++it) {
+                        to4 = std::min(to4, time_variant(type, g2 ? 2 : 1, 4, &big));
+                        tv4 = std::min(tv4, time_variant(type, 3, 4, &big));
+                    }
+                    g_iq3sv_multi = tv4 < to4;
+                    vrep += " | 4 tokens: before " + std::to_string((int) to4) + " us, v1 " + std::to_string((int) tv4) +
+                            " us";
+                } else {
+                    g_iq3sv_multi = true;
+                }
+            }
         }
         ok[k] = std::min(std::min(tb, tg), tv) < 0.9 * tn;
         if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
             std::fprintf(stderr, "ds4: CPU lane %s rows (%d token%s): native %.0f us, ours %.0f us%s -> %s\n",
                          ggml_type_name((ggml_type) type), nt, nt > 1 ? "s" : "", tn, tb, ((gflag != nullptr ? std::string(" (second form: gather / one table ") + std::to_string((int) tg) + " us)" : std::string()) + vrep).c_str(),
-                         ok[k] ? ((k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : 0) > 0 ? (std::string("ours (v") + std::to_string(k == 2 ? g_iq2v : k == 3 ? g_iq2sv : g_iq3v) + ")").c_str() : gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");
+                         ok[k] ? ((k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : k == 1 ? g_iq3sv : 0) > 0 ? (std::string("ours (v") + std::to_string(k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : g_iq3sv) + ")").c_str() : gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");
     });
     return ok[k];
 #else
