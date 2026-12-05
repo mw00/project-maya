@@ -160,6 +160,10 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         a.y[(int64_t) r * 2 * E + i] = i < E ? a.a[(r / hc) * E + i] : a.b[(int64_t) r * E + (i - E)];
     } else if (OP == q4fb_moe_gather) {
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (r / a.k0) * E + i];
+    } else if (OP == q4fb_rows_gather) {
+        a.y[(int64_t) r * E + i] = a.a[(int64_t) (a.idx[r] / a.k0) * E + i];
+    } else if (OP == q4fb_rows_scatter) {
+        a.y[(int64_t) a.idx[r] * E + i] = a.a[(int64_t) r * E + i];
     } else if (OP == q4fb_moe_combine) {
         const int64_t s0 = (int64_t) r * a.k0;
         float         o  = a.a[s0 * E + i] * a.w[s0];
@@ -418,6 +422,8 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_tap, a.n, a.T)
         Q4FB_ELEM(q4fb_mtp_cat, (int64_t) 2 * a.n, (int64_t) a.T * a.hc)
         Q4FB_ELEM(q4fb_moe_gather, a.n, (int64_t) a.T * a.k0)
+        Q4FB_ELEM(q4fb_rows_gather, a.n, a.T)
+        Q4FB_ELEM(q4fb_rows_scatter, a.n, a.T)
         Q4FB_ELEM(q4fb_moe_combine, a.n, a.T)
         Q4FB_ELEM(q4fb_ple_gated, a.n, (int64_t) a.T * a.hc)
         Q4FB_ELEM(q4fb_kv_write, (int64_t) a.kv.nkv * a.kv.hd, a.T)
@@ -465,6 +471,8 @@ void q4fb_check() {
     Q4FB_CK(q4fb_tap)
     Q4FB_CK(q4fb_mtp_cat)
     Q4FB_CK(q4fb_moe_gather)
+    Q4FB_CK(q4fb_rows_gather)
+    Q4FB_CK(q4fb_rows_scatter)
     Q4FB_CK(q4fb_moe_combine)
     Q4FB_CK(q4fb_ple_gated)
     Q4FB_CK(q4fb_kv_write)

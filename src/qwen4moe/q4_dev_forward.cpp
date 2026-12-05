@@ -102,6 +102,12 @@ struct runner {
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
             const int32_t * cols = nullptr) {
+        mm_on(f.L, w, x, ldx, Tn, y, ldy, epi, alpha, n_lo, y2, ldy2, cols);
+    }
+
+    void mm_on(const q4_launch & l, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y,
+               int64_t ldy, int32_t epi = 0, float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr,
+               int64_t ldy2 = 0, const int32_t * cols = nullptr) {
         if (w.data == nullptr) {
             throw error("GPU backend: a weight the step needs is not on the device");
         }
@@ -118,13 +124,14 @@ struct runner {
         a.y2    = y2;
         a.ldy2  = (int32_t) ldy2;
         a.cols  = cols;
-        f.ops->mm(f.L, a);
+        f.ops->mm(l, a);
     }
 
     // the grouped product of a layer's routed experts (a FITQ expert tensor: gpu/q4k_fitq.h): one launch over the
     // tiles (expert, first column position, columns), column position c reading x row cols[c] into y row cols[c]
     void mm_grouped(const q4_wdesc & w, const float * x, int64_t ldx, int64_t n_cols, float * y, int64_t ldy,
-                    const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert) {
+                    const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert,
+                    const q4_launch * on = nullptr) {
         q4a_mm a{};
         a.w          = w;
         a.x          = x;
@@ -136,7 +143,7 @@ struct runner {
         a.tiles      = tiles;
         a.n_tiles    = n_tiles;
         a.col_expert = col_expert;
-        f.ops->mm(f.L, a);
+        f.ops->mm(on != nullptr ? *on : f.L, a);
     }
 
     void norm(const float * x, int64_t ldx, float * y, int64_t ldy, int64_t rows, int64_t n, const q4w_vec & w,
@@ -161,7 +168,7 @@ struct runner {
     }
 
     void elem(int32_t op, const float * a, int64_t lda, const float * b, int64_t ldb, float * y, int64_t ldy,
-              int64_t rows, int64_t n) {
+              int64_t rows, int64_t n, const q4_launch * on = nullptr) {
         q4a_elem e{};
         e.op   = op;
         e.a    = a;
@@ -172,7 +179,7 @@ struct runner {
         e.ldy  = (int32_t) ldy;
         e.rows = (int32_t) rows;
         e.n    = (int32_t) n;
-        f.ops->elem(f.L, e);
+        f.ops->elem(on != nullptr ? *on : f.L, e);
     }
 
     q4a_fb fb0(int32_t op) const {
@@ -459,6 +466,103 @@ struct runner {
         mm(L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
     }
 
+    // expert parallel: the products of the experts device X holds for the columns routed to them (in `cols` order,
+    // expert by expert: positions first[e] .. first[e + 1] - 1), on X's queue; marks them in `elsewhere`. Returns
+    // the columns it took (their slots are in X.idx0, their results will be in X.y, compact)
+    int64_t ep_launch(q4_fwd_ep & X, int il, const std::vector<int32_t> & first, const std::vector<int32_t> & cols,
+                      std::vector<char> & elsewhere, int64_t nff) {
+        const q4w_layer &    HL = f.plan->host.layers[(size_t) il];
+        const q4w_layer &    EL = X.views->layers[(size_t) il];
+        std::vector<int32_t> idx;
+        std::vector<int64_t> ex, q0;  // the experts, their first compact position
+        for (int64_t e = 0; e < d.ne; ++e) {
+            if (first[(size_t) e + 1] == first[(size_t) e] || (size_t) e >= HL.expert_dev.size() ||
+                HL.expert_dev[(size_t) e] != X.dev || HL.expert_tier[(size_t) e] != q4w_tier::vram) {
+                continue;
+            }
+            elsewhere[(size_t) e] = 1;
+            ex.push_back(e);
+            q0.push_back((int64_t) idx.size());
+            idx.insert(idx.end(), cols.begin() + first[(size_t) e], cols.begin() + first[(size_t) e + 1]);
+        }
+        const int64_t n1 = (int64_t) idx.size();
+        if (n1 == 0) {
+            return 0;
+        }
+        q0.push_back(n1);
+        // this device: the columns' input rows (token row of slot s: s / k0), gathered compactly, then over to X
+        f.ops->copy(f.L, X.idx0, idx.data(), idx.size() * sizeof(int32_t));
+        q4a_fb g = fb0(q4fb_rows_gather);
+        g.T      = (int32_t) n1;
+        g.n      = (int32_t) d.E;
+        g.k0     = (int32_t) d.k0;
+        g.idx    = X.idx0;
+        g.a      = B(B_CUR);
+        g.y      = X.x0;
+        f.fb->fb(f.L, g);
+        f.ops->copy_peer(X.dev, X.x, f.L.dev, X.x0, (size_t) n1 * (size_t) d.E * sizeof(float));
+        const q4_launch LX{X.dev, q4_queue_compute};
+        const bool      merged  = EL.gate_up_exps.experts != nullptr;
+        const bool      grouped = merged && EL.gate_up_exps.fq != nullptr && EL.down_exps.fq != nullptr &&
+                             EL.down_exps.experts != nullptr && n1 > 64;
+        auto view = [&](const q4_wdesc & w, int64_t e) {
+            const auto it = X.slots.find(w.experts);
+            if (it == X.slots.end() || (size_t) e >= it->second->size() || (*it->second)[(size_t) e] == nullptr) {
+                throw error("GPU backend: expert " + std::to_string(e) + " of layer " + std::to_string(il) +
+                            " is not on device " + std::to_string(X.dev));
+            }
+            q4_wdesc v      = w;
+            v.data          = (*it->second)[(size_t) e];
+            v.experts       = nullptr;
+            v.fq_slice      = (int32_t) e;
+            v.expert_stride = 0;
+            return v;
+        };
+        int32_t * g_tiles = nullptr, * g_cexp = nullptr;
+        int32_t   n_tiles = 0;
+        if (grouped) {
+            std::vector<int32_t> tiles, cexp((size_t) n1);
+            for (size_t i = 0; i < ex.size(); ++i) {
+                for (int64_t b = q0[i]; b < q0[i + 1]; b += 64) {
+                    tiles.push_back((int32_t) ex[i]);
+                    tiles.push_back((int32_t) b);
+                    tiles.push_back((int32_t) std::min<int64_t>(64, q0[i + 1] - b));
+                }
+                for (int64_t q = q0[i]; q < q0[i + 1]; ++q) {
+                    cexp[(size_t) q] = (int32_t) ex[i];
+                }
+            }
+            n_tiles = (int32_t) (tiles.size() / 3);
+            g_tiles = X.grp;
+            g_cexp  = X.grp + 3 * (f.T_cap * d.k0 + d.ne);
+            f.ops->copy(LX, g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
+            f.ops->copy(LX, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
+            mm_grouped(EL.gate_up_exps, X.x, d.E, n1, X.gu, 2 * nff, X.ident, g_tiles, n_tiles, g_cexp, &LX);
+        } else {
+            for (size_t i = 0; i < ex.size(); ++i) {
+                const int64_t n = q0[i + 1] - q0[i];
+                if (merged) {
+                    mm_on(LX, view(EL.gate_up_exps, ex[i]), X.x + q0[i] * d.E, d.E, n, X.gu + q0[i] * 2 * nff,
+                          2 * nff);
+                } else {
+                    mm_on(LX, view(EL.gate_exps, ex[i]), X.x + q0[i] * d.E, d.E, n, X.gu + q0[i] * 2 * nff, 2 * nff);
+                    mm_on(LX, view(EL.up_exps, ex[i]), X.x + q0[i] * d.E, d.E, n, X.gu + q0[i] * 2 * nff + nff,
+                          2 * nff);
+                }
+            }
+        }
+        elem(q4_elem_swiglu, X.gu, 2 * nff, X.gu + nff, 2 * nff, X.act, nff, n1, nff, &LX);
+        if (grouped) {
+            mm_grouped(EL.down_exps, X.act, nff, n1, X.y, d.E, X.ident, g_tiles, n_tiles, g_cexp, &LX);
+        } else {
+            for (size_t i = 0; i < ex.size(); ++i) {
+                mm_on(LX, view(EL.down_exps, ex[i]), X.act + q0[i] * nff, nff, q0[i + 1] - q0[i], X.y + q0[i] * d.E,
+                      d.E);
+            }
+        }
+        return n1;
+    }
+
     // ---- MoE (q4_ref.cpp ffn_layer): the router's logits are read back, the routing runs on the host
     void moe(int il, const q4w_layer & L) {
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
@@ -557,6 +661,13 @@ struct runner {
         g.y      = B(B_XS);
         f.fb->fb(f.L, g);
         const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
+        // expert parallel: the experts a further device holds run there first (it works while this device computes
+        // the others); their results come back after this device's products
+        std::vector<char>    elsewhere((size_t) ne, 0);
+        std::vector<int64_t> ep_n(f.ep.size(), 0);
+        for (size_t k = 0; k < f.ep.size(); ++k) {
+            ep_n[k] = ep_launch(f.ep[k], il, first, cols, elsewhere, nff);
+        }
         // FITQ experts at a prompt's size: one grouped launch a projection (tiles of <= 64 columns a expert)
         const bool grouped = merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
                              L.gate_up_exps.experts != nullptr && L.down_exps.experts != nullptr &&
@@ -566,7 +677,7 @@ struct runner {
         if (grouped) {
             std::vector<int32_t> tiles, cexp((size_t) (T * k0));
             for (int64_t e = 0; e < ne; ++e) {
-                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1]; b += 64) {
+                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += 64) {
                     tiles.push_back((int32_t) e);
                     tiles.push_back((int32_t) b);
                     tiles.push_back((int32_t) std::min<int64_t>(64, first[(size_t) e + 1] - b));
@@ -580,11 +691,14 @@ struct runner {
             g_cexp  = f.dev_grp + 3 * (T * k0 + ne);
             f.ops->copy(f.L, g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
             f.ops->copy(f.L, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
-            mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles, g_cexp);
+            if (n_tiles > 0) {  // (none: every routed expert is on a further device)
+                mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles,
+                           g_cexp);
+            }
         }
         for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-            if (n == 0) {
+            if (n == 0 || elsewhere[(size_t) e]) {
                 continue;
             }
             const int32_t * c = f.dev_i32 + b;
@@ -596,15 +710,29 @@ struct runner {
             }
         }
         elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
-        if (grouped) {
+        if (grouped && n_tiles > 0) {
             mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp);
         }
         for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-            if (n > 0) {
+            if (n > 0 && !elsewhere[(size_t) e]) {
                 mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
                    f.dev_i32 + b);
             }
+        }
+        for (size_t k = 0; k < f.ep.size(); ++k) {  // the further devices' results into their slot rows
+            if (ep_n[k] == 0) {
+                continue;
+            }
+            q4_fwd_ep & X = f.ep[k];
+            f.ops->copy_peer(f.L.dev, X.y0, X.dev, X.y, (size_t) ep_n[k] * (size_t) d.E * sizeof(float));
+            q4a_fb sc = fb0(q4fb_rows_scatter);
+            sc.T      = (int32_t) ep_n[k];
+            sc.n      = (int32_t) d.E;
+            sc.idx    = X.idx0;
+            sc.a      = X.y0;
+            sc.y      = B(B_DOWN);
+            f.fb->fb(f.L, sc);
         }
         const bool sh = L.down_sh.data != nullptr;
         if (sh) {

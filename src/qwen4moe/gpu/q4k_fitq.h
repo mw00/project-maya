@@ -773,6 +773,9 @@ Q4_DEV void q4k_fitq_gout(const q4_item & it, unsigned char * lds, const q4a_fit
         for (int t = 0; t < tn; ++t) {
             const int        e   = g.mm.col_expert[t0 + t];
             const uint8_t *  sp  = g.experts[e];
+            if (sp == nullptr) {  // an expert this device does not hold (expert parallel: computed elsewhere)
+                continue;
+            }
             const uint16_t * srw = reinterpret_cast<const uint16_t *>(sp + g.off_s_row);
             const float      sc  = g.codes[e] >= 0 ? g.units[e] * q4_f16_to_f32(srw[sr]) : q4_f16_to_f32(srw[sr]);
             ys[t * 128 + tid]    = g.raw[(int64_t) (t0 + t) * g.mm.w.n_out + sr] * sc;
@@ -798,6 +801,9 @@ Q4_DEV void q4k_fitq_gout(const q4_item & it, unsigned char * lds, const q4a_fit
         a.cols          = g.mm.cols + t0;
         for (int t = 0; t < tn; ++t) {
             const int        e   = g.mm.col_expert[t0 + t];
+            if (g.experts[e] == nullptr) {
+                continue;
+            }
             const uint32_t * osg = g.rot_out > 1 ? reinterpret_cast<const uint32_t *>(g.experts[e] + g.off_out_signs)
                                                  : nullptr;
             const bool       neg = osg != nullptr && ((osg[sr >> 5] >> (sr & 31)) & 1u);

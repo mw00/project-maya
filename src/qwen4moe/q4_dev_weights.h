@@ -97,6 +97,7 @@ struct q4w_layer {
     int32_t               n_ff     = 0;  // hp.n_ff_exp[il]
     int32_t               n_expert = 0;
     std::vector<q4w_tier> expert_tier;   // [n_expert]
+    std::vector<int8_t>   expert_dev;    // [n_expert]: the device of a VRAM expert (expert parallel: any), else -1
     q4_wdesc              shexp_gate_inp, gate_sh, up_sh, down_sh;
 
     // MTP block
@@ -127,7 +128,9 @@ struct q4w_tensor {
     const float *           host_vec = nullptr;  // vec: the host copy
     // filled by q4w_upload
     uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
-    std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
+    std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots (on dev)
+    std::vector<uint8_t *>  ep_ptrs;             // expert parallel: the slots of experts on other devices
+    std::vector<void *>     ep_dtable;           // and each device's table ([n_dev]; nullptr: none there)
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
     // a FITQ tensor (q4_fitq.h): its side data; its experts are records of their own sizes (expert_bytes: the
     // largest, a slot's size), always in per-expert slots and a table
@@ -155,6 +158,11 @@ struct q4w_options {
     std::vector<uint32_t> hot;
     bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
                                                   // with every expert resident (tests: the tables' path)
+    // expert parallel: the routed-expert bytes each further device may hold (devices budget.size() .. after the
+    // layers' devices). The layers stay on the budget's devices; every routed expert may take a VRAM slot on any
+    // device, each layer's experts spread evenly (the device with fewest of that layer that has room), and a device
+    // computes the experts it holds (q4_dev_forward.cpp). Empty: one device or a layer split.
+    std::vector<uint64_t> ep_budget;
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -163,7 +171,8 @@ struct q4w_options {
 // Move-only (the host views point into host_vecs).
 struct q4w_plan {
     const q4::model *       m         = nullptr;
-    int                     n_dev     = 1;
+    int                     n_dev     = 1;  // the layers' devices, then the expert-parallel ones (q4w_options)
+    int                     n_layer_dev = 1;  // the devices the layers are split over (0 .. n_layer_dev - 1)
     uint32_t                n_layer   = 0;  // trunk layers
     uint32_t                n_planned = 0;  // planned layers: n_layer, plus the MTP block with options.mtp
     std::vector<int>        layer_dev;      // [n_planned]
@@ -172,6 +181,9 @@ struct q4w_plan {
     std::vector<q4w_tensor> tensors;
     q4w_views               host;  // over the mapped file and the host copies of the vectors
     q4w_views               dev;   // after q4w_upload: device pointers (empty views before; host-only ones stay empty)
+    // expert parallel, after q4w_upload: per device (index = device; devices >= n_layer_dev), each planned layer's
+    // routed-expert descriptors over that device's table (the other fields stay empty)
+    std::vector<q4w_views>  dev_ep;
     q4_wdesc                ple_tab;  // the PLE table (host view; never uploaded), with the scale below
     float                   ple_scale     = 1.0f;
     bool                    has_ple_scale = false;

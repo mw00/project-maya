@@ -267,6 +267,7 @@ struct args {
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
+    std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: expert parallel)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -742,6 +743,22 @@ std::string parse_args(int argc, char ** argv, args & a) {
                     return "--reserve-gb needs a number of GB, 0 or more";
                 }
             }
+            if (f == "--gpus") {  // device indices of the GPU backend's runtime, comma-separated
+                a.gpus.clear();
+                size_t at = 0;
+                while (at <= v.size()) {
+                    const size_t c = std::min(v.find(',', at), v.size());
+                    const std::string x = v.substr(at, c - at);
+                    char *     end = nullptr;
+                    const long n   = std::strtol(x.c_str(), &end, 10);
+                    if (x.empty() || end != x.c_str() + x.size() || n < 0 || n > 63 ||
+                        std::find(a.gpus.begin(), a.gpus.end(), (int) n) != a.gpus.end()) {
+                        return "--gpus needs device numbers 0 to 63, comma-separated, each once (e.g. 0,1)";
+                    }
+                    a.gpus.push_back((int) n);
+                    at = c + 1;
+                }
+            }
             a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
                    f == "--kv-resident" || f == "--dflash") {
@@ -1143,6 +1160,7 @@ int run(int argc, char ** argv) {
             g.kv_type   = a.kv;  // (the backend refuses a KV type it does not build yet)
             g.mtp        = mtp;
             g.repeatable = a.repeatable;  // the canonical paths only
+            g.devices    = a.gpus;        // two or more: the routed experts spread over them (expert parallel)
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1331,7 +1349,7 @@ int run(int argc, char ** argv) {
     const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     bool          mib_given = false;
     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
-    if (!a.gpu_only.empty()) {
+    if (!a.gpu_only.empty() && a.backend != gpu_name) {
         std::string s;
         for (const std::string & g : a.gpu_only) {
             s += (s.empty() ? "" : ", ") + g;

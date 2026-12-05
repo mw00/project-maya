@@ -18,9 +18,27 @@
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
+
+// Expert parallel (q4w_options::ep_budget): a further device that computes the routed experts it holds. At an MoE
+// layer the step gathers the input rows of the columns routed to its experts (compactly, expert by expert), copies
+// them over, runs the products there while the layers' device computes the other experts, and scatters the results
+// back into the slot rows the combine reads. Same bits as one device (the same kernels on the same rows).
+struct q4_fwd_ep {
+    int               dev   = 0;
+    const q4w_views * views = nullptr;  // the plan's dev_ep[dev]
+    std::unordered_map<const void *, const std::vector<uint8_t *> *> slots;  // a table there -> its experts' slots
+    // on dev, [T_cap * k0] rows each: the inputs, gate/up rows, activations, results; the identity columns; the
+    // grouped product's tiles and columns' experts ([4 * (T_cap * k0 + n_expert)])
+    float *   x = nullptr, * gu = nullptr, * act = nullptr, * y = nullptr;
+    int32_t * ident = nullptr, * grp = nullptr;
+    // on the layers' device: the gathered inputs, the results back ([T_cap * k0] rows), the columns' slots
+    float *   x0 = nullptr, * y0 = nullptr;
+    int32_t * idx0 = nullptr;
+};
 
 // The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T is the host's (no graphs yet).
 enum : int32_t {
@@ -43,6 +61,8 @@ enum : int32_t {
     q4fb_ple_conv,     // the dilated causal conv of a [T][D] over the history (st), silu; y (res) += c + conv
     q4fb_tap,          // y[t][i] = (sum_s a[t][s][i]) * alpha         T, n = E, hc (backend::tap_read)
     q4fb_mtp_cat,      // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]   (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
+    q4fb_rows_gather,  // y[r][:] = a[idx[r] / k0][:]                   rows T, n (expert parallel: a device's columns)
+    q4fb_rows_scatter, // y[idx[r]][:] = a[r][:]                        rows T, n (and their results back)
     q4fb_n_ops
 };
 
@@ -95,6 +115,7 @@ struct q4_fwd {
     int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
     int32_t *       dev_grp = nullptr;    // [4 * (T_cap * k0 + n_expert)]: a grouped FITQ product's tiles, columns' experts
+    std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut

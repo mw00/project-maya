@@ -233,8 +233,25 @@ class dev_backend final : public q4::backend {
         wo.embd    = 0;
         wo.backend = di.backend;
         const q4_mem_knobs knobs = q4_mem_knobs_env();
-        const q4_mem_split ms =
-            q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, dev_need(m, lay.bytes, kv_bytes), knobs, plan_);
+        // expert parallel (--gpus with two devices or more): every further device holds routed experts and computes
+        // them (q4_dev_forward.h q4_fwd_ep); its buffers come first, its weights get the rest of its memory
+        const int      n_ep    = opt.devices.size() > 1 ? ops_->n_devices() - 1 : 0;
+        const uint64_t ep_rows = (uint64_t) Tc_ * (uint64_t) k0;
+        int64_t        nff_max = 1;
+        for (uint32_t x : hp.n_ff_exp) {
+            nff_max = std::max<int64_t>(nff_max, x);
+        }
+        const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
+                                      16 * (ep_rows + hp.n_expert) + (4u << 10);
+        q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
+        need.fixed += (uint64_t) n_ep * (8 * ep_rows * hp.n_embd + 4 * ep_rows + (4u << 10));
+        for (int dv = 1; dv <= n_ep; ++dv) {
+            const uint64_t u = q4_dev_usable(ops_->info(dv), opt.vram_reserve, q4::os::query_memory(), knobs.vram_cap);
+            // its buffers and the products' scratch the backend grows on first use (gpu/q4g_backend.cu)
+            const uint64_t keep = ep_dev_bytes + (256ull << 20);
+            wo.ep_budget.push_back(u > keep ? u - keep : 0);
+        }
+        const q4_mem_split ms = q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, need, knobs, plan_);
         q4w_upload(*ops_, plan_);
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt.lane_threads));
         tiers_->profile_out = knobs.profile_out;
@@ -287,6 +304,29 @@ class dev_backend final : public q4::backend {
         // a grouped FITQ product's tiles and its columns' experts (gpu/q4k_fitq.h): small, kept for every model
         f_.dev_grp = static_cast<int32_t *>(take(sizeof(int32_t) * 4 * ((uint64_t) Tc_ * k0 + (uint64_t) hp.n_expert)));
         f_.logits  = static_cast<float *>(take(b_logit));
+        for (int dv = 1; dv <= n_ep; ++dv) {
+            q4_fwd_ep X;
+            X.dev   = dv;
+            X.views = &plan_.dev_ep[(size_t) dv];
+            for (const q4w_tensor & t : plan_.tensors) {
+                if ((size_t) dv < t.ep_dtable.size() && t.ep_dtable[(size_t) dv] != nullptr) {
+                    X.slots[t.ep_dtable[(size_t) dv]] = &t.ep_ptrs;
+                }
+            }
+            X.x     = static_cast<float *>(ep_take(dv, 4 * ep_rows * hp.n_embd));
+            X.y     = static_cast<float *>(ep_take(dv, 4 * ep_rows * hp.n_embd));
+            X.gu    = static_cast<float *>(ep_take(dv, 8 * ep_rows * (uint64_t) nff_max));
+            X.act   = static_cast<float *>(ep_take(dv, 4 * ep_rows * (uint64_t) nff_max));
+            X.ident = static_cast<int32_t *>(ep_take(dv, 4 * ep_rows));
+            X.grp   = static_cast<int32_t *>(ep_take(dv, 16 * (ep_rows + hp.n_expert)));
+            std::vector<int32_t> id((size_t) ep_rows);
+            std::iota(id.begin(), id.end(), 0);
+            ops_->copy(q4_launch{dv, q4_queue_compute}, X.ident, id.data(), id.size() * sizeof(int32_t));
+            X.x0   = static_cast<float *>(take(4 * ep_rows * hp.n_embd));
+            X.y0   = static_cast<float *>(take(4 * ep_rows * hp.n_embd));
+            X.idx0 = static_cast<int32_t *>(take(4 * ep_rows));
+            f_.ep.push_back(std::move(X));
+        }
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
         }
@@ -322,6 +362,17 @@ class dev_backend final : public q4::backend {
         info_.experts_ram   = n_tier[1];
         info_.embd_input    = false;
         info_.mtp           = mtp_;
+        for (int dv = 1; dv <= n_ep; ++dv) {
+            uint64_t held = 0;
+            for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
+                for (int8_t x : plan_.host.layers[il].expert_dev) {
+                    held += x == dv ? 1 : 0;
+                }
+            }
+            const q4_dev_info dj = ops_->info(dv);
+            info_.description += ", expert parallel: " + dj.name + " holds " + std::to_string(held) +
+                                 " routed experts (" + fmt_mib(plan_.dev_bytes[(size_t) dv]) + ")";
+        }
         if (mtp_) {
             info_.description += ", MTP block";
         }
@@ -338,6 +389,12 @@ class dev_backend final : public q4::backend {
         for (void * p : allocs_) {
             try {
                 ops_->release(0, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
+        for (const auto & dp : ep_allocs_) {
+            try {
+                ops_->release(dp.first, dp.second, q4_mem::device);
             } catch (...) {
             }
         }
@@ -1333,6 +1390,11 @@ class dev_backend final : public q4::backend {
         std::memcpy(state.data() + off, src, (size_t) (count * sizeof(float)));
     }
 
+    void * ep_take(int dev, uint64_t bytes) {
+        void * p = ops_->alloc(dev, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+        ep_allocs_.emplace_back(dev, p);
+        return p;
+    }
     void * take(uint64_t bytes) {
         void * p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         allocs_.push_back(p);
@@ -1388,6 +1450,7 @@ class dev_backend final : public q4::backend {
     std::vector<uint8_t>             rec_h_;
     q4_fwd                           f_;
     std::vector<void *>              allocs_;
+    std::vector<std::pair<int, void *>> ep_allocs_;  // expert parallel: the further devices' buffers
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;
     std::map<int32_t, rp_t>          rps_;

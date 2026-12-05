@@ -255,11 +255,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
     q4w_plan p;
     p.m       = &m;
-    p.n_dev   = opt.budget.empty() ? 1 : (int) opt.budget.size();
-    p.n_layer = hp.n_layer;
-    if (!opt.split.empty() && (int) opt.split.size() != p.n_dev) {
+    p.n_layer_dev = opt.budget.empty() ? 1 : (int) opt.budget.size();
+    p.n_dev       = p.n_layer_dev + (int) opt.ep_budget.size();
+    p.n_layer     = hp.n_layer;
+    if (!opt.split.empty() && (int) opt.split.size() != p.n_layer_dev) {
         throw error("q4w_make_plan: " + std::to_string(opt.split.size()) + " split proportions for " +
-                    std::to_string(p.n_dev) + " devices");
+                    std::to_string(p.n_layer_dev) + " devices");
     }
     if (!opt.max_alloc.empty() && (int) opt.max_alloc.size() != p.n_dev) {
         throw error("q4w_make_plan: max_alloc has " + std::to_string(opt.max_alloc.size()) + " entries for " +
@@ -353,6 +354,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
         L.down_exps = b.mat(t.ffn_down_exps, l, true);
         L.expert_tier.assign((size_t) L.n_expert, q4w_tier::vram);
+        L.expert_dev.assign((size_t) L.n_expert, -1);
         L.shexp_gate_inp = b.mat(t.ffn_gate_inp_shexp, l);
         L.gate_sh        = b.mat(t.ffn_gate_shexp, l);
         L.up_sh          = b.mat(t.ffn_up_shexp, l);
@@ -394,8 +396,10 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
 
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
-    const int n_dev = p.n_dev;
-    p.head_dev      = n_dev - 1;
+    const int n_dev  = p.n_dev;
+    const int n_ldev = p.n_layer_dev;  // the layers' devices (the rest hold routed experts only)
+    const bool ep    = n_dev > n_ldev;
+    p.head_dev       = n_ldev - 1;
     p.layer_dev.assign(p.n_planned, 0);
     // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; one expert's
     // bytes exactly and as device slots (each expert tensor's slot rounded up to the allocation alignment)
@@ -429,9 +433,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     const uint64_t embd_bytes = embd != nullptr && !w.output_tied ? alloc_bytes(*embd) : 0;
-    if (n_dev > 1) {
-        std::vector<double> share((size_t) n_dev, 0.0);
-        for (int d = 0; d < n_dev; ++d) {
+    if (n_ldev > 1) {
+        std::vector<double> share((size_t) n_ldev, 0.0);
+        for (int d = 0; d < n_ldev; ++d) {
             if (!opt.split.empty()) {
                 share[(size_t) d] = opt.split[(size_t) d] > 0.0f ? (double) opt.split[(size_t) d] : 0.0;
             } else {
@@ -459,7 +463,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         double end = total * share[0] / total_share;
         for (uint32_t il = 0; il < p.n_layer; ++il) {
             const double mid = cum + 0.5 * (double) (fixed[il] + routed[il]);
-            while (d < n_dev - 1 && mid > end) {
+            while (d < n_ldev - 1 && mid > end) {
                 ++d;
                 end += total * share[(size_t) d] / total_share;
             }
@@ -483,7 +487,10 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     if (w.output_tied && embd != nullptr) {
         need[(size_t) p.head_dev] += alloc_bytes(*embd);  // one tensor: the head's matrix and the embedding
     }
-    for (int d = 0; d < n_dev; ++d) {
+    for (int d = n_ldev; d < n_dev; ++d) {  // expert parallel: routed experts only
+        room[(size_t) d] = opt.ep_budget[(size_t) (d - n_ldev)];
+    }
+    for (int d = 0; d < n_ldev; ++d) {
         if (opt.budget.empty()) {
             continue;
         }
@@ -544,7 +551,41 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     uint64_t ram_left = opt.ram_experts;
-    for (int d = 0; d < n_dev; ++d) {
+    if (ep) {
+        // expert parallel: each expert in hot order to the device with fewest of its layer's experts that has room
+        // (the layer's own device or an expert device)
+        std::vector<int32_t> cnt((size_t) p.n_planned * (size_t) n_dev, 0);
+        for (uint32_t x : order) {
+            const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+            q4w_tier &     tr = p.host.layers[il].expert_tier[e];
+            int            best = -1;
+            for (int d = 0; d < n_dev; ++d) {
+                if ((d < n_ldev && d != p.layer_dev[il]) ||
+                    (room[(size_t) d] != UINT64_MAX && eb_slot[il] > room[(size_t) d])) {
+                    continue;
+                }
+                if (best < 0 || cnt[(size_t) il * n_dev + d] < cnt[(size_t) il * n_dev + best]) {
+                    best = d;
+                }
+            }
+            if (best >= 0) {
+                tr                                  = q4w_tier::vram;
+                p.host.layers[il].expert_dev[e]     = (int8_t) best;
+                ++cnt[(size_t) il * n_dev + best];
+                if (room[(size_t) best] != UINT64_MAX) {
+                    room[(size_t) best] -= eb_slot[il];
+                }
+            } else if (eb_exact[il] <= ram_left) {
+                tr = q4w_tier::ram;
+                ram_left -= eb_exact[il];
+                p.ram_bytes += eb_exact[il];
+            } else {
+                tr = q4w_tier::file;
+                p.file_bytes += eb_exact[il];
+            }
+        }
+    }
+    for (int d = 0; d < n_ldev && !ep; ++d) {
         for (uint32_t x : order) {
             {
                 const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
@@ -554,7 +595,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 const uint64_t eb = eb_exact[il];
                 q4w_tier &     tr = p.host.layers[il].expert_tier[e];
                 if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
-                    tr = q4w_tier::vram;
+                    tr                              = q4w_tier::vram;
+                    p.host.layers[il].expert_dev[e] = (int8_t) d;
                     if (room[(size_t) d] != UINT64_MAX) {
                         room[(size_t) d] -= eb_slot[il];
                     }
@@ -595,6 +637,23 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             uint64_t          resident = 0;
             for (q4w_tier tr : L.expert_tier) {
                 resident += tr == q4w_tier::vram ? 1 : 0;
+            }
+            if (ep) {  // per-expert slots on each expert's device, a table on each device that holds some
+                std::vector<uint64_t> on((size_t) n_dev, 0);
+                for (size_t x = 0; x < L.expert_dev.size(); ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram && L.expert_dev[x] >= 0) {
+                        ++on[(size_t) L.expert_dev[x]];
+                    }
+                }
+                e.bytes = resident * e.expert_bytes;
+                e.slots = true;
+                for (int d = 0; d < n_dev; ++d) {
+                    if (on[(size_t) d] > 0 || d == e.dev) {
+                        p.dev_bytes[(size_t) d] += on[(size_t) d] * round_up(e.expert_bytes, k_align) +
+                                                   round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+                    }
+                }
+                continue;
             }
             if (e.expert_bytes > max_alloc) {
                 throw error("tensor " + e.t->name + ": one expert (" + gb(e.expert_bytes) +
@@ -796,7 +855,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             e.expert_ptrs.assign(n_expert, nullptr);
             for (size_t x = 0; x < n_expert; ++x) {
-                if (L.expert_tier[x] == q4w_tier::vram) {
+                if (L.expert_tier[x] == q4w_tier::vram && L.expert_dev[x] == d) {
                     e.expert_ptrs[x] = take(d, e.expert_size(x));
                     st.put(e.expert_ptrs[x], e.expert_src(x), e.expert_size(x));
                 }
@@ -808,9 +867,38 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.dtable = take(d, 8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
         }
-        // FITQ descriptors on this device: their sign vectors, row maps and input permutations resident here
+        // expert parallel: the slots and the table of the routed experts this device holds, of every layer
         for (q4w_tensor & e : p.tensors) {
-            if (e.kind != q4w_kind::raw || e.dev != d || e.fq_host == nullptr) {
+            if (d < p.n_layer_dev || e.kind != q4w_kind::raw || !e.experts || e.layer < 0) {
+                continue;
+            }
+            const q4w_layer & L        = p.host.layers[(size_t) e.layer];
+            const size_t      n_expert = L.expert_tier.size();
+            std::vector<uint64_t> table(n_expert, 0);
+            bool                  any = false;
+            for (size_t x = 0; x < n_expert; ++x) {
+                if (L.expert_tier[x] != q4w_tier::vram || L.expert_dev[x] != d) {
+                    continue;
+                }
+                if (e.ep_ptrs.size() != n_expert) {
+                    e.ep_ptrs.assign(n_expert, nullptr);
+                }
+                e.ep_ptrs[x] = take(d, e.expert_size(x));
+                st.put(e.ep_ptrs[x], e.expert_src(x), e.expert_size(x));
+                table[x] = (uint64_t) (uintptr_t) e.ep_ptrs[x];
+                any      = true;
+            }
+            if (any) {
+                e.ep_dtable.resize((size_t) p.n_dev, nullptr);
+                e.ep_dtable[(size_t) d] = take(d, 8 * (uint64_t) n_expert);
+                st.put(e.ep_dtable[(size_t) d], table.data(), 8 * (uint64_t) n_expert);
+            }
+        }
+        // FITQ descriptors on this device: their sign vectors, row maps and input permutations resident here (an
+        // expert-parallel device: those of the expert tensors it holds experts of)
+        for (q4w_tensor & e : p.tensors) {
+            const bool here = e.dev == d || ((size_t) d < e.ep_dtable.size() && e.ep_dtable[(size_t) d] != nullptr);
+            if (e.kind != q4w_kind::raw || !here || e.fq_host == nullptr) {
                 continue;
             }
             q4_fitq_desc v = *e.fq_host;
@@ -902,6 +990,38 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         }
         p.dev.layers.push_back(L);
     }
+    // expert parallel: each further device's views of the routed experts it holds
+    p.dev_ep.assign((size_t) p.n_dev, q4w_views{});
+    for (int d = p.n_layer_dev; d < p.n_dev; ++d) {
+        auto epmat = [&](const q4_wdesc & h) {
+            q4_wdesc v = h;
+            if (h.data == nullptr) {
+                return v;
+            }
+            const q4w_tensor * e = raw.at(h.data);
+            v.data               = nullptr;
+            v.experts            = (size_t) d < e->ep_dtable.size()
+                                       ? static_cast<const uint8_t * const *>(e->ep_dtable[(size_t) d])
+                                       : nullptr;
+            v.fq = e->fq_host != nullptr && (size_t) d < e->fq_dev.size() ? e->fq_dev[(size_t) d] : nullptr;
+            return v;
+        };
+        for (const q4w_layer & h : p.host.layers) {
+            q4w_layer L;
+            L.dev          = d;
+            L.recr         = h.recr;
+            L.mtp          = h.mtp;
+            L.n_ff         = h.n_ff;
+            L.n_expert     = h.n_expert;
+            L.expert_tier  = h.expert_tier;
+            L.expert_dev   = h.expert_dev;
+            L.gate_up_exps = epmat(h.gate_up_exps);
+            L.gate_exps    = epmat(h.gate_exps);
+            L.up_exps      = epmat(h.up_exps);
+            L.down_exps    = epmat(h.down_exps);
+            p.dev_ep[(size_t) d].layers.push_back(L);
+        }
+    }
     p.dev.tok_embd  = mat(p.host.tok_embd);
     p.dev.output    = mat(p.host.output);
     p.dev.head_down = mat(p.host.head_down);
@@ -925,8 +1045,11 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.dptr   = nullptr;
         e.dtable = nullptr;
         e.expert_ptrs.clear();
+        e.ep_ptrs.clear();
+        e.ep_dtable.clear();
         e.fq_dev.clear();
     }
     p.dev      = q4w_views{};
+    p.dev_ep.clear();
     p.uploaded = false;
 }
