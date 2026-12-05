@@ -62,6 +62,9 @@ ENGRAM = {"BF16": 40960917696, "IQ4_NL": 11520258240, "Q5_1": 15360344256, "Q8_0
 EXTRA = {"MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": 2006805984, "mmproj-BF16.gguf": 902822144,
          "mmproj-F16.gguf": 899283200, "mmproj-F32.gguf": 1786304768}
 ALL_FLAGS = frozenset({Q4S.PLE_FLAG, Q4S.MTP_FLAG, Q4S.MMPROJ_FLAG})
+# the engine once it reads pictures in --serve (Q4S.SERVE_VISION): the vision file is then downloaded and --mmproj
+# written into the config.  Today it takes --mmproj with --encode-image only, so these tests turn the capability on.
+PICTURES = mock.patch.object(Q4S, "SERVE_VISION", True)
 
 
 def fake_sha(path: str) -> str:
@@ -165,6 +168,7 @@ class TempDir(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------------- names
 class Names(TempDir):
+    @PICTURES
     def test_every_quant_resolves_to_its_files(self):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
@@ -446,6 +450,7 @@ class OwnerDecisions4Dec(TempDir):
 class Options(TempDir):
     man = real_manifest()
 
+    @PICTURES
     def test_another_engram_table(self):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q8_0", engine_flags=ALL_FLAGS)
         self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
@@ -463,6 +468,7 @@ class Options(TempDir):
         with self.assertRaises(Q4S.Refused):
             Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q4_K", engine_flags=ALL_FLAGS)
 
+    @PICTURES
     def test_the_mtp_file_and_the_pictures(self):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", vision="F32", engine_flags=ALL_FLAGS)
         self.assertEqual(p["mtp"].hub, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
@@ -482,6 +488,7 @@ class Options(TempDir):
         self.assertEqual(Q4S.drafting_of("on", []), "mtp")
         self.assertEqual(Q4S.drafting_of(None, ["--drafting", "off"]), "off")   # (the config before's)
 
+    @PICTURES
     def test_what_is_downloaded_where(self):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q8_0", mtp="q8", engine_flags=ALL_FLAGS)
         first = p["first"]
@@ -506,6 +513,146 @@ class Options(TempDir):
         (flat / Path(part_names("UD-Q4_K_XL")[0]).name).write_bytes(b"x")
         self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", flat)["first"], flat / Path(part_names("UD-Q4_K_XL")[0]).name)
         self.assertEqual(Q4S.find_quant(self.man, flat), "UD-Q4_K_XL")
+
+
+# ---------------------------------------------------------------------------------------------------- the side files
+# Maya's own copy of the side files (tools/qwen4/download.json's "side"): the same paths, sizes and sha256 as the
+# weights' repo, from another repo and revision, so that the setup downloads the engram table, the MTP file and the
+# vision files from there. The fake listing below has small sizes: a test writes the files.
+SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
+SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+SIDE_FILES = ("engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+              "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+              "mmproj-BF16.gguf", "mmproj-F16.gguf")
+PARTS14 = [f"UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-{i:05d}-of-00002.gguf" for i in (1, 2)]
+PARTSBF = [f"BF16/Qwen4-35B-A3B-BF16-{i:05d}-of-00003.gguf" for i in (1, 2, 3)]
+SIZES = {PARTS14[0]: 100, PARTS14[1]: 200, PARTSBF[0]: 101, PARTSBF[1]: 102, PARTSBF[2]: 103,
+         "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": 300,
+         "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": 400, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": 500,
+         "engram/Qwen4-35B-A3B-engram-BF16.gguf_file": 600, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": 700,
+         "mmproj-F16.gguf": 800, "mmproj-BF16.gguf": 900, "mmproj-F32.gguf": 1000}
+
+
+def side_manifest(side_rev: str = SIDE_REV, side: bool = True) -> dict:
+    """The repo's layout with files a test can write (its own sizes and sha256), and Maya's copy ("side") of the six
+    side files it holds; side=False: the manifest alone, as a tree without "side" reads."""
+    files = {p: [n, fake_sha(p)] for p, n in SIZES.items()}
+    eng = {p.rpartition("/")[2]: v for p, v in files.items() if p.startswith("engram/")}
+    man = {"repo": REPO, "revision": REV, "files": files,
+           "quants": {"UD-Q4_K_XL": {"folder": "UD-Q4_K_XL",
+                                     "files": {p.rpartition("/")[2]: files[p] for p in PARTS14}},
+                      "BF16": {"folder": "BF16", "files": {p.rpartition("/")[2]: files[p] for p in PARTSBF}}},
+           "engram": {"folder": "engram", "files": eng},
+           "mtp": {"folder": "MTP", "files": {"mtp-Qwen4-35B-A3B-Q8_0.gguf": files["MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"]}},
+           "vision": {"folder": "", "files": {"mmproj-F16.gguf": files["mmproj-F16.gguf"],
+                                              "mmproj-BF16.gguf": files["mmproj-BF16.gguf"],
+                                              "mmproj-F32.gguf": files["mmproj-F32.gguf"]}}}
+    if side:
+        man["side"] = {"repo": SIDE_REPO, "revision": side_rev, "files": {p: files[p] for p in SIDE_FILES}}
+    return man
+
+
+class SideSources(TempDir):
+    """The setup's sources (tests/qwen4moe/download.json's "files" and "side"): the weights from unsloth, the engram
+    table, the MTP file and the vision files from Maya's own repo - offline, from a fake listing."""
+
+    def setUp(self):
+        super().setUp()
+        self.man = side_manifest()
+
+    def write(self, model_dir: Path, hub: str, size: int | None = None) -> Path:
+        """A file of the repo's layout in the model folder, whole by default (its pinned size)."""
+        p = model_dir / hub
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * (SIZES[hub] if size is None else size))
+        return p
+
+    @PICTURES
+    def test_the_table_comes_from_mayas_repo_and_the_weights_from_unsloth(self):
+        p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p["table_type"], "IQ4_NL")                       # (the quant's own type)
+        self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file")
+        self.assertEqual((p["table"].pin.repo, p["table"].pin.revision), (SIDE_REPO, SIDE_REV))
+        self.assertEqual(p["table"].local, self.root / p["table"].hub)
+        self.assertEqual(p["skipped"].hub, PARTS14[1])                    # (its own table part: not downloaded)
+        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mmproj"])
+        self.assertEqual([w.hub for w in p["wants"] if w.role == "part"], [PARTS14[0]])
+        self.assertEqual(p["wants"][0].pin.repo, REPO)                    # (the weights: unsloth)
+        self.assertEqual(p["wants"][0].pin.revision, REV)
+        self.assertEqual(p["mmproj"].pin.repo, SIDE_REPO)                 # (the vision file: Maya's copy)
+        self.assertEqual(Q4S.need_bytes(p), SIZES[PARTS14[0]] + SIZES[p["table"].hub] + SIZES["mmproj-F16.gguf"])
+        # one download an offer: the weights' folder of the repo, then the engram/ folder of Maya's
+        gs = Q4S.groups(p, "about")
+        self.assertEqual([(g[0], g[2]["repo"], g[2]["revision"], g[2]["folder"]) for g in gs],
+                         [(self.root / "UD-Q4_K_XL", REPO, REV, "UD-Q4_K_XL"),
+                          (self.root / "engram", SIDE_REPO, SIDE_REV, "engram"),
+                          (self.root, SIDE_REPO, SIDE_REV, "")])
+        # the config's command line: the table as --ple, and the engine opens part 1 and the table only
+        cfg = {"args": Q4S.engine_args(p["first"], 32768, "f16", 1, "auto", self.root / "c.txt",
+                                       table=p["table"].local)}
+        self.assertEqual(cfg["args"].count("--ple"), 1)
+        self.assertEqual(cfg["args"][cfg["args"].index("--ple") + 1], str(p["table"].local))
+        self.assertEqual(Q4S.model_files(cfg), [p["first"], p["table"].local])
+
+    @PICTURES
+    def test_an_install_with_the_unsloth_part_downloads_nothing(self):
+        """(d) a quant installed before: its own table part is whole in the folder, so it is used, and the engram
+        file is not downloaded"""
+        self.write(self.root, PARTS14[0])
+        self.write(self.root, PARTS14[1])                                 # (the install of before)
+        p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertIsNone(p["table"])
+        self.assertIsNone(p["table_type"])
+        self.assertIsNone(p["skipped"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "part", "mmproj"])
+        self.assertEqual([w.hub for w in Q4S.missing(p)], ["mmproj-F16.gguf"])   # (no new table, no part again)
+        self.assertEqual(Q4S.need_bytes(p), SIZES["mmproj-F16.gguf"])
+        # a part still downloading (shorter than its size) is not an install: the table comes from Maya's repo, and the
+        # rest of the part is not asked for (it is the table, which the engram file stands in for)
+        self.write(self.root, PARTS14[1], SIZES[PARTS14[1]] - 1)
+        q = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(q["table_type"], "IQ4_NL")
+        self.assertEqual(Q4S.need_bytes(q), SIZES[SIDE_FILES[0]] + SIZES["mmproj-F16.gguf"])
+        # that part is a file the engine would open beside part 1 and fail on (it is truncated): the setup removes
+        # it, while a whole install's part is kept
+        stale = Q4S.stale_part(q)
+        self.assertEqual(getattr(stale, "local", None), self.root / PARTS14[1])
+        self.assertIsNone(Q4S.stale_part(p))
+
+    def test_own_and_another_type(self):
+        own = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="own", engine_flags=ALL_FLAGS)
+        self.assertIsNone(own["table"])                                   # (--qwen4moe-engram own: its last file)
+        self.assertEqual([w.hub for w in own["wants"] if w.role == "part"], PARTS14)
+        q8 = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q8_0", engine_flags=ALL_FLAGS)
+        self.assertEqual((q8["table_type"], q8["table"].hub, q8["table"].pin.repo),
+                         ("Q8_0", "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", SIDE_REPO))
+        self.assertEqual(q8["skipped"].hub, PARTS14[1])
+        # an engine without --ple: the quant's own part, and the note says why
+        old = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=frozenset({Q4S.MMPROJ_FLAG}))
+        self.assertIsNone(old["table"])
+        self.assertEqual([w.hub for w in old["wants"] if w.role == "part"], PARTS14)
+        self.assertTrue(any("--ple" in n for n in old["notes"]), old["notes"])
+
+    @PICTURES
+    def test_a_table_mayas_copy_does_not_have_stays_in_the_part(self):
+        # BF16's table: unsloth's only (40.96 GB, no copy of it in Maya's repo)
+        b = Q4S.plan(self.man, "bf16", self.root, engine_flags=ALL_FLAGS)
+        self.assertIsNone(b["table"])
+        # and a manifest without "side" reads as it did before: the quant's own last part
+        plain = Q4S.plan(side_manifest(side=False), "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertIsNone(plain["table"])
+        self.assertEqual([w.hub for w in plain["wants"] if w.role == "part"], PARTS14)
+        # a "side" revision that is not a commit is not followed (no download from an unpinned repo)
+        bad = Q4S.plan(side_manifest(side_rev="main"), "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertIsNone(bad["table"])
+        # the F32 tower is unsloth's only: F16 and BF16 are Maya's
+        self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, vision="BF16", engine_flags=ALL_FLAGS)
+                         ["mmproj"].pin.repo, SIDE_REPO)
+        self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, vision="F32", engine_flags=ALL_FLAGS)
+                         ["mmproj"].pin.repo, REPO)
+        # the MTP file, when it is asked for, is Maya's copy
+        self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", engine_flags=ALL_FLAGS)
+                         ["mtp"].pin.repo, SIDE_REPO)
 
 
 # ---------------------------------------------------------------------------------------------------- the config
@@ -856,7 +1003,10 @@ class FakeInstall(TempDir):
         cfg = json.loads(got.read_text(encoding="utf-8"))
         ar = cfg["args"]
         self.assertEqual(ar[ar.index("--model") + 1], str(self.first))
-        self.assertEqual(ar[ar.index("--mmproj") + 1], str(self.d / "mmproj-F16.gguf"))
+        # the engine takes --mmproj with --encode-image only and refuses it with --serve, so a config that carried it
+        # would exit 2: pictures are off until it reads the projector in --serve (Q4S.SERVE_VISION)
+        self.assertNotIn("--mmproj", ar)
+        self.assertIn("reads no pictures in --serve yet", out)
         self.assertIn("computes on the CPU for now", out)
         self.assertTrue((self.d / "UD-Q4_K_XL" / maya.VERIFIED).is_file())   # (every file's sha256 checked)
 
@@ -871,6 +1021,79 @@ class FakeInstall(TempDir):
         self.assertEqual(offers[0][1], self.d / "UD-IQ1_S")
         self.assertEqual(offers[0][2], ["Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
                                         "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf"])
+
+    def side_table(self) -> Path:
+        """The manifest gains the quant's engram table as a file of its own from Maya's repo (its "side"), its bytes a
+        one-tensor GGUF: the setup downloads that in place of the quant's table part.  The file's path in the model
+        folder."""
+        hub = "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        name = hub.rpartition("/")[2]
+        content = write_gguf(self.root / "src" / "table.gguf", [("general.architecture", "qwen4exp")],
+                             ["per_layer_token_embd.weight"]).read_bytes()
+        pin = [len(content), hashlib.sha256(content).hexdigest()]
+        self.man["files"][hub] = list(pin)
+        self.man["engram"] = {"folder": "engram", "files": {name: list(pin)}}
+        self.man["side"] = {"repo": SIDE_REPO, "revision": SIDE_REV, "files": {hub: list(pin)}}
+        self.table_bytes, self.table_name = content, name
+        return self.d / hub
+
+    def download_table(self, offers: list | None = None):
+        """The download the setup offers for the table: its file written (the bytes of side_table())."""
+        def offer(a, what, folder, files, m):
+            if offers is not None:
+                offers.append((what, folder, m["repo"], m["revision"], m["folder"], [f.name for f in files]))
+            for f in files:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(self.table_bytes)
+            return True
+        return offer
+
+    def test_the_engram_table_comes_from_mayas_copy(self):
+        """(a) + (b) a new install: the setup asks for the quant's parts without its table part, and for that table
+        from Maya's own repo (the manifest's "side"); the config passes it to the engine as --ple, so the table part is
+        never downloaded and the engine never looks for it"""
+        part2 = self.d / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+        part2.unlink()                                              # (a new install has no table part)
+        table = self.side_table()
+        offers = []
+
+        def offer(a, what, folder, files, m):
+            self.assertEqual([f.name for f in files], [self.table_name])   # (the table alone: no part of the quant)
+            return self.download_table(offers)(a, what, folder, files, m)
+        got, out, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_quant="ud-q4_k_xl"), offer=offer,
+                                     flags=frozenset({Q4S.PLE_FLAG, Q4S.MMPROJ_FLAG}))
+        self.assertIsInstance(got, Path, out)
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        ar = cfg["args"]
+        self.assertEqual(ar[ar.index("--ple") + 1], str(table))
+        opened = Q4S.model_files(cfg)                                # (the part it stands in for is not opened)
+        self.assertIn(self.first, opened)
+        self.assertIn(table, opened)
+        self.assertNotIn(part2, opened)
+        self.assertFalse(part2.exists())                            # (not downloaded, not asked for)
+        self.assertEqual(offers, [("the engram table", self.d / "engram", SIDE_REPO, SIDE_REV, "engram",
+                                   [self.table_name])])
+        self.assertIn("engram table: its own type from the repo's engram/ folder", out)
+
+    def test_a_half_downloaded_table_part_is_removed(self):
+        """(review) a table part an earlier setup left half downloaded is not resumed (the engram file stands in for
+        it), and the engine opens it beside part 1 and fails on its truncated bytes: the setup removes it, so the
+        config's --ple table and part 1 are all the engine opens"""
+        part2 = self.d / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+        part2.write_bytes(part2.read_bytes()[:10])                  # (interrupted: its pin is the whole file)
+        table = self.side_table()
+        got, out, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_quant="ud-q4_k_xl"),
+                                     offer=self.download_table(),
+                                     flags=frozenset({Q4S.PLE_FLAG, Q4S.MMPROJ_FLAG}))
+        self.assertIsInstance(got, Path, out)
+        self.assertFalse(part2.exists())                            # (removed: its bytes are the engram file's)
+        self.assertIn("interrupted download of the quant's own table file", out)
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        ar = cfg["args"]
+        self.assertEqual(ar[ar.index("--ple") + 1], str(table))
+        opened = Q4S.model_files(cfg)
+        self.assertIn(table, opened)
+        self.assertNotIn(part2, opened)
 
     def test_not_enough_disk_is_said_before_any_download(self):
         with mock.patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=10)):

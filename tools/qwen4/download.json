@@ -1,12 +1,12 @@
 {
- "_": "Project Maya - qwen4moe: every file of unsloth/Qwen4-35B-A3B-GGUF (Qwen/Qwen4-35B-A3B, architecture qwen4exp: 35B with 3B active a token, 256 experts and 8 a token, 40 layers and an MTP block, a 20.5B-value n-gram table) at the pinned revision, for maya-qwen4moe. Each size and sha256 is the Hub's (lfs.sha256 of the revision's listing); every number in \"bytes\" is from the files' own GGUF headers (range reads, nothing else downloaded). docs/qwen4moe/QUANTS.md has the method, the tables and which quant fits which PC.",
+ "_": "Project Maya - qwen4moe: every file of unsloth/Qwen4-35B-A3B-GGUF (Qwen/Qwen4-35B-A3B, architecture qwen4exp: 35B with 3B active a token, 256 experts and 8 a token, 40 layers and an MTP block, a 20.5B-value n-gram table) at the pinned revision, for maya-qwen4moe. Each size and sha256 is the Hub's (lfs.sha256 of the revision's listing); every number in \"bytes\" is from the files' own GGUF headers (range reads, nothing else downloaded). docs/qwen4moe/QUANTS.md has the method, the tables and which quant fits which PC. The side files (the engram tables, the MTP file, the two vision files) come from Maya's own copy of them, \"side\": the setup downloads those from there (the weights from unsloth) and reads the table with --ple instead of the quant's last part.",
  "_quants": "\"quants\": the 23 quants, smallest first, each in its own folder: \"files\" {name: [size, sha256]} in part order (BF16 three parts, the others two), the last part the n-gram table alone (\"ngram\", its ggml type \"ngram_type\"; the same bytes as engram/'s table of that type, \"engram\", but for 3 header bytes). \"key\": the folder in lower case. \"expert_bits\": bits per weight of the routed experts (layers 0-39). \"memory_gb\": the weights without the n-gram table (MTP block included), GB = 1e9, rounded up to 0.1 - the RAM + VRAM that hold everything but the table. The table stays on the host: llama.cpp c1ba741d reads its rows lazily from the mapped file (a tensor over 4 GiB under --lazy-mode auto; resident only with --lazy-mode off), so it costs page cache, not VRAM. \"bytes\": the exact tensor bytes by part of the model (\"headers\": each file's header and its padding), which sum to the files' sizes. \"vram_gb\": what a GPU holds when it holds everything, the MTP block included (the weights less token_embd and the table, which stay on the host); \"dense_gb\": what it holds when the routed experts (the MTP block's too) are on the host. \"about\": the type mix; every UD quant also has F32 routers, norms and SSM vectors, BF16 indexer and PLE projections (PLE conv taps F16) and Q8_0 HC down-inject and output HC (blk.40's in the MTP block's type).",
  "name": "Qwen4-35B-A3B",
  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
  "base_model": "Qwen/Qwen4-35B-A3B",
  "license": "Apache 2.0 (LICENSE.qwen4)",
- "_files": "\"files\": every file of the revision as {path: [size, sha256]}, the path relative to the repo's root (the quants' folder, MTP/, engram/), the one map the setup reads; the sections below give the same files by role, with the per-quant detail.",
+ "_files": "\"files\": every file of the revision as {path: [size, sha256]}, the path relative to the repo's root (the quants' folder, MTP/, engram/), the one map the setup reads; the sections below give the same files by role, with the per-quant detail, and \"side\" names the six of them that come from Maya's own copy.",
  "files": {
   "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
    9752076384,
@@ -1255,6 +1255,37 @@
    "mmproj-F32.gguf": [
     1786304768,
     "15a5c0d161a770948e7abfc0388d77f9af93bb7b66b9507bbdc7fed592befd4a"
+   ]
+  }
+ },
+ "side": {
+  "_": "Where the side files come from: Project Maya's own public copy of them, peasantsmith/Qwen4-35B-A3B-Maya-GGUF at the revision below - the engram tables (one per type), the MTP file and the two vision files, byte for byte the files unsloth/Qwen4-35B-A3B-GGUF holds (unchanged copies: the same path, size and sha256, so each file's record in \"files\" says both sources, its repo and revision being \"repo\" and \"revision\" above). The setup downloads these from here and the weights from unsloth: the table as a file of its own, which the engine reads with --ple in place of the quant's last part (that part is then not downloaded; a quant already installed with its part keeps it, nothing is downloaded again), the MTP file with --mtp and the vision file with --mmproj. Two files of the sections below are only unsloth's and stay there: the BF16 engram table (40.96 GB) and mmproj-F32.gguf (the values mmproj-BF16.gguf holds, at twice the size).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "19701451adf39f4bdb364b020d4141dd9adc4d33",
+  "files": {
+   "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+    11520258240,
+    "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+   ],
+   "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+    15360344256,
+    "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+   ],
+   "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+    21760487616,
+    "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+   ],
+   "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+    2006805984,
+    "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+   ],
+   "mmproj-BF16.gguf": [
+    902822144,
+    "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+   ],
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
    ]
   }
  },

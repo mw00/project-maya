@@ -10,6 +10,13 @@ maya-qwen4moe runs the release on Hugging Face `unsloth/Qwen4-35B-A3B-GGUF` at r
 - four n-gram ("engram") tables;
 - three mmproj files: the vision tower at three precisions.
 
+**Where the setup's files come from.** The weights come from `unsloth/Qwen4-35B-A3B-GGUF`. The side files come from
+Maya's own public copy of them, `peasantsmith/Qwen4-35B-A3B-Maya-GGUF` at revision
+`19701451adf39f4bdb364b020d4141dd9adc4d33` (the manifest's `"side"`): the three engram tables, the MTP file and
+`mmproj-F16.gguf` and `mmproj-BF16.gguf`. They are unchanged copies, so a file has the same path, size and sha256 in
+both repos, and `"files"` records each of them once with both sources' repo and revision. Two files stay unsloth's
+only: the BF16 engram table and `mmproj-F32.gguf`.
+
 What covers it:
 - `tools/qwen4/download.json` (plan 8.1) lists every file with its size and sha256 in `"files"` {path: [size, sha256]},
   the map the setup reads, and by role, with the bytes of each part of the model.
@@ -252,7 +259,15 @@ shared sha256, this covers all 23 quants.
 **Swapping a table.**
 - llama.cpp: `--ple <engram file>`, and the quant's own table part need not be downloaded. Alternatively,
   `set_split.py` stamps the file as the last part.
-- maya-qwen4moe takes no extra table file yet (gap 1). Section 11 says what Step 7 needs.
+- maya-qwen4moe: `--ple FILE` (`src/qwen4moe/q4_main.cpp`), the same file of one tensor, and the quant's own table
+  part may be missing (the loader skips it when it is there). The setup takes the table from Maya's copy of the
+  engram files (`"side"`): it downloads the quant's parts without the last one and the `<type>.gguf_file` of the
+  repo's `engram/` folder, and the config passes it as `--ple <model folder>/engram/<type>.gguf_file`. The type is
+  the quant's own unless `--qwen4moe-engram` names another, so nothing about the answers changes.
+  - A quant already installed with its own table part keeps it: the setup sees the whole part and downloads nothing
+    (`--qwen4moe-engram own` asks for it again on a new install).
+  - A quant whose table type has no file in Maya's copy (BF16) keeps its part too, and so does one whose engram file
+    is unsloth's own (the same bytes, a second download of them).
 
 ## 5. MTP
 
@@ -285,7 +300,8 @@ How it is used:
   (`src/llama-model.cpp:4248-4266`).
 - llama.cpp's `-hf` does not find it: a sidecar must sit in the model's folder or a parent
   (`common/download.cpp:664-671`), and `MTP/` is neither.
-- maya-qwen4moe refuses the file and has no draft-file option (gap 2).
+- maya-qwen4moe refuses the file and has no draft-file option (gap 2). The manifest records it in `"side"`, so the
+  setup's `--qwen4moe-mtp q8` download is Maya's copy once the engine takes the file.
 
 ## 6. mmproj
 
@@ -316,7 +332,15 @@ How it is used:
   against the quant's: BF16 and F16 tie at 16, and BF16, first in the listing, wins.
 
 F16 is the alternative for a backend without BF16. On a V100 (sm_70, no BF16 arithmetic), the tower has to widen BF16
-to F32, which is exact. The engine has no mmproj loader yet (gap 11).
+to F32, which is exact. The engine has no mmproj loader yet (gap 11). The setup's default and its F16 alternative come
+from Maya's copy (`"side"`); F32 is unsloth's only.
+
+Pictures in a `--serve` config are off until then: the engine takes `--mmproj` with `--encode-image` (the tower alone)
+and refuses it with `--serve`, so a config carrying the file would exit 2 - and its `--help` lists the flag either way,
+which is why the help line cannot be the setup's gate. `tools/qwen4moe_setup.py`'s `SERVE_VISION` is where the setup
+starts fetching the projector and writing `--mmproj`; until it is on, the setup says "text only" and the config has no
+`--mmproj`. A quant's table part left half downloaded by an earlier setup is removed when the engram file replaces it
+(the engine would open the truncated part beside part 1 and fail on it).
 
 ## 7. Cache per token and per sequence
 

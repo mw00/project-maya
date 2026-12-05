@@ -14,7 +14,9 @@
 #   d. each quant names its table part and the engram/ file with the same table, of the type unsloth's
 #      engram/README.md gives (BF16 and Q8_0, which that table leaves out, by their headers);
 #   e. the byte counts add up to the file sizes, and memory_gb, vram_gb, dense_gb and expert_bits follow from them;
-#   f. the cache figures follow from the model's shapes (file:line citations to llama.cpp at c1ba741d).
+#   f. the cache figures follow from the model's shapes (file:line citations to llama.cpp at c1ba741d);
+#   g. the side files Maya's setup downloads from its own repo ("side") are unchanged copies of this repo's: the same
+#      path, size and sha256, both sources' repo and revision recorded.
 """Checks the Qwen4-35B-A3B download manifest (tools/qwen4/download.json)."""
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ DOC = ROOT / "docs" / "qwen4moe" / "QUANTS.md"
 
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"
+SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"      # Maya's own copy of the side files ("side")
+SIDE_REVISION = "19701451adf39f4bdb364b020d4141dd9adc4d33"
 STEM = "Qwen4-35B-A3B"
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -249,6 +253,28 @@ class Manifest(unittest.TestCase):
         self.assertEqual(v["default"], "mmproj-BF16.gguf")
         self.assertGreater(v["files"]["mmproj-F32.gguf"][0], 1.9 * v["files"]["mmproj-BF16.gguf"][0])
         self.assertEqual(list(self.m["others"]["files"]), ["imatrix_unsloth.gguf_file"])
+
+    # g.
+    def test_side_files_are_mayas_copy_of_the_same_bytes(self):
+        """the side files the setup downloads from Maya's own repo: unchanged copies of this repo's (same path, size and
+        sha256, so "files" records both sources - its repo and revision here, Maya's in "side")"""
+        s = self.m["side"]
+        self.assertEqual(s["repo"], SIDE_REPO)
+        self.assertRegex(s["revision"], r"[0-9a-f]{40}\Z")
+        self.assertNotEqual(s["revision"], REVISION)
+        self.assertEqual(s["revision"], SIDE_REVISION)
+        listed = dict(self.all_files())
+        want = {f"engram/{STEM}-engram-{t}.gguf_file" for t in ("IQ4_NL", "Q5_1", "Q8_0")} | \
+               {f"MTP/mtp-{STEM}-Q8_0.gguf", "mmproj-BF16.gguf", "mmproj-F16.gguf"}
+        self.assertEqual(set(s["files"]), want)
+        for path, v in s["files"].items():
+            with self.subTest(path=path):
+                self.assertEqual(v, listed[path])       # the same bytes as unsloth's copy, once
+                self.assertEqual(len(v), 2)
+        # two files of the sections are unsloth's only, and so is every quant's weights: not in Maya's copy
+        for path in (f"engram/{STEM}-engram-BF16.gguf_file", "mmproj-F32.gguf"):
+            self.assertIn(path, listed)
+            self.assertNotIn(path, set(s["files"]))
 
     def test_doc_names_every_quant(self):
         text = DOC.read_text(encoding="utf-8")

@@ -56,6 +56,16 @@ Unsloth's 23 GGUF quants, all of the same model, at one pinned revision of
 its engram table; the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
 file(s) (what goes to the GPUs, or to RAM), the engram table (kept in RAM), and the whole download.
 
+The setup downloads the weights from that repo and the side files - the engram table each quant reads, the MTP file
+and the vision files - from Maya's own copy of them,
+[peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF)
+(`19701451`): the same files, byte for byte, so the sizes and sha256 are the same. The table arrives as a file of its
+own (`engram/<type>.gguf_file`), which the engine reads with `--ple`, so the quant's last part is not downloaded; a
+quant already installed with that part keeps it and downloads nothing more. The drafter and the projector are
+recorded there from the same revision for the flags that take them: the Q8_0 MTP file once the engine has `--mtp`,
+the projector once `--serve` reads pictures (it takes `--mmproj` with `--encode-image` today, so the setup fetches
+neither and the model reads text).
+
 | Quant | Setup id (`--model`) | Main file(s) | Engram table | Download |
 | --- | --- | ---: | ---: | ---: |
 | **UD-IQ1_S** | `qwen4-ud-iq1_s` | 9.8 GB | 11.5 GB | 21.3 GB |

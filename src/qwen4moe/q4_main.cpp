@@ -234,6 +234,7 @@ bool parse_cvec_list(const std::string & text, std::vector<std::pair<std::string
 struct args {
     bool                 serve = false, info = false, help = false, version = false;
     std::string          model;
+    std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
@@ -313,6 +314,9 @@ const char * const USAGE =
     "\n"
     "  --serve                  speak the protocol on stdin / stdout (docs/qwen4moe/PROTOCOL.md); may repeat\n"
     "  --model, --gguf, -m F    the model: a Qwen4 MoE GGUF (architecture qwen4exp)\n"
+    "  --ple FILE               a table file on its own (one tensor, per_layer_token_embd.weight, the repo's\n"
+    "                           engram/*.gguf_file): it replaces the model's n-gram table, whose own table part may\n"
+    "                           then be absent (llama.cpp's --ple)\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
     "  --kv f16|q8              KV cache format (fp16 = f16)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
@@ -449,6 +453,11 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--model" || f == "--gguf" || f == "-m") {
             if (!value(a.model) || a.model.empty()) {
                 return f + " needs a file";
+            }
+        } else if (f == "--ple") {
+            if (!value(a.ple) || a.ple.empty()) {
+                return "--ple needs a file (an n-gram table on its own: per_layer_token_embd.weight, the model's "
+                       "table part may then be absent)";
             }
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) {
@@ -1116,7 +1125,11 @@ int run(int argc, char ** argv) {
 
     // what the file is: anything but a Qwen4 MoE model is refused with exit code 2
     try {
-        std::unique_ptr<q4::gguf_model_file> f = q4::gguf_model_file::open(a.model);
+        std::vector<std::string>             probe = {a.model};     // (with --ple: the table part may be absent)
+        if (!a.ple.empty()) {
+            probe.push_back(a.ple);
+        }
+        std::unique_ptr<q4::gguf_model_file> f = q4::gguf_model_file::open(probe);
         std::string                          arch, pre, tmpl;
         uint32_t                             experts = 0, blocks = 0, nextn = 0;
         if (!f->get("general.architecture", arch)) {
@@ -1151,7 +1164,14 @@ int run(int argc, char ** argv) {
     std::unique_ptr<q4::model> m;
     const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        m = q4::model::load(a.model);
+        if (a.ple.empty()) {
+            m = q4::model::load(a.model);
+        } else {                                     // (--ple: the table file is one of the model's files)
+            q4::model_files files;
+            files.model.push_back(a.model);
+            files.ple = a.ple;
+            m = q4::model::load(files);
+        }
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }

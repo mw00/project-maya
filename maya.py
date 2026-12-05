@@ -13687,6 +13687,11 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
         fail(e.why, e.hint)
     for line in p["notes"]:
         say(f"  ({line})")
+    stale = Q4S.stale_part(p)                          # (a table part an earlier download left half done)
+    if stale is not None:
+        stale.local.unlink()                           # (its bytes are the table the engram file replaces)
+        say(f"  ({stale.local.name}: an interrupted download of the quant's own table file - removed; the engram "
+            f"file replaces it, and the engine would open the part beside part 1)")
     need = Q4S.need_bytes(p)
     if need:
         free = shutil.disk_usage(existing(d)).free
@@ -13701,8 +13706,8 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
         if "part" not in roles:                        # (the files of an option: said as what they are)
-            m["about"] = {"the engram table": f"the {options['table']} engram table of {QWEN4_SHOWN} (read in place of "
-                                              "the quant's own)",
+            m["about"] = {"the engram table": f"the {p['table_type']} engram table of {QWEN4_SHOWN} (read in place of "
+                                              "the quant's own last file)",
                           "the vision file": f"the vision file of {QWEN4_SHOWN} (it lets the model read pictures)",
                           }.get(what, f"the MTP file of {QWEN4_SHOWN} (its drafting layer in Q8_0)")
         if offer_download(a, what, folder, files, m):
@@ -13939,12 +13944,13 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 "faster, and keeps the result"}[drafting]))
     same = config_family(prev) == "qwen4moe"
     table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
-    table = None if table in (None, "own") else table
     mtp = getattr(a, "qwen4moe_mtp", None) or (inst.get("mtp") if same else None) or "builtin"
     vision = "off" if getattr(a, "no_vision", False) else \
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
     options = {"table": table, "mtp": mtp, "vision": vision, "drafting": drafting}
-    said = (f"the {table} table of the repo's engram/ folder" if table else "the quant's own (its last file)",
+    said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
+            f"the {table} table of the repo's engram/ folder" if table else
+            "its own type from the repo's engram/ folder (its last file where that is the same repo)",
             "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
@@ -13965,7 +13971,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     else:
         step(5, f"the model ({QWEN4_SHOWN}, your own GGUF)")
         ok(f"{first.name}: {len(own.files)} file(s) in {first.parent}")
-        pic = Q4S.mmproj_beside(first) if vision != "off" and not intel and Q4S.MMPROJ_FLAG in flags else None
+        pic = Q4S.mmproj_beside(first) if vision != "off" and not intel and Q4S.serves_pictures(flags) else None
         files = {"table": None, "mtp": None, "mmproj": pic}
     home = d if own is None else first.parent
     tok = qwen4_tokenizer_step(a, home, first)         # 6
@@ -13973,7 +13979,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     ok(f"pictures: ON - {files['mmproj'].name}" if files.get("mmproj") else
        "pictures: off - " + ("--no-vision" if vision == "off" else
                              "not on Intel GPUs yet" if intel else
-                             "this engine reads no pictures yet" if Q4S.MMPROJ_FLAG not in flags else
+                             "this engine reads no pictures yet" if not Q4S.serves_pictures(flags) else
                              "no vision file beside the model") + ": the model reads text only")
     return write_config_qwen4moe(a, pc, meta, first, tok, ctx, kv, drafting, models_root, home, prev, key, options,
                                  files)
@@ -14144,15 +14150,18 @@ def main() -> int:
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
-                    help=f"{QWEN4_SHOWN}: the engram table the engine reads - own = the quant's own, in its last file "
-                         f"(the default); {', '.join(Q4S.TABLES)} = that table of the repo's engram/ folder instead (the "
-                         "quant's own table file is then not downloaded)")
+                    help=f"{QWEN4_SHOWN}: the engram table the engine reads - by default the quant's own type, taken "
+                         f"from the repo's engram/ folder (Maya's copy of it, read with --ple: the quant's own table "
+                         f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
+                         f"quant's own, in its last file")
     ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
                     help=f"{QWEN4_SHOWN}'s drafting: builtin = the MTP block inside the main file (the default), q8 = "
                          "the Q8_0 MTP file of the repo (2.0 GB more)")
     ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
                     help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
-                         "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision)")
+                         "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
+                         "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
+                         "is downloaded yet")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "

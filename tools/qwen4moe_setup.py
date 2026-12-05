@@ -117,6 +117,10 @@ BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1",
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
+# Pictures in a --serve config: off until the engine reads the vision projector there.  It takes --mmproj with
+# --encode-image (the tower alone) and refuses it with --serve (src/qwen4moe/q4_main.cpp), so a config carrying
+# --mmproj exits 2 - and --help lists the flag either way, which is why the help line cannot be the gate.
+SERVE_VISION = False
 DEFAULT_QUANT = "UD-Q4_K_XL"
 SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests, and offers: not BF16, NOT_OFFERED)
 # the room beside the main file in the GPUs' memory at the default context (plan D7's starting points: one V100 32 GB
@@ -278,7 +282,9 @@ def _pin(value, repo: str, revision: str) -> Pin | None:
 
 
 def pinned(man: dict) -> dict:
-    """{path in the repo: Pin} for every file the manifest pins with a size and a sha256."""
+    """{path in the repo: Pin} for every file the manifest pins with a size and a sha256.  "side" names the files
+    that come from another repo than the weights' (Maya's own copy of the side files: the engram tables, the MTP
+    file, the vision files): its repo and revision are the ones the setup downloads those files from."""
     repo, rev = str(man.get("repo") or REPO), str(man.get("revision") or "")
     out: dict = {}
 
@@ -300,6 +306,9 @@ def pinned(man: dict) -> dict:
         if isinstance(s, dict):
             take(s.get("files"), str(s.get("folder", folder)), str(s.get("repo") or repo),
                  str(s.get("revision") or rev))
+    side = man.get("side")
+    if isinstance(side, dict) and re.fullmatch(r"[0-9a-f]{40}", str(side.get("revision") or "")):
+        take(side.get("files"), "", str(side.get("repo") or repo), str(side["revision"]))
     return out
 
 
@@ -587,6 +596,12 @@ def flags_in_help(text: str) -> frozenset:
     return frozenset(FLAG_RX.findall(text or ""))
 
 
+def serves_pictures(engine_flags) -> bool:
+    """Whether the built engine reads pictures in a --serve config: the vision projector (--mmproj) with the server.
+    Not yet - it takes that flag with --encode-image alone (SERVE_VISION)."""
+    return SERVE_VISION and MMPROJ_FLAG in engine_flags
+
+
 # ---------------------------------------------------------------------------------------------------- the files
 def local_path(model_dir: Path, hub: str) -> Path:
     """Where a file of the repo is (or goes) on this PC: the repo's layout under the model folder; a file already
@@ -594,6 +609,22 @@ def local_path(model_dir: Path, hub: str) -> Path:
     d = Path(model_dir)
     flat = d / hub.rpartition("/")[2]
     return flat if not (d / hub).exists() and flat.exists() and "/" in hub else d / hub
+
+
+def part_here(pins: dict, hub: str, model_dir) -> bool:
+    """Whether a part of a quant is in the model folder already, whole (by size): an install from before, which
+    keeps that file and downloads nothing again."""
+    w = local_path(Path(model_dir), hub)
+    return w.is_file() and w.stat().st_size == pins[hub].size
+
+
+def stale_part(p: dict):
+    """The quant's own table part that the engram file stands in for and that is here only in part (a download an
+    earlier setup left half done): the plan does not ask for it, and the engine opens it beside part 1 and fails on
+    its truncated bytes, so the setup removes it - its bytes are the table the engram file replaces.  None: no such
+    file."""
+    w = p.get("skipped")
+    return w if w is not None and w.local.is_file() and w.local.stat().st_size < w.pin.size else None
 
 
 def find_quant(man: dict, model_dir: Path) -> str | None:
@@ -612,9 +643,13 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
          engine_flags=frozenset()) -> dict:
     """The files of a quant and its options:
     {"name", "first" (part 1: --model), "wants" (every file to have), "table" / "mtp" / "mmproj" (the option's file or
-    None), "skipped" (the quant's own table part, when another table replaces it), "notes" (lines to say)}.
-    An option the built engine cannot take (its flag is not in engine_flags) is said and left out; on Intel no pictures
-    and no MTP file (plan D3: not there yet)."""
+    None), "table_type" (the engram table the engine reads: the table/file's type, or None for the quant's own part),
+    "bundled" (the table type its last part holds), "skipped" (the quant's own table part, when another table replaces
+    it), "notes" (lines to say)}.
+    table: None takes the quant's own type from the repo's engram/ folder where the manifest gives it from another repo
+    than the weights' (Maya's copy of it), "own" takes its last part, a type (TABLES) that file.
+    An option the built engine cannot take (its flag is not in engine_flags) is said and left out - pictures need
+    serves_pictures(), and on Intel there are no pictures and no MTP file (plan D3: not there yet)."""
     name = name_of(key)
     if name is None:
         raise Refused(f"{key!r} is not a quant of {MODEL}", "one of: " + ", ".join(ids()))
@@ -625,19 +660,31 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
                       f"the manifest ({MANIFEST}) is not there yet or lists no {name}")
     d = Path(model_dir)
     notes: list = []
-    bundled = bundled_table(man, name)
-    use_table = table if table and table != bundled else None
-    if table and table not in TABLES:
+    if table and table not in TABLES and table != "own":
         raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
-    if use_table and len(parts) < 2:
-        notes.append(f"the engram table {use_table}: {name} keeps its table in its one file - its own is used")
-        use_table = None
+    bundled = bundled_table(man, name)
+    # The table the engine reads.  A split quant keeps it in its last part; the manifest may also give it as a file of
+    # its own from another repo than the weights' (the repo's engram/ folder as Maya's copy of it): that file is then
+    # downloaded instead of the part, and the engine reads it with --ple.  The part stays when the engram file holds
+    # the table the part already has and is of the same repo (a second download of the same bytes), and for an install
+    # from before, whose part is here already (nothing is downloaded again).  "own" asks for the part on a new install.
+    use_table = None
+    if len(parts) > 1 and table != "own":
+        want = table or bundled or ""
+        hub = table_path(pins, want) if want else None
+        if hub is None:
+            if table:
+                raise Refused(f"{MANIFEST.name} pins no {table} engram table", "pick another table, or the quant's own")
+        elif want != bundled or (pins[hub].repo != pins[parts[-1]].repo and not part_here(pins, parts[-1], d)):
+            use_table = want
+    if table and table != "own" and len(parts) < 2:
+        notes.append(f"the engram table {table}: {name} keeps its table in its one file - its own is used")
     if use_table and PLE_FLAG not in engine_flags:
         notes.append(f"the engram table {use_table}: this {ENGINE} takes no {PLE_FLAG} yet - the quant's own "
                      f"{bundled} table is used")
         use_table = None
     out = {"name": name, "key": name.lower(), "first": local_path(d, parts[0]), "table": None, "mtp": None,
-           "mmproj": None, "skipped": None, "notes": notes, "bundled": bundled}
+           "mmproj": None, "skipped": None, "notes": notes, "bundled": bundled, "table_type": use_table}
     wants = [Want("part", p, local_path(d, p), pins[p]) for p in parts]
     if use_table:
         hub = table_path(pins, use_table)
@@ -660,8 +707,9 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
         wants.append(out["mtp"])
     if vision != "off" and backend == "intel":
         notes.append("pictures are not on Intel GPUs yet: text only")
-    elif vision != "off" and MMPROJ_FLAG not in engine_flags:
-        notes.append(f"pictures: this {ENGINE} reads no pictures yet (no {MMPROJ_FLAG}) - text only")
+    elif vision != "off" and not serves_pictures(engine_flags):
+        notes.append(f"pictures: this {ENGINE} reads no pictures in --serve yet (no {MMPROJ_FLAG} with --serve) - "
+                     f"text only")
     elif vision != "off":
         hub = mmproj_path(pins, vision)
         if hub is None:
