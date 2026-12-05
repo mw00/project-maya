@@ -975,7 +975,7 @@ def amd_gpus(hipinfo=None):
             vram = 0.0
         try:
             name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             name = f"AMD Radeon ({arch})"
         if name == f"AMD Radeon ({arch})" and arch in AMD_NAMES:
             name = AMD_NAMES[arch]

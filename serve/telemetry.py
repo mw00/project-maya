@@ -700,7 +700,7 @@ class _Amd:
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
                 return f.read().strip() or "AMD Radeon"
-        except (OSError, TypeError):
+        except (OSError, TypeError, UnicodeDecodeError):
             return "AMD Radeon"
 
     def pci(self):
