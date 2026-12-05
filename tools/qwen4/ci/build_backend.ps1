@@ -751,7 +751,7 @@ if ($Backend -ne 'cpu') {
     switch ($Backend) {
         'cuda' {
             $hostFlags = if ($IsWindows) {
-                '/W4,/WX,/permissive-,/utf-8,/Zc:__cplusplus,/EHsc,/external:anglebrackets,/external:W0,/wd4505'
+                '/W4,/WX,/permissive-,/utf-8,/Zc:__cplusplus,/EHsc,/external:anglebrackets,/external:W0,/wd4505,/wd4211'
             } else { '-Wall,-Wextra,-Werror' }
             $toolchains += @{ Name = 'nvcc'; Ext = '.cu'; Program = $Nvcc; Sg = ''; Args = {
                     param($tu, $out, $targets)

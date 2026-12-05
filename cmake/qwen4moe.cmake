@@ -238,9 +238,10 @@ if(MAYA_QWEN4MOE)
     target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false --Werror=all-warnings>)
     if(MSVC)
       # the Windows host pass (GPU_DESIGN 1.4): the same flags as the compile gate's nvcc line, warnings as errors,
-      # nvcc's own headers external (tools/qwen4/ci/build_backend.ps1, kernels step)
+      # nvcc's own headers external (tools/qwen4/ci/build_backend.ps1, kernels step); /wd4211: CUDA 13's generated
+      # host stubs redefine an extern kernel as static (nvcc's code, not ours)
       target_compile_options(q4_gpu PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/WX,/permissive-,/utf-8,/Zc:__cplusplus,/external:anglebrackets,/external:W0,/wd4505>)
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/WX,/permissive-,/utf-8,/Zc:__cplusplus,/external:anglebrackets,/external:W0,/wd4505,/wd4211>)
     else()
       target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wdouble-promotion>)
     endif()
