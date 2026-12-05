@@ -4519,7 +4519,7 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -4940,8 +4940,23 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
-        if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
+        for _as_written: Qwen3.x always, Hy4 with MAYA_HY4_REPLY_REUSE=1, GLM with MAYA_GLM_REPLY_REUSE=1,
+        IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
+        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        written = getattr(self.template, "qwen", False) or \
+                  (hy4 and os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1") or \
+                  (glm and os.environ.get("MAYA_GLM_REPLY_REUSE", "0") == "1") or \
+                  (ik2 and os.environ.get("MAYA_IK2_REPLY_REUSE", "0") == "1") or \
+                  (ling and os.environ.get("MAYA_LING_REPLY_REUSE", "0") == "1") or \
+                  (ds4 and os.environ.get("MAYA_DS4_REPLY_REUSE", "0") == "1") or \
+                  (mm3 and os.environ.get("MAYA_MM3_REPLY_REUSE", "0") == "1")
+        if not written or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
@@ -4954,7 +4969,7 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates only (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates for Qwen3.x / Hy4 / GLM / IK2 / Ling / DS4 (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -4962,6 +4977,14 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        family = "hy4" if hy4 else "glm" if glm else "ik2" if ik2 else "ling" if ling else "ds4" if ds4 else "mm3" if mm3 else ""
+        debug = os.environ.get("MAYA_REPLY_REUSE_DEBUG") == "1"
         for plen, seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
@@ -4970,7 +4993,42 @@ class Service:
             if k == len(seq):
                 return new                    # (it goes on from all of it already)
             if k < plen:
-                continue                      # (it left that conversation before the answer: not this one)
+                # A turn whose head may have been re-tokenized: report it before the text splice is tried.
+                if debug and family:
+                    sp_ids = self._special_ids()
+                    print(f"[maya] {family}: k<plen: old answer re-tokenized, trying the text splice: k={k} plen={plen} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special={new[k] in sp_ids if k < len(new) else None}/{seq[k] in sp_ids if k < len(seq) else None} "
+                          f"new={self.tok.decode(new[max(0, k - 40):k + 40])!r} "
+                          f"kept={self.tok.decode(seq[max(0, k - 40):k + 40])!r}", flush=True)
+                # An older answer in the head can come back with different token boundaries: the same text,
+                # other ids before this turn's answer. The text splice below covers that case too.
+                if not family:
+                    continue                  # no answer to compare for this template
+            sp = self._special_ids()
+            if family:
+                # a client may trim the reasoning's whitespace: compare the answer's text without it
+                ei = next((x for x in range(k, len(new)) if new[x] in self.stop_ids), len(new))
+                ej = next((x for x in range(k, len(seq)) if seq[x] in self.stop_ids), len(seq))
+                new_text = re.sub(r"\s+", "", self.tok.decode(new[k:ei]))
+                kept_text = re.sub(r"\s+", "", self.tok.decode(seq[k:ej]))
+                new_special = [t for t in new[k:ei] if t in sp]
+                kept_special = [t for t in seq[k:ej] if t in sp]
+                if ei > k and ej > k and new_text == kept_text and new_special == kept_special:
+                    print(f"[maya] {family}: {ej - k} answer ids kept as written", flush=True)
+                    return seq[:ej] + new[ei:]
+                if debug:
+                    j = next((i for i, (a, b) in enumerate(zip(new_text, kept_text)) if a != b),
+                             min(len(new_text), len(kept_text)))
+                    a = new_text[j] if j < len(new_text) else None
+                    b = kept_text[j] if j < len(kept_text) else None
+                    print(f"[maya] {family}: splice missed: k={k} plen={plen} new_stop={ei} kept_stop={ej} "
+                          f"text={len(new_text)}/{len(kept_text)} first_diff={j} new={a!r} {new_text[max(0, j - 40):j + 40]!r} "
+                          f"kept={b!r} {kept_text[max(0, j - 40):j + 40]!r} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special_new={new_special[:8]}({len(new_special)}) "
+                          f"special_kept={kept_special[:8]}({len(kept_special)})", flush=True)
+                continue
             tb = self.tok.token_bytes
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
@@ -4979,7 +5037,6 @@ class Service:
                 j += 1
             if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
                 continue
-            sp = self._special_ids()
             if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
                 continue
             return seq + new[j:]
@@ -5164,7 +5221,7 @@ class Service:
             try:
                 for t in gen:
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
-                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
+                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x / Hy4: the next history in these ids)
                     if guard is None:
                         yield t
                     elif t is None:
