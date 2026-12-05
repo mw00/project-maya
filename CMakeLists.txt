@@ -1245,6 +1245,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
     target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+    add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
+    target_include_directories(ds4_reader_cpus_test PRIVATE src)
+    add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu

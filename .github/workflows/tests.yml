@@ -66,6 +66,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
           "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: DS4 prefill reader NUMA core ordering (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
+          "$RUNNER_TEMP/ds4_reader_cpus_test"
       - name: Server tests
         # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
         # step at 14 minutes instead of the job's 20 with nothing to read
