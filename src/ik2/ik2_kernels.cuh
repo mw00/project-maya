@@ -325,8 +325,9 @@ void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_dow
 /// Intel GPUs: the rows a sub-group owns in the Q8_0 experts' kernels (1, 2 or 4; 0: the portable kernels) - set at
 /// start from IK2_XE_Q8 / IK2_XE_Q8_ROWS; a test's switch between the two.  Returns the value before.
 int xe_q8_rows_set(int rows);
-/// Intel GPUs: the heads of a K / V group a thread carries in a decoded token's attention (1 to 4; 0: the
-/// portable kernel) - set at start from IK2_XE_ATTN; a test's switch.  Returns the value before.
+/// Intel GPUs: a decoded token's attention kernel - the heads of a K / V group a thread carries in the shared-key
+/// kernel (1 to 4; 0: the portable kernel; -1: the tiled kernel, the default) - set at start from IK2_XE_ATTN; a
+/// test's switch.  Returns the value before.
 int xe_attn_set(int heads);
 #endif
 

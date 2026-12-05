@@ -144,6 +144,7 @@ Every row says which Maya release it was measured on.
 | **2x RTX 3090 24 GB** (PCIe 4.0 x16, NVLink, power-capped at 252 W), Threadripper PRO 3975WX, 512 GB RAM | Maya-M / Maya-L, 128K context | 54.1 / 40.3 tokens/s | 936 / 850 tokens/s | v1.1.23 | @ksim63-gif (#404) |
 | **2x RTX 3090 24 GB** (PCIe 4.0 x16, power-capped at 225 W), Threadripper 3970X, 128 GB RAM | Maya-S24 | 53.0 tokens/s | 885 tokens/s | v1.1.2 | @briepala (#135) |
 | **3x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v3, 128 GB DDR3L, Windows 10 | Maya-S, 128K context | 52.9 tokens/s | 616 tokens/s | v1.1.20 | @noahark (#346) |
+| **2x NVIDIA A30 24 GB** (PCIe 4.0 x16 each, 165 W), Xeon Gold 6338 (128 threads), 377 GB RAM, Ubuntu 24.04 | Maya-S24, 32K context, MTP | 50.8 tokens/s | 843 tokens/s (585 at 2K) | v1.1.93 | @privat (#1517) |
 | **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-L, 512K context | 48.8 tokens/s | 3810 tokens/s | v1.1.43 | @Andrey0710 (#730) |
 | **4x Tesla V100 32 GB** (PCIe 3.0 x16), 24 CPU cores, a 100 GiB RAM limit | Maya-L, 32K context | 48.3 tokens/s (after `--calibrate`) | 499 tokens/s | v1.1.3 | @areslp ([#130](https://github.com/mw00/project-maya/issues/130)) |
 | **2x Radeon AI PRO R9700 32 GB** (gfx1201), Core i5-13500, 96 GB DDR5 | Maya-S, 128K context | 45.2 tokens/s | 848 tokens/s | v1.1.57 | @rim-jaynor (#942) |
@@ -197,6 +198,7 @@ Every row says which Maya release it was measured on.
 | **RTX 5090 Laptop 24 GB**, Core Ultra 9 275HX, 64 GB RAM, Windows 11 (a laptop) | Maya-S24 | 14.5 tokens/s | 994 tokens/s | v1.0.30 | @klvnblst (#67) |
 | **RTX 3090 24 GB** (PCIe 4.0 x16, power limit 262.5 W), Ryzen 5 5600X, 64 GB DDR4, Windows 11 | Maya-XS, 128K context, drafting off | 13.3 tokens/s (after `--calibrate`) | 1049 tokens/s (574 at 2K) | v1.1.86 | @ByteJuggler (#1429) |
 | **2x RTX 4060 Ti 16 GB** (PCIe 3.0 x8 each), Core i7-10700K, 128 GB DDR4, SATA SSD | UD-IQ3_XXS, 128K context | 13.0 tokens/s | 385 tokens/s | v1.1.42 | @oisee (#723) |
+| **Quadro P5200 16 GB** (Pascal, a laptop: HP ZBook 17 G5, PCIe 3.0 x16), Core i7-8850H, 64 GB DDR4-2667, Windows 11 | Maya-XS, 32K context, drafting off | 5.5 tokens/s | 95 tokens/s (92 at 2K) | v1.1.88 + #1431 | @Haukr777 (#1440) |
 
 </details>
 

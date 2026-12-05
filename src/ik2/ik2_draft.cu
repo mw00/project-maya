@@ -553,6 +553,25 @@ __global__ void q8p_f32_kernel(const int8_t* q, const uint16_t* sc, size_t n, fl
     if (i < n) out[i] = __half2float(__float2half_rn(__half2float(__ushort_as_half(sc[i >> 5])) * (float) q[i]));
 }
 
+#ifdef MAYA_USE_HIP
+// y [m] = A [m][C] . x [C], F32: a row a block (the fold's bias, once at load). AMD: the BLAS's matrix-vector kernel
+// is not in every ROCm build for every GPU (a nightly's gfx1151 one failed to load and the start died), so ours
+constexpr int kFoldGemvThreads = 256;
+__global__ void fold_gemv_kernel(const float* A, int C, const float* x, float* y) {
+    __shared__ float part[kFoldGemvThreads];
+    const float* row = A + (size_t) blockIdx.x * C;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < C; c += kFoldGemvThreads) s += row[c] * x[c];
+    part[threadIdx.x] = s;
+    __syncthreads();
+    for (int h = kFoldGemvThreads / 2; h > 0; h >>= 1) {
+        if ((int) threadIdx.x < h) part[threadIdx.x] += part[threadIdx.x + h];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) y[blockIdx.x] = part[0];
+}
+#endif
+
 // Y [T][N] (ldy) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums
 void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
 #ifdef MAYA_USE_HIP   // (AMD: the BLAS's kernels for 8 rows read the weights at a fifth of the bus - the drafter's
@@ -957,7 +976,12 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
         cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
+#ifdef MAYA_USE_HIP
+        MAYA_LAUNCH((unsigned) m, kFoldGemvThreads, d->s, fold_gemv_kernel)(dlm, C, dhb, dfb);
+        cu(cudaGetLastError(), "fold b");
+#else
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
+#endif
         if (d->shortlist)
             MAYA_LAUNCH((m * R + 255) / 256, 256, d->s, fold_vocab_rows)(dfw, m, r0, R, d->fold_w);
         else
@@ -1279,6 +1303,31 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
         at += b;
     });
     cu(cudaStreamSynchronize(d->s), "load_context");
+}
+
+void load_context_prefix(Drafter* d, int saved, int pos, const std::vector<uint8_t>& in) {
+    const size_t KD = (size_t) d->KV * 128;
+    size_t at = 0;
+    for (const auto& l : d->L) {
+        const int w = std::min(saved, l.cap);
+        if (w <= 0) continue;
+        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
+        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
+        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        const int r0 = saved - w;                       // (the first row saved: the rows in order from it on)
+        const int a = std::max(r0, pos - l.cap), z = pos;   // (the rows wanted that were saved)
+        for (uint8_t* c : {kc, vc}) {
+            if (at + (size_t) w * row > in.size()) break;   // (not this drafter's rows)
+            for (int r = a; r < z;) {
+                const int s = r % l.cap, n = std::min(z - r, l.cap - s);
+                cu(cudaMemcpyAsync(c + (size_t) s * row, in.data() + at + (size_t) (r - r0) * row, (size_t) n * row,
+                                   cudaMemcpyHostToDevice, d->s), "load_context_prefix");
+                r += n;
+            }
+            at += (size_t) w * row;
+        }
+    }
+    cu(cudaStreamSynchronize(d->s), "load_context_prefix");
 }
 
 }  // namespace ik2::draft
