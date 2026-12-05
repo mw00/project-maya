@@ -2579,6 +2579,25 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionCpuFallback(unittest.TestCase):
+    """"gpu": false (the CPU fallback when the model cannot lend the encoder its memory) starts the encoder without
+    --gpu and with no GPU visible; "gpu": 0 is GPU 0 and keeps --gpu."""
+
+    def test_false_is_the_cpu(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": False, "max_tokens": 2048},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--max-tokens", "2048"])
+        self.assertEqual(v.env["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_zero_is_gpu_zero(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": 0},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--gpu"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "0"})
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""
