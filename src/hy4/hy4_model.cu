@@ -7640,7 +7640,7 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         const int npass = (int) ((u.size() + half - 1) / half);
-        auto fill = [&](int p) {   // (pass p's experts into its half of the bounce, on the lane's threads)
+        auto fill = [&](int p) -> bool {   // (pass p's experts into its half of the bounce, on the lane's threads)
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
@@ -7657,16 +7657,17 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(gp.stage + (size_t) b * half * l.blob, bounce, (size_t) np * l.blob,
                                cudaMemcpyHostToDevice, gp.cs));
             CK(cudaEventRecord(gp.ev_in[b], gp.cs));
+            return true;
         };
         CK(cudaEventSynchronize(gp.ev_in[0]));
-        fill(0);
+        if (!fill(0)) return false;
         for (int p = 0; p < npass; ++p) {
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             if (p + 1 < npass) {
                 CK(cudaEventSynchronize(gp.ev_in[b ^ 1]));   // (that half's bounce: its last copy done)
-                fill(p + 1);
+                if (!fill(p + 1)) return false;
             }
             int* ph = b ? S.h_pmap2 : S.h_pmap;
             int* pd = b ? gp.pmap2 : gp.pmap;
