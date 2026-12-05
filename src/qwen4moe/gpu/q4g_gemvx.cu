@@ -21,6 +21,24 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_entry(const q4a_gemvf a) {
     q4k_gemvx<NT, TYPE, TC>(q4_item(), lds, a);
 }
 
+template <int NT, int G32>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q6k_t1_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q6k_t1<NT, G32>(q4_item(), lds, a);
+}
+
+template <int NT, int G32>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_t1_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q4k_t1<NT, G32>(q4_item(), lds, a);
+}
+
+template <int NT, int G32>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q8_0_t1_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q8_0_t1<NT, G32>(q4_item(), lds, a);
+}
+
 namespace {
 
 template <uint32_t TYPE> void q4g_gemvx_t(q4g_stream_t s, const q4a_gemvf & g, int lds, int grid) {
@@ -46,6 +64,48 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
     if (a.w.n_out == 0) {
         return;
     }
+    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q6_K && a.T == 1 && a.w.n_in <= 8192 &&
+        a.w.n_in % 256 == 0) {
+        const int    nb   = a.w.n_in / 256;
+        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb  = 8 / g32;
+        const int    grid = (a.w.n_out + rpb - 1) / rpb;
+        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        void (*k)(const q4a_mm) = g32 == 1 ? &q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 1>
+                                : g32 == 2 ? &q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 2>
+                                           : &q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 4>;
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q4_K && a.T == 1 && a.w.n_in <= 8192 &&
+        a.w.n_in % 256 == 0) {
+        const int    nb   = a.w.n_in / 256;
+        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb  = 8 / g32;
+        const int    grid = (a.w.n_out + rpb - 1) / rpb;
+        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        void (*k)(const q4a_mm) = g32 == 1 ? &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 1>
+                                : g32 == 2 ? &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 2>
+                                           : &q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 4>;
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q8_0 && a.T == 1 && a.w.n_in <= 8192 &&
+        a.w.n_in % 32 == 0) {
+        const int    nb   = a.w.n_in / 32;
+        const int    g32  = (a.w.n_out <= 256 && nb >= 8) ? 8 : (a.w.n_out < 4096 && nb >= 4 ? 4 : 1);
+        const int    rpb  = 8 / g32;
+        const int    grid = (a.w.n_out + rpb - 1) / rpb;
+        const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
+        void (*k)(const q4a_mm) = g32 == 1 ? &q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 1>
+                                : g32 == 4 ? &q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 4>
+                                           : &q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 8>;
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
     q4a_gemvf g;
     g.mm    = a;
     g.G     = p.G;
@@ -63,6 +123,15 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
 }
 
 void q4g_gemv_exact_check() {
+    q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 1>");
+    q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 2>");
+    q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 4>");
+    q4g_check_kernel(&q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q4k_t1<256, 1>");
+    q4g_check_kernel(&q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k_t1<256, 2>");
+    q4g_check_kernel(&q4k_gemvx_q4k_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k_t1<256, 4>");
+    q4g_check_kernel(&q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q8_0_t1<256, 1>");
+    q4g_check_kernel(&q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q8_0_t1<256, 4>");
+    q4g_check_kernel(&q4k_gemvx_q8_0_t1_entry<Q4_GEMV_NT, 8>, Q4_GEMV_NT, "q4k_gemvx_q8_0_t1<256, 8>");
 #define Q4_CHECK_TC(T, TC)                                                                      \
     q4g_check_kernel(&q4k_gemvx_entry<Q4_GEMV_NT, q4::T_##T, TC>, Q4_GEMV_NT,                  \
                      "q4k_gemvx<256, " #T ", " #TC ">");

@@ -226,6 +226,259 @@ Q4_DEV void q4k_gemvx(const q4_item & it, unsigned char * lds, const q4a_gemvf &
     }
 }
 
+
+// High-bandwidth T = 1 Q6_K exact GEMV: 32 threads cooperate per superblock (coalesced 32-byte ql/qh reads directly
+// from global memory, zero weight staging in group-local memory, x staged once in FP32 shared memory). G32 is the
+// number of 32-thread groups per row (1, 2 or 4 -> 8, 4 or 2 rows per 256-thread work-group). Reduction uses only
+// q4_sum16 plus a 16-float scratch so it runs at every sub-group width (16, 32, 64) with deterministic order.
+template <int NT, int G32>
+Q4_DEV void q4k_gemvx_q6k_t1(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == 256, "q4k_gemvx_q6k_t1: NT is 256");
+    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_gemvx_q6k_t1: G32 is 1, 2 or 4");
+    constexpr int  R    = 8 / G32;
+    const int      n    = a.w.n_in;
+    const int      tid  = it.tid();
+    float *        xs   = (float *) lds;
+    float *        red  = xs + n;
+    const float *  x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    if (((uintptr_t) x & 15u) == 0u) {
+        for (int i = tid; i < n / 4; i += NT) {
+            const q4f_w4 v = q4f_ld16(x + 4 * i);
+            xs[4 * i]      = q4_as_f32(v.v[0]);
+            xs[4 * i + 1]  = q4_as_f32(v.v[1]);
+            xs[4 * i + 2]  = q4_as_f32(v.v[2]);
+            xs[4 * i + 3]  = q4_as_f32(v.v[3]);
+        }
+    } else {
+        for (int i = tid; i < n; i += NT) {
+            xs[i] = x[i];
+        }
+    }
+    q4_sync(it);
+
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       rho  = w32 / G32;
+    const int       gi   = w32 - rho * G32;
+    const int       r    = it.bx() * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float           acc  = 0.0f;
+    if (live) {
+        const uint8_t * row     = base + (uint64_t) r * a.w.row_bytes;
+        const int       nb      = n / 256;
+        const int       lane_hi = lane >> 4;
+        for (int bi = gi; bi < nb; bi += G32) {
+            const uint8_t * b  = row + (uint64_t) bi * 210u;
+            const float     d  = q4d_f16(q4d_le16(b + 208));
+            const int8_t *  sc = (const int8_t *) (b + 192);
+            const float *   xb = xs + bi * 256 + lane;
+            float           a0 = 0.0f;
+            float           a1 = 0.0f;
+            {
+                const uint8_t l0 = b[lane];
+                const uint8_t l1 = b[32 + lane];
+                const uint8_t qh = b[128 + lane];
+                const int     q0 = (int) ((l0 & 15u) | ((qh & 3u) << 4)) - 32;
+                const int     q1 = (int) ((l1 & 15u) | (((qh >> 2) & 3u) << 4)) - 32;
+                const int     q2 = (int) ((l0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32;
+                const int     q3 = (int) ((l1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32;
+                a0 = q4_fma((float) ((int) sc[lane_hi + 0] * q0), xb[0], a0);
+                a0 = q4_fma((float) ((int) sc[lane_hi + 2] * q1), xb[32], a0);
+                a0 = q4_fma((float) ((int) sc[lane_hi + 4] * q2), xb[64], a0);
+                a0 = q4_fma((float) ((int) sc[lane_hi + 6] * q3), xb[96], a0);
+            }
+            {
+                const uint8_t l0 = b[64 + lane];
+                const uint8_t l1 = b[96 + lane];
+                const uint8_t qh = b[160 + lane];
+                const int     q0 = (int) ((l0 & 15u) | ((qh & 3u) << 4)) - 32;
+                const int     q1 = (int) ((l1 & 15u) | (((qh >> 2) & 3u) << 4)) - 32;
+                const int     q2 = (int) ((l0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32;
+                const int     q3 = (int) ((l1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32;
+                a1 = q4_fma((float) ((int) sc[8 + lane_hi + 0] * q0), xb[128], a1);
+                a1 = q4_fma((float) ((int) sc[8 + lane_hi + 2] * q1), xb[160], a1);
+                a1 = q4_fma((float) ((int) sc[8 + lane_hi + 4] * q2), xb[192], a1);
+                a1 = q4_fma((float) ((int) sc[8 + lane_hi + 6] * q3), xb[224], a1);
+            }
+            acc = q4_fma(d, a0 + a1, acc);
+        }
+    }
+    const float s16 = q4_sum16(it, acc);
+    if (q4_lane16(it) == 0) {
+        red[q4_group16(it)] = s16;
+    }
+    q4_sync(it);
+    if (live && gi == 0 && lane == 0) {
+        const int g0 = 2 * rho * G32;
+        float     v  = red[g0];
+        Q4_UNROLL
+        for (int k = 1; k < 2 * G32; ++k) {
+            v = v + red[g0 + k];
+        }
+        q4k_mm_store<q4::T_Q6_K>(a, r, 0, v);
+    }
+}
+
+
+// High-bandwidth T = 1 Q4_K exact GEMV: 32 threads cooperate per 256-value superblock, each lane reading one
+// 32-bit word of qs (one coalesced 128-byte load per superblock across the 32 lanes) and two 16-byte loads of
+// FP32 x from shared memory. Zero weight staging, zero activation quantisation.
+template <int NT, int G32>
+Q4_DEV void q4k_gemvx_q4k_t1(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == 256, "q4k_gemvx_q4k_t1: NT is 256");
+    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_gemvx_q4k_t1: G32 is 1, 2 or 4");
+    constexpr int  R    = 8 / G32;
+    const int      n    = a.w.n_in;
+    const int      tid  = it.tid();
+    float *        xs   = (float *) lds;
+    float *        red  = xs + n;
+    const float *  x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    if (((uintptr_t) x & 15u) == 0u) {
+        for (int i = tid; i < n / 4; i += NT) {
+            const q4f_w4 v = q4f_ld16(x + 4 * i);
+            xs[4 * i]      = q4_as_f32(v.v[0]);
+            xs[4 * i + 1]  = q4_as_f32(v.v[1]);
+            xs[4 * i + 2]  = q4_as_f32(v.v[2]);
+            xs[4 * i + 3]  = q4_as_f32(v.v[3]);
+        }
+    } else {
+        for (int i = tid; i < n; i += NT) {
+            xs[i] = x[i];
+        }
+    }
+    q4_sync(it);
+
+    const uint8_t * base     = q4d_expert(a.w, 0);
+    const int       w32      = tid >> 5;
+    const int       lane     = tid & 31;
+    const int       rho      = w32 / G32;
+    const int       gi       = w32 - rho * G32;
+    const int       r        = it.bx() * R + rho;
+    const bool      live     = base != nullptr && r < a.w.n_out;
+    float           acc      = 0.0f;
+    if (live) {
+        const uint8_t * row      = base + (uint64_t) r * a.w.row_bytes;
+        const bool      aligned4 = ((uintptr_t) row & 3u) == 0u;
+        const int       nb       = n / 256;
+        const int       j64      = lane >> 3;
+        const int       o        = (lane & 7) * 4;
+        const int       s0_idx   = 2 * j64;
+        const int       s1_idx   = s0_idx + 1;
+        for (int bi = gi; bi < nb; bi += G32) {
+            const uint8_t * b    = row + (uint64_t) bi * 144u;
+            const uint32_t  dm   = aligned4 ? q4q_ld32(b) : q4d_le32(b);
+            const float     d    = q4d_f16(dm & 0xffffu);
+            const float     dmin = q4d_f16(dm >> 16);
+            const uint32_t  q4   = aligned4 ? q4q_ld32(b + 16 + 4 * lane) : q4d_le32(b + 16 + 4 * lane);
+            int             sc0, mn0, sc1, mn1;
+            q4d_k4_scale_min(b + 4, s0_idx, sc0, mn0);
+            q4d_k4_scale_min(b + 4, s1_idx, sc1, mn1);
+            const float   dl0 = d * (float) sc0;
+            const float   ml0 = dmin * (float) mn0;
+            const float   dl1 = d * (float) sc1;
+            const float   ml1 = dmin * (float) mn1;
+            const float * xlo = xs + bi * 256 + 64 * j64 + o;
+            const q4f_w4  vlo = q4f_ld16(xlo);
+            const q4f_w4  vhi = q4f_ld16(xlo + 32);
+            const float   l0  = q4_as_f32(vlo.v[0]);
+            const float   l1  = q4_as_f32(vlo.v[1]);
+            const float   l2  = q4_as_f32(vlo.v[2]);
+            const float   l3  = q4_as_f32(vlo.v[3]);
+            const float   h0  = q4_as_f32(vhi.v[0]);
+            const float   h1  = q4_as_f32(vhi.v[1]);
+            const float   h2  = q4_as_f32(vhi.v[2]);
+            const float   h3  = q4_as_f32(vhi.v[3]);
+            float         slo = (float) (q4 & 15u) * l0;
+            slo               = q4_fma((float) ((q4 >> 8) & 15u), l1, slo);
+            slo               = q4_fma((float) ((q4 >> 16) & 15u), l2, slo);
+            slo               = q4_fma((float) ((q4 >> 24) & 15u), l3, slo);
+            float shi         = (float) ((q4 >> 4) & 15u) * h0;
+            shi               = q4_fma((float) ((q4 >> 12) & 15u), h1, shi);
+            shi               = q4_fma((float) ((q4 >> 20) & 15u), h2, shi);
+            shi               = q4_fma((float) ((q4 >> 28) & 15u), h3, shi);
+            acc               = q4_fma(dl0, slo, acc);
+            acc               = q4_fma(-ml0, (l0 + l1) + (l2 + l3), acc);
+            acc               = q4_fma(dl1, shi, acc);
+            acc               = q4_fma(-ml1, (h0 + h1) + (h2 + h3), acc);
+        }
+    }
+    const float s16 = q4_sum16(it, acc);
+    if (q4_lane16(it) == 0) {
+        red[q4_group16(it)] = s16;
+    }
+    q4_sync(it);
+    if (live && gi == 0 && lane == 0) {
+        const int g0 = 2 * rho * G32;
+        float     v  = red[g0];
+        Q4_UNROLL
+        for (int k = 1; k < 2 * G32; ++k) {
+            v = v + red[g0 + k];
+        }
+        q4k_mm_store<q4::T_Q4_K>(a, r, 0, v);
+    }
+}
+
+// High-bandwidth T = 1 Q8_0 exact GEMV: 32 threads cooperate per 32-value block (coalesced 32-byte qs reads).
+template <int NT, int G32>
+Q4_DEV void q4k_gemvx_q8_0_t1(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == 256, "q4k_gemvx_q8_0_t1: NT is 256");
+    static_assert(G32 == 1 || G32 == 4 || G32 == 8, "q4k_gemvx_q8_0_t1: G32 is 1, 4 or 8");
+    constexpr int  R    = 8 / G32;
+    const int      n    = a.w.n_in;
+    const int      tid  = it.tid();
+    float *        xs   = (float *) lds;
+    float *        red  = xs + n;
+    const float *  x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    if (((uintptr_t) x & 15u) == 0u) {
+        for (int i = tid; i < n / 4; i += NT) {
+            const q4f_w4 v = q4f_ld16(x + 4 * i);
+            xs[4 * i]      = q4_as_f32(v.v[0]);
+            xs[4 * i + 1]  = q4_as_f32(v.v[1]);
+            xs[4 * i + 2]  = q4_as_f32(v.v[2]);
+            xs[4 * i + 3]  = q4_as_f32(v.v[3]);
+        }
+    } else {
+        for (int i = tid; i < n; i += NT) {
+            xs[i] = x[i];
+        }
+    }
+    q4_sync(it);
+
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       rho  = w32 / G32;
+    const int       gi   = w32 - rho * G32;
+    const int       r    = it.bx() * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float           acc  = 0.0f;
+    if (live) {
+        const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+        const int       nb  = n / 32;
+        for (int bi = gi; bi < nb; bi += G32) {
+            const uint8_t * b = row + (uint64_t) bi * 34u;
+            const float     d = q4d_f16(q4d_le16(b));
+            const int8_t    q = (int8_t) b[2 + lane];
+            acc               = q4_fma(d * (float) (int) q, xs[bi * 32 + lane], acc);
+        }
+    }
+    const float s16 = q4_sum16(it, acc);
+    if (q4_lane16(it) == 0) {
+        red[q4_group16(it)] = s16;
+    }
+    q4_sync(it);
+    if (live && gi == 0 && lane == 0) {
+        const int g0 = 2 * rho * G32;
+        float     v  = red[g0];
+        Q4_UNROLL
+        for (int k = 1; k < 2 * G32; ++k) {
+            v = v + red[g0 + k];
+        }
+        q4k_mm_store<q4::T_Q8_0>(a, r, 0, v);
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // host side (gpu/q4g_gemvx.cu)
 
