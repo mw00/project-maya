@@ -1457,6 +1457,7 @@ log says `ds4: CPU lane iq2_xs rows: AVX-512` when they apply.
 | Setting | Default | |
 | --- | --- | --- |
 | `DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
+| `DS4_FAST_IQ1S`, `DS4_FAST_IQ1M`, `DS4_FAST_IQ2XXS` | on (when CPU supports it and bit-exact check passes) | `0`: disable the AVX-512 VNNI fused gate/up and down CPU-lane rows (`src/kernels/cpu/iq1v_rows.cpp`, bit-identical to ggml-cpu's dot) for that quant type |
 
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch
 
