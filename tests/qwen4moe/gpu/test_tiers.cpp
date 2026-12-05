@@ -24,6 +24,7 @@
 
 #include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
 #include "gpu/q4g_attn.cu"
+#include "gpu/q4g_attn_fast.cu"
 #include "gpu/q4g_decode.cu"
 #include "gpu/q4g_elem.cu"
 #include "gpu/q4g_gdn.cu"

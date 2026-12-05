@@ -25,6 +25,7 @@
 #include "q4g_ctx.h"
 #include "q4k_decode.h"
 #include "q4k_attn.h"
+#include "q4k_attn_fast.h"
 #include "q4k_elem.h"
 #include "q4k_fb.h"
 #include "q4k_gdn.h"
@@ -281,6 +282,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_moe_check();
             q4g_pf_check();
             q4g_attn_check();
+            q4g_attn_fast_check();
             q4g_qsa_check();
             q4g_decode_check();
             q4fb_check();
@@ -538,6 +540,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
+        if (attnfast_ && any_fast_ && q4g_router_fast_supported(a)) {
+            q4g_router_fast(st(l), a);
+            return;
+        }
         q4g_router(st(l), a);
     }
     // the prefill dispatch (4.7): the router's counts, the experts' prefix sums and tiles, the slot lists
@@ -651,6 +657,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
         pf_span pf(*this, l, PF_ATTN, a.seq.T_cap > 8);
+        if (attnfast_ && any_fast_ && q4g_attn_fast_supported(a)) {
+            q4g_attn_fast(st(l), a);
+            return;
+        }
         q4g_attn(st(l), a);
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
@@ -804,6 +814,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
     bool                  decmm_    = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_DECMM");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool                  attnfast_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_ATTNFAST");
         return e == nullptr || std::atoi(e) != 0;
     }();
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
