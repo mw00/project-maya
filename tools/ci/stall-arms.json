@@ -1,0 +1,11 @@
+[
+  {"name": "baseline", "env": {"MAYA_GLM_STREAM_WAIT_S": "20"}},
+  {"name": "ahead-off", "env": {"MAYA_GLM_DFLASH_AHEAD": "0"}},
+  {"name": "winthreads-off", "env": {"MAYA_GLM_WIN_THREADS": "0"}},
+  {"name": "prio-off", "env": {"MAYA_GLM_DFLASH_PRIO": "0"}},
+  {"name": "gpu-stage", "env": {"MAYA_GLM_DFLASH_GPU_STAGE": "1"}},
+  {"name": "win-prov-off", "env": {"MAYA_GLM_WIN_PROV": "0"}},
+  {"name": "kda-graph-off", "env": {"MAYA_GLM_KDA_GRAPH": "0"}},
+  {"name": "draft-off", "drop": ["--dflash"]},
+  {"name": "parallel4-dflash", "arg": ["--parallel 4"], "env": {"MAYA_GLM_MULTI_DFLASH": "1"}}
+]

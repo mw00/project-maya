@@ -1,5 +1,8 @@
 # tools/ci - the shared quick check of a test box (T1)
 
+Finding a frozen decode (#1447, #1448) - `stall_probe.py`, `stall_sweep.py` and `prefill_report.py` - is described in
+[STALL_PROBE.md](STALL_PROBE.md).
+
 One script for every helper: `check.sh`. Nobody writes wait loops, lock files or build chains by hand.
 
     check.sh --tree DIR --config FILE.json --gpus 0[,1,2] [--env K=V]... [--arg "--name value"]... [--drop --name]...

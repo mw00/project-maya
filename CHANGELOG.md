@@ -4,6 +4,23 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+**GLM-5.3-Flash, several GPUs: a draft stream that stops completing work no longer hangs the engine silently
+(#1448).** The engine's long host waits - a draft's finish, a pipelined window's begin, pick, commit and drain - now
+poll instead of blocking inside libcuda. A wait that runs longer than `MAYA_GLM_STREAM_WAIT_S` (20 s; `0` = no report)
+prints `glm stream wait:` with the site, the seconds and the handle, a minute apart while stuck;
+`MAYA_GLM_STREAM_WAIT_FAIL=1` ends that request with an error instead of leaving it at 0 tokens/s until the 180 s
+watchdog. While work is flowing the waits are tight for ~2 ms and query a millisecond after, so answers and speed are
+unchanged. `tools/ci/stall_probe.py` catches such a report and saves a gdb backtrace, per-thread wchan, GPU state and
+the draft's phase log while the engine is still frozen; `tools/ci/stall_sweep.py` runs the A/B arms and
+`tools/ci/prefill_report.py` tabulates prompt reads.
+
+**Measured:** on one 9x RTX 3060 box (130,408-token prompt, 262144 context, DFlash2 on), v1.1.94 froze at token 561
+with the tail card at 100% and the main thread inside `GlmDflash::draft_finish`'s `cudaStreamSynchronize`; with this
+change the same request ran to its 1200-token limit without a stall. One A/B is not enough to call it fixed - more
+runs on the same box and on other splits are requested in #1448.
+
 ## v1.1.94 - 2026-12-04
 
 Hy4-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, with drafting. Inkling 2 Mini on Intel

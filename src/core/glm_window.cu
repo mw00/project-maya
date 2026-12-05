@@ -19,6 +19,7 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
 #include "maya/kernels/glm_fast.hpp"
+#include "maya/platform/stream_wait.hpp"
 
 #include "ggml.h"
 
@@ -1389,8 +1390,11 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
     // between tokens: every device idle, the tiers' edits in; the recurrent states saved (window_commit restores them)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        if (m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty())
-            cudaStreamSynchronize(m->fast_->cs);
+        if ((m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty()) &&
+            !maya::platform::wait_stream(m->fast_->cs,
+                                         (std::string("glm window begin CUDA") +
+                                          std::to_string(m->dev_)).c_str(), err))
+            return false;
         if (!m->win_alloc(kWinMax, err)) return false;
         if (!m->fast_boundary(err)) return false;
         // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
@@ -1542,7 +1546,10 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         auto& Wm = m->fast_->win;
         if (Wm.scr != nullptr && Wm.scr_h != nullptr)   // both groups' sticky words: [1], [3]
             cudaMemcpyAsync(Wm.scr_h, Wm.scr + 1, 3 * sizeof(unsigned int), cudaMemcpyDeviceToHost, m->fast_->cs);
-        cudaStreamSynchronize(m->fast_->cs);
+        if (!maya::platform::wait_stream(m->fast_->cs,
+                                         (std::string("glm window batched CUDA") +
+                                          std::to_string(m->dev_)).c_str(), err))
+            return false;
         if (Wm.scr_h != nullptr && ((Wm.scr_h[0] | Wm.scr_h[2]) & 0x80000000u) != 0u) clash = true;
     }
     if (clash && attempt == 0) {
@@ -1917,7 +1924,10 @@ static bool win_threads_on() {
 // tokens skip their work, so most are; the later ones catch up on a fresh window - and the recurrent states' backup
 bool Glm5Model::win_pipe_begin_part(bool fresh, std::string& err) {
     cudaSetDevice(dev_);
-    if (fresh) cudaStreamSynchronize(fast_->cs);
+    // a bounded wait instead of a silent one: a stream that stopped completing work reports itself (#1447, #1448)
+    if (fresh && !maya::platform::wait_stream(fast_->cs, (std::string("glm window begin CUDA") +
+                                                          std::to_string(dev_)).c_str(), err))
+        return false;
     bool idle = fresh;
     // (same answers - glmfast::same_answers, default: the boundary on the fresh windows alone - whether a part happened
     //  to be idle is timing, and every boundary counts toward when the tier moves go live: other experts on the CPU
@@ -2055,9 +2065,15 @@ bool Glm5Model::win_pipe_begin(int32_t first, std::string& err, const maya::kern
                             wk->t_begun = std::chrono::steady_clock::now();
                         }
                         // the previous part's event t is recorded (by its thread) before this stream waits on it
-                        while (before != nullptr && before->done.load(std::memory_order_acquire) <= t &&
-                               !crew_->failed.load(std::memory_order_relaxed))
-                            std::this_thread::yield();
+                        if (!maya::platform::wait_flag(
+                                [&] { return before == nullptr || before->done.load(std::memory_order_acquire) > t ||
+                                             crew_->failed.load(std::memory_order_relaxed); },
+                                (std::string("glm window crew CUDA") + std::to_string(k) + " token " +
+                                 std::to_string(t)).c_str())) {
+                            std::lock_guard<std::mutex> lk(crew_->emu);
+                            if (crew_->err.empty()) crew_->err = "glm window: a part's begin did not finish (MAYA_GLM_STREAM_WAIT_FAIL)";
+                            crew_->failed.store(true);
+                        }
                         if (!crew_->failed.load(std::memory_order_relaxed) && !win_pipe_part(k, t, e)) {
                             std::lock_guard<std::mutex> lk(crew_->emu);
                             if (crew_->err.empty()) crew_->err = e;
@@ -2142,7 +2158,9 @@ bool Glm5Model::win_pipe_settle(std::string& err) {
     if (crew_ == nullptr || !win_threads_on() || split_next_ == nullptr) return true;
     const int T = fast_->win.T;
     for (auto& wk : crew_->w)
-        while (wk->done.load(std::memory_order_acquire) < T) std::this_thread::yield();
+        if (!maya::platform::wait_flag([&] { return wk->done.load(std::memory_order_acquire) >= T; },
+                                       "glm window settle"))
+            break;
     if (crew_->failed.load()) {
         std::lock_guard<std::mutex> lk(crew_->emu);
         err = crew_->err.empty() ? "glm window: a part's enqueue failed" : crew_->err;
@@ -2167,9 +2185,13 @@ void Glm5Model::win_pipe_cancel_from(int t) {
 
 void Glm5Model::win_pipe_drain() {
     win_commit_wait();
+    std::string e;   // (a drain's waits report on their own; the message has no err to land in)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        if (m->fast_ != nullptr) cudaStreamSynchronize(m->fast_->cs);
+        if (m->fast_ != nullptr)
+            (void) maya::platform::wait_stream(m->fast_->cs,
+                                               (std::string("glm window drain CUDA") +
+                                                std::to_string(m->dev_)).c_str(), e);
     }
     cudaSetDevice(dev_);
 }
@@ -2185,13 +2207,21 @@ bool Glm5Model::win_pipe_pick(int t, int32_t& pick, std::string& err) {
     }
     if (crew_ != nullptr && win_threads_on() && split_next_ != nullptr) {
         PipeCrew::Worker* last = crew_->w.back().get();
-        while (last->done.load(std::memory_order_acquire) <= t && !crew_->failed.load()) std::this_thread::yield();
+        if (!maya::platform::wait_flag([&] { return last->done.load(std::memory_order_acquire) > t ||
+                                                   crew_->failed.load(); },
+                                       (std::string("glm window pick CUDA") +
+                                        std::to_string(tail->dev_)).c_str()))
+            crew_->failed.store(true);
         if (crew_->failed.load()) return win_pipe_settle(err);
     }
     const int sl = WT.bank * kPipeMax + t;
     cudaSetDevice(tail->dev_);
-    cudaError_t e;
-    while ((e = cudaEventQuery(WT.ev_pick[sl])) == cudaErrorNotReady) std::this_thread::yield();
+    if (!maya::platform::wait_event(WT.ev_pick[sl],
+                                    (std::string("glm window pick CUDA") + std::to_string(tail->dev_)).c_str(), err)) {
+        cudaSetDevice(dev_);
+        return false;
+    }
+    const cudaError_t e = cudaGetLastError();
     cudaSetDevice(dev_);
     if (e != cudaSuccess || gf::launch_errors() > 0) {
         err = std::string("glm window: ") + (e != cudaSuccess ? cudaGetErrorString(e) : "a kernel launch failed");
@@ -2210,7 +2240,12 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->win_prov_commit(T);   // (every token kept)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        if (!maya::platform::wait_stream(m->fast_->cs,
+                                         (std::string("glm window end CUDA") +
+                                          std::to_string(m->dev_)).c_str(), err)) {
+            cudaSetDevice(dev_);
+            return false;
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2398,7 +2433,9 @@ void Glm5Model::win_prov_commit(int keep) {
 void Glm5Model::win_commit_wait() {
     if (crew_ == nullptr || crew_->commit_want.empty()) return;
     for (size_t i = 0; i < crew_->w.size() && i < crew_->commit_want.size(); ++i)
-        while (crew_->w[i]->commits.load(std::memory_order_acquire) < crew_->commit_want[i]) std::this_thread::yield();
+        (void) maya::platform::wait_flag(
+            [&, i] { return crew_->w[i]->commits.load(std::memory_order_acquire) >= crew_->commit_want[i]; },
+            "glm window commit wait");
     crew_->commit_want.clear();
 }
 

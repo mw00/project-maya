@@ -24,6 +24,7 @@
 #include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
+#include "maya/platform/stream_wait.hpp"
 
 #include "ggml.h"
 
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1893,7 +1895,8 @@ bool GlmDflash::draft_finish(std::vector<int32_t>& out, std::string& err, std::v
     const int n = m.pend_n;
     m.pend_n = 0;
     if (n <= 0) return true;
-    if (!ck(cudaStreamSynchronize(m.pend_s), "draft", err)) return false;
+    // a bounded wait instead of a silent one: a stream that stopped completing work reports itself (#1447, #1448)
+    if (!maya::platform::wait_stream(m.pend_s, "glm dflash draft_finish", err)) return false;
     if (m.head_timed) {
         m.head_timed = false;
         float ms = 0.0f;
@@ -2216,9 +2219,16 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     ++produced;
     if (!emit(y) || produced >= max_new || pos_ + 1 >= max_ctx_) return true;
     // the prompt's positions (their passes are done) into the ring
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+    {
+        int k = 0;
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++k) {
+            cudaSetDevice(m->dev_);
+            if (!maya::platform::wait_stream(m->fast_->cs,
+                                             (std::string("glm dflash prompt drain CUDA") + std::to_string(m->dev_))
+                                                 .c_str(),
+                                             err))
+                return false;
+        }
     }
     cudaSetDevice(tail->dev_);
     if (!D.inject(0, pos_, ts, err)) return false;
@@ -2259,16 +2269,20 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                                                 : batched_split ? 0.9f : 0.0f;
     if (pipe) n_max = std::min(n_max, kPipeMax - 1);   // the pipelined window's slots
     // the last window's late tokens and the commit behind them done before the caller reads the state - on every
-    // way out, an error's too
+    // way out, an error's too.  (A drain's bounded waits report; the message lands in drain_err - the destructor
+    // path has no err to fill.)
+    std::string drain_err;
     const auto drain = [&] {
         if (!pipe) return;
         win_commit_wait();
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
             cudaSetDevice(m->dev_);
-            cudaStreamSynchronize(m->fast_->cs);
+            (void) maya::platform::wait_stream(m->fast_->cs,
+                                               (std::string("glm dflash drain CUDA") + std::to_string(m->dev_)).c_str(),
+                                               drain_err);
         }
         cudaSetDevice(tail->dev_);
-        cudaStreamSynchronize(ts);
+        (void) maya::platform::wait_stream(ts, "glm dflash drain (drafter)", drain_err);
         cudaSetDevice(dev_);
     };
     struct Drain {
