@@ -59,6 +59,8 @@ class Family(unittest.TestCase):
         q = ChatTemplate(QWEN)
         self.assertTrue(q.qwen)
         self.assertTrue(q.keeps_thinking)
+        q4 = ChatTemplate(ROOT / "tools/qwen4/chat_template.jinja")   # (Qwen4's own branch: serve/qwen4moe_chat.py)
+        self.assertEqual((q4.qwen, q4.qwen4, q.qwen4), (False, True, False))
         for path in ("serve/glm5_chat_template.jinja", "tools/ds4/chat_template.jinja", "tools/mm3/chat_template.jinja",
                      "tools/glm_chat_template.jinja"):
             with self.subTest(path):

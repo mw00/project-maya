@@ -142,6 +142,7 @@ execute_process(
           --skip "cmake/hip_backend.cmake=the HIP build's own file" --skip "cmake/metal_backend.cmake=the Metal build's own file"
           --skip "cmake/maya_old_names.cmake=renames the programs older releases compiled: no sources"
           --skip "cmake/win_cpu_guard.cmake=Windows' guard of ggml-cpu's CPU features (cache variables, on Windows only): no sources"
+          --skip "cmake/qwen4moe.cmake=the Qwen4 MoE engine's own file (src/qwen4moe, maya-qwen4moe: an engine this port does not build): no source of the port's units"
           --other-target "maya_mmq=llama.cpp's MMQ prompt kernels: the port has a kernel of its own behind the interface, native/mmq.cpp"
           --other-target "glmd_fast_cpu_test=a CPU test program of the family: this project registers its own tests"
           --other-target "maya_kernels_cpu=its sources are this project's own list below: maya's CPU files, compiled as they are"

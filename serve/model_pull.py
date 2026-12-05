@@ -50,15 +50,20 @@ GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gat
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
 IK2_MIN_CC = 70                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, V100 / RTX 20 on)
+QWEN4_MIN_CC = 70                                    # (maya-qwen4moe's CUDA kernels: sm_70 on, cmake/qwen4moe.cmake)
 
 
 def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     """Whether the setup offers these files on this PC (maya.py's own checks): DeepSeek and MiniMax not on Metal; an
     EXL3 quant and DeepSeek's GGUFs on NVIDIA from V100 on (no GPU readable: offered, the setup's PC check says) and on
-    AMD; GLM's EXL3 quants anywhere but Metal."""
+    AMD; GLM's EXL3 quants anywhere but Metal; Qwen4-35B-A3B on NVIDIA from V100 on, AMD and Intel, Linux and Windows
+    (docs/QWEN4MOE_PLAN.md, decision 2)."""
     if backend == "metal":
         return False
-    if backend == "intel":                             # (the Intel backend: Inkling-2-Mini only for now)
+    if fam == Q.QWEN4:                                 # (maya-qwen4moe: CUDA, HIP and SYCL; not on the Mac)
+        return (sys.platform.startswith("linux") or sys.platform == "win32") and \
+            (backend in ("hip", "intel") or not ccs or max(ccs) >= QWEN4_MIN_CC)
+    if backend == "intel":                             # (the Intel backend: Inkling-2-Mini only for now - and Qwen4)
         return fam == "ik2" and not Q.ik2_small_key(key)
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
@@ -82,7 +87,43 @@ def _note(fam: str, key: str, backend: str) -> str:
                    "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
     elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
+    elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place)
+        out.append(f"{Q.qwen4_bits(key):.2f} bits a weight in its experts" +
+                   ("" if _qwen4_pictures(backend) else "; text only") + "; one answer at a time" +
+                   ("; computed on the CPU for now (its GPU kernels are on the way)" if _qwen4_on_cpu(backend) else
+                    "; an experiment on Intel GPUs for now (plain decoding)" if backend == "intel" else ""))
     return "; ".join(out)
+
+
+def _qwen4_on_cpu(backend: str) -> bool:
+    """Whether the setup runs maya-qwen4moe on the CPU on this backend: its kernels for it not in yet
+    (tools/qwen4moe_setup.py engine_backend / ENGINE_BACKENDS)."""
+    try:
+        import qwen4moe_setup as S                     # (tools/; nothing runs on import)
+        return S.engine_backend(backend) == "cpu"
+    except Exception:  # noqa: BLE001 - a note is a nicety
+        return False
+
+
+_q4_help: dict = {}
+
+
+def _qwen4_pictures(backend: str) -> bool:
+    """Whether maya-qwen4moe reads pictures on this backend: the built engine's --help lists --mmproj (read once per
+    build), and never on Intel for now (plan D3)."""
+    if backend == "intel":
+        return False
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
+        exe = maya.QWEN4_EXE
+        key = (str(exe), exe.stat().st_mtime_ns)
+        if key not in _q4_help:
+            _q4_help.clear()
+            _q4_help[key] = maya.Q4S.MMPROJ_FLAG in maya.qwen4_engine_flags()
+        return _q4_help[key]
+    except (Exception, SystemExit):  # noqa: BLE001 - not built, or not readable: text only, as today
+        return False
 
 
 def _other_name(fam: str, key: str) -> str:
@@ -134,8 +175,17 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
     ling = _ling_downloads() if (backend == "hip" and lin) or (
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
+    # Qwen4-35B-A3B (maya-qwen4moe): unsloth's quants the download manifest lists, once the setup sets the model up -
+    # by their makers, under "Other quants" (none is Maya's own: each by unsloth's name, Q.QWEN4_QUANTS)
+    q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
     out = []
-    for fam, key, _tier, ident in Q.QUANTS:
+    for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS):
+        if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
+            if key in q4:
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other", "by": "unsloth",
+                            "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                            "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None})
+            continue
         if fam == "ling":                              # (a size not uploaded, or not made yet: no row)
             if key in ling:
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
@@ -205,6 +255,25 @@ def _hy4_downloads() -> dict:
         import maya                                    # (the setup's own table; nothing runs on import)
         return {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _qwen4_downloads() -> dict:
+    """Qwen4-35B-A3B's downloads, by the setup's key ("ud-q4_k_xl"): the quants whose files the download manifest
+    (maya_quants.QWEN4_MANIFEST) pins at a published commit, each with the GB of its files - read by the setup's own
+    reader (tools/qwen4moe_setup.py), so a row is listed the day the setup can download it; none until maya.py sets
+    the model up (its set_up_qwen4moe)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
+        if not callable(getattr(maya, "set_up_qwen4moe", None)):
+            return {}
+        import qwen4moe_setup as S                     # (tools/: the manifest's one reader)
+        man = S.load_manifest()
+        if not S.published(man):
+            return {}
+        return {n.lower(): {"name": n, "download_gb": S.download_gb(man, n)} for n in S.listed(man)}
+    except (Exception, SystemExit):  # noqa: BLE001 - the setup or its manifest not readable: not offered
         return {}
 
 

@@ -31,6 +31,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
 from serve.glm_dsa_template import effort_dialect
+from serve import qwen4moe_chat
 
 # What the chat template refuses a request with (its `raise_exception` global, ChatTemplate below).  jinja2's exception
 # is no ValueError, so an uncaught one escapes the server's except clauses and the connection is dropped with no answer:
@@ -49,11 +50,16 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        # (Qwen4's template marks the assistant's tokens with {% generation %}: a tag that renders its body)
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", qwen4moe_chat.GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        # Qwen4 (qwen4moe, tools/qwen4/chat_template.jinja): told apart first - the Qwen3.x heuristics below would claim
+        # it, and their <think>\n rules do not hold for it.  Its prompt is its template's own (serve/qwen4moe_chat.py)
+        self.qwen4 = qwen4moe_chat.is_qwen4_template(self.source)
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn
@@ -72,11 +78,13 @@ class ChatTemplate:
         # A Qwen3.x template (Qwen3.8-Flash-Next's - unsloth's GGUF copy - and CYBER-FROST's): it writes each tool as
         # `tool | tojson`, and Qwen's reference render (transformers' apply_chat_template, the pack's chat_golden.json)
         # gets the tools in OpenAI's form - {"type": "function", "function": {...}} - so that is how they go in.
-        self.qwen = (not self.glm_effort and not self.deepseek and not self.minimax and "<|im_start|>" in self.source
-                     and "<function=" in self.source and "tool | tojson" in self.source)
+        self.qwen = (not self.qwen4 and not self.glm_effort and not self.deepseek and not self.minimax
+                     and "<|im_start|>" in self.source and "<function=" in self.source and "tool | tojson" in self.source)
         # ... and it keeps a past turn's thinking (reasoning_content) unless told preserve_thinking=false: a client that
-        # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it)
-        self.keeps_thinking = self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source
+        # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it).
+        # Qwen4's does too (its preserve_thinking defaults to true)
+        self.keeps_thinking = self.qwen4 or (
+            self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source)
         # GLM-5.3 (744B, glm-dsa: the server sets it from the pack): text only; its template gets the tool call ids
         # (it orders parallel results by them) and clear_thinking, and a parameter whose schema allows a string stays
         # one (openai_to_messages / anthropic_to_messages / OutputParser with glm_dsa).  Its effort words are read from
@@ -104,7 +112,10 @@ class ChatTemplate:
     def effort_shown(self, value) -> str | None:
         """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
         runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
-        the start's line report.  None for another model's template, or a value that is no level."""
+        the start's line report.  None for another model's template, or a value that is no level.  Qwen4: its four
+        levels (none, low, high, max), auto being its default, high."""
+        if self.qwen4:
+            return qwen4moe_chat.shown_level(effort_level(value))
         level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
@@ -112,7 +123,9 @@ class ChatTemplate:
 
     def thinking_levels(self) -> list | None:
         """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
-        "thinking_levels".  None for every other model."""
+        "thinking_levels".  Qwen4: none, low, high and max.  None for every other model."""
+        if self.qwen4:
+            return list(qwen4moe_chat.LEVELS)
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -131,6 +144,12 @@ class ChatTemplate:
         if kwargs.get("reasoning_effort") == AUTO:   # "auto": the model's own default - the template is told nothing
             kwargs.pop("reasoning_effort")
             name = None
+        if self.qwen4:
+            # Qwen4: the prompt is its template's own - the effort turn with the tools, compact thinking, tool turns -
+            # given the options it takes, the server's levels in its words (serve/qwen4moe_chat.py)
+            return self.template.render(messages=messages, tools=qwen4moe_chat.template_tools(tools),
+                                        add_generation_prompt=add_generation_prompt,
+                                        **qwen4moe_chat.template_kwargs(kwargs))
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
@@ -430,6 +449,19 @@ def _parts_of(content):
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
+
+
+def _media_item(part: dict) -> dict | None:
+    """An image or video part as _parts_of writes it (its kind and source), None for any other part - for
+    qwen4moe_chat.request_messages, whose template keeps the other parts as they are."""
+    kind = part.get("type")
+    if kind in IMAGE_PARTS:
+        return {"type": "image", "source": _image_source(part) or (part.get("image") if isinstance(part.get("image"), str)
+                                                                   else "")}
+    if kind in VIDEO_PARTS:
+        return {"type": "video", "source": _video_source(part) or (part.get("video") if isinstance(part.get("video"), str)
+                                                                   else "")}
+    return None
 
 
 def images_of(messages: list[dict]) -> list[str]:
@@ -732,11 +764,12 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
                              f"{_JSON_KINDS.get(type(m), 'that')}")
 
 
-def openai_to_messages(req: dict, deepseek: bool = False,
-                       glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
+                       qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
     ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
-    the tool call ids and a tool message's name do (its template names a tool result by them)."""
+    the tool call ids and a tool message's name do (its template names a tool result by them).  qwen4
+    (ChatTemplate.qwen4): the messages and the thinking settings in its template's form (serve/qwen4moe_chat.py)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -791,8 +824,10 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 function["namespace"] = choice["namespace"]
             kwargs["_force_tool"] = _tool_name_for_encoding(function) if function.get("name") else ""
         return _json_format_note(req, messages), tools, kwargs
-    messages = []
-    for m in req.get("messages", []):
+    if qwen4:
+        qwen4moe_chat.check_tools(req.get("tools"))
+    messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
+    for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
         if role == "developer":
             role = "system"
@@ -826,8 +861,10 @@ def openai_to_messages(req: dict, deepseek: bool = False,
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort")))
+    if qwen4:   # (its chat_template_kwargs reach its template as given; the server's effort words are levels)
+        kwargs = qwen4moe_chat.request_kwargs(kwargs, req.get("chat_template_kwargs"), effort_level)
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
+    for k, v in ({} if qwen4 else req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
@@ -839,13 +876,15 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
         kwargs["_force_tool"] = tc["function"]["name"]
-    return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
+    messages = _json_format_note(req, messages)
+    # (Qwen4's template takes a system message anywhere: each is a system turn where it is)
+    return (messages if qwen4 else _late_system_to_user(messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
+                          qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
-    openai_to_messages."""
+    openai_to_messages.  qwen4: the tool call ids too (its template orders a run of results by them)."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -877,12 +916,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (glm_dsa or inkling) and block.get("id"):
+                elif (glm_dsa or inkling or qwen4) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if (glm_dsa or inkling) and block.get("tool_use_id"):
+                if (glm_dsa or inkling or qwen4) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -914,7 +953,7 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and tc.get("type") == "tool" and tc.get("name"):
         kwargs["_force_tool"] = tc["name"]
-    return messages if deepseek else _late_system_to_user(messages), tools, kwargs
+    return messages if deepseek or qwen4 else _late_system_to_user(messages), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -1709,7 +1748,7 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
-                 inkling_note: bool = False, quoted_think_end: bool = False,
+                 inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False,
                  reject_tool_protocol: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
@@ -1741,6 +1780,14 @@ class OutputParser:
         # fence, the current line, and the backticks of the current paragraph
         self.fence, self.line, self.ticks = "", "", 0
         self.malformed: list[str] = []   # the bodies of calls that did not parse (#613), for the server's log
+        # Qwen4 (qwen4moe): its answer read by its rules (qwen4moe_chat.ParseRules) - white space after <think> and
+        # </think> skipped (the prompt's own <think></think> too, thinking off), a <tool_call> ends the reasoning as
+        # </think> does, calls only with tools and only in Qwen's XML form, each value up to "\n</parameter>\n" and
+        # typed by its schema.  Its calls always stream (the final arguments are the streamed ones)
+        self.q4 = qwen4moe_chat.ParseRules(tools) if qwen4 else None
+        self._q4_fresh = bool(qwen4 and thinking)   # (the reasoning's start: its white space is not reasoning)
+        if self.q4 is not None:
+            self.stream_tools, self.lead = True, not thinking
         self._reset_scan()
 
     def _track(self, text: str) -> str:
@@ -1811,6 +1858,8 @@ class OutputParser:
         self.sunknown = None
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
+        if self.q4 is not None:      # (Qwen4: the value's end, its kind, the arguments' JSON as streamed)
+            self.vend, self.skind, self.sparts = qwen4moe_chat.VALUE_END, None, []
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
@@ -1818,7 +1867,8 @@ class OutputParser:
             self.scall.namespace = name.split("::", 1)[0]
         parameters = (self.schemas.get(name) or {}).get("parameters") or {}
         props = parameters.get("properties") or {}
-        self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()}
+        self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()} if self.q4 is None else \
+            self.q4.params(name)
         self.scheck_unknown = (self.reject_tool_protocol and bool(props)
                                and parameters.get("additionalProperties", False) is False
                                and not parameters.get("patternProperties"))
@@ -1842,6 +1892,8 @@ class OutputParser:
         def args(s):
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
+                if self.q4 is not None:
+                    self.sparts.append(s)
         while True:
             rest = self.buf[self.sp:]
             if self.ss == "name":
@@ -1856,6 +1908,9 @@ class OutputParser:
                     self._start_call(rest[a + len(FUNC_START):b], out, args)
                     self.sp += b + 1
                     self.ss = "between"
+                elif self.q4 is not None:
+                    self.ss = "bad"     # (Qwen4 calls only in Qwen's form: this one is the answer's text)
+                    return out
                 else:
                     # GLM: the name runs to the first tag (or the line's end); until one has arrived it may go on
                     b = min((i for i in (rest.find("<"), rest.find("\n", len(rest) - len(lead))) if i >= 0),
@@ -1908,31 +1963,39 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                        if self.q4 is not None:
+                            self.skind = self.sdeclared.get(pname)
                 elif stripped.startswith("</function>"):
                     args("}")
                     self.sp += len("</function>")
+                    self.ss = "done"
+                elif self.q4 is not None and stripped.startswith(CALL_END):
+                    args("}")           # (Qwen4: the call's end without </function> closes it too)
                     self.ss = "done"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
             elif self.ss == "str":
                 if not self.sval_started:
-                    if not rest:
-                        return out
-                    if rest[0] == "\n":          # the value's leading newline is not part of it
+                    if not rest or (self.q4 is not None and rest == "\r"):
+                        return out               # (Qwen4: a lone \r may be the first half of the value's line end)
+                    if self.q4 is not None and rest.startswith("\r\n"):
+                        self.sp += 2             # (the value's leading line end is not part of it, Windows or not)
+                        rest = rest[2:]
+                    elif rest[0] == "\n":
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
-                end = rest.find(self.vend)
+                end, end_len = self._value_end(rest)
                 if end >= 0:
                     value = rest[:end]
-                    if value.endswith("\n") and not self.glm:
+                    if value.endswith("\n") and not self.glm and self.q4 is None:
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
-                    self.sp += end + len(self.vend)
+                    self.sp += end + end_len
                     self.ss = "between"
                     continue
-                safe = len(rest) - self._hold(rest, (self.vend,))
-                if safe > 0 and rest[safe - 1] == "\n" and not self.glm:   # may be the newline before </parameter>
+                safe = len(rest) - self._hold(rest, self._value_holds())
+                if safe > 0 and rest[safe - 1] == "\n" and not self.glm and self.q4 is None:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
                     args(json.dumps(rest[:safe])[1:-1])
@@ -1958,10 +2021,20 @@ class OutputParser:
                 self.sval_started = True
                 return out
             elif self.ss == "raw":
-                end = rest.find(self.vend)
+                end, end_len = self._value_end(rest)
                 if end < 0:
                     return out
                 value = rest[:end]
+                if self.q4 is not None:     # (Qwen4: the value's last newline is its end's; the schema types it)
+                    if value.startswith("\r\n"):        # (the line end that opens it, Windows or not)
+                        value = value[2:]
+                    elif value.startswith("\n"):
+                        value = value[1:]
+                    v = self.q4.value(value, self.skind)
+                    args(json.dumps(v, ensure_ascii=False))
+                    self.sp += end + end_len
+                    self.ss = "between"
+                    continue
                 if not self.glm:
                     if value.startswith("\n"):
                         value = value[1:]
@@ -1985,11 +2058,15 @@ class OutputParser:
         tail = ""
         if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
+        elif self.ss == "raw" and self.q4 is not None:
+            tail += json.dumps(self.q4.value(self.q4.value_text(self.buf[self.sp:]), self.skind), ensure_ascii=False)
         elif self.ss in ("raw", "jstr"):
             value = self.buf[self.sp:].strip("\n")
             tail += self._raw_prefix(value) + json.dumps(value)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
+        if self.q4 is not None:
+            self.sparts.append(tail)
         self.ss = "done"
         return out
 
@@ -2001,6 +2078,18 @@ class OutputParser:
                 if text.endswith(tag[:n]):
                     best = max(best, n)
         return best
+
+    def _value_holds(self) -> tuple[str, ...]:
+        """What may end the value being streamed: Qwen4's ends (a Windows line end too) or the one string."""
+        return qwen4moe_chat.VALUE_HOLDS if self.q4 is not None else (self.vend,)
+
+    def _value_end(self, rest: str) -> tuple[int, int]:
+        """(where the streamed value's end starts in `rest`, the end's length), or (-1, 0): Qwen4 reads a value up to
+        the newline before </parameter>, which may be the second half of a Windows line end."""
+        if self.q4 is not None:
+            return qwen4moe_chat.value_end(rest)
+        end = rest.find(self.vend)
+        return end, len(self.vend)
 
     def close_reasoning(self) -> list[Event]:
         """The model's end-of-thinking token arrived: the reasoning ends there (token_only_end parsers; a text template
@@ -2038,6 +2127,21 @@ class OutputParser:
                         out.append(Event("reasoning", self.buf))
                         self.buf = ""
                     return out
+                if self.q4 is not None:
+                    if self._q4_fresh:
+                        stripped = self.buf.lstrip(qwen4moe_chat.SPACE)
+                        if not stripped:
+                            self.buf = ""
+                            return out
+                        self.buf, self._q4_fresh = stripped, False
+                    text, self.buf, how = self.q4.reasoning(self.buf)
+                    if text:
+                        out.append(self._reasoning(text))
+                    if how is None:
+                        return out
+                    self.state, self.lead = "content", how == "think"   # (at a <tool_call>: the call comes next)
+                    self.fence, self.line, self.ticks = "", "", 0
+                    continue
                 i = self.buf.find(THINK_END)
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
@@ -2064,11 +2168,16 @@ class OutputParser:
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
                 if self.lead and self.dsml is None:              # legacy GLM/Qwen newline policy
-                    stripped = self.buf.lstrip("\n")
+                    stripped = self.buf.lstrip("\n" if self.q4 is None else qwen4moe_chat.SPACE)
                     if not stripped:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                if self.q4 is not None and not self.q4.calls:   # (Qwen4 without tools: a call's text is text too)
+                    if self.buf:
+                        out.append(Event("content", self._track(self.buf)))
+                        self.buf = ""
+                    return out
                 m = self.buf.find(THINK_AGAIN)
                 if m >= 0 and CALL_START not in self.buf[:m]:
                     # MiniMax thinks again after an answer part: what follows is reasoning until its next </think>
@@ -2105,8 +2214,10 @@ class OutputParser:
                     # so emitting them early would make streamed and whole outputs differ.
                     j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
                                                    else (CALL_START,))
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while j > 0 and self.buf[j - 1] == "\n" and self.q4 is None:
                         j -= 1
+                    if self.q4 is not None:      # (Qwen4: at most two newlines are the separator)
+                        j = self.q4.content_safe(self.buf)
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
@@ -2128,12 +2239,20 @@ class OutputParser:
                         prefix = prefix[:-2]
                     if prefix:
                         out.append(Event("content", self._track(prefix)))
+                elif self.q4 is not None:
+                    prefix = self.q4.before_call(self.buf[:i])
+                    if prefix:
+                        out.append(Event("content", self._track(prefix)))
                 elif i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_resume = 0
                 self.late_close = False   # (#1286: a call came first - a later </think> is not the thinking's)
+            elif self.q4 is not None:
+                out += self._q4_call()
+                if self.state == "call" or self.finished:
+                    return out
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over
@@ -2189,6 +2308,48 @@ class OutputParser:
                     self.buf, self.finished = "", True
                     return out
 
+    def _q4_call(self) -> list[Event]:
+        """Qwen4, inside a call: its body streamed as far as it has arrived, and the call ended at the </tool_call> after
+        its </function> (one inside a value is the value's text).  A body not in Qwen's form is the answer's text up
+        to its </tool_call>, as the model wrote it."""
+        out = self._scan()
+        if self.ss in ("str", "raw"):
+            return out
+        i = self.buf.find(CALL_END, 0 if self.ss == "bad" else self.sp)
+        if i < 0:
+            return out
+        body, self.buf = self.buf[:i], self.buf[i + len(CALL_END):]
+        if self.scall is None:
+            self.malformed.append(body)
+            out.append(Event("content", self._track(CALL_START + body + CALL_END)))
+            self._reset_scan()
+            self.state, self.lead = "content", True
+            return out
+        complete = self.ss == "done" and not body[self.sp:].strip()
+        if complete or not self.strict_tools:
+            rest, self.buf = self.buf, body          # (_close_scan reads the body's unscanned rest)
+            out += self._close_scan()
+            self.buf = rest
+        self._q4_arguments()
+        out.append(Event("tool_call", call=self.scall, complete=complete or not self.strict_tools))
+        self._reset_scan()
+        self.state, self.lead = "content", True
+        if self.single_tool and complete:
+            self.buf, self.finished = "", True
+        return out
+
+    def _q4_arguments(self) -> None:
+        """Qwen4: a call's arguments are the JSON it streamed (the client's view of the call).  A value that cannot be
+        encoded as UTF-8 (a lone surrogate) refuses the call here: the client's messages are written as UTF-8, so
+        passing it on could only fail later, mid-answer."""
+        try:
+            args = json.loads("".join(self.sparts))
+        except ValueError:
+            return
+        if isinstance(args, dict):
+            qwen4moe_chat.encodable(json.dumps(args, ensure_ascii=False))
+            self.scall.arguments = args
+
     def finish(self) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
@@ -2202,6 +2363,8 @@ class OutputParser:
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:
                 out += self._close_scan()
+            if self.q4 is not None:
+                self._q4_arguments()
             out.append(Event("tool_call", call=self.scall, complete=not self.strict_tools))
             self.buf = ""
             self._reset_scan()

@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -257,11 +257,22 @@ const TIER_SETS = {
     {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
   ],
+  // Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place): the GPU path's STAT tiers (docs/qwen4moe/PROTOCOL.md, 10.3) -
+  // the experts VRAM does not hold, taken from RAM (computed on the CPU or copied to the GPU), those read from the model
+  // file (through the page cache or from the SSD: read in place, the engine cannot tell which), and those moved into VRAM
+  // - a token.  Its CPU backend sends none of them: the card stays hidden there (server.js' qwen4moeOnCpu, from INFO
+  // backend=)
+  qwen4moe: [
+    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts taken from RAM, computed on the CPU or copied to the GPU"},
+    {key: "disk", label: "From the model file", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the model file (page cache or SSD)"},
+    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
+  ],
 };
 export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds4" : eng && eng.engine_kind === "mm3" ? "mm3"
                                            : eng && eng.engine_kind === "qwen" ? "qwen"
                                            : eng && eng.engine_kind === "ik2" ? "ik2"
                                            : eng && eng.engine_kind === "ling" ? "ling"
+                                           : eng && eng.engine_kind === "qwen4moe" ? "qwen4moe"
                                            : eng && eng.engine_kind === "hy4" ? "hy4" : "glm"];
 // the card's advice, from the live reading n (stale: the last answer's), the SSD-only share (disk: experts with no home
 // in VRAM or RAM) and the helper pool.  The "more RAM" advice only where experts really live on the SSD alone: a model
@@ -269,7 +280,7 @@ export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds
 export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) {
   const ds4 = !!(eng && eng.engine_kind === "ds4"), mm3 = !!(eng && eng.engine_kind === "mm3");
   const qwen = !!(eng && eng.engine_kind === "qwen"), hy4 = !!(eng && eng.engine_kind === "hy4");
-  const ling = !!(eng && eng.engine_kind === "ling");
+  const ling = !!(eng && eng.engine_kind === "ling"), qwen4 = !!(eng && eng.engine_kind === "qwen4moe");
   if (stale) return "";
   if (ds4) {
     if (n.disk_mb != null && n.disk_mb >= 500) return "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
@@ -280,8 +291,9 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   }
   if (n.disk != null && n.disk >= 3 && disk > 0)
     return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
-  if (mm3 || qwen || hy4 || ling) {   // (MiniMax, Qwen, Hy4, Ling: the CPU computes the experts VRAM does not hold)
-    return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
+  if (mm3 || qwen || hy4 || ling || qwen4) {   // (MiniMax, Qwen, Hy4, Ling, Qwen4: the CPU computes the experts VRAM does not hold)
+    // (maya-qwen4moe on its CPU backend: every expert on the CPU by design - no GPU to advise about)
+    return n.vram_hit != null && n.vram_hit < 0.5 && !qwen4moeOnCpu(eng) ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
   }
   if (n.vram_hit != null && n.vram_hit < 0.85 && (n.ram_fetch || 0) >= 4)
     return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";

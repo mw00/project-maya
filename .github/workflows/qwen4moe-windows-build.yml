@@ -1,0 +1,449 @@
+# Project Maya - qwen4moe
+#
+# The Qwen4 MoE engine (src/qwen4moe) built on Windows - by hand only, about three runs before the merge (plan item 4.8,
+# as decided on 4 December). One job per backend on windows-2022, each running tools/qwen4/ci/build_backend.ps1, the
+# Windows twin of tools/qwen4/ci/build_backend.sh: it configures and builds maya-qwen4moe.exe and the test programs with
+# the backend on (cmake/qwen4moe.cmake, whose configure-time checks run there), then compiles every kernel source and
+# header on its own for the job's targets, with the Windows flags of docs/qwen4moe/GPU_DESIGN.md 1.4. Kernel sources are
+# picked up as they land (src/qwen4moe/gpu/*.cu, src/qwen4moe/sycl/*.cpp and their headers), with no edit here. Only the
+# cpu job runs anything (the unit tests on the tiny models, then the serve contract): the runners have no GPU.
+#
+#   job     toolchain                                                    targets
+#   cpu     MSVC (Visual Studio 2022), Ninja                             -
+#   cuda12  CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
+#   cuda13  CUDA 13.5, the same way                                      sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
+#   hip     ROCm 10.0.0 for Windows (the HIP SDK, AMD's wheels), Ninja   gfx1151 gfx1100 gfx1201
+#   sycl    oneAPI DPC++/C++ 2026.2 (icx), Intel's installer, cached     spir64
+#
+# Every job also packages what it built (tools/qwen4/ci/package_engine.ps1): maya-qwen4moe.exe, the runtime DLLs cmake
+# copies beside it (amdhip64*.dll, amd_comgr*.dll and rocm_kpack*.dll for HIP; sycl*.dll, ur_loader.dll,
+# ur_adapter_level_zero.dll, libmmd.dll and svml_dispmd.dll for SYCL; none for CUDA, whose runtime is linked
+# statically) and the Visual C++ runtime the exe imports (vcruntime140*.dll, msvcp140*.dll: these builds use the
+# dynamic CRT, which MAYA_PORTABLE makes static for MSVC only, not for the HIP job's clang or the SYCL job's icx), so
+# the zip starts on a PC that has neither the toolkit nor the Visual C++ redistributable installed.
+# maya-qwen4moe-windows-<job>.zip is uploaded as a workflow artifact for 30 days - long enough for a release to be cut
+# from the run - and is the release's Windows binary for the backend, taken from the run's page (Actions, the run,
+# Artifacts) or with `gh run download`.
+#
+# Each toolchain is installed as llama.cpp's Windows workflows install it (ggml-org/llama.cpp c1ba741:
+# .github/actions/windows-setup-cuda, .github/actions/windows-setup-rocm, scripts/install-oneapi.bat, and the
+# windows-cuda, windows-rocm and windows-sycl jobs of release.yml), with these differences:
+#   - CUDA: only the archives the engine uses (cudart, nvcc, the CCCL headers; for 13.x also crt and nvvm, which 13.x
+#     split out of nvcc). llama.cpp adds cuBLAS, NVRTC, NVTX, the profiler API, NVML, nvprof and the Visual Studio
+#     integration, about 0.6 GB that the engine does not link and Ninja does not need: add an archive to the matrix
+#     below once the engine uses it. Downloads fail on an HTTP error and are retried.
+#   - ROCm: Python 3.12 from actions/setup-python (llama.cpp uses the runner's default Python). Not cached, as in
+#     llama.cpp: rocm[libraries,devel] is several GB and would crowd the 10 GB cache.
+#   - oneAPI: only the DPC++/C++ compiler component (llama.cpp adds MKL, TBB, oneDNN and the Level Zero SDK for ggml's
+#     SYCL backend), and the installed tree is kept in the Actions cache: a hit replaces the download and the install
+#     (about 6 minutes) with a restore of about 1.
+#   - No ccache: the engine builds in a few minutes.
+#
+# When it runs. [sure]: GitHub's documented behaviour; [likely]: documented less plainly, not yet seen on this repository.
+#   - The label "qwen4-windows" added to a pull request [sure], only when that label is the one just added [sure]: adding
+#     another label to a labelled pull request starts a run whose jobs are all skipped, which costs nothing [sure]. To
+#     build again, remove the label and add it again. The run builds the pull request merged into its base
+#     (refs/pull/N/merge) with this file as it is in that merge, so it works before this file is on the default branch
+#     [sure]. It does not run while the pull request has a merge conflict [sure], when the head commit of the pull
+#     request holds [skip ci] in its message [sure] (the work-in-progress snapshots do: push a commit without it first),
+#     or when a workflow adds the label with GITHUB_TOKEN [sure]. The label must exist in the repository first (Issues,
+#     Labels, New label) [sure].
+#   - A push to qwen4moe, or to a branch whose name starts with qwen4moe, whose head commit message contains
+#     "[qwen4-windows]" in any letter case [sure] and not [skip ci] [sure]; an empty commit is enough:
+#     git commit --allow-empty -m "qwen4moe: Windows build [qwen4-windows]". Other pushes to those branches start a run
+#     whose jobs are all skipped, which costs nothing [sure].
+#   - By hand (Actions tab, "Run workflow", with the backends to build) [sure], once this file is on the default branch:
+#     before the merge GitHub shows no button [sure].
+#   - [skip ci] (or [ci skip], [no ci], [skip actions], [actions skip]) in the head commit message: no build, ever.
+#     GitHub drops the push and pull request runs itself [sure]; the first job, `gate` (tools/qwen4/ci/ci_gate.sh, one
+#     Linux minute), also refuses a run by hand on such a commit. Every build job waits for the gate.
+#   Never on an ordinary push: a push without the marker starts a run whose jobs are all skipped [sure].
+# One build per backend and branch at a time: a newer run for the same branch (label, push or by hand) cancels the older
+# run's job of the same backend [sure]. The groups are per job, so a run whose jobs are skipped cancels nothing [likely].
+# The oneAPI cache: a run triggered by the label sees what earlier label runs of the same pull request saved, a push run
+# what earlier push runs of its branch saved, and both what the default branch saved [sure]; it is dropped after 7 days
+# without use [sure].
+#
+# Cost: Windows minutes count double. A run takes about 40 runner minutes (cpu 5, each cuda 6, hip 10 to 13, sycl 14
+# when it installs oneAPI or 7 from the cache), about 80 Linux minutes.
+name: qwen4moe-windows-build
+
+on:
+  pull_request:
+    types: [labeled]
+  push:
+    branches: ["qwen4moe**"]  # qwen4moe and the branches named after it; the gate reads the message
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Backends to build"
+        type: choice
+        options: [all, cpu, cuda, hip, sycl]
+        default: all
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  gate:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.label.name == 'qwen4-windows') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[qwen4-windows]')) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest  # a Linux minute: the policy check costs no Windows minutes
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}  # the commit whose message counts
+          fetch-depth: 1
+          sparse-checkout: tools/qwen4/ci
+      - name: Minutes policy (tools/qwen4/ci/ci_gate.sh)
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          Q4_CI_LABEL: ${{ github.event.label.name }}
+        run: bash tools/qwen4/ci/ci_gate.sh "$EVENT" --marker "[qwen4-windows]" --label qwen4-windows
+
+  cpu:
+    name: cpu (MSVC, unit tests)
+    needs: gate
+    if: >-
+      needs.gate.outputs.run == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cpu')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
+    concurrency:
+      group: qwen4moe-windows-build-cpu-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    env:
+      BUILD_NAME: cpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tiny models (tools/qwen4/make_tiny_gguf.py)
+        run: |
+          python -m pip install --quiet numpy
+          python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+      - name: Ninja
+        run: choco install ninja
+      - name: Build and engine tests (tools/qwen4/ci/build_backend.ps1)
+        id: build
+        env:
+          Q4_CI_TEST: "1"
+        run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 cpu - "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Serve contract on the built engine
+        id: contract
+        if: ${{ !cancelled() && steps.build.outputs.engine != '' }}
+        timeout-minutes: 10
+        env:
+          MAYA_TEST_Q4_ENGINE: ${{ steps.build.outputs.engine }}
+          MAYA_TEST_Q4_GGUF: ${{ github.workspace }}\bench\qwen4moe\q4tiny-full.gguf
+        run: python -m unittest serve.test_qwen4moe_contract serve.test_qwen4moe_multi -v
+      - name: Package maya-qwen4moe.exe (the release's CPU binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          CONTRACT: ${{ steps.contract.outcome }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "build-q4-$env:BUILD_NAME\q4-ci-summary.txt"
+          $line = "**$env:BUILD_NAME**: no result (the job stopped before tools/qwen4/ci/build_backend.ps1 finished)"
+          if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) {
+            $line = Get-Content -LiteralPath $file -TotalCount 1
+          }
+          $contract = if ($env:CONTRACT) { $env:CONTRACT } else { 'not run' }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "$line; serve contract: $contract [windows-2022]"
+
+  cuda:
+    name: ${{ matrix.name }} (CUDA ${{ matrix.cuda }}, compile only)
+    needs: gate
+    if: >-
+      needs.gate.outputs.run == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cuda')
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
+    concurrency:
+      group: qwen4moe-windows-build-${{ matrix.name }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the archives as llama.cpp's windows-setup-cuda names them: <directory>/<version>. CUDA 12.9 is the last
+          # 12.x line with both sm_70 and sm_120, so its exe is the release's single CUDA binary for sm_70 to sm_120
+          # (CUDA 13 dropped Volta); the 13.5 job proves the newer line.
+          - name: cuda12
+            cuda: "12.9"
+            targets: "70;75;80;86;89;90;100;120"
+            archives: >-
+              cuda_cudart/12.9.79 cuda_nvcc/12.9.86 cuda_cccl/12.9.27
+          - name: cuda13
+            cuda: "13.5"
+            targets: "75;80;86;89;90;100;120"
+            archives: >-
+              cuda_crt/13.5.37 cuda_cudart/13.5.37 cuda_nvcc/13.5.37 libnvvm/13.5.37 cccl/13.3.5.0.6
+    env:
+      BUILD_NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: CUDA ${{ matrix.cuda }} (NVIDIA's redistributable archives)
+        timeout-minutes: 15
+        env:
+          CUDA_VERSION: ${{ matrix.cuda }}
+          ARCHIVES: ${{ matrix.archives }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_VERSION"
+          $null = New-Item -ItemType Directory -Force -Path $dir
+          choco install unzip -y
+          $dl = Join-Path $env:RUNNER_TEMP 'cuda-archives'
+          $null = New-Item -ItemType Directory -Force -Path $dl
+          $unpacked = @()
+          foreach ($a in $env:ARCHIVES.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
+            $name, $ver = $a.Split('/')
+            $base = "$name-windows-x86_64-$ver-archive"
+            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$base.zip"
+            Write-Host "downloading $url"
+            curl.exe --fail --silent --show-error --location --retry 5 --retry-delay 5 --output "$dl\$base.zip" $url
+            if ($LASTEXITCODE -ne 0) { throw "download of $base.zip failed (curl exit $LASTEXITCODE)" }
+            $unpacked += $base
+          }
+          Push-Location $dl
+          unzip -q '*.zip' -d $dir  # unzip expands the wildcard itself
+          if ($LASTEXITCODE -ne 0) { throw "unzip failed (exit $LASTEXITCODE)" }
+          Pop-Location
+          foreach ($base in $unpacked) {
+            xcopy "$dir\$base\*" $dir /E /I /H /Y /Q
+            if ($LASTEXITCODE -ne 0) { throw "xcopy of $base failed (exit $LASTEXITCODE)" }
+          }
+          Remove-Item -LiteralPath $dl -Recurse -Force
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V$($env:CUDA_VERSION.Replace('.', '_'))=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Ninja
+        run: choco install ninja
+      - name: Build and compile-check (tools/qwen4/ci/build_backend.ps1)
+        id: build
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 cuda "$env:TARGETS" "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's CUDA binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          TOOLCHAIN: CUDA ${{ matrix.cuda }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "build-q4-$env:BUILD_NAME\q4-ci-summary.txt"
+          $line = "**$env:BUILD_NAME**: no result (the job stopped before tools/qwen4/ci/build_backend.ps1 finished)"
+          if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) {
+            $line = Get-Content -LiteralPath $file -TotalCount 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "$line [windows-2022, $env:TOOLCHAIN]"
+
+  hip:
+    name: hip (ROCm for Windows, compile only)
+    needs: gate
+    if: >-
+      needs.gate.outputs.run == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'hip')
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary)
+    concurrency:
+      group: qwen4moe-windows-build-hip-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    env:
+      BUILD_NAME: hip
+      ROCM_VERSION: "10.0.0"  # llama.cpp's release.yml; its build-cuda-windows.yml still has 7.14.0
+      TARGETS: "gfx1151;gfx1100;gfx1201"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: ROCm ${{ env.ROCM_VERSION }} (AMD's wheels, in a venv at C:\TheRock\build)
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -Path "C:\TheRock\build" -ItemType Directory -Force | Out-Null
+          python -m venv C:\TheRock\build\.venv
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed with exit code $LASTEXITCODE" }
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]==$env:ROCM_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed with exit code $LASTEXITCODE" }
+      - name: ROCm environment
+        run: |
+          $ErrorActionPreference = "Stop"
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+          $rocmPath = (rocm-sdk path --root)
+          if (-not $rocmPath) { throw "rocm-sdk path --root returned empty - devel package may not be installed" }
+          $rocmPath = $rocmPath.Trim()
+          $cmakePath = (rocm-sdk path --cmake).Trim()
+          $binPath = (rocm-sdk path --bin).Trim()
+          Write-Host "ROCm root: $rocmPath"
+          Write-Host "CMake path: $cmakePath"
+          Write-Host "Bin path: $binPath"
+          echo "HIP_PATH=$rocmPath" >> $env:GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=$cmakePath" >> $env:GITHUB_ENV
+          echo "HIP_DEVICE_LIB_PATH=$rocmPath\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
+          echo "HIP_PLATFORM=amd" >> $env:GITHUB_ENV
+          echo "LLVM_PATH=$rocmPath\lib\llvm" >> $env:GITHUB_ENV
+          echo "$binPath" >> $env:GITHUB_PATH
+          echo "C:\TheRock\build\.venv\Scripts" >> $env:GITHUB_PATH
+      - name: Verify ROCm
+        run: '& "${env:HIP_PATH}\lib\llvm\bin\clang.exe" --version'
+      - name: Ninja
+        run: choco install ninja
+      - name: Build and compile-check (tools/qwen4/ci/build_backend.ps1)
+        id: build
+        run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 hip "$env:TARGETS" "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's HIP binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "build-q4-$env:BUILD_NAME\q4-ci-summary.txt"
+          $line = "**$env:BUILD_NAME**: no result (the job stopped before tools/qwen4/ci/build_backend.ps1 finished)"
+          if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) {
+            $line = Get-Content -LiteralPath $file -TotalCount 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "$line [windows-2022, ROCm $env:ROCM_VERSION]"
+
+  sycl:
+    name: sycl (oneAPI icx, compile only)
+    needs: gate
+    if: >-
+      needs.gate.outputs.run == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'sycl')
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write  # upload-artifact (the release's binary)
+    concurrency:
+      group: qwen4moe-windows-build-sycl-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    env:
+      BUILD_NAME: sycl
+      WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+      WINDOWS_DPCPP: intel.oneapi.win.cpp-dpcpp-common
+      ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
+      ONEAPI_CACHE_KEY: oneapi-windows-2026.2.0.638-dpcpp-common-v1
+    steps:
+      - uses: actions/checkout@v4
+      - name: oneAPI from the cache
+        id: oneapi-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_CACHE_KEY }}
+      - name: oneAPI check
+        id: oneapi-check
+        run: |
+          $root = 'C:\Program Files (x86)\Intel\oneAPI'
+          $icx = @(Get-ChildItem -Path "$root\compiler\*\bin\icx.exe" -ErrorAction SilentlyContinue)
+          $ok = (Test-Path -LiteralPath "$root\setvars.bat") -and $icx.Count -gt 0
+          Write-Host "setvars.bat and icx.exe present: $ok"
+          "ok=$($ok.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      # scripts/install-oneapi.bat of llama.cpp, with the download and the extraction in RUNNER_TEMP
+      - name: oneAPI 2026.2 DPC++/C++ compiler (Intel's offline installer)
+        id: oneapi
+        if: ${{ steps.oneapi-check.outputs.ok != 'true' }}
+        timeout-minutes: 30
+        shell: cmd
+        run: |
+          curl.exe --fail --location --retry 5 --retry-delay 5 --output %RUNNER_TEMP%\oneapi.exe --url %WINDOWS_DLE_URL%
+          if errorlevel 1 exit /b 1
+          start /b /wait %RUNNER_TEMP%\oneapi.exe -s -x -f %RUNNER_TEMP%\oneapi --log %RUNNER_TEMP%\oneapi-extract.log
+          del %RUNNER_TEMP%\oneapi.exe
+          %RUNNER_TEMP%\oneapi\bootstrapper.exe -s --action install --components=%WINDOWS_DPCPP% --eula=accept -p=NEED_VS2017_INTEGRATION=0 -p=NEED_VS2019_INTEGRATION=0 -p=NEED_VS2022_INTEGRATION=0 --log-dir=%RUNNER_TEMP%
+          set installer_exit_code=%ERRORLEVEL%
+          rd /s /q %RUNNER_TEMP%\oneapi
+          if not "%installer_exit_code%"=="0" exit /b %installer_exit_code%
+          if not exist "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" exit /b 1
+      - name: oneAPI into the cache
+        if: ${{ steps.oneapi.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_CACHE_KEY }}
+      - name: Build and compile-check (tools/qwen4/ci/build_backend.ps1)
+        id: build
+        run: pwsh -NoProfile -File tools/qwen4/ci/build_backend.ps1 sycl spir64 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME"
+      - name: Package maya-qwen4moe.exe (the release's SYCL binary, tools/qwen4/ci/package_engine.ps1)
+        id: package
+        if: ${{ steps.build.outcome == 'success' }}
+        run: pwsh -NoProfile -File tools/qwen4/ci/package_engine.ps1 "$env:RUNNER_TEMP\build-q4-$env:BUILD_NAME" "$env:BUILD_NAME" "$env:RUNNER_TEMP\q4-release-$env:BUILD_NAME"
+      - name: Keep the package (maya-qwen4moe-windows-${{ env.BUILD_NAME }}.zip)
+        if: ${{ steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4moe-windows-${{ env.BUILD_NAME }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          FROM_CACHE: ${{ steps.oneapi-check.outputs.ok == 'true' && 'from the cache' || 'installed' }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "build-q4-$env:BUILD_NAME\q4-ci-summary.txt"
+          $line = "**$env:BUILD_NAME**: no result (the job stopped before tools/qwen4/ci/build_backend.ps1 finished)"
+          if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) {
+            $line = Get-Content -LiteralPath $file -TotalCount 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "$line [windows-2022, oneAPI 2026.2 $env:FROM_CACHE]"

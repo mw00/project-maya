@@ -136,6 +136,15 @@ export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
 
 // ------------------------------------------------------------------ the context size (a reload of the model)
 export const GLM_KV_BYTES = 12288;   // GLM's attention cache per token (KV streaming keeps all of it in RAM)
+// Qwen4-35B-A3B's (maya-qwen4moe) attention cache a context token, from its GGUF's geometry: 10 attention layers (the
+// other 30 keep a fixed-size state), each 2 KV heads x 256 for K and for V, and the sparse attention's 128-wide indexer
+// key.  cpu: the CPU backend's - which keeps them in FP32 whatever --kv says, with 16 bytes a
+// position for its cell and a quarter of a pooled key (src/qwen4moe/q4_backend_cpu.cpp: 47,376); f16 / q8: a GPU backend's, estimated with the MTP
+// layer's cache and the pooled keys, until the server sends the engine's own (the Models page's m.qwen4moe_kv_bytes)
+export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q4_backend_cpu.cpp kv_per_input (MTP off)
+// maya-qwen4moe computing on the CPU: its INFO's backend= (q4_serve.cpp: the backend's own name; a build from before
+// that key, or one that says nothing, reads as the CPU)
+export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {
   try {
@@ -172,11 +181,16 @@ export function ctxEstimate(n) {
 // the Context size slider's line under it (Settings > Chat defaults and the Models page alike): what n tokens of context cost.
 // `live`: the running engine's own measurement scaled (ctxEstimate); else from the cache's bytes per token - `ram`: a
 // streamed cache, every position in pinned RAM and `win` of them in VRAM (`whole`: a context up to `win` is not streamed,
-// GLM's), `vram`: a cache wholly in VRAM.  `now`: the size it has now (the change in GB is shown against it).
-export function ctxHint(n, {live = false, now = null, win = 0, whole = false, ram = 0, vram = 0, keys = 0} = {}) {
+// GLM's), `vram`: a cache wholly in VRAM, `host`: a cache wholly in RAM, the model computed on the CPU (maya-qwen4moe's CPU
+// backend: no GPU memory taken, nothing streamed).  `now`: the size it has now (the change in GB is shown against it).
+export function ctxHint(n, {live = false, now = null, win = 0, whole = false, ram = 0, vram = 0, keys = 0, host = 0} = {}) {
   const e = live ? ctxEstimate(n) : null, same = now == null || n === now;
   const more = (d) => (same || !d ? "." : ` · ${fmt(Math.abs(d), 1)} GB ${d > 0 ? "more" : "less"} than now.`);
   const W = ctxfmt(win || (S.ctxInfo && S.ctxInfo.kv_resident) || 0);
+  if (host) {   // (the engine's own measurement where it has one, else from the bytes a token)
+    const g = e && !e.ram ? e.gb : (host * n) / 2 ** 30, d = e && !e.ram ? e.delta : (host * (n - (now || 0))) / 2 ** 30;
+    return `≈ ${fmt(g, 1)} GB of RAM for the context, computed on the CPU` + more(d);
+  }
   if (e && e.ram) return `≈ ${fmt(e.gb, 1)} GB of RAM for the context (kept pinned; ${W} positions of it also in VRAM)` + more(e.delta);
   if (e) return `≈ ${fmt(e.gb, 1)} GB of GPU memory for the context` + (same ? "." : e.experts
     ? ` · about ${fmt(Math.abs(e.experts))} ${e.experts > 0 ? "fewer" : "more"} experts held in VRAM than now${e.experts > 0 ? " (answers a little slower)" : ""}.` : ".");
@@ -206,7 +220,9 @@ export async function confirmContext(n, chatTokens) {
                  "<li>Requests from other apps get a “try again” until the model is back.</li>" +
                  "<li>If the new size does not fit, the current one comes back by itself.</li>" +
                  (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
-  if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
+  const q4cpu = qwen4moeOnCpu(S.metrics && S.metrics.engine);   // (maya-qwen4moe on the CPU: its cache in RAM, not pinned)
+  if (q4cpu) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (QWEN4MOE_KV_BYTES.cpu * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
+  else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
   else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
                     (e.experts ? `, ${esc(fmt(Math.abs(e.experts)))} ${e.experts > 0 ? "fewer" : "more"} experts in VRAM than now.` : ".") + "</p>");
   if (chatTokens > n) parts.push(`<p class="warn-text">The open chat holds about ${esc(fmt(chatTokens))} tokens: more than the new size, so it will not fit. Start a new chat after the reload, or keep a larger context.</p>`);

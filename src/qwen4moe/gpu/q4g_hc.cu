@@ -1,0 +1,68 @@
+// Project Maya - qwen4moe
+//
+// q4g_hc.cu - the CUDA / HIP / emulation entry points and launchers of the hyper-connection kernels
+// (gpu/q4k_hc.h, docs/qwen4moe/GPU_DESIGN.md 4.6). The SYCL twin is sycl/q4s_hc.cpp.
+//
+//   void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);      the stream mixer; grid (ceil(n_embd/16), T)
+//   void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a); the residual scatter; grid T*hc*n_embd/256
+//   void q4g_hc_check();                                           at context creation (rule R4): every instance the
+//                                                                  launchers use runs NT threads on this device
+//
+// The launchers check their arguments, queue the kernel on the stream and check the launch (Q4G_CHECK on the last
+// error); a type without a decoder or a bad shape throws q4::error before anything is queued.
+
+#include "q4k_hc.h"
+
+#include <string>
+
+// the work-group size of every hyper-connection launch (rule R4: the launchers launch exactly NT threads). 256 gives
+// the mixer sixteen 16-lane groups, one output element each (design 4.6 step 3).
+constexpr int q4g_hc_mix_nt     = 256;
+constexpr int q4g_hc_combine_nt = 256;
+
+template <int NT, uint32_t TYPE>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix<NT, TYPE>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_entry(const q4a_hc_combine a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_combine<NT>(q4_item(), lds, a);
+}
+
+void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a) {
+    q4a_check_hc_mix(a);
+    void (*k)(const q4a_hc_mix) = nullptr;
+    switch (a.w_up.type) {
+#define Q4_CASE(T)                                                \
+    case q4::T_##T:                                               \
+        k = &q4k_hc_up_mix_entry<q4g_hc_mix_nt, q4::T_##T>;       \
+        break;
+        Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+        default:
+            throw q4::error("q4g_hc_up_mix: no decoder for type " + std::to_string(a.w_up.type));
+    }
+    const unsigned gx = (unsigned) ((a.n_embd + 15) / 16);
+    Q4_LAUNCH(k, dim3(gx, (unsigned) a.T, 1u), dim3((unsigned) q4g_hc_mix_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a) {
+    q4a_check_hc_combine(a);
+    const int64_t  n  = (int64_t) a.T * a.hc * a.n_embd;
+    const unsigned gx = (unsigned) ((n + q4g_hc_combine_nt - 1) / q4g_hc_combine_nt);
+    auto *         k  = &q4k_hc_combine_entry<q4g_hc_combine_nt>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4g_hc_combine_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_check() {
+#define Q4_CASE(T)                                                                                             \
+    q4g_check_kernel(&q4k_hc_up_mix_entry<q4g_hc_mix_nt, q4::T_##T>, q4g_hc_mix_nt,                            \
+                     "q4k_hc_up_mix<256, " #T ">");
+    Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+    q4g_check_kernel(&q4k_hc_combine_entry<q4g_hc_combine_nt>, q4g_hc_combine_nt, "q4k_hc_combine<256>");
+}

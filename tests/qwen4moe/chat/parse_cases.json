@@ -1,0 +1,3548 @@
+{
+ "about": "Output-parser goldens for Qwen4: the text a model generates after the prompt -> the parsed assistant message. The parser of the specification is common_chat_params_init_qwen3_coder (common/parsers/qwen3-coder.cpp) in its compact-think form, which llama.cpp selects for Qwen4 because the template's thinking-off generation prompt ends with <think></think>. Every expectation is what llama.cpp's own parser returns at the commit of the specification (see README.md in this directory).",
+ "spec": "llama.cpp PR #33626, commit c1ba741d",
+ "fields": {
+  "template_facts": "(top level) what llama.cpp derives from the template for parsing: generation prompts, thinking tags, the tokens kept whole, message delimiters, effort levels; special_tokens are the eight special tokens llama.cpp's test registers for this format",
+  "tools": "(top level) tool name -> OpenAI tool definition, for options.tools",
+  "id": "unique case name",
+  "source": "where the case comes from: a line of tests/test-chat.cpp ('made compact': a Qwen3.5 case rewritten in the Qwen4 layout, <think>...</think> with no newlines), common/parsers/qwen3-coder.cpp, or an added edge case",
+  "options.enable_thinking": "true (default): the generation prompt ends with <think>, so the output starts inside the reasoning (thinking forced open); false: it ends with <think></think> and the output is the answer",
+  "options.reasoning_format": "auto (default; any value but none behaves the same): the reasoning goes to reasoning_content; none: nothing is extracted, the <think> of the generation prompt and the reasoning stay in content",
+  "options.tools": "names of the tools offered, from the tools table (OpenAI form); absent: no tools",
+  "options.tool_choice": "auto | required | none (none: the tools are listed in the prompt but the output is parsed as text)",
+  "options.parallel_tool_calls": "whether more than one call may follow (default false)",
+  "options.json_schema": "response_format: the answer must be bare JSON",
+  "options.messages": "the conversation, where it matters (default: one user message \"Hey there!\")",
+  "options.continue_final_message": "content | reasoning: the last assistant message is continued instead of starting a new one",
+  "generation_prompt": "the end of the prompt the template wrote; the parser reads generation_prompt + output",
+  "output": "the generated text; special tokens appear as their text",
+  "stream.chunk_bytes": "the llama.cpp test feeds the output this many bytes at a time",
+  "partial": "true: the output is a prefix of a longer one (the stream is not finished); expect is the message at that point",
+  "expect": "the message llama.cpp's common_chat_parse returns for generation_prompt + output (is_partial=false unless partial; llama-server with stream=false): reasoning_content and content as exact strings (no trimming) and tool_calls in output order as {name, arguments} with arguments a JSON object, or {name, arguments_text} with the JSON text so far for an unfinished call; tool call ids are not part of the parse (the server assigns them)",
+  "expect_streamed": "only where it differs from expect: the final message of a streaming session (llama-server with stream=true: common_chat_session feed() per token, then finish())",
+  "unparsed": "the tail of the output that the parser did not consume; llama.cpp drops it without an error. Absent: everything was consumed",
+  "expect_error": "the parser rejects the output; the text is part of llama.cpp's message 'The model produced output that does not match the expected peg-native format'",
+  "feeding": "text: the case only applies to a parser fed with plain text (a cut inside a tag); with token ids a special token arrives whole, and the same characters as plain text are not a tag",
+  "notes": "remarks on a case"
+ },
+ "template_facts": {
+  "format": "peg-native",
+  "generation_prompt_thinking_on": "<|im_start|>assistant\n<think>",
+  "generation_prompt_thinking_off": "<|im_start|>assistant\n<think></think>",
+  "thinking_start_tag": "<think>",
+  "thinking_end_tags": [
+   "</think>",
+   "<tool_call>"
+  ],
+  "preserved_tokens": [
+   "<tool_call>",
+   "</tool_call>",
+   "<think>",
+   "</think>"
+  ],
+  "message_delimiters": [
+   {
+    "role": "assistant",
+    "delimiter": "<|im_start|>assistant"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>user\n<tool_response>"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>tool_response"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>tool\n"
+   },
+   {
+    "role": "user",
+    "delimiter": "<|im_start|>user"
+   },
+   {
+    "role": "system",
+    "delimiter": "<|im_start|>system"
+   }
+  ],
+  "reasoning_effort_levels": [
+   "low",
+   "high",
+   "xhigh"
+  ],
+  "reasoning_effort_rejected": [
+   "minimal",
+   "medium",
+   "max"
+  ],
+  "special_tokens": [
+   "<|im_start|>",
+   "<|im_end|>",
+   "<think>",
+   "</think>",
+   "<tool_call>",
+   "</tool_call>",
+   "<tool_response>",
+   "</tool_response>"
+  ]
+ },
+ "tools": {
+  "special_function": {
+   "type": "function",
+   "function": {
+    "name": "special_function",
+    "description": "I'm special",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "arg1": {
+       "type": "integer",
+       "description": "The arg."
+      }
+     },
+     "required": [
+      "arg1"
+     ]
+    }
+   }
+  },
+  "special_function_with_opt": {
+   "type": "function",
+   "function": {
+    "name": "special_function_with_opt",
+    "description": "I'm special but have optional stuff",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "arg1": {
+       "type": "integer",
+       "description": "The arg."
+      },
+      "arg2": {
+       "type": "integer",
+       "description": "The optional arg."
+      }
+     },
+     "required": [
+      "arg1"
+     ]
+    }
+   }
+  },
+  "empty_args": {
+   "type": "function",
+   "function": {
+    "name": "empty_args",
+    "description": "A tool that takes no arguments",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  },
+  "empty_args_no_props": {
+   "type": "function",
+   "function": {
+    "name": "empty_args_no_props",
+    "description": "A tool that takes no arguments and has no properties",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  },
+  "python": {
+   "type": "function",
+   "function": {
+    "name": "python",
+    "description": "an ipython interpreter",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "code": {
+       "type": "string",
+       "description": "Python code to execute."
+      }
+     },
+     "required": [
+      "code"
+     ]
+    }
+   }
+  },
+  "html": {
+   "type": "function",
+   "function": {
+    "name": "html",
+    "description": "an html validator",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "markup": {
+       "type": "string",
+       "description": "HTML markup to validate."
+      }
+     },
+     "required": [
+      "markup"
+     ]
+    }
+   }
+  },
+  "get_time": {
+   "type": "function",
+   "function": {
+    "name": "get_time",
+    "description": "Get the current time in a city",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  "todo_list": {
+   "type": "function",
+   "function": {
+    "name": "todo_list",
+    "description": "Create or update the todo list",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "todos": {
+       "type": "array",
+       "description": "List of TODO list items"
+      }
+     },
+     "required": [
+      "todos"
+     ]
+    }
+   }
+  },
+  "edit": {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Edit file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "filename": {
+       "type": "string",
+       "description": "Path of file to edit"
+      },
+      "oldString": {
+       "type": "string",
+       "description": "String to replace"
+      },
+      "newString": {
+       "type": "string",
+       "description": "New (replacement) value"
+      }
+     },
+     "required": [
+      "filename",
+      "oldString",
+      "newString"
+     ]
+    }
+   }
+  },
+  "manage_todo_list": {
+   "type": "function",
+   "function": {
+    "name": "manage_todo_list",
+    "description": "Create or update the todo list",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "todos": {
+       "type": "array",
+       "description": "List of TODO list items"
+      }
+     },
+     "required": [
+      "todos"
+     ]
+    }
+   }
+  },
+  "run_in_terminal": {
+   "type": "function",
+   "function": {
+    "name": "run_in_terminal",
+    "description": "Run a shell command.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string",
+       "description": "Shell command to run"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  "magic_int": {
+   "type": "function",
+   "function": {
+    "name": "magic_int",
+    "description": "Magic tool that takes a hash",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ref": {
+       "type": "integer"
+      },
+      "name": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "ref"
+     ]
+    }
+   }
+  },
+  "amount": {
+   "type": "function",
+   "function": {
+    "name": "amount",
+    "description": "Amount converter",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "orig": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "orig"
+     ]
+    }
+   }
+  },
+  "toggle": {
+   "type": "function",
+   "function": {
+    "name": "toggle",
+    "description": "Toggle a feature",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "enabled": {
+       "type": "boolean",
+       "description": "Whether to enable the feature"
+      }
+     },
+     "required": [
+      "enabled"
+     ]
+    }
+   }
+  },
+  "set_nullable": {
+   "type": "function",
+   "function": {
+    "name": "set_nullable",
+    "description": "Set a nullable value",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "value": {
+       "type": "null",
+       "description": "A null value"
+      }
+     },
+     "required": [
+      "value"
+     ]
+    }
+   }
+  },
+  "set_config": {
+   "type": "function",
+   "function": {
+    "name": "set_config",
+    "description": "Set configuration",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "config": {
+       "type": "object",
+       "description": "Configuration dict"
+      }
+     },
+     "required": [
+      "config"
+     ]
+    }
+   }
+  },
+  "nested_args": {
+   "type": "function",
+   "function": {
+    "name": "nested_args",
+    "description": "Tool with nested array arguments",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "tags": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "entries": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "label": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "id",
+         "label"
+        ]
+       }
+      }
+     },
+     "required": [
+      "tags",
+      "entries"
+     ]
+    }
+   }
+  },
+  "union_args": {
+   "type": "function",
+   "function": {
+    "name": "union_args",
+    "description": "Tool with union arguments",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "filter": {
+       "anyOf": [
+        {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        {
+         "type": "object",
+         "properties": {
+          "field": {
+           "type": "string"
+          },
+          "op": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "field",
+          "op"
+         ]
+        }
+       ]
+      },
+      "label": {
+       "oneOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "object",
+         "properties": {
+          "text": {
+           "type": "string"
+          }
+         }
+        }
+       ]
+      },
+      "limit": {
+       "oneOf": [
+        {
+         "type": "integer"
+        },
+        {
+         "type": "object",
+         "properties": {
+          "max": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "max"
+         ]
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "set_nullable_str": {
+   "type": "function",
+   "function": {
+    "name": "set_nullable_str",
+    "description": "Set a nullable string value",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "description": "A nullable string"
+      }
+     },
+     "required": [
+      "name"
+     ]
+    }
+   }
+  },
+  "set_nullable_str_nf": {
+   "type": "function",
+   "function": {
+    "name": "set_nullable_str_nf",
+    "description": "Set a nullable string value with null first in type array",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": [
+        "null",
+        "string"
+       ],
+       "description": "A nullable string with null first"
+      }
+     },
+     "required": [
+      "name"
+     ]
+    }
+   }
+  },
+  "set_nullable_int": {
+   "type": "function",
+   "function": {
+    "name": "set_nullable_int",
+    "description": "Set a nullable integer value",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "count": {
+       "type": [
+        "integer",
+        "null"
+       ],
+       "description": "A nullable integer"
+      }
+     },
+     "required": [
+      "count"
+     ]
+    }
+   }
+  },
+  "set_union": {
+   "type": "function",
+   "function": {
+    "name": "set_union",
+    "description": "Set values whose types are unions with string",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "value": {
+       "type": [
+        "string",
+        "object"
+       ],
+       "description": "A string or object value"
+      },
+      "amount": {
+       "type": [
+        "string",
+        "integer"
+       ],
+       "description": "A string or integer value"
+      }
+     },
+     "required": [
+      "value",
+      "amount"
+     ]
+    }
+   }
+  },
+  "set_unit": {
+   "type": "function",
+   "function": {
+    "name": "set_unit",
+    "description": "Set a temperature unit",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "unit": {
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ],
+       "description": "Temperature unit"
+      }
+     },
+     "required": [
+      "unit"
+     ]
+    }
+   }
+  },
+  "tool_2req_4opt": {
+   "type": "function",
+   "function": {
+    "name": "tool_2req_4opt",
+    "description": "Tool with 2 required and 4 optional params",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "req1": {
+       "type": "string",
+       "description": "Required string"
+      },
+      "req2": {
+       "type": "integer",
+       "description": "Required int"
+      },
+      "opt1": {
+       "type": "string",
+       "description": "Optional string 1"
+      },
+      "opt2": {
+       "type": "integer",
+       "description": "Optional int 1"
+      },
+      "opt3": {
+       "type": "string",
+       "description": "Optional string 2"
+      },
+      "opt4": {
+       "type": "integer",
+       "description": "Optional int 2"
+      }
+     },
+     "required": [
+      "req1",
+      "req2"
+     ]
+    }
+   }
+  },
+  "tool_2req_5opt": {
+   "type": "function",
+   "function": {
+    "name": "tool_2req_5opt",
+    "description": "Tool with 2 required and 5 optional params",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "req1": {
+       "type": "string",
+       "description": "Required string"
+      },
+      "req2": {
+       "type": "integer",
+       "description": "Required int"
+      },
+      "opt1": {
+       "type": "string",
+       "description": "Optional string 1"
+      },
+      "opt2": {
+       "type": "integer",
+       "description": "Optional int 1"
+      },
+      "opt3": {
+       "type": "string",
+       "description": "Optional string 2"
+      },
+      "opt4": {
+       "type": "integer",
+       "description": "Optional int 2"
+      },
+      "opt5": {
+       "type": "string",
+       "description": "Optional string 3"
+      }
+     },
+     "required": [
+      "req1",
+      "req2"
+     ]
+    }
+   }
+  }
+ },
+ "cases": [
+  {
+   "id": "qwen4-thinking",
+   "source": "tests/test-chat.cpp:2911",
+   "description": "Thinking on: the generation prompt opened <think>, the output closes it; reasoning and content are split.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Hello, world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-thinking-reasoning-format-none",
+   "source": "tests/test-chat.cpp:2917",
+   "description": "reasoning_format none: nothing is extracted; the content starts with the <think> of the generation prompt.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "none"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Hello, world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<think>I'm\nthinking</think>Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-thinking-off",
+   "source": "tests/test-chat.cpp:2923",
+   "description": "Thinking off: the generation prompt ends with <think></think>, the output is all content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Hello, world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-thinking-tool-call",
+   "source": "tests/test-chat.cpp:2929",
+   "description": "Reasoning, then a tool call right after </think>; the integer parameter is typed.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "qwen4-parallel-tool-calls",
+   "source": "tests/test-chat.cpp:2942",
+   "description": "Two tool calls back to back (no separator), parallel_tool_calls on, thinking off.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function",
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg2>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     },
+     {
+      "name": "special_function_with_opt",
+      "arguments": {
+       "arg1": 1,
+       "arg2": 2
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "qwen4-json-schema",
+   "source": "tests/test-chat.cpp:2966",
+   "description": "response_format (json_schema): reasoning, then the bare JSON answer as content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to output the invoice details in JSON</think>{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+   "expect": {
+    "reasoning_content": "I need to output the invoice details in JSON",
+    "content": "{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-session-stream-3-bytes",
+   "source": "tests/test-chat.cpp:9679 (test_qwen4_chat_session)",
+   "description": "Streamed 3 bytes at a time: reasoning, text, then a tool call with no separator.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "stream": {
+    "chunk_bytes": 3
+   },
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "qwen4-session-thinking-off",
+   "source": "tests/test-chat.cpp:9708 (test_qwen4_chat_session)",
+   "description": "Thinking off with a tool available: the answer is content only.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Hello, world!",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Hello, world!",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-session-continue-content",
+   "source": "tests/test-chat.cpp:9718 (test_qwen4_chat_session)",
+   "description": "Continuing an assistant message (continue_final_message content): the generation prompt holds the prefill; the parsed message includes it. Checked after feed(), before finish(), as the test does.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hey there!"
+     },
+     {
+      "role": "assistant",
+      "content": "Hello, ",
+      "reasoning_content": "I'm thinking"
+     }
+    ],
+    "continue_final_message": "content"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ",
+   "output": "world!",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm thinking",
+    "content": "Hello, world!",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-continue-content-finished",
+   "source": "tests/test-chat.cpp:8716 (generation prompt) and tests/test-chat.cpp:2799 (Qwen3.5 case)",
+   "description": "Continuing an assistant message, parsed to the end.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hey there!"
+     },
+     {
+      "role": "assistant",
+      "content": "Hello, ",
+      "reasoning_content": "I'm thinking"
+     }
+    ],
+    "continue_final_message": "content"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ",
+   "output": "world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "I'm thinking",
+    "content": "Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "qwen4-continue-reasoning",
+   "source": "tests/test-chat.cpp:8717 (generation prompt) and tests/test-chat.cpp:2809 (Qwen3.5 case)",
+   "description": "Continuing inside the reasoning (continue_final_message reasoning): the generation prompt ends inside the think block.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hey there!"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "I'm"
+     }
+    ],
+    "continue_final_message": "reasoning"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>I'm",
+   "output": " thinking</think>Hello, world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "I'm thinking",
+    "content": "Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "coder-single-call-thinking-off",
+   "source": "tests/test-chat.cpp:2455",
+   "description": "One tool call, thinking off.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-required-single-call",
+   "source": "tests/test-chat.cpp:4040",
+   "description": "tool_choice required, one call.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "required",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-parallel-newline-separated",
+   "source": "tests/test-chat.cpp:2480",
+   "description": "Two calls separated by a newline.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function",
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg2>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     },
+     {
+      "name": "special_function_with_opt",
+      "arguments": {
+       "arg1": 1,
+       "arg2": 2
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-python-multiline",
+   "source": "tests/test-chat.cpp:2504",
+   "description": "A string parameter spanning lines, with a blank line and quotes.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\ndef hello():\n    print(\"Hello, world!\")\n\nhello()\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "def hello():\n    print(\"Hello, world!\")\n\nhello()"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-edit-strings",
+   "source": "tests/test-chat.cpp:2525",
+   "description": "Three string parameters.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "edit"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=edit>\n<parameter=filename>\nfoo.c\n</parameter>\n<parameter=oldString>\n#iclunde\n</parameter>\n<parameter=newString>\n#include\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "filename": "foo.c",
+       "oldString": "#iclunde",
+       "newString": "#include"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-edit-value-trailing-newline",
+   "source": "tests/test-chat.cpp:2554",
+   "description": "A value that ends with a newline keeps it: the delimiter is \\n</parameter>\\n.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "edit"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=edit>\n<parameter=filename>\nfoo.c\n</parameter>\n<parameter=oldString>\n#iclunde\n</parameter>\n<parameter=newString>\n#include\n\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "filename": "foo.c",
+       "oldString": "#iclunde",
+       "newString": "#include\n"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-code-leading-indent",
+   "source": "tests/test-chat.cpp:2581",
+   "description": "A value that starts with spaces keeps them.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\n    print(\"Hello, world!\")\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "    print(\"Hello, world!\")"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-json-schema-with-tools",
+   "source": "tests/test-chat.cpp:2610 (made compact)",
+   "description": "response_format wins over tools: the answer is parsed as JSON content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "get_time"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false,
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to output the invoice details in JSON</think>{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+   "expect": {
+    "reasoning_content": "I need to output the invoice details in JSON",
+    "content": "{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "coder-tool-call-closes-thinking",
+   "source": "tests/test-chat.cpp:2623",
+   "description": "Thinking on, the output starts with a tool call: <tool_call> also ends the reasoning (which is empty).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-reasoning-then-tool-call-without-close",
+   "source": "tests/test-chat.cpp:2640",
+   "description": "Reasoning that ends at <tool_call> without </think>: the newline before <tool_call> stays in the reasoning.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Need to inspect the current directory.\n<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Need to inspect the current directory.\n",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-empty-args",
+   "source": "tests/test-chat.cpp:2659",
+   "description": "A tool with no parameters.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "empty_args"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=empty_args>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "empty_args",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-empty-args-no-properties",
+   "source": "tests/test-chat.cpp:2671",
+   "description": "A tool whose schema has no properties key.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "empty_args_no_props"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=empty_args_no_props>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "empty_args_no_props",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-model-repeats-think-opener",
+   "source": "tests/test-chat.cpp:2683 (Qwen3.5 layout made compact)",
+   "description": "Thinking on and the model writes its own <think></think>: the second opener lands in the reasoning.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "<think></think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "<think>",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-close-think-then-tool-call",
+   "source": "tests/test-chat.cpp:2698 and tests/test-chat.cpp:2713 (made compact)",
+   "description": "Empty reasoning closed at once, then a tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "</think><tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-content-newline-tool-call",
+   "source": "tests/test-chat.cpp:2732 (made compact)",
+   "description": "Text, a newline, then a tool call: the newline is not part of the content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "</think>Let me inspect the current directory.\n<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Let me inspect the current directory.",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-content-newline-tool-call-required",
+   "source": "tests/test-chat.cpp:2753 (made compact)",
+   "description": "The same with tool_choice required.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "required",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "</think>Let me inspect the current directory.\n<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Let me inspect the current directory.",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-reasoning-content-tool-call",
+   "source": "tests/test-chat.cpp:2775 (made compact)",
+   "description": "Reasoning, text and a tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I should inspect the directory.</think>Let me inspect it now.\n<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "I should inspect the directory.",
+    "content": "Let me inspect it now.",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-history-reasoning-tool-call",
+   "source": "tests/test-chat.cpp:2837 (made compact)",
+   "description": "After an earlier tool round trip: reasoning, then a tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "manage_todo_list",
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false,
+    "messages": [
+     {
+      "role": "user",
+      "content": "Create a todo list, then inspect the repository."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_todos",
+        "type": "function",
+        "function": {
+         "name": "manage_todo_list",
+         "arguments": "{\"todos\":[{\"item\":\"Inspect repository\",\"selected\":false}]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_todos",
+      "content": "Successfully wrote todo list"
+     },
+     {
+      "role": "user",
+      "content": "Proceed."
+     }
+    ]
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to run a terminal command.</think><tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "I need to run a terminal command.",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-history-reasoning-content-tool-call-required",
+   "source": "tests/test-chat.cpp:2859 (made compact)",
+   "description": "After an earlier tool round trip, tool_choice required: reasoning, text, tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "manage_todo_list",
+     "run_in_terminal"
+    ],
+    "tool_choice": "required",
+    "parallel_tool_calls": false,
+    "messages": [
+     {
+      "role": "user",
+      "content": "Create a todo list, then inspect the repository."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_todos",
+        "type": "function",
+        "function": {
+         "name": "manage_todo_list",
+         "arguments": "{\"todos\":[{\"item\":\"Inspect repository\",\"selected\":false}]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_todos",
+      "content": "Successfully wrote todo list"
+     },
+     {
+      "role": "user",
+      "content": "Proceed."
+     }
+    ]
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to run a terminal command.</think>Let me inspect the current directory.\n<tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "I need to run a terminal command.",
+    "content": "Let me inspect the current directory.",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-history-close-think-tool-call",
+   "source": "tests/test-chat.cpp:2884 (made compact)",
+   "description": "After an earlier tool round trip: empty reasoning, tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "manage_todo_list",
+     "run_in_terminal"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false,
+    "messages": [
+     {
+      "role": "user",
+      "content": "Create a todo list, then inspect the repository."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_todos",
+        "type": "function",
+        "function": {
+         "name": "manage_todo_list",
+         "arguments": "{\"todos\":[{\"item\":\"Inspect repository\",\"selected\":false}]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_todos",
+      "content": "Successfully wrote todo list"
+     },
+     {
+      "role": "user",
+      "content": "Proceed."
+     }
+    ]
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "</think><tool_call>\n<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "run_in_terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-omitted-tool-call-opener",
+   "source": "tests/test-chat.cpp:4028",
+   "description": "<function=...> without <tool_call> is only accepted for the non-thinking Qwen3-Coder template; for Qwen4 it is content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "coder-omitted-tool-call-opener-after-text",
+   "source": "tests/test-chat.cpp:4053",
+   "description": "Text, then <function=...> without <tool_call>: for Qwen4 all of it is content (only <tool_call> starts a call).",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Let me call it.\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Let me call it.\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "coder-cjk-value",
+   "source": "tests/test-chat.cpp:4148",
+   "description": "A non-ASCII string value.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\n格\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "格"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-html-value",
+   "source": "tests/test-chat.cpp:4166",
+   "description": "A value made of HTML tags.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "html"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=html>\n<parameter=markup>\n<html>\n <head>\n  <title>Hello!</title>\n </head>\n</html>\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "html",
+      "arguments": {
+       "markup": "<html>\n <head>\n  <title>Hello!</title>\n </head>\n</html>"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-array-value",
+   "source": "tests/test-chat.cpp:4188",
+   "description": "An array parameter is parsed as JSON.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "todo_list"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=todo_list>\n<parameter=todos>\n[{\"item\": \"Check stuff\", \"selected\": false}, {\"item\": \"Prepare stuff\", \"selected\": true}]\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "todo_list",
+      "arguments": {
+       "todos": [
+        {
+         "item": "Check stuff",
+         "selected": false
+        },
+        {
+         "item": "Prepare stuff",
+         "selected": true
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-required-any-order",
+   "source": "tests/test-chat.cpp:4206",
+   "description": "Required parameters in any order; the arguments keep the output order.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "edit"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=edit>\n<parameter=newString>\n#include\n</parameter>\n<parameter=filename>\nfoo.c\n</parameter>\n<parameter=oldString>\n#iclunde\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "newString": "#include",
+       "filename": "foo.c",
+       "oldString": "#iclunde"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-2req-4opt-required-swapped",
+   "source": "tests/test-chat.cpp:4221",
+   "description": "Required parameters swapped, one optional.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "tool_2req_4opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=tool_2req_4opt>\n<parameter=req2>\n42\n</parameter>\n<parameter=req1>\nhello\n</parameter>\n<parameter=opt2>\n200\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "tool_2req_4opt",
+      "arguments": {
+       "req2": 42,
+       "req1": "hello",
+       "opt2": 200
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-2req-4opt-optional-reversed",
+   "source": "tests/test-chat.cpp:4237",
+   "description": "Optional parameters in reverse order.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "tool_2req_4opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=tool_2req_4opt>\n<parameter=req1>\nhello\n</parameter>\n<parameter=req2>\n42\n</parameter>\n<parameter=opt4>\n100\n</parameter>\n<parameter=opt2>\n200\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "tool_2req_4opt",
+      "arguments": {
+       "req1": "hello",
+       "req2": 42,
+       "opt4": 100,
+       "opt2": 200
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-2req-5opt-optional-reversed",
+   "source": "tests/test-chat.cpp:4254",
+   "description": "Three optional parameters in reverse order.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "tool_2req_5opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=tool_2req_5opt>\n<parameter=req1>\nworld\n</parameter>\n<parameter=req2>\n7\n</parameter>\n<parameter=opt5>\nlast\n</parameter>\n<parameter=opt3>\nmiddle\n</parameter>\n<parameter=opt1>\nfirst\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "tool_2req_5opt",
+      "arguments": {
+       "req1": "world",
+       "req2": 7,
+       "opt5": "last",
+       "opt3": "middle",
+       "opt1": "first"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-2req-5opt-shuffled",
+   "source": "tests/test-chat.cpp:4272",
+   "description": "All five optional parameters, shuffled.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "tool_2req_5opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=tool_2req_5opt>\n<parameter=req1>\ntest\n</parameter>\n<parameter=req2>\n99\n</parameter>\n<parameter=opt3>\nc\n</parameter>\n<parameter=opt1>\na\n</parameter>\n<parameter=opt5>\ne\n</parameter>\n<parameter=opt4>\n4\n</parameter>\n<parameter=opt2>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "tool_2req_5opt",
+      "arguments": {
+       "req1": "test",
+       "req2": 99,
+       "opt3": "c",
+       "opt1": "a",
+       "opt5": "e",
+       "opt4": 4,
+       "opt2": 2
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-nullable-string",
+   "source": "tests/test-chat.cpp:4292",
+   "description": "type [string, null] with text: a string.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_nullable_str"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_nullable_str>\n<parameter=name>\nhello world\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_nullable_str",
+      "arguments": {
+       "name": "hello world"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-nullable-string-null-first",
+   "source": "tests/test-chat.cpp:4305",
+   "description": "type [null, string] with text: a string.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_nullable_str_nf"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_nullable_str_nf>\n<parameter=name>\nhello world\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_nullable_str_nf",
+      "arguments": {
+       "name": "hello world"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-nullable-int",
+   "source": "tests/test-chat.cpp:4318",
+   "description": "type [integer, null] takes the JSON path.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_nullable_int"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_nullable_int>\n<parameter=count>\n42\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_nullable_int",
+      "arguments": {
+       "count": 42
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-nullable-string-null",
+   "source": "tests/test-chat.cpp:4331",
+   "description": "type [string, null] with the text null: JSON null, not the string \"null\".",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_nullable_str"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_nullable_str>\n<parameter=name>\nnull\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_nullable_str",
+      "arguments": {
+       "name": null
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-union-object-and-text",
+   "source": "tests/test-chat.cpp:4344",
+   "description": "Unions with string: JSON of the other types is typed, anything else is a string.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_union"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_union>\n<parameter=value>\n{\"a\": 1}\n</parameter>\n<parameter=amount>\n2 dollars\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_union",
+      "arguments": {
+       "value": {
+        "a": 1
+       },
+       "amount": "2 dollars"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-union-invalid-json",
+   "source": "tests/test-chat.cpp:4357",
+   "description": "Invalid JSON in a string union stays a string; a number in [string, integer] is an integer.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_union"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_union>\n<parameter=value>\n{not valid json\n</parameter>\n<parameter=amount>\n42\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_union",
+      "arguments": {
+       "value": "{not valid json",
+       "amount": 42
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "coder-enum-without-type",
+   "source": "tests/test-chat.cpp:4371",
+   "description": "An enum of strings without a type key is a string.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_unit"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_unit>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_unit",
+      "arguments": {
+       "unit": "celsius"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-boolean",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "A boolean parameter.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "toggle"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=toggle>\n<parameter=enabled>\ntrue\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "toggle",
+      "arguments": {
+       "enabled": true
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-number",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "A number parameter.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "amount"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=amount>\n<parameter=orig>\n123.45\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "amount",
+      "arguments": {
+       "orig": 123.45
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-object",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "An object parameter.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_config"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_config>\n<parameter=config>\n{\"theme\": \"dark\", \"size\": 12}\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_config",
+      "arguments": {
+       "config": {
+        "theme": "dark",
+        "size": 12
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-arrays",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "An array of strings and an array of objects.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "nested_args"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=nested_args>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=entries>\n[{\"id\": 1, \"label\": \"x\"}, {\"id\": 2, \"label\": \"y\"}]\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "nested_args",
+      "arguments": {
+       "tags": [
+        "a",
+        "b"
+       ],
+       "entries": [
+        {
+         "id": 1,
+         "label": "x"
+        },
+        {
+         "id": 2,
+         "label": "y"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-anyof-oneof",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "anyOf/oneOf unions: an object, a plain string, an integer.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "union_args"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=union_args>\n<parameter=filter>\n{\"field\": \"name\", \"op\": \"eq\"}\n</parameter>\n<parameter=label>\nplain text\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "union_args",
+      "arguments": {
+       "filter": {
+        "field": "name",
+        "op": "eq"
+       },
+       "label": "plain text",
+       "limit": 5
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-null",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "A parameter of type null.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "set_nullable"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=set_nullable>\n<parameter=value>\nnull\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "set_nullable",
+      "arguments": {
+       "value": null
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-integer-and-string",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "An integer and a string that looks like a number stay apart by schema.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "magic_int"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=magic_int>\n<parameter=ref>\n42\n</parameter>\n<parameter=name>\n007\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "magic_int",
+      "arguments": {
+       "ref": 42,
+       "name": "007"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "type-string-that-looks-like-json",
+   "source": "common/parsers/qwen3-coder.cpp (value typing)",
+   "description": "A string parameter whose text is JSON stays a string.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "{\"a\": 1}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-unclosed-think",
+   "source": "edge case",
+   "description": "The output ends inside the think block (e.g. max_tokens hit while thinking).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm still thinking about",
+   "expect": {
+    "reasoning_content": "I'm still thinking about",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-think-only",
+   "source": "edge case",
+   "description": "Only reasoning, no answer after </think>.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Let me think.</think>",
+   "expect": {
+    "reasoning_content": "Let me think.",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-empty-output-thinking-on",
+   "source": "edge case",
+   "description": "Nothing generated, thinking on.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-empty-output-thinking-off",
+   "source": "edge case",
+   "description": "Nothing generated, thinking off.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-whitespace-after-think",
+   "source": "edge case",
+   "description": "White space after </think> is not content; trailing white space of the content is kept.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>\n\n  Hello\n",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "Hello\n",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-newline-before-close-think",
+   "source": "edge case",
+   "description": "One newline before </think> (the Qwen3.5 layout) is not part of the reasoning.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.\n</think>Hello",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "Hello",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-two-newlines-before-close-think",
+   "source": "edge case",
+   "description": "Only one newline before </think> is dropped.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.\n\n</think>Hello",
+   "expect": {
+    "reasoning_content": "Plan.\n",
+    "content": "Hello",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-leading-whitespace-reasoning",
+   "source": "edge case",
+   "description": "White space right after <think> is not part of the reasoning.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "\n  Plan.</think>Hello",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "Hello",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-qwen35-layout",
+   "source": "tests/test-chat.cpp:2443 (Qwen3.5 layout)",
+   "description": "The Qwen3.5 layout (newline before </think>, blank line after) parses the same.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?",
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Hello, world!\nWhat's up?",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-qwen35-layout-tool-call",
+   "source": "tests/test-chat.cpp:2468 (Qwen3.5 layout)",
+   "description": "The Qwen3.5 layout before a tool call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking\n</think>\n\n<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-thinking-off-model-thinks-anyway",
+   "source": "edge case",
+   "description": "Thinking off but the model writes a think block: it stays in the content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<think>oops</think>Hello",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<think>oops</think>Hello",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-tool-call-no-parameters-after-reasoning",
+   "source": "edge case",
+   "description": "Reasoning, then a call of a tool without parameters.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "empty_args"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Get the args.</think><tool_call>\n<function=empty_args>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Get the args.",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "empty_args",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-three-calls-parallel",
+   "source": "edge case",
+   "description": "Three calls, separated by nothing, a newline and a blank line.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function",
+     "special_function_with_opt",
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=python>\n<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     },
+     {
+      "name": "special_function_with_opt",
+      "arguments": {
+       "arg1": 2
+      }
+     },
+     {
+      "name": "python",
+      "arguments": {
+       "code": "print(1)"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-two-calls-parallel-off",
+   "source": "edge case",
+   "description": "Two calls while parallel_tool_calls is off: only the first call is parsed, the second is dropped.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function",
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
+  },
+  {
+   "id": "edge-text-after-tool-call",
+   "source": "edge case",
+   "description": "Text after the last tool call is dropped (the white space after </tool_call> belongs to the call).",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>\nDone.",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   },
+   "unparsed": "Done.",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
+  },
+  {
+   "id": "edge-unknown-tool",
+   "source": "edge case",
+   "description": "A call of a tool that was not offered: the content stops at <tool_call>, no call matches, the message is empty.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=not_a_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "unparsed": "<tool_call>\n<function=not_a_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
+  },
+  {
+   "id": "edge-unknown-parameter",
+   "source": "edge case",
+   "description": "A parameter the schema does not have: the call does not match and is dropped, the message is empty.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg9>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":1"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg9>\n2\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
+  },
+  {
+   "id": "edge-missing-required-parameter",
+   "source": "edge case",
+   "description": "A call without its required parameter: the call does not match and is dropped, the message is empty.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
+  },
+  {
+   "id": "edge-integer-parameter-not-json",
+   "source": "edge case",
+   "description": "An integer parameter whose text is not a number: the call does not match and is dropped, the message is empty.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\none\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\none\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
+  },
+  {
+   "id": "edge-tool-choice-none",
+   "source": "edge case",
+   "description": "tool_choice none: tools are listed but the parser is content-only, a call stays text.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "none",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-tool-choice-required-without-call",
+   "source": "edge case",
+   "description": "tool_choice required but no call: the parser does not enforce the call (at the end of the input a missing <tool_call> only means 'need more input'); only the sampling grammar forces a call.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "required",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>Just text.",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "Just text.",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-reasoning-format-none-tool-call",
+   "source": "edge case",
+   "description": "reasoning_format none with tools: the think block stays in the content, the call is parsed.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "none",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<think>I'm\nthinking</think>",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-unicode",
+   "source": "edge case",
+   "description": "Non-ASCII reasoning, content and parameter value (multi-byte characters split by byte streaming).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Überlegung 🤔 — 思考</think>Antwort: 答え ✅<tool_call>\n<function=python>\n<parameter=code>\nprint('格 😀')\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Überlegung 🤔 — 思考",
+    "content": "Antwort: 答え ✅",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "print('格 😀')"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-value-with-inline-closing-tag",
+   "source": "edge case",
+   "description": "</parameter> inside a value is only a delimiter on its own line.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\nprint('</parameter>')\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "print('</parameter>')"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-value-blank-lines",
+   "source": "edge case",
+   "description": "Blank lines at both ends of a value: one newline after the opening tag and one before the closing tag belong to the format.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\n\n\nx = 1\n\n\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments": {
+       "code": "\n\nx = 1\n\n"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-integer-with-spaces",
+   "source": "edge case",
+   "description": "Spaces around a JSON value: the value must follow the newline directly, so the call does not match and is dropped.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n 42 \n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n 42 \n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
+  },
+  {
+   "id": "edge-content-trailing-space-before-call",
+   "source": "edge case",
+   "description": "Spaces before <tool_call> stay in the content (only newlines are dropped).",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Checking. <tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Checking. ",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-content-blank-line-before-call",
+   "source": "edge case",
+   "description": "A blank line before <tool_call> is not content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Checking.\n\n<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Checking.",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-content-three-newlines-before-call",
+   "source": "edge case",
+   "description": "Only up to two newlines before <tool_call> are dropped.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Checking.\n\n\n<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Checking.\n",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "edge-json-schema-reasoning-format-none",
+   "source": "edge case",
+   "description": "response_format with reasoning_format none: the think block is consumed but not extracted, so the reasoning is lost (neither in content nor in reasoning_content).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "none",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to output the invoice details in JSON</think>{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+   "expect": {
+    "reasoning_content": "",
+    "content": "{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-thinking-off",
+   "source": "edge case",
+   "description": "response_format with thinking off: the answer is the JSON.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "{\"amount\": 1, \"date\": \"2025-01-01\"}",
+   "expect": {
+    "reasoning_content": "",
+    "content": "{\"amount\": 1, \"date\": \"2025-01-01\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-other-json",
+   "source": "edge case",
+   "description": "response_format: the parser takes any JSON value; the schema itself is only enforced by the sampling grammar.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>{\"total\": \"5\"}",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "{\"total\": \"5\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-text-after-json",
+   "source": "edge case",
+   "description": "response_format: text after the JSON value.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>{\"amount\": 1, \"date\": \"x\"} done",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "{\"amount\": 1, \"date\": \"x\"}",
+    "tool_calls": []
+   },
+   "unparsed": " done",
+   "notes": "llama.cpp behaviour, kept as the specification: the parse ends after the JSON value and the rest is dropped without an error."
+  },
+  {
+   "id": "edge-no-tools-model-calls",
+   "source": "edge case",
+   "description": "No tools offered and the model writes a tool call: it is content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-no-tools-tool-call-in-reasoning",
+   "source": "edge case",
+   "description": "No tools offered: <tool_call> still ends the reasoning (it is one of the thinking end tags); the rest is content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.<tool_call>\n<function=x>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "<tool_call>\n<function=x>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-code-fence",
+   "source": "edge case",
+   "description": "response_format: a fenced code block is not bare JSON and does not match.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>```json\n{\"amount\": 1, \"date\": \"x\"}\n```",
+   "expect_error": "does not match"
+  },
+  {
+   "id": "partial-inside-reasoning",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the reasoning.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthin",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthin",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-after-close-think",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut right after </think>.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-inside-content",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-at-tool-call-open",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut right after <tool_call>: no call yet.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-inside-function-name",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the function name: no call yet.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_fun",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-inside-first-value",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the first parameter value: the call, its name and the value so far are known.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "name": "special_function_with_opt",
+      "arguments_text": "{\"arg1\":1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "partial-between-parameters",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut after the first parameter.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1\n</parameter>\n",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "name": "special_function_with_opt",
+      "arguments_text": "{\"arg1\":1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "partial-inside-close-think-tag",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the </think> tag (text feeding; with a tokenizer the tag is one token).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</thi",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "",
+    "tool_calls": []
+   },
+   "feeding": "text"
+  },
+  {
+   "id": "partial-content-trailing-newline",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut after a newline that may precede <tool_call>.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.\n",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-inside-tool-call-tag",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the <tool_call> tag (text feeding).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   },
+   "feeding": "text"
+  },
+  {
+   "id": "partial-inside-string-value",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside a string parameter value.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\nprint(\"hi",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments_text": "{\"code\":\"print(\\\"hi"
+     }
+    ]
+   }
+  },
+  {
+   "id": "partial-complete-call-unfinished-stream",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "The whole output fed, the stream not yet finished.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg2>\n2\n</parameter>\n</function>\n</tool_call>",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "name": "special_function_with_opt",
+      "arguments": {
+       "arg1": 1,
+       "arg2": 2
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

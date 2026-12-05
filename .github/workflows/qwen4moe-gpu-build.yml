@@ -1,0 +1,152 @@
+# The Qwen4 MoE engine (src/qwen4moe) compiled for every GPU backend on Linux, in the vendors' devel containers -
+# compile-only: GitHub's runners have no GPU, so nothing here runs on one (the GPU runs are the test PCs' Step 9).
+# Plan item 4.8. Each job runs tools/qwen4/ci/build_backend.sh for its backend: it configures and builds maya-qwen4moe
+# and the test programs with the backend on (cmake/qwen4moe.cmake; its configure-time checks run there once it has
+# them), then compiles every kernel with tools/qwen4/gpu_compile_check.sh (its lint first) for the job's targets. Kernel
+# sources are picked up as they land (src/qwen4moe/gpu/*.cu, src/qwen4moe/sycl/*.cpp, their headers): no edit here.
+#
+#   job     image (a pinned tag)                             targets
+#   cuda12  nvidia/cuda:12.9.2-devel-ubuntu24.04             sm_70, sm_60, sm_61 (CUDA 13 dropped them)
+#   cuda13  nvidia/cuda:13.5.0-devel-ubuntu24.04             sm_75, sm_80, sm_86, sm_89, sm_90, sm_100, sm_120
+#   hip     rocm/dev-ubuntu-24.04:7.2.4                      gfx1151, gfx1100, gfx1201, gfx942
+#   sycl    intel/oneapi-toolkit:2026.2.0-devel-ubuntu24.04  spir64
+# ROCm 7.2.4 is the newest 7.x dev image without the ROCm math libraries (a 1.2 GB pull; the "-complete" tags and the
+# 7.14 "-full" ones are 7.4 to 8 GB). Intel stopped intel/oneapi-basekit at 2025.3 and moved it to intel/oneapi-toolkit,
+# whose 2026.2.0 has the icpx of tools/qwen4/sycl_toolchain.sh. A job takes 3 to 5 minutes today, mostly the pull.
+#
+# When it runs (plan 4.8, decision D1: the owner pays for the minutes). [sure]: GitHub's documented behaviour.
+# [likely]: documented less plainly, not yet seen in this repo. The first job, `gate` (tools/qwen4/ci/ci_gate.sh, about
+# one Linux minute), applies the policy; the build jobs run only when it says so. Never on an ordinary push.
+#   - A push to qwen4moe, or to a branch whose name starts with qwen4moe, that changes a path listed under `paths` and
+#     whose head (newest) commit message holds the word "milestone" (any letter case), or contains "[qwen4-gpu]". Any
+#     other push costs nothing: one that changes none of the paths starts no run [sure]; one without the word or the
+#     marker starts a run whose jobs are all skipped [sure]. GitHub matches paths against the first 300 changed files
+#     of a push only [sure], and applies `paths` before any expression, so an empty commit with the marker starts
+#     nothing [likely]: use the label or the Actions tab then.
+#   - The label "qwen4-gpu-build" added to a pull request, only when that label is the one just added [sure]. To build
+#     again, remove the label and add it again. The run builds the pull request merged into its base
+#     (refs/pull/N/merge) with this file as it is in that merge, so it works before this file is on the default branch
+#     [sure]. It does not run while the pull request has a merge conflict [sure], or when a workflow adds the label
+#     with GITHUB_TOKEN [sure]. The label must exist in the repository (Issues, Labels) [sure].
+#   - By hand (Actions tab, "Run workflow", on any branch that has this file) [sure], once this file is on the default
+#     branch: before the merge GitHub shows no button and its API refuses the dispatch [sure].
+#   - [skip ci] (or [ci skip], [no ci], [skip actions], [actions skip]) in the head commit message: no build, ever.
+#     GitHub drops the push and pull request runs itself [sure]; the gate also refuses a run by hand on such a commit.
+# One build per backend and branch at a time: a newer run for the same branch (push, label or by hand) cancels the
+# older one's job of the same backend [sure]. The groups are per job, so a run whose jobs are skipped cancels nothing
+# [likely].
+name: qwen4moe-gpu-build
+
+on:
+  push:
+    branches: ["qwen4moe**"]  # qwen4moe and the branches named after it (no tags); the gate reads the message
+    paths:
+      - "src/qwen4moe/**"
+      - "cmake/qwen4moe.cmake"
+      - "CMakeLists.txt"
+      - "tests/qwen4moe/CMakeLists.txt"
+      - "tests/qwen4moe/**.cpp"
+      - "tests/qwen4moe/**.h"
+      - "third_party/ggml/ggml-common.h"
+      - "tools/qwen4/gpu_compile_check.sh"
+      - "tools/qwen4/ci/build_backend.sh"
+      - "tools/qwen4/ci/ci_gate.sh"
+      - ".github/workflows/qwen4moe-gpu-build.yml"
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: >-
+      (github.event_name == 'push' && (contains(github.event.head_commit.message, 'milestone') ||
+      contains(github.event.head_commit.message, '[qwen4-gpu]'))) ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'qwen4-gpu-build') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}  # the commit whose message counts
+          fetch-depth: 1
+          sparse-checkout: tools/qwen4/ci
+      - name: Minutes policy (tools/qwen4/ci/ci_gate.sh)
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          Q4_CI_LABEL: ${{ github.event.label.name }}
+        run: bash tools/qwen4/ci/ci_gate.sh "$EVENT" --word milestone --marker "[qwen4-gpu]" --label qwen4-gpu-build
+
+  build:
+    name: ${{ matrix.name }}
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: qwen4moe-gpu-build-${{ matrix.name }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cuda12
+            backend: cuda
+            image: nvidia/cuda:12.9.2-devel-ubuntu24.04
+            targets: "70;60;61"
+          - name: cuda13
+            backend: cuda
+            image: nvidia/cuda:13.5.0-devel-ubuntu24.04
+            targets: "75;80;86;89;90;100;120"
+          - name: hip
+            backend: hip
+            image: rocm/dev-ubuntu-24.04:7.2.4
+            targets: "gfx1151;gfx1100;gfx1201;gfx942"
+          - name: sycl
+            backend: sycl
+            image: intel/oneapi-toolkit:2026.2.0-devel-ubuntu24.04
+            targets: "spir64"
+    container:
+      image: ${{ matrix.image }}
+      options: --user 0
+    defaults:
+      run:
+        shell: bash  # a container job's default is sh
+    env:
+      BUILD_DIR: build-q4-${{ matrix.name }}  # relative: the workspace path differs inside the container
+    steps:
+      - name: Build tools the image lacks (cmake, ninja, g++)
+        timeout-minutes: 10
+        run: |
+          missing=()
+          command -v cmake >/dev/null || missing+=(cmake)
+          command -v ninja >/dev/null || missing+=(ninja-build)
+          command -v g++ >/dev/null || missing+=(g++)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "installing: ${missing[*]}"
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+          fi
+          cmake --version | sed -n 1p
+      - uses: actions/checkout@v4
+      - name: Build and compile-check (tools/qwen4/ci/build_backend.sh)
+        env:
+          BACKEND: ${{ matrix.backend }}
+          TARGETS: ${{ matrix.targets }}
+        run: bash tools/qwen4/ci/build_backend.sh "$BACKEND" "$TARGETS" "$BUILD_DIR"
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          NAME: ${{ matrix.name }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          line="**$NAME**: no result (the job stopped before tools/qwen4/ci/build_backend.sh finished)"
+          if [ -s "$BUILD_DIR/q4-ci-summary.txt" ]; then line=$(head -n 1 "$BUILD_DIR/q4-ci-summary.txt"); fi
+          echo "$line [$IMAGE]" >>"$GITHUB_STEP_SUMMARY"

@@ -10,8 +10,8 @@ import {MOD, SUPPORT_URL, api, cfmt, ctxfmt, fmt, gb, isPhone, modelName, store}
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {GLM_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
+import {GLM_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+        budgetError, loadThinkBudget, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
 import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -47,12 +47,19 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
 
 // the engines by their INFO engine_kind
 const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
-                 hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)"};
+                 hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)",
+                 qwen4moe: "Qwen4 MoE (maya-qwen4moe)"};
 // maya-ling's INFO spec=: what its start decided (the measurement where --drafting is auto)
 const LING_SPEC = {"mtp+lookup": "MTP and the prompt lookup: the model's draft block and text copied from the chat propose tokens, the full model checks them",
                    mtp: "MTP: the model's draft block proposes the next tokens, the full model checks them",
                    lookup: "The prompt lookup: text copied from the chat proposes tokens, the full model checks them",
                    off: "off (the config's --drafting off, or faster without it on this PC, or no draft block in this model file)"};
+// maya-qwen4moe's INFO spec= (docs/qwen4moe/PROTOCOL.md, 8: off, mtp, lookup, mtp+lookup): its drafters are Ling's kinds
+// - the model's MTP layer and the prompt lookup; off on the CPU backend, which drafts nothing yet
+const QWEN4MOE_SPEC = {"mtp+lookup": LING_SPEC["mtp+lookup"].replace("draft block", "MTP layer"),
+                       mtp: LING_SPEC.mtp.replace("draft block", "MTP layer"), lookup: LING_SPEC.lookup,
+                       off: "off (the config's --drafting off, or faster without it on this PC, or no MTP layer in this model file)",
+                       cpu: "off: the CPU backend drafts nothing yet"};
 
 // ------------------------------------------------------------------ General
 function General() {
@@ -82,8 +89,10 @@ function ModelCtx() {
   const e = c ? ctxEstimate(v) : null;
   // (the same line as the Models page's slider: the engine's measurement; GLM's streamed cache: 12 KB a token in RAM)
   const glmWin = eng.engine_kind === "glm-fast" && c && +c.kv_resident > 0 ? +c.kv_resident : 0;
+  // (maya-qwen4moe on the CPU: its whole cache in RAM, its FP32 bytes a token)
   const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…`
-    : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0});
+    : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0,
+                  host: qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : 0});
   const warns = [];
   if (c && changed) {
     const tested = c.tested || 262144;   // (the largest context run end to end on this engine)
@@ -91,6 +100,10 @@ function ModelCtx() {
     if (e && e.vram && e.gb > e.vram * 0.6) warns.push("That leaves little GPU memory for experts: answers get much slower, and it may not start (the current size then comes back).");
     // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
     if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("That takes more RAM than is free now: fewer experts stay in RAM (answers slower), and it may not start (the current size then comes back).");
+    // (maya-qwen4moe on the CPU: its cache comes out of the RAM the model file is read through - 8 GB kept for the system)
+    const hw = (S.metrics && S.metrics.hardware) || {}, more = qwen4moeOnCpu(eng) ? (QWEN4MOE_KV_BYTES.cpu * (v - c.context)) / 2 ** 30 : 0;
+    if (more > 0 && hw.ram_total && hw.ram_used != null && more > (hw.ram_total - hw.ram_used) / 2 ** 30 - 8)
+      warns.push("That takes more RAM than is free now: less of the model file stays cached (answers slower), and it may not start (the current size then comes back).");
     warns.push(`Reloading takes ${loadTime()}; your chats stay, and other apps are asked to try again meanwhile.`);
   }
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
@@ -529,6 +542,13 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     kv = `${eng.kv === "fp8" ? "8-bit (FP8)" : "16-bit"}, all in VRAM (the layers without a window; the others keep 1,024 positions)`;
   } else if (eng.engine_kind === "ling") {   // (maya-ling's INFO: kv=q8|f16 - the 7 attention layers' cache; the other 35 keep a fixed-size state)
     kv = `${eng.kv === "q8" ? "8-bit" : "16-bit (F16)"}, all in VRAM (7 attention layers; the other 35 keep a fixed-size state)`;
+  } else if (eng.engine_kind === "qwen4moe") {
+    // (maya-qwen4moe's INFO: kv=f16|q8, the format asked - its CPU backend keeps FP32 whatever it says; a kv_type key,
+    //  once the engine sends one, names what it keeps)
+    const cpu = qwen4moeOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
+    kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
+         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
+         " (10 attention layers; the other 30 keep a fixed-size state)";
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
       ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
@@ -548,6 +568,10 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     ["Version", ver ? `Project Maya v${ver}${eng.version ? ` · engine ${eng.version}` : ""}` : null],
     ["Model", eng.model || S.health.model],
     ["Engine", eng.engine_kind ? (ENGINES[eng.engine_kind] || eng.engine_kind) : null],
+    // (the Qwen4 engine's licence asks for its Attribution Notice wherever the program describes its engines:
+    //  LICENSES.md, and `maya-qwen4moe --version` prints the same line; the other engines are MIT)
+    ["Licence", eng.engine_kind === "qwen4moe"
+                ? "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya" : null],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
@@ -555,10 +579,15 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     ["Experts", eng.experts && eng.engine_kind === "hy4"
                 ? `${fmt(eng.experts)} routed; ${+eng.vram_slots >= +eng.experts ? "all of them in VRAM"
                     : `${fmt(+eng.vram_slots || 0)} in VRAM, the others computed on the CPU from RAM`}`
+                // (maya-qwen4moe on the CPU: every expert computed there, read in place from the model file - the page
+                //  cache keeps what the RAM holds)
+                : eng.experts && qwen4moeOnCpu(eng)
+                ? `${fmt(eng.experts)} routed; all of them computed on the CPU, read in place from the model file`
                 : eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
                  `${eng.ram_slots ? ` and ${fmt(eng.ram_slots)} in RAM` : ""}` +
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
     ["Speculation", eng.engine_kind === "ling" ? LING_SPEC[eng.spec] || null
+                  : eng.engine_kind === "qwen4moe" ? QWEN4MOE_SPEC[eng.spec === "off" && qwen4moeOnCpu(eng) ? "cpu" : eng.spec] || null
                   : eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
                   : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
                   ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +

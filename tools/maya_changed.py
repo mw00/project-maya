@@ -36,12 +36,18 @@ ENGINES = {
     "maya-mm3": (("src/mm3",), ("MiniMax",)),
     "maya-hy4": (("src/hy4",), ("Hy4",)),
     "maya-ik2": (("src/ik2",), ("Inkling",)),
+    "maya-qwen4moe": (("src/qwen4moe",), ("Qwen4",)),   # (Qwen4-35B-A3B; "Qwen" is Qwen3.8 / CYBER-FROST on `maya`)
 }
 MODELS = tuple(m for _, ms in ENGINES.values() for m in ms)
 # how a file or folder name names a model: a word starting with one of these (tools/hy4/pack.py,
-# serve/ds4_vision.py, data/expert-profile-ik2mini.bin)
+# serve/ds4_vision.py, data/expert-profile-ik2mini.bin).  A word names one model, the first that matches: Qwen4's
+# words (serve/qwen4moe_chat.py, tools/qwen4/pack.py) before Qwen's - after NAME_EXCEPTIONS
 NAME_TOKENS = (("DeepSeek", ("ds4", "deepseek")), ("MiniMax", ("mm3", "minimax")), ("Hy4", ("hy4",)),
-               ("Inkling", ("ik2", "inkling")), ("Qwen", ("qwen",)), ("GLM", ("glm",)))
+               ("Inkling", ("ik2", "inkling")), ("Qwen4", ("qwen4moe", "qwen4")), ("Qwen", ("qwen",)),
+               ("GLM", ("glm",)))
+# words that start like one model's and are another's: qwen4exp, the GGUF architecture Qwen3.8-Flash-Next has too,
+# whose code is the `maya` engine's (qwen4next: that engine's own name for it - docs/QWEN4MOE_PLAN.md, decision 4)
+NAME_EXCEPTIONS = (("qwen4exp", "Qwen"), ("qwen4next", "Qwen"))
 # what every model's start runs through
 ALL_FILES = ("maya.py", "setup.py", "chat.py", "maya.sh", "setup.sh", "START-MAYA.bat", "CMakeLists.txt", "VERSION")
 ALL_DIRS = ("cmake/", "third_party/", "serve/", "tools/", "include/", "src/", "data/")
@@ -155,9 +161,12 @@ def engine_files(root: Path = ROOT) -> dict:
 
 # ------------------------------------------------------------------------------------------------ the mapping
 def named_models(path: str) -> list:
-    """The models a file or folder name names (tools/hy4/pack.py -> Hy4; ds4_os.hpp -> DeepSeek)."""
+    """The models a file or folder name names (tools/hy4/pack.py -> Hy4; ds4_os.hpp -> DeepSeek; qwen4moe_chat.py ->
+    Qwen4, never Qwen too; qwen4exp.cpp -> Qwen)."""
     words = [w for w in re.split(r"[^a-z0-9]+", path.lower()) if w]
-    return [m for m, toks in NAME_TOKENS if any(w.startswith(toks) for w in words)]
+    named = {next((m for pre, m in NAME_EXCEPTIONS if w.startswith(pre)), None) or
+             next((m for m, toks in NAME_TOKENS if w.startswith(toks)), None) for w in words}
+    return [m for m, _ in NAME_TOKENS if m in named]
 
 
 def classify(path: str, built: dict) -> tuple:

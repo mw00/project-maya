@@ -34,6 +34,10 @@
 - **同时处理多个请求：** GLM-5.3-Flash、DeepSeek-V4.1-Flash 和 MiniMax-M3.1-Flash 最多可同时回答 8 个请求，适合运行多个会话的智能体，或多人共用一台电脑。
 - **开箱即用：** 浏览器里的聊天和实时监控、能读图的模型都支持图片、思考级别、可下载 / 加载 / 删除模型的 Models 页面、Turbo 按钮，以及一条命令完成的安装。
 
+Qwen4 引擎（`src/qwen4moe/`）采用自己的许可证 Project Maya Attribution License 1.0：
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* —— 适用路径见
+[LICENSES.md](LICENSES.md)。
+
 ## <a name="quick-start"></a>快速开始
 
 ```sh
@@ -352,6 +356,8 @@ Project Maya 免费且开源。每个版本在发布前都会在我们自己的 
 - 模型：[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) 来自 zai-org (MIT)；Maya 的量化版本和图片编码器文件由 zai-org 公开发布的权重制作，沿用其许可证。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) 来自 DeepSeek (MIT)；Maya 的量化版本、其 Engram 表和草稿模型由 DeepSeek 公开发布的权重制作，沿用其许可证；视觉塔来自 DeepSeek 的检查点，GGUF 选项来自 [unsloth 的 GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)，EXL3 选项来自 turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) 和 LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) 和 [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw))。可选的 DFlash2 草稿模型 ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)，作者 Anbeeld) 采用 CC BY-NC-ND 4.0，仅限非商业使用，只有在你选择时才会下载。
 - 仪表盘的字体：Outfit (SIL Open Font License 1.1，`serve/web/fonts/OFL.txt`)；图标：[Lucide](https://lucide.dev) (ISC License，`serve/web/LICENSE.lucide.txt`)；UI 库：[Preact](https://preactjs.com) (MIT License) 和 [htm](https://github.com/developit/htm) (Apache License 2.0)，连同它们的声明一起打包在 `serve/web/preact.js` 中。
 - Maya 以 [MIT License](LICENSE) 开源；[LICENSE](LICENSE) 和 `third_party/` 中的声明会随每份副本保留。
+
+**唯一的例外**是 Qwen4 引擎 —— `src/qwen4moe/`、其测试、工具和文档、`tools/qwen4moe_*.py`、`tools/test_qwen4moe_*.py` 以及 `cmake/qwen4moe.cmake` —— 它采用 **Project Maya Attribution License 1.0**（SPDX 标识符 `LicenseRef-Maya-Attribution-1.0`）：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*。它不是 MIT 许可证，基于它构建的程序必须显示该声明。[LICENSES.md](LICENSES.md) 列出了每个路径及其许可证。
 
 ---
 

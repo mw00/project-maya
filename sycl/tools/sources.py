@@ -5,7 +5,9 @@ port's build evaluates them. This project compiles those libraries too, so a fil
 is a file the port needs: reading the add_library() calls alone missed every file the engine gets this way (46).
 
 The port is a GPU backend, so MAYA_ENABLE_CUDA holds and MAYA_ENABLE_HIP does not (what the HIP build adds for
-itself is not taken), MAYA_BUILD_TESTS does not (the port registers the tests it has), and TARGET x holds for the
+itself is not taken), MAYA_BUILD_TESTS does not (the port registers the tests it has), MAYA_QWEN4MOE_ONLY does not
+(the Qwen4 MoE engine alone, cmake/qwen4moe.cmake: an engine this port does not build, and maya's file returns under
+it before any source of the port's libraries is added), and TARGET x holds for the
 targets the caller names, which are the ones this project has. A condition on the way to a target_sources() call of
 one of them is evaluated whole; one this reader cannot, it stops with the file and the line, because the other way to
 meet one is to skip what it guards. No include() is followed: the registration files are the caller's to name, each
@@ -29,7 +31,7 @@ SOURCE = re.compile(r"src/[\w/.\-]+\.(?:cu|cpp|c)$")
 KEYWORDS = ("PRIVATE", "PUBLIC", "INTERFACE", "SYSTEM")
 # the options of maya's build as this port's build answers them; one not here, on the way to a source, stops the reading
 HOLDS = {"MAYA_ENABLE_CUDA": True, "MAYA_ENABLE_HIP": False, "MAYA_ENABLE_METAL": False, "MAYA_BUILD_TESTS": False,
-         "MSVC": False, "WIN32": False}
+         "MAYA_QWEN4MOE_ONLY": False, "MSVC": False, "WIN32": False}
 QUOTED_OR_COMMENT = re.compile(r'"(?:[^"\\]|\\.)*"|#[^\n]*')
 
 

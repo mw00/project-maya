@@ -68,6 +68,13 @@ PENALTY_MIN_N = 128     # its window (penalty_last_n): 2 x the period, at least 
 PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
 
+STORM_WORDS = 12        # the word tokens the fragment-storm detector looks back over (Qwen4 at temperature 1.0)
+STORM_REPS = 4          # a 2+ letter word this many times among them, one of them in a row ...
+STORM_SPAN = 512        # ... storms this close together (tokens) ...
+STORM_CLOSE = 3         # ... this many of them close the thinking (the ones before get the penalty)
+_GLUED = "0123456789_"  # (a letter run touching one of these is an identifier's piece, not a word)
+_WORD_KEEP = 64         # the text kept between tokens: a letter run at a token's end and the char before it
+
 PENALTY, CLOSE_THINKING, STOP = "penalty", "close_thinking", "stop"
 
 
@@ -88,12 +95,104 @@ class Action(NamedTuple):
     drop: int           # the repeats to drop from the end (the first copy stays)
     where: str          # "thinking" or "answer"
     at: int             # the tokens written when it was seen (before the drop)
+    storm: bool = False  # a fragment storm (StormDetector), not a block's exact periodicity
 
     def describe(self) -> str:
         what = {PENALTY: "repeats dropped, a short repetition penalty", CLOSE_THINKING: "thinking closed",
                 STOP: "answer ended"}[self.kind]
+        if self.storm:
+            return (f"a word storm {self.copies:.0f} times {self.period} tokens apart in the {self.where} at token "
+                    f"{self.at:,}: {what}")
         return (f"a {self.period}-token block {self.copies:.0f} times in the {self.where} at token {self.at:,}: "
                 f"{what}")
+
+
+class Storm(NamedTuple):
+    """A fragment storm: `word` this many times among the last STORM_WORDS word tokens, adjacent at least once,
+    `period` tokens between the last two, and whether it is the one that closes the thinking."""
+    word: str
+    times: int
+    period: int
+    close: bool
+
+
+class StormDetector:
+    """A thinking that comes apart into fragments: one short word written again and again in a tight window
+    ("LetLetLet", "or or or", "the. the. the"), which has no exact period at the token level for LoopDetector to
+    see.  `feed` takes the tokens' text, token by token.  A word is a run of ASCII letters, 2 or more, free-standing:
+    CJK, punctuation and number runs are none, and neither is an identifier glued to digits or an underscore
+    ("token0", "x_1") - dense technical text is not a storm.  The tokenizer cuts before a number (one code point of
+    its own, SPEC.md 10), so "token0" reaches `feed` as " token" and "0": a letter run that touches a token's end is
+    kept (with the char before it) until the next token's text says what follows, and `flush` reads the word a text
+    ends in.  STORM_REPS occurrences among the last STORM_WORDS word tokens, two of them in a row (only punctuation
+    between), is a storm; the STORM_CLOSE-th within STORM_SPAN tokens closes the thinking, the ones before it get only
+    the short repetition penalty.  Case is not the word's: "Let let LET" is one word.  `n` counts the tokens fed: the
+    span is measured on it, and no loop's reset moves it.
+    """
+
+    def __init__(self, window: int = STORM_WORDS, reps: int = STORM_REPS, span: int = STORM_SPAN,
+                 close_after: int = STORM_CLOSE):
+        self.window, self.reps, self.span, self.close_after = window, reps, span, close_after
+        self.words: list[tuple[str, int]] = []   # (word, the token it was written at) of the last `window`
+        self.storms: list[int] = []              # the tokens the storms were seen at, within `span` of the last one
+        self.tail = ""                           # (a letter run touching a token's end, and the char before it: its
+        self.tail_at = 0                         #  word goes on, or a digit glues it; `tail_at` is its first token)
+        self.n = 0                               # the tokens fed (a clock the window's resets leave alone)
+
+    def clear(self) -> None:
+        """Start the window over (after a storm was acted on: the same word again counts from there).  The text kept
+        between tokens stays: it is a word of the thinking, not of the window."""
+        self.words = []
+
+    def flush(self) -> Storm | None:
+        """The text ends here (the thinking's end): the run it ends in is a word - nothing follows to glue it."""
+        if not self.tail:
+            return None
+        buf, started, self.tail = self.tail, self.tail_at, ""
+        m = re.search(r"[A-Za-z]+$", buf)
+        if m is None or (m.start() and buf[m.start() - 1] in _GLUED):
+            return None
+        return self._word(buf[m.start():], started)
+
+    def feed(self, text: str, at: int | None = None) -> Storm | None:
+        """Take one token's text, written at token `at` (the clock's next by default): the storm it completes, or
+        None."""
+        at = self.n if at is None else at
+        self.n += 1
+        prev, prev_at = self.tail, self.tail_at
+        buf = prev + (text or "")
+        self.tail, self.tail_at, hit = "", at, None
+        for m in re.finditer(r"[A-Za-z]+", buf):
+            s, e = m.span()
+            if s and buf[s - 1] in _GLUED:
+                continue                        # (an identifier's piece: "token0", "x_1" - not a word)
+            started = prev_at if s < len(prev) else at
+            if e == len(buf):                   # (its right neighbour is in the next token: wait for it)
+                self.tail, self.tail_at = buf[max(0, s - 1):][:_WORD_KEEP], started
+                break
+            if buf[e] in _GLUED:
+                continue                        # (the next piece glues it into an identifier)
+            found = self._word(buf[s:e], started)
+            hit = hit or found                  # (the window starts over at a storm: the rest of the text counts on)
+        if not self.tail and buf and not buf[-1].isalpha():
+            self.tail, self.tail_at = buf[-1], at   # (a digit or "_" the next token's word may be glued to)
+        return hit
+
+    def _word(self, word: str, at: int) -> Storm | None:
+        """Record one free-standing word written at token `at`: the storm it makes, or None."""
+        w = word.lower()
+        self.words.append((w, at))
+        if len(self.words) > self.window:
+            del self.words[:len(self.words) - self.window]
+        places = [i for i, (x, _) in enumerate(self.words) if x == w]
+        if len(w) < 2 or len(places) < self.reps or not any(b == a + 1 for a, b in zip(places, places[1:])):
+            return None                         # (single letters never storm; nor this rarely, or never in a row)
+        self.storms = [x for x in self.storms if x >= at - self.span]
+        self.storms.append(at)
+        period = at - self.words[places[-2]][1] if len(places) > 1 else 1
+        hit = Storm(w, len(places), max(1, period), len(self.storms) >= self.close_after)
+        self.clear()                            # (one storm, counted once: the window starts over)
+        return hit
 
 
 class LoopDetector:
@@ -246,22 +345,25 @@ _TAIL = 48              # the text kept to find a marker split across tokens
 
 class ToolSafeGuard(LoopGuard):
     """LoopGuard that leaves tool calls alone.  `piece(id)` is the id's text (a server Detokenizer's push): without
-    it this is the plain LoopGuard."""
+    it this is the plain LoopGuard.  With `storms` (the Qwen4 engine) it also reads the thinking's words for
+    fragment storms (StormDetector): a storm gets the short repetition penalty, the STORM_CLOSE-th within
+    STORM_SPAN tokens closes the thinking."""
 
     def __init__(self, think_end: int | None = None, in_think: bool = False, detector: LoopDetector | None = None,
-                 piece: Callable[[int], str] | None = None):
+                 piece: Callable[[int], str] | None = None, storms: bool = False):
         super().__init__(think_end, in_think, detector)
         self.piece = piece
+        self.storm = StormDetector() if storms else None
         self.in_tool = False
         self.tool_penalised = False             # (the penalty went to this call's loop already)
         self.call_n = 0                         # the tokens written in the tool call now
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
         self.tail = ""
 
-    def _follow(self, t: int) -> bool:
-        """Read token t's text for the markers; True when it is in a tool call (or ends one)."""
+    def _follow(self, text: str) -> bool:
+        """Read token text for the markers; True when it is in a tool call (or ends one)."""
         was = self.in_tool
-        buf = self.tail + (self.piece(t) or "")
+        buf = self.tail + (text or "")
         while True:
             m = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
             if m is None:
@@ -276,10 +378,19 @@ class ToolSafeGuard(LoopGuard):
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.piece is None:
             return super().push(t, written)
-        inside = self._follow(t)
+        text = self.piece(t) or ""
+        inside = self._follow(text)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
+        thinking = self.in_think                 # (before push: its think_end token ends it first)
         act = super().push(t, written)
+        if act is None and self.storm is not None and thinking and not inside:
+            # (the thinking's words, for a fragment storm: the token's pieces, and at its end the word it ends in)
+            hit = self.storm.flush() if t == self.think_end else self.storm.feed(text)
+            if hit is not None:                  # a fragment storm: no exact period the detector above could see
+                act = Action(CLOSE_THINKING if hit.close else PENALTY, hit.period, float(hit.times), 0, "thinking",
+                             written if written is not None else 0, storm=True)
+                self.events.append(act)
         if act is None or (not inside and self.since_tool >= act.drop):
             return act                          # (no loop, or one wholly outside the tool calls: as ever)
         self.events.pop()                       # a loop that touches a tool call: not counted, nothing dropped
@@ -293,6 +404,8 @@ class ToolSafeGuard(LoopGuard):
 
     def resume(self, kept: list[int], act: Action) -> None:
         self.since_tool = max(0, self.since_tool - act.drop)
+        if self.storm is not None:
+            self.storm.clear()                  # (the same word again counts from here; its storm count stays)
         super().resume(kept, act)
 
 

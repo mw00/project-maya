@@ -18,7 +18,8 @@ MAYA = TOOLS.parents[1]
 TARGETS = frozenset({"maya_engine", "maya_prefill"})
 SKIP = [("cmake/hip_backend.cmake", "the HIP build's own file"), ("cmake/metal_backend.cmake", "the Metal build's own"),
         ("cmake/maya_old_names.cmake", "renames the programs older releases compiled"),
-        ("cmake/win_cpu_guard.cmake", "Windows' guard of ggml-cpu's CPU features (cache variables, on Windows only): no sources")]
+        ("cmake/win_cpu_guard.cmake", "Windows' guard of ggml-cpu's CPU features (cache variables, on Windows only): no sources"),
+        ("cmake/qwen4moe.cmake", "the Qwen4 MoE engine's own file (src/qwen4moe, maya-qwen4moe: an engine this port does not build): no source of the port's units")]
 READ = ["cmake/glm_dsa.cmake", "cmake/glm_dsa.d"]
 
 

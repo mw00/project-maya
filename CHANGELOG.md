@@ -15,6 +15,37 @@ Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
 - **Checked against Maya's HIP build on an AMD MI50**, the same weights: GLM-5.3-Flash's distance from it is within what one build's distance from itself allows; known-answer patterns and real requests over the server hold beside it for both models with prompts read token by token; a teacher-forced run repeats itself from one start to the next on the port, a served request's first token excepted where this model holds it weakly (above). No two implementations of these models agree token for token, as before.
 - **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_MAX_ALLOC_MB`, and for a prompt: `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend; `MAYA_GLM_PREFILL_BLAS` and `MAYA_GLM_PREFILL_BF16_TC` say what this backend does, `MAYA_GLM_RAM_HEADROOM_GB` what the `sycl` setup writes.
 - **Not yet:** one conversation at a time, EXL3's multi-token expert kernels and the tensor-core paths; and of the three targets the port was measured against (a prompt at 400 tokens/s, a decode at 20 on one B60 and at 45 on two) the prompt's is passed for 8K prompts on one B60 on PCIe x8 and missed on PCIe x4, where the card's link is the limit, and neither decode is reached (11.6 tokens/s on one B60 on PCIe x8, 15.4 to 17.8 on two with drafting, over five starts, 33.8 with an MI50 beside each).
+## v1.2.0 - 2026-12-05
+
+Qwen4-35B-A3B arrives on Maya with an engine of its own, maya-qwen4moe. It runs on NVIDIA cards from the V100 on,
+AMD Radeon (Linux) and on the CPU, on Linux and Windows, and every unsloth GGUF quant of it is in the picker. Nothing changes for
+the other models.
+
+### Qwen4-35B-A3B (new)
+- **In the picker with all 23 of unsloth's GGUF quants**, from UD-IQ1_S (21.3 GB) to BF16. The setup suggests the
+  largest one that fits this PC's GPUs with room for a 256K context. `./maya.sh --setup --model qwen4` (Windows:
+  `START-MAYA.bat --model qwen4`); a quant by name with `--model qwen4-ud-q4_k_xl`.
+- **The drafter, the n-gram table and the vision projector come from Maya's own repo**
+  ([peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF)).
+- **On NVIDIA and AMD GPUs this is a preview**: answers there can differ slightly from the CPU's.
+- **Runs where the memory is**: the experts that don't fit in VRAM stay in RAM and are read in place, and when RAM is
+  short too, they are read from the SSD. A PC without a supported GPU computes on the CPU.
+- **8-bit KV cache on the GPU** by default, so long contexts fit in less VRAM.
+- **The n-gram table stays on the SSD**: the engine reads only the rows each token needs and never loads the table
+  into RAM or VRAM.
+- **Drafting with the model's own MTP block and n-gram lookup**: `--drafting mtp`, `lookup` or `both`. Same answers
+  with drafting on and off.
+- **Pictures in chat** (the vision part computes on the CPU for now), **tool calls**, thinking on or off, and saved
+  conversations that resume where they stopped.
+
+### The Qwen4 engine's licence
+- The Qwen4 engine's folders (`src/qwen4moe`, `tests/qwen4moe`, `tools/qwen4`, `docs/qwen4moe`) carry the
+  **Project Maya Attribution License 1.0**. It is MIT plus one condition: anyone who ships this engine credits
+  Project Maya prominently (in their README's first section, their app's About or `--version`, and their release
+  notes), not only in a licence file. The rest of Maya stays under MIT, unchanged.
+- `maya-qwen4moe --version` prints the notice, `--licence` prints the licence in full.
+- Engine pull requests now carry a contributor checkbox (CONTRIBUTING.md).
+
 ## v1.1.94 - 2026-12-04
 
 Hy4-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, with drafting. Inkling 2 Mini on Intel
