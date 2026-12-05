@@ -94,6 +94,7 @@ struct q4_fwd {
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
     int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
+    int32_t *       dev_grp = nullptr;    // [4 * (T_cap * k0 + n_expert)]: a grouped FITQ product's tiles, columns' experts
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut

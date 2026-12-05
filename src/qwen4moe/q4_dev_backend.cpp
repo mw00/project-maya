@@ -284,6 +284,8 @@ class dev_backend final : public q4::backend {
         upload_pages(true);
         f_.dev_i32 = static_cast<int32_t *>(take(b_i32));
         f_.dev_f32 = static_cast<float *>(take(b_f32));
+        // a grouped FITQ product's tiles and its columns' experts (gpu/q4k_fitq.h): small, kept for every model
+        f_.dev_grp = static_cast<int32_t *>(take(sizeof(int32_t) * 4 * ((uint64_t) Tc_ * k0 + (uint64_t) hp.n_expert)));
         f_.logits  = static_cast<float *>(take(b_logit));
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));

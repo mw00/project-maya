@@ -64,6 +64,10 @@ struct q4_fitq_desc {
     int32_t               n_signs   = 0;        //   s % n_signs (1: one vector shared by every slice)
     const int32_t *       rows_map  = nullptr;  // device: view row block b of 128 is stored block rows_map[b] (null: in order)
     const int32_t *       in_perm   = nullptr;  // device: stored input i reads view input in_perm[i] (null: in order)
+    // a routed-expert tensor (n_slices > 1) on a device: each slice's code and unit, for the grouped product (its
+    // records' parts lie at the same offsets: they depend on the shape only)
+    const int32_t *       codes     = nullptr;  // device [n_slices]
+    const float *         units     = nullptr;  // device [n_slices]
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t
@@ -89,6 +93,7 @@ struct q4a_mm {
     const int32_t * cols = nullptr;     // gather/scatter: column t reads x row cols[t] and writes y row cols[t]
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
+    const int32_t * col_expert = nullptr;  // grouped FITQ product: the expert of each column position (with tiles)
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts

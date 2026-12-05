@@ -121,6 +121,24 @@ struct runner {
         f.ops->mm(f.L, a);
     }
 
+    // the grouped product of a layer's routed experts (a FITQ expert tensor: gpu/q4k_fitq.h): one launch over the
+    // tiles (expert, first column position, columns), column position c reading x row cols[c] into y row cols[c]
+    void mm_grouped(const q4_wdesc & w, const float * x, int64_t ldx, int64_t n_cols, float * y, int64_t ldy,
+                    const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert) {
+        q4a_mm a{};
+        a.w          = w;
+        a.x          = x;
+        a.ldx        = (int32_t) ldx;
+        a.y          = y;
+        a.ldy        = (int32_t) ldy;
+        a.T          = (int32_t) n_cols;
+        a.cols       = cols;
+        a.tiles      = tiles;
+        a.n_tiles    = n_tiles;
+        a.col_expert = col_expert;
+        f.ops->mm(f.L, a);
+    }
+
     void norm(const float * x, int64_t ldx, float * y, int64_t ldy, int64_t rows, int64_t n, const q4w_vec & w,
               int32_t groups, const float * rope = nullptr, int32_t rope_rows_per = 1) {
         q4a_norm a{};
@@ -539,7 +557,32 @@ struct runner {
         g.y      = B(B_XS);
         f.fb->fb(f.L, g);
         const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
-        for (int64_t e = 0; e < ne; ++e) {
+        // FITQ experts at a prompt's size: one grouped launch a projection (tiles of <= 64 columns a expert)
+        const bool grouped = merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
+                             L.gate_up_exps.experts != nullptr && L.down_exps.experts != nullptr &&
+                             f.dev_grp != nullptr && T * k0 > 64;
+        int32_t * g_tiles = nullptr, * g_cexp = nullptr;
+        int32_t   n_tiles = 0;
+        if (grouped) {
+            std::vector<int32_t> tiles, cexp((size_t) (T * k0));
+            for (int64_t e = 0; e < ne; ++e) {
+                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1]; b += 64) {
+                    tiles.push_back((int32_t) e);
+                    tiles.push_back((int32_t) b);
+                    tiles.push_back((int32_t) std::min<int64_t>(64, first[(size_t) e + 1] - b));
+                }
+                for (int64_t s = first[(size_t) e]; s < first[(size_t) e + 1]; ++s) {
+                    cexp[(size_t) s] = (int32_t) e;
+                }
+            }
+            n_tiles = (int32_t) (tiles.size() / 3);
+            g_tiles = f.dev_grp;
+            g_cexp  = f.dev_grp + 3 * (T * k0 + ne);
+            f.ops->copy(f.L, g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
+            f.ops->copy(f.L, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
+            mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles, g_cexp);
+        }
+        for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n == 0) {
                 continue;
@@ -553,7 +596,10 @@ struct runner {
             }
         }
         elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
-        for (int64_t e = 0; e < ne; ++e) {
+        if (grouped) {
+            mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp);
+        }
+        for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n > 0) {
                 mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,

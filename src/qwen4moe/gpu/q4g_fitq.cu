@@ -45,6 +45,72 @@ template <int NT, bool PACKED> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_gem
     q4k_fitq_gemm_out<NT>(q4_item(), lds, g, PACKED);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_ggemm_entry(const q4a_fitq_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_ggemm<NT>(q4_item(), lds, g);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_gout_entry(const q4a_fitq_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_gout<NT>(q4_item(), lds, g);
+}
+
+// the grouped product of a layer's routed experts (a.tiles; a.T column positions, a.col_expert their experts)
+static void q4g_fitq_grouped(q4g_stream_t s, const q4a_mm & a, float * xh, float * part) {
+    const q4_fitq_desc &  d  = *a.w.fq;
+    const q4_fitq_slice & sl = d.slices[0];
+    if (a.w.experts == nullptr || d.codes == nullptr || d.units == nullptr || a.col_expert == nullptr ||
+        a.cols == nullptr || a.n_tiles <= 0 || part == nullptr || a.w.n_out % 128 != 0) {
+        throw q4::error("q4g_fitq_mm: a grouped FITQ product needs the expert table, the codes and units, the columns' "
+                        "experts, the tiles and its scratch");
+    }
+    const int seg = sl.rot_in > 256 ? sl.rot_in : 256;
+    const int nsg = (sl.K + seg - 1) / seg;
+    q4a_fitq_in h;
+    h.x        = a.x;
+    h.ldx      = a.ldx;
+    h.cols     = a.cols;
+    h.perm     = d.in_perm;
+    h.signs    = sl.rot_in > 1 ? d.in_signs : nullptr;
+    h.col_sign = sl.rot_in > 1 && d.n_signs > 1 ? a.col_expert : nullptr;
+    h.xh       = xh;
+    h.K        = sl.K;
+    h.rot      = sl.rot_in;
+    h.T        = a.T;
+    auto * ki  = &q4k_fitq_in_entry<q4k_fitq_in_nt>;
+    Q4_LAUNCH(ki, dim3((unsigned) nsg, (unsigned) a.T, 1u), dim3((unsigned) q4k_fitq_in_nt), (size_t) seg * sizeof(float),
+              s, h);
+    Q4G_CHECK(Q4G(GetLastError)());
+    float * raw = part;
+    float * cs  = part + (uint64_t) a.T * (uint64_t) a.w.n_out;
+    auto *  kc  = &q4k_fitq_colstat_entry<q4k_fitq_in_nt>;
+    Q4_LAUNCH(kc, dim3((unsigned) a.T, 1u, 1u), dim3((unsigned) q4k_fitq_in_nt), (size_t) 2 * q4k_fitq_in_nt * sizeof(float),
+              s, (const float *) xh, (int) sl.K, (int) a.T, cs);
+    Q4G_CHECK(Q4G(GetLastError)());
+    q4a_fitq_group g;
+    g.mm            = a;
+    g.experts       = a.w.experts;
+    g.codes         = d.codes;
+    g.units         = d.units;
+    g.off_s_row     = sl.off_s_row;
+    g.off_out_signs = sl.off_out_signs;
+    g.off_payload   = sl.off_payload;
+    g.K             = sl.K;
+    g.rot_out       = sl.rot_out;
+    g.n_cols        = a.T;
+    g.xh            = xh;
+    g.cstat         = cs;
+    g.raw           = raw;
+    auto * kg = &q4k_fitq_ggemm_entry<q4k_fitq_mm_nt>;
+    Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 64), (unsigned) a.n_tiles, 1u), dim3((unsigned) q4k_fitq_mm_nt),
+              q4k_fitq_gemm_lds_bytes(), s, g);
+    Q4G_CHECK(Q4G(GetLastError)());
+    auto * ko = &q4k_fitq_gout_entry<q4k_fitq_out_nt>;
+    Q4_LAUNCH(ko, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4k_fitq_tmax - 1) / q4k_fitq_tmax), 1u),
+              dim3((unsigned) q4k_fitq_out_nt), (size_t) q4k_fitq_tmax * 128 * sizeof(float), s, g);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 using q4k_fitq_gemm_fn = void (*)(const q4a_fitq_gemm);
 static q4k_fitq_gemm_fn q4k_fitq_gemm_kernel(int code) {
     switch (code) {
@@ -103,6 +169,10 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
         return;
     }
     const q4_fitq_desc & d = *a.w.fq;
+    if (a.tiles != nullptr) {
+        q4g_fitq_grouped(s, a, xh, part);
+        return;
+    }
     if (a.w.fq_slice < 0 || a.w.fq_slice >= d.n_slices) {
         throw q4::error("q4g_fitq_mm: slice " + std::to_string(a.w.fq_slice) + " of " + std::to_string(d.n_slices));
     }
@@ -233,4 +303,6 @@ void q4g_fitq_check() {
     }
     q4g_check_kernel(&q4k_fitq_gemm_out_entry<q4k_fitq_out_nt, true>, q4k_fitq_out_nt, "q4k_fitq_gemm_out<128>");
     q4g_check_kernel(&q4k_fitq_gemm_out_entry<q4k_fitq_out_nt, false>, q4k_fitq_out_nt, "q4k_fitq_gemm_out<128>");
+    q4g_check_kernel(&q4k_fitq_ggemm_entry<q4k_fitq_mm_nt>, q4k_fitq_mm_nt, "q4k_fitq_ggemm<256>");
+    q4g_check_kernel(&q4k_fitq_gout_entry<q4k_fitq_out_nt>, q4k_fitq_out_nt, "q4k_fitq_gout<128>");
 }

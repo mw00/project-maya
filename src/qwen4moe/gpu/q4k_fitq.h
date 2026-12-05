@@ -37,6 +37,7 @@ struct q4a_fitq_in {
     const int32_t *  cols  = nullptr;  // column t reads x row cols[t] (else t)
     const int32_t *  perm  = nullptr;  // stored input i reads x[in_perm[i]] (else i)
     const uint32_t * signs = nullptr;  // [K / 32] (rot_in > 1)
+    const int32_t *  col_sign = nullptr;  // grouped: column t takes sign vector col_sign[t] (signs + that * words)
     float *          xh    = nullptr;  // [T][K]
     int32_t          K     = 0;
     int32_t          rot   = 1;
@@ -137,7 +138,10 @@ Q4_DEV void q4k_fitq_in(const q4_item & it, unsigned char * lds, const q4a_fitq_
         float     v = 0.0f;
         if (k < a.K) {
             v = xr[a.perm != nullptr ? a.perm[k] : k];
-            if (a.signs != nullptr && ((a.signs[k >> 5] >> (k & 31)) & 1u)) {
+            const uint32_t * sg = a.signs == nullptr ? nullptr
+                                : a.col_sign == nullptr ? a.signs
+                                                        : a.signs + (int64_t) a.col_sign[t] * ((a.K + 31) / 32);
+            if (sg != nullptr && ((sg[k >> 5] >> (k & 31)) & 1u)) {
                 v = -v;
             }
         }
@@ -544,4 +548,225 @@ Q4_DEV void q4k_fitq_gemm_out(const q4_item & it, unsigned char * lds, const q4a
         ar.mm.col_scale = ar.mm.col_scale + t0;
     }
     q4k_fitq_finish(it, ar, ys, ob, packed);
+}
+
+// ================================================================================================================
+// The grouped product of a layer's routed experts (T > 8 columns in all; q4a_mm::tiles): one launch for every expert.
+// Column position c (0 .. n_cols - 1) is column c of the launch: x row cols[c], output row cols[c], its expert
+// col_expert[c]. Each expert's record is at experts[e]; its code and unit are the device arrays of the descriptor; the
+// parts lie at the same offsets in every record (slice 0's).
+//
+//   q4k_fitq_in (above) with col_sign:  each column rotated with its expert's input signs (signs + e * words)
+//   q4k_fitq_ggemm<NT = 256>            grid (view rows / 64, n_tiles): tile (expert, first column, columns <= 64)
+//   q4k_fitq_gout<NT = 128>             grid (view rows / 128, ceil(n_cols / 8)): the finish with each column's expert
+
+struct q4a_fitq_group {
+    q4a_mm                  mm;         // the launch: w (3-D, experts), y, ldy, cols, tiles, n_tiles, col_expert, epilogue
+    const uint8_t * const * experts = nullptr;
+    const int32_t *         codes   = nullptr;
+    const float *           units   = nullptr;
+    uint32_t                off_s_row = 0, off_out_signs = 0, off_payload = 0;
+    int32_t                 K = 0, rot_out = 1, n_cols = 0;
+    const float *           xh    = nullptr;  // [n_cols][K]
+    const float *           cstat = nullptr;  // [2][n_cols]
+    float *                 raw   = nullptr;  // [n_cols][view rows]
+};
+
+// one row of one FITQ tile staged as 16 F16 q values (code chosen at run time)
+template <int CODE>
+Q4_DEV void q4k_fitq_stage_row(const uint32_t * w, int trow, uint16_t * dst) {
+    Q4_UNROLL
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t r = q4k_fitq_step<CODE>(w, 4 * trow + k);
+        Q4_UNROLL
+        for (int b = 0; b < 4; ++b) {
+            dst[4 * k + b] = q4_f32_to_f16((float) ((r >> (8 * b)) & 255u));
+        }
+    }
+}
+
+Q4_DEV int q4k_fitq_words(int code) {
+    return code == 0 ? 16 : code == 1 ? 20 : code == 2 ? 24 : code == 3 ? 28 : code == 4 ? 32 : code == 5 ? 40 : 48;
+}
+
+Q4_DEV float q4k_fitq_centre(int code) {
+    return code < 0 ? 128.0f : (code <= 2 ? 32347.0f : code == 3 ? 5376.0f : code == 4 ? 7296.0f : code == 5 ? 29312.0f
+                                                                                                   : 28800.0f) / 256.0f;
+}
+
+template <int NT>
+Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fitq_group & g) {
+    const int       K   = g.K;
+    const int       kt  = K / 16;
+    const int       tid = it.tid();
+    const int       v0  = it.bx() * 64;
+    const int       e   = g.mm.tiles[3 * it.by()];
+    const int       c0  = g.mm.tiles[3 * it.by() + 1];
+    const int       nc  = g.mm.tiles[3 * it.by() + 2];
+    const int       code = g.codes[e];
+    const uint8_t * span = g.experts[e];
+    unsigned char * p    = lds;
+    auto take = [&](size_t bytes) {
+        uintptr_t a = ((uintptr_t) p + 31u) & ~(uintptr_t) 31u;
+        p           = reinterpret_cast<unsigned char *>(a) + ((bytes + 31u) & ~(size_t) 31u);
+        return reinterpret_cast<unsigned char *>(a);
+    };
+    uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
+    uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
+    float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));
+    const int  tile = tid / 16, trow = tid % 16, tr = tile / 4, tc = tile % 4;
+    const int  W    = q4k_fitq_words(code);
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm  = nvcuda::wmma;
+    const int wrp = q4_warp_id(it);
+    const int rt  = (wrp & 3) * 16;
+    const int ct  = (wrp >> 2) * 32;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
+    wm::fill_fragment(acc[0], 0.0f);
+    wm::fill_fragment(acc[1], 0.0f);
+#else
+    float accs[16];
+    for (int j = 0; j < 16; ++j) {
+        accs[j] = 0.0f;
+    }
+#endif
+    for (int k0 = 0; k0 < K; k0 += q4k_fitq_gemm_rk) {
+        const int nk = K - k0 < q4k_fitq_gemm_rk ? K - k0 : q4k_fitq_gemm_rk;
+        {
+            uint16_t * dst = ws + (size_t) (tr * 16 + trow) * q4k_fitq_gemm_stride + tc * 16;
+            const int  kb  = k0 / 16 + tc;
+            if (tc * 16 < nk && span != nullptr) {
+                const int srow = v0 + tr * 16 + trow;
+                if (code < 0) {
+                    const uint8_t * u = span + g.off_payload + (uint64_t) srow * (uint64_t) K + (uint64_t) kb * 16;
+                    for (int c = 0; c < 16; ++c) {
+                        dst[c] = q4_f32_to_f16((float) u[c]);
+                    }
+                } else {
+                    const uint32_t * w = reinterpret_cast<const uint32_t *>(span + g.off_payload) +
+                                         ((uint64_t) (srow >> 4) * (uint64_t) kt + (uint64_t) kb) * (uint64_t) W;
+                    switch (code) {
+                        case 0: q4k_fitq_stage_row<0>(w, trow, dst); break;
+                        case 1: q4k_fitq_stage_row<1>(w, trow, dst); break;
+                        case 2: q4k_fitq_stage_row<2>(w, trow, dst); break;
+                        case 3: q4k_fitq_stage_row<3>(w, trow, dst); break;
+                        case 4: q4k_fitq_stage_row<4>(w, trow, dst); break;
+                        case 5: q4k_fitq_stage_row<5>(w, trow, dst); break;
+                        default: q4k_fitq_stage_row<6>(w, trow, dst); break;
+                    }
+                }
+            } else {
+                for (int c = 0; c < 16; ++c) {
+                    dst[c] = 0;
+                }
+            }
+        }
+        {
+            const int   c   = tid / 4;
+            const int   pc  = c0 + c;
+            uint16_t *  dst = xs + (size_t) c * q4k_fitq_gemm_stride;
+            const float sc  = c < nc ? g.cstat[g.n_cols + pc] : 0.0f;
+            for (int k = tid % 4; k < q4k_fitq_gemm_rk; k += 4) {
+                dst[k] = q4_f32_to_f16(c < nc && k < nk ? g.xh[(int64_t) pc * K + k0 + k] * sc : 0.0f);
+            }
+        }
+        q4_sync(it);
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        for (int k = 0; k < q4k_fitq_gemm_rk; k += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> af;
+            wm::load_matrix_sync(af, reinterpret_cast<const __half *>(ws + (size_t) rt * q4k_fitq_gemm_stride + k),
+                                 q4k_fitq_gemm_stride);
+            Q4_UNROLL
+            for (int j = 0; j < 2; ++j) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
+                wm::load_matrix_sync(bf,
+                                     reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * q4k_fitq_gemm_stride + k),
+                                     q4k_fitq_gemm_stride);
+                wm::mma_sync(acc[j], af, bf, acc[j]);
+            }
+        }
+#else
+        {
+            const int r = tid / 4, cq = (tid % 4) * 16;
+            for (int j = 0; j < 16; ++j) {
+                float s = accs[j];
+                for (int k = 0; k < q4k_fitq_gemm_rk; ++k) {
+                    s = fmaf(q4_f16_to_f32(ws[(size_t) r * q4k_fitq_gemm_stride + k]),
+                             q4_f16_to_f32(xs[(size_t) (cq + j) * q4k_fitq_gemm_stride + k]), s);
+                }
+                accs[j] = s;
+            }
+        }
+#endif
+        q4_sync(it);
+    }
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    Q4_UNROLL
+    for (int j = 0; j < 2; ++j) {
+        wm::store_matrix_sync(cb + (size_t) rt * 64 + ct + 16 * j, acc[j], 64, wm::mem_row_major);
+    }
+#else
+    {
+        const int r = tid / 4, cq = (tid % 4) * 16;
+        for (int j = 0; j < 16; ++j) {
+            cb[r * 64 + cq + j] = accs[j];
+        }
+    }
+#endif
+    q4_sync(it);
+    const float cf = q4k_fitq_centre(code);
+    for (int i = tid; i < 64 * 64; i += NT) {
+        const int r = i / 64, c = i % 64;
+        if (c < nc) {
+            const int pc = c0 + c;
+            g.raw[(int64_t) pc * g.mm.w.n_out + v0 + r] = cb[i] / g.cstat[g.n_cols + pc] - cf * g.cstat[pc];
+        }
+    }
+}
+
+// the finish of 8 column positions with each column's own expert: unit * s_row, the output Hadamard, the signs, store
+template <int NT>
+Q4_DEV void q4k_fitq_gout(const q4_item & it, unsigned char * lds, const q4a_fitq_group & g) {
+    float *   ys  = reinterpret_cast<float *>(lds);  // [8][128]
+    const int tid = it.tid();
+    const int ob  = it.bx();
+    const int t0  = it.by() * q4k_fitq_tmax;
+    const int tn  = g.n_cols - t0 < q4k_fitq_tmax ? g.n_cols - t0 : q4k_fitq_tmax;
+    const int sr  = ob * 128 + tid;
+    if (tid < 128) {
+        for (int t = 0; t < tn; ++t) {
+            const int        e   = g.mm.col_expert[t0 + t];
+            const uint8_t *  sp  = g.experts[e];
+            const uint16_t * srw = reinterpret_cast<const uint16_t *>(sp + g.off_s_row);
+            const float      sc  = g.codes[e] >= 0 ? g.units[e] * q4_f16_to_f32(srw[sr]) : q4_f16_to_f32(srw[sr]);
+            ys[t * 128 + tid]    = g.raw[(int64_t) (t0 + t) * g.mm.w.n_out + sr] * sc;
+        }
+    }
+    q4_sync(it);
+    if (g.rot_out > 1) {
+        for (int h = 1; h < g.rot_out; h <<= 1) {
+            if (tid < 128 && (tid & h) == 0) {
+                for (int t = 0; t < tn; ++t) {
+                    const float u = ys[t * 128 + tid], v = ys[t * 128 + tid + h];
+                    ys[t * 128 + tid]     = u + v;
+                    ys[t * 128 + tid + h] = u - v;
+                }
+            }
+            q4_sync(it);
+        }
+    }
+    if (tid < 128) {
+        const float inv = g.rot_out > 1 ? 1.0f / sqrtf((float) g.rot_out) : 1.0f;
+        q4a_mm      a   = g.mm;
+        a.T             = tn;
+        a.cols          = g.mm.cols + t0;
+        for (int t = 0; t < tn; ++t) {
+            const int        e   = g.mm.col_expert[t0 + t];
+            const uint32_t * osg = g.rot_out > 1 ? reinterpret_cast<const uint32_t *>(g.experts[e] + g.off_out_signs)
+                                                 : nullptr;
+            const bool       neg = osg != nullptr && ((osg[sr >> 5] >> (sr & 31)) & 1u);
+            const float      v   = ys[t * 128 + tid] * inv;
+            q4k_mm_store<q4::T_F32>(a, sr, t, neg ? -v : v);
+        }
+    }
 }

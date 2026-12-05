@@ -829,6 +829,16 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             if (v.in_perm != nullptr) {
                 v.in_perm = reinterpret_cast<const int32_t *>(up(v.in_perm, 4 * (uint64_t) e.fq->in_perm.size()));
             }
+            if (v.n_slices > 1) {  // a routed-expert tensor: each slice's code and unit for the grouped product
+                std::vector<int32_t> codes;
+                std::vector<float>   units;
+                for (int32_t i = 0; i < v.n_slices; ++i) {
+                    codes.push_back(v.slices[i].code);
+                    units.push_back(v.slices[i].unit);
+                }
+                v.codes = reinterpret_cast<const int32_t *>(up(codes.data(), 4 * codes.size()));
+                v.units = reinterpret_cast<const float *>(up(units.data(), 4 * units.size()));
+            }
             p.fq_descs.push_back(v);
             e.fq_dev.resize((size_t) p.n_dev, nullptr);
             e.fq_dev[(size_t) d] = &p.fq_descs.back();
