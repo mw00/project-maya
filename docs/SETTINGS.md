@@ -1566,6 +1566,46 @@ split's groups hand theirs, instead of copies through pinned memory and events. 
 | --- | --- | --- |
 | `MAYA_DS4_DECODE_TRIM` | 0 | bits: `1` s2's int8 input from the swiglu, `2` wq_b's from q's norm, `4` the snapshot and latent copies one kernel each, `8` the drafter's hand-offs by host-mapped rows (the same bits, checked at load) |
 
+## DeepSeek: a decode pass's small inputs off the copy engine (`MAYA_DS4_SMCOPY_IN`)
+
+Between two decode passes the expert cache's recent-slot fills are queued on each GPU's copy engine as soon as the GPU
+goes idle (DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2`: 6.67 MB each, about 27 a pass a GPU). The next pass's small
+host-to-device inputs, from 4 bytes to a few hundred KB, are queued on the same engine and wait behind all of them: on
+two RTX 4090 D the DSpark drafter's seed taps, block hand-off and embedding rows each waited 3-5 ms a pass, and the
+gap between two passes was 10.6 ms.
+
+`MAYA_DS4_SMCOPY_IN=1` (or `DS4_SMCOPY_IN=1`) moves ten of these inputs to a small copy kernel (at most 16 blocks of 256
+threads) that reads the pinned host memory in place, on the same stream and in the same order: the same bytes to the
+same place, so the tokens are those of the setting off. The ten: the window's embedding rows and its Engram rows and
+scales; the drafter's embedding rows, block hand-off, head rows and markov inputs; its seed taps; a sampled verify's
+draft ids; the penalty rows; the logprobs' ids. At load each input's host memory is checked on every GPU (pinned, and
+reached at its own address); an input that is not stays on the copy engine, and the start-up line
+`ds4 smcopy: N boundary inputs on SM copies (...)` names it under "not taken". The copies back to the host, a sampled
+verify's draft lists (pageable memory) and the cache's own swaps and fills stay on the copy engines. CUDA builds only
+so far: a HIP build refuses the setting.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_SMCOPY_IN` | off (0) | `1`: a decode pass's small host-to-device inputs by an SM copy instead of the copy engine (the same bytes in the same stream order; CUDA builds) |
+| `MAYA_DS4_SMCOPY_BLOCKS` | 16 | the SM copy's blocks of 256 threads at most (1-128) |
+
+On 2x RTX 4090 D 48 GB (PCIe 4.0 x16 each) running DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2 --parallel 2` with
+DSpark, 1M context and `MAYA_DS4_TPS=1` (#1460), one start without it and one with it, beside two control starts:
+- **Chat at 150K tokens** (three turns): about 2.3 ms less a pass at the same rows a pass (~6%); decode 66.0 -> 72.6
+  tok/s greedy, 54.5 -> 58.0 sampled.
+- **A 500-token continuation at 150K** (read in 16-token windows): first token 4.22 -> 3.91 s (-7.4%).
+- **Free runs** (2,048 greedy tokens after 128K and 160K prompts): ms a pass -9.6%; total decode time -2.4%, inside
+  the spread of the two control starts (the tokens, and so the drafts kept, differ from start to start).
+- **Prompt reads** (1K to 150K tokens): unchanged.
+- **In a trace:** the gap between passes 10.6 -> 3.7 ms, the inputs' wait behind the fills 7.2 ms -> 0. Part of the
+  fills then runs under the next pass's expert kernels (37% of their bytes), which costs 3.2-4.4 ms a pass there; the
+  numbers above include it.
+
+`ds4_smcopy_test` (built by name) checks the kernel bit for bit against `cudaMemcpyAsync` / `cudaMemcpy2DAsync`: 5,288
+1-D cases (1 B to 256 KB, source and destination offsets 0-15, 1-128 blocks) and 25 2-D cases (the Engram rows'
+shapes, odd pitches), the bytes around each destination untouched. `--bench` times a small input on its own stream
+while a train of 6.67 MB copies runs on another: the runtime's copy waits for the train, the SM copy does not.
+
 ## DeepSeek: the attention's dense matrices re-quantized at load (opt-in, changes the answers)
 
 A GGUF pack keeps its dense weights in Q8_0. Every decoded token reads all of them, and they take VRAM the experts
