@@ -1485,6 +1485,34 @@ console.log(JSON.stringify(out));""")
                                                                                      ["qwen", "qwen"]))
         self.assertEqual((got["ours"]["name"], got["ours"]["short"]), ("Qwen4-35B-A3B", "Qwen4-35B-A3B"))
 
+    def test_qwen_engine_sheet_offers_the_server_s_adapters_and_loops_and_its_overview_names_them(self):
+        # Qwen-3.8: an Adapter row (Off and the server's adapters) and a Loops row (the server's counts), each where it
+        # offers a choice, the config's own value kept as one; its Overview names both; Qwen4's names neither
+        got = self.node("""
+const md = await import(web + "/models.js");
+const ids = (os) => os.map((o) => o.id), q = (family, adapter, loops) => ({family, settings: {adapter, loops}});
+console.log(JSON.stringify({
+  ad: md.qwenAdapterOptions(["qwen-pi"], "").map((o) => o.id + ":" + o.label),
+  own: ids(md.qwenAdapterOptions(["qwen-pi"], "mine")), none: ids(md.qwenAdapterOptions([], "")),
+  loops: md.qwenLoopOptions([1, 2, 3], 1).map((o) => o.id + ":" + o.label), own4: ids(md.qwenLoopOptions([1], 4)),
+  one: ids(md.qwenLoopOptions([1], 1)), facts: md.qwenFacts(q("qwen", "qwen-pi", 2)),
+  off: md.qwenFacts(q("qwen", "", 1)), q4: md.qwenFacts(q("qwen4", "", 1))}));""")
+        self.assertEqual((got["ad"], got["own"], got["none"]),
+                         ([":Off", "qwen-pi:qwen-pi"], ["", "qwen-pi", "mine"], [""]))
+        self.assertEqual((got["loops"], got["own4"], got["one"]), (["1:1", "2:2", "3:3"], [1, 4], [1]))
+        self.assertEqual(got["facts"], [["LoRA adapter", "qwen-pi"], ["Loops", "2"]])
+        self.assertEqual(got["off"], [["LoRA adapter", "off"], ["Loops", "1"]])
+        self.assertEqual(got["q4"], [])
+        js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        body = js[js.index("function qwenFields"):js.index("\n}\n", js.index("function qwenFields"))]
+        for part in ('flag="--lora"', 'flag="--loop-passes"', "setDraft({adapter: v})", "setDraft({loops: v})",
+                     "adapters.length > 1", "loops.length > 1"):
+            self.assertIn(part, body)
+        overview = js[js.index("function Overview"):js.index("\n}\n", js.index("function Overview"))]
+        self.assertIn("...qwenFacts(m)", overview)
+        from serve import models as M
+        self.assertTrue({"adapter", "loops"} <= set(M.QWEN_KEYS))
+
 
 if __name__ == "__main__":
     unittest.main()
