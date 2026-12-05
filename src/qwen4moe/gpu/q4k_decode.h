@@ -20,7 +20,8 @@
 // device's business, so the tests treat any NaN as equal to any NaN (as tests/qwen4moe/test_quant.cpp does).
 //
 // Blocks are read byte by byte (little-endian fields assembled from bytes): a block may sit at any address (MXFP4
-// blocks are 17 bytes, Q5_0's 32-bit field is at offset 2). Wide aligned loads are a GEMV concern for later.
+// blocks are 17 bytes, Q5_0's 32-bit field is at offset 2). The element types (F32, F16, BF16) read a run with whole
+// aligned words when its address allows (q4d_words): the same bytes, so the same values, in a quarter or fewer loads.
 //
 // Lattice and value tables (IQ grids, IQ4 / FP4 values, sign codes) come from third_party/ggml/ggml-common.h, the
 // format's definition (MIT, the ggml authors), as device constants: GGML_COMMON_IMPL_CUDA / _HIP / _SYCL, and the
@@ -63,6 +64,37 @@ Q4_DEV uint32_t q4d_le16(const uint8_t * p) {
 
 Q4_DEV uint32_t q4d_le32(const uint8_t * p) {
     return q4d_le16(p) | (q4d_le16(p + 2) << 16);
+}
+
+// NW whole words from p when p is aligned (16 bytes: four words a load; 4 bytes: one): the bytes q4d_le32 assembles
+// (the devices are little-endian), read in fewer and wider loads. False (nothing read) for an unaligned p: the caller
+// reads bytes. The element types' runs use it; a value is the same either way.
+struct alignas(16) q4d_w4 {
+    uint32_t w[4];
+};
+
+template <int NW> Q4_DEV bool q4d_words(const uint8_t * p, uint32_t (&w)[NW]) {
+    if (NW % 4 == 0 && ((uintptr_t) p & 15u) == 0) {
+        const q4d_w4 * q = reinterpret_cast<const q4d_w4 *>(p);
+        Q4_UNROLL
+        for (int i = 0; i < NW / 4; ++i) {
+            const q4d_w4 x = q[i];
+            w[4 * i]       = x.w[0];
+            w[4 * i + 1]   = x.w[1];
+            w[4 * i + 2]   = x.w[2];
+            w[4 * i + 3]   = x.w[3];
+        }
+        return true;
+    }
+    if (((uintptr_t) p & 3u) == 0) {
+        const uint32_t * q = reinterpret_cast<const uint32_t *>(p);
+        Q4_UNROLL
+        for (int i = 0; i < NW; ++i) {
+            w[i] = q[i];
+        }
+        return true;
+    }
+    return false;
 }
 
 // FP16 bits to FP32, exact; the same bits as q4::fp16_to_fp32: a NaN keeps its payload and is made quiet, a
@@ -156,6 +188,14 @@ template <> struct q4d<q4::T_F32> {
     static constexpr int QK = 1, BYTES = 4, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 4 * i0;
+        uint32_t        w[N];
+        if (q4d_words<N>(p, w)) {
+            Q4_UNROLL
+            for (int j = 0; j < N; ++j) {
+                v[j] = q4_as_f32(w[j]);
+            }
+            return;
+        }
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4_as_f32(q4d_le32(p + 4 * j));
@@ -167,6 +207,16 @@ template <> struct q4d<q4::T_F16> {
     static constexpr int QK = 1, BYTES = 2, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 2 * i0;
+        constexpr int   NW = N / 2 > 0 ? N / 2 : 1;
+        uint32_t        w[NW];
+        if (N % 2 == 0 && q4d_words<NW>(p, w)) {
+            Q4_UNROLL
+            for (int j = 0; j < N / 2; ++j) {
+                v[2 * j]     = q4d_f16(w[j] & 0xffffu);
+                v[2 * j + 1] = q4d_f16(w[j] >> 16);
+            }
+            return;
+        }
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4d_f16(q4d_le16(p + 2 * j));
@@ -178,6 +228,16 @@ template <> struct q4d<q4::T_BF16> {
     static constexpr int QK = 1, BYTES = 2, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 2 * i0;
+        constexpr int   NW = N / 2 > 0 ? N / 2 : 1;
+        uint32_t        w[NW];
+        if (N % 2 == 0 && q4d_words<NW>(p, w)) {
+            Q4_UNROLL
+            for (int j = 0; j < N / 2; ++j) {
+                v[2 * j]     = q4_as_f32(w[j] << 16);
+                v[2 * j + 1] = q4_as_f32(w[j] & 0xffff0000u);
+            }
+            return;
+        }
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4_as_f32(q4d_le16(p + 2 * j) << 16);
