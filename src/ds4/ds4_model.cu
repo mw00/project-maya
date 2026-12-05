@@ -16445,14 +16445,20 @@ struct Model::Impl {
                 if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
-                    int n = 0;
-                    for (int pass = 0; pass < 2; ++pass)
+                    int n = 0, n_early = 0;
+                    for (int pass = 0; pass < 2; ++pass) {
                         for (size_t q = 0; q < ents.size(); ++q) {
                             const int e = ents[q].e;
                             const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
                             if (early == (pass == 0)) ord[n++] = (int) q;
                         }
-                    po = ord;
+                        if (pass == 0) n_early = n;   // (the early pass done: n is its count)
+                    }
+                    // (a batch all early or all late orders nothing - its ord is the identity - and an
+                    //  order passed at all, even the identity, holds the lane's longest-jobs-first sort
+                    //  off the batch, so a fully RAM-resident host, every entry early every layer, never
+                    //  ran that sort: pass the order only where it says something, a mix)
+                    if (n_early > 0 && n_early < (int) ents.size()) po = ord;
                 }
                 if (!ents.empty()) {
                     const double tc = now_ms();
