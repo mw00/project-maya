@@ -25,6 +25,7 @@
 #include "q4_model.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -153,9 +154,45 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
+        // tensor parallel by heads (q4w_heads_split): every device its heads' GDN state and K/V in the local layouts
+        // of a model with 1/tp of the heads (the trunk's layers; htp_sl_, htp_kl_), at the first device's page numbers;
+        // the first device's own pages then hold the trunk's indexer pools and the MTP layer's K/V only
+        // MAYA_Q4_TP_SPLIT (measuring): "rows" every large matrix by rows and no heads, "both" the heads and every
+        // matrix's rows; unset: the heads where they split, and the output head's rows (q4w_options::tp_rows)
+        const char *      tpm = std::getenv("MAYA_Q4_TP_SPLIT");
+        const std::string tps = tpm != nullptr ? tpm : "";
+        std::string       no_heads;
+        const bool heads = tps != "rows" && opt.tp > 1 && (int) opt.devices.size() >= opt.tp;
+        htp_n_           = heads && q4w_heads_ok(m, opt.tp, &no_heads) ? opt.tp : 1;
+        tp_rows_ = htp_n_ > 1 && tps != "both" ? 1 : 2;
+        if (opt.tp > 1 && htp_n_ == 1 && tps != "rows") {
+            tp_note_ = ", by rows only (" + no_heads + ")";
+        }
+        q4::hparams hp_main = hp;
+        if (htp_n_ > 1) {
+            q4::hparams hl = hp;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                hl.n_head[il] /= (uint32_t) htp_n_;
+                hl.n_head_kv[il] /= (uint32_t) htp_n_;
+                hp_main.n_head_kv[il] = hp.is_recr[il] ? hp.n_head_kv[il] : 0;
+            }
+            hl.ssm_n_group /= (uint32_t) htp_n_;
+            hl.ssm_dt_rank /= (uint32_t) htp_n_;
+            htp_sl_ = q4_plan_state(hl, 0, (int32_t) hp.n_layer, false, false, kv_type_);
+            htp_kl_ = q4_plan_kv(hl, 0, (int32_t) hp.n_layer, false, kv_type_);
+            htp_buf_ = 0;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const uint64_t nq = (uint64_t) hl.n_head[il] * hp.head_dim;
+                const uint64_t nk = (uint64_t) hl.n_head_kv[il] * hp.head_dim;
+                htp_buf_ = std::max<uint64_t>(htp_buf_, 4 * nq + 2 * nk);  // qf, q, att; k, v
+            }
+            const uint64_t cdl = hl.gdn_conv_dim(), vdl = (uint64_t) hl.ssm_dt_rank * hl.ssm_d_state;
+            htp_gbuf_ = 2 * (cdl + vdl) + cdl + 4 * (uint64_t) hl.ssm_dt_rank + 2 * vdl;  // qkvz, ba, gx, beta, g, o, y
+        }
+
         // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave
         sl_       = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
-        kl_       = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        kl_       = q4_plan_kv(hp_main, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
 
         // the layers of a state record (docs/qwen4moe/STATE.md section 2): the trunk's attention layers and its
         // linear layers in layer order, and the MTP block's one layer. A record is one device's whole state, so the
@@ -227,7 +264,8 @@ class dev_backend final : public q4::backend {
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
         const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_);
         rec_h_.assign(lay.bytes + 16, 0);
-        const uint64_t kv_bytes = b_pages;
+        const uint64_t b_pages_loc = htp_n_ > 1 ? htp_kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+        const uint64_t kv_bytes    = b_pages + b_pages_loc;  // (the first device's own pages and its heads' pages)
 
         // weights on device 0 (the token embedding stays on the host: its rows come in the record); the routed
         // experts that do not fit VRAM in RAM or on the drive (q4_dev_tiers.h), the KV pages in RAM from 64K up
@@ -237,6 +275,15 @@ class dev_backend final : public q4::backend {
         wo.backend = di.backend;
         q4_mem_knobs knobs = q4_mem_knobs_env();
         knobs.kv_stream    = opt.kv_streaming;
+        // tensor parallel by heads: one device's local state and step buffers (its pages: kv_bytes on the first device,
+        // b_pages_loc or its window on the others)
+        uint64_t htp_bytes = 0;
+        if (htp_n_ > 1) {
+            knobs.kv_ram = 0;  // (the heads' K/V in VRAM, or streamed; never all of it in RAM)
+            htp_bytes = htp_sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) Tc_ * (htp_buf_ + htp_gbuf_ + hp.n_embd) +
+                        4 * (uint64_t) Tc_ * (uint64_t) (hp.kpool > 0 ? opt.n_ctx / hp.kpool + 1 : 1) +
+                        4 * (uint64_t) n_s_ * (uint64_t) max_pg_ + lay.bytes + (16u << 20);
+        }
         // KV streaming's window: every sequence's newest pages (and one being filled) in VRAM
         const int64_t kv_res = opt.kv_resident > 0 ? opt.kv_resident : 16384;
         kv_win_              = (int32_t) std::min<int64_t>(max_pg_, (kv_res + kl_.page_cells - 1) / kl_.page_cells);
@@ -248,7 +295,9 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: tensor parallel over " + std::to_string(opt.tp) + " GPUs needs --gpus with at least "
                         "that many");
         }
-        wo.tp = opt.tp;
+        wo.tp       = opt.tp;
+        wo.tp_heads = htp_n_ > 1;
+        wo.tp_rows  = tp_rows_;
         const uint64_t ep_rows = (uint64_t) Tc_ * (uint64_t) k0;
         int64_t        nff_max = 1;
         for (uint32_t x : hp.n_ff_exp) {
@@ -262,6 +311,8 @@ class dev_backend final : public q4::backend {
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
                                       16 * (ep_rows + hp.n_expert) + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
+        need.fixed += htp_bytes + (htp_n_ > 1 ? 4 * (uint64_t) Tc_ * std::max(htp_buf_, htp_gbuf_) *
+                                                    (uint64_t) (htp_n_ - 1) : 0);  // (and the further devices' outputs)
         uint64_t    kv_rb = 0;  // the largest attention layer's region of a page (the prompt steps' stage)
         for (uint32_t il = 0; il < hp.n_layer_all && il < kl_.k_off.size(); ++il) {
             if (kl_.k_off[il] == q4_none) {
@@ -277,13 +328,23 @@ class dev_backend final : public q4::backend {
             kv_rb = std::max<uint64_t>(kv_rb, end - kl_.k_off[il]);
         }
         const uint64_t kv_stage = kv_rb * (uint64_t) max_pg_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_;
-        need.kv_window = kv_win_ < max_pg_ ? kl_.page_bytes * (uint64_t) kv_dev + kv_stage : 0;
+        // (tensor parallel by heads: the local pages' largest region, and every device's window of them)
+        const uint64_t kv_rb_loc  = htp_n_ > 1 ? htp_region_max() : 0;
+        const uint64_t loc_window =
+            htp_n_ > 1 ? htp_kl_.page_bytes * (uint64_t) kv_dev + (kv_rb_loc + 4 * (uint64_t) n_s_) * (uint64_t) max_pg_
+                       : 0;
+        need.kv_window = kv_win_ < max_pg_ ? kl_.page_bytes * (uint64_t) kv_dev + kv_stage + loc_window : 0;
         need.fixed += (uint64_t) n_ep * (8 * ep_rows * hp.n_embd + 4 * ep_rows + (4u << 10)) +
                       tp_bytes * (uint64_t) (opt.tp > 1 ? opt.tp - 1 : 0);
         for (int dv = 1; dv <= n_ep; ++dv) {
             const uint64_t u = q4_dev_usable(ops_->info(dv), opt.vram_reserve, q4::os::query_memory(), knobs.vram_cap);
             // its buffers and the products' scratch the backend grows on first use (gpu/q4g_backend.cu)
-            const uint64_t keep = ep_dev_bytes + (256ull << 20);
+            // (tensor parallel by heads: its local state and buffers, and its heads' pages - all of them unless KV
+            //  streaming is asked for; KV streaming chosen for the first device's lack of room keeps them all too)
+            const uint64_t keep = ep_dev_bytes + (256ull << 20) +
+                                  (dv < htp_n_ ? htp_bytes + (opt.kv_streaming == 1 && kv_win_ < max_pg_ ? loc_window
+                                                                                                         : b_pages_loc)
+                                               : 0);
             wo.ep_budget.push_back(u > keep ? u - keep : 0);
         }
         const q4_mem_split ms = q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, need, knobs, plan_);
@@ -332,10 +393,10 @@ class dev_backend final : public q4::backend {
         if (kl_.page_bytes > 0) {
             if (ms.kv_stream) {  // the window's pages in VRAM, every page's room in pinned RAM
                 f_.pages       = static_cast<uint8_t *>(take(kl_.page_bytes * (uint64_t) kv_dev));
-                f_.pages_host  = static_cast<uint8_t *>(tiers_->map_alloc(kv_bytes));
+                f_.pages_host  = static_cast<uint8_t *>(tiers_->map_alloc(b_pages));
                 f_.n_dev_pages = kv_dev;
                 pages_.reset(new q4_kv_pages(kv_dev + n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_, kv_dev, kv_win_));
-                kv_host_     = kv_bytes;
+                kv_host_     = b_pages;
                 f_.kv_stage  = static_cast<uint8_t *>(take(kv_rb * (uint64_t) max_pg_));
                 std::vector<int32_t> st_tab((size_t) n_s_ * (size_t) max_pg_);
                 for (size_t i = 0; i < st_tab.size(); ++i) {
@@ -345,7 +406,7 @@ class dev_backend final : public q4::backend {
                 ops_->copy(L_, stt, st_tab.data(), 4 * st_tab.size());
                 f_.stage_tab = stt;
             } else {
-                f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
+                f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(b_pages) : take(b_pages));
                 kv_win_  = 0;
             }
         }
@@ -379,6 +440,70 @@ class dev_backend final : public q4::backend {
             X.idx0 = static_cast<int32_t *>(take(4 * ep_rows));
             f_.ep.push_back(std::move(X));
         }
+        // tensor parallel by heads: each device's local state, pages, page table, record and step buffers
+        if (htp_n_ > 1 && plan_.head_tp == htp_n_) {
+            const uint64_t np = hp.kpool > 0 ? (uint64_t) (opt.n_ctx / hp.kpool + 1) : 1;
+            f_.htp.resize((size_t) htp_n_);
+            for (int k = 0; k < htp_n_; ++k) {
+                q4_fwd_htp & X = f_.htp[(size_t) k];
+                auto alloc = [&](uint64_t bytes) { return k == 0 ? take(bytes) : ep_take(k, bytes); };
+                const q4_launch Lk{k, q4_queue_compute};
+                X.dev   = k;
+                X.views = &plan_.heads_dev[(size_t) k];
+                X.rec   = k == 0 ? f_.rec : static_cast<uint8_t *>(alloc(lay.bytes));
+                X.state = static_cast<uint8_t *>(alloc(htp_sl_.slot_bytes * (uint64_t) n_s_));
+                ops_->fill(Lk, X.state, 0, (size_t) (htp_sl_.slot_bytes * (uint64_t) n_s_));
+                if (ms.kv_stream) {  // KV streaming: this device's window of its heads' pages, the rest in RAM
+                    X.pages       = static_cast<uint8_t *>(alloc(htp_kl_.page_bytes * (uint64_t) kv_dev));
+                    X.pages_host  = static_cast<uint8_t *>(tiers_->map_alloc(b_pages_loc));
+                    X.n_dev_pages = kv_dev;
+                    X.kv_stage    = static_cast<uint8_t *>(alloc(kv_rb_loc * (uint64_t) max_pg_));
+                    std::vector<int32_t> st_tab((size_t) n_s_ * (size_t) max_pg_);
+                    for (size_t i = 0; i < st_tab.size(); ++i) {
+                        st_tab[i] = (int32_t) (i % (size_t) max_pg_);
+                    }
+                    int32_t * stt = static_cast<int32_t *>(alloc(4 * st_tab.size()));
+                    ops_->copy(Lk, stt, st_tab.data(), 4 * st_tab.size());
+                    X.stage_tab = stt;
+                    kv_host_ += b_pages_loc;
+                } else {
+                    X.pages = static_cast<uint8_t *>(alloc(b_pages_loc));
+                }
+                X.page_tab = k == 0 ? f_.page_tab : static_cast<int32_t *>(alloc(4 * (uint64_t) n_s_ * max_pg_));
+                X.picked   = k == 0 ? nullptr : static_cast<int32_t *>(alloc(4 * (uint64_t) Tc_ * np));
+                X.in       = k == 0 ? nullptr : static_cast<float *>(alloc(4 * (uint64_t) Tc_ * hp.n_embd));
+                float * b  = static_cast<float *>(alloc(4 * (uint64_t) Tc_ * (htp_buf_ + htp_gbuf_)));
+                // (the attention's buffers then the GDN's, each sized for its widest layer of this device's heads)
+                q4::hparams hl = hp;
+                uint64_t    nq = 0, nk = 0;
+                for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                    nq = std::max<uint64_t>(nq, (uint64_t) hp.n_head[il] / htp_n_ * hp.head_dim);
+                    nk = std::max<uint64_t>(nk, (uint64_t) hp.n_head_kv[il] / htp_n_ * hp.head_dim);
+                }
+                hl.ssm_n_group /= (uint32_t) htp_n_;
+                hl.ssm_dt_rank /= (uint32_t) htp_n_;
+                const uint64_t cdl = hl.gdn_conv_dim(), vdl = (uint64_t) hl.ssm_dt_rank * hl.ssm_d_state;
+                const uint64_t T = (uint64_t) Tc_;
+                X.qf   = b;
+                X.q    = X.qf + T * 2 * nq;
+                X.att  = X.q + T * nq;
+                X.k    = X.att + T * nq;
+                X.v    = X.k + T * nk;
+                X.qkvz = b + T * htp_buf_;
+                X.ba   = X.qkvz + T * (cdl + vdl);
+                X.gx   = X.ba + T * 2 * hl.ssm_dt_rank;
+                X.beta = X.gx + T * cdl;
+                X.g    = X.beta + T * hl.ssm_dt_rank;
+                X.o    = X.g + T * hl.ssm_dt_rank;
+                X.y    = X.o + T * vdl;
+                X.back = k == 0 ? nullptr : static_cast<float *>(take(4 * T * std::max(htp_buf_, htp_gbuf_)));
+            }
+            f_.htp_sl = &htp_sl_;
+            f_.htp_kl = &htp_kl_;
+            tp_note_ += ", its attention and gated DeltaNet heads split over " + std::to_string(htp_n_) +
+                        " GPUs (each GPU its heads' state and K/V)";
+            upload_pages(true);
+        }
         // tensor parallel: each part device's input and rows, and the rows' landing place here, sized by the plan's parts
         if (opt.tp > 1) {
             uint64_t xin = 0, rows = 0;
@@ -402,7 +527,7 @@ class dev_backend final : public q4::backend {
                 n_split += t.tp_parts.empty() ? 0 : 1;
             }
             tp_note_ = ", tensor parallel over " + std::to_string(opt.tp) + " GPUs (" + std::to_string(n_split) +
-                       " matrices split by rows)";
+                       (n_split == 1 ? " matrix" : " matrices") + " split by rows)" + tp_note_;
         }
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
@@ -554,10 +679,19 @@ class dev_backend final : public q4::backend {
         if (src == dst) {
             return;
         }
-        for (const auto & pr : pages_->copy(src, dst)) {
+        const std::vector<std::pair<int32_t, int32_t>> pairs = pages_->copy(src, dst);
+        for (const auto & pr : pairs) {
             ops_->copy(L_, page_addr(pr.second), page_addr(pr.first), (size_t) kl_.page_bytes);
         }
         ops_->copy(L_, slot_ptr(dst), slot_ptr(src), (size_t) sl_.slot_bytes);
+        for (const q4_fwd_htp & X : f_.htp) {  // (tensor parallel by heads: every device's pages and slot)
+            const q4_launch Lk{X.dev, q4_queue_compute};
+            for (const auto & pr : pairs) {
+                ops_->copy(Lk, htp_page_addr(X, pr.second), htp_page_addr(X, pr.first), (size_t) htp_kl_.page_bytes);
+            }
+            ops_->copy(Lk, X.state + (uint64_t) dst * htp_sl_.slot_bytes, X.state + (uint64_t) src * htp_sl_.slot_bytes,
+                       (size_t) htp_sl_.slot_bytes);
+        }
         // the raw indexer keys of every cell (a copy's cuts re-pool from them, as the source's do)
         const int64_t nk = seqs_[(size_t) src].cells.size();
         if (f_.kraw != nullptr && nk > 0) {
@@ -585,6 +719,7 @@ class dev_backend final : public q4::backend {
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         check_seq(seq);
         const int64_t n = seqs_[(size_t) seq].cells.size();
+        htp_pull(seq);  // (tensor parallel by heads: the heads' GDN state into the block first)
         st_writer     w{out};
         w.u32(k_state_magic);
         w.u32(k_state_version);
@@ -610,6 +745,7 @@ class dev_backend final : public q4::backend {
         upload_pages(false);
         apply_state(seq, v);
         upload_kraw(seq, v);
+        htp_push(seq);  // (tensor parallel by heads: the heads' GDN state out to every device)
         seqs_[(size_t) seq].cells = read_cells(v);
         if (!taps_.empty()) {
             taps_[(size_t) seq].clear();
@@ -692,6 +828,9 @@ class dev_backend final : public q4::backend {
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
+                for (size_t k = 1; k < f_.htp.size(); ++k) {  // (tensor parallel by heads: the record there too)
+                    ops_->copy_peer(f_.htp[k].dev, f_.htp[k].rec, 0, f_.rec, builder_->layout().bytes);
+                }
                 q4_dev_forward_step(f_, st);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -742,6 +881,7 @@ class dev_backend final : public q4::backend {
         rp_t r;
         r.pos = len;
         r.state.resize((size_t) sl_.slot_bytes);
+        htp_pull(seq);  // (tensor parallel by heads: the heads' state into the block first)
         ops_->copy(L_, r.state.data(), slot_ptr(seq), (size_t) sl_.slot_bytes);
         const int32_t id = next_rp_++;
         rps_[id]         = std::move(r);
@@ -792,6 +932,7 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
+        htp_push(seq);  // (tensor parallel by heads: the block's heads' state out to every device)
         S.cells.truncate(it->second.pos);
         pages_->truncate(seq, it->second.pos);
         upload_pages(false);
@@ -1117,8 +1258,8 @@ class dev_backend final : public q4::backend {
     void put_attn(st_writer & w, int32_t seq, int64_t n, int32_t il) const {
         const q4::hparams & hp = m_.hp();
         w.u64((uint64_t) hp.head_dim * hp.n_head_kv[(size_t) il]);
-        put_kv(w, seq, n, il, kl_.k_off[(size_t) il]);
-        put_kv(w, seq, n, il, kl_.v_off[(size_t) il]);
+        put_kv(w, seq, n, il, 0);
+        put_kv(w, seq, n, il, 1);
         if (plan_.dev.layers[(size_t) il].qsa) {
             put_kraw(w, seq, n, il);
             put_kpool(w, seq, n, il);
@@ -1128,17 +1269,83 @@ class dev_backend final : public q4::backend {
         }
     }
 
-    void put_kv(st_writer & w, int32_t seq, int64_t n, int32_t il, uint64_t off) const {
-        const q4::hparams &  hp = m_.hp();
-        const uint64_t       cb = cell_kv_bytes(il);
-        const int32_t        pc = kl_.page_cells;
+    // layer il's K (part 0) or V (part 1) of the sequence's first n cells
+    void put_kv(st_writer & w, int32_t seq, int64_t n, int32_t il, int part) const {
+        const q4::hparams &  hp  = m_.hp();
+        const uint64_t       cb  = cell_kv_bytes(il);
+        const int32_t        pc  = kl_.page_cells;
+        const uint64_t       off = (part == 0 ? kl_.k_off : kl_.v_off)[(size_t) il];
         std::vector<uint8_t> h((size_t) ((uint64_t) pc * cb));
         w.u64((uint64_t) hp.head_dim * hp.n_head_kv[(size_t) il] * (uint64_t) n);
         for (int64_t c = 0; c < n; c += pc) {
             const int64_t k   = std::min<int64_t>(pc, n - c);
             const size_t  len = (size_t) ((uint64_t) k * cb);
-            ops_->copy(L_, h.data(), page_ptr(seq, c) + off, len);
+            if (htp_kv(il)) {
+                htp_kv_io(seq, c, k, il, part, h.data(), true);
+            } else {
+                ops_->copy(L_, h.data(), page_ptr(seq, c) + off, len);
+            }
             w.bytes(h.data(), len);
+        }
+    }
+
+    // ---- tensor parallel by heads: the trunk's attention layers' K/V live in the devices' local pages
+    bool htp_kv(int32_t il) const { return !f_.htp.empty() && il < (int32_t) m_.hp().n_layer; }
+
+    // page p of device X's local pages: in its VRAM, or (KV streaming) from X.n_dev_pages up in pinned RAM
+    uint8_t * htp_page_addr(const q4_fwd_htp & X, int32_t p) const {
+        return X.pages_host != nullptr && p >= X.n_dev_pages
+                   ? X.pages_host + (uint64_t) (p - X.n_dev_pages) * htp_kl_.page_bytes
+                   : X.pages + (uint64_t) p * htp_kl_.page_bytes;
+    }
+
+    // the largest attention layer's region of a local page (KV streaming's stage)
+    uint64_t htp_region_max() const {
+        uint64_t r = 0;
+        for (uint32_t il = 0; il < m_.hp().n_layer; ++il) {
+            if (htp_kl_.k_off[il] == q4_none) {
+                continue;
+            }
+            const uint64_t last = htp_kl_.kp_off[il] == q4_none ? htp_kl_.v_off[il] : htp_kl_.kp_off[il];
+            uint64_t       end  = htp_kl_.page_bytes;
+            for (const std::vector<uint64_t> * v : {&htp_kl_.k_off, &htp_kl_.v_off, &htp_kl_.kp_off}) {
+                for (uint64_t o : *v) {
+                    end = o != q4_none && o > last && o < end ? o : end;
+                }
+            }
+            r = std::max<uint64_t>(r, end - htp_kl_.k_off[il]);
+        }
+        return r;
+    }
+
+    // cells [c, c + k) of one page of the sequence, layer il's K (part 0) or V (part 1): h holds them as one device
+    // does ([k][n_head_kv][row]); every device's local page holds its kv heads' rows of them. to_host: into h, else out
+    void htp_kv_io(int32_t seq, int64_t c, int64_t k, int32_t il, int part, uint8_t * h, bool to_host) const {
+        const q4::hparams & hp  = m_.hp();
+        const int           n   = (int) f_.htp.size();
+        const uint64_t      rb  = q4::row_bytes(kv_type_, (int64_t) hp.head_dim);
+        const uint64_t      nkv = hp.n_head_kv[(size_t) il], nkl = nkv / (uint64_t) n;
+        const int32_t       pg  = pages_->page(seq, c);
+        if (pg < 0) {
+            throw error("GPU backend: a cell of the sequence has no KV page");
+        }
+        const uint64_t       cell0 = (uint64_t) (c % kl_.page_cells);
+        std::vector<uint8_t> loc((size_t) ((uint64_t) k * nkl * rb));
+        for (int d = 0; d < n; ++d) {
+            const q4_fwd_htp & X  = f_.htp[(size_t) d];
+            uint8_t *          lp = htp_page_addr(X, pg) + (part == 0 ? htp_kl_.k_off : htp_kl_.v_off)[(size_t) il] +
+                           cell0 * nkl * rb;
+            if (to_host) {
+                ops_->copy(q4_launch{X.dev, q4_queue_compute}, loc.data(), lp, loc.size());
+            }
+            for (int64_t i = 0; i < k; ++i) {  // cell i: kv heads [d nkl, (d + 1) nkl)
+                uint8_t * a = h + ((uint64_t) i * nkv + (uint64_t) d * nkl) * rb;
+                uint8_t * b = loc.data() + (uint64_t) i * nkl * rb;
+                std::memcpy(to_host ? a : b, to_host ? b : a, (size_t) (nkl * rb));
+            }
+            if (!to_host) {
+                ops_->copy(q4_launch{X.dev, q4_queue_compute}, lp, loc.data(), loc.size());
+            }
         }
     }
 
@@ -1368,13 +1575,18 @@ class dev_backend final : public q4::backend {
         ops_->copy(L_, slot_ptr(seq) + off, src, (size_t) bytes);
     }
 
-    void put_kv_dev(int32_t seq, const uint8_t * src, int64_t n, int32_t il, uint64_t off) const {
-        const uint64_t cb = cell_kv_bytes(il);
-        const int32_t  pc = kl_.page_cells;
+    void put_kv_dev(int32_t seq, const uint8_t * src, int64_t n, int32_t il, int part) const {
+        const uint64_t cb  = cell_kv_bytes(il);
+        const int32_t  pc  = kl_.page_cells;
+        const uint64_t off = (part == 0 ? kl_.k_off : kl_.v_off)[(size_t) il];
         for (int64_t c = 0; c < n; c += pc) {
             const int64_t k   = std::min<int64_t>(pc, n - c);
             const size_t  len = (size_t) ((uint64_t) k * cb);
-            ops_->copy(L_, page_ptr(seq, c) + off, src + (size_t) ((uint64_t) c * cb), len);
+            if (htp_kv(il)) {
+                htp_kv_io(seq, c, k, il, part, const_cast<uint8_t *>(src) + (size_t) ((uint64_t) c * cb), false);
+            } else {
+                ops_->copy(L_, page_ptr(seq, c) + off, src + (size_t) ((uint64_t) c * cb), len);
+            }
         }
     }
 
@@ -1406,8 +1618,8 @@ class dev_backend final : public q4::backend {
         const q4::hparams & hp = m_.hp();
         for (size_t j = 0; j < attn_layers_.size(); ++j) {
             const int32_t il = attn_layers_[j];
-            put_kv_dev(seq, v.trunk.k[j], v.n, il, kl_.k_off[(size_t) il]);
-            put_kv_dev(seq, v.trunk.v[j], v.n, il, kl_.v_off[(size_t) il]);
+            put_kv_dev(seq, v.trunk.k[j], v.n, il, 0);
+            put_kv_dev(seq, v.trunk.v[j], v.n, il, 1);
             if (plan_.dev.layers[(size_t) il].qsa) {
                 put_pool_dev(seq, v.trunk.kraw[j], v.trunk.kpool[j], v.n, il);
             }
@@ -1421,8 +1633,8 @@ class dev_backend final : public q4::backend {
         copy_up(seq, sl_.last_h, v.last, (uint64_t) hp.hc_dim() * 4);
         if (mtp_) {
             const int32_t il = mtp_layers_[0];
-            put_kv_dev(seq, v.mtp.k[0], v.n, il, kl_.k_off[(size_t) il]);
-            put_kv_dev(seq, v.mtp.v[0], v.n, il, kl_.v_off[(size_t) il]);
+            put_kv_dev(seq, v.mtp.k[0], v.n, il, 0);
+            put_kv_dev(seq, v.mtp.v[0], v.n, il, 1);
             if (plan_.dev.layers[(size_t) il].qsa) {
                 put_pool_dev(seq, v.mtp.kraw[0], v.mtp.kpool[0], v.n, il);
             }
@@ -1477,6 +1689,64 @@ class dev_backend final : public q4::backend {
         std::memcpy(state.data() + off, src, (size_t) (count * sizeof(float)));
     }
 
+    // ---- tensor parallel by heads: the reference's block and pages <-> every device's local ones
+    // runs of consecutive global ids: (local start, global start, length)
+    static std::vector<std::array<int64_t, 3>> id_runs(const std::vector<int32_t> & ids) {
+        std::vector<std::array<int64_t, 3>> r;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (!r.empty() && r.back()[1] + r.back()[2] == ids[i]) {
+                ++r.back()[2];
+            } else {
+                r.push_back({(int64_t) i, (int64_t) ids[i], 1});
+            }
+        }
+        return r;
+    }
+
+    // the device-to-device copy of a run: local (device k's) <-> the first device's
+    void htp_copy(int k, bool pull, uint8_t * local, uint8_t * full, uint64_t bytes) const {
+        if (bytes == 0) {
+            return;
+        }
+        if (k == 0) {
+            ops_->copy(L_, pull ? full : local, pull ? local : full, (size_t) bytes);
+        } else if (pull) {
+            ops_->copy_peer(0, full, k, local, (size_t) bytes);
+        } else {
+            ops_->copy_peer(k, local, 0, full, (size_t) bytes);
+        }
+    }
+
+    // the heads' GDN state of sequence seq from every device's local block into the reference layout of the first
+    // device's block (pull), or back (push); the K/V stay where they are (htp_kv_io reads and writes them in place)
+    void htp_move(int32_t seq, bool pull) const {
+        if (f_.htp.empty()) {
+            return;
+        }
+        const q4::hparams & hp  = m_.hp();
+        const int           n   = (int) f_.htp.size();
+        const uint64_t      dcm = hp.ssm_d_conv > 0 ? hp.ssm_d_conv - 1 : 0;
+        const uint64_t      SS  = (uint64_t) hp.ssm_d_state * hp.ssm_d_state;
+        for (int k = 0; k < n; ++k) {
+            const q4_fwd_htp &  X  = f_.htp[(size_t) k];
+            const q4w_gdn_heads g  = q4w_gdn_split(hp, k, n);
+            uint8_t *           ls = X.state + (uint64_t) seq * htp_sl_.slot_bytes;
+            for (int32_t il : gdn_layers_) {
+                for (const auto & r : id_runs(g.channels)) {
+                    htp_copy(k, pull, ls + htp_sl_.conv[(size_t) il] + (uint64_t) r[0] * dcm * 4,
+                             slot_ptr(seq) + sl_.conv[(size_t) il] + (uint64_t) r[1] * dcm * 4,
+                             (uint64_t) r[2] * dcm * 4);
+                }
+                for (const auto & r : id_runs(g.vheads)) {
+                    htp_copy(k, pull, ls + htp_sl_.ssm[(size_t) il] + (uint64_t) r[0] * SS * 4,
+                             slot_ptr(seq) + sl_.ssm[(size_t) il] + (uint64_t) r[1] * SS * 4, (uint64_t) r[2] * SS * 4);
+                }
+            }
+        }
+    }
+    void htp_pull(int32_t seq) const { htp_move(seq, true); }
+    void htp_push(int32_t seq) const { htp_move(seq, false); }
+
     void * ep_take(int dev, uint64_t bytes) {
         void * p = ops_->alloc(dev, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         ep_allocs_.emplace_back(dev, p);
@@ -1505,6 +1775,10 @@ class dev_backend final : public q4::backend {
         pages_->truncate(s, 0);
         upload_pages(false);
         ops_->fill(L_, slot_ptr(s), 0, (size_t) sl_.slot_bytes);
+        for (const q4_fwd_htp & X : f_.htp) {  // (tensor parallel by heads: every device's slot)
+            ops_->fill(q4_launch{X.dev, q4_queue_compute}, X.state + (uint64_t) s * htp_sl_.slot_bytes, 0,
+                       (size_t) htp_sl_.slot_bytes);
+        }
         if (!taps_.empty()) {
             taps_[(size_t) s].clear();
         }
@@ -1517,9 +1791,17 @@ class dev_backend final : public q4::backend {
         // KV streaming: the pages that left the window move to RAM first (in the queue's order: after every write)
         for (const auto & mv : pages_->take_moves()) {
             ops_->copy(L_, page_addr(mv.second), page_addr(mv.first), (size_t) kl_.page_bytes);
+            for (const q4_fwd_htp & X : f_.htp) {  // (tensor parallel by heads: the heads' pages move alike)
+                ops_->copy(q4_launch{X.dev, q4_queue_compute}, htp_page_addr(X, mv.second), htp_page_addr(X, mv.first),
+                           (size_t) htp_kl_.page_bytes);
+            }
         }
         const std::vector<int32_t> & t = pages_->table();
         ops_->copy(L_, const_cast<int32_t *>(f_.page_tab), t.data(), t.size() * sizeof(int32_t));
+        for (size_t k = 1; k < f_.htp.size(); ++k) {  // (tensor parallel by heads: the same pages on every device)
+            ops_->copy(q4_launch{f_.htp[k].dev, q4_queue_compute}, const_cast<int32_t *>(f_.htp[k].page_tab), t.data(),
+                       t.size() * sizeof(int32_t));
+        }
         pages_ver_ = pages_->version();
     }
 
@@ -1544,6 +1826,11 @@ class dev_backend final : public q4::backend {
     std::vector<std::pair<int, void *>> ep_allocs_;  // expert parallel: the further devices' buffers
     int32_t                          kv_win_  = 0;  // KV streaming: pages a sequence keeps in VRAM (0: no streaming)
     std::string                      tp_note_;
+    int32_t                          htp_n_ = 1;     // tensor parallel by heads: the devices (1: not split)
+    int                              tp_rows_ = 2;   // (q4w_options::tp_rows)
+    q4_state_layout                  htp_sl_;        // and their local layouts
+    q4_kv_layout                     htp_kl_;
+    uint64_t                         htp_buf_ = 0, htp_gbuf_ = 0;  // floats an input of the attention / GDN buffers
     uint64_t                         kv_host_ = 0;  // and the pinned bytes of its pages in RAM
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;

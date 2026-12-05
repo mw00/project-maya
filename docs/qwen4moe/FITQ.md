@@ -114,16 +114,35 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
   routed to the other GPU's experts, copies them over, runs that GPU's products while the first computes its own, and
   scatters the results back into the rows the combine reads: the same kernels on the same rows, the same bits as one
   GPU. INFO's description says how many experts each further GPU holds.
-- **Tensor parallel** (`--tp N` with `--gpus`; any weight format but EXL3's matrices): the large dense matrices -
-  attention q / o, the linear layers' qkv / z / out projections, the shared expert, the output head - split by rows
-  over the first N GPUs, in whole blocks of 128 rows. A FITQ matrix's part is a record of its own on its GPU: its
-  view blocks' scales, output signs and tiles packed in view order, the input signs and permutation copied. A product
-  on a split matrix copies its input to each part's GPU, runs the parts at once and puts their rows back into the
-  output; the step's state, the attention and the recurrence stay on the first GPU (the main one), and the routed
-  experts spread as with expert parallel. On two RTX 5060 Ti without peer access each split product crosses PCIe
-  twice, so `--tp 2` is slower there than expert parallel alone (a 4K prompt 16.5 s against 14.7 s, decode 19.5
-  tokens/s against 22) at the same quality (the same greedy tokens; KLD 0.0615, the split sums' order aside); it
-  spreads the dense weights' memory over the GPUs.
+- **Tensor parallel** (`--tp N` with `--gpus`; GGUF and FITQ, EXL3 by rows only). The heads split: of every
+  attention layer GPU d takes query heads [d nh/N, (d+1) nh/N) and the kv heads they read; of every gated DeltaNet
+  layer the key heads [d Hk/N, (d+1) Hk/N) and the value heads that read them (value head h reads key head h % Hk),
+  so each GPU's part is an attention or a gated DeltaNet of 1/N of the heads with its own projections (the heads' rows
+  of q / k / v, qkv / z, beta / alpha; the conv weights, dt and A of its channels and heads), its own K/V pages and its
+  own recurrent state (conv window and S x S state per head). A step copies the layer's input to every GPU, each
+  runs its heads, and the first gathers the heads' outputs in head order before o_proj / ssm_out: every head computed
+  as on one GPU, so the same bits. The first GPU keeps the rest of the step (the QSA indexer, whose picked pools go to
+  every GPU; the MTP layer; the norms and the routed experts' routing), and the output head is split by rows. KV
+  streaming works the same on every GPU's pages (one window, the same page numbers, the same moves); state
+  save / load, prefix reuse, restore points and copies read and write each GPU's heads in place (a record is the same
+  bytes as one GPU's). A FITQ matrix's part is a record of its own: its view blocks' scales, output signs and tiles
+  packed in the part's order (heads come in whole blocks of 128 rows), the input signs and permutation copied. Where
+  the heads cannot split (they do not divide, an EXL3 matrix among the projections) `--tp` splits the large dense
+  matrices by rows instead (the description says why); `MAYA_Q4_TP_SPLIT=rows` or `both` measures the row split
+  alone or with the heads.
+  On two RTX 5060 Ti without peer access (GPUs 4 and 5, the 4K-token prompt, 64 greedy tokens, the same tokens in
+  every case):
+
+  | | prompt | decode |
+  | --- | --- | --- |
+  | expert parallel alone (`--gpus 0,1`) | 14.3 s | 28.5 tokens/s |
+  | `--tp 2`, heads (+ the output head's rows) | 12.9 s | 21.5 tokens/s |
+  | `--tp 2`, heads and every large matrix's rows | 13.9 s | 19.3 tokens/s |
+  | `--tp 2`, rows only (`MAYA_Q4_TP_SPLIT=rows`) | 16.4 s | 19.4 tokens/s |
+
+  The heads split gives the fastest prompt; a decode step crosses PCIe twice per layer without peer access, so expert
+  parallel alone decodes faster there. With the UD-Q4_K_XL GGUF `--tp 2` is faster both ways (a 606-token prompt 2.45
+  s against 2.76 s, decode 28.9 against 26.9 tokens/s). KLD with `--tp 2`: 0.0615 (top-1 90.1 %).
 - **Drafting and several conversations.** `--drafting mtp`, `mtp+lookup` (the MTP block is FITQ too) and
   `--parallel N` work as with a GGUF, with the same greedy tokens.
 

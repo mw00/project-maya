@@ -26,10 +26,11 @@
 //   kept     a whole conversation set aside, written to its file and read back by the next start (q4_convo, the serve
 //            contract's test_32 without the protocol): the next prompt continues it with the reference's token
 //   ep       expert parallel (gpu_backend_options::devices {0, 1}: the routed experts spread over two devices, half
-//            of each layer's on the second), then with tp 2 (the large dense matrices' rows split over the two too):
-//            the prompt rows and greedy decode rows bit for bit those of one device
-//            (the same kernels on the same rows); the emulation runs it with two devices (Q4_EMU_DEVICES, set to 2
-//            here unless given), a GPU build when the machine has two
+//            of each layer's on the second), then with tp 2 (the attention and gated DeltaNet heads split over the
+//            two, each with its heads' K/V and state, and the output head's rows): the prompt rows and greedy decode
+//            rows bit for bit those of one device (the same kernels on the same rows), and with tp 2 the sequence
+//            state written, read, copied and restored the same bytes; the emulation runs it with two devices
+//            (Q4_EMU_DEVICES, set to 2 here unless given), a GPU build when the machine has two
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
@@ -690,7 +691,7 @@ void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     const int64_t              V = m->hp().n_vocab;
     q4::gpu_backend_options    go;
     go.n_ctx      = 512;
-    go.n_seq_max  = 1;
+    go.n_seq_max  = 2;
     go.n_ubatch   = 64;
     go.kv_type    = "f32";
     go.repeatable = true;
@@ -719,6 +720,34 @@ void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     }
     std::printf("  %-28s %d prompt rows, %d decode rows: the same bits\n", tp > 1 ? "tensor parallel" : "expert parallel",
                 n_prompt, n_dec);
+    if (tp < 2) {
+        return;
+    }
+    // the heads split: the state the devices hold together is one device's, byte for byte (written, read, copied,
+    // a restore point taken and put back)
+    std::vector<uint8_t> b1, b2;
+    one->seq_write(s1, b1);
+    two->seq_write(s2, b2);
+    CHECK(b1 == b2, "%s: tensor parallel's sequence state (%zu bytes) differs from one device's (%zu)", name.c_str(),
+          b2.size(), b1.size());
+    const q4::restore_point rp1 = one->rp_take(s1), rp2 = two->rp_take(s2);
+    const int32_t           t2  = greedy(r1, V);
+    const int32_t           c2  = two->seq_new();
+    two->seq_copy(s2, c2);
+    r1                       = append(*one, s1, {t2, 5}, q4::logits_mode::all);
+    std::vector<float> rc    = append(*two, c2, {t2, 5}, q4::logits_mode::all);
+    CHECK(r1 == rc, "%s: tensor parallel's copied sequence differs from one device's", name.c_str());
+    r2 = append(*two, s2, {7, 3, 1}, q4::logits_mode::all);  // (another way: the point puts it back)
+    two->seq_restore(s2, rp2.id);
+    one->seq_restore(s1, rp1.id);
+    r1 = append(*one, s1, {t2}, q4::logits_mode::last);
+    r2 = append(*two, s2, {t2}, q4::logits_mode::last);
+    CHECK(r1 == r2, "%s: tensor parallel's restored sequence differs from one device's", name.c_str());
+    two->seq_read(c2, b1.data(), b1.size());  // one device's state into the split one
+    r1 = append(*one, s1, {9}, q4::logits_mode::last);
+    rc = append(*two, c2, {t2, 9}, q4::logits_mode::last);
+    CHECK(r1 == rc, "%s: tensor parallel, one device's state read in, differs", name.c_str());
+    std::printf("  %-28s state written, read, copied and restored: the same bits\n", "tensor parallel (heads)");
 }
 
 int main(int argc, char ** argv) {
@@ -745,6 +774,10 @@ int main(int argc, char ** argv) {
         run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 2);
     } catch (const std::exception & e) {
         CHECK(false, "expert parallel: %s", e.what());
+    }
+    if (std::getenv("Q4T_EP_ONLY")) {  // (the two-device checks alone)
+        std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
     }
     for (const std::string & n : names) {
         try {

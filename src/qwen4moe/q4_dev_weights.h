@@ -136,6 +136,8 @@ struct q4w_tensor {
     // tensor parallel: the row parts (the plan sets dev, row0, rows; q4w_upload the parts' views); empty: not split
     std::vector<q4_tp_part> tp_parts;
     const q4_tp_split *     tp_split = nullptr;  // (q4w_upload) the device views' split, over tp_parts
+    bool                    head_split = false;  // tensor parallel by heads: each device holds its heads' rows
+                                                 // (q4w_plan::heads_dev), the whole tensor is not uploaded
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
     // a FITQ tensor (q4_fitq.h): its side data; its experts are records of their own sizes (expert_bytes: the
     // largest, a slot's size), always in per-expert slots and a table
@@ -171,6 +173,11 @@ struct q4w_options {
     // tensor parallel: the large dense matrices (attention q / o, the linear layers' projections, the shared expert,
     // the output head) split by rows, whole blocks of 128, over devices 0 .. tp - 1 (the further ones are ep_budget's)
     int                   tp = 1;
+    // with tp: the trunk's attention and gated DeltaNet heads split over the devices where they can be
+    // (q4w_heads_ok; q4w_plan::heads_dev), and of the other large matrices tp_rows split by rows: 0 none, 1 the output
+    // head only, 2 every one (with the heads split 1 decodes faster without peer access between the GPUs)
+    bool                  tp_heads = true;
+    int                   tp_rows  = 2;
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -211,6 +218,11 @@ struct q4w_plan {
     std::deque<q4_tp_split>                tp_splits;  // tensor parallel: one per split tensor (stable addresses)
     std::deque<q4::gguf_tensor>            side_tensors;  // EXL3 matrices' suh / svh as tensors of their own (raw F16)
     std::deque<std::vector<q4_tp_part>>    tp_part_store;
+    // tensor parallel by heads (q4w_options::tp where the heads divide, q4w_heads_split): head_tp devices; per device
+    // (index < head_tp), each planned layer's view of its heads (attention: wq, wk, wv, q_norm, k_norm; gated
+    // DeltaNet: qkvz or qkv / z, ba or beta / alpha, conv1d, dt, a, ssm_norm) on that device (q4w_upload)
+    int32_t                                head_tp = 1;
+    std::vector<std::vector<q4w_layer>>    heads_dev;
     std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
 
     q4w_plan()                              = default;
@@ -222,6 +234,22 @@ struct q4w_plan {
     // one-line facts for the start-up INFO lines
     std::vector<std::string> describe() const;
 };
+
+// Tensor parallel by heads over n devices: device d takes, of an attention layer, query heads
+// [d nh / n, (d + 1) nh / n) and kv heads likewise (a query head reads kv head h / (nh / nkv)); of a gated DeltaNet
+// layer, key heads K_d = [d Hk / n, (d + 1) Hk / n) and the value heads that read them, V_d = { h : h % Hk in K_d } in
+// increasing order (q4k_gdn_scan: value head h reads key head h % Hk) - so each device's heads are a gated DeltaNet of
+// Hk / n and Hv / n heads of their own, in that order.
+struct q4w_gdn_heads {
+    std::vector<int32_t> vheads;    // V_d, global value heads in increasing order
+    std::vector<int32_t> channels;  // its conv channels in the local order: q of K_d, k of K_d, v of V_d (S each)
+};
+q4w_gdn_heads q4w_gdn_split(const q4::hparams & hp, int d, int n);
+// Whether every trunk layer's heads divide over n devices (query, kv, key and value heads; n > 1).
+bool q4w_heads_split(const q4::hparams & hp, int n);
+// Whether m's heads split over n devices (q4w_heads_split) and its projections can be cut by heads: separate q, k, v
+// without biases, no EXL3 matrix among them, a FITQ one's rows of a device whole blocks of 128 (else why says which).
+bool q4w_heads_ok(const q4::model & m, int n, std::string * why = nullptr);
 
 // Plans the weights of m (throws q4::error: a type no device decoder reads, a fused attn_qkv, a layer that does not
 // fit, ...). The plan keeps pointers into m: m must outlive it.

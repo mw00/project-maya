@@ -259,8 +259,8 @@ struct runner {
     }
 
     // KV streaming: the bytes of layer il's region of a page (its K, V and pooled keys, from k_off to the next part)
-    uint64_t kv_region(int il) const {
-        const q4_kv_layout & kl   = *f.kl;
+    uint64_t kv_region(int il) const { return kv_region(*f.kl, il); }
+    static uint64_t kv_region(const q4_kv_layout & kl, int il) {
         const uint64_t       last = kl.kp_off.empty() || kl.kp_off[(size_t) il] == q4_none ? kl.v_off[(size_t) il]
                                                                                           : kl.kp_off[(size_t) il];
         uint64_t end = kl.page_bytes;
@@ -277,7 +277,12 @@ struct runner {
     // KV streaming in a prompt step: pages lo .. hi-1 of the step's slot, layer il's region, into the VRAM stage;
     // returns the view of the stage (page k at k * region bytes)
     q4a_kv kv_staged(int il, const q4a_kv & kv, int32_t lo, int32_t hi) {
-        const uint64_t rb = kv_region(il);
+        return kv_staged(kv_region(il), kv, lo, hi, f.kv_stage, f.stage_tab);
+    }
+    // the region rb (bytes from k_off) of pages [lo, hi) of the step's sequence into stage (on f.L's device); the view
+    // of the stage with the page table stage_tab
+    q4a_kv kv_staged(uint64_t rb, const q4a_kv & kv, int32_t lo, int32_t hi, uint8_t * stage,
+                     const int32_t * stage_tab) {
         if (hi > lo) {
             q4a_fb g  = fb0(q4fb_kv_stage);
             g.T       = hi - lo;
@@ -285,15 +290,15 @@ struct runner {
             g.pool0   = lo;
             g.n_pools = hi;
             g.kv      = kv;
-            g.y       = reinterpret_cast<float *>(f.kv_stage);
+            g.y       = reinterpret_cast<float *>(stage);
             f.fb->fb(f.L, g);
         }
         q4a_kv s      = kv;
-        s.pages       = f.kv_stage;
+        s.pages       = stage;
         s.pages_host  = nullptr;
         s.n_dev_pages = 0;
         s.page_bytes  = rb;
-        s.page_tab    = f.stage_tab;
+        s.page_tab    = stage_tab;
         s.v_off       = kv.v_off - kv.k_off;
         s.kp_off      = kv.kp_off >= kv.k_off ? kv.kp_off - kv.k_off : 0;
         s.k_off       = 0;
@@ -395,7 +400,198 @@ struct runner {
     }
 
     // ---- gated DeltaNet (G9's kernels; q4_ref.cpp gdn_layer)
+    // the helpers below launch on another device's compute queue while one of these lives (tensor parallel by heads)
+    struct on_device {
+        runner &  r;
+        q4_launch keep;
+        on_device(runner & rr, int dev) : r(rr), keep(rr.f.L) { r.f.L = q4_launch{dev, q4_queue_compute}; }
+        ~on_device() { r.f.L = keep; }
+    };
+
+    // tensor parallel by heads: device k's input, its copy of B_CUR (device 0: B_CUR itself)
+    const float * heads_input(q4_fwd_htp & X, int k) {
+        if (k == 0) {
+            return B(B_CUR);
+        }
+        f.ops->copy_peer(X.dev, X.in, f.L.dev, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+        return X.in;
+    }
+
+    // tensor parallel by heads: device k's rows [T][n] of its heads' output (src on device X.dev) into columns of y on
+    // the first device: runs of `run` columns, run j from src column j * run to y column y0[j]
+    void heads_gather(q4_fwd_htp & X, int k, const float * src, int64_t n, float * y, int64_t ldy,
+                      const std::vector<int64_t> & y0, int64_t run) {
+        if (k > 0) {
+            f.ops->copy_peer(f.L.dev, X.back, X.dev, src, (size_t) (T * n) * sizeof(float));
+            src = X.back;
+        }
+        for (size_t j = 0; j < y0.size(); ++j) {
+            q4a_fb c = fb0(q4fb_cols_put);
+            c.T      = (int32_t) T;
+            c.n      = (int32_t) run;
+            c.a      = src + (int64_t) j * run;
+            c.lda    = (int32_t) n;
+            c.y      = y;
+            c.ldy    = (int32_t) ldy;
+            c.k0     = (int32_t) y0[j];
+            f.fb->fb(f.L, c);
+        }
+    }
+
+    // ---- tensor parallel by heads, a gated DeltaNet layer: each device its key heads K_d and the value heads that
+    // read them (q4w_gdn_split), a gated DeltaNet of its own over its local state; the outputs gathered into B_Y
+    void gdn_heads(int il) {
+        const int     n   = (int) f.htp.size();
+        const int64_t S   = hp.ssm_d_state, Hk = hp.ssm_n_group, Hv = hp.ssm_dt_rank, Hkl = Hk / n, Hvl = Hv / n;
+        const int64_t cdl = (2 * Hkl + Hvl) * S, vdl = Hvl * S, ldq = cdl + vdl, ldb = 2 * Hvl;
+        for (int k = n - 1; k >= 0; --k) {  // the further devices first: they work while the first does its heads
+            q4_fwd_htp &      X  = f.htp[(size_t) k];
+            const q4w_layer & V  = (*X.views)[(size_t) il];
+            const float *     in = heads_input(X, k);
+            {
+                on_device od(*this, X.dev);
+                if (V.qkvz.data != nullptr) {
+                    mm(V.qkvz, in, d.E, T, X.qkvz, ldq);
+                } else {
+                    mm(V.qkv, in, d.E, T, X.qkvz, ldq);
+                    mm(V.z, in, d.E, T, X.qkvz + cdl, ldq);
+                }
+                if (V.ba.data != nullptr) {
+                    mm(V.ba, in, d.E, T, X.ba, ldb);
+                } else {
+                    mm(V.beta, in, d.E, T, X.ba, ldb);
+                    mm(V.alpha, in, d.E, T, X.ba + Hvl, ldb);
+                }
+                q4a_gdn ga{};
+                ga.seq.step     = reinterpret_cast<const q4_step *>(X.rec);
+                ga.seq.rec      = X.rec;
+                ga.seq.T_cap    = f.T_cap;
+                ga.st.base       = X.state;
+                ga.st.slot_bytes = f.htp_sl->slot_bytes;
+                ga.st.off        = f.htp_sl->conv[(size_t) il];
+                ga.ssm_off       = f.htp_sl->ssm[(size_t) il];
+                ga.Hk            = (int32_t) Hkl;
+                ga.Hv            = (int32_t) Hvl;
+                ga.S             = (int32_t) S;
+                ga.dc            = (int32_t) hp.ssm_d_conv;
+                ga.eps           = hp.f_norm_rms_eps;
+                ga.qkv           = X.qkvz;
+                ga.ld_qkv        = (int32_t) ldq;
+                ga.z             = X.qkvz + cdl;
+                ga.ld_z          = (int32_t) ldq;
+                ga.b             = X.ba;
+                ga.ld_b          = (int32_t) ldb;
+                ga.al            = X.ba + Hvl;
+                ga.ld_al         = (int32_t) ldb;
+                ga.conv_w        = V.conv1d.data;
+                ga.dt            = V.dt.data;
+                ga.a             = V.a.data;
+                ga.norm_w        = V.ssm_norm.data;
+                ga.x             = X.gx;
+                ga.x_raw         = nullptr;
+                ga.beta          = X.beta;
+                ga.g             = X.g;
+                ga.o             = X.o;
+                ga.y             = X.y;
+                ga.ld_y          = (int32_t) vdl;
+                ga.wy            = nullptr;
+                ga.wy_floats     = 0;
+                f.ops->gdn_conv(f.L, ga);
+                f.ops->gdn_prep(f.L, ga);
+                f.ops->gdn_scan(f.L, ga);
+                f.ops->gdn_out(f.L, ga);
+            }
+        }
+        for (int k = 0; k < n; ++k) {  // (after every device's work is queued: the first device's own runs meanwhile)
+            std::vector<int64_t> y0;   // value heads [m Hk + k Hkl, ..) for each m < Hv / Hk
+            for (int64_t m = 0; m < Hv / Hk; ++m) {
+                y0.push_back((m * Hk + k * Hkl) * S);
+            }
+            heads_gather(f.htp[(size_t) k], k, f.htp[(size_t) k].y, vdl, B(B_Y), d.vd, y0, Hkl * S);
+        }
+    }
+
+    // ---- tensor parallel by heads, an attention layer: each device its query heads and the kv heads they read, its
+    // K/V in its local pages; the QSA indexer ran on the first device (picked: its pools, host copy in f.h_i)
+    void attn_heads(int il, const int32_t * picked, int32_t n_top) {
+        const int     n    = (int) f.htp.size();
+        const int64_t hd   = d.hd, nh = hp.n_head[(size_t) il] / n, nkvh = hp.n_head_kv[(size_t) il] / n;
+        const int64_t nq   = nh * hd, nkv = nkvh * hd, nq_all = nq * n;
+        const q4_kv_layout & kl = *f.htp_kl;
+        for (int k = n - 1; k >= 0; --k) {
+            q4_fwd_htp &      X  = f.htp[(size_t) k];
+            const q4w_layer & V  = (*X.views)[(size_t) il];
+            const float *     in = heads_input(X, k);
+            const int32_t *   pk = picked;
+            if (k > 0 && picked != nullptr) {
+                f.ops->copy_peer(X.dev, X.picked, f.L.dev, picked, (size_t) (T * n_top) * sizeof(int32_t));
+                pk = X.picked;
+            }
+            const float * rope = reinterpret_cast<const float *>(X.rec + st.off_rope);
+            q4a_kv        kv{};
+            kv.pages       = X.pages;
+            kv.pages_host  = X.pages_host;
+            kv.n_dev_pages = X.n_dev_pages;
+            kv.page_bytes = kl.page_bytes;
+            kv.page_cells = kl.page_cells;
+            kv.page_tab   = X.page_tab;
+            kv.max_pages  = f.max_pages;
+            kv.k_off      = kl.k_off[(size_t) il];
+            kv.v_off      = kl.v_off[(size_t) il];
+            kv.kp_off     = 0;
+            kv.kv_type    = kl.kv_type;
+            kv.nkv        = (int32_t) nkvh;
+            kv.hd         = (int32_t) hd;
+            kv.n_ctx      = f.n_ctx;
+            {
+                on_device od(*this, X.dev);
+                mm(V.wq, in, d.E, T, X.qf, 2 * nq);
+                norm(X.qf, 2 * hd, X.q, hd, T * nh, hd, V.q_norm, 1, rope, (int32_t) nh);
+                mm(V.wk, in, d.E, T, X.k, nkv);
+                mm(V.wv, in, d.E, T, X.v, nkv);
+                norm(X.k, hd, X.k, hd, T * nkvh, hd, V.k_norm, 1, rope, (int32_t) nkvh);
+                q4a_fb w = fb0(q4fb_kv_write);
+                w.n      = (int32_t) nkv;
+                w.a      = X.k;
+                w.b      = X.v;
+                w.kv     = kv;
+                f.fb->fb(f.L, w);
+                // KV streaming: the layer's region of the sequence's pages staged here (as attn() does on its device)
+                const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
+                const uint64_t rb  = kv_region(kl, il);
+                q4a_kv         kvs = kv;
+                if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
+                    kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
+                }
+                q4a_fb a  = fb0(q4fb_attn);
+                a.a       = X.q;
+                a.lda     = (int32_t) hd;
+                a.b       = X.qf + hd;
+                a.ldb     = (int32_t) (2 * hd);
+                a.y       = X.att;
+                a.ldy     = (int32_t) hd;
+                a.idx     = pk;
+                a.n_top   = n_top;
+                a.kp      = (int32_t) d.kp;
+                a.n_pools = st.n_pools;
+                a.nh      = (int32_t) nh;
+                a.nkv     = (int32_t) nkvh;
+                a.alpha   = 1.0f / std::sqrt((float) hd);
+                a.kv      = kvs;
+                f.fb->fb(f.L, a);
+            }
+        }
+        for (int k = 0; k < n; ++k) {
+            heads_gather(f.htp[(size_t) k], k, f.htp[(size_t) k].att, nq, B(B_ATT), nq_all, {k * nq}, nq);
+        }
+    }
+
     void gdn(int il, const q4w_layer & L) {
+        if (!f.htp.empty() && il < (int) hp.n_layer) {  // tensor parallel by heads
+            gdn_heads(il);
+            mm(L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
+            return;
+        }
         const int64_t ldq = d.cd + d.vd, ldb = 2 * d.Hv;
         if (L.qkvz.data != nullptr) {
             mm(L.qkvz, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
@@ -535,6 +731,11 @@ struct runner {
                 f.ops->copy(f.L, dpick, f.h_i.data(), f.h_i.size() * sizeof(int32_t));
                 picked = dpick;
             }
+        }
+        if (!f.htp.empty() && il < (int) hp.n_layer) {  // tensor parallel by heads
+            attn_heads(il, picked, n_top);
+            mm(L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
+            return;
         }
         mm(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq);
         norm(B(B_QF), 2 * hd, B(B_Q), hd, T * nh, hd, L.q_norm, 1, rope, (int32_t) nh);

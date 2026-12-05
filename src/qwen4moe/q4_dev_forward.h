@@ -23,6 +23,31 @@
 
 class q4_expert_tiers;  // q4_dev_tiers.h
 
+// Tensor parallel by heads (q4w_plan::head_tp): one device's part of the trunk's attention and gated DeltaNet layers -
+// its heads' projections (the plan's heads_dev[dev]), its heads' state and K/V in the local layouts (q4_fwd::htp_sl,
+// htp_kl: the layouts of the model with 1/n of the heads; the page numbers the first device's), and its step's
+// buffers. The first device (entry 0) holds the rest of the step, the QSA indexer among it, and gathers the heads'
+// outputs before o_proj / ssm_out.
+struct q4_fwd_htp {
+    int                            dev         = 0;
+    const std::vector<q4w_layer> * views       = nullptr;  // [n_planned]: this device's heads of each trunk layer
+    uint8_t *                      rec         = nullptr;  // the step record (entry 0: q4_fwd::rec)
+    uint8_t *                      state       = nullptr;  // [n_slots][htp_sl->slot_bytes]
+    uint8_t *                      pages       = nullptr;  // [pages][htp_kl->page_bytes] (streaming: n_dev_pages)
+    uint8_t *                      pages_host  = nullptr;  // KV streaming: page n_dev_pages + i at + i * page_bytes
+    int32_t                        n_dev_pages = 0;
+    uint8_t *                      kv_stage    = nullptr;  // KV streaming: a layer's region of a sequence's pages
+    const int32_t *                stage_tab   = nullptr;
+    const int32_t *                page_tab    = nullptr;  // (entry 0: q4_fwd::page_tab)
+    int32_t *                      picked      = nullptr;  // [T_cap][n_top]: a QSA layer's picked pools (entry 0: none)
+    float *                        in          = nullptr;  // [T_cap][E]: the layer's input (entry 0: none, B_CUR)
+    // [T_cap] rows of: q and gate, q, k, v, the heads' output; the GDN's qkvz, ba, conv output, beta, g, o, y
+    float * qf = nullptr, * q = nullptr, * k = nullptr, * v = nullptr, * att = nullptr;
+    float * qkvz = nullptr, * ba = nullptr, * gx = nullptr, * beta = nullptr, * g = nullptr, * o = nullptr;
+    float * y    = nullptr;
+    float * back = nullptr;  // on the first device: this device's outputs coming back
+};
+
 // Tensor parallel (q4w_options::tp): a further device's buffers for the rows of the split matrices it holds: the
 // product's input copied over, its rows, and (on the layers' device) those rows coming back.
 struct q4_fwd_tp {
@@ -72,7 +97,7 @@ enum : int32_t {
     q4fb_mtp_cat,      // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]   (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
     q4fb_rows_gather,  // y[r][:] = a[idx[r] / k0][:]                   rows T, n (expert parallel: a device's columns)
     q4fb_rows_scatter, // y[idx[r]][:] = a[r][:]                        rows T, n (and their results back)
-    q4fb_cols_put,     // y[r][k0 + i] = a[r][i] (ldy; a's rows n apart): tensor parallel's rows of a part, rows T, n
+    q4fb_cols_put,     // y[r][k0 + i] = a[r][i] (ldy; a's rows lda apart, 0: n): tensor parallel's rows, rows T, n
     q4fb_kv_stage,     // KV streaming: words 0 .. n-1 from kv.k_off of the pages pool0 .. n_pools-1 of the slot into
                        // y (u32 words, page k at k * n): one layer's K, V and pooled keys staged in VRAM, T pages
     q4fb_n_ops
@@ -131,6 +156,9 @@ struct q4_fwd {
     int32_t *       dev_grp = nullptr;    // [4 * (T_cap * k0 + n_expert)]: a grouped FITQ product's tiles, columns' experts
     std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
     std::vector<q4_fwd_tp> tp;            // tensor parallel: per device (index = device; entry 0 unused)
+    std::vector<q4_fwd_htp> htp;          // tensor parallel by heads: per device (empty: the heads not split)
+    const q4_state_layout * htp_sl = nullptr;  // their local state layout (GDN conv / ssm of the trunk)
+    const q4_kv_layout *    htp_kl = nullptr;  // their local K/V page layout (the trunk's attention layers)
     // KV streaming: a prompt step (T > 1) reads one attention layer's K/V region of every page from here (staged once
     // a layer and step) instead of through PCIe per query; stage_tab: [n_slots][max_pages], page k -> k
     uint8_t *       kv_stage  = nullptr;

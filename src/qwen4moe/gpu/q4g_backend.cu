@@ -167,7 +167,7 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
     } else if (OP == q4fb_rows_gather) {
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (a.idx[r] / a.k0) * E + i];
     } else if (OP == q4fb_cols_put) {
-        a.y[(int64_t) r * a.ldy + a.k0 + i] = a.a[(int64_t) r * E + i];
+        a.y[(int64_t) r * a.ldy + a.k0 + i] = a.a[(int64_t) r * (a.lda > 0 ? a.lda : E) + i];
     } else if (OP == q4fb_kv_stage) {  // r: page pool0 + r; i: a word of the layer's region
         const int32_t    k   = a.pool0 + r;
         const int32_t    p   = a.kv.page_tab[(int64_t) a.slot * a.kv.max_pages + k];

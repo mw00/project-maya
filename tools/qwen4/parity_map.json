@@ -1184,12 +1184,12 @@
     "flag:--tp-ffn-rows",
     "setting:IK2_TP"
    ],
-   "status": "partial: --tp N splits the large dense matrices (attention q / o, the linear layers' projections, the shared expert, the output head) by rows over the first N of --gpus, in whole blocks of 128 (a FITQ matrix's part is a record of its own); the step state, attention and recurrence stay on the first GPU (--main-gpu is the first of --gpus); the routed experts spread as with expert parallel. Heads are not split",
-   "cuda": "row-split products (q4_tp_split, mm_split), the parts uploaded per device",
+   "status": "done: --tp N over the first N of --gpus splits the heads - every attention layer's query and kv heads and every gated DeltaNet layer's key heads with the value heads that read them - each GPU with its heads' projections, K/V pages and recurrent state, the outputs gathered in head order (the same bits as one GPU); the output head splits by rows; KV streaming, state save / load, prefix reuse and restore points work on every GPU's heads. Where the heads cannot split (they do not divide, EXL3 projections) the large dense matrices split by rows instead. The main GPU is the first of --gpus (no --main-gpu flag); --tp-chunk / --tp-ffn-rows / IK2_TP are other engines' own tunings of their splits",
+   "cuda": "head-split layers (q4_fwd_htp, attn_heads / gdn_heads, per-GPU local layouts) and row-split products (q4_tp_split, mm_split)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ quant: the same greedy tokens, KLD 0.0615) and the emulation",
+   "tested_on": "two RTX 5060 Ti (CUDA; the FITQ quant and the UD-Q4_K_XL GGUF: the same greedy tokens as one GPU, with KV streaming, MTP drafting, prefix reuse and --parallel 2; KLD 0.0615) and the emulation (bit-identical rows and state records)",
    "qwen4moe": [
     "--tp"
    ],
