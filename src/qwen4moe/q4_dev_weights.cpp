@@ -395,6 +395,47 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
+    // ---- tensor parallel: the large dense matrices' rows over devices 0 .. tp - 1, whole blocks of 128 rows
+    if (opt.tp > 1) {
+        if (opt.tp > p.n_dev || p.n_layer_dev != 1) {
+            throw error("q4w_make_plan: tensor parallel over " + std::to_string(opt.tp) + " devices needs that many, the "
+                        "layers on the first");
+        }
+        std::unordered_map<const uint8_t *, q4w_tensor *> by_data;
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && e.t != w.tok_embd) {
+                by_data[e.t->data] = &e;
+            }
+        }
+        auto mark = [&](const q4_wdesc & v) {
+            const auto it = v.data != nullptr ? by_data.find(v.data) : by_data.end();
+            if (it == by_data.end() || !it->second->tp_parts.empty() || v.n_out % 128 != 0 || v.n_out < 128 * opt.tp) {
+                return;
+            }
+            const int32_t nb = v.n_out / 128;
+            for (int q = 0; q < opt.tp; ++q) {
+                q4_tp_part pt;
+                pt.dev  = q;
+                pt.row0 = nb * q / opt.tp * 128;
+                pt.rows = (nb * (q + 1) / opt.tp - nb * q / opt.tp) * 128;
+                it->second->tp_parts.push_back(pt);
+            }
+        };
+        for (const q4w_layer & L : p.host.layers) {
+            for (q4_wdesc q4w_layer::*f : {&q4w_layer::wq, &q4w_layer::wo, &q4w_layer::qkvz, &q4w_layer::qkv,
+                                           &q4w_layer::z, &q4w_layer::ssm_out, &q4w_layer::gate_sh, &q4w_layer::up_sh,
+                                           &q4w_layer::down_sh}) {
+                mark(L.*f);
+            }
+        }
+        mark(p.host.output);
+    }
+    // a split tensor's bytes on part q's device (its share of the rows, and room for the packing)
+    auto part_bytes = [](const q4w_tensor & e, uint64_t n, size_t q) {
+        return n / (uint64_t) e.t->ne[1] * (uint64_t) e.tp_parts[q].rows + (64u << 10);
+    };
+    std::vector<uint64_t> tp_need((size_t) p.n_dev, 0);
+
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
     const int n_dev  = p.n_dev;
     const int n_ldev = p.n_layer_dev;  // the layers' devices (the rest hold routed experts only)
@@ -410,7 +451,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         if (e.kind == q4w_kind::host || e.t == w.tok_embd) {
             continue;
         }
-        const uint64_t n = alloc_bytes(e);
+        uint64_t n = alloc_bytes(e);
+        for (size_t q = 1; q < e.tp_parts.size(); ++q) {  // tensor parallel: the other parts on their devices
+            tp_need[(size_t) e.tp_parts[q].dev] += part_bytes(e, n, q);
+        }
+        if (!e.tp_parts.empty()) {
+            n = part_bytes(e, n, 0);
+        }
         if (e.layer < 0) {
             head_bytes += n;
         } else if (e.experts) {
@@ -487,8 +534,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     if (w.output_tied && embd != nullptr) {
         need[(size_t) p.head_dev] += alloc_bytes(*embd);  // one tensor: the head's matrix and the embedding
     }
-    for (int d = n_ldev; d < n_dev; ++d) {  // expert parallel: routed experts only
-        room[(size_t) d] = opt.ep_budget[(size_t) (d - n_ldev)];
+    for (int d = n_ldev; d < n_dev; ++d) {  // expert parallel: routed experts only (and tensor parallel's parts)
+        if (tp_need[(size_t) d] > opt.ep_budget[(size_t) (d - n_ldev)]) {
+            throw error("q4w_make_plan: device " + std::to_string(d) + " has " +
+                        gb(opt.ep_budget[(size_t) (d - n_ldev)]) + " for weights; its tensor-parallel rows need " +
+                        gb(tp_need[(size_t) d]));
+        }
+        room[(size_t) d] = opt.ep_budget[(size_t) (d - n_ldev)] - tp_need[(size_t) d];
     }
     for (int d = 0; d < n_ldev; ++d) {
         if (opt.budget.empty()) {
@@ -671,6 +723,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             throw error("tensor " + e.t->name + " (" + gb(e.bytes) + ") is larger than the device's largest allocation (" +
                         gb(max_alloc) + ")");
         }
+        if (!e.tp_parts.empty()) {
+            const uint64_t n = alloc_bytes(e);
+            for (size_t q = 0; q < e.tp_parts.size(); ++q) {
+                p.dev_bytes[(size_t) e.tp_parts[q].dev] += part_bytes(e, n, q);
+            }
+            continue;
+        }
         p.dev_bytes[(size_t) e.dev] += alloc_bytes(e);
     }
     return p;
@@ -796,6 +855,45 @@ struct stager {
 
 }  // namespace
 
+// Tensor parallel: part pt of a split FITQ matrix as a record of its own - its view blocks' stored rows packed in view
+// order: s_row, the output signs (rot_out > 1), the payload (whole stored blocks: 8 bands of tiles, or 128 plain8 rows).
+// Fills the part's slice (offsets into the bytes returned).
+static std::vector<uint8_t> tp_fitq_part(const q4w_tensor & e, const q4_tp_part & pt, q4_fitq_slice & sl) {
+    const q4::fitq_side & fs = *e.fq;
+    const q4::fitq_mat &  m  = fs.mats.at(0);
+    const int64_t         K  = m.K;
+    if (fs.out_block != 128 || pt.row0 % 128 != 0 || pt.rows % 128 != 0) {
+        throw error("tensor " + e.t->name + ": a FITQ part needs whole blocks of 128 rows");
+    }
+    const uint64_t blk_pay = m.code >= 0 ? 4ull * 8ull * (uint64_t) (K / 16) * (uint64_t) q4::fitq_codes()[m.code].W
+                                         : 128ull * (uint64_t) K;
+    const auto     a16     = [](uint64_t v) { return (v + 15) / 16 * 16; };
+    const uint64_t o_out   = a16(2ull * (uint64_t) pt.rows);
+    const uint64_t o_pay   = o_out + a16(m.rot_out > 1 ? 4ull * (uint64_t) (pt.rows / 32) : 0);
+    std::vector<uint8_t> b((size_t) (o_pay + blk_pay * (uint64_t) (pt.rows / 128)), 0);
+    const uint8_t *      pay = m.code >= 0 ? reinterpret_cast<const uint8_t *>(m.streams) : m.u8;
+    for (int32_t i = 0; i < pt.rows / 128; ++i) {
+        const int32_t vb = pt.row0 / 128 + i;
+        const int32_t sb = fs.rows_map.empty() ? vb : fs.rows_map.at((size_t) vb);
+        std::memcpy(b.data() + 256ull * (uint64_t) i, m.s_row + 128 * (int64_t) sb, 256);
+        if (m.rot_out > 1) {
+            std::memcpy(b.data() + o_out + 16ull * (uint64_t) i, m.out_signs + 4 * (int64_t) sb, 16);
+        }
+        std::memcpy(b.data() + o_pay + blk_pay * (uint64_t) i, pay + blk_pay * (uint64_t) sb, (size_t) blk_pay);
+    }
+    sl.code          = m.code;
+    sl.unit          = m.unit;
+    sl.N             = pt.rows;
+    sl.K             = (int32_t) K;
+    sl.rot_in        = m.rot_in;
+    sl.rot_out       = m.rot_out;
+    sl.off_s_row     = 0;
+    sl.off_out_signs = m.rot_out > 1 ? (uint32_t) o_out : 0;
+    sl.off_payload   = (uint32_t) o_pay;
+    sl.span_bytes    = b.size();
+    return b;
+}
+
 void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     if (p.uploaded) {
         throw error("q4w_upload: the plan is uploaded already");
@@ -836,9 +934,48 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
+        // tensor parallel: the parts this device holds (a GGUF part: its rows as stored; a FITQ part: a record of its own)
+        for (q4w_tensor & e : p.tensors) {
+            for (q4_tp_part & pt : e.tp_parts) {
+                if (pt.dev != d) {
+                    continue;
+                }
+                if (e.fq == nullptr) {
+                    const uint64_t rb = q4::row_bytes(e.t->type, e.t->ne[0]);
+                    uint8_t *      q  = take(d, rb * (uint64_t) pt.rows);
+                    st.put(q, e.t->data + rb * (uint64_t) pt.row0, rb * (uint64_t) pt.rows);
+                    pt.w.data = q;
+                    continue;
+                }
+                p.fq_slices.emplace_back(1);
+                std::vector<uint8_t> b = tp_fitq_part(e, pt, p.fq_slices.back()[0]);
+                uint8_t *            q = take(d, b.size());
+                st.put(q, b.data(), b.size());  // (put copies b into its staging before it returns)
+                q4_fitq_desc v;
+                v.slices   = p.fq_slices.back().data();
+                v.n_slices = 1;
+                v.n_signs  = 1;
+                const q4_fitq_desc & h = *e.fq_host;
+                if (h.in_signs != nullptr) {
+                    const uint64_t n = 4 * (uint64_t) ((e.t->ne[0] + 31) / 32);
+                    uint8_t *      s = take(d, n);
+                    st.put(s, h.in_signs, n);
+                    v.in_signs = reinterpret_cast<const uint32_t *>(s);
+                }
+                if (h.in_perm != nullptr) {
+                    const uint64_t n = 4 * (uint64_t) e.fq->in_perm.size();
+                    uint8_t *      s = take(d, n);
+                    st.put(s, h.in_perm, n);
+                    v.in_perm = reinterpret_cast<const int32_t *>(s);
+                }
+                p.fq_descs.push_back(v);
+                pt.w.data = q;
+                pt.w.fq   = &p.fq_descs.back();
+            }
+        }
         // the matrices: the file's bytes, unchanged
         for (q4w_tensor & e : p.tensors) {
-            if (e.kind != q4w_kind::raw || e.dev != d) {
+            if (e.kind != q4w_kind::raw || e.dev != d || !e.tp_parts.empty()) {
                 continue;
             }
             if (!e.experts) {
@@ -898,7 +1035,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         // expert-parallel device: those of the expert tensors it holds experts of)
         for (q4w_tensor & e : p.tensors) {
             const bool here = e.dev == d || ((size_t) d < e.ep_dtable.size() && e.ep_dtable[(size_t) d] != nullptr);
-            if (e.kind != q4w_kind::raw || !here || e.fq_host == nullptr) {
+            if (e.kind != q4w_kind::raw || !here || e.fq_host == nullptr || !e.tp_parts.empty()) {
                 continue;
             }
             q4_fitq_desc v = *e.fq_host;
@@ -947,6 +1084,30 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             return v;
         }
         const q4w_tensor * e = raw.at(h.data);
+        if (!e->tp_parts.empty()) {  // tensor parallel: part 0's bytes, the whole shape, and the split
+            if (e->tp_split == nullptr) {
+                std::vector<q4_tp_part> parts = e->tp_parts;
+                for (q4_tp_part & pt : parts) {
+                    q4_wdesc w2 = h;
+                    w2.data     = pt.w.data;
+                    w2.n_out    = pt.rows;
+                    w2.fq       = pt.w.fq;
+                    w2.tp       = nullptr;
+                    pt.w        = w2;
+                }
+                p.tp_part_store.push_back(std::move(parts));
+                q4_tp_split sp;
+                sp.n_parts = (int32_t) p.tp_part_store.back().size();
+                sp.parts   = p.tp_part_store.back().data();
+                p.tp_splits.push_back(sp);
+                const_cast<q4w_tensor *>(e)->tp_split = &p.tp_splits.back();
+            }
+            v.data    = e->tp_split->parts[0].w.data;
+            v.fq      = e->tp_split->parts[0].w.fq;
+            v.experts = nullptr;
+            v.tp      = e->tp_split;
+            return v;
+        }
         v.data               = nullptr;
         v.experts            = nullptr;
         if (e->dptr != nullptr) {
@@ -1047,6 +1208,10 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.expert_ptrs.clear();
         e.ep_ptrs.clear();
         e.ep_dtable.clear();
+        e.tp_split = nullptr;
+        for (q4_tp_part & pt : e.tp_parts) {
+            pt.w = q4_wdesc{};
+        }
         e.fq_dev.clear();
     }
     p.dev      = q4w_views{};

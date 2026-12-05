@@ -1184,12 +1184,18 @@
     "flag:--tp-ffn-rows",
     "setting:IK2_TP"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: --tp N splits the large dense matrices (attention q / o, the linear layers' projections, the shared expert, the output head) by rows over the first N of --gpus, in whole blocks of 128 (a FITQ matrix's part is a record of its own); the step state, attention and recurrence stay on the first GPU (--main-gpu is the first of --gpus); the routed experts spread as with expert parallel. Heads are not split",
+   "cuda": "row-split products (q4_tp_split, mm_split), the parts uploaded per device",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ quant: the same greedy tokens, KLD 0.0615) and the emulation",
+   "qwen4moe": [
+    "--tp"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "expert-parallel",

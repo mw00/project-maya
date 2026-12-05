@@ -26,7 +26,8 @@
 //   kept     a whole conversation set aside, written to its file and read back by the next start (q4_convo, the serve
 //            contract's test_32 without the protocol): the next prompt continues it with the reference's token
 //   ep       expert parallel (gpu_backend_options::devices {0, 1}: the routed experts spread over two devices, half
-//            of each layer's on the second): the prompt rows and greedy decode rows bit for bit those of one device
+//            of each layer's on the second), then with tp 2 (the large dense matrices' rows split over the two too):
+//            the prompt rows and greedy decode rows bit for bit those of one device
 //            (the same kernels on the same rows); the emulation runs it with two devices (Q4_EMU_DEVICES, set to 2
 //            here unless given), a GPU build when the machine has two
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
@@ -676,8 +677,8 @@ void test_budget(const std::string & name) {
 
 }  // namespace
 
-// Expert parallel on two devices against one device: the same bits (see the header).
-void run_ep(const std::string & name, int n_prompt, int n_dec) {
+// Expert parallel on two devices (and with tp 2, tensor parallel too) against one device: the same bits (the header).
+void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     int n_dev = 0;
     Q4G_CHECK(Q4G(GetDeviceCount)(&n_dev));
     if (n_dev < 2) {
@@ -694,10 +695,14 @@ void run_ep(const std::string & name, int n_prompt, int n_dec) {
     go.repeatable = true;
     auto one      = q4::make_gpu_backend(*m, go);
     go.devices    = {0, 1};
+    go.tp         = tp;
     auto two      = q4::make_gpu_backend(*m, go);
-    std::printf("expert parallel (%s): %s\n", name.c_str(), two->info().description.c_str());
+    std::printf("expert parallel%s (%s): %s\n", tp > 1 ? " and tensor parallel" : "", name.c_str(),
+                two->info().description.c_str());
     CHECK(two->info().description.find("expert parallel") != std::string::npos,
           "%s: two devices given, no expert parallel in the description", name.c_str());
+    CHECK(tp <= 1 || two->info().description.find("tensor parallel") != std::string::npos,
+          "%s: --tp 2 given, no tensor parallel in the description", name.c_str());
     const std::vector<int32_t> p  = tokens(n_prompt, (uint32_t) V, 11);
     const int32_t              s1 = one->seq_new(), s2 = two->seq_new();
     std::vector<float>         r1 = append(*one, s1, p, q4::logits_mode::all);
@@ -711,7 +716,8 @@ void run_ep(const std::string & name, int n_prompt, int n_dec) {
         CHECK(r1.size() == r2.size() && std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0,
               "%s: expert parallel's decode row %d differs from one device's", name.c_str(), i);
     }
-    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits\n", "expert parallel", n_prompt, n_dec);
+    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits\n", tp > 1 ? "tensor parallel" : "expert parallel",
+                n_prompt, n_dec);
 }
 
 int main(int argc, char ** argv) {
@@ -734,7 +740,8 @@ int main(int argc, char ** argv) {
     }
 #endif
     try {
-        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3);
+        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 1);
+        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 2);
     } catch (const std::exception & e) {
         CHECK(false, "expert parallel: %s", e.what());
     }

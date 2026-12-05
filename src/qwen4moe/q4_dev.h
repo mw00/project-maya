@@ -302,6 +302,9 @@ struct gpu_backend_options {
     // context VRAM is short for), 0 off (pages in VRAM, or all of them in RAM), 1 on
     int                kv_streaming = -1;
     int64_t            kv_resident  = 0;              // cells a sequence keeps in VRAM when streaming (0: 16384)
+    // tensor parallel: the large dense matrices' rows split over the first tp devices (q4w_options::tp); needs
+    // devices with at least tp entries (the routed experts spread over all of them as with expert parallel)
+    int                tp           = 1;
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

@@ -113,6 +113,10 @@ struct runner {
     void mm_on(const q4_launch & l, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y,
                int64_t ldy, int32_t epi = 0, float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr,
                int64_t ldy2 = 0, const int32_t * cols = nullptr) {
+        if (w.tp != nullptr && l.dev == f.L.dev) {  // tensor parallel: each part's rows on its device
+            mm_split(w, x, ldx, Tn, y, ldy, epi, alpha, y2, cols);
+            return;
+        }
         if (w.data == nullptr) {
             throw error("GPU backend: a weight the step needs is not on the device");
         }
@@ -134,6 +138,37 @@ struct runner {
 
     // the grouped product of a layer's routed experts (a FITQ expert tensor: gpu/q4k_fitq.h): one launch over the
     // tiles (expert, first column position, columns), column position c reading x row cols[c] into y row cols[c]
+    // tensor parallel (q4w_options::tp): the input over to every further part's device, each part's rows there while
+    // part 0 runs here, then the rows back into y's columns (the same kernels on the same rows: one device's bits)
+    void mm_split(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi,
+                  float alpha, float * y2, const int32_t * cols) {
+        if (cols != nullptr || y2 != nullptr || (epi != q4_epi_none && epi != q4_epi_scale)) {
+            throw error("GPU backend: a split matrix with a column gather or a row-dependent epilogue is not built");
+        }
+        const q4_tp_split & S  = *w.tp;
+        const size_t        nx = (size_t) ((Tn - 1) * ldx + w.n_in) * sizeof(float);
+        for (int32_t q = 1; q < S.n_parts; ++q) {
+            const q4_tp_part & P = S.parts[q];
+            const q4_fwd_tp &  X = f.tp.at((size_t) P.dev);
+            f.ops->copy_peer(P.dev, X.x, f.L.dev, x, nx);
+            mm_on(q4_launch{P.dev, q4_queue_compute}, P.w, X.x, ldx, Tn, X.y, P.rows, epi, alpha);
+        }
+        mm_on(f.L, S.parts[0].w, x, ldx, Tn, y, ldy, epi, alpha);
+        for (int32_t q = 1; q < S.n_parts; ++q) {
+            const q4_tp_part & P = S.parts[q];
+            const q4_fwd_tp &  X = f.tp.at((size_t) P.dev);
+            f.ops->copy_peer(f.L.dev, X.back, P.dev, X.y, (size_t) Tn * (size_t) P.rows * sizeof(float));
+            q4a_fb c = fb0(q4fb_cols_put);
+            c.T      = (int32_t) Tn;
+            c.n      = P.rows;
+            c.a      = X.back;
+            c.y      = y;
+            c.ldy    = (int32_t) ldy;
+            c.k0     = P.row0;
+            f.fb->fb(f.L, c);
+        }
+    }
+
     void mm_grouped(const q4_wdesc & w, const float * x, int64_t ldx, int64_t n_cols, float * y, int64_t ldy,
                     const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert,
                     int32_t tile_max, const q4_launch * on = nullptr) {

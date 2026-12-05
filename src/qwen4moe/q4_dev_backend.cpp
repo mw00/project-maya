@@ -244,13 +244,23 @@ class dev_backend final : public q4::backend {
         // expert parallel (--gpus with two devices or more): every further device holds routed experts and computes
         // them (q4_dev_forward.h q4_fwd_ep); its buffers come first, its weights get the rest of its memory
         const int      n_ep    = opt.devices.size() > 1 ? ops_->n_devices() - 1 : 0;
+        if (opt.tp < 1 || opt.tp > n_ep + 1) {
+            throw error("GPU backend: tensor parallel over " + std::to_string(opt.tp) + " GPUs needs --gpus with at least "
+                        "that many");
+        }
+        wo.tp = opt.tp;
         const uint64_t ep_rows = (uint64_t) Tc_ * (uint64_t) k0;
         int64_t        nff_max = 1;
         for (uint32_t x : hp.n_ff_exp) {
             nff_max = std::max<int64_t>(nff_max, x);
         }
+        // tensor parallel's buffers on a part's device (and as many on the first for the rows coming back): the input
+        // and the rows of a step's widest product, the output head's at 64 rows
+        const uint64_t tp_bytes = opt.tp > 1 ? 4 * ((uint64_t) Tc_ * (4 * (uint64_t) hp.n_embd + 16384) +
+                                                    64 * ((uint64_t) hp.n_vocab / (uint64_t) opt.tp + 128))
+                                             : 0;
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
-                                      16 * (ep_rows + hp.n_expert) + (4u << 10);
+                                      16 * (ep_rows + hp.n_expert) + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
         uint64_t    kv_rb = 0;  // the largest attention layer's region of a page (the prompt steps' stage)
         for (uint32_t il = 0; il < hp.n_layer_all && il < kl_.k_off.size(); ++il) {
@@ -268,7 +278,8 @@ class dev_backend final : public q4::backend {
         }
         const uint64_t kv_stage = kv_rb * (uint64_t) max_pg_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_;
         need.kv_window = kv_win_ < max_pg_ ? kl_.page_bytes * (uint64_t) kv_dev + kv_stage : 0;
-        need.fixed += (uint64_t) n_ep * (8 * ep_rows * hp.n_embd + 4 * ep_rows + (4u << 10));
+        need.fixed += (uint64_t) n_ep * (8 * ep_rows * hp.n_embd + 4 * ep_rows + (4u << 10)) +
+                      tp_bytes * (uint64_t) (opt.tp > 1 ? opt.tp - 1 : 0);
         for (int dv = 1; dv <= n_ep; ++dv) {
             const uint64_t u = q4_dev_usable(ops_->info(dv), opt.vram_reserve, q4::os::query_memory(), knobs.vram_cap);
             // its buffers and the products' scratch the backend grows on first use (gpu/q4g_backend.cu)
@@ -368,6 +379,31 @@ class dev_backend final : public q4::backend {
             X.idx0 = static_cast<int32_t *>(take(4 * ep_rows));
             f_.ep.push_back(std::move(X));
         }
+        // tensor parallel: each part device's input and rows, and the rows' landing place here, sized by the plan's parts
+        if (opt.tp > 1) {
+            uint64_t xin = 0, rows = 0;
+            for (const q4w_tensor & t : plan_.tensors) {
+                for (size_t q = 1; q < t.tp_parts.size(); ++q) {
+                    const bool head = t.layer < 0;
+                    xin             = std::max<uint64_t>(xin, (uint64_t) t.t->ne[0] * (head ? out_cap_ : Tc_));
+                    rows = std::max<uint64_t>(rows, (uint64_t) t.tp_parts[q].rows * (head ? out_cap_ : Tc_));
+                }
+            }
+            f_.tp.resize((size_t) opt.tp);
+            for (int dv = 1; dv < opt.tp; ++dv) {
+                q4_fwd_tp & X = f_.tp[(size_t) dv];
+                X.dev         = dv;
+                X.x           = static_cast<float *>(ep_take(dv, 4 * std::max<uint64_t>(xin, 1)));
+                X.y           = static_cast<float *>(ep_take(dv, 4 * std::max<uint64_t>(rows, 1)));
+                X.back        = static_cast<float *>(take(4 * std::max<uint64_t>(rows, 1)));
+            }
+            int n_split = 0;
+            for (const q4w_tensor & t : plan_.tensors) {
+                n_split += t.tp_parts.empty() ? 0 : 1;
+            }
+            tp_note_ = ", tensor parallel over " + std::to_string(opt.tp) + " GPUs (" + std::to_string(n_split) +
+                       " matrices split by rows)";
+        }
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
         }
@@ -417,6 +453,7 @@ class dev_backend final : public q4::backend {
             info_.description += ", expert parallel: " + dj.name + " holds " + std::to_string(held) +
                                  " routed experts (" + fmt_mib(plan_.dev_bytes[(size_t) dv]) + ")";
         }
+        info_.description += tp_note_;
         if (mtp_) {
             info_.description += ", MTP block";
         }
@@ -1506,6 +1543,7 @@ class dev_backend final : public q4::backend {
     std::vector<void *>              allocs_;
     std::vector<std::pair<int, void *>> ep_allocs_;  // expert parallel: the further devices' buffers
     int32_t                          kv_win_  = 0;  // KV streaming: pages a sequence keeps in VRAM (0: no streaming)
+    std::string                      tp_note_;
     uint64_t                         kv_host_ = 0;  // and the pinned bytes of its pages in RAM
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;

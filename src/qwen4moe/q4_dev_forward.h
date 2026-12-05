@@ -23,6 +23,15 @@
 
 class q4_expert_tiers;  // q4_dev_tiers.h
 
+// Tensor parallel (q4w_options::tp): a further device's buffers for the rows of the split matrices it holds: the
+// product's input copied over, its rows, and (on the layers' device) those rows coming back.
+struct q4_fwd_tp {
+    int     dev  = 0;
+    float * x    = nullptr;  // on dev
+    float * y    = nullptr;  // on dev
+    float * back = nullptr;  // on the layers' device
+};
+
 // Expert parallel (q4w_options::ep_budget): a further device that computes the routed experts it holds. At an MoE
 // layer the step gathers the input rows of the columns routed to its experts (compactly, expert by expert), copies
 // them over, runs the products there while the layers' device computes the other experts, and scatters the results
@@ -63,6 +72,7 @@ enum : int32_t {
     q4fb_mtp_cat,      // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]   (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
     q4fb_rows_gather,  // y[r][:] = a[idx[r] / k0][:]                   rows T, n (expert parallel: a device's columns)
     q4fb_rows_scatter, // y[idx[r]][:] = a[r][:]                        rows T, n (and their results back)
+    q4fb_cols_put,     // y[r][k0 + i] = a[r][i] (ldy; a's rows n apart): tensor parallel's rows of a part, rows T, n
     q4fb_kv_stage,     // KV streaming: words 0 .. n-1 from kv.k_off of the pages pool0 .. n_pools-1 of the slot into
                        // y (u32 words, page k at k * n): one layer's K, V and pooled keys staged in VRAM, T pages
     q4fb_n_ops
@@ -120,6 +130,7 @@ struct q4_fwd {
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
     int32_t *       dev_grp = nullptr;    // [4 * (T_cap * k0 + n_expert)]: a grouped FITQ product's tiles, columns' experts
     std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
+    std::vector<q4_fwd_tp> tp;            // tensor parallel: per device (index = device; entry 0 unused)
     // KV streaming: a prompt step (T > 1) reads one attention layer's K/V region of every page from here (staged once
     // a layer and step) instead of through PCIe per query; stage_tab: [n_slots][max_pages], page k -> k
     uint8_t *       kv_stage  = nullptr;

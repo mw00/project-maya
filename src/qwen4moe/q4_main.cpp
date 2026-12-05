@@ -269,6 +269,7 @@ struct args {
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
     std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: expert parallel)
     int                      kv_streaming = -1;  // --kv-streaming auto|on|off (a GPU backend's)
+    int                      tp           = 1;   // --tp N: tensor parallel over the first N of --gpus
     int64_t                  kv_resident  = 0;   // --kv-resident N: cells a sequence keeps in VRAM when streaming
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
@@ -366,6 +367,8 @@ const char * const USAGE =
     "  --kv-streaming auto|on|off  the KV pages in pinned RAM with every sequence's newest --kv-resident cells in\n"
     "                           VRAM (auto: when VRAM is short of a long context's pages); a GPU backend's\n"
     "  --kv-resident N          cells a sequence keeps in VRAM when streaming (default 16384)\n"
+    "  --tp N                   tensor parallel: the large dense matrices' rows split over the first N of --gpus\n"
+    "                           (the first holds the layers' state; the routed experts spread as with --gpus)\n"
     "  --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
@@ -767,6 +770,16 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--tp") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return "--tp needs a number of GPUs";
+            }
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 1 || n > 16) {
+                return "--tp needs a number of GPUs from 1 to 16";
+            }
+            a.tp = (int) n;
         } else if (f == "--kv-streaming") {
             if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "1" && v != "0")) {
                 return "--kv-streaming needs auto, on or off";
@@ -1185,6 +1198,7 @@ int run(int argc, char ** argv) {
             g.repeatable = a.repeatable;  // the canonical paths only
             g.devices    = a.gpus;        // two or more: the routed experts spread over them (expert parallel)
             g.kv_streaming = a.kv_streaming;
+            g.tp           = a.tp;
             g.kv_resident  = a.kv_resident;
             return q4::make_gpu_backend(mm, g);
         }

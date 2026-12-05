@@ -131,6 +131,9 @@ struct q4w_tensor {
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots (on dev)
     std::vector<uint8_t *>  ep_ptrs;             // expert parallel: the slots of experts on other devices
     std::vector<void *>     ep_dtable;           // and each device's table ([n_dev]; nullptr: none there)
+    // tensor parallel: the row parts (the plan sets dev, row0, rows; q4w_upload the parts' views); empty: not split
+    std::vector<q4_tp_part> tp_parts;
+    const q4_tp_split *     tp_split = nullptr;  // (q4w_upload) the device views' split, over tp_parts
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
     // a FITQ tensor (q4_fitq.h): its side data; its experts are records of their own sizes (expert_bytes: the
     // largest, a slot's size), always in per-expert slots and a table
@@ -163,6 +166,9 @@ struct q4w_options {
     // device, each layer's experts spread evenly (the device with fewest of that layer that has room), and a device
     // computes the experts it holds (q4_dev_forward.cpp). Empty: one device or a layer split.
     std::vector<uint64_t> ep_budget;
+    // tensor parallel: the large dense matrices (attention q / o, the linear layers' projections, the shared expert,
+    // the output head) split by rows, whole blocks of 128, over devices 0 .. tp - 1 (the further ones are ep_budget's)
+    int                   tp = 1;
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -200,6 +206,8 @@ struct q4w_plan {
     std::deque<q4_fitq_desc>               fq_descs;
     std::deque<std::vector<uint32_t>>      fq_signs;
     std::deque<std::vector<int32_t>>       fq_ints;
+    std::deque<q4_tp_split>                tp_splits;  // tensor parallel: one per split tensor (stable addresses)
+    std::deque<std::vector<q4_tp_part>>    tp_part_store;
     std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
 
     q4w_plan()                              = default;

@@ -162,6 +162,8 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (r / a.k0) * E + i];
     } else if (OP == q4fb_rows_gather) {
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (a.idx[r] / a.k0) * E + i];
+    } else if (OP == q4fb_cols_put) {
+        a.y[(int64_t) r * a.ldy + a.k0 + i] = a.a[(int64_t) r * E + i];
     } else if (OP == q4fb_kv_stage) {  // r: page pool0 + r; i: a word of the layer's region
         const int32_t    k   = a.pool0 + r;
         const int32_t    p   = a.kv.page_tab[(int64_t) a.slot * a.kv.max_pages + k];
@@ -430,6 +432,7 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_rows_gather, a.n, a.T)
         Q4FB_ELEM(q4fb_rows_scatter, a.n, a.T)
         Q4FB_ELEM(q4fb_kv_stage, a.n, a.T)
+        Q4FB_ELEM(q4fb_cols_put, a.n, a.T)
         Q4FB_ELEM(q4fb_moe_combine, a.n, a.T)
         Q4FB_ELEM(q4fb_ple_gated, a.n, (int64_t) a.T * a.hc)
         Q4FB_ELEM(q4fb_kv_write, (int64_t) a.kv.nkv * a.kv.hd, a.T)
@@ -480,6 +483,7 @@ void q4fb_check() {
     Q4FB_CK(q4fb_rows_gather)
     Q4FB_CK(q4fb_rows_scatter)
     Q4FB_CK(q4fb_kv_stage)
+    Q4FB_CK(q4fb_cols_put)
     Q4FB_CK(q4fb_moe_combine)
     Q4FB_CK(q4fb_ple_gated)
     Q4FB_CK(q4fb_kv_write)

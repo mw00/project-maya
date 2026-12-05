@@ -27,6 +27,8 @@
     X(Q4_K) X(Q5_K) X(Q6_K) X(Q8_0) X(IQ4_XS) X(IQ3_S) X(IQ3_XXS) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_M) X(IQ1_S)  \
     X(BF16) X(F16) X(F32) X(MXFP4) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q2_K) X(Q3_K) X(IQ4_NL) X(F8_E4M3) X(NVFP4)
 
+struct q4_tp_split;  // below: a matrix whose rows are split over devices (tensor parallel)
+
 // One weight on a device: n_out rows of n_in values of `type`, in the GGUF block layout. A 2-D weight has
 // expert_stride == 0 and experts == nullptr; a 3-D expert tensor [n_expert][n_out][n_in] has its expert e at
 // data + e * expert_stride when every expert is resident, else at experts[e] (a device table filled by the expert
@@ -44,6 +46,22 @@ struct q4_wdesc {
     // points at host memory); fq_slice the slice (routed expert) this 2-D view is (expert_view sets it).
     const struct q4_fitq_desc * fq       = nullptr;
     int32_t                     fq_slice = 0;
+    // tensor parallel (host memory; the step reads it, never a kernel): the matrix's rows in parts on several devices;
+    // this view is then the whole matrix's shape over part 0's bytes
+    const struct q4_tp_split *  tp       = nullptr;
+};
+
+// Tensor parallel: rows row0 .. row0 + rows - 1 of a matrix on device dev, as their own matrix there (w: n_out = rows;
+// a FITQ part is a record of its own, its row blocks packed in view order). Part 0 is on the layers' device, row0 0.
+struct q4_tp_part {
+    int32_t  dev  = 0;
+    int32_t  row0 = 0, rows = 0;
+    q4_wdesc w;
+};
+
+struct q4_tp_split {
+    int32_t            n_parts = 0;
+    const q4_tp_part * parts   = nullptr;
 };
 
 // One slice (routed expert) of a FITQ matrix: its record's parameters, parts as offsets into its span.

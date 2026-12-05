@@ -213,7 +213,9 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots (on
     // the layers' device: expert parallel's further devices come in pass 2)
     const std::vector<uint64_t> ep_budget = wo.ep_budget;
+    const int                   tp        = wo.tp;  // (tensor parallel needs pass 2's devices)
     wo.ep_budget.clear();
+    wo.tp = 1;
     wo.budget.clear();
     wo.ram_experts = UINT64_MAX;
     wo.hot.clear();
@@ -277,7 +279,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     } else if (s.kv_ram) {
         s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
     }
-    if (budget >= w_all && k.experts_vram_pct < 0 && ep_budget.empty()) {  // every expert in VRAM
+    if (budget >= w_all && k.experts_vram_pct < 0 && ep_budget.empty() && tp <= 1) {  // every expert in VRAM
         s.budget      = UINT64_MAX;
         s.ram_experts = 0;
         plan          = std::move(p1);
@@ -291,6 +293,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     s.hot  = wo.hot;
     wo.budget.assign(1, budget);
     wo.ep_budget     = ep_budget;
+    wo.tp            = tp;
     wo.ram_experts   = UINT64_MAX;
     const q4w_plan q = q4w_make_plan(m, wo);  // every expert outside VRAM in RAM
     const uint64_t o = q.ram_bytes + q.file_bytes;
