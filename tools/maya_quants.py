@@ -23,7 +23,7 @@ from pathlib import Path
 
 FAMILIES = ("glm", "deepseek", "minimax", "qwen", "qwen4", "hy4", "ik2", "ling", "qwen4moe")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on maya-qwen, Strata v0.2.26's engine)
-# ("qwen4": Qwen4-35B-A3B in unsloth's GGUF quants on maya-qwen4, Strata v0.2.26's engine: qwen4-strata[-<quant>])
+# ("qwen4": Qwen4-35B-A3B in unsloth's GGUF quants on maya-qwen4, Strata v0.2.26's engine: qwen4-mtp[-<quant>])
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 # ("qwen4moe": Qwen4-35B-A3B on maya-qwen4moe, the Qwen4 MoE engine.  Its own key, never "qwen": Qwen3.8 and
@@ -36,7 +36,7 @@ MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minima
          "ling": "Ling-3.2-air",
          QWEN4: "Qwen4-35B-A3B"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4; Qwen4: its GGUFs' general.name)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
-         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "qwen4": "Qwen4-35B-A3B (Strata)", "hy4": "Hy4-Flash",
+         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "qwen4": "Qwen4-35B-A3B (MTP)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
          QWEN4: "Qwen4-35B-A3B"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
@@ -392,9 +392,9 @@ SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
 QWEN_UD_IDS = ("qwen-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2_xs", "qwen3.8-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2-xs")
-# Qwen4-35B-A3B on Strata's engine: the model's setup id (its files then asked, or --qwen4-strata-quant) and each quant's
-QWEN4_STRATA_IDS = ("qwen4-strata",)
-QWEN4_STRATA_FILE_IDS = {f"qwen4-strata-{k}": k for k in ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")}
+# Qwen4-35B-A3B on Strata's engine: the model's setup id (its files then asked, or --qwen4-mtp-quant) and each quant's
+QWEN4_MTP_IDS = ("qwen4-mtp",)
+QWEN4_MTP_FILE_IDS = {f"qwen4-mtp-{k}": k for k in ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")}
 # Hy4-flash: AngelSlim's Q4_K_M GGUF (two shards) - the setup ids it is asked for by (the first: the Models page's).
 # "hy4-flash" and "hy4" alone are the model: its files are then asked (Maya's quants and this one), or --hy4-quant
 HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
@@ -497,8 +497,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
         return "qwen", "ud-iq2_xs"
-    if low in QWEN4_STRATA_IDS or low in QWEN4_STRATA_FILE_IDS:
-        return "qwen4", QWEN4_STRATA_FILE_IDS.get(low)
+    if low in QWEN4_MTP_IDS or low in QWEN4_MTP_FILE_IDS:
+        return "qwen4", QWEN4_MTP_FILE_IDS.get(low)
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
     if low == "hy4":                                   # (the model by its short name: its files then asked)

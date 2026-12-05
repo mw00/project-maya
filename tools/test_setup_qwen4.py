@@ -47,7 +47,7 @@ def fail(msg, hint=None):
 
 
 def A(**kw):
-    base = dict(model=None, mm3_quant=None, qwen_quant=None, qwen4_strata_quant=None, hy4_quant=None, model_dir=None,
+    base = dict(model=None, mm3_quant=None, qwen_quant=None, qwen4_mtp_quant=None, hy4_quant=None, model_dir=None,
                 models_dir=None, gguf_dir=None, draft=None, yes=True, port=None, env=[], host=None, api_key=None,
                 repack=False, vram_reserve_mib=None, gpus=None, gpu=None, backend="cuda", context=None,
                 no_vision=False, download_model=False, rebuild=False)
@@ -72,14 +72,14 @@ class Quiet(unittest.TestCase):
 class Names(unittest.TestCase):
     def test_shown_and_ids(self):
         self.assertEqual(maya.QWEN4_QUANTS, ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs"))
-        self.assertEqual(Q.shown("qwen4", "ud-q4_k_xl", 36.24), "Qwen4-35B-A3B (Strata) · unsloth UD-Q4_K_XL (36 GB)")
-        for name in ("qwen4-strata", "Qwen4-Strata"):
+        self.assertEqual(Q.shown("qwen4", "ud-q4_k_xl", 36.24), "Qwen4-35B-A3B (MTP) · unsloth UD-Q4_K_XL (36 GB)")
+        for name in ("qwen4-mtp", "Qwen4-MTP"):
             self.assertEqual(Q.resolve(name), ("qwen4", None), name)
         for name in ("qwen4", "Qwen4-35B-A3B", "qwen4-35b-a3b"):   # (maya-qwen4moe's names stay its own)
             self.assertEqual(Q.resolve(name), (Q.QWEN4, None), name)
         for key in maya.QWEN4_QUANTS:
-            self.assertEqual(Q.resolve(f"qwen4-strata-{key}"), ("qwen4", key))
-            self.assertEqual(Q.resolve(f"QWEN4-Strata-{key.upper()}"), ("qwen4", key))
+            self.assertEqual(Q.resolve(f"qwen4-mtp-{key}"), ("qwen4", key))
+            self.assertEqual(Q.resolve(f"QWEN4-MTP-{key.upper()}"), ("qwen4", key))
             self.assertEqual(Q.resolve(f"qwen4-{key}"), (Q.QWEN4, key))
             self.assertEqual(Q.config_stem("qwen4", key), f"maya-qwen4-35b-a3b-{key}")
         self.assertEqual(Q.resolve("cyber-frost"), ("qwen", "q5_k_m"))
@@ -91,23 +91,23 @@ class Names(unittest.TestCase):
                          "qwen4")
         cfg = {"installer": {"family": "qwen4", "qwen4_quant": "ud-iq4_xs"}, "args": ["--ple-gguf", "s"]}
         self.assertEqual((Q.family_of(cfg), Q.config_key(cfg)), ("qwen4", "ud-iq4_xs"))
-        self.assertEqual(Q.config_label(cfg), "Qwen4-35B-A3B (Strata) · unsloth UD-IQ4_XS")
+        self.assertEqual(Q.config_label(cfg), "Qwen4-35B-A3B (MTP) · unsloth UD-IQ4_XS")
         self.assertEqual(Q.family_of({"exe": "/m/build-qwen/maya-qwen", "args": ["--ple-gguf", "s"]}), "qwen")
         self.assertEqual(Q.family_of({"exe": "/m/build/maya-qwen4moe", "args": []}), Q.QWEN4)
         self.assertEqual(Q.model_defaults(cfg), ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"))
 
     def test_model_option(self):
-        a = A(model="qwen4-strata-ud-iq3_xxs")
+        a = A(model="qwen4-mtp-ud-iq3_xxs")
         self.assertIsNone(maya.model_option(a))
-        self.assertEqual((a.model, a.qwen4_strata_quant), (maya.QWEN4_STRATA, "ud-iq3_xxs"))
-        a = A(model="qwen4-strata")
+        self.assertEqual((a.model, a.qwen4_mtp_quant), (maya.QWEN4_MTP, "ud-iq3_xxs"))
+        a = A(model="qwen4-mtp")
         self.assertIsNone(maya.model_option(a))
-        self.assertEqual((a.model, a.qwen4_strata_quant), (maya.QWEN4_STRATA, None))
-        self.assertIn("--qwen4-strata-quant",
-                      maya.model_option(A(model="qwen4-strata-ud-iq3_xxs", qwen4_strata_quant="ud-iq4_xs")))
+        self.assertEqual((a.model, a.qwen4_mtp_quant), (maya.QWEN4_MTP, None))
+        self.assertIn("--qwen4-mtp-quant",
+                      maya.model_option(A(model="qwen4-mtp-ud-iq3_xxs", qwen4_mtp_quant="ud-iq4_xs")))
 
     def test_the_setups_picker(self):
-        """Its row follows maya-qwen4moe's, after Qwen-3.8-Flash-Next's; --model and --qwen4-strata-quant name it."""
+        """Its row follows maya-qwen4moe's, after Qwen-3.8-Flash-Next's; --model and --qwen4-mtp-quant name it."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -117,24 +117,24 @@ class Names(unittest.TestCase):
             self.assertEqual(maya.choose_family(A(), {}), "qwen4")
         self.assertEqual([r[0] for r in rows[4:6]], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B"])
         label, note, about = rows[6]
-        self.assertEqual((label, note), ("Qwen4-35B-A3B (Strata)", None))
+        self.assertEqual((label, note), ("Qwen4-35B-A3B (MTP)", None))
         for word in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Pascal", "AMD", "1M"):
             self.assertIn(word, about)
-        self.assertEqual(maya.choose_family(A(model=maya.QWEN4_STRATA), {}), "qwen4")
-        self.assertEqual(maya.choose_family(A(qwen4_strata_quant="ud-iq4_xs"), {}), "qwen4")
+        self.assertEqual(maya.choose_family(A(model=maya.QWEN4_MTP), {}), "qwen4")
+        self.assertEqual(maya.choose_family(A(qwen4_mtp_quant="ud-iq4_xs"), {}), "qwen4")
         self.assertEqual(maya.choose_family(A(model=maya.QWEN4), {}), "qwen4moe")
 
     def test_set_up_runs_its_steps(self):
         with patch.object(maya, "set_up_qwen4", return_value=Path("cfg")) as up, \
                 patch.object(maya.S, "model_named"), patch.object(maya, "configs", return_value=[]):
-            self.assertEqual(maya._set_up(A(model=maya.QWEN4_STRATA), {}), Path("cfg"))
+            self.assertEqual(maya._set_up(A(model=maya.QWEN4_MTP), {}), Path("cfg"))
         up.assert_called_once()
 
     def test_choose_quant(self):
         with patch.object(maya, "choose", lambda t, i, rows, default, yes: default):
             self.assertEqual(maya.choose_qwen4_quant(A(), {}), "ud-q4_k_xl")
             self.assertEqual(maya.choose_qwen4_quant(A(), {"installer": {"qwen4_quant": "ud-iq3_xxs"}}), "ud-iq3_xxs")
-        self.assertEqual(maya.choose_qwen4_quant(A(qwen4_strata_quant="ud-iq4_xs"), {}), "ud-iq4_xs")
+        self.assertEqual(maya.choose_qwen4_quant(A(qwen4_mtp_quant="ud-iq4_xs"), {}), "ud-iq4_xs")
 
 
 class Files(Quiet):
@@ -162,7 +162,7 @@ class Files(Quiet):
         with patch.object(maya, "offer_download", offer):
             self.assertIsNone(maya.qwen4_model_step(A(), d, "ud-iq4_xs"))
         self.assertEqual((seen["d"], seen["shards"]), (d, [SHARD1["ud-iq4_xs"][1], SHARD2[0]]))
-        self.assertEqual(seen["quant"], "Qwen4-35B-A3B (Strata) · unsloth UD-IQ4_XS (32 GB)")
+        self.assertEqual(seen["quant"], "Qwen4-35B-A3B (MTP) · unsloth UD-IQ4_XS (32 GB)")
 
     def test_folder_of_the_setup_before(self):
         x = self.d / "elsewhere"
@@ -579,7 +579,7 @@ class Flow(Quiet):
 
     def test_steps(self):
         calls = self.steps([self.d / "s1", self.d / "s2"])
-        self.assertEqual(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {}),
+        self.assertEqual(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_mtp_quant="ud-q4_k_xl"), {}),
                          self.d / "cfg.json")
         m = self.d / "Qwen4-35B-A3B"
         self.assertEqual(calls[:5], [("pc", "qwen4"), ("ctx", None, 131072), ("build", "q4_lite"), ("mtp", m),
@@ -595,17 +595,17 @@ class Flow(Quiet):
                                    "args": ["--native", str(self.d / "elsewhere" / "trunk40.gguf"),
                                             "--max-context", "65536"]}), encoding="utf-8")
         calls = self.steps([self.d / "s1", self.d / "s2"], before=[old])
-        maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {})
+        maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_mtp_quant="ud-q4_k_xl"), {})
         self.assertIn(("ctx", 65536, 131072), calls)
         self.assertEqual(next(c for c in calls if c[0] == "config")[3], self.d / "Qwen4-35B-A3B")   # (folder gone)
         (self.d / "elsewhere").mkdir()
         calls.clear()
-        maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {})
+        maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_mtp_quant="ud-q4_k_xl"), {})
         self.assertEqual(next(c for c in calls if c[0] == "config")[3], self.d / "elsewhere")
 
     def test_declined_download(self):
         calls = self.steps(None)
-        self.assertIsNone(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {}))
+        self.assertIsNone(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_mtp_quant="ud-q4_k_xl"), {}))
         self.assertEqual([c[0] for c in calls], ["pc", "ctx", "build"])
 
 

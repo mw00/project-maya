@@ -1,5 +1,5 @@
 """serve/test_qwen4_frontend.py - Qwen4-35B-A3B's chat template (its GGUF's, tools/qwen4/chat_template.jinja): the
-renders of Strata v0.2.26's server (tools/qwen4_strata/chat_golden.json), its four effort levels in the server's
+renders of Strata v0.2.26's server (tools/qwen4_mtp/chat_golden.json), its four effort levels in the server's
 words and a request's, and the thinking of earlier turns.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from serve.frontend import ChatTemplate, TemplateError, effort_kwargs, openai_to_messages  # noqa: E402
 
 TPL = ROOT / "tools" / "qwen4" / "chat_template.jinja"
-GOLDEN = json.loads((ROOT / "tools" / "qwen4_strata" / "chat_golden.json").read_text(encoding="utf-8"))
+GOLDEN = json.loads((ROOT / "tools" / "qwen4_mtp" / "chat_golden.json").read_text(encoding="utf-8"))
 HI = [{"role": "user", "content": "Hi"}]
 
 

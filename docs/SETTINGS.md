@@ -2533,20 +2533,20 @@ Engine options, in the config's `"args"`:
 |---|---|---|
 | `MAYA_CPU_SENSOR_ROOT` | unset (`/sys`) | an alternate CPU-temperature sensor tree, read before `/sys`; it may hold `class/hwmon` and `class/thermal`, or `hwmon` and `thermal` directly beneath it. Intended for a VM whose host exports or simulates CPU sensors; values read there are trusted. This does not change the AMD GPU's sysfs paths |
 
-## Qwen4-35B-A3B (Strata)
+## Qwen4-35B-A3B (MTP)
 
-`./maya.sh --setup --model qwen4-strata` sets up [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (40 layers,
+`./maya.sh --setup --model qwen4-mtp` sets up [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (40 layers,
 256 experts, about 3 B parameters active a token, an MTP block; Apache 2.0) from unsloth's GGUF quants, pinned with
-their sha256 in `tools/qwen4_strata/download.json`. It runs on `maya-qwen4`, Strata v0.2.26's engine for this model
+their sha256 in `tools/qwen4_mtp/download.json`. It runs on `maya-qwen4`, Strata v0.2.26's engine for this model
 (built into `build-qwen4/`, `build-qwen4-hip/` on AMD), on NVIDIA from the GTX 10 on (Pascal and Volta are
 experimental: the engine's plain kernels, slower than on an RTX 20 or newer) and on AMD RDNA 2 to 4 and Strix Halo.
 `maya-qwen4moe` runs the same model beside it (`--model qwen4`, [QWEN4.md](QWEN4.md)), from the same model folder.
 
-| Quant | `--model` (or `--qwen4-strata-quant`) | Model file | For |
+| Quant | `--model` (or `--qwen4-mtp-quant`) | Model file | For |
 |---|---|---|---|
-| UD-Q4_K_XL (default) | `qwen4-strata-ud-q4_k_xl` | 24.7 GB | the default |
-| UD-IQ4_XS | `qwen4-strata-ud-iq4_xs` | 20.5 GB | faster, fits fully on a 24 GB card |
-| UD-IQ3_XXS | `qwen4-strata-ud-iq3_xxs` | 17.2 GB | the smallest, for 12 to 16 GB cards |
+| UD-Q4_K_XL (default) | `qwen4-mtp-ud-q4_k_xl` | 24.7 GB | the default |
+| UD-IQ4_XS | `qwen4-mtp-ud-iq4_xs` | 20.5 GB | faster, fits fully on a 24 GB card |
+| UD-IQ3_XXS | `qwen4-mtp-ud-iq3_xxs` | 17.2 GB | the smallest, for 12 to 16 GB cards |
 
 Each quant is two files: the model file, and the per-layer token table (11.5 GB, the same file for every quant). Beside
 them the setup writes the trunk view (`trunk40.gguf`: the model file's 40 layers), the pack (`pack-<quant>`: the index of

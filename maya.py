@@ -788,13 +788,13 @@ QWEN_UD_MODEL_NAME = "qwen3.8-flash-next"
 QWEN_QUANTS = ("q5_k_m", QWEN_UD)
 # Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B: qwen4exp, 40 layers and an MTP block, 256 experts) on maya-qwen4 (src/qwen with
 # the q4_lite shape), set up as Strata v0.2.26 sets up its GGUF builds: unsloth's quants
-# (tools/qwen4_strata/download.json), the 40-layer trunk view (tools/qwen4_split_gguf.py), the pack of the trunk
+# (tools/qwen4_mtp/download.json), the 40-layer trunk view (tools/qwen4_split_gguf.py), the pack of the trunk
 # (tools/iq_pack.py), shard 2's PLE table read in place (--ple-gguf), a uniform expert profile, and
 # strata_control/qwen4_family.gguf_engine_args's arguments.
-QWEN4_STRATA = Q.QWEN4_STRATA_IDS[0]               # "qwen4-strata" (--model; its folder and files: QWEN4's)
-QWEN4_STRATA_SHOWN = Q.SHOWN["qwen4"]
-QWEN4_STRATA_MANIFEST = ROOT / "tools" / "qwen4_strata" / "download.json"
-QWEN4_QUANTS = ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")   # (--qwen4-strata-quant; the first is the default)
+QWEN4_MTP = Q.QWEN4_MTP_IDS[0]                     # "qwen4-mtp" (--model; its folder and files: QWEN4's)
+QWEN4_MTP_SHOWN = Q.SHOWN["qwen4"]
+QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen4_mtp" / "download.json"
+QWEN4_QUANTS = ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")   # (--qwen4-mtp-quant; the first is the default)
 QWEN4_PACK_TOOLS = ("tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py")
 QWEN4_PROFILE = "expert-profile-40x256.bin"        # (beside the shards: every quant's experts are the same 40 x 256)
 QWEN4_MTP_RT = "mtp-rt"                            # (the MTP drafter beside the shards: one for every quant)
@@ -803,7 +803,7 @@ QWEN4_MTP_BYTES = 923 * 2**20                      # (Strata's qwen4_fit.GGUF_MT
 QWEN4_MTP_SPEC = ["--spec", "3", "--spec-min-p", "0.5"]   # (Strata's K on every card, and its min-p with --mtp)
 QWEN4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (its trained positions: 1M)
 QWEN4_CONTEXT = 131072
-QWEN4_STRATA_MIN_CC = 60                           # (Pascal on; below Turing the plain kernels: QWEN4_TENSOR_CC)
+QWEN4_MTP_MIN_CC = 60                              # (Pascal on; below Turing the plain kernels: QWEN4_TENSOR_CC)
 QWEN4_TENSOR_CC = 75
 QWEN4_GFX = ("gfx1030", "gfx1031", "gfx1032", "gfx1034", "gfx1100", "gfx1101", "gfx1102", "gfx1151", "gfx1200",
              "gfx1201")                            # (RDNA 2 to 4 and Strix Halo: Strata's qwen4_fit.ENGINE_PICK)
@@ -2418,7 +2418,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if a.backend == "metal":
         if family != "glm":
             other = ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == "qwen4moe" and QWEN4_SHOWN or \
-                family == "qwen4" and QWEN4_STRATA_SHOWN or QWEN_SHOWN
+                family == "qwen4" and QWEN4_MTP_SHOWN or QWEN_SHOWN
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {other})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
@@ -2434,7 +2434,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "the engine needs an NVIDIA GPU and CUDA")
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else QWEN_MIN_CC if family == "qwen" else QWEN4_MIN_CC if family == "qwen4moe"
-              else QWEN4_STRATA_MIN_CC if family == "qwen4" else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
+              else QWEN4_MTP_MIN_CC if family == "qwen4" else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
     validated = QWEN4_TENSOR_CC if family == "qwen4" else VALIDATED_CC
     if S.is_wsl():
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
@@ -2780,7 +2780,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
-            QWEN4_STRATA_SHOWN if family == "qwen4" else QWEN_SHOWN
+            QWEN4_MTP_SHOWN if family == "qwen4" else QWEN_SHOWN
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
@@ -2796,12 +2796,12 @@ def choose_family(a, prev: dict) -> str:
     is the default."""
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
-            "qwen4" if a.model == QWEN4_STRATA else \
+            "qwen4" if a.model == QWEN4_MTP else \
             "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
             "qwen4moe" if a.model == QWEN4 else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
-    if getattr(a, "qwen4_strata_quant", None):         # (--qwen4-strata-quant alone: Qwen4-35B-A3B on Strata's engine)
+    if getattr(a, "qwen4_mtp_quant", None):            # (--qwen4-mtp-quant alone: Qwen4-35B-A3B on Strata's engine)
         return "qwen4"
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
         return "hy4"
@@ -2856,7 +2856,7 @@ def choose_family(a, prev: dict) -> str:
              f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
              f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB)."),
-            (QWEN4_STRATA_SHOWN, None,
+            (QWEN4_MTP_SHOWN, None,
              f"The Qwen team's {QWEN4} (35B, 3B active a token) on its own engine maya-qwen4, in unsloth's GGUF quants "
              + ", ".join(f"{qwen4_entry(q)['tag']} ({qwen4_entry(q)['download_gb']:.0f} GB)" for q in QWEN4_QUANTS) +
              "; NVIDIA from Pascal on (Pascal and Volta experimental) or AMD (RDNA 2 to 4, Strix Halo); the trunk on "
@@ -12981,11 +12981,11 @@ QWEN4_MODE_WORDS = {"resident": "the whole model in video memory",
 def qwen4_entry(quant: str = QWEN4_QUANTS[0]) -> dict:
     """One quant's download as a MODELS entry (offer_download's form): its shard 1 from its own folder, shard 2 (the PLE
     table, the same bytes in every quant) from the UD-Q4_K_XL folder; also_gb: the trunk view and the pack beside it."""
-    man = read_json(QWEN4_STRATA_MANIFEST)
+    man = read_json(QWEN4_MTP_MANIFEST)
     q, ple = (man.get("quants") or {}).get(quant) or {}, man.get("ple") or {}
     if not q.get("file") or not ple.get("file") or not man.get("revision"):
-        fail(f"{QWEN4_STRATA_MANIFEST} is missing or damaged, or has no {quant}",
-             "restore it (git checkout tools/qwen4_strata/download.json)")
+        fail(f"{QWEN4_MTP_MANIFEST} is missing or damaged, or has no {quant}",
+             "restore it (git checkout tools/qwen4_mtp/download.json)")
     (s1, b1, h1), (s2, b2, h2) = q["file"], ple["file"]
     other = ple["folder"] != q["folder"]               # (shard 2 from another folder of the same repo)
     return {"about": f"{QWEN4} in unsloth's {q['folder']} GGUF ({q['hint']}); {man.get('license', 'Apache 2.0')}",
@@ -13007,7 +13007,7 @@ def qwen4_card(backend: str, arch) -> str | None:
         cc = int(arch)
     except (TypeError, ValueError):
         return None
-    return None if cc < QWEN4_STRATA_MIN_CC else "experimental" if cc < QWEN4_TENSOR_CC else "ok"
+    return None if cc < QWEN4_MTP_MIN_CC else "experimental" if cc < QWEN4_TENSOR_CC else "ok"
 
 
 def qwen4_plan(quant: str, vram_gib, ram_gib, ctx: int, unified: bool = False, mtp: bool = False) -> tuple:
@@ -13067,9 +13067,9 @@ def qwen4_dir(a, models: Path, prev: dict) -> Path:
 
 
 def choose_qwen4_quant(a, prev: dict) -> str:
-    """Which quant: --qwen4-strata-quant (or a --model id that names one), else asked - the one set up before the
+    """Which quant: --qwen4-mtp-quant (or a --model id that names one), else asked - the one set up before the
     default."""
-    given = getattr(a, "qwen4_strata_quant", None)
+    given = getattr(a, "qwen4_mtp_quant", None)
     if given:
         return given
     before = (prev.get("installer") or {}).get("qwen4_quant")
@@ -13144,14 +13144,14 @@ def qwen4_prepare_step(a, d: Path, files: list, llama: Path, quant: str) -> tupl
 
 def qwen4_mtp_step(d: Path, llama: Path) -> Path | None:
     """The MTP drafter in d/mtp-rt, Strata v0.2.26's BF16 route: tools/mtp_fetch.py reads only the `mtp.*` tensors of
-    Qwen's checkpoint at its pinned revision (tools/qwen4_strata/download.json "mtp"), tools/mtp_pack.py packs its
+    Qwen's checkpoint at its pinned revision (tools/qwen4_mtp/download.json "mtp"), tools/mtp_pack.py packs its
     experts as Q8_0, tools/mtp_rt.py writes the runtime files (923 MiB); the fetched tensors go once it is made.  A
     drafter made before is kept.  A step that fails: one warning and None, the model runs without drafting."""
     rt = d / QWEN4_MTP_RT
     if (rt / "dense.txt").is_file():
         ok(f"MTP drafter already made: {rt}")
         return rt
-    src = read_json(QWEN4_STRATA_MANIFEST).get("mtp") or {}
+    src = read_json(QWEN4_MTP_MANIFEST).get("mtp") or {}
     work, part = d / QWEN4_MTP_WORK, rt.with_name(rt.name + ".part")
     packed, tools = work / "mtp-q8_0.gguf", ROOT / "tools"
     env = dict(os.environ, MAYA_GGUF_PY=str(llama / "gguf-py"))
@@ -13175,9 +13175,9 @@ def qwen4_mtp_step(d: Path, llama: Path) -> Path | None:
 
 
 def qwen4_vision_model() -> dict | None:
-    """The vision tower as offer_download's form (tools/qwen4_strata/download.json's "vision": unsloth's mmproj of the
+    """The vision tower as offer_download's form (tools/qwen4_mtp/download.json's "vision": unsloth's mmproj of the
     model's tower), or None when the manifest names none."""
-    man = read_json(QWEN4_STRATA_MANIFEST).get("vision") or {}
+    man = read_json(QWEN4_MTP_MANIFEST).get("vision") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
     return {"about": f"{QWEN4}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
@@ -13196,7 +13196,7 @@ def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, trunk: Path
         return None
     m = qwen4_vision_model()
     if m is None:
-        warn(f"{QWEN4_STRATA_MANIFEST} names no vision tower: the model reads text only")
+        warn(f"{QWEN4_MTP_MANIFEST} names no vision tower: the model reads text only")
         return None
     vd = d / "vision"
     files = [vd / n for n in m["files"]]
@@ -14720,7 +14720,7 @@ def model_option(a) -> str | None:
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
                 f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, "
-                f"{QWEN4_STRATA} = {QWEN4_STRATA_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
+                f"{QWEN4_MTP} = {QWEN4_MTP_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
                 f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -14734,14 +14734,14 @@ def model_option(a) -> str | None:
         if key is not None:
             a.qwen_quant = key
         return None
-    if family == "qwen4":                              # (the model; a quant by its id: --qwen4-strata-quant)
-        given = getattr(a, "qwen4_strata_quant", None)
+    if family == "qwen4":                              # (the model; a quant by its id: --qwen4-mtp-quant)
+        given = getattr(a, "qwen4_mtp_quant", None)
         if key is not None and given and given != key:
-            return (f"--model {a.model} is {Q.shown(family, key)}, but --qwen4-strata-quant says {given}: give one "
+            return (f"--model {a.model} is {Q.shown(family, key)}, but --qwen4-mtp-quant says {given}: give one "
                     "of them")
-        a.model = QWEN4_STRATA
+        a.model = QWEN4_MTP
         if key is not None:
-            a.qwen4_strata_quant = key
+            a.qwen4_mtp_quant = key
         return None
     if family == "ik2":                                  # (Inkling-2-Mini; a file set by its id: ik2_quant_pick)
         a.ik2_small_auto = a.model.strip().lower() not in Q.IK2_SMALL_FILE_IDS   # (Small by its name: by the PC)
@@ -14872,9 +14872,9 @@ def main() -> int:
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
                          "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
                          "is downloaded yet")
-    ap.add_argument("--qwen4-strata-quant", choices=list(QWEN4_QUANTS),
-                    help=f"{QWEN4_STRATA_SHOWN}'s files, unsloth's GGUF quants: ud-q4_k_xl (the default), ud-iq4_xs "
-                         "(fits a 24 GB card), ud-iq3_xxs (the smallest; the same as --model qwen4-strata-ud-iq3_xxs)")
+    ap.add_argument("--qwen4-mtp-quant", choices=list(QWEN4_QUANTS),
+                    help=f"{QWEN4_MTP_SHOWN}'s files, unsloth's GGUF quants: ud-q4_k_xl (the default), ud-iq4_xs "
+                         "(fits a 24 GB card), ud-iq3_xxs (the smallest; the same as --model qwen4-mtp-ud-iq3_xxs)")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
