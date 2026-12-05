@@ -1758,6 +1758,55 @@ struct Model::Impl {
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
     std::atomic<int> layer_of[kRing];
+    // MAYA_DS4_PIPE=1 (tpipe_setting): the service thread answers each GPU group's requests in that group's own order,
+    // not one order over all of them - a window whose later layers wait for another group must not hold the next
+    // window's earlier layers on a group that is free.  lane_q[group]: the seqs its lead will publish, in the order
+    // they are queued on its stream (pushed where they are issued, by the one thread that plans and queues windows);
+    // lane_done[group] the last one answered.  Unset: one order, as before.
+    struct LaneQ {
+        static constexpr unsigned kCap = 1024;
+        std::atomic<unsigned> head{0}, tail{0};
+        unsigned q[kCap];
+    };
+    std::unique_ptr<LaneQ[]> lane_q;
+    // A request's slot (seq % kRing: its layer here, the request, the answer, the picks' buffers) is free again once
+    // the service thread has answered it - which it does for every request, also for one the device answered itself,
+    // and with several windows in flight it can be a good many behind.  So a seq is issued only while the oldest
+    // unanswered one is less than a ring before it (lane_floor: a bound on that one from below; every issued request
+    // is queued on its device by then, so the wait ends without this thread).  lane_peak: the most ever pending.
+    unsigned lane_floor = 1, lane_peak = 0, lane_waits = 0;
+    unsigned lane_oldest(unsigned seq) const {   // the oldest request not answered yet (seq: none)
+        unsigned lo = seq;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const LaneQ& Q = lane_q[gi];
+            const unsigned h = Q.head.load(std::memory_order_acquire);
+            if (h == Q.tail.load(std::memory_order_relaxed)) continue;
+            const unsigned c = Q.q[h % LaneQ::kCap];
+            if ((int) (c - lo) < 0) lo = c;
+        }
+        return lo;
+    }
+    static constexpr int kLaneSlack = 32;
+    void lane_issue(unsigned seq, int il) {
+        if (lane_q && seq - lane_floor >= (unsigned) kRing / 2) {
+            lane_floor = lane_oldest(seq);
+            // (kLaneSlack slots stay free: the queues say a request is answered, its reader combines the answer a
+            // moment later - no slot comes round again within that many further answers)
+            if (seq - lane_floor >= (unsigned) (kRing - kLaneSlack)) {
+                ++lane_waits;
+                lane_peak = std::max(lane_peak, seq - lane_floor + 1);
+                while (seq - (lane_floor = lane_oldest(seq)) >= (unsigned) (kRing - kLaneSlack)) cpu_relax();
+            }
+            lane_peak = std::max(lane_peak, seq - lane_floor + 1);
+        }
+        layer_of[seq % kRing].store(il, std::memory_order_release);
+        if (!lane_q) return;
+        LaneQ& Q = lane_q[(size_t) L[(size_t) il].grp];
+        const unsigned t = Q.tail.load(std::memory_order_relaxed);
+        Q.q[t % LaneQ::kCap] = seq;
+        Q.tail.store(t + 1, std::memory_order_release);
+    }
+    const unsigned* lane_done_of(int grp) const { return lane_q ? lane_done + grp : lane_done; }
     std::thread service;
     std::atomic<bool> quit{false};
     bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
@@ -5313,6 +5362,12 @@ struct Model::Impl {
                              lane_nm > 1 ? ", a part a tensor-parallel member" : "");
             }
             if (!hmap(lane_done, 32, err)) return false;
+            std::memset((void*) lane_done, 0, 32 * sizeof(unsigned));
+            if (tpipe_setting() && par && !rh_lead && !groups.empty() && groups.size() <= 32) {
+                lane_q.reset(new LaneQ[groups.size()]);
+                std::fprintf(stderr, "ds4: MAYA_DS4_PIPE: the CPU lane answers each of the %zu GPU groups' requests in "
+                                     "that group's own order\n", groups.size());
+            }
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             for (auto& x : layer_of) x.store(-1);
@@ -10464,6 +10519,7 @@ struct Model::Impl {
         seq_park();
         sq_bound = s;
         seq_point(s);
+        tpipe_point(s);
         seq_unpark();
     }
     int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
@@ -16348,17 +16404,36 @@ struct Model::Impl {
         bool deep = false;
         std::vector<Ent> ents, hents;
         std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
+        const int lq_n = lane_q ? (int) groups.size() : 0;
+        int lq_g = 0, lq_from = 0;   // (MAYA_DS4_PIPE: the group whose request is answered, where the next look starts)
         while (!quit.load(std::memory_order_relaxed)) {
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
-            Req& r = reqs[next % kRing];
-            if (rh_lead) {
-                // (a helper in another engine, rh_direct: no GPU waits for this thread, so after a sleep the ring can be a
-                //  whole turn ahead - request `next` is gone from its slot, which holds a later one; a request a GPU does
-                //  wait for is never passed (its GPU publishes nothing after it), so the slot's own request is the next)
-                const unsigned cur = *(volatile unsigned*) &r.seq;
-                if ((int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) next = cur;
+            bool ready = false;
+            if (lq_n > 0) {   // (each group's oldest request, the groups in turn)
+                for (int k = 0; k < lq_n && !ready; ++k) {
+                    const int gi = (lq_from + k) % lq_n;
+                    LaneQ& Q = lane_q[(size_t) gi];
+                    const unsigned h = Q.head.load(std::memory_order_relaxed);
+                    if (h == Q.tail.load(std::memory_order_acquire)) continue;
+                    const unsigned c = Q.q[h % LaneQ::kCap];
+                    if (*(volatile unsigned*) &reqs[c % kRing].seq != c) continue;
+                    next = c;
+                    lq_g = gi;
+                    ready = true;
+                }
+            } else {
+                if (rh_lead) {
+                    // (a helper in another engine, rh_direct: no GPU waits for this thread, so after a sleep the ring can
+                    //  be a whole turn ahead - request `next` is gone from its slot, which holds a later one; a request a
+                    //  GPU does wait for is never passed (its GPU publishes nothing after it), so the slot's own request
+                    //  is the next.  Not with the groups' own queues above)
+                    const unsigned cur = *(volatile unsigned*) &reqs[next % kRing].seq;
+                    if ((int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) next = cur;
+                }
+                ready = *(volatile unsigned*) &reqs[next % kRing].seq == next;
             }
-            if (*(volatile unsigned*) &r.seq != next) {
+            Req& r = reqs[next % kRing];
+            if (!ready) {
                 const auto quiet = std::chrono::steady_clock::now() - last;
                 if (kIdleMs > 0 && quiet > std::chrono::milliseconds(kIdleMs)) {
                     if (kDeepS > 0 && quiet > std::chrono::seconds(kDeepS)) {
@@ -16579,8 +16654,15 @@ struct Model::Impl {
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
-            *(volatile unsigned*) lane_done = next;
-            ++next;
+            if (lq_n > 0) {
+                *(volatile unsigned*) (lane_done + lq_g) = next;
+                LaneQ& Q = lane_q[(size_t) lq_g];
+                Q.head.store(Q.head.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+                lq_from = (lq_g + 1) % lq_n;
+            } else {
+                *(volatile unsigned*) lane_done = next;
+                ++next;
+            }
             last = std::chrono::steady_clock::now();
         }
     }
@@ -17962,7 +18044,7 @@ struct Model::Impl {
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            lane_issue(dp.seq[il], il);
         }
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
         if (dump_d != nullptr && h_dump == nullptr &&
@@ -18274,7 +18356,7 @@ struct Model::Impl {
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            lane_issue(dp.seq[il], il);
         }
         int cur = d_dev;   // the device the blocks' rows are on
         std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
@@ -18749,6 +18831,7 @@ struct Model::Impl {
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
     bool step(int token, bool want_logits, std::string& err) {
         main_at.store("a decode step", std::memory_order_relaxed);
+        spec_win = false;   // (a plain step keeps no backups - pipelined, another conversation's verify may be set aside)
         tok_ab_begin();
         const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
         tok_ab_end(1, ok);
@@ -22362,7 +22445,343 @@ struct Model::Impl {
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    // ---- MAYA_DS4_PIPE=1 (opt-in; unset: nothing below runs): several conversations' decode windows in flight on a
+    // layer split of groups.  A window keeps one group busy at a time: with two groups whose head group runs the
+    // trunk's last layers after the other's (DS4_SPLIT's n@g: 2xTP4's group A layers 0-8 and 30-39, group B 9-29) a
+    // round keeps each for about half of it, on a chain of four each for a quarter.  With as many conversations
+    // decoding as there are groups, each group works on one of them (tpipe_cap: how many the request ring holds).
+    //   A window is queued in two parts: the layers before the head group's last run (tpipe_tail) on every device, then
+    //   - once the serve loop comes back to it (tpipe_hook, below) - that last run and the head.  Between the two, the
+    //   other conversation's round runs through the same code (its window's tail, verdict, drafts, its next window's
+    //   first part), bound in this one's place: every kernel queued holds its conversation's own pointers, so what
+    //   must differ is what a window leaves for its own later part or for its verdict - a set a conversation
+    //   (TPipeSet): the embedding / Engram / tap rows on the host, the groups' hand-offs and the sources' rows for the
+    //   other groups with their flags, the verify backups (ring rows, compressor snapshots and rows), the drafts'
+    //   distributions.  A device's window scratch stays shared: a device runs the parts in its stream's order, and a
+    //   tail starts from the other group's hand-off.
+    //   The CPU lane answers a group's requests in that group's order (lane_q), a tail's seqs issued when it is queued.
+    //   The expert cache's tick moves experts a window in flight may read: held back while one is (tpipe_tick).
+    // The sums are the ones the same window makes alone: the same kernels on the same rows in the same order a group.
+    static bool tpipe_setting() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PIPE");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
+    struct TPipeSet {
+        uint16_t* h_emb = nullptr;
+        uint8_t* h_eg = nullptr;
+        float* h_taps = nullptr;
+        maya::kernels::SpecList* d_specq = nullptr;
+        std::vector<uint8_t*> hand;          // [device]
+        std::vector<unsigned*> hand_flag;
+        std::vector<uint8_t*> x_stage;       // [source]
+        std::vector<unsigned*> x_flag;
+        std::vector<uint8_t*> ring_bak;      // [layer member], tpipe_members' order
+        std::vector<float*> c_snap, c_rows;
+        std::vector<std::vector<char>> got;  // [device][source]: fetched by the window's first part
+    };
+    std::vector<TPipeSet> psets;         // [conversation]
+    bool tpipe_made = false;
+    int tpipe_tail = -1;                 // the first layer of the head group's last run of layers
+    int tpipe_cap = 0;                   // the most windows in flight: what the CPU lane's request ring holds (tpipe_make)
+    std::function<void()> tpipe_hook;    // (serve) between a window's two parts: returns with this conversation bound again
+    bool tpipe_on = false;               // (serve, tpipe_enable) the rounds running now are pipelined
+    int tpipe_air = 0;                   // windows between their two parts
+    int tpipe_win = 0;                   // windows since the expert cache's last tick
+    int tpipe_every = 16;                // (the tick's pace, by how many of the picks the CPU lane took: 4, 16 or 64 windows)
+    int64_t tpipe_ex0 = 0, tpipe_cpu0 = 0;   // (the picks' counters at the last tick)
+    int64_t tpipe_tok_n = 0;             // their tokens
+    long long tpipe_windows = 0;         // (the load's line at exit / stats)
+    template <class F>
+    void tpipe_members(F f) {
+        size_t k = 0;
+        for (size_t i = 0; i < L.size(); ++i)
+            for (int m = 0; m < L[i].nm; ++m, ++k) f(member(L[i], m), k);
+    }
+    void tpipe_take(TPipeSet& P) {   // the model's current buffers as a set
+        P.h_emb = h_emb;
+        P.h_eg = h_eg;
+        P.h_taps = h_taps;
+        P.d_specq = d_specq;
+        P.hand.resize(devs.size());
+        P.hand_flag.resize(devs.size());
+        for (size_t di = 0; di < devs.size(); ++di) {
+            P.hand[di] = devs[di].hand;
+            P.hand_flag[di] = devs[di].hand_flag;
+        }
+        P.x_stage.resize(srcs.size());
+        P.x_flag.resize(srcs.size());
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            P.x_stage[j] = srcs[j].x_stage;
+            P.x_flag[j] = srcs[j].x_flag;
+        }
+        size_t n = 0;
+        tpipe_members([&](Layer&, size_t) { ++n; });
+        P.ring_bak.resize(n);
+        P.c_snap.resize(n);
+        P.c_rows.resize(n);
+        tpipe_members([&](Layer& l, size_t k) {
+            P.ring_bak[k] = l.ring_bak;
+            P.c_snap[k] = l.c_snap;
+            P.c_rows[k] = l.c_rows;
+        });
+        P.got.assign(devs.size(), std::vector<char>(srcs.size(), 0));
+    }
+    void tpipe_point(int sq) {   // the model's buffers: conversation sq's set
+        if (!tpipe_made || sq < 0 || sq >= (int) psets.size()) return;
+        const TPipeSet& P = psets[(size_t) sq];
+        h_emb = P.h_emb;
+        h_eg = P.h_eg;
+        h_taps = P.h_taps;
+        d_specq = P.d_specq;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            devs[di].hand = P.hand[di];
+            devs[di].hand_flag = P.hand_flag[di];
+        }
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            srcs[j].x_stage = P.x_stage[j];
+            srcs[j].x_flag = P.x_flag[j];
+        }
+        tpipe_members([&](Layer& l, size_t k) {
+            l.ring_bak = P.ring_bak[k];
+            l.c_snap = P.c_snap[k];
+            l.c_rows = P.c_rows[k];
+        });
+    }
+    // why this model does not pipeline (empty: it can)
+    std::string tpipe_refusal() const {
+        if (!tpipe_setting()) return "MAYA_DS4_PIPE is not 1";
+        if (!par) return "the devices' threads are off (one GPU, or DS4_THREADS=0)";
+        if (sqs.size() < 2) return "one conversation (--parallel 2 or more)";
+        if (groups.size() < 2) return "one GPU group (no layer split)";
+        if (!lane_q) return "the CPU lane keeps one order (a helper engine, or more than 32 groups)";
+        if (helper_n > 0 || part_link() || part_srv) return "a helper engine or a pool";
+        // (the streamed experts' staging and landings count on one window at a time)
+        if (ln_host != nullptr) return "experts streamed to the GPU (the PCIe lane)";
+        if (!spec_bufs()) return "no verify backups (no drafter, no prompt lookup)";
+        if (sync_decode || async_max_t < kWin) return "DS4_SYNC / DS4_ASYNC_T: windows on the host-routed path";
+        if (prof_on || dump_h != nullptr || dump_d != nullptr || dump_l != nullptr) return "a profile or a dump is on";
+        const int il = tpipe_cut();
+        if (il <= 0) return "the head's group runs every layer, or none of the last";
+        for (int j = il; j < g.nl; ++j)
+            if (L[(size_t) j].eg >= 0 || away(j)) return "an Engram layer in the head group's last run of layers";
+        return "";
+    }
+    // Where a window is cut in two: before the head group's last run of layers.  That part starts from another
+    // group's hand-off, which is the conversation's own (TPipeSet), while a device's window scratch is shared: so
+    // the cut is at a group's border, never inside a run.  On a split whose head group also runs the first layers
+    // (DS4_SPLIT's n@g) the other conversations' first parts are queued between the two, ahead of this one's last;
+    // on a chain of groups the second part is the last group's whole share.  0: no such run.
+    int tpipe_cut() const {
+        const int hg = devs[(size_t) head_dev].grp;
+        if (L[(size_t) g.nl - 1].grp != hg) return 0;
+        int il = g.nl;
+        while (il > 0 && L[(size_t) il - 1].grp == hg) --il;
+        return il;
+    }
+    bool tpipe_make(std::string& err) {
+        if (tpipe_made) return true;
+        err = tpipe_refusal();
+        if (!err.empty()) {
+            err = "pipelined decode (MAYA_DS4_PIPE): " + err;
+            return false;
+        }
+        tpipe_tail = tpipe_cut();
+        // the most windows in flight: every one keeps its mailbox seqs pending (a seq a layer with experts on the CPU
+        // lane or to stream), and a seq's ring slot must not come round before it is answered - one window's worth
+        // stays free for the drafts and steps queued between
+        int per_win = 0;
+        for (int j = 0; j < g.nl; ++j) per_win += !host_free(L[(size_t) j]) && !away(j);
+        tpipe_cap = (int) std::min<size_t>(sqs.size(), (size_t) std::max(1, kRing / std::max(1, per_win) - 1));
+        if (tpipe_cap < 2) {
+            err = "pipelined decode (MAYA_DS4_PIPE): the CPU lane's request ring holds one window's requests only";
+            return false;
+        }
+        psets.assign(sqs.size(), TPipeSet{});
+        tpipe_take(psets[(size_t) sq_bound]);
+        const TPipeSet own = psets[(size_t) sq_bound];
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
+        size_t vram = 0;
+        for (size_t q = 0; q < psets.size(); ++q) {
+            if ((int) q == sq_bound) continue;
+            TPipeSet& P = psets[q];
+            P = own;
+            if (!halloc(P.h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
+                !halloc(P.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
+                return false;
+            if (own.h_taps != nullptr && !halloc(P.h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
+            if (own.d_specq != nullptr) {
+                if (!dalloc(devs[(size_t) head_dev], P.d_specq, kWin, err)) return false;
+                vram += (size_t) kWin * sizeof(maya::kernels::SpecList);
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (own.hand[di] != nullptr && !hmap(P.hand[di], bounce_bytes(), err)) return false;
+                if (own.hand_flag[di] != nullptr) {
+                    if (!hmap(P.hand_flag[di], 32, err)) return false;
+                    std::memset((void*) P.hand_flag[di], 0, 32 * sizeof(unsigned));
+                }
+            }
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                if (own.x_stage[j] != nullptr && !hmap(P.x_stage[j], x_cap() * (ckv_rb() + ik_rb()), err)) return false;
+                if (own.x_flag[j] != nullptr) {
+                    if (!hmap(P.x_flag[j], 32, err)) return false;
+                    std::memset((void*) P.x_flag[j], 0, 32 * sizeof(unsigned));
+                }
+            }
+            bool ok = true;
+            tpipe_members([&](Layer& l, size_t k) {
+                if (!ok) return;
+                Dev& d = devs[(size_t) l.dev];
+                if (own.ring_bak[k] != nullptr) {
+                    ok = dalloc(d, P.ring_bak[k], (size_t) kWin * win_rb(), err);
+                    vram += (size_t) kWin * win_rb();
+                }
+                if (ok && own.c_snap[k] != nullptr) {
+                    ok = dalloc(d, P.c_snap[k], (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err);
+                    vram += (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs) * 4;
+                }
+                if (ok && own.c_rows[k] != nullptr) {
+                    ok = dalloc(d, P.c_rows[k], (size_t) 2 * kWin * g.hd, err);
+                    vram += (size_t) 2 * kWin * g.hd * 4;
+                }
+            });
+            if (!ok) return false;
+        }
+        tpipe_made = true;
+        std::fprintf(stderr,
+                     "ds4: pipelined decode (MAYA_DS4_PIPE): a window in two parts - layers 0-%d on every group, then "
+                     "%d-%d and the head on the head's group; %zu conversations a set of hand-offs and verify backups "
+                     "(%.1f MB of VRAM in all for the other %zu); up to %d windows in flight (%zu GPU groups; a window "
+                     "at most %d requests of the CPU lane's %d)\n",
+                     tpipe_tail - 1, tpipe_tail, g.nl - 1, psets.size(), vram / 1e6, psets.size() - 1, tpipe_cap,
+                     groups.size(), per_win, kRing);
+        return true;
+    }
+    // (debug) DS4_PIPE_TRACE=1: a line a part of a pipelined window; a head that does not come within 5 s: what every
+    // stream and the lane's queues hold
+    static bool tpipe_trace() {
+        static const bool on = std::getenv("DS4_PIPE_TRACE") != nullptr;
+        return on;
+    }
+    void tpipe_dump(const char* why) {
+        std::fprintf(stderr, "PIPE DUMP (%s): bound %d air %d win_seq %u seq_issued %u\n", why, sq_bound, tpipe_air,
+                     win_seq, seq_issued);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            const cudaError_t q = cudaStreamQuery(devs[di].st);
+            std::fprintf(stderr, "  CUDA%d grp %d stream %s hand_flag %u\n", devs[di].id, devs[di].grp,
+                         q == cudaSuccess ? "idle" : q == cudaErrorNotReady ? "BUSY" : cudaGetErrorString(q),
+                         devs[di].hand_flag != nullptr ? *(volatile unsigned*) devs[di].hand_flag : 0u);
+        }
+        cudaGetLastError();
+        for (size_t q = 0; q < psets.size(); ++q)
+            for (size_t di = 0; di < devs.size(); ++di)
+                if (psets[q].hand_flag[di] != nullptr && devs[di].mi == 0)
+                    std::fprintf(stderr, "  set %zu CUDA%d hand_flag %u\n", q, devs[di].id,
+                                 *(volatile unsigned*) psets[q].hand_flag[di]);
+        for (size_t gi = 0; lane_q && gi < groups.size(); ++gi) {
+            LaneQ& Q = lane_q[gi];
+            const unsigned h = Q.head.load(), t = Q.tail.load();
+            std::fprintf(stderr, "  lane group %zu: head %u tail %u done %u;", gi, h, t, *(volatile unsigned*) (lane_done + gi));
+            for (unsigned i = h; i != t && i < h + 6; ++i) {
+                const unsigned c = Q.q[i % LaneQ::kCap];
+                std::fprintf(stderr, " seq %u (layer %d, req %u, resp %u)", c, layer_of[c % kRing].load(),
+                             *(volatile unsigned*) &reqs[c % kRing].seq, *(volatile unsigned*) &resps[c % kRing].seq);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        std::fflush(stderr);
+    }
+    // The tick needs a moment with no window in flight, which costs the rounds their overlap once (~6 ms measured,
+    // a round 31).  A tick starts one move a layer at most and switches the finished ones in, so a cache that follows
+    // a change in what the conversations route needs many, a settled one few.  The pace goes by the share of the
+    // routed picks the CPU lane took since the last tick: over 3 % every 4 windows (about 9 % of the pair's speed
+    // while it lasts), over 1.7 % every 16 (2 %), else every 64 (under 1 %).  Every 64 only, a pair that started on
+    // other prompts than the cache had settled on stayed at 94-95 % of its picks in VRAM, 15-20 % slower.
+    bool tpipe_tick_due() const { return tpipe_win >= tpipe_every; }
+    void tpipe_tick() {   // (no window in flight) the expert cache's tick over the windows since the last
+        if (tpipe_air > 0) return;
+        if (tpipe_tok_n > 0) cache_tick((int) std::min<int64_t>(tpipe_tok_n, 1 << 20));
+        const int64_t ex = st.experts - tpipe_ex0, cpu = st.cpu_experts - tpipe_cpu0;
+        if (ex >= 2000) {   // (enough picks to say)
+            const double miss = (double) cpu / (double) ex;
+            tpipe_every = miss > 0.03 ? 4 : miss > 0.017 ? 16 : 64;
+            tpipe_ex0 = st.experts;
+            tpipe_cpu0 = st.cpu_experts;
+        }
+        tpipe_win = 0;
+        tpipe_tok_n = 0;
+    }
+    // one part of a pipelined window: 1 the layers before tpipe_tail on every device, 2 the head group's from it on
+    bool tpipe_part(int64_t p0, int T, int phase, std::string& err) {
+        std::vector<std::string> errs(devs.size());
+        std::vector<char> ran(devs.size(), 0);
+        const int hg = devs[(size_t) head_dev].grp;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (phase == 2 && devs[di].grp != hg) continue;
+            ran[di] = 1;
+            workers[di]->submit([this, di, p0, T, phase, &errs] {
+                std::string e;
+                if (!run_dev((int) di, p0, T, wplan, e, phase)) errs[di] = e.empty() ? "a device's thread failed" : e;
+            });
+        }
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (ran[di]) workers[di]->wait();
+        for (const std::string& e : errs)
+            if (!e.empty()) {
+                err = e;
+                return false;
+            }
+        return true;
+    }
+    bool forward_piped(int64_t p0, int T, std::string& err) {
+        const int me = sq_bound;
+        wplan.win = ++win_seq;
+        win_now.store(wplan.win, std::memory_order_release);
+        if (tpipe_trace()) std::fprintf(stderr, "PIPE conv %d win %u T %d p0 %lld: part 1 (seq_issued %u)\n", me, wplan.win, T, (long long) p0, seq_issued);
+        if (!tpipe_part(p0, T, 1, err)) return false;
+        // what the other conversation's round overwrites meanwhile
+        struct Keep {
+            WinPlan wp;
+            bool spec_win, logits_all, drafts_q;
+            int n_logits, dq_top_k;
+            float dq_temp, dq_top_p, dq_min_p;
+            uint64_t dq_seed, dq_counter;
+        };
+        std::unique_ptr<Keep> k(new Keep{wplan, spec_win, logits_all, drafts_q, n_logits, dq_top_k, dq_temp, dq_top_p,
+                                         dq_min_p, dq_seed, dq_counter});
+        ++tpipe_air;
+        ++tpipe_windows;
+        tpipe_hook();
+        --tpipe_air;
+        if (sq_bound != me) {
+            err = "pipelined decode: a window's tail on another conversation than its first part";
+            return false;
+        }
+        if (peer_ar_failed.load(std::memory_order_relaxed) || lend_broken) {
+            err = "pipelined decode: the model failed while a window was in flight";
+            return false;
+        }
+        wplan = k->wp;
+        spec_win = k->spec_win;
+        logits_all = k->logits_all;
+        drafts_q = k->drafts_q;
+        n_logits = k->n_logits;
+        dq_top_k = k->dq_top_k;
+        dq_temp = k->dq_temp;
+        dq_top_p = k->dq_top_p;
+        dq_min_p = k->dq_min_p;
+        dq_seed = k->dq_seed;
+        dq_counter = k->dq_counter;
+        prof_window = false;
+        plan_tail(wplan);
+        if (tpipe_trace()) std::fprintf(stderr, "PIPE conv %d win %u: part 2 (seq_issued %u)\n", me, wplan.win, seq_issued);
+        return tpipe_part(p0, T, 2, err);
+    }
+
+    void plan_window(int64_t p0, int T, WinPlan& wp, int seq_hi = INT_MAX) {
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
@@ -22389,9 +22808,21 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             wp.seq[il] = 0;
+            if (il < seq_hi && wp.async && !host_free(l) && !away(il)) {
+                wp.seq[il] = ++seq_issued;
+                lane_issue(wp.seq[il], il);
+            }
+        }
+    }
+    // (MAYA_DS4_PIPE) the mailbox seqs of a pipelined window's tail, issued as the tail is queued: in the order its
+    // group's lead publishes them, behind what was queued on that group since the window's first part
+    void plan_tail(WinPlan& wp) {
+        for (int il = tpipe_tail; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            wp.seq[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
                 wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                lane_issue(wp.seq[il], il);
             }
         }
     }
@@ -22545,7 +22976,10 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
-        plan_window(p0, T, wplan);
+        // (MAYA_DS4_PIPE: the serve loop has another conversation's round to run between this window's two parts)
+        const bool piped = tpipe_on && tpipe_hook != nullptr && tpipe_made && par && !sqs.empty() && helper_n == 0 &&
+                           sq_bound < (int) psets.size();
+        plan_window(p0, T, wplan, piped ? tpipe_tail : INT_MAX);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
@@ -22553,9 +22987,8 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
-        if (par) {
-            if (!forward_par(p0, T, err)) return false;
-        } else if (!forward_serial(p0, T, err)) return false;
+        const bool fwd_ok = piped ? forward_piped(p0, T, err) : par ? forward_par(p0, T, err) : forward_serial(p0, T, err);
+        if (!fwd_ok) return false;
         st.layer_ms += now_ms() - tl;
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
             part_failed = true;
@@ -22568,12 +23001,27 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const double th = now_ms();
+        if (piped && tpipe_trace()) {   // (debug: a head that does not come)
+            while (cudaStreamQuery(d.st) == cudaErrorNotReady && now_ms() - th < 5000.0) std::this_thread::yield();
+            cudaGetLastError();
+            if (now_ms() - th >= 5000.0) tpipe_dump("the head did not come in 5 s");
+            cudaSetDevice(d.id);
+        }
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        if (piped && tpipe_trace()) std::fprintf(stderr, "PIPE conv %d win %u: head after %.1f ms\n", sq_bound, wplan.win, now_ms() - th);
         prof_collect(false);
         pos += T;
         st.tokens += T;
-        cache_tick(T);
+        if (piped || tpipe_air > 0) {   // (a window in flight reads the experts where they are: the tick waits, tpipe_tick)
+            ++tpipe_win;
+            tpipe_tok_n += T;
+        } else if (tpipe_tok_n > 0) {
+            cache_tick(T + (int) std::min<int64_t>(tpipe_tok_n, 1 << 20));
+            tpipe_win = 0;
+            tpipe_tok_n = 0;
+        } else
+            cache_tick(T);
         if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
         return true;
     }
@@ -22671,14 +23119,21 @@ struct Model::Impl {
         return x;
     }
 
-    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // (phase, MAYA_DS4_PIPE: 0 the whole window; 1 its layers before tpipe_tail; 2 the head group's from tpipe_tail on,
+    //  with the head - the sources the first part fetched on this device are the conversation's set's, tpipe_part)
+    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err, int phase = 0) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         bool started = false;
-        std::vector<char> got(srcs.size(), 0);
+        std::vector<char> got_own;
+        if (phase == 0) got_own.assign(srcs.size(), 0);
+        std::vector<char>& got = phase == 0 ? got_own : psets[(size_t) sq_bound].got[(size_t) di];
+        if (phase == 1) got.assign(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
+            if (phase == 1 && il >= tpipe_tail) break;
+            if (phase == 2 && il < tpipe_tail) continue;
             if (away(il)) continue;   // (the pool: another PC's layer)
             Layer& L0 = L[(size_t) il];
             int mi = -1;
@@ -22742,7 +23197,8 @@ struct Model::Impl {
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
         }
-        if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
+        if (phase != 1 && d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err))
+            return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
@@ -23543,7 +23999,7 @@ struct Model::Impl {
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
-                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr);
+                              lane_done_of(L0.grp), mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr);
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {
@@ -25092,6 +25548,14 @@ void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }
+bool Model::tpipe_arm(std::string& why) { return p_->tpipe_make(why); }
+void Model::set_tpipe_hook(std::function<void()> hook) { p_->tpipe_hook = std::move(hook); }
+void Model::tpipe_enable(bool on) { p_->tpipe_on = on; }
+int Model::tpipe_air() const { return p_->tpipe_air; }
+int Model::tpipe_cap() const { return p_->tpipe_made ? p_->tpipe_cap : 0; }
+void Model::tpipe_ring(unsigned& peak, unsigned& waits) const { peak = p_->lane_peak, waits = p_->lane_waits; }
+bool Model::tpipe_tick_due() const { return p_->tpipe_tick_due(); }
+void Model::tpipe_tick() { p_->tpipe_tick(); }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {

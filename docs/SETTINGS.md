@@ -756,6 +756,49 @@ context shares the memory beside the model among the N conversations.
   | --- | --- | --- |
   | `MAYA_DS4_PIPE` | off (0) | `1`: pipelined decode on a layer split, as above; the log says `pipelined decode (MAYA_DS4_PIPE)` when it first runs |
   | `MAYA_DS4_PIPE_MIN` | 4 | the requests running at once from which the rounds are pipelined (2 or more) |
+- **Conversations pipelined on tensor-parallel groups** (the same `MAYA_DS4_PIPE=1`, on the layouts the pipelined
+  decode above does not take: that one runs with the devices' threads off and `--tp 1`, from `MAYA_DS4_PIPE_MIN`
+  requests; this one with tensor-parallel groups, from two answers. A model takes one of the two, never both).
+
+  `MAYA_DS4_PIPE=1` (opt-in, off by default; Linux, `--parallel 2` or more, `--tp` groups with threads on): one
+  conversation's round keeps one group busy at a time and the others waiting - each of two groups for about half of
+  a round, each of four for three quarters. With two or more answers decoding, each then keeps its own drafted
+  rounds - DSpark's drafts and verify windows, as alone - and the rounds overlap: a window is queued up to the head
+  group's last run of layers, the round is set aside, the next answer's round goes on (its window's tail, its
+  verdict, its drafts, its next window's first part), and so in turn. The groups that would wait work on the other
+  conversations. Two layouts are taken:
+
+  - two groups, the head group running the trunk's last layers after the other's (`DS4_SPLIT`'s `n@g`, e.g.
+    `9,21,10@0`: group 0 layers 0-8 and 30-39, group 1 layers 9-29);
+  - a chain of groups whose last holds the head (e.g. four `--tp 2` pairs, `DS4_SPLIT=10,10,10,10`).
+
+  | Setting | Default | What it does |
+  | --- | --- | --- |
+  | `MAYA_DS4_PIPE_MAX` | what the request ring holds | the most answers that each keep their own rounds (2 or more); with more running, the rounds go together as without the setting. The default is `--parallel`, at most the windows whose CPU-lane requests fit the lane's ring of 256 with one window's worth free (5 with 40 requests a window); the load line says the number |
+
+  - The sums are the ones a conversation makes alone: `DS4_PIPE_CHECK=1 maya-ds4 --multi-check --parallel N --ids ...` decodes N
+    conversations alone, then pipelined, and compares every round's logits (`DS4_PIPE_CHECK_TEMP=<t>`: sampled;
+    `DS4_PIPE_CHECK_N=<n>`: fewer conversations than `--parallel`; `DS4_PIPE_CHECK_REPEAT=<k>`: the pipelined pass k
+    times; `DS4_PIPE_CHECK_ALONE=1`: no pipelined pass, the pass alone k times - what the machine itself repeats;
+    `DS4_PIPE_CHECK_MIX=1`: a pass alone again before every pipelined one). That holds where the experts stay where
+    the load put them (`--no-expert-cache`, as the check is run): with the expert cache moving experts, an answer's
+    bits depend on when they moved - alone as well - and pipelined the cache's tick comes at other moments.
+  - With the setting on, the CPU lane answers each GPU group's requests in that group's order (one order before); the
+    expert cache's tick waits while a window is in flight (every 64 windows).
+  - Not pipelined (the rounds go together as without it): one answer, more than `MAYA_DS4_PIPE_MAX`, a prompt being
+    read, a request with `logprobs` or a `logit_bias`. The load says why when the layout cannot (one group, a helper
+    engine, a pool, experts streamed to the GPU, a profile or dump on, an Engram layer in the head group's last run).
+    Rounds set aside end before a prompt is read and before a conversation is freed or given to a waiting request. The prompt lookup is off while
+    several answers run, as without the setting.
+  - Measured on 8x RTX 3090 (EXL3 2.9 bpw, greedy, 600 tokens, tokens a second of each answer; "together" = the
+    rounds without the setting):
+
+    | layout | alone | two: together / pipelined | three | four |
+    | --- | --- | --- | --- | --- |
+    | two groups of four, `9,23,8@0` | 96 | 69 / 93 | 53 / 72 | 32 / 52 |
+    | four pairs, `10,10,10,10` | 81 | 55 / 76 | 42 / 67 | 24 / 50 |
+  - `DS4_PIPE_TRACE=1` (debug): a line a part of a pipelined window, and what every stream and the lane's queues hold
+    when a head does not come within 5 s.
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
   with the DSpark drafter): x1.57 tokens a second in all for two at once and x1.26 for four on a V100 32 GB with most
   of Maya-XS's experts in RAM. Each conversation brings its own experts, so where VRAM holds only part of them they
@@ -827,7 +870,6 @@ once: the reader puts each table's rows out as soon as they are read, the first 
 Engram layer waits for its own. The layers before an Engram layer run while its rows are read, and the second table's
 rows arrive behind the layers in between. The same rows go in, so the answers are bit for bit the same; it pays where
 the rows come from the SSD. Off (the default): unchanged.
-
 
 ## Drafting with DFlash2
 
