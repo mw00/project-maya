@@ -7,7 +7,7 @@ Every changed path is mapped to the engines (and their models) it can reach:
   - a file an engine is built from - the CMake target's sources, the libraries it links and every "#include" from
     there on (read from CMakeLists.txt and the sources, nothing listed by hand) - touches that engine;
   - a file in an engine's own folder (src/ik2 -> Inkling, src/hy4 -> Hy4, src/ds4 -> DeepSeek, src/mm3 -> MiniMax,
-    the GLM / Qwen engine's folders) touches it too, whatever the scan says;
+    src/qwen -> Qwen, the GLM engine's folders) touches it too, whatever the scan says;
   - the build files, third_party, the server (serve/), maya.py and the setup, and tools the start imports touch all;
   - a Python or data file named after one model (tools/hy4/..., serve/ds4_vision.py) touches that model;
   - tests, docs and CI files touch no model (the tests themselves are in the plan).
@@ -31,12 +31,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # engine binary -> (its own source folders, the models it runs)
 ENGINES = {
     "maya": (("src/core", "src/program", "src/kernels", "src/prefill", "src/spec", "src/ngram", "src/plan",
-              "src/platform", "src/artifact"), ("GLM", "Qwen")),
+              "src/platform", "src/artifact"), ("GLM",)),
+    "maya-qwen": (("src/qwen",), ("Qwen",)),   # (built by src/qwen/CMakeLists.txt)
     "maya-ds4": (("src/ds4",), ("DeepSeek",)),
     "maya-mm3": (("src/mm3",), ("MiniMax",)),
     "maya-hy4": (("src/hy4",), ("Hy4",)),
     "maya-ik2": (("src/ik2",), ("Inkling",)),
-    "maya-qwen4moe": (("src/qwen4moe",), ("Qwen4",)),   # (Qwen4-35B-A3B; "Qwen" is Qwen3.8 / CYBER-FROST on `maya`)
+    "maya-qwen4moe": (("src/qwen4moe",), ("Qwen4",)),   # (Qwen4-35B-A3B; "Qwen" is Qwen3.8 / CYBER-FROST on maya-qwen)
 }
 MODELS = tuple(m for _, ms in ENGINES.values() for m in ms)
 # how a file or folder name names a model: a word starting with one of these (tools/hy4/pack.py,
@@ -46,7 +47,7 @@ NAME_TOKENS = (("DeepSeek", ("ds4", "deepseek")), ("MiniMax", ("mm3", "minimax")
                ("Inkling", ("ik2", "inkling")), ("Qwen4", ("qwen4moe", "qwen4")), ("Qwen", ("qwen",)),
                ("GLM", ("glm",)))
 # words that start like one model's and are another's: qwen4exp, the GGUF architecture Qwen3.8-Flash-Next has too,
-# whose code is the `maya` engine's (qwen4next: that engine's own name for it - docs/QWEN4MOE_PLAN.md, decision 4)
+# whose code is maya-qwen's (qwen4next: the plan's name for Qwen3.8's engine - docs/QWEN4MOE_PLAN.md, decision 4)
 NAME_EXCEPTIONS = (("qwen4exp", "Qwen"), ("qwen4next", "Qwen"))
 # what every model's start runs through
 ALL_FILES = ("maya.py", "setup.py", "chat.py", "maya.sh", "setup.sh", "START-MAYA.bat", "CMakeLists.txt", "VERSION")
