@@ -25,6 +25,7 @@ const ExpertLayout& expert_layout() { return g_layout; }
 bool cpu_avx512_ok() { return false; }
 bool cpu_avx512bw_ok() { return false; }
 bool cpu_avx2_ok() { return false; }
+bool cpu_avx1_ok() { return false; }
 #else
 bool cpu_avx512_ok() {
     static const bool ok = [] {
@@ -121,6 +122,40 @@ bool cpu_avx2_ok() {
         cpuid(7, 0);
         return ((r[1] >> 5) & 1u) != 0;                    // AVX2
     }();
+    return ok;
+}
+
+// AVX without AVX2 (the 128-bit expert rows' gate, iq_avx1.cpp): AVX, SSE4.1, SSSE3 and OSXSAVE in CPUID leaf 1, the
+// OS saving the XMM and YMM state, and no cpu_avx2_ok() - ggml-cpu, built for such a CPU, runs its __AVX__ dots
+static bool cpu_avx1_probe() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, 0, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+    if (r[0] < 1) return false;
+    __cpuidex(x, 1, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(0, 0, r[0], r[1], r[2], r[3]);
+    if (r[0] < 1) return false;
+    __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
+#endif
+    const unsigned ecx1 = r[2];
+    if (!((ecx1 >> 9) & 1u) || !((ecx1 >> 19) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u))
+        return false;   // SSSE3, SSE4.1, OSXSAVE, AVX
+#if defined(_MSC_VER)
+    const unsigned long long xcr0 = _xgetbv(0);
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
+#endif
+    return (xcr0 & 0x6) == 0x6;   // the OS saves the XMM and YMM state
+}
+
+bool cpu_avx1_ok() {
+    static const bool ok = !cpu_avx2_ok() && cpu_avx1_probe();
     return ok;
 }
 
