@@ -1296,7 +1296,7 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         info = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
         info = info[info.index('"INFO engine=%s engine_kind=qwen4moe'):info.index("std::string serve_ready_line")]
         for k in ("engine_kind=qwen4moe", "kv=%s", "experts=%llu", "expert_slots=%llu", "ram_slots=%llu", "spec=%s",
-                  "mtp=%d"):
+                  "mtp=%d", "backend=%s"):                     # (backend: the Monitor's CPU / GPU figures, server.js)
             self.assertIn(k, info)
         turbo = (ROOT / "serve/web/turbo.js").read_text(encoding="utf-8")
         self.assertIn('["hy4", "ik2", "ling", "qwen4"].includes(familyOf())', turbo)   # (no expert skipping to promise)
@@ -1367,8 +1367,8 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
         self.assertTrue(model["Answers at once"][1].startswith("Coming soon"))
         self.assertIsNone(model["Images"][0])                               # (no switch, no flag: nothing to set yet)
-        self.assertIn("applies once the engine runs on a GPU", mem["GPUs"][1])
-        self.assertIn("applies once the engine runs on a GPU", mem["VRAM kept free"][1])
+        self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
+        self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
         self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
         self.assertIn("Q8, the default", mem["KV cache"][1])
         self.assertEqual(mem["options"][1], "q8,f16")

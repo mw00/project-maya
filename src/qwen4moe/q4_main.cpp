@@ -232,7 +232,7 @@ bool parse_cvec_list(const std::string & text, std::vector<std::pair<std::string
 }
 
 struct args {
-    bool                 serve = false, info = false, help = false, version = false;
+    bool                 serve = false, info = false, help = false, version = false, backends = false;
     std::string          model;
     std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
@@ -390,6 +390,8 @@ const char * const USAGE =
     "  --dump-image OUT         with --encode-image: the picture's rows, nx * ny rows of n_embd float32, little endian\n"
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            with --encode-image: the model's vision projector (clip.*, qwen3vl_merger)\n"
+    "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
+    "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help\n"
     "\n"
     "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
@@ -450,6 +452,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
             a.help = true;
         } else if (f == "--version") {
             a.version = true;
+        } else if (f == "--backends") {
+            a.backends = true;
         } else if (f == "--model" || f == "--gguf" || f == "-m") {
             if (!value(a.model) || a.model.empty()) {
                 return f + " needs a file";
@@ -937,6 +941,21 @@ int run(int argc, char ** argv) {
     }
     if (a.version) {
         std::cout << "maya-qwen4moe " << q4::engine_version() << "\n";
+        std::cout.flush();
+        return 0;
+    }
+    if (a.backends) {
+        // The compute backends this build carries, one line, no model needed (Maya's setup asks before any download):
+        // the CPU always; the GPU one only when the program links a GPU library whose --backend path is in (the CUDA
+        // or HIP builds of q4_gpu). A build with the SYCL kernels but no --backend sycl path in q4_main.cpp carries
+        // none, and says so, rather than a backend it would refuse at the start.
+        std::cout << "cpu";
+#if defined(Q4_WITH_CUDA)
+        std::cout << " cuda";
+#elif defined(Q4_WITH_HIP)
+        std::cout << " hip";
+#endif
+        std::cout << "\n";
         std::cout.flush();
         return 0;
     }

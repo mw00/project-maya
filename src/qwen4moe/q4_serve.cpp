@@ -878,9 +878,10 @@ double kv_cap_mib(const backend & be, const serve_options & opt) {
 std::vector<std::string> serve_info_lines(const backend & be, const serve_options & opt) {
     const backend_info & bi = be.info();
     std::vector<std::string> out;
-    out.push_back(strf("INFO engine=%s engine_kind=qwen4moe arch=%s context=%lld kv=%s cpu_threads=%d",
+    out.push_back(strf("INFO engine=%s engine_kind=qwen4moe arch=%s context=%lld kv=%s cpu_threads=%d backend=%s",
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
-                       (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads)));
+                       (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
+                       token_safe(bi.name).c_str()));
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,

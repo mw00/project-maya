@@ -206,6 +206,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `vision_room`, `vision_room_mib`, `vision_gpu`, `vision_mib` | server.py:8529-8545 | str / int | where a picture's room comes from | later |
 | `vision_lend` | server.py:8563-8569; test_engine_contract.py:50 | int (bytes) | memory lent to the external encoder (VLEND) | never (omit) |
 | `cpu_threads` | tools/calibrate_glm.py:310; tools/calibrate_ds4_tp.py:310-316 | int | CPU threads the engine computes with | **day one** |
+| `backend` | serve/web/server.js:146 (`qwen4moeOnCpu`: the Monitor's and Settings' cache and expert figures follow it) | str | the compute backend this start runs on: `cpu`, `cuda`, `hip` (a build's own backend, as `--backends` prints it) | **day one**: `cpu`; a CUDA or HIP build: its own |
 | `cpu_threads_max`, `pcie_share`, `cpu_experts` | calibrate_glm.py:311, 340; calibrate_ds4_tp.py:316; server.js:111-113 (ds4's `cpu_experts`) | int / float | CPU lane and PCIe tuning | later (GPU) |
 | `pcie_frac`, `spec_min_p`, `pool_workers` | tools/calibrate.py:136-138 | float / int | the defaults a calibration must beat | later |
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |

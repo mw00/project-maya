@@ -71,6 +71,16 @@ def fake_sha(path: str) -> str:
     return hashlib.sha256(("fake " + path).encode()).hexdigest()
 
 
+def fake_engine(path: Path, backends: str = "cpu cuda") -> Path:
+    """A stand-in for the built maya-qwen4moe: `--backends` prints what the build carries (the engine's own line,
+    src/qwen4moe/q4_main.cpp), anything else exits 2 as a run without a model does."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('#!/bin/sh\nif [ "$1" = "--backends" ]; then echo "' + backends + '"; exit 0; fi\nexit 2\n',
+                    encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 def part_names(name: str) -> list:
     n = len(PARTS[name])
     return [f"{name}/Qwen4-35B-A3B-{name}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
@@ -278,7 +288,8 @@ class Names(TempDir):
             self.assertEqual(names[at], "Qwen4-35B-A3B")
             self.assertEqual(names[:at] + names[at + 1:], before)     # (every other row where it was)
             about = rows[at][2]
-            self.assertIn("on the CPU for now", about)
+            self.assertIn("NVIDIA from V100 on, AMD", about)          # (the GPU backends are in the build now)
+            self.assertIn("computes on the CPU, slower", about)       # (a PC with no such GPU still runs it)
             self.assertIn("UD-IQ1_S 21 GB to UD-Q8_K_XL 62 GB" if man else "--model-dir", about)
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d), \
                 mock.patch.object(maya.S, "gpus", return_value=[]), mock.patch.object(Q4S, "load_manifest", return_value={}):
@@ -330,6 +341,118 @@ class Suggestion(unittest.TestCase):
         self.assertIsInstance(got, SystemExit)                     # (no manifest yet: no download offered)
         self.assertIn("download list", out)
         self.assertIn("--model-dir", out)
+
+    def test_the_picker_says_where_each_quant_runs(self):
+        # (review: the picker shows, for each quant, whether it runs on the GPU, GPU + RAM or the CPU)
+        def rows_for(vrams, ram, apu=False, total=None):
+            rows = []
+            with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: rows.extend(o) or d):
+                maya.qwen4_choose_quant(args(), {}, self.man, vrams, ram, 32768, apu, total)
+            return {r[0].rpartition(" · ")[2]: r[2] for r in rows}
+
+        one = rows_for([32.0], 64)                                 # one V100 32 GB, 64 GB of RAM
+        self.assertIn("runs on the GPU at 32K", one["UD-IQ1_S"])
+        self.assertIn("runs on the GPU at 32K", one["UD-Q4_K_XL"])  # (its main file fits the card)
+        self.assertIn("runs on the GPU at 32K", one["UD-Q6_K_XL"])
+        self.assertIn("runs on the GPU + RAM at 32K", one["UD-Q8_K_XL"])   # (the experts VRAM leaves over, in RAM)
+        two = rows_for([32.0, 32.0], 128)                          # two V100s: the largest quant on the cards
+        self.assertIn("runs on the GPU at 32K", two["UD-Q8_K_XL"])
+        apu = rows_for([118.0], 128, apu=True, total=128.0)        # an APU with 128 GB: one pool
+        self.assertIn("runs in unified memory at 32K", apu["UD-Q8_K_XL"])
+        cpu = rows_for([], 64)                                     # no GPU at all: the CPU computes it
+        self.assertIn("runs on the CPU at 32K", cpu["UD-IQ1_S"])
+        self.assertIn("runs from the drive, slower at 32K", cpu["UD-Q8_K_XL"])   # (neither memory holds it)
+        self.assertEqual(Q4S.where_text("drive"), "from the drive, slower")
+        self.assertEqual(Q4S.where_text("gpu+ram", False), "on the CPU")          # (no GPU: the fit's mode says nothing)
+
+    def test_the_fit_counts_vram_and_ram(self):
+        # (a quant fits when VRAM + usable RAM hold it; beyond VRAM the experts go to RAM, beyond both to the drive)
+        v = lambda q, vrams, ram, **kw: Q4S.fit_verdict(q, vrams, ram, 131072, **kw)   # noqa: E731
+        one = v("UD-Q4_K_XL", [32.0], 64, ram_total_gb=64)
+        self.assertEqual(one["mode"], "gpu")                       # (24.7 GB of main file on a 32 GB card)
+        self.assertGreater(one["cache_gb"], 0)
+        hybrid = v("UD-Q8_K_XL", [32.0], 64, ram_total_gb=64)
+        self.assertEqual(hybrid["mode"], "gpu+ram")                # (40.5 GB: 32 on the card, the rest in RAM)
+        self.assertTrue(hybrid["runs"])
+        self.assertTrue(hybrid["fits"])                            # (VRAM and RAM together hold it: no drive)
+        big = v("BF16", [32.0], 64, ram_total_gb=64)
+        self.assertEqual(big["mode"], "drive")                     # (113 GB: the rest is read from the drive)
+        self.assertGreater(big["ssd_gb"], 0)
+        self.assertTrue(big["runs"])                               # (never refused as too big)
+        both = v("UD-Q8_K_XL", [32.0, 32.0], 128, ram_total_gb=128)
+        self.assertEqual(both["mode"], "gpu")                      # (two cards hold it whole)
+        apu = v("UD-Q8_K_XL", [118.0], 128, unified=True, ram_total_gb=128)
+        self.assertEqual(apu["mode"], "unified")                   # (an APU: one pool of 128 GB, one copy)
+        cpu = v("UD-Q4_K_XL", [], 64, ram_total_gb=64)
+        self.assertEqual(cpu["mode"], "cpu")                       # (no GPU: the CPU, from RAM)
+        self.assertIn("no usable GPU", cpu["speed"])
+        arc = v("UD-Q4_K_XL", [12.0], 64, ram_total_gb=64)         # (an Arc B580 12 GB: 12 + the RAM)
+        self.assertEqual(arc["mode"], "gpu+ram")
+        self.assertEqual(Q4S.where_text(arc["mode"]), "on the GPU + RAM")
+
+
+# ---------------------------------------------------------------------------------------------------- the backends
+class Backends(TempDir):
+    """Which backend a build carries (src/qwen4moe/q4_main.cpp --backends) and the engine's --backend it gives the
+    setup for each PC's backend - and the CPU where the build has none for it (a quant computes on the CPU too)."""
+
+    @unittest.skipIf(maya.WIN, "a stand-in engine is a shell script (POSIX only)")
+    def test_the_built_engines_own_answer(self):
+        exe = fake_engine(self.root / "b" / "maya-qwen4moe", "cpu cuda")
+        self.assertEqual(Q4S.built_backends(exe), ("cpu", "cuda"))
+        self.assertEqual(Q4S.engine_backends(exe), ("cpu", "cuda"))
+        self.assertEqual(Q4S.built_backends(fake_engine(self.root / "h" / "e", "cpu hip")), ("cpu", "hip"))
+        self.assertEqual(Q4S.built_backends(fake_engine(self.root / "c" / "e", "cpu")), ("cpu",))
+        self.assertIsNone(Q4S.built_backends(self.root / "nothing-here"))         # (not built yet)
+        plain = self.root / "p" / "e"
+        plain.parent.mkdir(parents=True)
+        plain.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")                 # (no answer: a build from before)
+        plain.chmod(0o755)
+        self.assertIsNone(Q4S.built_backends(plain))
+        self.assertEqual(Q4S.engine_backends(plain), Q4S.ENGINE_BACKENDS)
+        self.assertEqual(Q4S.built_backends(fake_engine(self.root / "j" / "e", "cpu nonsense")), ("cpu",))
+
+    @unittest.skipIf(maya.WIN, "a stand-in engine is a shell script (POSIX only)")
+    def test_the_backend_of_each_pc(self):
+        exe = fake_engine(self.root / "b" / "maya-qwen4moe", "cpu cuda")
+        self.assertEqual([Q4S.engine_backend(b, exe) for b in ("cuda", "hip", "intel", None)],
+                         ["cuda", "cpu", "cpu", "cpu"])
+        hip = fake_engine(self.root / "h" / "maya-qwen4moe", "cpu hip")
+        self.assertEqual([Q4S.engine_backend(b, hip) for b in ("cuda", "hip", "intel")], ["cpu", "hip", "cpu"])
+        sycl = fake_engine(self.root / "s" / "maya-qwen4moe", "cpu sycl")
+        self.assertEqual(Q4S.engine_backend("intel", sycl), "sycl")       # (once --backend sycl is in the program)
+        self.assertEqual(Q4S.engine_backend("cuda", sycl), "cpu")
+        nothing = self.root / "none"
+        self.assertEqual(Q4S.engine_backend("cuda", nothing), "cuda")     # (not built yet: ENGINE_BACKENDS)
+        self.assertEqual(Q4S.engine_backend("intel", nothing), "cpu")
+
+    def test_why_the_cpu(self):
+        self.assertIn("SYCL", Q4S.cpu_note("intel"))
+        self.assertIn("no CUDA backend", Q4S.cpu_note("cuda"))
+        self.assertIn("no HIP backend", Q4S.cpu_note("hip"))
+        self.assertIn("no GPU", Q4S.cpu_note("cpu"))
+        self.assertIn("no GPU", Q4S.cpu_note(None))
+
+    def test_a_pc_with_no_usable_gpu_is_a_cpu_pc(self):
+        # (check_pc for Qwen4: a PC with no NVIDIA card, or none V100-or-newer, is not refused - the CPU computes it)
+        said_out = []
+        a = args()
+        with mock.patch.object(maya.S, "gpus", return_value=[]), \
+                mock.patch.object(maya, "warn", said_out.append):
+            pc = maya.check_pc(a, "qwen4moe")
+        self.assertEqual((pc["backend"], pc["gpus"]), ("cpu", []))
+        self.assertTrue(any("computes on this PC's CPU" in w for w in said_out), said_out)
+        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "61", "vram_gb": 12.0,
+                                                              "name": "GeForce GTX 1080 Ti"}]), \
+                mock.patch.object(maya, "warn", said_out.append):
+            pc = maya.check_pc(a, "qwen4moe")
+        self.assertEqual(pc["backend"], "cpu")
+        self.assertTrue(any("older than compute capability 7.0" in w for w in said_out), said_out)
+        # (every other family is refused there, as before)
+        with mock.patch.object(maya.S, "gpus", return_value=[]):
+            got, out = said(maya.check_pc, args(), "qwen")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("no NVIDIA GPU found", out)
 
 
 # ---------------------------------------------------------------------------------------------------- options
@@ -657,15 +780,21 @@ class SideSources(TempDir):
 
 # ---------------------------------------------------------------------------------------------------- the config
 class Config(TempDir):
-    def write(self, a, key="ud-q4_k_xl", pc=None, files=None, drafting="auto", ctx=32768, options=None):
+    def write(self, a, key="ud-q4_k_xl", pc=None, files=None, drafting="auto", ctx=32768, options=None,
+              build="cpu cuda"):
+        """write_config_qwen4moe on a fake install.  build: what the stand-in engine answers to --backends ("" = no
+        engine built yet: the setup reads ENGINE_BACKENDS)."""
         repo = self.root / "repo"
         repo.mkdir(exist_ok=True)
         d = self.root / "models" / "Qwen4-35B-A3B"
         first = d / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
         tok = d / "maya-qwen4moe" / "tokenizer"
+        exe = repo / "build" / "maya-qwen4moe"
+        if build:
+            fake_engine(exe, build)
         pc = pc or {"backend": "cuda", "gpus": [{"index": 2, "vram_gb": 32.0}]}
         options = options or {"table": None, "mtp": "builtin", "vision": "F16"}
-        with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", repo / "build" / "maya-qwen4moe"), \
+        with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", exe), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "hip_reserve_mib", return_value=1536):
             path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, "f16",
@@ -680,7 +809,7 @@ class Config(TempDir):
         cal = d / "maya-qwen4moe" / "qwen4moe-calibration-ud-q4_k_xl.txt"
         self.assertEqual(path.name, "maya-qwen4-ud-q4_k_xl.json")
         self.assertEqual(cfg["args"], ["--serve", "--model", str(first), "--max-context", "32768", "--kv", "f16",
-                                       "--drafting", "auto", "--cal-file", str(cal)])
+                                       "--backend", "cuda", "--drafting", "auto", "--cal-file", str(cal)])
         self.assertEqual((cfg["gpu"], cfg["backend"], cfg["port"]), ([2], "cuda", 8091))
         self.assertEqual(Path(cfg["exe"]).name, "maya-qwen4moe")
         self.assertEqual(cfg["model_name"], "qwen4-35b-a3b")
@@ -697,26 +826,46 @@ class Config(TempDir):
         self.assertEqual(Q4S.model_files(cfg), [first, first.with_name("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf")])
         self.assertEqual(maya.bench_model_name(cfg), "qwen4-35b-a3b UD-Q4_K_XL")
 
+    @unittest.skipIf(maya.WIN, "a stand-in engine is a shell script (POSIX only)")
     def test_gpus_backends_and_the_reserve(self):
         two = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32.0}, {"index": 1, "vram_gb": 32.0}]}
         _, cfg = self.write(args(), pc=two)
         self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "0,1")
-        self.assertNotIn("--backend", cfg["args"])                  # (the engine computes on the CPU for now)
-        _, cfg = self.write(args(), pc={"backend": "hip", "gpus": [{"index": 0, "vram_gb": 24.0, "arch": "gfx1100"}]})
+        self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "cuda")
+        _, cfg = self.write(args(), pc={"backend": "hip", "gpus": [{"index": 0, "vram_gb": 24.0, "arch": "gfx1100"}]},
+                            build="cpu hip")
         self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "1.5")   # (what AMD leaves the desktop)
+        self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "hip")
         _, cfg = self.write(args(vram_reserve_mib=3072))
         self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "3")     # (--vram-reserve-mib, in GiB)
         args_ = ["--serve"]
         self.assertEqual(maya.set_vram_reserve(args_, "qwen4moe", 2560), "--reserve-gb 2.5")
         self.assertEqual(args_, ["--serve", "--reserve-gb", "2.5"])
-        with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "cuda")):   # (once the CUDA kernels are in)
-            _, cfg = self.write(args())
+        with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "cuda")):   # (an engine not built yet: the list)
+            _, cfg = self.write(args(), build="")
         self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "cuda")
+        # a CUDA PC whose build carries no GPU backend (made on another PC, or a CPU-only build): the CPU, no --backend
+        _, cfg = self.write(args(), build="cpu")
+        self.assertNotIn("--backend", cfg["args"])
+        self.assertEqual(cfg["gpu"], [2])                                        # (the GPUs stay: the page's fit)
         intel = {"backend": "intel", "gpus": [{"index": 0, "vram_gb": 12.0}]}
-        _, cfg = self.write(args(), pc=intel, drafting="off")
+        _, cfg = self.write(args(), pc=intel, drafting="off", build="cpu")       # (no --backend sycl in the program)
         for k, v in maya.INTEL_RUNTIME_ENV.items():
             self.assertEqual(cfg["env"][k], v)
+        self.assertNotIn("--backend", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
+        with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):         # (once the SYCL path is in the program)
+            _, cfg = self.write(args(), pc=intel, drafting="off", build="cpu sycl")
+        self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "sycl")
+        # an integrated-memory PC (a 128 GB APU): --backend hip, the reserve maya.apu_margin_gb keeps for the OS and
+        # the other programs (max(8 GiB, 10% of the RAM), the config's --reserve-gb), one card - no --gpus
+        apu = {"backend": "hip", "gpus": [{"index": 0, "vram_gb": 118.0, "arch": "gfx1151"}]}
+        with mock.patch.object(maya, "mem_gb", return_value=(128.0, 120.0)):
+            _, cfg = self.write(args(), key="ud-q8_k_xl", pc=apu, build="cpu hip")   # (its own config: no kept flag)
+        self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "hip")
+        self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "12.8")
+        self.assertNotIn("--gpus", cfg["args"])
+        self.assertEqual((cfg["backend"], cfg["gpu"]), ("hip", [0]))
 
     def test_the_options_files(self):
         d = self.root / "models" / "Qwen4-35B-A3B"
@@ -756,7 +905,7 @@ class Config(TempDir):
 
 # ---------------------------------------------------------------------------------------------------- the start
 class Start(TempDir):
-    def config(self, files=True):
+    def config(self, files=True, backend=None, kv="f16"):
         d = self.root / "m"
         first = d / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
         if files:
@@ -770,7 +919,8 @@ class Start(TempDir):
         cfg = {"exe": str(exe), "backend": "cuda", "gpu": [0], "tokenizer": str(tok), "model_name": "qwen4-35b-a3b",
                "installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q4_k_xl", "quant": "UD-Q4_K_XL",
                              "cal_file": str(d / "maya-qwen4moe" / "c.txt")},
-               "args": Q4S.engine_args(first, 32768, "f16", 1, "auto", d / "maya-qwen4moe" / "c.txt")}
+               "args": Q4S.engine_args(first, 32768, kv, 1, "auto", d / "maya-qwen4moe" / "c.txt",
+                                       backend=backend or "cpu")}
         path = self.root / "maya-qwen4-ud-q4_k_xl.json"
         path.write_text(json.dumps(cfg), encoding="utf-8")
         return path, first
@@ -795,7 +945,20 @@ class Start(TempDir):
         self.assertEqual(cmd[cmd.index("--config") + 1], str(path))
         self.assertEqual((info["model"], info["label"]), ("qwen4-35b-a3b", "Qwen4-35B-A3B · UD-Q4_K_XL"))
         self.assertIn("reads the GGUF files in place", out)          # (its loading lines, not GLM's)
+        self.assertIn("computes on the CPU", out)                    # (a config without --backend)
         self.assertNotIn("pins up to all but", out)
+
+    def test_the_start_carries_the_gpu_options(self):
+        # (maya.py's start path passes the config's own arguments: --backend and --kv q8 reach the engine as written)
+        path, _ = self.config(backend="cuda", kv="q8")
+        cfg = maya.read_json(path)
+        self.assertEqual(cfg["args"][cfg["args"].index("--backend") + 1], "cuda")
+        self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q8")
+        got, out = self.start(path)
+        cmd, env, info = got
+        self.assertEqual(cmd[cmd.index("--config") + 1], str(path))   # (the server reads them from the config)
+        self.assertIn("computes on the GPU (CUDA)", out)
+        self.assertNotIn("computes on the CPU", out)
 
     def test_a_missing_file_is_said(self):
         path, first = self.config()
@@ -963,16 +1126,15 @@ class FakeInstall(TempDir):
         self.man = {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
         self.d = d
 
-    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None):
+    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda"):
         repo = self.root / "repo"
         repo.mkdir(exist_ok=True)
         exe = repo / "build" / "maya-qwen4moe"
         built = []
 
-        def build(a_, pc_, llama, target="maya"):
-            built.append(target)
-            exe.parent.mkdir(parents=True, exist_ok=True)
-            exe.touch()
+        def build_step(a_, pc_, llama, target="maya"):
+            built.append((target, pc_.get("backend")))
+            fake_engine(exe, build)
             return {"lib_dirs": []}
 
         def tokenizer(a_, d, first):
@@ -985,7 +1147,7 @@ class FakeInstall(TempDir):
                 mock.patch.object(maya, "check_pc", return_value=pc), \
                 mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
                 mock.patch.object(maya, "tools_step", return_value=Path("/llama")), \
-                mock.patch.object(maya, "build_step", build), \
+                mock.patch.object(maya, "build_step", build_step), \
                 mock.patch.object(maya, "qwen4_engine_flags", return_value=flags), \
                 mock.patch.object(Q4S, "load_manifest", return_value=self.man), \
                 mock.patch.object(maya, "qwen4_tokenizer_step", tokenizer), \
@@ -997,7 +1159,7 @@ class FakeInstall(TempDir):
 
     def test_the_whole_setup(self):
         got, out, built = self.run_setup(args(models_dir=str(self.models)))
-        self.assertEqual(built, ["maya-qwen4moe"])
+        self.assertEqual(built, [("maya-qwen4moe", "cuda")])
         self.assertIsInstance(got, Path, out)
         self.assertEqual(got.name, "maya-qwen4-ud-q4_k_xl.json")      # (the suggested quant on a V100 32 GB)
         cfg = json.loads(got.read_text(encoding="utf-8"))
@@ -1007,8 +1169,36 @@ class FakeInstall(TempDir):
         # would exit 2: pictures are off until it reads the projector in --serve (Q4S.SERVE_VISION)
         self.assertNotIn("--mmproj", ar)
         self.assertIn("reads no pictures in --serve yet", out)
-        self.assertIn("computes on the CPU for now", out)
+        # the built engine's own answer (--backends): the CUDA backend, the Q8_0 cache, the card it runs on
+        self.assertEqual(ar[ar.index("--backend") + 1], "cuda")
+        self.assertEqual(ar[ar.index("--kv") + 1], "q8")
+        self.assertEqual((cfg["backend"], cfg["gpu"]), ("cuda", [0]))
+        self.assertIn("fit: resident", out)
         self.assertTrue((self.d / "UD-Q4_K_XL" / maya.VERIFIED).is_file())   # (every file's sha256 checked)
+
+    def test_a_pc_with_no_gpu_sets_it_up_on_the_cpu(self):
+        # (check_pc's cpu backend: its engine built with no GPU backend, MAYA_QWEN4MOE_ONLY)
+        pc = {"backend": "cpu", "gpus": []}
+        got, out, built = self.run_setup(args(models_dir=str(self.models)), pc=pc, build="cpu")
+        self.assertEqual(built, [("maya-qwen4moe", "cpu")])
+        self.assertIsInstance(got, Path, out)
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        ar = cfg["args"]
+        self.assertNotIn("--backend", ar)                             # (the engine's default: the CPU)
+        self.assertNotIn("--gpus", ar)
+        self.assertEqual((cfg["backend"], cfg["gpu"]), ("cpu", []))
+        self.assertEqual(ar[ar.index("--kv") + 1], "q8")
+        self.assertIn("computed on the CPU", out)                     # (the fit line: the CPU computes it, from RAM)
+
+    @unittest.skipIf(maya.WIN, "a stand-in engine is a shell script (POSIX only)")
+    def test_a_build_without_the_gpu_backend_falls_back_to_the_cpu(self):
+        # a CUDA PC, an engine built without one (another PC's, or a CPU-only build): the CPU, said
+        got, out, _ = self.run_setup(args(models_dir=str(self.models)), build="cpu")
+        self.assertIsInstance(got, Path, out)
+        self.assertIn("computes on the CPU here: this build has no CUDA backend", out)
+        ar = json.loads(got.read_text(encoding="utf-8"))["args"]
+        self.assertNotIn("--backend", ar)
+        self.assertEqual(ar[ar.index("--kv") + 1], "q8")
 
     def test_a_missing_file_is_offered_and_a_no_stops(self):
         offers = []
@@ -1235,13 +1425,17 @@ class Check(TempDir):
         quoted = subprocess.list2cmdline([str(d)]) if maya.WIN else shlex.quote(str(d))   # (the platform's quoting)
         self.assertIn(f"--model qwen4 --model-dir {quoted} to set it up", out)
 
+    @unittest.skipIf(maya.WIN, "a stand-in engine is a shell script (POSIX only)")
     def test_named(self):
         got, out, seen = self.check("--model", "qwen4-ud-q8_k_xl")
         self.assertEqual((got, seen), (0, ["qwen4moe"]))
         self.assertIn("--model qwen4-ud-q8_k_xl to set it up", out)
         self.assertIn("UD-Q8_K_XL (asked for): its main file 40.5 GB; hybrid, experts read from RAM every token", out)
         self.assertIn("at 128K", out)                      # (the default context)
-        self.assertIn("computes on the CPU for now", out)
+        self.assertNotIn("computes on the CPU", out)        # (the build the setup makes on this PC carries CUDA)
+        with mock.patch.object(maya, "QWEN4_EXE", fake_engine(self.root / "b" / "maya-qwen4moe", "cpu")):
+            got, out, _ = self.check("--model", "qwen4-ud-q8_k_xl")
+        self.assertIn("will compute on the CPU here: this build has no CUDA backend", out)
 
 
 if __name__ == "__main__":

@@ -361,8 +361,8 @@ function fieldsOf(m, d) {
       : glm && m.backend === "hip" ? "The setup does not build GLM's image encoder for AMD GPUs (HIP) yet: this model reads text only."
       : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
-  // (Qwen4-35B-A3B on the CPU: its GPUs are kept for when its engine computes on them)
-  const gpuHint = m.family === "qwen4moe" && backendOf(m) === "CPU" ? `The GPUs the engine will split the model across. At least one. ${QWEN4MOE_CPU}`
+  // (Qwen4-35B-A3B on the CPU: the GPUs are a setting for a build that carries their backend)
+  const gpuHint = m.family === "qwen4moe" && backendOf(m) === "CPU" ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
     : "The engine splits the model across the GPUs picked. At least one.";
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
@@ -656,15 +656,16 @@ function lingFields(m, d, s, ch, gpus) {
 }
 
 // Qwen4-35B-A3B's (maya-qwen4moe: it stops at a flag it does not know, so only its own are offered - the server's
-// QWEN4MOE_KEYS; text only and one answer at a time for now, said as Hy4's are).  It computes on the CPU until its GPU
-// kernels are in - a config without --backend (qwen4moeBackend): its cache then in RAM, FP32 whatever --kv says, and its
-// GPU settings kept for later; on a GPU, the cache in VRAM by its format (Q8, the default - int8 rows - or F16, the
+// QWEN4MOE_KEYS; text only and one answer at a time for now, said as Hy4's are).  It computes on the GPU its build
+// carries - --backend cuda / hip in the config (qwen4moeBackend) - or on the CPU, where this PC has no GPU the engine
+// computes on (a config without --backend); the cache then in RAM, FP32 whatever --kv says, the GPU settings kept for
+// a build that carries one; on a GPU, the cache in VRAM by its format (Q8, the default - int8 rows - or F16, the
 // option: owner, 4 Dec 2026).  Its bytes a context token: the server's m.qwen4moe_kv_bytes (the fit planner's, where
 // it sends them) else server.js' QWEN4MOE_KV_BYTES; m.qwen4moe_fit says at each context how the model runs there -
 // resident, hybrid, unified memory or drive, with a rough speed note (a quant is never shown as too big).
 // Drafting: Auto (measured once on this PC), MTP (the GGUF's own MTP layer) or Off - --drafting auto | mtp | off (the
 // server's qwen4moe_draft_of)
-const QWEN4MOE_CPU = "This build computes on the CPU: it applies once the engine runs on a GPU.";
+const QWEN4MOE_CPU = "The engine runs on the CPU here (this PC has no GPU it computes on): the GPUs are a setting for a build that carries their backend.";
 export function qwen4moeBackend(args) {
   const a = (args || []).map(String), i = a.indexOf("--backend");
   const b = i >= 0 && i + 1 < a.length ? a[i + 1].toLowerCase() : "cpu";

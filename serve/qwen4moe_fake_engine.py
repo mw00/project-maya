@@ -1129,7 +1129,10 @@ def main(argv: list[str]) -> int:
     n_moe = trunk
     info = {"engine": VERSION, "engine_kind": "qwen4moe", "arch": arch, "context": opt.context, "kv": opt.kv,
             "experts": n_moe * experts, "expert_slots": 0, "ram_slots": n_moe * experts, "vision": "none",
-            "spec": "off", "mtp": 0, "lookup": 0, "cpu_threads": opt.cpu_threads or threads, "logit_bias": 1,
+            "spec": "off", "mtp": 0, "lookup": 0, "cpu_threads": opt.cpu_threads or threads,
+            # (the compute backend this start runs on: src/qwen4moe/q4_serve.cpp's INFO backend=, the CPU of the real
+            #  build here - the server's qwen4moeOnCpu reads it)
+            "backend": "cpu", "logit_bias": 1,
             "logprobs": LOGPROBS_MAX, "think_soft": 1, "eos": ",".join(map(str, shown)) or ""}
     if opt.cvec:                       # a control vector is loaded: a request switches it with cvec=0|1
         info["cvec"] = 1

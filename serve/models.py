@@ -842,8 +842,10 @@ def apply(cfg: dict, settings: dict) -> dict:
     args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
 
     gpus = s.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
-                                                        for g in gpus):
+    # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
+    #  its empty pick stays empty, and a page save may set the GPUs a build that carries their backend will use)
+    if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
+                                             for g in gpus) or (not gpus and (fam != "qwen4moe" or gpus_of(cfg))):
         raise ValueError("GPUs: pick at least one")
     if gpus != gpus_of(cfg):
         out["gpu"] = sorted(set(gpus))

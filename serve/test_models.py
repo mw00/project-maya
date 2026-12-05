@@ -437,9 +437,10 @@ class Settings(unittest.TestCase):
         self.assertTrue(plan["ok"], plan.get("why"))
         self.assertEqual(Path(plan["folder"]).name, "Inkling-2-Mini")
 
-    def qwen4_cfg(self, extra=(), kv="q8", backend="cuda") -> Path:
+    def qwen4_cfg(self, extra=(), kv="q8", backend="cuda", gpu=None) -> Path:
         """Qwen4-35B-A3B as the setup writes it (maya.write_config_qwen4moe): its GGUF read in place, its context, its
-        cache's format, its GPUs, drafting, the calibration file."""
+        cache's format, its GPUs, drafting, the calibration file.  gpu: the card indices the setup wrote ([0]; [] on a
+        PC with no GPU the engine computes on)."""
         d = self.d / "models" / "Qwen4-35B-A3B"
         (d / "UD-Q4_K_XL").mkdir(parents=True, exist_ok=True)
         (d / "maya-qwen4moe" / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -450,7 +451,7 @@ class Settings(unittest.TestCase):
                 "--cal-file", str(d / "maya-qwen4moe" / "cal-ud-q4_k_xl.txt"), *extra]
         if backend != "cpu":
             args[1:1] = ["--backend", backend]
-        cfg = {"exe": "/maya-qwen4moe", "backend": backend, "gpu": [0], "args": args,
+        cfg = {"exe": "/maya-qwen4moe", "backend": backend, "gpu": [0] if gpu is None else gpu, "args": args,
                "tokenizer": str(d / "maya-qwen4moe" / "tokenizer"),
                "model_name": "qwen4-35b-a3b", "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
                "reasoning_effort": "high",
@@ -483,6 +484,23 @@ class Settings(unittest.TestCase):
                 M.apply(cfg, bad)
             self.assertIn(why, str(e.exception))
         self.assertEqual(M.flag(M.apply(cfg, {"context": 262144})["args"], "--max-context"), "262144")
+
+    def test_qwen4_a_pc_with_no_gpu_saves_its_config(self):
+        """A PC with no GPU the engine computes on: the setup writes gpu: [] (maya.write_config_qwen4moe), so its config
+        has no card to pick - a save from the Models page (its dry run first) must pass it through, empty or set."""
+        cfg = M.read(self.qwen4_cfg(backend="cpu", gpu=[]))
+        s = M.settings_of(cfg)
+        self.assertEqual((s["gpus"], cfg["gpu"]), ([], []))
+        self.assertEqual(M.apply(cfg, {}), cfg)                         # (a save that changes nothing: the dry run)
+        self.assertEqual(M.apply(cfg, s), cfg)
+        ctx = M.apply(cfg, {"context": 65536})
+        self.assertEqual((M.flag(ctx["args"], "--max-context"), ctx["gpu"]), ("65536", []))
+        self.assertEqual(M.flag(M.apply(cfg, {"kv": "f16"})["args"], "--kv"), "f16")
+        self.assertEqual(M.apply(cfg, {"gpus": [0]})["gpu"], [0])       # (kept for a build that carries one)
+        with self.assertRaises(ValueError):                             # (a config with cards still needs one picked)
+            M.apply(M.read(self.qwen4_cfg()), {"gpus": []})
+        with self.assertRaises(ValueError):                             # (an index that is not a card)
+            M.apply(cfg, {"gpus": [64]})
 
     def test_qwen4_a_config_without_a_kv_flag_is_shown_as_the_engines_f16(self):
         """The engine's own default is F16 (src/qwen4moe/q4_main.cpp:258) while the setup writes --kv q8: a config that

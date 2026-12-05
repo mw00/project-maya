@@ -60,7 +60,7 @@ REF_N = 32                  # the reference answer's length (greedy, end ids ban
 
 # PROTOCOL.md 2 and 10.2 (D2): the keys qwen4moe sends from day one, and the names the server keeps for itself
 DAY_ONE_INFO = ("engine", "engine_kind", "arch", "context", "kv", "experts", "expert_slots", "ram_slots", "vision",
-                "spec", "mtp", "cpu_threads", "logit_bias", "logprobs", "eos")
+                "spec", "mtp", "cpu_threads", "backend", "logit_bias", "logprobs", "eos")
 RESERVED_INFO = ("model", "model_label", "max_context", "images", "maya_version", "trained_context", "dspark",
                  "speculation", "version")
 SPEC_CHOICES = ("off", "mtp", "lookup", "mtp+lookup")
@@ -572,6 +572,9 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(i["arch"], self.v.arch, "arch is not the GGUF's general.architecture")
         self.assertEqual(int(i["context"]), self.context)
         self.assertIn(i["kv"], ("f16", "q8"))
+        # (the backend this start runs on: the server's qwen4moeOnCpu reads it for the Monitor's and the Settings'
+        #  cache and expert figures - the CPU of this test build, which carries no GPU backend)
+        self.assertEqual(i["backend"], "cpu")
         for k in ("experts", "expert_slots", "ram_slots", "cpu_threads", "mtp", "logit_bias"):
             self.assertRegex(i[k], r"^\d+$", k)
         experts = int(i["experts"])

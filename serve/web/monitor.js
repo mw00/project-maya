@@ -260,7 +260,8 @@ const TIER_SETS = {
   // Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place): the GPU path's STAT tiers (docs/qwen4moe/PROTOCOL.md, 10.3) -
   // the experts VRAM does not hold, taken from RAM (computed on the CPU or copied to the GPU), those read from the model
   // file (through the page cache or from the SSD: read in place, the engine cannot tell which), and those moved into VRAM
-  // - a token.  Its CPU backend, the only one today, sends none of them: the card stays hidden there
+  // - a token.  Its CPU backend sends none of them: the card stays hidden there (server.js' qwen4moeOnCpu, from INFO
+  // backend=)
   qwen4moe: [
     {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts taken from RAM, computed on the CPU or copied to the GPU"},
     {key: "disk", label: "From the model file", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the model file (page cache or SSD)"},

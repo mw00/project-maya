@@ -1160,9 +1160,12 @@ def fix_config_names(cfg: dict) -> bool:
 
 
 def select_build_backend(backend: str) -> None:
-    """Separate build folders and stamps prevent reusing a binary from the other backend."""
+    """Separate build folders and stamps prevent reusing a binary from the other backend.  cpu: the Qwen4 engine
+    built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
+    takes - no other engine of Maya is built there."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE
-    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}.get(backend, "build")
+    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
+        backend, "build")
     QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
@@ -2382,6 +2385,15 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
     found = S.gpus()
+    if family == "qwen4moe":                           # (maya-qwen4moe computes on the CPU too: a PC with no GPU its
+        usable = [g for g in found if int(g["arch"]) >= QWEN4_MIN_CC]   #  build takes runs it there, slower, not refused)
+        if not usable:
+            warn(f"{QWEN4_SHOWN} computes on this PC's CPU, slower" + (
+                ": its " + " / ".join(gpu_label(g) for g in found) + f" is older than compute capability "
+                f"{QWEN4_MIN_CC / 10:.1f}, which the engine's GPU kernels start at" if found else
+                ": no NVIDIA GPU was found (nvidia-smi did not answer), and no AMD or Intel GPU the engine runs on"))
+            select_build_backend("cpu")                 # (build-cpu/, the engine and no other target)
+            return {"backend": "cpu", "gpus": []}
     if not found:
         fail("no NVIDIA GPU found (nvidia-smi did not answer)",
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
@@ -3877,6 +3889,36 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
+def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4moe") -> dict:
+    """maya-qwen4moe with no GPU backend, for a PC with no GPU its GPU build takes (check_pc's cpu backend): the CMake
+    configure is MAYA_QWEN4MOE_ONLY=ON, which builds cmake/qwen4moe.cmake and no other target, in build-cpu/ - no
+    CUDA, HIP or SYCL switch, and BUILD itself untouched (its cache stays the CUDA one the other engines share).  The
+    CPU reference computes every quant there, slower; the engine reads the same GGUF files."""
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    gen = cached_generator()
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    conf = [cmake]
+    if ninja and gen in (None, "Ninja"):
+        conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_QWEN4MOE_ONLY=ON", "-DMAYA_ENABLE_CUDA=OFF",
+             "-DMAYA_ENABLE_HIP=OFF", "-DMAYA_ENABLE_SYCL=OFF", "-DCMAKE_BUILD_TYPE=Release"]
+    if (llama / "CMakeLists.txt").exists():
+        conf.append(f"-DMAYA_GGML_DIR={llama}")
+    say("  Compiling maya-qwen4moe for the CPU (no GPU this PC's build takes) ... (a minute)")
+    stopped = cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(os.cpu_count() or 4)],
+                          dict(os.environ), "build-maya.bat",
+                          vcvars=S.find_vcvars(cuda=False) if WIN else None)
+    if stopped:
+        return stop(stopped)
+    meta = {"backend": "cpu", "src": src, "llama": str(llama), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "targets": [target], "lib_dirs": []}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"engine compiled: {exe_for_target(target)} (CPU)")
+    return meta
+
+
 ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe")
 
 
@@ -3985,6 +4027,14 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_engine_metal(llama, src)
+    if pc.get("backend") == "cpu":
+        # (Qwen4-35B-A3B on a PC with no GPU its GPU build takes: the CPU build in build-cpu/, MAYA_QWEN4MOE_ONLY -
+        #  the engine alone, whose --backends says "cpu")
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "cpu" and meta.get("src") == src
+                and target in (meta.get("targets") or [])):
+            ok(f"CPU engine already compiled: {exe}")
+            return meta
+        return compile_engine_qwen4moe_cpu(llama, src, target=target)
     # --rebuild: every engine this PC uses, with the same compiler and GPUs (not only this model's - #1066)
     every = engines_in_use(target) if a.rebuild else [target]
     if len(every) > 1:
@@ -4161,6 +4211,9 @@ def refresh_engine(cfg: dict) -> None:
                  "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
         compile_engine_metal(llama, src, soft=True)
+        return
+    if cfg.get("backend") == "cpu":                    # (the CPU build of maya-qwen4moe: no toolkit to find)
+        compile_engine_qwen4moe_cpu(Path(meta.get("llama") or ROOT / "third_party/llama.cpp"), src, target=target)
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
@@ -4999,7 +5052,7 @@ def qwen4_about() -> str:
              f"{Q4S.download_gb(man, names[-1]):.0f} GB)") if names else ""
     gpu = [b for b in ("cuda", "hip", "sycl") if b in Q4S.ENGINE_BACKENDS]
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
-             "experts that do not fit in VRAM kept in RAM") if gpu else \
+             "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
     got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
            if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.OFFERED)} quants to "
@@ -13643,7 +13696,8 @@ def qwen4_own(where):
     return None
 
 
-def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx: int) -> str:
+def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx: int, apu: bool = False,
+                       ram_total: float | None = None) -> str:
     """The quant to set up, its key ("ud-q4_k_xl"): --qwen4moe-quant's (or --model's), else asked - the one set up
     before, or the one this PC is suggested (plan D7, Q4S.suggested: the largest up to UD-Q8_K_XL whose main file fits
     the GPUs with room for the context), the default; --yes takes it."""
@@ -13659,13 +13713,20 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
     best = Q4S.suggested(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
-                                                               Q4S.kv_in_args((prev or {}).get("args"))))
+                                                               Q4S.kv_in_args((prev or {}).get("args"))),
+                         unified=apu, ram_total_gb=ram_total)
     before = Q4S.name_of(Q.config_key(prev)) if prev else None
     default = before if before in names else best
-    rows = [(Q4S.shown(n.lower()), "suggested" if n == best else None,
-             f"main file {Q4S.main_gb(man, n):.1f} GB (in the GPUs' memory as far as it goes), its engram table "
-             f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); {Q4S.download_gb(man, n):.0f} GB to "
-             "download") for n in names]
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), Q4S.kv_in_args((prev or {}).get("args")))
+
+    def row(n):                                        # (each quant: how it runs on this PC, at the context asked)
+        v = Q4S.fit_verdict(n, vrams, ram_gb, ctx, kv, unified=apu, ram_total_gb=ram_total)
+        return (Q4S.shown(n.lower()), "suggested" if n == best else None,
+                f"main file {Q4S.main_gb(man, n):.1f} GB, its engram table "
+                f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); runs "
+                f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
+                "to download")
+    rows = [row(n) for n in names]
     pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
@@ -13775,8 +13836,8 @@ def qwen4_check_preview(a, pc: dict) -> None:
         line = (f"{named} (asked for): its main file {Q4S.main_gb(man, named):.1f} GB; "
                 f"{v['line']} at {context_label(ctx)}")
         (warn if v["mode"] == "drive" else ok)(line)
-    if Q4S.engine_backend(pc.get("backend")) == "cpu":
-        warn(f"{QWEN4_EXE.name} computes on the CPU for now: its GPU kernels are not in this build yet")
+    if Q4S.engine_backend(pc.get("backend"), QWEN4_EXE) == "cpu":
+        warn(f"{QWEN4_EXE.name} will compute on the CPU here: {Q4S.cpu_note(pc.get('backend'), QWEN4_EXE)}")
 
 
 def reset_qwen4moe_calibration(cfg: dict) -> bool:
@@ -13811,9 +13872,10 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         apu = any(hip_unified_memory(g) for g in pc.get("gpus") or [])
         reserve = apu_margin_gb(mem_gb()[0]) if apu else hip_reserve_mib(pc.get("gpus") or []) / 1024.0
     cal = Q4S.cal_path(d, key)
+    backend = Q4S.engine_backend(pc.get("backend"), QWEN4_EXE)   # (what the built program carries: its --backends)
     args = Q4S.engine_args(first, ctx, kv, len(gpus), drafting, cal, reserve, files.get("table"), files.get("mtp"),
-                           files.get("mmproj"), Q4S.engine_backend(pc.get("backend")))
-    ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, Q4S.engine_backend(pc.get('backend')))}")
+                           files.get("mmproj"), backend)
+    ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, backend)}")
     kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
         put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)
@@ -13871,11 +13933,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     intel = pc.get("backend") == "intel"
     ram_gb = mem_gb()[0]
     vrams, ram_fit = ling_memory(pc, ram_gb)
-    backend = Q4S.engine_backend(pc.get("backend"))
-    if backend == "cpu":
-        warn(f"{QWEN4_EXE.name} computes on the CPU for now: its " +
-             {"hip": "AMD", "intel": "Intel"}.get(pc.get("backend"), "NVIDIA") + " kernels are not in this build yet, "
-             f"so answers are slow - set it up again once they are ({ME} --setup)")
+    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
+    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
 
     step(2, "your choices")                            # 2
     man = Q4S.load_manifest()
@@ -13896,7 +13955,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
     else:
         d = models_root / QWEN4
-    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint)
+    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb)
     if not given and inst.get("model_dir") and (Q.config_key(prev) or None) == key:
         d = Path(inst["model_dir"])                    # (the same quant set up before: where its files are)
     if own is not None:
@@ -13912,8 +13971,6 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
            f"quant ({Q4S.LICENSE})")
     # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
-    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
-    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
     #  less max(8 GiB, 8% of the RAM)) with one copy of the experts - owner, 4 Dec 2026)
     notes = Q4S.context_notes(vrams, ram_fit, key, kv, unified=apu, ram_total_gb=ram_gb)
@@ -13962,6 +14019,10 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         fail(f"the engine was not built ({QWEN4_EXE})", "the reason is in the build's messages above")
     mixed_builds(a, pc, llama, "maya-qwen4moe")        # (an NVIDIA card beside an AMD GPU: once its two-GPU run is in)
     flags = qwen4_engine_flags()
+    backend = Q4S.engine_backend(pc.get("backend"), QWEN4_EXE)   # (the built program's own answer: its --backends)
+    if backend == "cpu" and pc.get("backend") not in (None, "cpu"):
+        warn(f"{QWEN4_EXE.name} computes on the CPU here: {Q4S.cpu_note(pc.get('backend'), QWEN4_EXE)} - answers are "
+             "slow (the GPU settings stay in its arguments for a build that carries it)")
 
     if own is None:                                    # 5
         p = qwen4_files_step(a, man, key, d, options, flags, pc.get("backend", "cuda"))

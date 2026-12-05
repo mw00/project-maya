@@ -87,10 +87,12 @@ SOURCES = "sources.json"                  # beside tokenizer/: what it was made 
 
 # the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
 PLE_FLAG, MTP_FLAG, MMPROJ_FLAG = "--ple", "--mtp", "--mmproj"
-# the backends maya-qwen4moe computes on today (src/qwen4moe/q4_main.cpp: --backend cuda / hip / sycl are refused
-# until plan step 4's kernels are in; a config without --backend runs on the CPU): the setup says so on a GPU backend
-# not listed here, and the Intel picker offers the model once "sycl" is
-ENGINE_BACKENDS = ("cpu",)
+# The compute backends maya-qwen4moe is built with: the CPU reference always, and the GPU backends its build carries
+# (src/qwen4moe/q4_main.cpp: --backend cuda / hip, one of them a build; the SYCL kernels are in the tree but the
+# program has no --backend sycl path yet, so a SYCL build computes on the CPU and sycl is not listed).  A build asks
+# the built program itself (engine_backends, its --backends line); ENGINE_BACKENDS stands for a build not made yet.
+ENGINE_BACKENDS = ("cpu", "cuda", "hip")
+GPU_BACKENDS = ("cuda", "hip", "sycl")     # what a --backend may name; the engine's own list is ENGINE_BACKENDS
 BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's backend -> the engine's --backend
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
 KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split")
@@ -479,15 +481,28 @@ def context_notes(vrams, ram_gb: float, key=None, kv: str = DEFAULT_KV, unified:
     return {n: context_note(vrams, ram_gb, key, n, kv, unified, ram_total_gb, table=table) for n in CONTEXTS}
 
 
+def where_text(mode: str | None, gpus: bool = True) -> str:
+    """Where a quant runs, in the words the picker and the setup's lines use ("runs " + this): on the GPU, on the GPU +
+    RAM (the experts the VRAM does not hold in RAM), in unified memory, on the CPU where the PC has no GPU the engine
+    computes on - and from the drive, slower, where neither memory holds it (owner, 4 Dec 2026: a quant is never
+    refused as too big).  mode: the fit planner's (fit_verdict's "mode")."""
+    if mode == "drive":
+        return "from the drive, slower"
+    if not gpus:
+        return "on the CPU"
+    return {"gpu": "on the GPU", "gpu+ram": "on the GPU + RAM", "unified": "in unified memory",
+            "cpu": "on the CPU"}.get(str(mode or ""), "")
+
+
 def page_data(cfg: dict, fam: str, cur: dict, picked, machine_gpus, ram_gb, apu_gib=None) -> dict:
     """The Models page's Qwen4 figures for a config - {"qwen4moe_kv_bytes" (the cache's bytes a context token, by
     format), "qwen4moe_fit" (at each context the page offers, how the model runs there: the mode's name and its speed
     note - owner, 4 Dec 2026)} - and {} for a config of any other family, so serve/models.py asks Qwen4's own module
     without a branch of its own.  picked: the config's GPU indices; machine_gpus(backend): the PC's cards (serve/
     models.py's); ram_gb(): this PC's RAM in GiB; apu_gib(cards): a unified-memory card's figure for the model
-    (maya.hy4_apu_gib, optional).  The PC's own backend is asked, not the engine's: maya-qwen4moe's CPU-only build
-    must not hide the card (review, 4 Dec 2026).  A quant is never shown as too big: "drive" says the experts are
-    read from the disk, slower."""
+    (maya.hy4_apu_gib, optional).  The PC's own backend is asked, not the engine's: a config whose engine computes on
+    the CPU (its build has no backend for this card, or the PC has no GPU) must not hide the card the fit is about
+    (review, 4 Dec 2026).  A quant is never shown as too big: "drive" says the experts are read from the disk, slower."""
     if fam != FAMILY:
         return {}
     import qwen4moe_fit as QF
@@ -584,11 +599,51 @@ def drafting_of(how, prev_args: list) -> str:
     return "off" if how in ("off", "none", "0", "false") else "mtp" if how in ("mtp", "on", "1", "true") else "auto"
 
 
-def engine_backend(backend: str | None) -> str:
-    """The engine's --backend for maya.py's backend (cuda, hip, intel): its GPU backend once the engine computes on it
-    (ENGINE_BACKENDS), else "cpu"."""
+def built_backends(exe=None) -> tuple | None:
+    """The backends the built engine carries, from the program itself: `exe --backends` prints one line ("cpu cuda"),
+    no model and a few milliseconds.  None when it gives no answer - nothing built yet, or a build from before that
+    line - so that the caller reads ENGINE_BACKENDS instead."""
+    if exe is None:
+        return None
+    try:
+        r = subprocess.run([str(Path(exe)), "--backends"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    said = tuple(w for w in (r.stdout or "").split() if w in ENGINE_BACKENDS + GPU_BACKENDS)
+    return said if "cpu" in said else None
+
+
+def engine_backends(exe=None) -> tuple:
+    """The backends this engine build computes on: the built program's own answer (built_backends), else
+    ENGINE_BACKENDS (nothing built yet, or a build from before --backends)."""
+    return built_backends(exe) or ENGINE_BACKENDS
+
+
+def engine_backend(backend: str | None, exe=None) -> str:
+    """The engine's --backend for maya.py's backend (cuda, hip, intel): its GPU backend when this build carries one
+    for it, else "cpu" - every quant computes on the CPU too, slower.  exe: the built program (engine_backends)."""
     b = BACKEND_OF.get(str(backend or ""))
-    return b if b in ENGINE_BACKENDS else "cpu"
+    return b if b in engine_backends(exe) else "cpu"
+
+
+def cpu_note(backend: str | None, exe=None) -> str:
+    """Why a config runs on the CPU, in one clause for the setup's line: the PC's backend is not in the engine's build
+    (an Intel card's SYCL kernels are not in the program yet, or a build from another PC), or the PC has no GPU.
+    exe: the built program - its own --backends line words the last clause after the build that was read; a build
+    from before that line answers nothing (built_backends: None) and the clause is as it was."""
+    b = BACKEND_OF.get(str(backend or ""))
+    if b is None:
+        return "this PC has no GPU the engine computes on"
+    if b == "sycl":
+        return "its SYCL kernels are not in the program yet (there is no --backend sycl path in it)"
+    said = built_backends(exe)                     # (the program's own answer: the backends this build carries)
+    if said is not None:
+        if b in said:                              # (it carries it: this config runs on the CPU as it asks)
+            return f"the config asks for the CPU (this build carries {b.upper()})"
+        return f"this build has no {b.upper()} backend (--backends: {' '.join(said)})"
+    return f"this build has no {b.upper()} backend (built without it, or on another PC)"
 
 
 def flags_in_help(text: str) -> frozenset:
@@ -974,7 +1029,8 @@ def load_line(cfg: dict) -> list:
     args = [str(x) for x in cfg.get("args") or []]
     pictures = MMPROJ_FLAG in args[:-1]
     backend = args[args.index("--backend") + 1] if "--backend" in args[:-1] else "cpu"
-    where = "on the CPU (its GPU kernels are not in this build yet)" if backend == "cpu" else "on the GPU"
+    where = "on the CPU (this PC has no GPU the engine computes on, or its build has none for it)" \
+        if backend == "cpu" else "on the GPU (" + backend.upper() + ")"
     return [f"{SHOWN}: the engine reads the GGUF files in place (no pack) and computes {where};",
             "loading takes seconds to a minute, the engram table stays in RAM; one answer at a time" +
             (", pictures read by the vision file." if pictures else ", text only.")]
