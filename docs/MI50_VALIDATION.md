@@ -52,7 +52,6 @@ cmake -S . -B build-gfx906 \
   -DMAYA_PREFILL_MMQ=ON \
   -DMAYA_GGML_DIR=/path/to/pinned/llama.cpp \
   -DMAYA_NATIVE_EXPERTS=ON \
-  -DMAYA_PLE_FIXTURE_DIR=/path/to/checkout/bench/micro \
   -DMAYA_PORTABLE=OFF \
   -DMAYA_WERROR=OFF
 cmake --build build-gfx906 --target maya --parallel 8
@@ -71,14 +70,14 @@ With serving stopped and exclusive access to the four GPUs, build and run the se
 ```sh
 set -e
 cmake --build build-gfx906 --parallel 8 --target \
-  maya hip_intrinsics glm_mv_bench hip_prefill_native_batch \
+  maya hip_intrinsics glm_mv_bench \
   hip_glm_prefill_attention hip_glm_handoff glm_hc_parity glm_kda_parity \
   glm_ffn_parity glm_dsa_parity glm_layer_parity glm_model_test \
-  iq1_s_parity hip_handoff hip_expert_cache_staging hip_prefill_mmq_parity strata-device
+  iq1_s_parity hip_expert_cache_staging hip_prefill_mmq_parity strata-device
 for gpu in 0 1 2 3; do
   export HIP_VISIBLE_DEVICES=$gpu
-  for test in hip_intrinsics hip_prefill_native_batch hip_glm_prefill_attention \
-              hip_glm_handoff iq1_s_parity hip_handoff hip_expert_cache_staging \
+  for test in hip_intrinsics hip_glm_prefill_attention \
+              hip_glm_handoff iq1_s_parity hip_expert_cache_staging \
               hip_prefill_mmq_parity; do
     build-gfx906/$test
   done
@@ -100,8 +99,8 @@ This is a selected GLM/HIP suite, not a blanket CTest or all-model qualification
 | Server tests | 342 run, 11 skipped |
 | Installer/tools tests | 384 run, 28 skipped |
 | Pinned GGML manifest | 1,376 of 1,376 tracked files byte-identical |
-| Extended applicable parity set, each of four MI50s | 16 checks passed per card; 64 total |
-| Same applicable parity set on the Radeon AI PRO R9700 regression build | 16 checks passed |
+| Extended applicable parity set, each of four MI50s | 14 checks passed per card; 56 total |
+| Same applicable parity set on the Radeon AI PRO R9700 regression build | 14 checks passed |
 | Service restoration after validation windows | Pass |
 
 A fused-prefill check printed `SKIP` on the R9700 run because that target is compiled only for `gfx1100`/`gfx1151`; it is not included in either applicable-suite count. This check does not establish fused-prefill support on `gfx906`.

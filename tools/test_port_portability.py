@@ -15,9 +15,10 @@ and stops every Windows NVIDIA build (glmd_mv_dots.cuh's h2f() used __builtin_me
      Not checked: preprocessor branches Windows NVIDIA builds never take (defined(__GNUC__) / __clang__ / __linux__ /
      __APPLE__, the AMD build's MAYA_USE_HIP / __HIPCC__ / __HIP_DEVICE_COMPILE__, GCC's arch macros such as
      __x86_64__ that MSVC never defines, !defined(_MSC_VER) / !defined(_WIN32), #if 0, and macros only ever defined
-     inside such a branch), the AMD build's own folders (MSVC_SKIP_DIRS) and the sources CMake never builds on
-     Windows (MSVC_SKIP_FILES).  A CUDA device branch (__CUDA_ARCH__) is NOT exempt: nvcc's MSVC-mode front end
-     refuses __builtin_memcpy / __attribute__ there as well.
+     inside such a branch), the AMD build's own folders and the Qwen engine (MSVC_SKIP_DIRS: Strata's, whose CMake
+     picks what its Windows build compiles) and the sources CMake never builds on Windows (MSVC_SKIP_FILES).  A CUDA
+     device branch (__CUDA_ARCH__) is NOT exempt: nvcc's MSVC-mode front end refuses __builtin_memcpy /
+     __attribute__ there as well.
   2. The glm-dsa port's files (PORT_GLOBS / PORT_FILES): x86-only code inside an x86 guard, for aarch64 Linux and
      Apple silicon - <immintrin.h> and the other <*intrin.h> under #if defined(__x86_64__) || defined(_M_X64) ...
      (or a macro only defined under one, such as MAYA_X86); in cmake/glm_dsa.d, -mavx* / -mf16c / -mfma /
@@ -45,7 +46,8 @@ SRC_EXT = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cu
 
 # --- check 1 --------------------------------------------------------------------------------------------------------
 MSVC_SKIP_DIRS = ("include/maya/hip_compat/", "tests/hip/",   # the AMD build's only (ROCm clang compiles them)
-                  "include/maya/sycl_compat/")                # the Intel build's only (oneAPI's clang compiles it)
+                  "include/maya/sycl_compat/",                # the Intel build's only (oneAPI's clang compiles it)
+                  "src/qwen/", "include/maya/qwen/")          # Strata's engine (build_cuda_windows.py builds it)
 MSVC_SKIP_FILES = {
     "tests/mm3_lane_test.cpp": "CMakeLists.txt builds it only if(NOT WIN32)",
 }

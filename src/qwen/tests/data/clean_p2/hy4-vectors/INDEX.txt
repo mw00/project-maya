@@ -1,0 +1,9 @@
+q4k_gate.bin  Q4_K  8 blocks of 144 bytes  2048 values  from blk.1.ffn_gate_exps.weight, expert 0, the first 8 blocks of the tensor = row 0 (6 blocks of its 1536 columns) then the first 2 blocks of row 1  -> q4k_gate.expected.txt (one float64 per line, element order)
+q4k_down.bin  Q4_K  8 blocks of 144 bytes  2048 values  from blk.5.ffn_down_exps.weight, expert 0, the first 8 blocks of the tensor = row 0 (6 blocks of its 1536 columns) then the first 2 blocks of row 1  -> q4k_down.expected.txt (one float64 per line, element order)
+q6k_down.bin  Q6_K  8 blocks of 210 bytes  2048 values  from blk.1.ffn_down_exps.weight, expert 0, the first 8 blocks of the tensor = row 0 (6 blocks of its 1536 columns) then the first 2 blocks of row 1  -> q6k_down.expected.txt (one float64 per line, element order)
+q8_0_ffn.bin  Q8_0  8 blocks of 34 bytes  256 values  from blk.0.ffn_gate.weight, row 0, columns 0..255 (8 blocks)  -> q8_0_ffn.expected.txt (one float64 per line, element order)
+q8_0_embd.bin  Q8_0  8 blocks of 34 bytes  256 values  from token_embd.weight, row 0, columns 0..255 (8 blocks)  -> q8_0_embd.expected.txt (one float64 per line, element order)
+bf16_out.bin  BF16  32 values  from output.weight, row 0, columns 0..31  -> bf16_out.expected.txt
+q3k_gate.bin  Q3_K  8 blocks of 110 bytes  2048 values  from Hy4-flash-Q3_K file blk.6.ffn_gate_exps.weight, expert 0, first 8 blocks -> q3k_gate.expected.txt
+iq2xxs_gate.bin  IQ2_XXS  8 blocks of 66 bytes  2048 values  from Hy4-flash-IQ2_AH file blk.1.ffn_gate_exps.weight, expert 0, first 8 blocks -> iq2xxs_gate.expected.txt
+iq2xxs_grid.txt  the 256-row IQ2_XXS grid (index, 8 digits: 0=8 1=25 2=43), Appendix A of FORMAT-SPEC.md

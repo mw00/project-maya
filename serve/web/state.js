@@ -191,7 +191,7 @@ export const THINK_TITLES = {
 // (Qwen4-35B-A3B[-UD-Q4_K_XL], unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL), Maya's (the setup's qwen4-ud-q4_k_xl, the
 // family's qwen4moe) - tested before Qwen3.8's rule, which every one of them also
 // matches.  Never CYBER-FROST, nor a qwen4exp / qwen4next name (the GGUF architecture Qwen3.8-Flash-Next has too, and
-// the `maya` engine's name for it: tools/maya_changed.py's NAME_EXCEPTIONS) - Qwen3.8 keeps "qwen"
+// the plan's name for its engine: tools/maya_changed.py's NAME_EXCEPTIONS) - Qwen3.8 keeps "qwen"
 const QWEN4_RX = /qwen[-_ ]?4(?!\d|exp|next)/i;
 const isQwen4 = (model) => QWEN4_RX.test(model || "") && !/cyber-frost/i.test(model || "");
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles

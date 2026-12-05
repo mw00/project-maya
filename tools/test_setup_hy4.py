@@ -389,9 +389,9 @@ class Picker(unittest.TestCase):
     def test_not_listed_until_published(self):
         got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
-        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Ling-3.2-air", "Inkling 2 Small",
-                                            "Inkling 2 Mini"])   # (as before, Qwen4-35B-A3B's row after Qwen-3.8's;
-        #  Inkling-2-Mini's preview the last row)
+        self.assertEqual(got["rows"][-6:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Qwen4-35B-A3B (Strata)",
+                                            "Ling-3.2-air", "Inkling 2 Small", "Inkling 2 Mini"])
+        # (as before, the Qwen4-35B-A3B rows after Qwen-3.8's; Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):

@@ -70,10 +70,15 @@ class RealTree(unittest.TestCase):
         self.assertEqual(C.classify("src/ds4/ds4_model.cu", b)[0], ["DeepSeek"])
         self.assertEqual(C.classify("src/mm3/mm3_main.cpp", b)[0], ["MiniMax"])
         self.assertEqual(C.classify("src/hy4/hy4_main.cpp", b)[0], ["Hy4"])
-        self.assertEqual(C.classify("src/core/glm_model.cu", b)[0], ["GLM", "Qwen"])
+        self.assertEqual(C.classify("src/core/glm_model.cu", b)[0], ["GLM"])
         for e, (dirs, models) in C.ENGINES.items():       # (a new file in an engine's folder: its engine at least)
             got = C.classify(dirs[0] + "/brand_new_file.cpp", b)
             self.assertTrue(set(models) <= set(got[0]) and e in got[2], e)
+
+    def test_qwen_is_maya_qwens(self):
+        b = built()
+        for p in ("src/qwen/program/generate.cpp", "src/qwen/CMakeLists.txt", "include/maya/qwen/qwen35/engine.hpp"):
+            self.assertEqual(C.classify(p, b), (["Qwen"], "engine", ["maya-qwen"]), p)
 
     def test_a_file_another_engine_is_built_from_touches_it_too(self):
         b = built()
@@ -97,7 +102,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(C.classify("tools/calibrate_mm3_prefill.py", b)[0], ["MiniMax"])
 
     def test_qwen4_is_its_own_model(self):
-        """Qwen4-35B-A3B (maya-qwen4moe) is not Qwen3.8 / CYBER-FROST (the `maya` engine): a word starting with
+        """Qwen4-35B-A3B (maya-qwen4moe) is not Qwen3.8 / CYBER-FROST (maya-qwen): a word starting with
         qwen4moe or qwen4 names Qwen4 alone; qwen4exp (the architecture both have) stays Qwen's."""
         b = built()
         self.assertEqual(C.classify("src/qwen4moe/x.cpp", b), (["Qwen4"], "engine", ["maya-qwen4moe"]))
@@ -109,9 +114,9 @@ class RealTree(unittest.TestCase):
         # (a cmake file can change any engine's build: all of them, maya-qwen4moe now among the builds)
         self.assertEqual(C.classify("cmake/qwen4moe.cmake", b), (list(C.MODELS), "all", list(C.ENGINES)))
         self.assertIn("maya-qwen4moe", C.classify("cmake/qwen4moe.cmake", b)[2])
-        # qwen4exp: Qwen3.8-Flash-Next's architecture too, run by the `maya` engine - Qwen, never Qwen4
+        # qwen4exp: Qwen3.8-Flash-Next's architecture too, run by maya-qwen - Qwen, never Qwen4
         self.assertEqual(C.classify("tools/qwen4exp_probe.py", b)[0], ["Qwen"])
-        self.assertEqual(C.classify("src/newdir/qwen4exp_rows.cpp", b), (["GLM", "Qwen"], "engine", ["maya"]))
+        self.assertEqual(C.classify("src/newdir/qwen4exp_rows.cpp", b), (["Qwen"], "engine", ["maya-qwen"]))
         self.assertEqual(C.classify("tools/qwen4next_bench.py", b)[0], ["Qwen"])   # (the legacy path's own name)
         # Qwen3.8's own files stay Qwen's alone
         for p in ("tools/qwen/download_unsloth.json", "data/expert-profile-qwen.bin", "serve/web/logo-qwen.svg"):

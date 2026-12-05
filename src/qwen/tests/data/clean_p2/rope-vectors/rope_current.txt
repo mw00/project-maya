@@ -1,0 +1,1056 @@
+cfg none n_rot 64 invalid none freq_scale 1 mscale 1 corr 14 22
+args none 3f800000 00000000 00000000 00000000 3f800000
+ramp none 0 3f800000
+angle none 0 1 3f800000 3f0a5140 3f576aa4
+angle none 0 1000 447a0000 3f0ff813 3f53ae61
+angle none 0 100000 47c35000 bf7fd61c 3d126d55
+ramp none 1 00000000
+angle none 1 1 3f1ab32b 3f52a9b6 3f117474
+angle none 1 1000 441712f8 3ee3648c 3f655de7
+angle none 1 100000 476c0da4 bee587a3 bf64d583
+ramp none 2 00000000
+angle none 2 1 3ebaf81a 3f6f1ea9 3eb6d760
+angle none 2 1000 43b6964a 3f3b6b67 3f2e6267
+angle none 2 100000 470ea56a 3f65826c bee2d0f9
+ramp none 3 00000000
+angle none 3 1 3e61f836 3f79cac5 3e6023da
+angle none 3 1000 435cac64 3f39384d 3f30b80c
+angle none 3 100000 46ac66ae 3f33a13d 3f3665f3
+ramp none 4 00000000
+angle none 4 1 3e088d77 3f7dba28 3e0825f3
+angle none 4 1000 43055a26 3e28becd 3f7c8008
+angle none 4 100000 46505cdb bf298ac2 3f3fcfa5
+ramp none 5 00000000
+angle none 5 1 3da50957 3f7f2b53 3da4dba1
+angle none 5 1000 42a12b1f 3ee985fb bf63d259
+angle none 5 100000 45fbd360 bf78dc62 be70246d
+ramp none 6 00000000
+angle none 6 1 3d47763f 3f7fb24f 3d476211
+angle none 6 1000 4242c979 3b074cb6 bf7fffdc
+angle none 6 100000 45982d67 3f7a8d3d 3e5222fd
+ramp none 7 00000000
+angle none 7 1 3cf11176 3f7fe3a0 3cf1088e
+angle none 7 1000 41eb6b0d becfc5a9 bf69f944
+angle none 7 100000 4537eba3 bf15f21b 3f4f7d8d
+ramp none 8 00000000
+angle none 8 1 3c91ad39 3f7ff5a3 3c91ab42
+angle none 8 1000 418e432a 3ef746ed bf6029fe
+angle none 8 100000 44de48f1 3f7d912a 3e0cd731
+ramp none 9 00000000
+angle none 9 1 3c301052 3f7ffc37 3c300f74
+angle none 9 1000 412beff0 be7cd764 bf7812d0
+angle none 9 100000 44865373 3f7bb87e 3e3a72f6
+ramp none 10 00000000
+angle none 10 1 3bd4ca14 3f7ffe9e 3bd4c9b2
+angle none 10 1000 40cfcd58 3f7a579a 3e56184c
+angle none 10 100000 4422586d bf197340 3f4ce98a
+ramp none 11 00000000
+angle none 11 1 3b80967d 3f7fff7f 3b809667
+angle none 11 1000 407b25ed bf358692 bf3482f7
+angle none 11 100000 43c435a1 bf7605d0 3e8d8bd3
+ramp none 12 00000000
+angle none 12 1 3b1b690d 3f7fffd1 3b1b6903
+angle none 12 1000 4017c496 bf37bf00 3f324039
+angle none 12 100000 436d232b bd5874e1 bf7fa46d
+ramp none 13 00000000
+angle none 13 1 3abbd3ec 3f7fffef 3abbd3e8
+angle none 13 1000 3fb76cf5 3e0ca500 3f7d92e7
+angle none 13 100000 430f4d1f 3eb3c8a5 bf6fb2dc
+ramp none 14 00000000
+angle none 14 1 3a6301e2 3f7ffffa 3a6301e0
+angle none 14 1000 3f5dafd7 3f25dd28 3f43001c
+angle none 14 100000 42ad3160 3e4e156f bf7ac314
+ramp none 15 00000000
+angle none 15 1 3a092e02 3f7ffffe 3a092e02
+angle none 15 1000 3f05f6ee 3f5dbda8 3effddfb
+angle none 15 100000 425151d4 bef29973 3f61702e
+ramp none 16 00000000
+angle none 16 1 39a5cb5f 3f7fffff 39a5cb5f
+angle none 16 1000 3ea1e89b 3f734e6a 3e9f393e
+angle none 16 100000 41fcfb72 3f7a8af5 3e524e80
+ramp none 17 00000000
+angle none 17 1 394860c1 3f800000 394860c1
+angle none 17 1000 3e43ae7c 3f7b5709 3e427e27
+angle none 17 100000 4198e051 3f7765c7 3e839cb7
+ramp none 18 00000000
+angle none 18 1 38f22ce3 3f800000 38f22ce3
+angle none 18 1000 3dec7fd5 3f7e4b84 3debf95c
+angle none 18 100000 4138c3df 3f064c38 bf59f1fa
+ramp none 19 00000000
+angle none 19 1 3892587f 3f800000 3892587f
+angle none 19 1000 3d8eea6c 3f7f607f 3d8eccbc
+angle none 19 100000 40df4e48 3f449a1c 3f23f65e
+ramp none 20 00000000
+angle none 20 1 3830df51 3f800000 3830df51
+angle none 20 1000 3d2cba15 3f7fc5bd 3d2cacfa
+angle none 20 100000 4086f161 bef36839 bf61386e
+ramp none 21 00000000
+angle none 21 1 37d5c442 3f800000 37d5c442
+angle none 21 1000 3cd0c1a8 3f7feab9 3cd0bbdf
+angle none 21 100000 4023174b bf54400e 3f0f20f7
+ramp none 22 00000000
+angle none 22 1 37812dac 3f800000 37812dac
+angle none 22 1000 3c7c4d33 3f7ff83b 3c7c4aa6
+angle none 22 100000 3fc51c50 3cfcd860 3f7fe0c7
+ramp none 23 00000000
+angle none 23 1 371c1fc4 3f800000 371c1fc4
+angle none 23 1000 3c187705 3f7ffd2a 3c187675
+angle none 23 100000 3f6e39f8 3f18ed97 3f4d4d5e
+ramp none 24 00000000
+angle none 24 1 36bcb0c1 3f800000 36bcb0c1
+angle none 24 1000 3bb8449c 3f7ffef7 3bb8445c
+angle none 24 100000 3f0ff59a 3f58940e 3f087dba
+ramp none 25 00000000
+angle none 25 1 36640cc6 3f800000 36640cc6
+angle none 25 1000 3b5eb47a 3f7fff9f 3b5eb45e
+angle none 25 100000 3eadfcff 3f715c49 3eaaa8ae
+ramp none 26 00000000
+angle none 26 1 3609cf4b 3f800000 3609cf4b
+angle none 26 1000 3b06946f 3f7fffdd 3b069469
+angle none 26 100000 3e5247ed 3f7a9f09 3e50ce61
+ramp none 27 00000000
+angle none 27 1 35a68e4c 3f800000 35a68e4c
+angle none 27 1000 3aa2a6f6 3f7ffff3 3aa2a6f3
+angle none 27 100000 3dfe24e1 3f7e080b 3dfd7e07
+ramp none 28 00000000
+angle none 28 1 35494c56 3f800000 35494c56
+angle none 28 1000 3a44948c 3f7ffffb 3a44948b
+angle none 28 100000 3d99940e 3f7f47d1 3d996f37
+ramp none 29 00000000
+angle none 29 1 34f3499c 3f800000 34f3499c
+angle none 29 1000 39ed95e3 3f7ffffe 39ed95e2
+angle none 29 100000 3d399d19 3f7fbcb9 3d398cd6
+ramp none 30 00000000
+angle none 30 1 3493048e 3f800000 3493048e
+angle none 30 1000 398f9272 3f7fffff 398f9272
+angle none 30 100000 3ce054d2 3f7fe76e 3ce04da5
+ramp none 31 00000000
+angle none 31 1 3431af44 3f800000 3431af44
+angle none 31 1000 392d8529 3f800000 392d8529
+angle none 31 100000 3c879008 3f7ff707 3c878e73
+cfg linear2 n_rot 64 invalid none freq_scale 0.5 mscale 1 corr 14 22
+args linear2 3f000000 41600000 41b00000 00000000 3f800000
+ramp linear2 0 3f800000
+angle linear2 0 1 3f800000 3f60a940 3ef57744
+angle linear2 0 1000 447a0000 bf6243f2 beef7fc9
+angle linear2 0 100000 47c35000 bc927353 bf7ff587
+ramp linear2 1 3f800000
+angle linear2 1 1 3f1ab32b 3f74672f 3e985b54
+angle linear2 1 1000 441712f8 3f5988c3 3f06f663
+angle linear2 1 100000 476c0da4 3f06746d bf59d92e
+ramp linear2 2 3f800000
+angle linear2 2 1 3ebaf81a 3f7bbe9c 3e39ee98
+angle linear2 2 1000 43b6964a 3f6e3d1f 3ebb6299
+angle linear2 2 100000 470ea56a 3f794a17 be68ec04
+ramp linear2 3 3f800000
+angle linear2 3 1 3e61f836 3f7e717b 3de182e8
+angle linear2 3 1000 435cac64 bf6da5a9 bebe5dd2
+angle linear2 3 100000 46ac66ae 3f6c230a 3ec5bdb5
+ramp linear2 4 3f800000
+angle linear2 4 1 3e088d77 3f7f6e61 3d887392
+angle linear2 4 1000 43055a26 bf435dae bf256ee8
+angle linear2 4 100000 46505cdb 3ed26562 3f696302
+ramp linear2 5 3f800000
+angle linear2 5 1 3da50957 3f7fcacf 3d24fde9
+angle linear2 5 1000 42a12b1f bf5a6f27 3f05803f
+angle linear2 5 100000 45fbd360 bdf1d590 3f7e357e
+ramp linear2 6 3f800000
+angle linear2 6 1 3d47763f 3f7fec93 3cc77133
+angle linear2 6 1000 4242c979 3f3534c3 bf34d517
+angle linear2 6 100000 45982d67 bf7ea261 bdd34384
+ramp linear2 7 3f800000
+angle linear2 7 1 3cf11176 3f7ff8e8 3c710f3c
+angle linear2 7 1000 41eb6b0d bf0b897b 3f56a0e9
+angle linear2 7 100000 4537eba3 3ee905ee 3f63f31e
+ramp linear2 8 3f800000
+angle linear2 8 1 3c91ad39 3f7ffd69 3c11acbb
+angle linear2 8 1000 418e432a bf5c709b 3f022998
+angle linear2 8 100000 44de48f1 bf7f641b bd8d2d29
+ramp linear2 9 3f800000
+angle linear2 9 1 3c301052 3f7fff0e 3bb0101a
+angle linear2 9 1000 412beff0 3f1d16e2 bf4a22cb
+angle linear2 9 100000 44865373 bf7eed8c bdbb3bb1
+ramp linear2 10 3f800000
+angle linear2 10 1 3bd4ca14 3f7fffa8 3b54c9fb
+angle linear2 10 1000 40cfcd58 bf7e94e5 bdd749a8
+angle linear2 10 100000 4422586d bee5240a bf64ee76
+ramp linear2 11 3f800000
+angle linear2 11 1 3b80967d 3f7fffe0 3b009678
+angle linear2 11 1000 407b25ed bec34571 3f6ca66f
+angle linear2 11 100000 43c435a1 3e0ef222 3f7d7e50
+ramp linear2 12 3f800000
+angle linear2 12 1 3b1b690d 3f7ffff4 3a9b690b
+angle linear2 12 1000 4017c496 3ec05697 3f6d3ff7
+angle linear2 12 100000 436d232b 3f302bde bf39bda6
+ramp linear2 13 3f800000
+angle linear2 13 1 3abbd3ec 3f7ffffc 3a3bd3eb
+angle linear2 13 1000 3fb76cf5 3f410d04 3f282109
+angle linear2 13 100000 430f4d1f bf526a0d 3f11d07c
+ramp linear2 14 3f800000
+angle linear2 14 1 3a6301e2 3f7ffffe 39e301e2
+angle linear2 14 1000 3f5dafd7 3f68603e 3ed6d325
+angle linear2 14 100000 42ad3160 3f46667a bf21c81e
+ramp linear2 15 3f600000
+angle linear2 15 1 3a092e02 3f7fffff 39892e02
+angle linear2 15 1000 3f05f6ee 3f774975 3e8470f6
+angle linear2 15 100000 425151d4 3f034eb3 3f5bc281
+ramp linear2 16 3f400000
+angle linear2 16 1 39a5cb5f 3f800000 3925cb5f
+angle linear2 16 1000 3ea1e89b 3f7cce81 3e213c1e
+angle linear2 16 100000 41fcfb72 bf7ea1ce bdd36fbc
+ramp linear2 17 3f200000
+angle linear2 17 1 394860c1 3f800000 38c860c1
+angle linear2 17 1000 3e43ae7c 3f7ed514 3dc3624c
+angle linear2 17 100000 4198e051 bf7dd71d be04bb61
+ramp linear2 18 3f000000
+angle linear2 18 1 38f22ce3 3f800000 38722ce3
+angle linear2 18 1000 3dec7fd5 3f7f92ca 3d6c5e33
+angle linear2 18 100000 4138c3df 3f5f835b bef99f72
+ramp linear2 19 3ec00000
+angle linear2 19 1 3892587f 3f800000 3812587f
+angle linear2 19 1000 3d8eea6c 3f7fd81d 3d0ee300
+angle linear2 19 100000 40df4e48 bf70b160 beae63c6
+ramp linear2 20 3e800000
+angle linear2 20 1 3830df51 3f800000 37b0df51
+angle linear2 20 1000 3d2cba15 3f7ff16f 3cacb6ce
+angle linear2 20 100000 4086f161 bf031c45 3f5be09b
+ramp linear2 21 3e000000
+angle linear2 21 1 37d5c442 3f800000 3755c442
+angle linear2 21 1000 3cd0c1a8 3f7ffaae 3c50c036
+angle linear2 21 100000 4023174b 3e95aa7a 3f74d180
+ramp linear2 22 00000000
+angle linear2 22 1 37812dac 3f800000 37012dac
+angle linear2 22 1000 3c7c4d33 3f7ffe0f 3bfc4c90
+angle linear2 22 100000 3fc51c50 3f37caab 3f323431
+ramp linear2 23 00000000
+angle linear2 23 1 371c1fc4 3f800000 369c1fc4
+angle linear2 23 1000 3c187705 3f7fff4a 3b9876e1
+angle linear2 23 100000 3f6e39f8 3f64c915 3ee5b92e
+ramp linear2 24 00000000
+angle linear2 24 1 36bcb0c1 3f800000 363cb0c1
+angle linear2 24 1000 3bb8449c 3f7fffbe 3b38448c
+angle linear2 24 100000 3f0ff59a 3f75f27c 3e8e11ee
+ramp linear2 25 00000000
+angle linear2 25 1 36640cc6 3f800000 35e40cc6
+angle linear2 25 1000 3b5eb47a 3f7fffe8 3adeb473
+angle linear2 25 100000 3eadfcff 3f7c5047 3e2d26fe
+ramp linear2 26 00000000
+angle linear2 26 1 3609cf4b 3f800000 3589cf4b
+angle linear2 26 1000 3b06946f 3f7ffff7 3a86946d
+angle linear2 26 100000 3e5247ed 3f7ea6da 3dd1e964
+ramp linear2 27 00000000
+angle linear2 27 1 35a68e4c 3f800000 35268e4c
+angle linear2 27 1000 3aa2a6f6 3f7ffffd 3a22a6f5
+angle linear2 27 100000 3dfe24e1 3f7f81e4 3d7dfb24
+ramp linear2 28 00000000
+angle linear2 28 1 35494c56 3f800000 34c94c56
+angle linear2 28 1000 3a44948c 3f7fffff 39c4948c
+angle linear2 28 100000 3d99940e 3f7fd1f0 3d198ad8
+ramp linear2 29 00000000
+angle linear2 29 1 34f3499c 3f800000 3473499c
+angle linear2 29 1000 39ed95e3 3f800000 396d95e3
+angle linear2 29 100000 3d399d19 3f7fef2e 3cb99908
+ramp linear2 30 00000000
+angle linear2 30 1 3493048e 3f800000 3413048e
+angle linear2 30 1000 398f9272 3f800000 390f9272
+angle linear2 30 100000 3ce054d2 3f7ff9db 3c605307
+ramp linear2 31 00000000
+angle linear2 31 1 3431af44 3f800000 33b1af44
+angle linear2 31 1000 392d8529 3f800000 38ad8529
+angle linear2 31 100000 3c879008 3f7ffdc2 3c078fa3
+cfg yarn4_big n_rot 64 invalid none freq_scale 0.25 mscale 1.1386294361119891 corr 14 22
+args yarn4_big 3e800000 41600000 41b00000 3f800000 3f800000
+ramp yarn4_big 0 3f800000
+angle yarn4_big 0 1 3f800000 3f1d7e04 3f754797
+angle yarn4_big 0 1000 447a0000 3f23ed69 3f7106c3
+angle yarn4_big 0 100000 47c35000 bf91a6c3 3d26b9e7
+ramp yarn4_big 1 3f800000
+angle yarn4_big 1 1 3f1ab32b 3f6fddf5 3f259e86
+angle yarn4_big 1 1000 441712f8 3f017542 3f8294f7
+angle yarn4_big 1 100000 476c0da4 bf02acba bf824751
+ramp yarn4_big 2 3f800000
+angle yarn4_big 2 1 3ebaf81a 3f882268 3ed03041
+angle yarn4_big 2 1000 43b6964a 3f5566c3 3f468f27
+angle yarn4_big 2 100000 470ea56a 3f82a9c2 bf01213e
+ramp yarn4_big 3 3f800000
+angle yarn4_big 3 1 3e61f836 3f8e35d6 3e7f3663
+angle yarn4_big 3 1000 435cac64 3f52e599 3f4937a6
+angle yarn4_big 3 100000 46ac66ae 3f4c8825 3f4faf1b
+ramp yarn4_big 4 3f800000
+angle yarn4_big 4 1 3e088d77 3f90735b 3e1b05bc
+angle yarn4_big 4 1000 43055a26 3e40236d 3f8fc085
+angle yarn4_big 4 100000 46505cdb bf410ba8 3f5a66db
+ramp yarn4_big 5 3f800000
+angle yarn4_big 5 1 3da50957 3f914588 3dbbb64b
+angle yarn4_big 5 1000 42a12b1f 3f04f2c3 bf81b3c5
+angle yarn4_big 5 100000 45fbd360 bf8dae1f be88b76f
+ramp yarn4_big 6 3f800000
+angle yarn4_big 6 1 3d47763f 3f919261 3d630600
+angle yarn4_big 6 1000 4242c979 3b1a0e61 bf91be88
+angle yarn4_big 6 100000 45982d67 3f8ea48d 3e6f448f
+ramp yarn4_big 7 3f800000
+angle yarn4_big 7 1 3cf11176 3f91ae74 3d093950
+angle yarn4_big 7 1000 41eb6b0d beec9350 bf853465
+angle yarn4_big 7 100000 4537eba3 bf2abb8d 3f6c4135
+ramp yarn4_big 8 3f800000
+angle yarn4_big 8 1 3c91ad39 3f91b8b6 3ca5dced
+angle yarn4_big 8 1000 418e432a 3f0cc74a bf7f3d61
+angle yarn4_big 8 100000 44de48f1 3f905c05 3e205d81
+ramp yarn4_big 9 3f800000
+angle yarn4_big 9 1 3c301052 3f91bc74 3c4877af
+angle yarn4_big 9 1000 412beff0 be8ff242 bf8d3b5d
+angle yarn4_big 9 100000 44865373 3f8f4eec 3e544be1
+ramp yarn4_big 10 3f800000
+angle yarn4_big 10 1 3bd4ca14 3f91bdd2 3bf2495a
+angle yarn4_big 10 1000 40cfcd58 3f8e8604 3e73c657
+angle yarn4_big 10 100000 4422586d bf2eb911 3f6951b3
+ramp yarn4_big 11 3f800000
+angle yarn4_big 11 1 3b80967d 3f91be53 3b9269dd
+angle yarn4_big 11 1000 407b25ed bf4eb0c2 bf4d892a
+angle yarn4_big 11 100000 43c435a1 bf8c1079 3ea12b2d
+ramp yarn4_big 12 3f800000
+angle yarn4_big 12 1 3b1b690d 3f91be81 3b30f463
+angle yarn4_big 12 1000 4017c496 bf5137fd 3f4af631
+angle yarn4_big 12 100000 436d232b bd7676bc bf918a7a
+ramp yarn4_big 13 3f800000
+angle yarn4_big 13 1 3abbd3ec 3f91be92 3ad5ddc0
+angle yarn4_big 13 1000 3fb76cf5 3e20245a 3f905d02
+angle yarn4_big 13 100000 430f4d1f 3eccb504 bf8876c7
+ramp yarn4_big 14 3f800000
+angle yarn4_big 14 1 3a6301e2 3f91be99 3a813d16
+angle yarn4_big 14 1000 3f5dafd7 3f3cdb86 3f5e0882
+angle yarn4_big 14 100000 42ad3160 3e6aa72b bf8ec334
+ramp yarn4_big 15 3f600000
+angle yarn4_big 15 1 3a092e02 3f91be9b 3a0d8dac
+angle yarn4_big 15 1000 3f05f6ee 3f81a904 3f051cb2
+angle yarn4_big 15 100000 425151d4 bf8b3b24 beac55a9
+ramp yarn4_big 16 3f400000
+angle yarn4_big 16 1 39a5cb5f 3f91be9b 399961e8
+angle yarn4_big 16 1000 3ea1e89b 3f8cf5d4 3e94251b
+angle yarn4_big 16 100000 41fcfb72 3f76d8de 3f1b061d
+ramp yarn4_big 17 3f200000
+angle yarn4_big 17 1 394860c1 3f91be9c 3923fcbf
+angle yarn4_big 17 1000 3e43ae7c 3f905f3b 3e1fa40a
+angle yarn4_big 17 100000 4198e051 3ee4330f 3f861d66
+ramp yarn4_big 18 3f000000
+angle yarn4_big 18 1 38f22ce3 3f91be9c 38ac57ad
+angle yarn4_big 18 1000 3dec7fd5 3f915d79 3da82839
+angle yarn4_big 18 100000 4138c3df 3f2d4755 3f6a64cd
+ramp yarn4_big 19 3ec00000
+angle yarn4_big 19 1 3892587f 3f91be9c 38310c51
+angle yarn4_big 19 1000 3d8eea6c 3f91a4f9 3d2cdbe4
+angle yarn4_big 19 100000 40df4e48 bf7616f6 bf1c3937
+ramp yarn4_big 20 3e800000
+angle yarn4_big 20 1 3830df51 3f91be9c 37b037d1
+angle yarn4_big 20 1000 3d2cba15 3f91b843 3cac1402
+angle yarn4_big 20 100000 4086f161 be9dd0c5 3f8c4d83
+ramp yarn4_big 21 3e000000
+angle yarn4_big 21 1 37d5c442 3f91be9c 37275693
+angle yarn4_big 21 1000 3cd0c1a8 3f91bd2d 3c236a03
+angle yarn4_big 21 100000 4023174b 3f3a9ffc 3f5fe9bd
+ramp yarn4_big 22 00000000
+angle yarn4_big 22 1 37812dac 3f91be9c 3693161a
+angle yarn4_big 22 1000 3c7c4d33 3f91be55 3b8fa37e
+angle yarn4_big 22 100000 3fc51c50 3f8713ac 3edaeed2
+ramp yarn4_big 23 00000000
+angle yarn4_big 23 1 371c1fc4 3f91be9c 3631c479
+angle yarn4_big 23 1000 3c187705 3f91be82 3b2d99d4
+angle yarn4_big 23 100000 3f6e39f8 3f8dd17a 3e8667dd
+ramp yarn4_big 24 00000000
+angle yarn4_big 24 1 36bcb0c1 3f91be9c 35d6d937
+angle yarn4_big 24 1000 3bb8449c 3f91be92 3ad1d01b
+angle yarn4_big 24 100000 3f0ff59a 3f904e82 3e236081
+ramp yarn4_big 25 00000000
+angle yarn4_big 25 1 36640cc6 3f91be9c 3581d509
+angle yarn4_big 25 1000 3b5eb47a 3f91be99 3a7d9413
+angle yarn4_big 25 100000 3eadfcff 3f91380c 3dc5deb5
+ramp yarn4_big 26 00000000
+angle yarn4_big 26 1 3609cf4b 3f91be9c 351cea0b
+angle yarn4_big 26 1000 3b06946f 3f91be9b 3a193c8e
+angle yarn4_big 26 100000 3e5247ed 3f918d74 3d6f53b1
+ramp yarn4_big 27 00000000
+angle yarn4_big 27 1 35a68e4c 3f91be9c 34bda538
+angle yarn4_big 27 1000 3aa2a6f6 3f91be9b 39b93359
+angle yarn4_big 27 100000 3dfe24e1 3f91aca8 3d10aa2c
+ramp yarn4_big 28 00000000
+angle yarn4_big 28 1 35494c56 3f91be9c 3465343c
+angle yarn4_big 28 1000 3a44948c 3f91be9c 395fd503
+angle yarn4_big 28 100000 3d99940e 3f91b80e 3caedbcb
+ramp yarn4_big 29 00000000
+angle yarn4_big 29 1 34f3499c 3f91be9c 340a81d6
+angle yarn4_big 29 1000 39ed95e3 3f91be9c 390742cc
+angle yarn4_big 29 100000 3d399d19 3f91bc37 3c535736
+ramp yarn4_big 30 00000000
+angle yarn4_big 30 1 3493048e 3f91be9c 33a76617
+angle yarn4_big 30 1000 398f9272 3f91be9c 38a379b1
+angle yarn4_big 30 100000 3ce054d2 3f91bdbc 3bff6da2
+ramp yarn4_big 31 00000000
+angle yarn4_big 31 1 3431af44 3f91be9c 334a5124
+angle yarn4_big 31 1000 392d8529 3f91be9c 3845933e
+angle yarn4_big 31 100000 3c879008 3f91be4a 3b9a5aec
+cfg yarn4_small n_rot 64 invalid none freq_scale 0.25 mscale 1.1386294361119891 corr 10 23
+args yarn4_small 3e800000 41200000 41b80000 3f800000 3f800000
+ramp yarn4_small 0 3f800000
+angle yarn4_small 0 1 3f800000 3f1d7e04 3f754797
+angle yarn4_small 0 1000 447a0000 3f23ed69 3f7106c3
+angle yarn4_small 0 100000 47c35000 bf91a6c3 3d26b9e7
+ramp yarn4_small 1 3f800000
+angle yarn4_small 1 1 3f3ff911 3f554ce5 3f46aaf0
+angle yarn4_small 1 1000 443b793b bf2a6708 3f6c7e32
+angle yarn4_small 1 100000 479276b6 3f8688ec bee03581
+ramp yarn4_small 2 3f800000
+angle yarn4_small 2 1 3f0ff59a 3f769a3c 3f1b69ae
+angle yarn4_small 2 1000 440c95d8 bf91be58 3b8ce640
+angle yarn4_small 2 100000 475baa22 3f87946a bed5e6c3
+ramp yarn4_small 3 3f800000
+angle yarn4_small 3 1 3ed7e89b 3f84fa0b 3eee9e44
+angle yarn4_small 3 1000 43d2d927 3f5a8c7f 3f40e10b
+angle yarn4_small 3 100000 4724b9a6 bf918f84 bd6a4043
+ramp yarn4_small 4 3f800000
+angle yarn4_small 4 1 3ea1e89b 3f8a8493 3eb54bf3
+angle yarn4_small 4 1000 439e1d27 bf0b2804 3f80105b
+angle yarn4_small 4 100000 46f70d8e 3f804c70 bf0a49f2
+ramp yarn4_small 5 3f800000
+angle yarn4_small 5 1 3e72d424 3f8daa73 3e88f432
+angle yarn4_small 5 1000 436d232b bd7676bc bf918a7a
+angle yarn4_small 5 100000 46b94379 3f1eb8cb 3f747c5b
+ramp yarn4_small 6 3f800000
+angle yarn4_small 6 1 3e361887 3f8f723b 3e4e3fa5
+angle yarn4_small 6 1000 4331d3f4 bebbc86a 3f89fa0b
+angle yarn4_small 6 100000 468aed97 3e5c89a1 3f8f1d1b
+ramp yarn4_small 7 3f800000
+angle yarn4_small 7 1 3e088d77 3f90735b 3e1b05bc
+angle yarn4_small 7 1000 43055a26 3e40236d 3f8fc085
+angle yarn4_small 7 100000 46505cdb bf410ba8 3f5a66db
+ramp yarn4_small 8 3f800000
+angle yarn4_small 8 1 3dcccccd 3f910436 3de8cd88
+angle yarn4_small 8 1000 42c80000 3f7b5b49 bf13999f
+angle yarn4_small 8 100000 461c4000 bf8ac57f beb22aa3
+ramp yarn4_small 9 3f800000
+angle yarn4_small 9 1 3d99940e 3f9155c0 3daeb478
+angle yarn4_small 9 1000 4295fa95 3f85bc13 bee7bde9
+angle yarn4_small 9 100000 45ea5789 bf91a11b 3d396df7
+ramp yarn4_small 10 3f800000
+angle yarn4_small 10 1 3d6655c3 3f9183a2 3d831063
+angle yarn4_small 10 1000 4260efc0 3f8a9824 beb45c0c
+angle yarn4_small 10 100000 45afbb4e 3f91a402 bd301533
+ramp yarn4_small 11 3f6c4ec5
+angle yarn4_small 11 1 3d2cba15 3f91a128 3d3946d5
+angle yarn4_small 11 1000 4228adb9 bf03330a 3f82258d
+angle yarn4_small 11 100000 4583c7b8 bf84185a 3ef65417
+ramp yarn4_small 12 3f589d8a
+angle yarn4_small 12 1 3d0186e2 3f91b003 3d0272e6
+angle yarn4_small 12 1000 41fcfb72 bf8b3874 3eac7871
+angle yarn4_small 12 100000 4545a471 3e5ae0a3 3f8f274c
+ramp yarn4_small 13 3f44ec4f
+angle yarn4_small 13 1 3cc24350 3f91b76f 3cb6e5f6
+angle yarn4_small 13 1000 41bdb5bc 3f534e4f 3f48c9ac
+angle yarn4_small 13 100000 451435fb 3f72398e 3f2226be
+ramp yarn4_small 14 3f313b14
+angle yarn4_small 14 1 3c91ad39 3f91bb1e 3c7f2de7
+angle yarn4_small 14 1000 418e432a 3f00e86b 3f82b7c8
+angle yarn4_small 14 100000 44de48f1 be93d420 bf8cfb24
+ramp yarn4_small 15 3f1d89d8
+angle yarn4_small 15 1 3c5a7bf1 3f91bcee 3c31022e
+angle yarn4_small 15 1000 41555d0a bf9172d8 bd9488fa
+angle yarn4_small 15 100000 44a6b0b0 3f9124d3 3dd3816a
+ramp yarn4_small 16 3f09d89e
+angle yarn4_small 16 1 3c23d70a 3f91bdd0 3bf3f3c7
+angle yarn4_small 16 1000 41200000 3f8d0581 3e9335a2
+angle yarn4_small 16 100000 447a0000 3f868799 3ee04235
+ramp yarn4_small 17 3eec4ec4
+angle yarn4_small 17 1 3bf5b9b0 3f91be3c 3ba6cc22
+angle yarn4_small 17 1000 40eff755 be8ba1c7 bf8d8099
+angle yarn4_small 17 100000 443b793b 3f2a773f 3f6c7282
+ramp yarn4_small 18 3ec4ec4e
+angle yarn4_small 18 1 3bb8449c 3f91be70 3b61f3bb
+angle yarn4_small 18 1000 40b3f300 bf90ce1e 3e042b55
+angle yarn4_small 18 100000 440c95d8 3ecfd612 3f882b05
+ramp yarn4_small 19 3e9d89d8
+angle yarn4_small 19 1 3b8a2e77 3f91be89 3b174935
+angle yarn4_small 19 1000 4086f161 bf0083ce 3f82d08a
+angle yarn4_small 19 100000 43d2d927 bdf6a4d2 3f90ed53
+ramp yarn4_small 20 3e6c4ec4
+angle yarn4_small 20 1 3b4f3e37 3f91be93 3ac7ab5e
+angle yarn4_small 20 1000 404a62c2 3e868e95 3f8dcf2f
+angle yarn4_small 20 100000 439e1d27 be9c0c4d 3f8c6d21
+ramp yarn4_small 21 3e1d89d8
+angle yarn4_small 21 1 3b1b690d 3f91be99 3a815028
+angle yarn4_small 21 1000 4017c496 3f3cbf26 3f5e20a0
+angle yarn4_small 21 100000 436d232b 3e91aba7 bf8d1f11
+ramp yarn4_small 22 3d9d89d8
+angle yarn4_small 22 1 3ae91528 3f91be9a 3a2351e2
+angle yarn4_small 22 1000 3fe39ea9 3f78eed2 3f17a6ea
+angle yarn4_small 22 100000 4331d3f4 be96c3fc bf8cc958
+ramp yarn4_small 23 00000000
+angle yarn4_small 23 1 3aaec98e 3f91be9b 39c7049b
+angle yarn4_small 23 1000 3faab0d5 3f89b859 3ebec5f8
+angle yarn4_small 23 100000 43055a26 bec89ee5 3f88d7be
+ramp yarn4_small 24 00000000
+angle yarn4_small 24 1 3a83126f 3f91be9b 39953e11
+angle yarn4_small 24 1000 3f800000 3f8d36b7 3e903b2c
+angle yarn4_small 24 100000 42c80000 3f907662 be1a50ff
+ramp yarn4_small 25 00000000
+angle yarn4_small 25 1 3a44948c 3f91be9c 395fd503
+angle yarn4_small 25 1000 3f3ff911 3f8f30dd 3e594ecf
+angle yarn4_small 25 100000 4295fa95 3f90fbec bdede8ff
+ramp yarn4_small 26 00000000
+angle yarn4_small 26 1 3a136a16 3f91be9c 3927d9b2
+angle yarn4_small 26 1000 3f0ff59a 3f904e82 3e236081
+angle yarn4_small 26 100000 4260efc0 3db72de5 3f914b51
+ramp yarn4_small 27 00000000
+angle yarn4_small 27 1 39dd1726 3f91be9c 38fbbd75
+angle yarn4_small 27 1000 3ed7e89b 3f90ef76 3df56280
+angle yarn4_small 27 100000 4228adb9 beff3bdb bf8308c1
+ramp yarn4_small 28 00000000
+angle yarn4_small 28 1 39a5cb5f 3f91be9c 38bcc746
+angle yarn4_small 28 1000 3ea1e89b 3f914a13 3db82974
+angle yarn4_small 28 100000 41fcfb72 bd7111ef 3f918cbb
+ramp yarn4_small 29 00000000
+angle yarn4_small 29 1 3978a814 3f91be9c 388d9058
+angle yarn4_small 29 1000 3e72d424 3f917d10 3d8a2a3c
+angle yarn4_small 29 100000 41bdb5bc 3f88ab64 beca8061
+ramp yarn4_small 30 00000000
+angle yarn4_small 30 1 393a7753 3f91be9c 385450d8
+angle yarn4_small 30 1000 3e361887 3f9199be 3d4f4577
+angle yarn4_small 30 100000 418e432a be99a360 bf8c979f
+ramp yarn4_small 31 00000000
+angle yarn4_small 31 1 390bd472 3f91be9c 381f36e3
+angle yarn4_small 31 1000 3e088d77 3f91a9e1 3d1b7439
+angle yarn4_small 31 100000 41555d0a bf8f0f82 be5ebb75
+cfg yarn8_128 n_rot 128 invalid none freq_scale 0.125 mscale 1.2079441541679836 corr 17 34
+args yarn8_128 3e000000 41880000 42080000 3f800000 3f800000
+ramp yarn8_128 0 3f800000
+angle yarn8_128 0 1 3f800000 3f271466 3f821b08
+angle yarn8_128 0 1000 447a0000 3f2de814 3f7fb2f4
+angle yarn8_128 0 100000 47c35000 bf9a849d 3d30e030
+ramp yarn8_128 1 3f800000
+angle yarn8_128 1 1 3f4e4bac 3f562543 3f5f15e7
+angle yarn8_128 1 1000 444975e6 bce9fb1f 3f9a92d9
+angle yarn8_128 1 100000 479d641c bf5d0d21 3f583eab
+ramp yarn8_128 2 3f800000
+angle yarn8_128 2 1 3f263de0 3f764aa8 3f3afde5
+angle yarn8_128 2 1000 4422586d bf395bf9 3f7785c7
+angle yarn8_128 2 100000 477daa2a 3e1c869f 3f995fb8
+ramp yarn8_128 3 3f800000
+angle yarn8_128 3 1 3f05f6ee 3f85ecdf 3f1a895e
+angle yarn8_128 3 1000 4402d325 be895ad6 3f96c169
+angle yarn8_128 3 100000 474c69e9 bf8e54e5 bef198ec
+ramp yarn8_128 4 3f800000
+angle yarn8_128 4 1 3ed7e89b 3f8d1260 3efd24ed
+angle yarn8_128 4 1000 43d2d927 3f67da65 3f4c9ee6
+angle yarn8_128 4 100000 4724b9a6 bf9a6bf4 bd7882de
+ramp yarn8_128 5 3f800000
+angle yarn8_128 5 1 3eadfcff 3f91c666 3ece257c
+angle yarn8_128 5 1000 43a9e911 3f857f0d 3f1c03a6
+angle yarn8_128 5 100000 4704be15 bf85bd3b 3f1b2e0f
+ramp yarn8_128 6 3f800000
+angle yarn8_128 6 1 3e8c3504 3f94db0d 3ea740e7
+angle yarn8_128 6 1000 4388ebc5 bf85eb1a bf1a8f81
+angle yarn8_128 6 100000 46d5f065 bf15952a 3f8752fc
+ramp yarn8_128 7 3f800000
+angle yarn8_128 7 1 3e61f836 3f96de10 3e875fd4
+angle yarn8_128 7 1000 435cac64 3f5fbc3e 3f557773
+angle yarn8_128 7 100000 46ac66ae 3f58fb9a 3f5c53af
+ramp yarn8_128 8 3f800000
+angle yarn8_128 8 1 3e361887 3f982db7 3e5acdda
+angle yarn8_128 8 1000 4331d3f4 bec736da 3f92604b
+angle yarn8_128 8 100000 468aed97 3e69f685 3f97d369
+ramp yarn8_128 9 3f800000
+angle yarn8_128 9 1 3e12bd91 3f990832 3e30a5f6
+angle yarn8_128 9 1000 430f4d1f 3ed92b33 bf90c574
+angle yarn8_128 9 100000 465fe881 be985c15 bf95da08
+ramp yarn8_128 10 3f800000
+angle yarn8_128 10 1 3dec7fd5 3f99964a 3e0e8591
+angle yarn8_128 10 1000 42e6f4d6 bf5ffccd 3f5533b5
+angle yarn8_128 10 100000 46346f48 3f718f3f bf4110e1
+ramp yarn8_128 11 3f800000
+angle yarn8_128 11 1 3dbe94c7 3f99f2a8 3de5e118
+angle yarn8_128 11 1000 42ba1d4a 3ee58799 bf8f9311
+angle yarn8_128 11 100000 461166e2 3f929bb9 3ec476bf
+ramp yarn8_128 12 3f800000
+angle yarn8_128 12 1 3d99940e 3f9a2eac 3db95719
+angle yarn8_128 12 1000 4295fa95 3f8de037 bef5d969
+angle yarn8_128 12 100000 45ea5789 bf9a7e9e 3d44b7ba
+ramp yarn8_128 13 3f800000
+angle yarn8_128 13 1 3d778512 3f9a55aa 3d956772
+angle yarn8_128 13 1000 4271b7f3 bf647d37 bf505ecf
+angle yarn8_128 13 100000 45bcd7b6 3e084726 bf99acf4
+ramp yarn8_128 14 3f800000
+angle yarn8_128 14 1 3d47763f 3f9a6efe 3d70d7f7
+angle yarn8_128 14 1000 4242c979 3b236f36 bf9a9dd4
+angle yarn8_128 14 100000 45982d67 3f975384 3e7dd557
+ramp yarn8_128 15 3f800000
+angle yarn8_128 15 1 3d20bc1d 3f9a7f71 3d421bde
+angle yarn8_128 15 1000 421cf7b4 3d0a922a 3f9a8e63
+angle yarn8_128 15 100000 45754309 bf91bdca bece86d0
+ramp yarn8_128 16 3f800000
+angle yarn8_128 16 1 3d0186e2 3f9a8a20 3d1c6f67
+angle yarn8_128 16 1000 41fcfb72 3f975224 3e7e09e7
+angle yarn8_128 16 100000 4545a471 bea1bb9e 3f953c89
+ramp yarn8_128 17 3f800000
+angle yarn8_128 17 1 3cd0c1a8 3f9a9110 3cfc238c
+angle yarn8_128 17 1000 41cbdd1e 3f913b1a 3ed433d7
+angle yarn8_128 17 100000 451f44bf bf8a335e bf0aaa12
+ramp yarn8_128 18 3f70f0f1
+angle yarn8_128 18 1 3ca8398b 3f9a9668 3cc0bc1e
+angle yarn8_128 18 1000 41a44831 3f7a199a 3f35ddda
+angle yarn8_128 18 100000 45005867 3f9a7b94 3d4e0b8b
+ramp yarn8_128 19 3f61e1e2
+angle yarn8_128 19 1 3c879008 3f9a998d 3c92e3ce
+angle yarn8_128 19 1000 418462a7 bf48fc5c 3f6b02d5
+angle yarn8_128 19 100000 44ceda26 bda2cc83 3f9a481d
+ramp yarn8_128 20 3f52d2d3
+angle yarn8_128 20 1 3c5a7bf1 3f9a9b66 3c5f28fa
+angle yarn8_128 20 1000 41555d0a 3eab3ac1 bf9492a8
+angle yarn8_128 20 100000 44a6b0b0 bf96d58a 3e87f77d
+ramp yarn8_128 21 3f43c3c4
+angle yarn8_128 21 1 3c301052 3f9a9c79 3c28e317
+angle yarn8_128 21 1000 412beff0 bf425d46 3f70841e
+angle yarn8_128 21 100000 44865373 3efda538 bf8d03f8
+ramp yarn8_128 22 3f34b4b4
+angle yarn8_128 22 1 3c0de12d 3f9a9d18 3bfe8d45
+angle yarn8_128 22 1000 410a8de6 3f98edf2 3e363e58
+angle yarn8_128 22 100000 44587db7 bf3b29ae 3f762963
+ramp yarn8_128 23 3f25a5a6
+angle yarn8_128 23 1 3be4aa46 3f9a9d74 3bbee991
+angle yarn8_128 23 1000 40df4e48 3e08d61c bf99aaf7
+angle yarn8_128 23 100000 442e7528 3ddd6c19 bf99ff0c
+ramp yarn8_128 24 3f169696
+angle yarn8_128 24 1 3bb8449c 3f9a9da8 3b8e6390
+angle yarn8_128 24 1000 40b3f300 bf8ad60c bf0819f7
+angle yarn8_128 24 100000 440c95d8 bccc41b1 3f9a957b
+ramp yarn8_128 25 3f078788
+angle yarn8_128 25 1 3b947dae 3f9a9dc6 3b530596
+angle yarn8_128 25 1000 409102bc bf896e9a 3f0dafe3
+angle yarn8_128 25 100000 43e29445 bf89bcd1 3f0c7ed0
+ramp yarn8_128 26 3ef0f0f0
+angle yarn8_128 26 1 3b6f520d 3f9a9dd7 3b1b2bc4
+angle yarn8_128 26 1000 4069b621 beeac023 3f8f0bc1
+angle yarn8_128 26 100000 43b6964a 3ecc7b5c 3f91ebe4
+ramp yarn8_128 27 3ed2d2d2
+angle yarn8_128 27 1 3b40dac5 3f9a9de0 3ae21b13
+angle yarn8_128 27 1000 403c55a4 3e2fec19 3f990b8b
+angle yarn8_128 27 100000 439322e8 be24d5ba bf993ce2
+ramp yarn8_128 28 3eb4b4b4
+angle yarn8_128 28 1 3b1b690d 3f9a9de5 3aa2e17a
+angle yarn8_128 28 1000 4017c496 3f1f874f 3f847431
+angle yarn8_128 28 100000 436d232b bf582826 3f5d2327
+ramp yarn8_128 29 3e969696
+angle yarn8_128 29 1 3afa78f1 3f9a9de8 3a675deb
+angle yarn8_128 29 1000 3ff49a1b 3f664c17 3f4e5ec8
+angle yarn8_128 29 100000 433f1865 bf556493 bf5fce3d
+ramp yarn8_128 30 3e70f0f0
+angle yarn8_128 30 1 3ac9d75c 3f9a9de9 3a2158c8
+angle yarn8_128 30 1000 3fc51c50 3f86f9e4 3f16d5d0
+angle yarn8_128 30 100000 4319fe1e 3f6ee51e 3f445a7a
+ramp yarn8_128 31 3e34b4b4
+angle yarn8_128 31 1 3aa2a6f6 3f9a9de9 39db96e5
+angle yarn8_128 31 1000 3f9ed70c 3f916a52 3ed22bf6
+angle yarn8_128 31 100000 42f83003 bf99951c be0ed6e3
+ramp yarn8_128 32 3df0f0f0
+angle yarn8_128 32 1 3a83126f 3f9a9dea 39905b89
+angle yarn8_128 32 1000 3f800000 3f969e13 3e8bc1af
+angle yarn8_128 32 100000 42c80000 bf56c928 bf5e781f
+ramp yarn8_128 33 3d70f0f0
+angle yarn8_128 33 1 3a533f27 3f9a9dea 39341f7b
+angle yarn8_128 33 1000 3f4e4bac 3f990e5b 3e2f4f1f
+angle yarn8_128 33 100000 42a12b1f bdce8554 3f9a13c0
+ramp yarn8_128 34 00000000
+angle yarn8_128 34 1 3a2a3b43 3f9a9dea 38cda151
+angle yarn8_128 34 1000 3f263de0 3f9a1b95 3dc8971a
+angle yarn8_128 34 100000 4281e057 bea0f5f4 3f9549e5
+ramp yarn8_128 35 00000000
+angle yarn8_128 35 1 3a092e02 3f9a9dea 38a5b498
+angle yarn8_128 35 1000 3f05f6ee 3f9a4943 3da1b4d2
+angle yarn8_128 35 100000 425151d4 3f957f4d 3e9dd50d
+ramp yarn8_128 36 00000000
+angle yarn8_128 36 1 39dd1726 3f9a9dea 3885884e
+angle yarn8_128 36 1000 3ed7e89b 3f9a66f0 3d8257a7
+angle yarn8_128 36 100000 4228adb9 3f23f362 bf8318d2
+ramp yarn8_128 37 00000000
+angle yarn8_128 37 1 39b229fb 3f9a9dea 3857364f
+angle yarn8_128 37 1000 3eadfcff 3f9a7a35 3d521adb
+angle yarn8_128 37 100000 4207eda7 bf0a9097 bf8a39c2
+ramp yarn8_128 38 00000000
+angle yarn8_128 38 1 398f9272 3f9a9dea 382d6d51
+angle yarn8_128 38 1000 3e8c3504 3f9a86ba 3d29544b
+angle yarn8_128 38 100000 41db12d6 bf9488b6 beabc498
+ramp yarn8_128 39 00000000
+angle yarn8_128 39 1 39676491 3f9a9dea 380bc13b
+angle yarn8_128 39 1000 3e61f836 3f9a8edb 3d087646
+angle yarn8_128 39 100000 41b089ea bf8f6786 3ee73983
+ramp yarn8_128 40 00000000
+angle yarn8_128 40 1 393a7753 3f9a9dea 37e13d9b
+angle yarn8_128 40 1000 3e361887 3f9a9423 3cdbf186
+angle yarn8_128 40 100000 418e432a bf3ba628 3f75ca8c
+ramp yarn8_128 41 00000000
+angle yarn8_128 41 1 39164323 3f9a9dea 37b58227
+angle yarn8_128 41 1000 3e12bd91 3f9a9790 3cb13eae
+angle yarn8_128 41 100000 41654832 be87404f 3f96dfd5
+ramp yarn8_128 42 00000000
+angle yarn8_128 42 1 38f22ce3 3f9a9dea 37924463
+angle yarn8_128 42 1000 3dec7fd5 3f9a99ca 3c8ed584
+angle yarn8_128 42 100000 4138c3df 3e1d0f59 3f995d89
+ramp yarn8_128 43 00000000
+angle yarn8_128 43 1 38c327b5 3f9a9dea 376bbc89
+angle yarn8_128 43 1000 3dbe94c7 3f9a9b3c 3c6634ca
+angle yarn8_128 43 100000 4114e43b 3ef5277c 3f8df374
+ramp yarn8_128 44 00000000
+angle yarn8_128 44 1 389d43a4 3f9a9dea 373df766
+angle yarn8_128 44 1000 3d99940e 3f9a9c2d 3c3982e8
+angle yarn8_128 44 100000 40eff755 3f3709fe 3f793e46
+ramp yarn8_128 45 00000000
+angle yarn8_128 45 1 387d75d5 3f9a9dea 3719153b
+angle yarn8_128 45 1000 3d778512 3f9a9cc9 3c157e5f
+angle yarn8_128 45 100000 40c15ff6 3f6120a8 3f53ff6e
+ramp yarn8_128 46 00000000
+angle yarn8_128 46 1 384c3fbd 3f9a9dea 36f6b8ab
+angle yarn8_128 46 1000 3d47763f 3f9a9d2e 3bf0eff6
+angle yarn8_128 46 100000 409bd461 3f7db0f4 3f30d299
+ramp yarn8_128 47 00000000
+angle yarn8_128 47 1 382497ab 3f9a9dea 36c6d189
+angle yarn8_128 47 1000 3d20bc1d 3f9a9d70 3bc2286d
+angle yarn8_128 47 100000 407b25ed 3f8862aa 3f11ad20
+ramp yarn8_128 48 00000000
+angle yarn8_128 48 1 3804a2b3 3f9a9dea 36a03761
+angle yarn8_128 48 1000 3d0186e2 3f9a9d9b 3b9c75fa
+angle yarn8_128 48 100000 404a62c2 3f8eb1a2 3eee2762
+ramp yarn8_128 49 00000000
+angle yarn8_128 49 1 37d5c442 3f9a9dea 36811bec
+angle yarn8_128 49 1000 3cd0c1a8 3f9a9db7 3b7c2a6e
+angle yarn8_128 49 100000 4023174b 3f92d6bb 3ec1b0ac
+ramp yarn8_128 50 00000000
+angle yarn8_128 50 1 37ac431d 3f9a9dea 36501544
+angle yarn8_128 50 1000 3ca8398b 3f9a9dc9 3b4b34b7
+angle yarn8_128 50 100000 40036cf4 3f958d08 3e9d0463
+ramp yarn8_128 51 00000000
+angle yarn8_128 51 1 378ad0ed 3f9a9dea 3627ae9f
+angle yarn8_128 51 1000 3c879008 3f9a9dd4 3b23c081
+angle yarn8_128 51 100000 3fd3d10c 3f97521e 3e7e0ab9
+ramp yarn8_128 52 00000000
+angle yarn8_128 52 1 375fba4f 3f9a9dea 36072015
+angle yarn8_128 52 1000 3c5a7bf1 3f9a9ddc 3b03f550
+angle yarn8_128 52 100000 3faab0d5 3f987949 3e4d3b3c
+ramp yarn8_128 53 00000000
+angle yarn8_128 53 1 37344a0e 3f9a9dea 35d9c785
+angle yarn8_128 53 1000 3c301052 3f9a9de1 3ad4acd5
+angle yarn8_128 53 100000 3f898cc0 3f99395a 3e25a73d
+ramp yarn8_128 54 00000000
+angle yarn8_128 54 1 371148e2 3f9a9dea 35af7eed
+angle yarn8_128 54 1000 3c0de12d 3f9a9de4 3aab61f1
+angle yarn8_128 54 100000 3f5dafd7 3f99b640 3e05a1a1
+ramp yarn8_128 55 00000000
+angle yarn8_128 55 1 36ea2731 3f9a9dea 358d6c04
+angle yarn8_128 55 1000 3be4aa46 3f9a9de6 3a8a1b7a
+angle yarn8_128 55 100000 3f32a506 3f9a076c 3dd784e9
+ramp yarn8_128 56 00000000
+angle yarn8_128 56 1 36bcb0c1 3f9a9dea 3563ed72
+angle yarn8_128 56 1000 3bb8449c 3f9a9de8 3a5e95df
+angle yarn8_128 56 100000 3f0ff59a 3f9a3c2a 3dadc072
+ramp yarn8_128 57 00000000
+angle yarn8_128 57 1 36980e02 3f9a9dea 3537ac72
+angle yarn8_128 57 1000 3b947dae 3f9a9de8 3a335e66
+angle yarn8_128 57 100000 3ee80460 3f9a5e6e 3d8c0e92
+ramp yarn8_128 58 00000000
+angle yarn8_128 58 1 36751070 3f9a9dea 3514030e
+angle yarn8_128 58 1000 3b6f520d 3f9a9de9 3a108afb
+angle yarn8_128 58 100000 3ebaf81a 3f9a74af 3d61c516
+ramp yarn8_128 59 00000000
+angle yarn8_128 59 1 36457bab 3f9a9dea 34ee8c6c
+angle yarn8_128 59 1000 3b40dac5 3f9a9de9 39e8f522
+angle yarn8_128 59 100000 3e96aaea 3f9a8324 3d35f501
+ramp yarn8_128 60 00000000
+angle yarn8_128 60 1 361f23e4 3f9a9dea 34c03b83
+angle yarn8_128 60 1000 3b1b690d 3f9a9de9 39bbba1f
+angle yarn8_128 60 100000 3e72d424 3f9a8c87 3d12a3e8
+ramp yarn8_128 61 00000000
+angle yarn8_128 61 1 36003dec 3f9a9dea 349ae8b6
+angle yarn8_128 61 1000 3afa78f1 3f9a9dea 39974742
+angle yarn8_128 61 100000 3e43ae7c 3f9a929f 3cec5995
+ramp yarn8_128 62 00000000
+angle yarn8_128 62 1 35ceaf79 3f9a9dea 3479aa1b
+angle yarn8_128 62 1000 3ac9d75c 3f9a9dea 3973d01e
+angle yarn8_128 62 100000 3e1db040 3f9a9695 3cbe7795
+ramp yarn8_128 63 00000000
+angle yarn8_128 63 1 35a68e4c 3f9a9dea 344930ae
+angle yarn8_128 63 1000 3aa2a6f6 3f9a9dea 3944798a
+angle yarn8_128 63 100000 3dfe24e1 3f9a9927 3c997d61
+cfg yarn4_ext05 n_rot 64 invalid none freq_scale 0.25 mscale 1.3663553233343868 corr 14 22
+args yarn4_ext05 3e800000 41600000 41b00000 3f000000 3f99999a
+ramp yarn4_ext05 0 3f800000
+angle yarn4_ext05 0 1 3f800000 3f8dd509 3f4ca8cf
+angle yarn4_ext05 0 1000 447a0000 bfac29b6 3e7645d7
+angle yarn4_ext05 0 100000 47c35000 3f0d0bab 3fa00b6a
+ramp yarn4_ext05 1 3f800000
+angle yarn4_ext05 1 1 3f1ab32b 3fa2912f 3f00fdab
+angle yarn4_ext05 1 1000 441712f8 3f866cfd 3f5fc34b
+angle yarn4_ext05 1 100000 476c0da4 3fa74257 3ecc6f71
+ramp yarn4_ext05 2 3f800000
+angle yarn4_ext05 2 1 3ebaf81a 3faa5baa 3e9e48aa
+angle yarn4_ext05 2 1000 43b6964a bf1de6cb 3f9c0f30
+angle yarn4_ext05 2 100000 470ea56a bfa7b310 3ec6947f
+ramp yarn4_ext05 3 3f800000
+angle yarn4_ext05 3 1 3e61f836 3fad3b92 3e405c4b
+angle yarn4_ext05 3 1000 435cac64 3fa6995f bed4e249
+angle yarn4_ext05 3 100000 46ac66ae 3f99ce4e 3f2682d7
+ramp yarn4_ext05 4 3f800000
+angle yarn4_ext05 4 1 3e088d77 3fae4952 3de8f44e
+angle yarn4_ext05 4 1000 43055a26 be01c6c8 3fae23b8
+angle yarn4_ext05 4 100000 46505cdb bfad4425 3e3e6b8f
+ramp yarn4_ext05 5 3f800000
+angle yarn4_ext05 5 1 3da50957 3faeabf6 3d8ce082
+angle yarn4_ext05 5 1000 42a12b1f 3fae0697 3e0b341e
+angle yarn4_ext05 5 100000 45fbd360 bf95f309 bf340852
+ramp yarn4_ext05 6 3f800000
+angle yarn4_ext05 6 1 3d47763f 3faed000 3d2a4f01
+angle yarn4_ext05 6 1000 4242c979 3f42b4ca bf914b0d
+angle yarn4_ext05 6 100000 45982d67 bf8a9334 3f5565f1
+ramp yarn4_ext05 7 3f800000
+angle yarn4_ext05 7 1 3cf11176 3faedd29 3ccdda9b
+angle yarn4_ext05 7 1000 41eb6b0d 3f9ce80d bf1a81c7
+angle yarn4_ext05 7 100000 4537eba3 be898cc2 bfab7ac4
+ramp yarn4_ext05 8 3f800000
+angle yarn4_ext05 8 1 3c91ad39 3faee1f8 3c78cd6f
+angle yarn4_ext05 8 1000 418e432a 3e25a67d bfada9d6
+angle yarn4_ext05 8 100000 44de48f1 3f85dd8a bf611a42
+ramp yarn4_ext05 9 3f800000
+angle yarn4_ext05 9 1 3c301052 3faee3ba 3c165a37
+angle yarn4_ext05 9 1000 412beff0 3f9ebe91 3f12ce26
+angle yarn4_ext05 9 100000 44865373 3f88fb8d bf5978c9
+ramp yarn4_ext05 10 3f800000
+angle yarn4_ext05 10 1 3bd4ca14 3faee45e 3bb5b737
+angle yarn4_ext05 10 1000 40cfcd58 bf54bae8 bf8ad4e3
+angle yarn4_ext05 10 100000 4422586d bf90892d bf44f2ab
+ramp yarn4_ext05 11 3f800000
+angle yarn4_ext05 11 1 3b80967d 3faee49a 3b5b9ee2
+angle yarn4_ext05 11 1000 407b25ed bf870004 3f5e6023
+angle yarn4_ext05 11 100000 43c435a1 3faac4a4 3e970c78
+ramp yarn4_ext05 12 3f800000
+angle yarn4_ext05 12 1 3b1b690d 3faee4b0 3b04b750
+angle yarn4_ext05 12 1000 4017c496 3df7d96d 3fae34c5
+angle yarn4_ext05 12 100000 436d232b bf948c9a bf389df6
+ramp yarn4_ext05 13 3f800000
+angle yarn4_ext05 13 1 3abbd3ec 3faee4b7 3aa06653
+angle yarn4_ext05 13 1000 3fb76cf5 3f5aa026 3f8885cf
+angle yarn4_ext05 13 100000 430f4d1f bd1c1909 3faed351
+ramp yarn4_ext05 14 3f800000
+angle yarn4_ext05 14 1 3a6301e2 3faee4bb 3a41dba3
+angle yarn4_ext05 14 1000 3f5dafd7 3f95e5ac 3f3434cf
+angle yarn4_ext05 14 100000 42ad3160 bf83fb1f bf6582b1
+ramp yarn4_ext05 15 3f600000
+angle yarn4_ext05 15 1 3a092e02 3faee4bb 39d8b921
+angle yarn4_ext05 15 1000 3f05f6ee 3fa6f362 3ed06e13
+angle yarn4_ext05 15 100000 425151d4 3f0ad1a1 bfa087d4
+ramp yarn4_ext05 16 3f400000
+angle yarn4_ext05 16 1 39a5cb5f 3faee4bc 3970b147
+angle yarn4_ext05 16 1000 3ea1e89b 3fac6e6b 3e69f27a
+angle yarn4_ext05 16 100000 41fcfb72 bf21436c bf9b3290
+ramp yarn4_ext05 17 3f200000
+angle yarn4_ext05 17 1 394860c1 3faee4bc 39049da6
+angle yarn4_ext05 17 1000 3e43ae7c 3fae2512 3e0152a2
+angle yarn4_ext05 17 100000 4198e051 bfac69e3 3e6ac7c9
+ramp yarn4_ext05 18 3f000000
+angle yarn4_ext05 18 1 38f22ce3 3faee4bc 3890c487
+angle yarn4_ext05 18 1000 3dec7fd5 3faeab9b 3d8d5087
+angle yarn4_ext05 18 100000 4138c3df 3ee927c1 bfa4e4f5
+ramp yarn4_ext05 19 3ec00000
+angle yarn4_ext05 19 1 3892587f 3faee4bc 381c380b
+angle yarn4_ext05 19 1000 3d8eea6c 3faed41a 3d1889e5
+angle yarn4_ext05 19 100000 40df4e48 bf9fffc2 3f0d4088
+ramp yarn4_ext05 20 3e800000
+angle yarn4_ext05 20 1 3830df51 3faee4bc 37a62601
+angle yarn4_ext05 20 1000 3d2cba15 3faee008 3ca23fa7
+angle yarn4_ext05 20 100000 4086f161 3e292e95 3fad9c37
+ramp yarn4_ext05 21 3e000000
+angle yarn4_ext05 21 1 37d5c442 3faee4bc 372d6c57
+angle yarn4_ext05 21 1000 3cd0c1a8 3faee374 3c295b64
+angle yarn4_ext05 21 100000 4023174b 3f7e5fba 3f7017ea
+ramp yarn4_ext05 22 00000000
+angle yarn4_ext05 22 1 37812dac 3faee4bc 36b080ed
+angle yarn4_ext05 22 1000 3c7c4d33 3faee467 3bac5dcb
+angle yarn4_ext05 22 100000 3fc51c50 3fa2179c 3f035c18
+ramp yarn4_ext05 23 00000000
+angle yarn4_ext05 23 1 371c1fc4 3faee4bc 3655522c
+angle yarn4_ext05 23 1000 3c187705 3faee49d 3b505232
+angle yarn4_ext05 23 100000 3f6e39f8 3faa2e93 3ea14971
+ramp yarn4_ext05 24 00000000
+angle yarn4_ext05 24 1 36bcb0c1 3faee4bc 3600e8bb
+angle yarn4_ext05 24 1000 3bb8449c 3faee4b0 3afbc687
+angle yarn4_ext05 24 100000 3f0ff59a 3fad2b03 3e440d69
+ramp yarn4_ext05 25 00000000
+angle yarn4_ext05 25 1 36640cc6 3faee4bc 359bcc71
+angle yarn4_ext05 25 1000 3b5eb47a 3faee4b8 3a9825a6
+angle yarn4_ext05 25 100000 3eadfcff 3fae4343 3ded71a7
+ramp yarn4_ext05 26 00000000
+angle yarn4_ext05 26 1 3609cf4b 3faee4bc 353c4c0e
+angle yarn4_ext05 26 1000 3b06946f 3faee4bb 3a37e245
+angle yarn4_ext05 26 100000 3e5247ed 3faea9bf 3d8f989e
+ramp yarn4_ext05 27 00000000
+angle yarn4_ext05 27 1 35a68e4c 3faee4bc 34e39311
+angle yarn4_ext05 27 1000 3aa2a6f6 3faee4bb 39de3d9f
+angle yarn4_ext05 27 100000 3dfe24e1 3faecf31 3d2d9903
+ramp yarn4_ext05 28 00000000
+angle yarn4_ext05 28 1 35494c56 3faee4bc 348985be
+angle yarn4_ext05 28 1000 3a44948c 3faee4bc 39864c9c
+angle yarn4_ext05 28 100000 3d99940e 3faedcde 3cd1d48e
+ramp yarn4_ext05 29 00000000
+angle yarn4_ext05 29 1 34f3499c 3faee4bc 34263568
+angle yarn4_ext05 29 1000 39ed95e3 3faee4bc 39225028
+angle yarn4_ext05 29 100000 3d399d19 3faee1dc 3c7d9bdb
+ramp yarn4_ext05 30 00000000
+angle yarn4_ext05 30 1 3493048e 3faee4bc 33c8e0e9
+angle yarn4_ext05 30 1000 398f9272 3faee4bc 38c42ba3
+angle yarn4_ext05 30 100000 3ce054d2 3faee3b0 3c1941c8
+ramp yarn4_ext05 31 00000000
+angle yarn4_ext05 31 1 3431af44 3faee4bc 3372c7c6
+angle yarn4_ext05 31 1000 392d8529 3faee4bc 386d1718
+angle yarn4_ext05 31 100000 3c879008 3faee45a 3bb939e8
+cfg yarn2_fsin n_rot 64 invalid none freq_scale 0.40000000000000002 mscale 1.0916290731874154 corr 11 16
+args yarn2_fsin 3ecccccd 41300000 41800000 3f800000 3f800000
+ramp yarn2_fsin 0 3f800000
+angle yarn2_fsin 0 1 3f800000 3f16fdc4 3f6b27ac
+angle yarn2_fsin 0 1000 447a0000 3f1d2929 3f6713ca
+angle yarn2_fsin 0 100000 47c35000 bf8ba3a3 3d1fd814
+ramp yarn2_fsin 1 3f800000
+angle yarn2_fsin 1 1 3f1ab32b 3f65f73d 3f1ec865
+angle yarn2_fsin 1 1000 441712f8 3ef83a82 3f7a622b
+angle yarn2_fsin 1 100000 476c0da4 befa8fba bf79cd47
+ramp yarn2_fsin 2 3f800000
+angle yarn2_fsin 2 1 3ebaf81a 3f8283da 3ec7984a
+angle yarn2_fsin 2 1000 43b6964a 3f4c97b5 3f3e5cf1
+angle yarn2_fsin 2 100000 470ea56a 3f7a8a08 bef79969
+ramp yarn2_fsin 3 3f800000
+angle yarn2_fsin 3 1 3e61f836 3f885713 3e74ad83
+angle yarn2_fsin 3 1000 435cac64 3f4a3103 3f40e959
+angle yarn2_fsin 3 100000 46ac66ae 3f4416d2 3f471c78
+ramp yarn2_fsin 4 3f800000
+angle yarn2_fsin 4 1 3e088d77 3f8a7cec 3e149f95
+angle yarn2_fsin 4 1000 43055a26 3e383511 3f89d178
+angle yarn2_fsin 4 100000 46505cdb bf3913b6 3f5162f7
+ramp yarn2_fsin 5 3f800000
+angle yarn2_fsin 5 1 3da50957 3f8b466b 3db3f6b5
+angle yarn2_fsin 5 1000 42a12b1f 3efeebbf bf78b25e
+angle yarn2_fsin 5 100000 45fbd360 bf87d4f6 be8312ba
+ramp yarn2_fsin 6 3f800000
+angle yarn2_fsin 6 1 3d47763f 3f8b9018 3d59a700
+angle yarn2_fsin 6 1000 4242c979 3b13b270 bf8bba6c
+angle yarn2_fsin 6 100000 45982d67 3f88c138 3e65642c
+ramp yarn2_fsin 7 3f800000
+angle yarn2_fsin 7 1 3cf11176 3f8bab03 3d038f3e
+angle yarn2_fsin 7 1000 41eb6b0d bee2cf61 bf7f6998
+angle yarn2_fsin 7 100000 4537eba3 bf23af63 3f6280a9
+ramp yarn2_fsin 8 3f800000
+angle yarn2_fsin 8 1 3c91ad39 3f8bb4d8 3c9f0438
+angle yarn2_fsin 8 1000 418e432a 3f06f7a8 bf74b437
+angle yarn2_fsin 8 100000 44de48f1 3f8a668c 3e19bee5
+ramp yarn2_fsin 9 3f800000
+angle yarn2_fsin 9 1 3c301052 3f8bb86f 3c40314e
+angle yarn2_fsin 9 1000 412beff0 be8a0126 bf8766f1
+angle yarn2_fsin 9 100000 44865373 3f89648e 3e4b8881
+ramp yarn2_fsin 10 3f800000
+angle yarn2_fsin 10 1 3bd4ca14 3f8bb9bf 3be84911
+angle yarn2_fsin 10 1000 40cfcd58 3f88a3f1 3e69b654
+angle yarn2_fsin 10 100000 4422586d bf2782bc 3f5fb02c
+ramp yarn2_fsin 11 3f800000
+angle yarn2_fsin 11 1 3b80967d 3f8bba3a 3b8c5eaf
+angle yarn2_fsin 11 1000 407b25ed bf4628a0 bf450d3b
+angle yarn2_fsin 11 100000 43c435a1 bf864863 3e9a8414
+ramp yarn2_fsin 12 3f4ccccd
+angle yarn2_fsin 12 1 3b1b690d 3f8bba6c 3b154ad3
+angle yarn2_fsin 12 1000 4017c496 bf09e373 3f7311e8
+angle yarn2_fsin 12 100000 436d232b 3e822638 3f87e32c
+ramp yarn2_fsin 13 3f19999a
+angle yarn2_fsin 13 1 3abbd3ec 3f8bba7b 3a9bd43e
+angle yarn2_fsin 13 1000 3fb76cf5 3f017866 3f77a807
+angle yarn2_fsin 13 100000 430f4d1f bf0bd418 3f71f58b
+ramp yarn2_fsin 14 3ecccccc
+angle yarn2_fsin 14 1 3a6301e2 3f8bba7e 3a1e98d5
+angle yarn2_fsin 14 1000 3f5dafd7 3f6da039 3f131270
+angle yarn2_fsin 14 100000 42ad3160 3ef001d8 bf7c6121
+ramp yarn2_fsin 15 3e4ccccc
+angle yarn2_fsin 15 1 3a092e02 3f8bba7f 399bbd45
+angle yarn2_fsin 15 1000 3f05f6ee 3f86964e 3e96381c
+angle yarn2_fsin 15 100000 425151d4 bf07f0dd 3f742a1e
+ramp yarn2_fsin 16 00000000
+angle yarn2_fsin 16 1 39a5cb5f 3f8bba80 3910c9ef
+angle yarn2_fsin 16 1000 3ea1e89b 3f8a9cb8 3e0d04c2
+angle yarn2_fsin 16 100000 41fcfb72 3f8b4021 3db8c482
+ramp yarn2_fsin 17 00000000
+angle yarn2_fsin 17 1 394860c1 3f8bba80 38aefd9f
+angle yarn2_fsin 17 1000 3e43ae7c 3f8b520d 3daab916
+angle yarn2_fsin 17 100000 4198e051 3e693547 3f88a763
+ramp yarn2_fsin 18 00000000
+angle yarn2_fsin 18 1 38f22ce3 3f8bba80 38537e15
+angle yarn2_fsin 18 1000 3dec7fd5 3f8b9459 3d4e7653
+angle yarn2_fsin 18 100000 4138c3df bdd03266 bf8b1f0e
+ramp yarn2_fsin 19 00000000
+angle yarn2_fsin 19 1 3892587f 3f8bba80 37ff9bbb
+angle yarn2_fsin 19 1000 3d8eea6c 3f8bac91 3cf995c9
+angle yarn2_fsin 19 100000 40df4e48 bf833e84 3ebfcad1
+ramp yarn2_fsin 20 00000000
+angle yarn2_fsin 20 1 3830df51 3f8bba80 379a7693
+angle yarn2_fsin 20 1000 3d2cba15 3f8bb569 3c96d5f7
+angle yarn2_fsin 20 100000 4086f161 be015db6 3f8aca26
+ramp yarn2_fsin 21 00000000
+angle yarn2_fsin 21 1 37d5c442 3f8bba80 373aaedf
+angle yarn2_fsin 21 1000 3cd0c1a8 3f8bb8a4 3c364df6
+angle yarn2_fsin 21 100000 4023174b 3f126ba5 3f6e0723
+ramp yarn2_fsin 22 00000000
+angle yarn2_fsin 22 1 37812dac 3f8bba80 36e19fb4
+angle yarn2_fsin 22 1000 3c7c4d33 3f8bb9d2 3bdc5599
+angle yarn2_fsin 22 100000 3fc51c50 3f6418b3 3f2174e3
+ramp yarn2_fsin 23 00000000
+angle yarn2_fsin 23 1 371c1fc4 3f8bba80 368857fb
+angle yarn2_fsin 23 1000 3c187705 3f8bba41 3b8525d6
+angle yarn2_fsin 23 100000 3f6e39f8 3f8228e7 3ecb45da
+ramp yarn2_fsin 24 00000000
+angle yarn2_fsin 24 1 36bcb0c1 3f8bba80 3624c8b3
+angle yarn2_fsin 24 1000 3bb8449c 3f8bba69 3b20ebf6
+angle yarn2_fsin 24 100000 3f0ff59a 3f883561 3e79534d
+ramp yarn2_fsin 25 00000000
+angle yarn2_fsin 25 1 36640cc6 3f8bba80 35c7281f
+angle yarn2_fsin 25 1000 3b5eb47a 3f8bba78 3ac27d29
+angle yarn2_fsin 25 100000 3eadfcff 3f8a708d 3e177a20
+ramp yarn2_fsin 26 00000000
+angle yarn2_fsin 26 1 3609cf4b 3f8bba80 3570b30b
+angle yarn2_fsin 26 1000 3b06946f 3f8bba7d 3a6b0ed6
+angle yarn2_fsin 26 100000 3e5247ed 3f8b41e5 3db76ec0
+ramp yarn2_fsin 27 00000000
+angle yarn2_fsin 27 1 35a68e4c 3f8bba80 35117429
+angle yarn2_fsin 27 1000 3aa2a6f6 3f8bba7f 3a0e0b70
+angle yarn2_fsin 27 100000 3dfe24e1 3f8b8e71 3d5dda8c
+ramp yarn2_fsin 28 00000000
+angle yarn2_fsin 28 1 35494c56 3f8bba80 34afcb5c
+angle yarn2_fsin 28 1000 3a44948c 3f8bba7f 39abac97
+angle yarn2_fsin 28 100000 3d99940e 3f8baa69 3d0619b0
+ramp yarn2_fsin 29 00000000
+angle yarn2_fsin 29 1 34f3499c 3f8bba80 345476bb
+angle yarn2_fsin 29 1000 39ed95e3 3f8bba80 394f7bf4
+angle yarn2_fsin 29 100000 3d399d19 3f8bb4a0 3ca21690
+ramp yarn2_fsin 30 00000000
+angle yarn2_fsin 30 1 3493048e 3f8bba80 34006420
+angle yarn2_fsin 30 1000 398f9272 3f8bba80 38fac38d
+angle yarn2_fsin 30 100000 3ce054d2 3f8bb85b 3c43e7c6
+ramp yarn2_fsin 31 00000000
+angle yarn2_fsin 31 1 3431af44 3f8bba80 339b2c2d
+angle yarn2_fsin 31 1000 392d8529 3f8bba80 38978925
+angle yarn2_fsin 31 100000 3c879008 3f8bb9b7 3becc5d7
+cfg yarn_degenerate n_rot 8 invalid none freq_scale 0.5 mscale 1.0693147180559945 corr 0 2
+args yarn_degenerate 3f000000 00000000 40000000 3f800000 3f800000
+ramp yarn_degenerate 0 3f800000
+angle yarn_degenerate 0 1 3f800000 3f13e7a2 3f66591d
+angle yarn_degenerate 0 1000 447a0000 3f19f2be 3f625a92
+angle yarn_degenerate 0 100000 47c35000 bf88c8e8 3d1c939e
+ramp yarn_degenerate 1 3f000000
+angle yarn_degenerate 1 1 3dcccccd 3f887ccd 3da417c2
+angle yarn_degenerate 1 1000 42c80000 3f7c530c bed44e66
+angle yarn_degenerate 1 100000 461c4000 bf0fa815 bf69056e
+ramp yarn_degenerate 2 00000000
+angle yarn_degenerate 2 1 3c23d70a 3f88dede 3baf321f
+angle yarn_degenerate 2 1000 41200000 3e9b4d4e bf83400a
+angle yarn_degenerate 2 100000 447a0000 bf71f2ed bf000ccc
+ramp yarn_degenerate 3 00000000
+angle yarn_degenerate 3 1 3a83126f 3f88df4d 3a0c2840
+angle yarn_degenerate 3 1000 3f800000 3f703bc4 3f033d7a
+angle yarn_degenerate 3 100000 42c80000 3f8413bd be8fa5bb

@@ -1,0 +1,539 @@
+[
+ {
+  "id": "code_1",
+  "category": "code",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a Python function merge_intervals(intervals) that merges overlapping [start, end] intervals and returns them sorted. Include a docstring and three assert-based tests."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "code_2",
+  "category": "code",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Implement a thread-unsafe LRU cache class in C++17 with get(key) and put(key, value) in O(1) using std::list and std::unordered_map. Show the full class and a tiny main()."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "code_3",
+  "category": "code",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Given tables orders(id, customer_id, region, total) and customers(id, name), write a SQL query that returns the top 3 customers by total order value in each region, using window functions."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "code_4",
+  "category": "code",
+  "messages": [
+   {
+    "role": "user",
+    "content": "This JavaScript is supposed to debounce a function but it never fires. Find the bug and give the corrected code:\n\nfunction debounce(fn, ms) {\n  let t;\n  return function(...args) {\n    clearTimeout(t);\n    setTimeout(() => fn.apply(this, args), ms);\n  };\n}"
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "prose_1",
+  "category": "prose",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a clear, engaging explanation of why the sea is salty, in about 150 words, for a curious teenager."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "prose_2",
+  "category": "prose",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Describe how the printing press changed European society in the 15th and 16th centuries. Write three well-organised paragraphs."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "prose_3",
+  "category": "prose",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write the opening paragraph of a short story about a lighthouse keeper who finds a message in a bottle."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "json_1",
+  "category": "json",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Return ONLY a JSON object (no prose, no code fence) with keys: name (string), age (integer), skills (array of exactly 3 strings), address (object with city and country). Invent a fictional software engineer."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "json_2",
+  "category": "json",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Convert this CSV to a JSON array of objects, numbers as numbers. Output only the JSON.\n\nid,name,price,in_stock\n1,Widget,9.99,true\n2,Gadget,24.5,false\n3,Doohickey,3,true"
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "json_3",
+  "category": "json",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a YAML configuration for a web service with three environments (dev, staging, prod). Each environment needs: replicas, cpu_limit, memory_limit and a list of two feature flags. Output only the YAML."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "tool_1",
+  "category": "tool",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What's the weather in Paris right now? Use celsius."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search_web",
+     "description": "Search the web and return result titles.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "num_results": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "calculate",
+     "description": "Evaluate an arithmetic expression exactly.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "expression": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "expression"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "tool_2",
+  "category": "tool",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Search the web for the latest stable PyTorch release and give me 3 results."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search_web",
+     "description": "Search the web and return result titles.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "num_results": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "calculate",
+     "description": "Evaluate an arithmetic expression exactly.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "expression": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "expression"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "tool_3",
+  "category": "tool",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Please compute 1234 * 5678 with the calculator tool."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search_web",
+     "description": "Search the web and return result titles.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "num_results": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "calculate",
+     "description": "Evaluate an arithmetic expression exactly.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "expression": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "expression"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "chat_1",
+  "category": "chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi! How are you today?"
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "chat_2",
+  "category": "chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of Australia?"
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "chat_3",
+  "category": "chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Give me three quick tips for sleeping better."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 128
+ },
+ {
+  "id": "x_html",
+  "category": "extra",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Create a complete single-file HTML page for a to-do list app: an input box, an Add button, a list with check boxes and delete buttons, and some CSS. Put the JavaScript in a script tag. Output only the HTML."
+   }
+  ],
+  "tools": null,
+  "effort": "off",
+  "max_new": 1500
+ },
+ {
+  "id": "chat_2_high",
+  "category": "chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of Australia?"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "max_new": 128
+ },
+ {
+  "id": "code_1_low",
+  "category": "code",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a Python function merge_intervals(intervals) that merges overlapping [start, end] intervals and returns them sorted. Include a docstring and three assert-based tests."
+   }
+  ],
+  "tools": null,
+  "effort": "low",
+  "max_new": 128
+ },
+ {
+  "id": "tool_1_high",
+  "category": "tool",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What's the weather in Paris right now? Use celsius."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search_web",
+     "description": "Search the web and return result titles.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "num_results": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "calculate",
+     "description": "Evaluate an arithmetic expression exactly.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "expression": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "expression"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "max_new": 128
+ },
+ {
+  "id": "json_1_xhigh",
+  "category": "json",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Return ONLY a JSON object (no prose, no code fence) with keys: name (string), age (integer), skills (array of exactly 3 strings), address (object with city and country). Invent a fictional software engineer."
+   }
+  ],
+  "tools": null,
+  "effort": "xhigh",
+  "max_new": 128
+ }
+]

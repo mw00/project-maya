@@ -21,20 +21,22 @@ import re
 import sys
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe")
-# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "qwen4", "hy4", "ik2", "ling", "qwen4moe")
+# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on maya-qwen, Strata v0.2.26's engine)
+# ("qwen4": Qwen4-35B-A3B in unsloth's GGUF quants on maya-qwen4, Strata v0.2.26's engine: qwen4-strata[-<quant>])
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 # ("qwen4moe": Qwen4-35B-A3B on maya-qwen4moe, the Qwen4 MoE engine.  Its own key, never "qwen": Qwen3.8 and
-#  CYBER-FROST keep "qwen" and the `maya` engine, though both GGUFs say qwen4exp.  The same word everywhere the family
+#  CYBER-FROST keep "qwen" and maya-qwen, though both GGUFs say qwen4exp.  The same word everywhere the family
 #  is named: the engine (maya-qwen4moe), its INFO engine_kind, the setup's installer record and --qwen4moe-quant,
 #  tools/qwen4moe_detect.py's FAMILY; the configs say qwen4 - maya-qwen4-<key>.json)
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
-         "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air",
+         "qwen": "CYBER-FROST-3.8-PS", "qwen4": "Qwen4-35B-A3B", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini",
+         "ling": "Ling-3.2-air",
          QWEN4: "Qwen4-35B-A3B"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4; Qwen4: its GGUFs' general.name)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
-         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
+         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "qwen4": "Qwen4-35B-A3B (Strata)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
          QWEN4: "Qwen4-35B-A3B"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
@@ -56,6 +58,9 @@ MODEL_DEFAULTS = {
     # CYBER-FROST-3.8-PS: Blackfrost-AI/CYBER-FROST-3.8-BF16 generation_config.json and card - temperature 1.0, top_p
     # 0.95, top_k 20; thinking on, its template's default effort xhigh
     "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
+    # Qwen4-35B-A3B: Strata v0.2.26's thinking sampling (qwen4_dialect) - temperature 1.0, top_p 0.95, top_k 20;
+    # Strata's default effort, high
+    "qwen4": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
     # Hy4-flash: tencent/Hy4-flash generation_config.json and card ("Recommended sampling parameters") - temperature
     # 0.9, top_p 1.0, no top-k (its -1); reasoning_effort high its template's default (no_think: direct answers)
     "hy4": ({"temperature": 0.9, "top_p": 1.0}, "high"),
@@ -371,6 +376,8 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
+          ("qwen4", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL", ("qwen4", "ud-iq4_xs"): "unsloth UD-IQ4_XS",
+          ("qwen4", "ud-iq3_xxs"): "unsloth UD-IQ3_XXS",   # (Qwen4-35B-A3B's files: maya.QWEN4_QUANTS)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
@@ -385,6 +392,9 @@ SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
 QWEN_UD_IDS = ("qwen-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2_xs", "qwen3.8-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2-xs")
+# Qwen4-35B-A3B on Strata's engine: the model's setup id (its files then asked, or --qwen4-strata-quant) and each quant's
+QWEN4_STRATA_IDS = ("qwen4-strata",)
+QWEN4_STRATA_FILE_IDS = {f"qwen4-strata-{k}": k for k in ("ud-q4_k_xl", "ud-iq4_xs", "ud-iq3_xxs")}
 # Hy4-flash: AngelSlim's Q4_K_M GGUF (two shards) - the setup ids it is asked for by (the first: the Models page's).
 # "hy4-flash" and "hy4" alone are the model: its files are then asked (Maya's quants and this one), or --hy4-quant
 HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
@@ -456,6 +466,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
     if family == "qwen":
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
+    if family == "qwen4":
+        return f"maya-qwen4-35b-a3b-{key}"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "maya-hy4-flash"
     if family == "ik2":                                # (Inkling-2-Mini: one config, whichever file set it runs;
@@ -485,6 +497,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
         return "qwen", "ud-iq2_xs"
+    if low in QWEN4_STRATA_IDS or low in QWEN4_STRATA_FILE_IDS:
+        return "qwen4", QWEN4_STRATA_FILE_IDS.get(low)
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
     if low == "hy4":                                   # (the model by its short name: its files then asked)
@@ -506,7 +520,7 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
+    """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (maya-qwen with its
     n-gram table, --ple-gguf), "qwen4moe" for Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place), "hy4" for
     Hy4-flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
     Inkling-2-Mini and Inkling-2-Small), "deepseek" for a
@@ -514,12 +528,14 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
-    if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
+    if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, maya-qwen)
         return QWEN4
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):
         return "hy4"
     if inst.get("family") == "ling" or exe.startswith("maya-ling"):
         return "ling"
+    if inst.get("family") == "qwen4" or exe.startswith("maya-qwen4"):   # (before Qwen3.8: its --ple-gguf too)
+        return "qwen4"
     if inst.get("family") == "ik2" or exe.startswith("maya-ik2"):   # (Inkling-2-Mini and Inkling-2-Small)
         return "ik2"
     if inst.get("family") == "minimax" or exe.startswith("maya-mm3"):
@@ -544,6 +560,8 @@ def config_key(cfg: dict) -> str | None:
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
         return inst.get("hy4_quant") or "maya-xs"
+    if fam == "qwen4":
+        return str(inst.get("qwen4_quant") or "ud-q4_k_xl").lower()
     if fam == "qwen":   # (its keys are lower case: a hand-edited "UD-IQ2_XS" is the same files and the same name)
         return str(inst.get("qwen_quant") or "q5_k_m").lower()
     if fam == "hy4":

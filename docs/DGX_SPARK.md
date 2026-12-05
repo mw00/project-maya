@@ -287,8 +287,6 @@ the size): with four running, the VRAM hit was 99.8% and a token saw 0.67 disk r
   in the prompt path ends that request with an error (503) and the next one runs, and where the layout does not fit
   the prompt is read again with a smaller chunk (down to 256 tokens). On a unified device that matters most - an
   out-of-memory moment no longer costs the ~40 s reload and the expert cache rebuild.
-- **`ple_parity`** (a C++ test) needs the maintainer's fixtures - the Qwen3.8-Flash-Next GGUF and
-  `bench/micro/ple_*.bin` - and fails without them on any machine, not only here.
 
 ## Troubleshooting
 

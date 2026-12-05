@@ -92,7 +92,10 @@ All of them run on NVIDIA from the V100 / RTX 20 on, and on AMD and Windows (see
 turboderp's and LibertAIDAI's EXL3 quants of DeepSeek, orcarouter's abliterated DeepSeek, Mia-AiLab's EXL3 quant of MiniMax,
 turboderp's EXL3 quants of GLM, Qwen-3.8-Flash-Next (CYBER-FROST) as its Q5_K_M GGUF and Qwen-3.8-Flash-Next
 itself as unsloth's UD-IQ2_XS GGUF, both with pictures
-([its settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)), and Tencent's own Q4_K_M of Hy4-flash (AngelSlim's GGUF)
+([its settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)), Qwen4-35B-A3B on Strata's engine as unsloth's UD-Q4_K_XL, UD-IQ4_XS or
+UD-IQ3_XXS GGUF, with MTP drafting and pictures, on NVIDIA from the GTX 10 on and AMD RDNA 2 to 4 / Strix Halo
+(`./maya.sh --setup --model qwen4-strata`; [its settings](docs/SETTINGS.md#qwen4-35b-a3b-strata)), and Tencent's own Q4_K_M
+of Hy4-flash (AngelSlim's GGUF)
 with MTP drafting (run on NVIDIA RTX 30 / A100 and newer, Linux; with pictures: `./maya.sh --setup --model hy4-flash-q4_k_m`;
 [its settings](docs/SETTINGS.md#hy4-flash)), and Inkling 2 Mini (26 B) on its own engine:
 unsloth's UD-Q4_K_XL GGUF on NVIDIA V100 / RTX 20 and newer from 8 GB, Linux and Windows (the experts that don't fit

@@ -43,8 +43,11 @@ adds room for the system and the default context.
 | | Maya-M | 132 ³ | 68, plus 4-8 for the context | **80-96** | NVIDIA (V100 and newer; cards from 12 GB), AMD on Linux ⁴ |
 | | Maya-L | 153 ³ | 90, plus 4-8 for the context | **104-128** | NVIDIA (V100 and newer; cards from 12 GB), AMD on Linux ⁴ |
 | | Q4_K_M (Tencent's own, AngelSlim) | 168 ³ | ~108 | **192** | NVIDIA; run on RTX 30 / A100 and newer, Linux |
-| **Qwen-3.8-Flash-Next** | UD-IQ2_XS (unsloth) | 80 ² | 47 | **64** | NVIDIA, AMD |
-| | CYBER-FROST Q5_K_M | 113 ² | 84 | **96** | NVIDIA, AMD |
+| **Qwen-3.8-Flash-Next** | UD-IQ2_XS (unsloth) | 80 ² | 47 | **64** | NVIDIA (V100 and newer), AMD (RDNA 2 to 4, Strix Halo) |
+| | CYBER-FROST Q5_K_M | 113 ² | 84 | **96** | NVIDIA (V100 and newer), AMD (RDNA 2 to 4, Strix Halo) |
+| **Qwen4-35B-A3B (Strata)** | UD-Q4_K_XL (unsloth) | 36.2 ⁶ | ~40 | **96** (a 32 GB GPU + 64 GB RAM, at 128K) | NVIDIA (GTX 10 and newer), AMD (RDNA 2 to 4, Strix Halo) |
+| | UD-IQ4_XS (unsloth) | 32.0 ⁶ | ~36 | **88** (a 24 GB GPU + 64 GB RAM) | NVIDIA (GTX 10 and newer), AMD (RDNA 2 to 4, Strix Halo) |
+| | UD-IQ3_XXS (unsloth) | 28.7 ⁶ | ~33 | **80** (a 16 GB GPU + 64 GB RAM) | NVIDIA (GTX 10 and newer), AMD (RDNA 2 to 4, Strix Halo) |
 | **Ling-3.2-air** | Maya-S | 36.9 | ~38 | **48** (an 8 GB GPU + 40 GB RAM, at its full 262K context) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | | Maya-M | 46.0 | ~47 | **56** (an 8 GB GPU + 48 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | | Maya-L | 59.2 | ~59 | **68** (an 8 GB GPU + 60 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
@@ -60,6 +63,8 @@ adds room for the system and the default context.
 stays on the SSD, is read page by page and never counts toward memory. About 110 GB of disk in all for Maya-XS. Tencent's own
 Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its experts fit in about 108 GB of VRAM.
 ⁵ Ling-3.2-air on AMD: Linux, one GPU, RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); on Windows it runs on NVIDIA only.
+⁶ The download of Qwen4-35B-A3B (Strata) is the model file and its per-layer token table (11.5 GB, the same for every quant), plus
+the vision tower (0.9 GB) and the MTP drafter's tensors (1.7 GB, deleted once the drafter is made).
 
 ### Ling-3.2-air
 
@@ -125,7 +130,8 @@ Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its expert
 
 - **GLM-5.3-Flash** keeps its context in RAM and it is small (about 0.2 GB at the default 32K): longer contexts barely
   change the numbers above.
-- **DeepSeek, MiniMax and Qwen** default to 64K. Longer contexts need more memory; the setup only offers the ones your PC
+- **Qwen4-35B-A3B (Strata)** defaults to 128K (8K to 1M); its K/V is about 1.5 GB at 128K.
+- **DeepSeek, MiniMax and Qwen-3.8** default to 64K. Longer contexts need more memory; the setup only offers the ones your PC
   can hold.
 - **Hy4-Flash** needs more VRAM the longer the context: the setup picks the context that fits the card (4K to 1M).
 - **Hy4-Flash on a Strix Halo / Gorgon Halo (Linux):** the memory is one, so a size that fits it sits in the GPU's memory whole and no expert is computed on the CPU. The engine keeps 8 GB (or a tenth of the memory, if that is more) free for the system: a **64 GB** Halo holds **Maya-XS** whole, a **96 GB** one **Maya-M**, a **128 GB** one **Maya-L** (each up to a 256K context; the 128 GB one holds Maya-L to 1M), a 192 GB one every size at every context. A larger size still runs: the experts the memory does not hold are computed on the CPU or read from the SSD, slower. Linux must let the GPU take that much of the memory: see [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-on-a-strix-halo--gorgon-halo).

@@ -2461,25 +2461,22 @@ has its own kernel for its `_gfx12` WMMA, opt-in (`DS4_INDEX_TC_GFX12=1`; a 2 x 
 CYBER-FROST-3.8 (a fine-tune of
 Qwen3.8-Flash-Next: 512 experts, 10 a token, GatedDeltaNet and sparse-attention layers, an n-gram table, an MTP block;
 the Qwen Community License 1.0, `LICENSE.qwen-community-1.0`). One 112.5 GB file, downloaded from the commit
-`tools/qwen/download.json` pins and checked against its sha256. It runs on the `maya` engine's own Qwen path, from the
+`tools/qwen/download.json` pins and checked against its sha256. It runs on `maya-qwen`, Strata v0.2.26's Qwen engine
+(built into `build-qwen/`, `build-qwen-hip/` on AMD: NVIDIA from the V100 on, AMD RDNA 2 to 4 and Strix Halo), from the
 file in place: the setup writes `maya-cyber-frost.json` (`maya-cyber-frost-hip.json` on AMD), the pack (the index of
 the file's tensors, its small float weights and the tokenizer with the model's chat template) and the MTP drafter, built
 from the file's NextN block (`tools/mtp_from_gguf.py`, in `<model folder>/pack/mtp`). Pictures: the fine-tune kept the base model's vision
 tower byte for byte, so the setup downloads the base model's mmproj (0.9 GB, pinned and sha256-checked, into
 `<model folder>/vision`) and writes the config's `"vision"` entry and the engine's `--vision`; the image encoder
-(`build-vision/bin/maya-vision`) starts only when a picture arrives, on the first GPU: in VRAM that is free, and where
-that is short the engine gives back as much of its expert cache as the encoder needs (all of it on a small card, and
-then the draft layer's experts too) while the picture is read, then maps it again and refills the same experts (a
-second or so per request with new pictures; text answers and the decode speed stay as they were; NVIDIA, the HIP build
-lends only free VRAM). Only when the GPU cannot spare that much does the encoder run on the
-CPU, and the engine's log says why. `--no-vision`, or Images off on the Models page, reads text only.
+(`build-vision/bin/maya-vision`) reads the pictures on the CPU, started with the server (the engine keeps its GPU
+memory), and the engine places each picture's rows at its `<|image_pad|>` tokens. `--no-vision`, or Images off on the
+Models page, reads text only.
 
-**Where the experts live.** The most-used experts go to VRAM (`--expert-cache auto`: the free VRAM less the reserve).
-When this PC's RAM cannot hold all the others, the engine reads them straight from the GGUF: the next-most-used are
-copied into RAM, as many as the available RAM allows less 12% of it (at least 6 GB) for the system and the page cache,
-and the rest are read from the file when they are routed (from the page cache, or the SSD). The 52 GB n-gram table is
-always read from the SSD row by row and never enters RAM. With about 84 GB of VRAM and RAM together every expert stays
-in memory.
+**Where the experts live.** The most-used experts go to VRAM (`--expert-cache auto`: the free VRAM less the reserve),
+the others to RAM. When this PC's RAM cannot hold them, the engine maps the GGUF's experts in place and reads them
+when they are routed (from the page cache, or the SSD). The 52 GB n-gram table is read from the SSD row by row
+(`--ple-io direct`: it never enters RAM; unsloth's UD-IQ2_XS: `mmap`, through the page cache). With about 84 GB of
+VRAM and RAM together every expert stays in memory.
 
 **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`). Its template
 always thinks; its reasoning effort is the thinking level:
@@ -2496,12 +2493,22 @@ system prompt of the model's makers ahead of any system message a request sends,
 it. Tool calls are Qwen's XML form. A
 thinking budget (`"thinking_budget"` in the config, 32768 by default; 8192 for GLM-5.3-Flash Maya-XS; Settings > Chat defaults > Thinking budget changes it without a restart) closes the think block when it is reached.
 
-**The context.** 32K to 256K (the model's reach). Only the 12 attention layers keep a KV cache, about 14 KB a token in
-INT8 (26 KB in FP16), in VRAM; the setup recommends the largest context whose cache takes at most ~12% of the VRAM.
+**The context.** 32K to 256K, the model's trained positions; 512K and 1M by YaRN (the server starts the engine with
+`--rope-scaling yarn` for them; the Models page marks them untested). Only the 12 attention layers keep a KV cache,
+about 14 KB a token in INT8 (26 KB in FP16), in VRAM; the setup recommends the largest context whose cache takes at
+most ~12% of the VRAM.
 
 **Drafting.** The MTP drafter proposes up to three tokens a window; the model checks them, so the answer is the same.
 The setup measures whether it is faster on this PC (it is, by far, where most experts run on the GPU and on code; less
 where most run on the CPU) and keeps it only then; `./maya.sh --speed-calibration` measures again.
+
+**LoRA adapters and loops.** The Models page offers, as Adapter, every llama.cpp LoRA adapter GGUF in the config's
+LoRA folder (its `"lora_dir"`, else `lora/` in the models folder) whose header names the model's architecture; the
+choice is saved as `--lora FILE`. Loops 2 and 3 run the core layers (16 to 31) that many times a token, with the
+Looped Qwen adapter ([alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next),
+MIT): its `ckpt_final.safetensors` and `ckpt_final.json` go into `looped-qwen38-flash-next/` in the LoRA folder. The
+page offers them where the adapter's router is as wide as the model's experts (512 in Qwen3.8-Flash-Next). Each
+pass costs speed: on an A40, 2 passes took about a third off decode and prompt reading.
 
 Engine options, in the config's `"args"`:
 
@@ -2511,18 +2518,91 @@ Engine options, in the config's `"args"`:
 | `--expert-cache` | `auto` | experts in VRAM: `auto` takes the free VRAM less the reserve; a number caps it |
 | `--vram-reserve-mib` | 700 | VRAM left free for the driver, the desktop and other programs |
 | `--expert-profile` | `<pack>/expert-profile.bin` | the ranking of every (layer, expert) pair: which start in VRAM, then RAM |
-| `--experts-from-gguf` | `auto` | `auto`: the experts from the GGUF (RAM tier, then the file) when the RAM cannot hold them all, else all in RAM; `on` / `off` force it |
 | `--mtp` | `<pack>/mtp` | the MTP drafter's folder - always loaded (the engine's server needs it) |
 | `--mtp-max-t` | the setup's measurement | `1`: the drafter's drafts off (windows of one token, prompt-lookup drafts only) - where drafting does not measure faster; unset: drafts up to `--spec` |
 | `--spec` | 4 | the decode window's tokens (the drafts plus one) |
 | `--prefill` | `auto` | the prompt's chunk: `auto` takes the largest the expert cache can lend |
-| `--kv` | `int8` (the setup) | the KV cache's format: `int8` (the model card's own llama.cpp line runs q8_0 K / V; the attention takes as long as in FP16, with half the VRAM), `fp16` (exact; the engine's default without the flag, except GLM's: INT8 since v1.1.55), `k8v4` (INT8 K, rotated 4-bit V) or `q4_0` |
+| `--kv` | `int8` (the setup) | the KV cache's format: `int8` (the model card's own llama.cpp line runs q8_0 K / V; the attention takes as long as in FP16, with half the VRAM), `fp16` (exact; the engine's default without the flag), `k8v4` (INT8 K, rotated 4-bit V) or `q4_0` |
+| `--ple-io` | `direct` (UD-IQ2_XS: `mmap`) | how the n-gram table is read: `direct` (unbuffered SSD reads), `mmap` (through the page cache) or `ram` (the whole table locked in RAM at the start) |
+| `--lora` / `--lora-scaled FILE:SCALE` | none | a llama.cpp LoRA adapter GGUF, merged at load into the projections it names (served as Q8_0); `--lora-scaled` at SCALE |
+| `--loop-adapter` / `--loop-passes` | none / 2 | the Looped Qwen adapter (`ckpt_final.safetensors`, its `.json` beside it) and the core's passes a token (2 to 8; the Models page offers 2 and 3) |
+| `--loop-cd-omega` | 0 | LoopCD's weight after the last pass |
+| `--lookup-max-t` | 12 (one NVIDIA GPU) | prompt-lookup windows up to this many tokens; Loops writes 8, as Strata's service runs the adapter |
 
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_CPU_SENSOR_ROOT` | unset (`/sys`) | an alternate CPU-temperature sensor tree, read before `/sys`; it may hold `class/hwmon` and `class/thermal`, or `hwmon` and `thermal` directly beneath it. Intended for a VM whose host exports or simulates CPU sensors; values read there are trusted. This does not change the AMD GPU's sysfs paths |
-| `MAYA_EXPERT_RAM_GB` | unset (what the RAM allows) | caps the experts' RAM tier, in GB (the dashboard's Models page: Experts in RAM) |
-| `MAYA_EXPERT_STAGERS` | Linux: the reads at once the model's drive serves fastest (2, 4, 8 or 16, measured in ~1 s at the first start on a drive and kept in `~/.config/project-maya/drive-reads.txt`; `MAYA_EXPERT_DRIVE_PROBE=0` skips the measurement); otherwise a quarter of the CPU threads, 2 to 8 | the threads that read a layer's experts from the file while the CPU prepares the layer (their reads overlap); `0`: read one by one when the CPU needs them |
+
+## Qwen4-35B-A3B (Strata)
+
+`./maya.sh --setup --model qwen4-strata` sets up [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (40 layers,
+256 experts, about 3 B parameters active a token, an MTP block; Apache 2.0) from unsloth's GGUF quants, pinned with
+their sha256 in `tools/qwen4_strata/download.json`. It runs on `maya-qwen4`, Strata v0.2.26's engine for this model
+(built into `build-qwen4/`, `build-qwen4-hip/` on AMD), on NVIDIA from the GTX 10 on (Pascal and Volta are
+experimental: the engine's plain kernels, slower than on an RTX 20 or newer) and on AMD RDNA 2 to 4 and Strix Halo.
+`maya-qwen4moe` runs the same model beside it (`--model qwen4`, [QWEN4.md](QWEN4.md)), from the same model folder.
+
+| Quant | `--model` (or `--qwen4-strata-quant`) | Model file | For |
+|---|---|---|---|
+| UD-Q4_K_XL (default) | `qwen4-strata-ud-q4_k_xl` | 24.7 GB | the default |
+| UD-IQ4_XS | `qwen4-strata-ud-iq4_xs` | 20.5 GB | faster, fits fully on a 24 GB card |
+| UD-IQ3_XXS | `qwen4-strata-ud-iq3_xxs` | 17.2 GB | the smallest, for 12 to 16 GB cards |
+
+Each quant is two files: the model file, and the per-layer token table (11.5 GB, the same file for every quant). Beside
+them the setup writes the trunk view (`trunk40.gguf`: the model file's 40 layers), the pack (`pack-<quant>`: the index of
+the tensors, the tokenizer and the chat template) and the expert profile; that takes 19.5 to 27 GB more on the disk.
+
+**The drafter.** The setup makes the MTP drafter from the 31 `mtp.*` tensors of Qwen's BF16 checkpoint
+(`Qwen/Qwen4-35B-A3B` at a pinned revision): it reads only those (1.7 GB) by range requests, packs them into
+`<model folder>/mtp-rt` (0.9 GB, one for every quant) and deletes what it fetched. The config drafts with it
+(`--mtp <model folder>/mtp-rt --spec 3 --spec-min-p 0.5`); Drafting none on the Models page is `--mtp-max-t 1`. When
+the drafter cannot be made (its download failed), the setup says why and the config runs without it (`--spec 2`).
+
+**Pictures.** The setup downloads the model's vision tower (unsloth's `mmproj-BF16.gguf`, 0.9 GB, pinned and
+sha256-checked, into `<model folder>/vision`) and builds `maya-vision`; the server reads the pictures with it on the CPU,
+and the engine places each picture's rows at its `<|image_pad|>` tokens (`--vision`). `--no-vision`, or Images off on
+the Models page, reads text only.
+
+**Memory.** The card holds the model file's layers, the drafter, the K/V and the GatedDeltaNet state (about 27 GiB for
+UD-Q4_K_XL at 128K, 23 GiB for UD-IQ4_XS, 20 GiB for UD-IQ3_XXS); RAM holds the per-layer table (10.7 GiB) and whatever
+does not fit the card. The setup says which it is: the whole model in video memory, video memory and RAM, one memory pool
+(a Strix Halo), or video memory, RAM and the drive (the least-used parts read from the drive: slower, never wrong). It
+runs best with 64 GB of RAM.
+
+**The context.** 8K to 1M (the model's trained positions), 128K by default. The K/V is INT8 (`--kv int8`), about 11.6 KB
+a token. With 16 GB of RAM or more beside the card, a context from 64K (from 128K on cards over 24 GB) keeps the K/V
+older than the last 4K to 32K tokens (by the card's size) in pinned RAM (`--kv-resident N`), and the card's memory
+goes to experts.
+
+**Loops.** With Strata's Qwen4 Loop file (`Qwen4-35B-A3B-Loop.safetensors`, 147 MB, as Strata v0.2.26's setup fetches
+it) beside the model, the Models page offers Loops 1 to 3: 2 or 3 run the model's looped core that many times a token
+(`--loop-adapter <file> --loop-passes N --loop-coda universal`), and the drafter makes way for the plain window
+(`--spec 2`); 1 brings the setup's drafter back. A request without thinking (effort none) runs as one pass, as
+Strata's server runs it.
+
+**Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20. Its template opens every prompt with a
+system line `Reasoning effort is set to <level>.`:
+
+| `reasoning_effort` | The level |
+|---|---|
+| `high` (default) | `high` |
+| `xhigh` (the server's `max`) | `xhigh` |
+| `low` | `low` |
+| `none` | `off`: the think block closed at once |
+
+Engine options, in the config's `"args"`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--max-context` | the setup's choice | the context, in tokens |
+| `--expert-cache` | `auto` | experts in VRAM: `auto` takes the free VRAM less the reserve; a number caps it |
+| `--vram-reserve-mib` | 512 | VRAM left free for the driver, the desktop and other programs |
+| `--prefill` | 4096 | the prompt's chunk, in tokens |
+| `--kv` | `int8` | the K/V's format |
+| `--kv-resident` | the setup's (above) | K/V cells kept in VRAM; the older ones in pinned RAM |
+| `--mtp` / `--spec` / `--spec-min-p` | `mtp-rt`, 3, 0.5 | the drafter, its verify window and how sure it must be to extend one |
+| `--mtp-max-t` | unset | `1`: drafting off (Drafting none) |
+| `--loop-adapter` / `--loop-passes` / `--loop-coda` | none / 2 / `universal` | the Loop file, the passes a token (2 or 3) and its coda set (`compact` for Strata's Compact build) |
 
 ## Hy4-Flash
 

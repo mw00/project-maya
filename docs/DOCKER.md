@@ -18,9 +18,10 @@ compilers and keeps its cache in Docker's build cache on the machine that builds
 ## What the image holds
 
 - **The three engines**, compiled the way `maya.py`'s setup compiles them, where the setup puts them:
-  `build/maya` (GLM-5.3, GLM-5.3-Flash and Qwen-3.8-Flash-Next), `build/maya-ds4` (DeepSeek-V4.1-Flash-1017) and `build/maya-mm3`
-  (MiniMax-M3.1-Flash). Hy4-Flash's engine (`maya-hy4`) is not in the image yet: the setup compiles it outside a
-  container ([MODELS.md](MODELS.md#hy4-flash)).
+  `build/maya` (GLM-5.3 and GLM-5.3-Flash), `build/maya-ds4` (DeepSeek-V4.1-Flash-1017) and `build/maya-mm3`
+  (MiniMax-M3.1-Flash). Hy4-Flash's engine (`maya-hy4`) and Qwen's (`build-qwen/maya-qwen` for Qwen-3.8-Flash-Next,
+  `build-qwen4/maya-qwen4` for Qwen4-35B-A3B (Strata)) are not in the image yet: the setup compiles them outside a container
+  ([MODELS.md](MODELS.md#hy4-flash), [SETTINGS.md](SETTINGS.md#qwen-38-flash-next-cyber-frost)).
 - **The release's tree** in `/opt/maya`: the server (`serve/server.py`), the pack builders (`tools/iq_pack.py`,
   `tools/ds4/pack_gguf.py`, `tools/mm3/pack_gguf.py`) and the data files they use (the expert profiles, MiniMax's chat
   template). The tests, the benches, `ref/` and the bundled wheels are left out.

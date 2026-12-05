@@ -377,7 +377,7 @@ function fieldsOf(m, d) {
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
-  if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
+  if (m.family === "qwen" || m.family === "qwen4") return qwenFields(m, d, s, ch, gpus);
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
@@ -523,13 +523,31 @@ function mm3Fields(m, d, s, ch, images, gpus) {
   ];
 }
 
-// CYBER-FROST's (the `maya` engine's Qwen path; pictures through maya-vision and the base model's mmproj).  Its KV cache's VRAM a context token, by format: 12 attention
+// CYBER-FROST's (maya-qwen; pictures through maya-vision and the base model's mmproj).  Its KV cache's VRAM a context token, by format: 12 attention
 // layers' K and V plus the sparse attention's pooled keys (maya.py's QWEN_KV_BYTES for FP16)
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: "INT8", bytes: 14208},
                  {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
+// Qwen4-35B-A3B's (maya-qwen4) by format: Strata's qwen4_fit K/V bytes a token plus its indexer's 1,280
+const QWEN4_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
+                  {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
+// Qwen-3.8's LoRA adapter choices: Off, the server's adapters (GET /api/models' choices) and the config's own
+export function qwenAdapterOptions(adapters, own) {
+  const names = [...(adapters || []), ...(own && !(adapters || []).includes(own) ? [own] : [])];
+  return [{id: "", label: "Off"}, ...names.map((n) => ({id: n, label: n}))];
+}
+// ... and its loop counts: the server's, with the config's own
+export function qwenLoopOptions(loops, own) {
+  return [...new Set([...(loops && loops.length ? loops : [1]), own || 1])].sort((a, b) => a - b)
+    .map((n) => ({id: n, label: String(n)}));
+}
+// Qwen-3.8's Overview facts: the LoRA adapter and the loops it runs with
+export function qwenFacts(m) {
+  return m.family === "qwen" ? [["LoRA adapter", m.settings.adapter || "off"], ["Loops", String(m.settings.loops || 1)]] : [];
+}
 function qwenFields(m, d, s, ch, gpus) {
-  const mtp = m.choices.draft.includes("mtp");
-  const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
+  const mtp = m.choices.draft.includes("mtp"), kvs = m.family === "qwen4" ? QWEN4_KV : QWEN_KV;
+  const adapters = qwenAdapterOptions(m.choices.adapters, s.adapter), loops = qwenLoopOptions(m.choices.loops, s.loops);
+  const kv = kvs.find((f) => f.id === d.kv) || kvs[0];
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
   return [
@@ -543,7 +561,13 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
           : "This pack has no MTP drafter: the setup builds it from the model file."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`]},
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      ...(adapters.length > 1 ? [html`<${Row} label="LoRA adapter" flag="--lora" changed=${ch("adapter")}
+        hint="An adapter from the LoRA folder, merged into the model's projections when it loads. Off runs the model as it is.">
+        <${Seg} label="LoRA adapter" value=${d.adapter} options=${adapters} onChange=${(v) => setDraft({adapter: v})}/><//>`] : []),
+      ...(loops.length > 1 ? [html`<${Row} label="Loops" flag="--loop-passes" changed=${ch("loops")}
+        hint="How often the core layers run, with the Looped Qwen adapter: 1 runs the model as it is; each extra loop answers more slowly.">
+        <${Seg} label="Loops" value=${d.loops} options=${loops} onChange=${(v) => setDraft({loops: v})}/><//>`] : [])]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--vram-reserve-mib" changed=${ch("reserve_mib")}
         hint="For the driver, the desktop and other programs. Empty: 700 MiB."
@@ -562,7 +586,7 @@ function qwenFields(m, d, s, ch, gpus) {
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
-        <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
+        <${Seg} label="KV cache" value=${kv.id} options=${kvs.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }
@@ -1019,7 +1043,7 @@ function Overview({m}) {
   const about = [backendOf(m), size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const facts = [["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "8080"], ["API model name", m.model, true],
-                 ["Last used", m.running ? "running now" : m.used ? relTime(m.used * 1000) : "not yet"]];
+                 ["Last used", m.running ? "running now" : m.used ? relTime(m.used * 1000) : "not yet"], ...qwenFacts(m)];
   return html`<div class="mdl-sheet__sec">
     ${m.missing ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./maya.sh --setup</code>).</div>` : null}
     <dl class="mdl-facts">${[["Setup", about], ...facts].map(([k, v, mono]) => html`<dt>${k}</dt><dd class=${mono ? "mdl-mono-dd" : ""}>${v}</dd>`)}</dl>

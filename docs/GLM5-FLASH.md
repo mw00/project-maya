@@ -84,11 +84,11 @@ KDA differs in two ways that matter:
    `linear_attn_config`'s two decay-gate forms, selected by `gate_lower_bound`; GLM sets -5.0, so KDA's
    lower-bounded fine-grained gate form is the one to implement. The recurrent state shape itself
    (64 heads × 128 × 128 ≈ 1 M floats/layer, close to the implemented 128 × 128 × 48 ≈ 786 K) and the
-   short conv (kernel 4 = `d_conv` 4) are the same shape family the `gdn.cu` / `native_gdn.cu` /
-   `fused_gdn.cu` kernels already handle.
+   short conv (kernel 4 = `d_conv` 4) are the same shape family maya-qwen's `gdn.cu` / `native_gdn.cu` /
+   `fused_gdn.cu` kernels (`src/qwen/kernels/cuda`) already handle.
 2. **Gate lower bound.** The -5.0 clamp on the gate logit is a one-line change *once* the gate is a
    vector, but it changes the numeric contract, so both the CUDA and the `ref/gdn.py` oracle must change
-   together and re-pass `gdn_parity`.
+   together.
 
 Work: extend the gate buffers and the decay application in the chunked (prefill) and recurrent (decode)
 GDN kernels to per-channel gates; add the lower-bound clamp; new BF16 `ssm_alpha`-class weights (shape

@@ -153,6 +153,7 @@ export function modelName(id, short) {
   if (ling) return `Ling-${ling[1]}-air`;
   const q4 = String(id || "").match(/^qwen4-(\d+)b-a(\d+)b$/i);   // (Qwen4-35B-A3B: as Qwen writes it)
   if (q4) return `Qwen4-${q4[1]}B-A${q4[2]}B`;
+  if (/^qwen4-35b-a3b-/i.test(String(id || ""))) return "Qwen4-35B-A3B";   // (maya-qwen4's ids: the name, then the quant)
   return String(id || "").split(/[-_\s]+/).filter(Boolean).map((w) => {
     const lw = w.toLowerCase(), m = lw.match(/^([a-z]+)(\d.*)$/);
     if (NAME_WORDS[lw]) return NAME_WORDS[lw];

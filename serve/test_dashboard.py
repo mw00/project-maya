@@ -1122,7 +1122,7 @@ console.log(JSON.stringify(out));""")
 
     # Qwen4-35B-A3B (maya-qwen4moe) by every name it has: the API's id, Qwen's and unsloth's names, Maya's names for
     # them (tools/maya_quants.py QWEN4_NAMES: the full names, shown names and config stems; the setup ids of the ones
-    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, the `maya` engine's Qwen path), which keep their "qwen"
+    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, on maya-qwen), which keep their "qwen"
     # family
     @staticmethod
     def qwen4_names():
@@ -1463,6 +1463,55 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["none"], [])
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
+
+    def test_qwen4_its_four_levels_and_its_name(self):
+        # Qwen4-35B-A3B on maya-qwen4 ("qwen4-35b-a3b-<quant>"): the page maya-qwen4moe's "qwen4-35b-a3b" gets - its
+        # family, levels, chat settings and name; Qwen-3.8's ids stay Qwen-3.8's
+        got = self.node("""
+const lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const page = (id) => {
+  st.setFamily(id);
+  st.S.health = {model: id};
+  return {family: st.familyOf(id), levels: st.LEVELS.map((l) => [l.id, l.name]), dflt: st.DEFAULTS.thinking,
+          titles: st.thinkTitles(), key: st.prefsKey(), fastest: tc.fastestThinking(st.THINKING),
+          nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+          name: lib.modelName(id), short: lib.modelName(id, true), logo: lib.modelLogo(id)};
+};
+const out = {ours: page("qwen4-35b-a3b-ud-q4_k_xl"), theirs: page("qwen4-35b-a3b"),
+             others: ["cyber-frost-3.8-ps", "qwen3.8-flash-next"].map((x) => st.familyOf(x))};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["ours"], got["theirs"])
+        self.assertEqual((got["ours"]["family"], got["ours"]["key"], got["others"]), ("qwen4", "sampling_qwen4",
+                                                                                     ["qwen", "qwen"]))
+        self.assertEqual((got["ours"]["name"], got["ours"]["short"]), ("Qwen4-35B-A3B", "Qwen4-35B-A3B"))
+
+    def test_qwen_engine_sheet_offers_the_server_s_adapters_and_loops_and_its_overview_names_them(self):
+        # Qwen-3.8: an Adapter row (Off and the server's adapters) and a Loops row (the server's counts), each where it
+        # offers a choice, the config's own value kept as one; its Overview names both; Qwen4's names neither
+        got = self.node("""
+const md = await import(web + "/models.js");
+const ids = (os) => os.map((o) => o.id), q = (family, adapter, loops) => ({family, settings: {adapter, loops}});
+console.log(JSON.stringify({
+  ad: md.qwenAdapterOptions(["qwen-pi"], "").map((o) => o.id + ":" + o.label),
+  own: ids(md.qwenAdapterOptions(["qwen-pi"], "mine")), none: ids(md.qwenAdapterOptions([], "")),
+  loops: md.qwenLoopOptions([1, 2, 3], 1).map((o) => o.id + ":" + o.label), own4: ids(md.qwenLoopOptions([1], 4)),
+  one: ids(md.qwenLoopOptions([1], 1)), facts: md.qwenFacts(q("qwen", "qwen-pi", 2)),
+  off: md.qwenFacts(q("qwen", "", 1)), q4: md.qwenFacts(q("qwen4", "", 1))}));""")
+        self.assertEqual((got["ad"], got["own"], got["none"]),
+                         ([":Off", "qwen-pi:qwen-pi"], ["", "qwen-pi", "mine"], [""]))
+        self.assertEqual((got["loops"], got["own4"], got["one"]), (["1:1", "2:2", "3:3"], [1, 4], [1]))
+        self.assertEqual(got["facts"], [["LoRA adapter", "qwen-pi"], ["Loops", "2"]])
+        self.assertEqual(got["off"], [["LoRA adapter", "off"], ["Loops", "1"]])
+        self.assertEqual(got["q4"], [])
+        js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        body = js[js.index("function qwenFields"):js.index("\n}\n", js.index("function qwenFields"))]
+        for part in ('flag="--lora"', 'flag="--loop-passes"', "setDraft({adapter: v})", "setDraft({loops: v})",
+                     "adapters.length > 1", "loops.length > 1"):
+            self.assertIn(part, body)
+        overview = js[js.index("function Overview"):js.index("\n}\n", js.index("function Overview"))]
+        self.assertIn("...qwenFacts(m)", overview)
+        from serve import models as M
+        self.assertTrue({"adapter", "loops"} <= set(M.QWEN_KEYS))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@ device queries from #44 (fixed in v1.0.22 by #52).  No ROCm or GPU is needed: it
     python tools/check_hip_compat.py [repo]      # exit 1 and the file:line of each unmapped name
 
 Names inside CUDA-only code (#ifndef MAYA_USE_HIP, #if !defined(MAYA_USE_HIP), the #else of a MAYA_USE_HIP
-block), comments and string literals are not counted.
+block), comments and string literals are not counted.  The Qwen engine (src/qwen, include/maya/qwen) is Strata's, with
+its own mapping (include/maya/qwen/hip_compat): Strata's AMD build (build_hip_linux.sh) covers it.
 """
 from __future__ import annotations
 
@@ -99,6 +100,8 @@ def unmapped(repo: Path) -> list:
             for f in sorted((repo / top).rglob(pat)):
                 # (include/maya/sycl_compat is the Intel build's own layer: the HIP build never compiles it)
                 if compat in f.parents or compat.parent / "sycl_compat" in f.parents:
+                    continue
+                if repo / "src" / "qwen" in f.parents or compat.parent / "qwen" in f.parents:   # (Strata's engine)
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
                 for no, line in hip_lines(text):
