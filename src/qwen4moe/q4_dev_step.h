@@ -239,6 +239,20 @@ class q4_step_builder {
     // checks it).
     q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec);
 
+    // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
+    // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
+    // where the RoPE rows of the pools the token completes are taken). Writes the header, the token, its position,
+    // its RoPE row at (pos, pos, pos, 0), the RoPE rows of the pools it completes at [t, y, x, t] of their first cell,
+    // and its logits row (n_out = 1, out = {0}); the areas the record does not use are zeroed. `tok`'s cell is
+    // appended to mtp_cells, which the next iteration's pool rows need; a throw before the append leaves it unchanged.
+    // With q4_step_options::tok_rows the token's row is decoded from the MTP block's embedding on the host into
+    // off_embd and q4_step_tok_rows is set (a table kept on the host, 3.3), as build does for the trunk.
+    // The MTP input (off_mtp_h) is not written: a draft step's h is the MTP block's own output hidden state, which
+    // stays on the device. flags is masked to q4_step_mtp | q4_step_repeatable, as build does. Throws q4::error for a
+    // builder made without MTP (or without room for one input), a token outside the vocabulary, a position that does
+    // not come after the memory's last cell, a slot out of range or a misaligned record.
+    q4_step build_draft(q4_cells & mtp_cells, int32_t tok, int32_t pos, int32_t slot, int32_t flags, uint8_t * rec);
+
     // Fetches into the cache the PLE rows of each candidate token as the next input of `cells` (the decode-path
     // prefetch of 4.10: the top candidates, before sampling). Nothing without PLE or without a cache.
     void prefetch_next(const q4_cells & cells, const int32_t * cand, int n_cand);

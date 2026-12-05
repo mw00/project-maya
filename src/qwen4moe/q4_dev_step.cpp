@@ -609,6 +609,115 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     return h;
 }
 
+// One iteration of the MTP draft loop (design 6.4, G11): the record of a draft token on the MTP block's memory
+q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t pos, int32_t slot, int32_t flags,
+                                     uint8_t * rec) {
+    const q4::hparams & hp    = m_.hp();
+    const int64_t       E     = (int64_t) hp.n_embd;
+    const int32_t       n_rot = rp_.n_rot;
+    const int64_t       Tcap  = lay_.dims.T_cap;
+
+    if (!lay_.dims.mtp) {
+        fail("a draft step on a builder made without MTP (the record has no MTP block)");
+    }
+    if (Tcap < 1) {
+        fail("a draft step on a record with no room for an input");
+    }
+    if (tok < 0 || (uint32_t) tok >= hp.n_vocab) {
+        fail("token " + std::to_string(tok) + " is out of the vocabulary");
+    }
+    const int64_t n0   = mtp_cells.size();
+    const int32_t last = mtp_cells.pos_max();
+    if (pos < 0 || pos <= last) {
+        fail("the draft position " + std::to_string(pos) + " does not come after the MTP memory's last position " +
+             std::to_string(last));
+    }
+    if (slot < 0 || (opt_.n_slots > 0 && slot >= opt_.n_slots)) {
+        fail("slot " + std::to_string(slot) + " is not a sequence slot");
+    }
+    if (rec == nullptr || (reinterpret_cast<uintptr_t>(rec) & 15) != 0) {
+        fail("the record must be 16-byte aligned");
+    }
+    const q4::gguf_tensor * te = nullptr;  // the MTP block's embedding, for host token rows
+    if (opt_.tok_rows) {
+        te = m_.w().mtp_tok_embd != nullptr ? m_.w().mtp_tok_embd : m_.w().tok_embd;
+        if (te == nullptr) {
+            fail("a draft step with host token rows, but the model has no token embedding");
+        }
+    }
+
+    // ---- the header: one input, its logits row only, and the pools this token completes
+    q4_step h;
+    h.T             = 1;
+    h.n0            = (int32_t) n0;
+    h.slot          = slot;
+    h.n_out         = 1;
+    h.flags         = flags & (q4_step_mtp | q4_step_repeatable);
+    if (opt_.tok_rows) {
+        h.flags |= q4_step_tok_rows;
+    }
+    h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + 1) / kpool_) : 0;
+    h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
+    h.off_tok       = lay_.off_tok;
+    h.off_pin       = lay_.off_pin;
+    h.off_rope      = lay_.off_rope;
+    h.off_rope_pool = lay_.off_rope_pool;
+    h.off_embd      = lay_.off_embd;
+    h.off_ple       = lay_.off_ple;
+    h.off_out       = lay_.off_out;
+    h.off_mtp_h     = lay_.off_mtp_h;
+    std::memset(rec, 0, q4_step_header_bytes);
+    std::memcpy(rec, &h, sizeof h);
+
+    // ---- the cell (after the checks that could fail on it), then the areas
+    q4_cell c;
+    c.tok = tok;
+    c.t   = pos;
+    c.y   = pos;
+    c.x   = pos;
+    mtp_cells.push(c);
+    {
+        auto * t = reinterpret_cast<int32_t *>(rec + lay_.off_tok);
+        t[0]     = tok;
+        put_area(rec, lay_.off_tok, t, 4, (size_t) Tcap * 4);
+        const int32_t pin[4] = { pos, pos, pos, 0 };
+        put_area(rec, lay_.off_pin, pin, 16, (size_t) Tcap * 16);
+    }
+    {
+        auto * rope = reinterpret_cast<float *>(rec + lay_.off_rope);
+        const int32_t p[4] = { pos, pos, pos, 0 };
+        q4_rope_row(rp_, p, rope);  // the input's rotary position (a token: pin as it stands)
+        put_area(rec, lay_.off_rope, rope, (size_t) n_rot * 4, (size_t) (Tcap * n_rot) * 4);
+        auto *        pool  = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
+        const int32_t n_new = h.n_pools - h.pool0;
+        for (int32_t k = 0; k < n_new; ++k) {
+            const q4_cell & c0    = mtp_cells[(int64_t) (h.pool0 + k) * kpool_];
+            const int32_t   pk[4] = { c0.t, c0.y, c0.x, c0.t };  // [t, y, x, t] of the pool's first cell
+            q4_rope_row(rp_, pk, pool + (int64_t) k * n_rot);
+        }
+        put_area(rec, lay_.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
+                 (size_t) lay_.pools_cap * (size_t) n_rot * 4);
+    }
+    {
+        const int32_t out = 0;
+        put_area(rec, lay_.off_out, &out, 4, (size_t) Tcap * 4);
+        auto * dst = reinterpret_cast<float *>(rec + lay_.off_embd);
+        size_t n   = 0;
+        if (te != nullptr) {  // the MTP block's embedding rows decoded on the host (3.3), as build's token rows
+            q4::dequantize_row(te->type, te->data + (uint64_t) tok * q4::row_bytes(te->type, E), dst, E);
+            n = (size_t) E * 4;
+        }
+        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
+        if (lay_.dims.ple) {
+            put_area(rec, lay_.off_ple, nullptr, 0, (size_t) (Tcap * E) * 4);
+        }
+        if (lay_.dims.mtp) {
+            put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);
+        }
+    }
+    return h;
+}
+
 void q4_step_builder::prefetch_next(const q4_cells & cells, const int32_t * cand, int n_cand) {
     if (ple_ == nullptr || pp_.n_heads == 0 || n_cand <= 0) {
         return;
