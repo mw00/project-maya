@@ -8190,6 +8190,27 @@ def bench_prompt_text(ref: str | None = None) -> str:
     return "\n\n".join(git("show", f"{ref}:{n}") for n in MB.prompt_text_files(names))
 
 
+def wait_quiet(backend: str, gpus, wait_min: float, note: str, lock_ok: bool) -> list:
+    """The quiet-machine check of the speed standard, for this backend: tools/maya_bench.py's, except that the CPU
+    backend waits only for the CPU load, the hot flag and the run-wide lock - another program on a GPU does not slow a
+    CPU number, and a release check on a Windows PC whose card is drawing the desktop must be able to take one. The
+    lock stays in, so a CPU check and a GPU benchmark still cannot overlap; it is why a CPU run waits here. The notes
+    are said by maya_bench.wait_quiet itself for every other backend."""
+    if backend != "cpu":
+        return MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
+    t_end, told = time.time() + wait_min * 60, None
+    while True:
+        why = [x for x in MB.machine_quiet(backend, gpus, note, lock_ok)
+               if x.startswith("GPU lock") or not x.startswith("GPU ")]
+        if not why or time.time() >= t_end:
+            return why
+        kind = [re.sub(r"[\d.]+", "#", x) for x in why]
+        if kind != told:
+            say("  waiting for a quiet machine: " + "; ".join(why))
+            told = kind
+        time.sleep(15)
+
+
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
           smoke: bool = False) -> int:
@@ -8230,7 +8251,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     if lock_ok:
         for p, who in MB.held_locks(MB.lock_names(backend, gpus)):
             say(f"  using the GPU lock already held ({p}: {who or 'no note'}); it stays as it is")
-    why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
+    why = wait_quiet(backend, gpus, wait_min, note, lock_ok)
     if why:
         fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
              f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
@@ -8238,7 +8259,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     try:
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
     except RuntimeError as e:                    # (another run that found it quiet in the same second took one first)
-        fail(f"this machine is not quiet enough for a speed number: {e}", "run --bench again")
+        fail(f"the speed standard's lock is taken: {e}", "run --bench again")
     try:
         from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
         tok = load_qwen4_tokenizer(tp)           # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
@@ -8253,13 +8274,14 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = S.amd_gpus() if backend == "hip" else S.intel_gpus() if backend == "intel" else S.gpus()
+        found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
+            if backend == "intel" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
         if backend == "intel":                   # (the card the engine runs on: a discrete Arc, never the processor's own)
             found = [g for g in found if g.get("discrete")][:1] or S.intel_verdict(S.intel_gpus())[0][:1]
-        gpu_text, driver = MB.gpu_summary(backend, found)
+        gpu_text, driver = ("CPU", "") if backend == "cpu" else MB.gpu_summary(backend, found)
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
