@@ -13126,14 +13126,54 @@ def qwen4_mtp_step(d: Path, llama: Path) -> Path | None:
     return rt
 
 
+def qwen4_vision_model() -> dict | None:
+    """The vision tower as offer_download's form (tools/qwen4_strata/download.json's "vision": unsloth's mmproj of the
+    model's tower), or None when the manifest names none."""
+    man = read_json(QWEN4_STRATA_MANIFEST).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": f"{QWEN4}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
+            "format": "mmproj", "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, trunk: Path) -> dict | None:
+    """Step 7, Qwen-3.8's way (qwen_vision_step): the config's "vision" entry - maya-vision with the model's mmproj (in
+    <model folder>/vision) and the trunk view's vocabulary - or None (text only, said why).  The engine places each
+    picture's rows at its <|image_pad|> tokens with their M-RoPE positions (--vision: GENI requests)."""
+    step(7, "images (the vision encoder)")
+    if a.no_vision:
+        ok("skipped (--no-vision): the model reads text only")
+        return None
+    m = qwen4_vision_model()
+    if m is None:
+        warn(f"{QWEN4_STRATA_MANIFEST} names no vision tower: the model reads text only")
+        return None
+    vd = d / "vision"
+    files = [vd / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m):
+        warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
+        return None
+    for f in files:                                    # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    if not vision_encoder_ready(a, pc, meta, llama):
+        return None
+    ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD)")
+    return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(trunk), "gpu": True}
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Path, profile: Path, ctx: int,
                        models: Path, d: Path, quant: str, vram, ram, unified: bool = False,
-                       mtp: Path | None = None) -> Path:
+                       mtp: Path | None = None, vision: dict | None = None) -> Path:
     """maya-qwen4-35b-a3b-<quant>.json (-hip.json on AMD) and its start script, with Strata's engine arguments
-    (qwen4_family.gguf_engine_args, and mtp_engine_args with the MTP drafter `mtp`).  A setup again keeps the K/V
-    format, the VRAM kept free and Drafting none (--mtp-max-t) that the config before has, where the server listens and
-    its key; the model's own sampling and effort every setup."""
-    step(7, "the configuration and the start script")
+    (qwen4_family.gguf_engine_args, and mtp_engine_args with the MTP drafter `mtp`) and the vision encoder's entry.  A
+    setup again keeps the K/V format, the VRAM kept free and Drafting none (--mtp-max-t) that the config before has, the
+    encoder's own settings (vision_keep), where the server listens and its key; the model's own sampling and effort
+    every setup."""
+    step(8, "the configuration and the start script")
     hip = pc.get("backend") == "hip"
     cfg_path = ROOT / f"{Q.config_stem('qwen4', quant)}{'-hip' if hip else ''}.json"
     old = read_json(cfg_path)
@@ -13141,7 +13181,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Pa
     spec = ["--mtp", str(mtp)] + QWEN4_MTP_SPEC if mtp else ["--spec", "2"]
     args = ["--pack", str(pack), "--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple),
             "--expert-profile", str(profile)] + QWEN4_RUN_ARGS + \
-        ["--kv", QWEN4_KV] + spec + ["--max-context", str(ctx)] + qwen4_kv_resident(vram, ram, ctx, unified)
+        ["--kv", QWEN4_KV] + (["--vision"] if vision else []) + spec + ["--max-context", str(ctx)] + \
+        qwen4_kv_resident(vram, ram, ctx, unified)
     kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib") + (("--mtp-max-t",) if mtp else ()))
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "qwen4", a.vram_reserve_mib)
@@ -13151,7 +13192,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Pa
     cfg = {"exe": str(Q4EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}), "model_name": f"{QWEN4.lower()}-{quant}",
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
-           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": a.port or 8080}
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": a.port or 8080,
+           **({"vision": vision_keep(old.get("vision") or old.get("vision_off"), vision)} if vision else {})}
     kept += keep_server_settings(cfg, old, a)
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
@@ -13172,9 +13214,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Pa
 
 
 def set_up_qwen4(a, prev: dict) -> Path | None:
-    """Qwen4-35B-A3B's steps 1-7: the PC (NVIDIA from Pascal, AMD RDNA 2 to 4 and Strix Halo), the quant and the
+    """Qwen4-35B-A3B's steps 1-8: the PC (NVIDIA from Pascal, AMD RDNA 2 to 4 and Strix Halo), the quant and the
     context with Strata's memory plan, the engine (build-qwen4/maya-qwen4), the two shards (pinned, sha256-checked), the
-    trunk view, the pack and the MTP drafter, the config."""
+    trunk view, the pack and the MTP drafter, the vision encoder, the config."""
     inst = prev.get("installer") or {}
     quant = choose_qwen4_quant(a, prev)
     if inst.get("qwen4_quant") != quant:               # (the other quant's setup before: its own config's answers)
@@ -13218,8 +13260,9 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         return None
     trunk, pack, profile = qwen4_prepare_step(a, d, files, llama, quant)   # 6
     mtp = qwen4_mtp_step(d, llama)
+    vision = qwen4_vision_step(a, pc, meta, llama, d, trunk)   # 7
     return write_config_qwen4(a, pc, meta, pack, trunk, files[1], profile, ctx, models, d, quant, vram, ram,
-                              unified, mtp)            # 7
+                              unified, mtp, vision)    # 8
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini

@@ -15,5 +15,8 @@
  "ple": {"folder": "UD-Q4_K_XL",
          "file": ["Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"]},
  "mtp": {"_": "The MTP drafter, made at the setup as Strata v0.2.26 makes it (qwen4_family MTP_REPO, HF_REVISION: the BF16 route): only the 31 `mtp.*` tensors of the BF16 checkpoint (1.72 GB), read by range requests (tools/mtp_fetch.py --repo), their experts packed as Q8_0 (tools/mtp_pack.py), the runtime files (tools/mtp_rt.py).",
-         "repo": "Qwen/Qwen4-35B-A3B", "revision": "849378c8db0d4537b7c6731738147378729d8920"}
+         "repo": "Qwen/Qwen4-35B-A3B", "revision": "849378c8db0d4537b7c6731738147378729d8920"},
+ "vision": {"_": "Pictures: the model's vision tower (27 blocks, Qwen3-VL's merger: Qwen3.8-Flash-Next's, 2048 wide) as llama.cpp's mmproj in BF16, at the repo root at the shards' revision; the file Strata v0.2.26 fetches (qwen4_family GGUF_FILES mmproj).",
+            "repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+            "files": {"mmproj-BF16.gguf": [902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"]}}
 }

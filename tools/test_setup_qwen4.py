@@ -1,6 +1,6 @@
 """tools/test_setup_qwen4.py - Qwen4-35B-A3B's setup on maya-qwen4, as Strata v0.2.26 sets the model up: its names and
-ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, the MTP drafter, and the
-config.
+ids, the pinned files, the cards it runs on, the memory plan, the trunk view and the pack, the MTP drafter, the
+pictures, and the config.
 
     python -m unittest tools.test_setup_qwen4
 """
@@ -31,6 +31,7 @@ SHARD1 = {"ud-q4_k_xl": ("UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.
 SHARD2 = ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240,
           "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")
 MTP_REPO = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/"
+MMPROJ = ("mmproj-BF16.gguf", 902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e")
 
 
 class Failed(Exception):
@@ -48,7 +49,8 @@ def fail(msg, hint=None):
 def A(**kw):
     base = dict(model=None, mm3_quant=None, qwen_quant=None, qwen4_strata_quant=None, hy4_quant=None, model_dir=None,
                 models_dir=None, gguf_dir=None, draft=None, yes=True, port=None, env=[], host=None, api_key=None,
-                repack=False, vram_reserve_mib=None, gpus=None, gpu=None, backend="cuda", context=None)
+                repack=False, vram_reserve_mib=None, gpus=None, gpu=None, backend="cuda", context=None,
+                no_vision=False, download_model=False, rebuild=False)
     return type("A", (), {**base, **kw})()
 
 
@@ -404,6 +406,65 @@ class Drafter(Quiet):
         self.assertTrue((self.m / "mtp-bf16" / "tensors").is_dir())
 
 
+class Pictures(Quiet):
+    """maya-vision with unsloth's mmproj (Strata v0.2.26's picture reader file: the tower of Qwen-3.8's, 2048 wide),
+    in <model folder>/vision, Qwen-3.8's way."""
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.d / "Qwen4-35B-A3B"
+        self.trunk = self.m / "trunk40.gguf"
+        self.mmproj = self.m / "vision" / MMPROJ[0]
+        self.offered, self.ready, self.sha_ok = [], True, True
+
+    def offer(self, a, what, vd, files, m):
+        self.offered.append((what, vd, files, m))
+        if self.ready is None:
+            return False
+        vd.mkdir(parents=True, exist_ok=True)
+        with open(files[0], "wb") as f:
+            f.truncate(MMPROJ[1])
+        return True
+
+    def make(self, a=None):
+        with patch.object(maya, "offer_download", self.offer), \
+                patch.object(maya, "sha256_checked", lambda f, want: self.sha_ok and want == MMPROJ[2]), \
+                patch.object(maya, "vision_encoder_ready", lambda a, pc, meta, llama: bool(self.ready)):
+            return maya.qwen4_vision_step(a or A(), {}, {}, self.d / "llama", self.m, self.trunk)
+
+    def test_pinned(self):
+        m = maya.qwen4_vision_model()
+        self.assertEqual((m["repo"], m["revision"], m["files"], m["sha256"]),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", REV, {MMPROJ[0]: MMPROJ[1]}, {MMPROJ[0]: MMPROJ[2]}))
+        self.assertEqual(maya.file_url(m, MMPROJ[0]),
+                         f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{REV}/{MMPROJ[0]}")
+
+    def test_entry(self):
+        """Fetched once, then the encoder with the trunk view's vocabulary; the server places it (serve/server.py)."""
+        self.assertEqual(self.make(), {"exe": str(maya.VEXE), "mmproj": str(self.mmproj), "model": str(self.trunk),
+                                       "gpu": True})
+        self.assertEqual([o[:3] for o in self.offered], [("the vision tower", self.mmproj.parent, [self.mmproj])])
+        self.offered.clear()
+        self.assertEqual(self.make()["mmproj"], str(self.mmproj))
+        self.assertEqual(self.offered, [])
+
+    def test_text_only(self):
+        """--no-vision, a declined download, or an encoder that did not compile: no entry, said why."""
+        self.assertIsNone(self.make(A(no_vision=True)))
+        self.assertEqual(self.offered, [])
+        self.ready = None
+        self.assertIsNone(self.make())
+        self.assertTrue(any("not downloaded" in s for s in self.said), self.said)
+        self.ready = False
+        self.assertIsNone(self.make())
+
+    def test_a_damaged_file_goes(self):
+        self.sha_ok = False
+        with patch.object(maya, "fail", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.make()
+        self.assertFalse(self.mmproj.exists())
+
+
 class Config(Quiet):
     def setUp(self):
         super().setUp()
@@ -413,11 +474,12 @@ class Config(Quiet):
         self.trunk, self.shard2, self.profile = (self.m / "trunk40.gguf", self.m / SHARD2[0],
                                                  self.m / "expert-profile-40x256.bin")
 
-    def write(self, a=None, pc=None, ctx=131072, vram=48.0, ram=125.0, unified=False, quant="ud-q4_k_xl", mtp=None):
+    def write(self, a=None, pc=None, ctx=131072, vram=48.0, ram=125.0, unified=False, quant="ud-q4_k_xl", mtp=None,
+              vision=None):
         with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
             p = maya.write_config_qwen4(a or A(), pc or {"gpus": [{"index": 1}]}, {"lib_dirs": ["/l"]}, self.pack,
                                         self.trunk, self.shard2, self.profile, ctx, self.d, self.m, quant, vram, ram,
-                                        unified, mtp)
+                                        unified, mtp, vision)
         return p, json.loads(p.read_text())
 
     def test_strata_args(self):
@@ -472,6 +534,24 @@ class Config(Quiet):
         _, c = self.write()
         self.assertNotIn("--mtp-max-t", c["args"])
 
+    def test_with_pictures(self):
+        """gguf_engine_args with vision: the bare --vision after the K/V format; the encoder's entry beside."""
+        vis = {"exe": "/v", "mmproj": "/m", "model": str(self.trunk), "gpu": True}
+        _, c = self.write(mtp=self.m / "mtp-rt", vision=vis)
+        i = c["args"].index("--vision")
+        self.assertEqual((c["args"][i - 2:i], c["args"][i + 1], c["vision"]), (["--kv", "int8"], "--mtp", vis))
+        _, c = self.write()
+        self.assertEqual(("--vision" in c["args"], "vision" in c), (False, False))
+
+    def test_again_keeps_the_encoders_settings(self):
+        """Pictures switched off on the page (vision_off) come back on; the encoder's threads, cap and card stay."""
+        (self.d / "maya-qwen4-35b-a3b-ud-q4_k_xl.json").write_text(json.dumps({"exe": "x", "args": [], "vision_off": {
+            "exe": "/old", "mmproj": "/old.gguf", "gpu": 0, "threads": 8, "max_tokens": 1024}}))
+        _, c = self.write(vision={"exe": "/v", "mmproj": "/m", "model": "/t", "gpu": True})
+        self.assertEqual(c["vision"], {"exe": "/v", "mmproj": "/m", "model": "/t", "gpu": 0, "threads": 8,
+                                       "max_tokens": 1024})
+        self.assertNotIn("vision_off", c)
+
 
 class Flow(Quiet):
     def steps(self, files, before=()):
@@ -488,6 +568,8 @@ class Flow(Quiet):
                    patch.object(maya, "qwen4_model_step", lambda a, d, q, models=None: files),
                    patch.object(maya, "qwen4_prepare_step", lambda a, d, f, llama, q: (d / "t", d / "p", d / "e")),
                    patch.object(maya, "qwen4_mtp_step", lambda d, llama: calls.append(("mtp", d)) or d / "mtp-rt"),
+                   patch.object(maya, "qwen4_vision_step", lambda a, pc, meta, llama, d, trunk:
+                                calls.append(("vision", d, trunk)) or {"exe": "v"}),
                    patch.object(maya, "write_config_qwen4", lambda *x: calls.append(("config",) + x[7:]) or
                                 self.d / "cfg.json")]
         for p in patches:
@@ -500,8 +582,10 @@ class Flow(Quiet):
         self.assertEqual(maya.set_up_qwen4(A(models_dir=str(self.d), qwen4_strata_quant="ud-q4_k_xl"), {}),
                          self.d / "cfg.json")
         m = self.d / "Qwen4-35B-A3B"
-        self.assertEqual(calls[:4], [("pc", "qwen4"), ("ctx", None, 131072), ("build", "q4_lite"), ("mtp", m)])
-        self.assertEqual(calls[4], ("config", 131072, self.d, m, "ud-q4_k_xl", 44.4, 125.0, False, m / "mtp-rt"))
+        self.assertEqual(calls[:5], [("pc", "qwen4"), ("ctx", None, 131072), ("build", "q4_lite"), ("mtp", m),
+                                     ("vision", m, m / "t")])
+        self.assertEqual(calls[5], ("config", 131072, self.d, m, "ud-q4_k_xl", 44.4, 125.0, False, m / "mtp-rt",
+                                    {"exe": "v"}))
         self.assertTrue(any("video memory" in s and "26.9" in s for s in self.said), self.said)   # (with the drafter)
 
     def test_its_config_before(self):
@@ -527,7 +611,7 @@ class Flow(Quiet):
 
 class Page(Quiet):
     """The Models page on the setup's config: Qwen's engine settings, the contexts up to the 1M of its GGUF header, the
-    MTP drafter when the setup made it, text only."""
+    MTP drafter when the setup made it, pictures when it set up the encoder."""
     write = Config.write
 
     def setUp(self):
@@ -588,6 +672,18 @@ class Page(Quiet):
         self.assertEqual(M.settings_of(off)["draft"], "none")
         on = M.apply(off, {"draft": "mtp"})
         self.assertEqual((M.flag(on["args"], "--mtp"), "--mtp-max-t" in on["args"]), (str(rt), False))
+
+    def test_pictures(self):
+        """Images on and off: the encoder's entry kept as vision_off, the engine's --vision with it."""
+        from serve import models as M
+        vis = {"exe": "/v", "mmproj": "/m", "model": str(self.trunk), "gpu": True}
+        p, cfg = self.write(vision=vis)
+        self.assertEqual((M.choices(cfg)["images"], M.settings_of(cfg)["images"]), (True, True))
+        off = M.apply(cfg, {"images": False})
+        self.assertEqual((off.get("vision"), off["vision_off"], "--vision" in off["args"]), (None, vis, False))
+        self.assertEqual((M.choices(off)["images"], M.settings_of(off)["images"]), (True, False))
+        on = M.apply(off, {"images": True})
+        self.assertEqual((on["vision"], "vision_off" in on, on["args"].count("--vision")), (vis, False, 1))
 
 
 if __name__ == "__main__":

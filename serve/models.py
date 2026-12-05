@@ -641,8 +641,9 @@ def _choices(cfg: dict) -> dict:
         return {"draft": ["none"] if off else
                 ["auto"] + (["dspark"] if flag(cfg.get("args") or [], "--draft") else []) + ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
-    if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: its MTP drafter, text only)
-        return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"], "images": False}
+    if family(cfg) == "qwen4":                         # (Qwen4-35B-A3B on maya-qwen4: its MTP drafter, maya-vision)
+        return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
+                "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
