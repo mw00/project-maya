@@ -67,7 +67,7 @@ std::string g_part;
 
 void set_env(const char * name, const char * value) {
 #if defined(_WIN32)
-    _putenv_s(name, value != nullptr ? value : "");  // ("" removes it; a null value is an invalid-parameter abort)
+    _putenv_s(name, value);
 #else
     if (value == nullptr) {
         unsetenv(name);
@@ -374,10 +374,15 @@ void part_fair() {
         return;
     }
     q4::thread_pool    pool(q4::physical_core_count(), q4::numa::mode::off);
-    const int64_t      n = (int64_t) pool.size() * 4;  // parallel_for cuts threads x 4 chunks: one index per chunk
-    // one sleeping chunk per thread, so every thread is asleep at the same moment: a shared queue takes ~200 ms, a
-    // per-thread share of the work (a serial run) `sleeping` x 200 ms
+    // four indices per thread keeps the pool's chunk at one index (ceil(n / 4T)), so one chunk per thread sleeps and
+    // every thread is asleep at the same moment: a shared queue takes ~200 ms, a per-thread share (a serial run) one
+    // sleep per chunk
+    const int64_t      n = (int64_t) pool.size() * 4;
     const int64_t      sleeping = std::min<int64_t>(n, pool.size());
+    // the pool's chunk: ceil(n / (4 threads)), and `parallel_for` takes the larger of that and the floor given (1 here)
+    const int64_t      chunk = std::max<int64_t>(1, (n + (int64_t) pool.size() * 4 - 1) / ((int64_t) pool.size() * 4));
+    // the chunks whose start index is below `sleeping` sleep; that is the chunk size's business, not the thread count's
+    const int64_t      expect = (std::min(sleeping, n) + chunk - 1) / chunk;
     std::atomic<int>   done{0};
     std::atomic<int>   slow_run{0};
     const auto         t0 = std::chrono::steady_clock::now();
@@ -393,14 +398,14 @@ void part_fair() {
         1);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     CHECKF(done.load() == (int) n, "chunks covered %d of %lld indices", done.load(), (long long) n);
-    CHECKF(slow_run.load() == (int) sleeping, "the sleeping chunks ran %d times, not %lld", slow_run.load(),
-           (long long) sleeping);
-    const double serial = 200.0 * (double) sleeping;
+    CHECKF(slow_run.load() == (int) expect, "the sleeping chunks (of %lld indices, %lld per chunk) ran %d times, not %lld",
+           (long long) n, (long long) chunk, slow_run.load(), (long long) expect);
+    const double serial = 200.0 * (double) expect;
     CHECKF(ms < 0.5 * serial + 200.0,
            "%lld chunks of 200 ms took %.0f ms (a serial run is %.0f ms): the queue is not shared",
-           (long long) sleeping, ms, serial);
-    std::printf("fair: %lld of %lld chunks slept 200 ms, the job took %.0f ms (serial %.0f ms)\n", (long long) sleeping,
-                (long long) n, ms, serial);
+           (long long) expect, ms, serial);
+    std::printf("fair: %lld of %lld chunks slept 200 ms (%lld indices per chunk), the job took %.0f ms (serial %.0f ms)\n",
+                (long long) expect, (long long) (n / chunk), (long long) chunk, ms, serial);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

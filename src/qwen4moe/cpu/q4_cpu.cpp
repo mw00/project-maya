@@ -971,7 +971,7 @@ void run_tile(const lane & ln, const wmat_view & w, int64_t r0, int64_t r1, cons
     }
 }
 
-constexpr int64_t k_rows_per_item = 16;  // weight rows per work item
+constexpr int64_t k_rows_per_item = 32;  // weight rows per work item
 
 // rows [0, n_out) of w for the nt activation rows a, split over the pool in items of k_rows_per_item rows
 void run_matrix(const lane & ln, thread_pool * pool, const wmat_view & w, const act_row * a, int64_t nt, float * y,
