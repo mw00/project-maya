@@ -6,6 +6,7 @@
 #include "q4_dev_weights.h"
 
 #include "q4_dev.h"
+#include "q4_fitq.h"
 #include "q4_quant.h"
 
 #include <algorithm>
@@ -38,6 +39,9 @@ std::string gb(uint64_t n) {
 }
 
 bool device_type(uint32_t type) {
+    if (q4::is_fitq_type(type)) {
+        return true;  // gpu/q4k_fitq.h
+    }
     switch (type) {
 #define Q4_CASE(T) case q4::T_##T:
         Q4_WTYPES(Q4_CASE)
@@ -56,6 +60,9 @@ struct builder {
 
     // the reference's check (view2d, load_vec): the host can decode the type
     static void check_host(const gguf_tensor * t) {
+        if (q4::is_fitq_type(t->type) || q4::is_fitq_table_type(t->type)) {
+            return;  // q4_fitq.h decodes them on the host
+        }
         if (!q4::quant_can_dequantize(t->type)) {
             throw error("tensor " + t->name + ": type " + q4::type_name(t->type) +
                         " cannot be decoded by the CPU reference");
@@ -90,6 +97,30 @@ struct builder {
         if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX || t->ne[3] != 1 || (!experts && t->ne[2] != 1)) {
             throw error("tensor " + t->name + ": shape " + t->shape_str() + " is not a matrix the kernels take");
         }
+        if (q4::is_fitq_type(t->type)) {  // a FITQ matrix: its records in place, its descriptor (gpu/q4k_fitq.h)
+            if (t->fq == nullptr || t->fq->mats.empty() || (!experts && t->fq->mats.size() != 1)) {
+                throw error("tensor " + t->name + ": a FITQ matrix without its records");
+            }
+            w.type      = t->type;
+            w.n_in      = (int32_t) t->ne[0];
+            w.n_out     = (int32_t) t->ne[1];
+            w.row_bytes = 0;
+            w.data      = t->data;
+            q4w_tensor & e = add(t, q4w_kind::raw, layer);
+            e.bytes        = t->nbytes;
+            e.fq           = t->fq;
+            if (e.fq_host == nullptr) {
+                e.fq_host = fitq_desc(*t->fq);
+            }
+            w.fq = e.fq_host;
+            if (experts) {
+                e.experts = true;
+                for (const q4::fitq_mat & r : t->fq->mats) {
+                    e.expert_bytes = std::max<uint64_t>(e.expert_bytes, r.span_bytes);
+                }
+            }
+            return w;
+        }
         w.type      = t->type;
         w.n_in      = (int32_t) t->ne[0];
         w.n_out     = (int32_t) t->ne[1];
@@ -103,6 +134,54 @@ struct builder {
             e.expert_bytes  = w.expert_stride;
         }
         return w;
+    }
+
+    // the kernels' descriptor of a FITQ tensor over host memory: its slices, sign vectors (one shared, or one a
+    // slice), row map and input permutation
+    const q4_fitq_desc * fitq_desc(const q4::fitq_side & fs) {
+        std::vector<q4_fitq_slice> sl;
+        for (const q4::fitq_mat & r : fs.mats) {
+            q4_fitq_slice s;
+            s.code          = r.code;
+            s.unit          = r.unit;
+            s.N             = (int32_t) r.N;
+            s.K             = (int32_t) r.K;
+            s.rot_in        = r.rot_in;
+            s.rot_out       = r.rot_out;
+            s.off_s_row     = (uint32_t) (reinterpret_cast<const uint8_t *>(r.s_row) - r.span);
+            s.off_out_signs = r.out_signs ? (uint32_t) (reinterpret_cast<const uint8_t *>(r.out_signs) - r.span) : 0;
+            s.off_payload   = (uint32_t) ((r.code >= 0 ? reinterpret_cast<const uint8_t *>(r.streams) : r.u8) - r.span);
+            s.span_bytes    = r.span_bytes;
+            sl.push_back(s);
+        }
+        p.fq_slices.push_back(std::move(sl));
+        q4_fitq_desc d;
+        d.slices   = p.fq_slices.back().data();
+        d.n_slices = (int32_t) p.fq_slices.back().size();
+        if (fs.mats[0].in_signs != nullptr) {
+            bool shared = true;
+            for (const q4::fitq_mat & r : fs.mats) {
+                shared = shared && r.in_signs == fs.mats[0].in_signs;
+            }
+            const size_t          words = (size_t) ((fs.mats[0].K + 31) / 32);
+            std::vector<uint32_t> v;
+            for (size_t s = 0; s < (shared ? 1 : fs.mats.size()); ++s) {
+                v.insert(v.end(), fs.mats[s].in_signs, fs.mats[s].in_signs + words);
+            }
+            p.fq_signs.push_back(std::move(v));
+            d.in_signs = p.fq_signs.back().data();
+            d.n_signs  = shared ? 1 : (int32_t) fs.mats.size();
+        }
+        if (!fs.rows_map.empty()) {
+            p.fq_ints.push_back(fs.rows_map);
+            d.rows_map = p.fq_ints.back().data();
+        }
+        if (!fs.in_perm.empty()) {
+            p.fq_ints.push_back(fs.in_perm);
+            d.in_perm = p.fq_ints.back().data();
+        }
+        p.fq_descs.push_back(d);
+        return &p.fq_descs.back();
     }
 
     // a matrix that stays on the host (the PLE table): its view, not uploaded
@@ -281,6 +360,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
         if (L.mtp) {
             L.eh_proj   = b.mat(t.nextn_eh_proj, l);
+            L.eh_proj_e = b.mat(t.nextn_eh_proj_embd, l);
+            L.eh_proj_h = b.mat(t.nextn_eh_proj_hidden, l);
             L.enorm     = b.vec(t.nextn_enorm, l);
             L.hnorm     = b.vec(t.nextn_hnorm, l);
             L.head_norm = b.vec(t.nextn_hc_head_norm, l);
@@ -520,7 +601,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
             e.bytes = resident * e.expert_bytes;
-            e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
+            e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc || e.fq != nullptr;
             if (e.slots) {
                 // per-expert slots and a table of their pointers
                 p.dev_bytes[(size_t) e.dev] += resident * round_up(e.expert_bytes, k_align) +
@@ -716,8 +797,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.expert_ptrs.assign(n_expert, nullptr);
             for (size_t x = 0; x < n_expert; ++x) {
                 if (L.expert_tier[x] == q4w_tier::vram) {
-                    e.expert_ptrs[x] = take(d, e.expert_bytes);
-                    st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+                    e.expert_ptrs[x] = take(d, e.expert_size(x));
+                    st.put(e.expert_ptrs[x], e.expert_src(x), e.expert_size(x));
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);
@@ -726,6 +807,31 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             e.dtable = take(d, 8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
+        }
+        // FITQ descriptors on this device: their sign vectors, row maps and input permutations resident here
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || e.dev != d || e.fq_host == nullptr) {
+                continue;
+            }
+            q4_fitq_desc v = *e.fq_host;
+            auto up = [&](const void * src, uint64_t n) {
+                uint8_t * q = take(d, n);
+                st.put(q, src, n);
+                return q;
+            };
+            if (v.in_signs != nullptr) {
+                const uint64_t words = (uint64_t) ((v.slices[0].K + 31) / 32);
+                v.in_signs = reinterpret_cast<const uint32_t *>(up(v.in_signs, 4 * words * (uint64_t) v.n_signs));
+            }
+            if (v.rows_map != nullptr) {
+                v.rows_map = reinterpret_cast<const int32_t *>(up(v.rows_map, 4 * (uint64_t) e.fq->rows_map.size()));
+            }
+            if (v.in_perm != nullptr) {
+                v.in_perm = reinterpret_cast<const int32_t *>(up(v.in_perm, 4 * (uint64_t) e.fq->in_perm.size()));
+            }
+            p.fq_descs.push_back(v);
+            e.fq_dev.resize((size_t) p.n_dev, nullptr);
+            e.fq_dev[(size_t) d] = &p.fq_descs.back();
         }
         st.finish();
     }
@@ -750,6 +856,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
         }
+        if (e->fq_host != nullptr) {
+            v.fq = e->dev >= 0 && (size_t) e->dev < e->fq_dev.size() ? e->fq_dev[(size_t) e->dev] : nullptr;
+        }
         return v;
     };
     auto vec = [&](const q4w_vec & h) {
@@ -770,7 +879,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
               &q4w_layer::ssm_out, &q4w_layer::ple_key, &q4w_layer::ple_value, &q4w_layer::gate_inp,
               &q4w_layer::gate_up_exps, &q4w_layer::gate_exps, &q4w_layer::up_exps, &q4w_layer::down_exps,
               &q4w_layer::shexp_gate_inp, &q4w_layer::gate_sh, &q4w_layer::up_sh, &q4w_layer::down_sh,
-              &q4w_layer::eh_proj, &q4w_layer::head_down, &q4w_layer::head_up}) {
+              &q4w_layer::eh_proj, &q4w_layer::eh_proj_e, &q4w_layer::eh_proj_h, &q4w_layer::head_down,
+              &q4w_layer::head_up}) {
             L.*f = mat(h.*f);
         }
         for (q4w_vec q4w_layer::*f :
@@ -790,6 +900,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     p.uploaded      = true;
 }
 
+const uint8_t * q4w_tensor::expert_src(size_t x) const {
+    return fq != nullptr ? fq->mats.at(x).span : t->data + (uint64_t) x * expert_bytes;
+}
+
+uint64_t q4w_tensor::expert_size(size_t x) const { return fq != nullptr ? fq->mats.at(x).span_bytes : expert_bytes; }
+
 void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     for (auto it = p.allocs.rbegin(); it != p.allocs.rend(); ++it) {
         ops.release(it->first, it->second, q4_mem::device);
@@ -799,6 +915,7 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.dptr   = nullptr;
         e.dtable = nullptr;
         e.expert_ptrs.clear();
+        e.fq_dev.clear();
     }
     p.dev      = q4w_views{};
     p.uploaded = false;

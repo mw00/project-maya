@@ -85,6 +85,7 @@ q4_wdesc expert_view(const q4_fwd & f, const q4_wdesc & w, int64_t e) {
     } else {
         v.data = w.data + (uint64_t) e * w.expert_stride;
     }
+    v.fq_slice      = (int32_t) e;  // a FITQ tensor's slice (its record's parameters: gpu/q4k_fitq.h)
     v.expert_stride = 0;
     return v;
 }
@@ -673,7 +674,15 @@ struct runner {
         c.b      = B(B_XN);
         c.y      = B(B_CAT);
         f.fb->fb(f.L, c);
-        mm(L.eh_proj, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);  // eh_proj per stream: the block's residual
+        if (L.eh_proj.data != nullptr || L.eh_proj.experts != nullptr) {
+            mm(L.eh_proj, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);  // eh_proj per stream: the block's residual
+        } else {
+            // eh_proj in two halves whose outputs add (a FITQ model's: q4_model.h), over the two halves of each row
+            // of [e; h]; B_XN (hnorm, already in B_CAT) takes the second product
+            mm(L.eh_proj_e, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);
+            mm(L.eh_proj_h, B(B_CAT) + d.E, 2 * d.E, T * d.hc, B(B_XN), d.E);
+            elem(q4_elem_add, B(B_RES), d.E, B(B_XN), d.E, B(B_RES), d.E, T * d.hc, d.E);
+        }
         hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
         attn((int) il, L);

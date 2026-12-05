@@ -39,6 +39,31 @@ struct q4_wdesc {
     uint32_t                type          = 0;        // ggml type id (q4_gguf.h T_*)
     int32_t                 n_in = 0, n_out = 0;      // values per row, rows
     float                   scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
+    // FITQ matrices (type q4::T_FITQ, q4_fitq.h; gpu/q4k_fitq.h): data (or experts[e]) is a record's span - its
+    // out_signs, s_row and stream / byte parts - and fq the tensor's descriptor on this view's device (the host view's
+    // points at host memory); fq_slice the slice (routed expert) this 2-D view is (expert_view sets it).
+    const struct q4_fitq_desc * fq       = nullptr;
+    int32_t                     fq_slice = 0;
+};
+
+// One slice (routed expert) of a FITQ matrix: its record's parameters, parts as offsets into its span.
+struct q4_fitq_slice {
+    int32_t  code    = -1;    // q4::fitq_codes() index; -1: plain8
+    float    unit    = 0.0f;
+    int32_t  N = 0, K = 0;    // the record's shape
+    int32_t  rot_in  = 1, rot_out = 1;
+    uint32_t off_s_row = 0, off_out_signs = 0, off_payload = 0;  // bytes from the span's start (out_signs: rot_out > 1)
+    uint64_t span_bytes = 0;
+};
+
+// A FITQ matrix on one device (or on the host): its slices, and its small parts kept resident there.
+struct q4_fitq_desc {
+    const q4_fitq_slice * slices    = nullptr;  // [n_slices] host memory (the launcher reads it)
+    int32_t               n_slices  = 0;
+    const uint32_t *      in_signs  = nullptr;  // device: [n_signs][K / 32] u32 (rot_in > 1); slice s takes vector
+    int32_t               n_signs   = 0;        //   s % n_signs (1: one vector shared by every slice)
+    const int32_t *       rows_map  = nullptr;  // device: view row block b of 128 is stored block rows_map[b] (null: in order)
+    const int32_t *       in_perm   = nullptr;  // device: stored input i reads view input in_perm[i] (null: in order)
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t

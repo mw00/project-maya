@@ -3,6 +3,7 @@
 // q4_dev_ple.cpp - the PLE row cache (q4_dev_ple.h; docs/qwen4moe/GPU_DESIGN.md section 4.10).
 
 #include "q4_dev_ple.h"
+#include "q4_fitq.h"
 
 #include "q4_gguf.h"
 #include "q4_model.h"
@@ -48,6 +49,21 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
     if (!m.hp().has_ple() || tab == nullptr) {
         fail("the model has no PLE table");
     }
+    if (q4::is_fitq_table_type(tab->type)) {  // decoded by row index (q4_fitq.h)
+        q4_ple_table t;
+        t.fitq      = tab;
+        t.data      = tab->data;
+        t.n_rows    = (uint64_t) tab->nrows();
+        t.type      = tab->type;
+        t.head_dim  = (int32_t) tab->ne[0];
+        t.row_bytes = 0;
+        t.has_scale = m.w().ple_tok_embd_scale != nullptr;
+        t.scale     = m.w().ple_scale;
+        if (t.n_rows == 0 || t.n_rows > (uint64_t) std::numeric_limits<uint32_t>::max() || t.head_dim < 1) {
+            fail("the PLE table's shape is not usable");
+        }
+        return t;
+    }
     if (!q4::quant_can_dequantize(tab->type)) {
         fail(std::string("the PLE table's type ") + q4::type_name(tab->type) + " cannot be decoded");
     }
@@ -68,6 +84,19 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
 
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst) {
     q4::dequantize_row(t.type, src, dst, t.head_dim);
+    if (t.has_scale) {
+        for (int32_t i = 0; i < t.head_dim; ++i) {
+            dst[i] = dst[i] * t.scale;
+        }
+    }
+}
+
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst) {
+    if (t.fitq == nullptr) {
+        q4_ple_decode(t, t.data + row * t.row_bytes, dst);
+        return;
+    }
+    q4::fitq_table_row(*t.fitq, row, dst);
     if (t.has_scale) {
         for (int32_t i = 0; i < t.head_dim; ++i) {
             dst[i] = dst[i] * t.scale;

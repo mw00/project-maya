@@ -32,6 +32,10 @@ void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
+// FITQ (gpu/q4g_fitq.cu)
+int  q4g_fitq_slices(const q4a_mm & a, int n_cu);
+void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
+void q4g_fitq_check();
 
 // ================================================================================================================
 // the fallback kernels (q4a_fb, q4_dev_forward.h)
@@ -484,6 +488,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_elem_check();
             q4g_gdn_check();
             q4g_decode_check();
+            q4g_fitq_check();
             q4fb_check();
         }
     }
@@ -492,6 +497,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             try {
                 release((int) d, q8_[d], q4_mem::device);
             } catch (...) {
+            }
+        }
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_}) {
+            for (size_t d = 0; d < v->size(); ++d) {
+                try {
+                    release((int) d, (*v)[d], q4_mem::device);
+                } catch (...) {
+                }
             }
         }
     }
@@ -503,6 +516,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     void mm(const q4_launch & l, const q4a_mm & a) override {
         const q4g_stream_t s = st(l);
         if (a.T <= 0 || a.w.n_out == 0) {
+            return;
+        }
+        if (q4::is_fitq_type(a.w.type)) {  // gpu/q4g_fitq.cu: its own input transform, product and output transform
+            const int ks = q4g_fitq_slices(a, n_cu(l.dev));
+            float *   xh = grow(fq_x_, fq_xn_, l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in);
+            float *   pt = ks > 1 ? grow(fq_p_, fq_pn_, l.dev, (uint64_t) ks * 8 * (uint64_t) a.w.n_out) : nullptr;
+            q4g_fitq_mm(s, a, ks, xh, pt);
             return;
         }
         const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
@@ -548,7 +568,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_scan(st(l), a); }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_out(st(l), a); }
-    void decode_rows(const q4_launch & l, const q4a_mm & a) override { q4g_decode_rows(st(l), a); }
+    void decode_rows(const q4_launch & l, const q4a_mm & a) override {
+        if (q4::is_fitq_type(a.w.type)) {
+            throw q4::error("GPU backend: the rows of a FITQ matrix cannot be decoded alone");
+        }
+        q4g_decode_rows(st(l), a);
+    }
     void selftest(const q4_launch & l, const q4a_selftest & a) override { Q4G_CHECK(q4g_selftest(st(l), a)); }
 
     // the families whose packages have not landed (the schedule runs the fallbacks above instead)
@@ -593,6 +618,32 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return q8_[(size_t) dev];
     }
+    // a device scratch that grows to the largest size asked (the FITQ input transform's, its split products' sums)
+    float * grow(std::vector<float *> & v, std::vector<uint64_t> & n, int dev, uint64_t floats) {
+        if ((size_t) dev >= v.size()) {
+            v.resize((size_t) dev + 1, nullptr);
+            n.resize((size_t) dev + 1, 0);
+        }
+        if (n[(size_t) dev] < floats) {
+            release(dev, v[(size_t) dev], q4_mem::device);
+            v[(size_t) dev] = nullptr;
+            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
+            n[(size_t) dev] = floats;
+        }
+        return v[(size_t) dev];
+    }
+    int n_cu(int dev) {  // the device's compute units, asked once
+        if ((size_t) dev >= cu_.size()) {
+            cu_.resize((size_t) dev + 1, -1);
+        }
+        if (cu_[(size_t) dev] < 0) {
+            cu_[(size_t) dev] = info(dev).n_cu;
+        }
+        return cu_[(size_t) dev];
+    }
+    std::vector<float *>  fq_x_, fq_p_;
+    std::vector<uint64_t> fq_xn_, fq_pn_;
+    std::vector<int>      cu_;
     bool                  fast_ = false;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;

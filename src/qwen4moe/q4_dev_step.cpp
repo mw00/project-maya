@@ -584,8 +584,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
         } else {
             for (size_t r = 0; r < rows_.size(); ++r) {
-                q4_ple_decode(tab_, tab_.data + (uint64_t) rows_[r] * tab_.row_bytes,
-                              dst + r * (size_t) tab_.head_dim);
+                q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);
             }
         }
         put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4);

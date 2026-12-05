@@ -478,7 +478,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         uint8_t *      at = chunks[p.chunk].first + p.off;
         for (size_t ti : layer_tabs_[il]) {
             table & tb = tabs_[ti];
-            jobs.push_back({at + tb.off, tb.t->t->data + (uint64_t) e * tb.eb, tb.eb});
+            jobs.push_back({at + tb.off, tb.t->expert_src(e), tb.t->expert_size(e)});
             tb.addr[e] = at + tb.off;
         }
     }
@@ -632,7 +632,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         uint8_t * slot = slot_[(size_t) best];
         for (size_t ti : layer_tabs_[(size_t) il]) {
             table & tb = tabs_[ti];
-            jobs.push_back({slot + tb.off, tb.t->t->data + (uint64_t) e * tb.eb, tb.eb});
+            jobs.push_back({slot + tb.off, tb.t->expert_src(e), tb.t->expert_size(e)});
             tb.addr[(size_t) e] = slot + tb.off;
             dirty[ti]           = 1;
         }

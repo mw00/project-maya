@@ -101,6 +101,7 @@ struct q4w_layer {
 
     // MTP block
     q4_wdesc eh_proj;
+    q4_wdesc eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (a FITQ model's)
     q4w_vec  enorm, hnorm, head_norm;
     q4_wdesc head_down, head_up;
 };
@@ -128,6 +129,15 @@ struct q4w_tensor {
     uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
+    // a FITQ tensor (q4_fitq.h): its side data; its experts are records of their own sizes (expert_bytes: the
+    // largest, a slot's size), always in per-expert slots and a table
+    const q4::fitq_side *   fq = nullptr;
+    const q4_fitq_desc *    fq_host = nullptr;   // the kernels' descriptor over host memory
+    std::vector<const q4_fitq_desc *> fq_dev;     // and over each device (q4w_upload)
+
+    // expert x's bytes in the mapped file (a FITQ tensor: its record's span)
+    const uint8_t * expert_src(size_t x) const;
+    uint64_t        expert_size(size_t x) const;
 };
 
 struct q4w_options {
@@ -172,6 +182,12 @@ struct q4w_plan {
     bool                    uploaded   = false;
 
     std::deque<std::vector<float>>    host_vecs;  // the host copies of the vec tensors (stable addresses)
+    // FITQ descriptors (stable addresses): the slices of each FITQ tensor, its host and device descriptors, and the
+    // host copies of the small parts the devices keep resident (sign vectors, row maps, input permutations)
+    std::deque<std::vector<q4_fitq_slice>> fq_slices;
+    std::deque<q4_fitq_desc>               fq_descs;
+    std::deque<std::vector<uint32_t>>      fq_signs;
+    std::deque<std::vector<int32_t>>       fq_ints;
     std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
 
     q4w_plan()                              = default;
