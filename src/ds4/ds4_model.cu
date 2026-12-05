@@ -11139,7 +11139,7 @@ struct Model::Impl {
         CK(cudaSetDevice(d.id));
         CK(mem_info(&d.free0, &d.total));   // (the split sees what the tower left)
         if (o.verbose)
-            std::fprintf(stderr, "ds4: vision tower (%d blocks) for CUDA%d: its weights %.0f MiB in pinned RAM, a picture's "
+            std::fprintf(stderr, "ds4: vision tower (%d blocks) for CUDA%d: its weights %.0f MiB in host RAM, a picture's "
                                  "room %.0f MiB (%s), up to %d patches, %.1f s\n",
                          vg.layers, d.id, (double) vt.host_bytes() / (1 << 20), (double) vt.room_bytes() / (1 << 20),
                          vis_mode == kVisResident ? "kept on the GPU for the run" : "lent for each picture",
