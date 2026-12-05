@@ -160,7 +160,8 @@ const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "l
                       qwen4: ["none", "low", "high", "max"]};
 const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high", ik2: "high", ling: "high",
                        qwen4: "high"};   // (the run config's level wins: loadHealth)
-const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
+const LEVEL = {none: ["Off", "Answers right away"], off: ["Off", "Answers right away"],
+               auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};
 const LEVEL_MINIMAX = {low: "Effort low", medium: "Effort medium", high: "Effort high", xhigh: "Effort extra-high",
@@ -203,7 +204,7 @@ export let THINKING = THINK_LEVELS.glm;
 export let LEVELS = [];
 export function setFamily(model) {
   const f = familyOf(model);
-  THINKING = THINK_LEVELS[f];
+  THINKING = (f === "qwen4" && S.health.model === model && S.health.thinking_levels) || THINK_LEVELS[f];
   LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: (f === "minimax" && LEVEL_MINIMAX[id]) || LEVEL[id][1]}));
   DEFAULTS.thinking = THINK_DEFAULT[f];
   return f;
@@ -231,7 +232,7 @@ const glmLevel = (v) => ({medium: "high", high: "max", xhigh: "max"}[v] || v);
 // a level this model does not offer (a chat started on another model): the nearest it has - MiniMax's XHigh is Max
 // elsewhere, its Medium High (as the server maps them), Auto the model's own default - not the default whatever it was
 const NEAREST = {xhigh: ["max", "high"], medium: ["high", "low"], max: ["xhigh", "high"], high: ["medium", "max"],
-                 low: ["low"], none: ["none"]};
+                 low: ["low"], none: ["off"], off: ["none"]};
 export function levelFor(level) {
   if (THINKING.includes(level)) return level;
   return (NEAREST[level] || []).find((l) => THINKING.includes(l)) || null;

@@ -55,8 +55,8 @@ class Qwen4Setup(unittest.TestCase):
                 self.assertTrue(any("UD-Q8_K_XL" in label for label in labels))
                 return next(i for i, label in enumerate(labels) if "UD-Q4_K_XL" in label)
             i = labels.index("Qwen-3.8-Flash-Next") + 1
-            self.assertEqual(labels[i], maya.Q.QWEN4)
-            return i
+            self.assertEqual(labels[i:i + 2], [maya.QWEN4_SHOWN, f"{maya.Q.QWEN4_NATIVE} (native pack)"])
+            return i + 1
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_family(a, {}), "qwen")
             self.assertEqual(maya.choose_qwen_quant(a, {}), "ud-q4_k_xl")
@@ -70,6 +70,12 @@ class Qwen4Setup(unittest.TestCase):
         row = next(row for row in catalog if row["id"] == MODEL)
         self.assertEqual(row["name"], "Qwen4-35B-A3B · unsloth UD-Q6_K_XL")
         self.assertIn(MODEL, model_pull.setup_command(MODEL, {}))
+
+    def test_upstream_short_id_keeps_its_engine(self):
+        a = SimpleNamespace(model="qwen4")
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(maya.choose_family(a, {}), "qwen4moe")
+        self.assertIsNone(getattr(a, "qwen_quant", None))
 
     def test_pinned_artifacts(self):
         model = maya.qwen_entry(KEY)

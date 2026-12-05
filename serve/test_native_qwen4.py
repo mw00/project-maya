@@ -1,4 +1,4 @@
-"""Qwen4 chat protocol; the offline BPE excerpt is from unsloth's pinned Q6_K_XL GGUF."""
+"""Native Qwen4 chat protocol; the offline BPE excerpt is from unsloth's pinned Q6_K_XL GGUF."""
 import json
 import threading
 import unittest
@@ -26,7 +26,7 @@ class Qwen4Chat(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         path = Path(temp.name) / "chat_template.jinja"
         path.write_text("{#- Qwen4 Jinja chat template for compatibility only. -#}{% generation %}{% endgeneration %}")
-        self.service = Service(MockEngine(self.tok, ""), self.tok, ChatTemplate(path), "qwen4-35b-a3b")
+        self.service = Service(MockEngine(self.tok, ""), self.tok, ChatTemplate(path, qwen4_native=True), "qwen4-35b-a3b")
 
     def test_published_readme_ids(self):
         req = {"messages": [{"role": "user", "content": "Write a Python function to merge two sorted linked lists. <think>"}]}
@@ -99,7 +99,8 @@ class Qwen4Chat(unittest.TestCase):
                     ids = [self.tok.ids["<tool_call>"], *self.tok.tokenize_segment(body), self.tok.ids["</tool_call>"]]
                     self.assertEqual(parse_assistant_response_ids(ids, self.tok)["tool_calls"][0]["arguments"], arguments)
                     tools = [{"name": "lookup", "parameters": {"properties": {"zip": {"type": declared}}}}]
-                    parser = OutputParser(thinking=False, stream_tools=True, strict_tools=True, qwen4=True, tools=tools)
+                    parser = OutputParser(thinking=False, stream_tools=True, strict_tools=True,
+                                          qwen4_native=True, tools=tools)
                     events = parser.call_control("<tool_call>")
                     for char in body:
                         events.extend(parser.feed(char))
@@ -117,7 +118,8 @@ class Qwen4Chat(unittest.TestCase):
 
     def test_anthropic_preserves_adjacent_text_boundaries(self):
         parts = [{"type": "text", "text": s} for s in ("u", "ser")]
-        messages, tools, kwargs = anthropic_to_messages({"messages": [{"role": "user", "content": parts}]}, qwen4=True)
+        messages, tools, kwargs = anthropic_to_messages(
+            {"messages": [{"role": "user", "content": parts}]}, **self.service.message_modes())
         expected = self.service.tokenize({"messages": [{"role": "user", "content": parts}]})["tokens"]
         self.assertEqual(self.service.render_ids(messages, tools, kwargs), expected)
 
@@ -161,6 +163,14 @@ class Qwen4Chat(unittest.TestCase):
     def script_lookup(self, body):
         self.service.engine = MockEngine(self.tok, "<tool_call>\n<function=lookup>\n" + body)
         return [{"name": "lookup", "parameters": {"properties": {"zip": {"type": "string"}}}}]
+
+    def test_null_parameter_schema_leaves_arguments_untyped(self):
+        tools = self.script_lookup("<parameter=zip>\n75001\n</parameter>\n</function>\n</tool_call>")
+        tools[0]["parameters"] = None
+        run = self.service.run([1], False, tools, 256, {}, threading.Event())
+        call, = [ev for kind, ev in run if kind == "event" and ev.kind == "tool_call"]
+        self.assertTrue(call.complete)
+        self.assertEqual(call.call.arguments, {"zip": 75001})
 
     def run_mcp(self, tools, request):
         hub = Mock(settings={"max_rounds": 1})

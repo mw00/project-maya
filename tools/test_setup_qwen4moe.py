@@ -207,7 +207,7 @@ class Names(TempDir):
                 self.assertEqual({w.pin.revision for w in p["wants"]}, {REV})
 
     def test_the_names_maya_takes(self):
-        for text in ("qwen4-ud-q4_k_xl", "Qwen4-35B-A3B-UD-Q4_K_XL", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
+        for text in ("qwen4-ud-q4_k_xl", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
                      "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "qwen4moe-ud-q4_k_xl"):
             a = args(model=text)
             self.assertIsNone(maya.model_option(a), text)

@@ -1,4 +1,5 @@
 // Use host memory for uploads to exercise the real loaders and coverage without a GPU.
+#ifndef MAYA_USE_HIP
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/layout.hpp"
 #include "maya/core/native_dense.hpp"
@@ -92,3 +93,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif

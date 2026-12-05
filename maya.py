@@ -2795,7 +2795,7 @@ def choose_family(a, prev: dict) -> str:
              f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
              f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB).")]
-    keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
+    keys = ("glm", "glm53", "deepseek", "minimax", "qwen")
     # Qwen4-35B-A3B (maya-qwen4moe): its row just after Qwen-3.8's once its download list is published
     # (tools/qwen4/download.json), or where it was set up before; --model qwen4 and a folder that holds it name it either way
     if default == "qwen4moe" or Q4S.listed(Q4S.load_manifest()):
@@ -12297,7 +12297,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
 # ------------------------------------------------------------------------------------------------ Qwen
 def qwen_dir_name(quant: str) -> str:
     if quant in Q.QWEN4_MODEL_IDS:
-        return f"{Q.QWEN4}-{quant.upper()}"
+        return f"{Q.QWEN4_NATIVE}-{quant.upper()}"
     return QWEN_UD_DIR if quant == QWEN_UD else QWEN
 
 
@@ -12766,7 +12766,7 @@ def choose_qwen_quant(a, prev: dict) -> str:
         quants = list(Q.QWEN4_MODEL_IDS)
         default = before if before in quants else Q.QWEN4_QUANT
         rows = [(Q.shown("qwen", q, qwen_entry(q)["download_gb"]), None, None) for q in quants]
-        pick = choose(f"Which {Q.QWEN4}?", ["The files to set up:"], rows, quants.index(default), getattr(a, "yes", False))
+        pick = choose(f"Which {Q.QWEN4_NATIVE}?", ["The files to set up:"], rows, quants.index(default), getattr(a, "yes", False))
         return quants[pick]
     default = before if before in QWEN_QUANTS else "q5_k_m"
     rows = []

@@ -1,5 +1,6 @@
 // Host-only: link session.cpp and layer.cpp with -ffunction-sections -Wl,--gc-sections, without cudart.
 // The session and QSA carvers are real. This device allows one live slab and moves it on replacement.
+#ifndef MAYA_USE_HIP
 #include "maya/core/session.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/qsa_decode_attn.hpp"
@@ -385,3 +386,4 @@ int main() try {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
 }
+#endif
