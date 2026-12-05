@@ -226,7 +226,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
     p.n_planned = opt.mtp ? hp.n_layer_all : hp.n_layer;
 
-    builder b{m, p, {}};
+    builder b{m, p, {}, {}};
 
     // ---- the layers (q4_ref.cpp, the layer loop of ref_engine::impl's constructor)
     p.host.layers.resize(p.n_planned);
