@@ -933,3 +933,67 @@ The server's QA of both engines, 23 checks each: 21 pass; the two that fail are 
   given. (A first text here gave the 744B rule's lists as this model's: wrong, replaced by the run's.) The
   several-conversation engine prints no `glm stat` line, so the processor lane's share of a batched step is not
   read from its log.
+
+## A model too big for the cards: Maya-M beside the helpers (2026-12-05)
+
+### 28. Today's strategy measured: the start ends at the first helper, and what a change would cost
+
+- The ask, in the user's words: "If the model fully fits into VRAM (main + helper), like for the one you just started
+  for me (where we just needed 30GB on the helpers), we don't need a second copy of the weights in pinned host memory,
+  which would give us more memory for a bigger context window. Also, i guess with the current allocation strategy, a
+  bigger model would not fit into total memory, since we still waste the memory for weights that are already on the
+  helpers. I think we should test this with `glm-maya-m` which is just a tiny bit too big for our VRAM." What follows
+  is measured, not changed: the host tier is what prompts are read from, so every way forward is a change to Maya's
+  own engine, which is the user's decision. None of it is in this branch.
+- The model: GLM-5.3-Flash-Maya-M-IQ2_S, three files of 47.68, 47.82 and 20.50 GB (116.0 GB) in
+  `/home/admin/models/Maya-M`, each with the SHA-256 `maya.py` lists (the installer's own check); the pack by the
+  installer's own `pack_step`.
+- **With the helpers the start ends.** `"mixed_gpus": true`, two B60s with an MI50 beside each. The engine plans
+  its tiers and warms them: expert pools 15.85 GB (1961 slots) and 16.25 GB (1975 slots); the experts no pool holds
+  37.5 GB (4328) and 38.8 GB (4410), warmed in 90 s and 86 s (417.5 and 453.2 MB/s); the host tier 19.67 GB (2438
+  slots) and 20.61 GB (2513 slots) pinned, which is what fits beside the 16 GB headroom - so about 36.0 GB of those
+  experts stay for the disk. Then the first helper: `glm helper link: started ... over 19.67 GB of shared RAM tier, on
+  helper GPU 0`, `maya-glm-helper: GPU 0 (AMD Instinct MI60 / MI50) mapped 19.67 GB of the lead's RAM tier in 0.1 s`,
+  `glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts stream as before`, `maya-glm-helper:
+  an expert outside the shared RAM tier`, and the server's "the engine exited before it was ready".
+- **Why, in the source.** `fast_helper_setup` (`src/core/glm_fast_path.cu` 2630-2666) ranks every expert of the part
+  that no pool holds, hottest first - for a linked helper whether or not the host tier holds it (the filter at 2649
+  is the integrated helper's) - and inserts them while the helper has VRAM; one the tier does not hold it reads into
+  its stage (2663) and hands that pointer on (2664). The helper program's insert takes an expert only from the mapped
+  host tier (`src/program/glm_helper_server.cpp` 395-399: `mine(c->host, ...)`, else "an expert outside the shared
+  RAM tier"), where its replace also takes the call's stage (401-406). So a linked helper holds no more of its part's
+  experts than the host tier holds, and Maya-M is the first model here with more experts outside the pools (37.5 and
+  38.8 GB) than that tier holds (19.67 and 20.61 GB).
+- **The same on XS: everything fits, and in memory twice.** The run of 2026-12-05: pools 16.71 GB (3317 slots) and
+  17.08 GB (3334 slots); host tier 16.97 GB (3388 slots) and 18.66 GB (3650 slots), 35.6 GB pinned; `glm helper:
+  CUDA99 owns 2794 complementary experts in 13.99 GiB of VRAM ... for part 0's layers [0, 24)` and `3068 ... 15.67
+  GiB ... part 1`. By the rule above each of those 5862 experts also lies in the host tier: 29.66 GiB of the MI50s'
+  VRAM hold a second copy of what is about 30 GB of the pinned host memory (5862 of the tier's 7038 slots). Neither
+  MI50 was filled (13.99 and 15.67 GiB of 32 GB): on XS the helper's VRAM is not what limits.
+- **Maya-M on the two B60s alone: it starts, and it is slow.** Pools as above; host tier 19.55 GB (2423 slots) and
+  20.49 GB (2498 slots); 4313 and 4395 experts warmed in 88 s and 84 s; 2038 and 2033 MiB of VRAM free with
+  everything loaded; 15 GB of memory available after the start (62 GB in the machine). Through the server, the
+  figures of its own request lines: a 30-token prompt read in 18.0 s, then 400 tokens at 3.2 tokens/s; a prompt of
+  1458 tokens read in 265.1 s (5.5 tokens/s), then 43 tokens at 2.3 tokens/s; a new prompt of 1456 tokens, with
+  nothing else running, read in 224.5 s (6.5 tokens/s), then 16 tokens at 2.0 tokens/s; the first prompt again from
+  the prefix cache in 0.3 s. The expert cache's hit rate was 50 to 67 % on these requests. The longer prompts of the
+  probe (5677 and about 17000 tokens) were not read to the end: at that speed they take about 17 and 50 minutes. (A
+  cancelled request shows the server's nominal `prefill_tok_s` of 525.9 for the 5677-token prompt: it was cancelled
+  10.8 s into the reading, so that figure is not a speed.) Why a 1456-token prompt takes four minutes was not
+  traced.
+- **What the context window costs.** The engine's own line at every start here: `state/KV (32768 ctx) 0.25` GB of
+  VRAM, about 8 KiB a token. On these cards the context's memory is VRAM, not host memory: dropping the second copy
+  frees about 30 GB of RAM on XS, and none of that is the context's.
+- **The ways forward** (the numbers are the lines above; none of them made here):
+  1. *The helper's insert takes the call's stage*, as its replace does (the lead already reads the expert there).
+     Two places in Maya's sources. A helper then holds the hottest experts of its part while it has VRAM, whether
+     or not the host tier holds them, and Maya-M would start. How much an MI50 then holds is not measured (on XS
+     neither was filled). The host tier stays as today: 40.3 GB pinned for Maya-M, 35.6 GB for XS.
+  2. *1, and the host tier holds only what no GPU holds.* On XS the tier would have 1176 slots instead of 7038:
+     about 30 GB of RAM freed. But prompts are read from the host tier ("prefill unchanged" in the helper's line;
+     the prompt exchange is the integrated helper's: `src/core/remote_experts.cpp` 1128, 1550), so an expert a
+     helper holds would have to reach a prompt from the disk (what Maya-M alone shows: 5.5 to 6.5 tokens/s), over
+     PCIe from the helper's VRAM (a call that does not exist yet), or by being computed on the helper. The largest
+     of the three.
+  3. *As today, with a host tier that holds every expert the pools lack.* Maya-M needs 76.3 GB of pinned memory
+     for it, and the machine has 62 GB.

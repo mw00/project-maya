@@ -447,6 +447,24 @@ turn, and one B60 with one MI50. In every run the request of the kill failed wit
 within a second, the next request was answered by the new engine (79 to 87 s), no process of the old engine or of
 its helpers was left, and the kernel's log had nothing on a reset or a fault.
 
+**A model too big for the cards together: Maya-M does not start with the helpers.** GLM-5.3-Flash-Maya-M-IQ2_S is
+116.0 GB in three files (47.68, 47.82 and 20.50 GB, each with the SHA-256 `maya.py` lists). On the two B60s with an
+MI50 beside each, the engine plans its tiers and warms them - expert pools of 15.85 and 16.25 GB, 40.3 GB of host
+tier (19.67 and 20.61 GB: what fits beside the 16 GB headroom), which leaves about 36 GB of the experts no pool
+holds on the disk - and the start ends at the first helper: the server says "the engine exited before it was ready",
+the engine's last lines `glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts stream as
+before` and `GLM expert helper link: an expert outside the shared RAM tier`. The lead is ready to hand the helper an
+expert the host tier does not hold (it reads the file into its stage, `fast_helper_setup` in
+`src/core/glm_fast_path.cu`), but the helper program's insert takes an expert only from the mapped host tier
+(`kInsert` in `src/program/glm_helper_server.cpp`; its replace also takes the call's stage). So a linked helper holds
+no more than its part's host tier, and Maya-M is the first model here with more experts outside the pools (37.5 and
+38.8 GB) than that tier holds. On XS they all fit: the MI50s own 5862 experts in 29.66 GiB of VRAM, each of them a
+second copy of an expert of the host tier. Maya-M on the two B60s alone starts and is slow - 2.0 to 3.7 tokens/s with
+50 to 67 % of the routed experts found in the cards' expert cache, and a prompt of about 1450 tokens read in 224 to
+265 s. The
+numbers and what a change would cost are in the ledger (`bench/results/2026-12-02-arc-pro-b60-sycl/
+optimization-ledger.md`, item 28); nothing of it is changed here.
+
 ## Several conversations at once
 
 `--parallel N` at the setup (`./setup.sh --setup --backend sycl --parallel 2`), or in the installed config's
