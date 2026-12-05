@@ -1057,15 +1057,15 @@ template<> __device__ __forceinline__ float dw<29>(const uint8_t* row, int kbx, 
 // IQ3_S: the sign byte, 256.  On a PH402 die (8 experts, the decode shapes): IQ2_S gate/up 312 -> 273 us, IQ3_XXS
 // down 167 -> 156, IQ3_S down 195 -> 185; IQ2_S keeps the two masks (the +1s by an AND: less shared-memory traffic,
 // faster for it), IQ3_* the masks with their +1s.
-template<int T> constexpr bool sm60_sign_on = GLMF_SM60 && (T == 18 || T == 21 || T == 22);
-template<int T> constexpr int sm60_sign_n = T == 18 ? 128 : 256;
+template<int T> constexpr bool sm60_sign_on = GLMF_SM60 && (T == 16 || T == 18 || T == 21 || T == 22);
+template<int T> constexpr int sm60_sign_n = (T == 16 || T == 18) ? 128 : 256;
 template<int T> constexpr int sm60_sign_w = T == 22 ? 2 : 4;   // u32 words an entry
 #if GLMF_SM60
 template<int T>
 __device__ __forceinline__ void sm60_load_signs(uint32_t* t) {
     for (int i = threadIdx.x; i < sm60_sign_n<T>; i += blockDim.x) {
         unsigned b = i;
-        if constexpr (T == 18) b |= (__popc(b) & 1) << 7;
+        if constexpr (T == 16 || T == 18) b |= (__popc(b) & 1) << 7;
         unsigned lo = 0, hi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1094,6 +1094,27 @@ __device__ __forceinline__ Sm60Sign sm60_sign(const uint32_t* t, uint32_t idx) {
 // dw<T> with the table's signs (st: sm60_load_signs<T>'s table)
 template<int T> __device__ __forceinline__ float dws(const uint8_t* row, int kbx, int iqs, const XV& x,
                                                      const uint32_t* tab, const uint32_t* st);
+// IQ2_XXS (gate/up of Maya-S24): 7 sign bits + parity like IQ3_XXS, 128 entries of 4 words; its grid bytes (0x08,
+// 0x19, 0x2b) are nonzero, so the same bytes as dw<16>'s sflip4.  Ported from rgb-128's p100-pascal-952-port, without
+// its 2-word bank-split layout (#5 in notes/rgb128-levers.md, measured apart if at all).
+template<> __device__ __forceinline__ float dws<16>(const uint8_t* row, int kbx, int iqs, const XV& x,
+                                                    const uint32_t* tab, const uint32_t* st) {
+    const block_iq2_xxs* bq2 = (const block_iq2_xxs*) row + kbx;
+    const int q2 = get_int_b2(bq2->qs, iqs);
+    const uint8_t* aux8 = (const uint8_t*) &q2;
+    const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+    int sumi = 0;
+#pragma unroll
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+        const uint2 grid_pos = ((const uint2*) tab)[aux8[k0 / 2]];
+        const Sm60Sign sg = sm60_sign<16>(st, (aux32 >> (7 * k0 / 2)) & 127);
+        sumi = __dp4a((int) ((grid_pos.x ^ sg.lm) + sg.lp), x.u[k0 + 0], sumi);
+        sumi = __dp4a((int) ((grid_pos.y ^ sg.hm) + sg.hp), x.u[k0 + 1], sumi);
+    }
+    const int ls = aux32 >> 27 | 1;
+    sumi = sumi * ls / 8;
+    return __half2float(bq2->d) * x.d * sumi;
+}
 template<> __device__ __forceinline__ float dws<18>(const uint8_t* row, int kbx, int iqs, const XV& x,
                                                     const uint32_t* tab, const uint32_t* st) {
     const block_iq3_xxs* bq3 = (const block_iq3_xxs*) row + kbx;

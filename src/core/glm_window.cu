@@ -140,6 +140,26 @@ static bool enable_peer_cached(int dst_dev, int src_dev) {
         const cudaError_t pe = cudaDeviceEnablePeerAccess(src_dev, 0);
         if (pe != cudaSuccess) (void) cudaGetLastError();
         ok = (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled);
+        // integrity probe (from rgb-128's glm_p2p.hpp, whose Tesla pairs behind a Xeon PHB copied wrong bytes): 4 MB
+        // src -> dst by cudaMemcpyPeer, compared byte for byte; on any difference the hop stays on the host
+        if (ok) {
+            constexpr size_t kProbe = 4u << 20;
+            std::vector<uint32_t> h(kProbe / 4), back(kProbe / 4, 0);
+            for (size_t i = 0; i < h.size(); ++i) h[i] = (uint32_t) (i * 2654435761u) ^ (uint32_t) (src_dev * 977 + dst_dev);
+            void *ps = nullptr, *pd = nullptr;
+            cudaSetDevice(src_dev);
+            bool run = cudaMalloc(&ps, kProbe) == cudaSuccess && cudaMemcpy(ps, h.data(), kProbe, cudaMemcpyHostToDevice) == cudaSuccess;
+            cudaSetDevice(dst_dev);
+            run = run && cudaMalloc(&pd, kProbe) == cudaSuccess && cudaMemcpyPeer(pd, dst_dev, ps, src_dev, kProbe) == cudaSuccess &&
+                  cudaMemcpy(back.data(), pd, kProbe, cudaMemcpyDeviceToHost) == cudaSuccess;
+            ok = run && std::memcmp(h.data(), back.data(), kProbe) == 0;
+            if (pd != nullptr) cudaFree(pd);
+            cudaSetDevice(src_dev);
+            if (ps != nullptr) cudaFree(ps);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "glm p2p: CUDA%d -> CUDA%d peer copy %s\n", src_dev, dst_dev,
+                         ok ? "on (4 MB probe identical)" : "OFF: the probe's bytes differ or a copy failed - host hop kept");
+        }
         cudaSetDevice(cur_dev);
     } else {
         (void) cudaGetLastError();
@@ -260,6 +280,9 @@ void kda_token(Glm5Model::FastState* F, const Glm5Model::FastState::Layer& Ly, c
 }
 
 }  // namespace
+
+// the rows hop's peer copy (glm_rows.cu): MAYA_GLM_P2P on, peer access enabled and the probe passed for this pair
+bool glm_peer_hop_ok(int dst_dev, int src_dev) { return enable_peer_cached(dst_dev, src_dev); }
 
 bool Glm5Model::win_alloc(int tmax, std::string& err) {
     FastState* F = fast_;

@@ -43,6 +43,8 @@
 
 namespace maya::core {
 
+bool glm_peer_hop_ok(int dst_dev, int src_dev);   // glm_window.cu: MAYA_GLM_P2P + peer access + its probe
+
 namespace {
 using glmrows::kQ8;
 using glmrows::up256;
@@ -967,17 +969,22 @@ bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
                       std::to_string(B->dev_);
                 return false;
             }
+        // MAYA_GLM_P2P: the residual goes card to card under the PCIe switch instead of D2H + H2D over the shared
+        // uplink (from rgb-128's port).  Safe here: the source's state is not written again before this step's head
+        // has synced, which is after B's stream has read it.
+        const bool peer = glm_peer_hop_ok(B->dev_, tail->dev_);
         cudaSetDevice(tail->dev_);
         for (int i = 0; i < n; ++i) {
             SeqCtx& ca = tail->seq_[(size_t) seqs[i]];
-            cudaMemcpyAsync(ca.hop_h, cur[i].state, hop, cudaMemcpyDeviceToHost, tail->fast_->cs);
+            if (!peer) cudaMemcpyAsync(ca.hop_h, cur[i].state, hop, cudaMemcpyDeviceToHost, tail->fast_->cs);
             cudaEventRecord(ca.ev_hop, tail->fast_->cs);
         }
         cudaSetDevice(B->dev_);
         for (int i = 0; i < n; ++i) {
             SeqCtx& ca = tail->seq_[(size_t) seqs[i]];
             cudaStreamWaitEvent(B->fast_->cs, ca.ev_hop, 0);
-            cudaMemcpyAsync(nxt[i].state, ca.hop_h, hop, cudaMemcpyHostToDevice, B->fast_->cs);
+            if (peer) cudaMemcpyPeerAsync(nxt[i].state, B->dev_, cur[i].state, tail->dev_, hop, B->fast_->cs);
+            else cudaMemcpyAsync(nxt[i].state, ca.hop_h, hop, cudaMemcpyHostToDevice, B->fast_->cs);
         }
         if (!B->rows_layers(nxt, n, err)) return false;
         for (int i = 0; i < n; ++i) cur[i] = nxt[i];
