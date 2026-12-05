@@ -137,7 +137,8 @@ two products and an add).
 ## 7. On the GPU
 
 - **The product** (`gpu/q4k_exl3.h`): the input transform of up to 8 columns into a scratch buffer, then a work-group
-  of 256 per 128 outputs and slice of the inputs: 16-lane groups decode whole tiles (lane L the runs of positions
+  of 256 per 128 outputs and slice of the inputs. Each step the work-group reads two tile rows of its 8 tile columns
+  (contiguous in the trellis) into group memory with coalesced loads, and its 16-lane groups decode whole tiles (lane L the runs of positions
   `8 L ..` and `8 (L + 16) ..`, four rows and four columns), sum each column over its four lanes, and the work-group
   adds its two groups per tile column. One slice: the output transform, `svh` and the epilogue in group memory. More
   slices (about four work-groups a compute unit, at least 8 tiles a slice): each slice's sums to a buffer, then
@@ -159,5 +160,6 @@ two products and an add).
   quant: the CPU reference mean KL 0.0210 (median 0.0053), perplexity 5.496 to exllamav3's 5.497; the GPU with F16 KV
   0.0212 (5.484). The GPU against the CPU reference: F16 KV mean KL 0.0046 (median 0.0007, top token 97.4 % the
   same); Q8 KV 0.012.
-- Speed on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873 in RAM): decode 13.6 tokens/s, a 53-token
-  prompt in 1.1 s; unsloth's UD-Q4_K_M on the same card: 8.7 tokens/s, 2.1 s. The CPU reference: about 1.1 tokens/s.
+- Speed on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873 in RAM), a 53-token prompt and 32 tokens: decode
+  16.3 tokens/s, the prompt in 0.85 s; unsloth's UD-Q4_K_M on the same card: 8.7 tokens/s, 2.1 s (its larger files
+  leave 3750 experts in RAM). The CPU reference: about 1.1 tokens/s.

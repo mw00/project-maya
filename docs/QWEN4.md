@@ -124,7 +124,7 @@ The tokenizer is read from the folder's `tokenizer.json`; the chat template is t
 How the engine reads EXL3 (the tile format, the codebooks, the map to the GGUF's tensors, the GPU kernels) and what
 it was checked against is in [qwen4moe/EXL3.md](qwen4moe/EXL3.md). Against exllamav3's own run of the same quant
 (1,020 positions of code and prose): mean KL 0.021, the same top token 94 %, perplexity 5.48 to exllamav3's 5.50. On
-one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 14 tokens/s, faster than
+one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 16 tokens/s, faster than
 UD-Q4_K_M on the same card (8.7), whose larger files leave twice as many experts in RAM.
 
 ## Setting it up
