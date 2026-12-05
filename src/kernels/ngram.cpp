@@ -12,6 +12,12 @@
 #include <vector>
 #include <stdexcept>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
+
 #if defined(_WIN32)
 // `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
 #define WIN32_LEAN_AND_MEAN
@@ -237,6 +243,37 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
     }
     impl_->mode = io_eff.mode;
+    if (io_eff.pin) {
+        // Lock the table's pages in RAM alongside the pinned expert arena: the mmap path otherwise leaves the
+        // table evictable in the OS page cache, so a memory-pressure spike can push it back to the SSD.
+        if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) {
+            std::fprintf(stderr, "ple: --ple-pin needs the mmap path; the table stays in the page cache\n");
+        } else {
+            const uint64_t bytes = impl_->n_rows * impl_->row_bytes;
+#if defined(_WIN32)
+            if (VirtualLock((void*) impl_->data, (SIZE_T) bytes) != 0) {
+                std::fprintf(stderr, "ple: pinned the n-gram table in RAM (%.1f GiB)\n",
+                             (double) bytes / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "ple: VirtualLock failed for the n-gram table; it stays in the page cache\n");
+            }
+#else
+            // mlock wants a page-aligned start; the tensor begins at an arbitrary offset inside the mapping.
+            const long ps = sysconf(_SC_PAGESIZE);
+            const uintptr_t page = ps > 0 ? (uintptr_t) ps : 4096u;
+            const uintptr_t start = (uintptr_t) impl_->data;
+            const uintptr_t aligned = start & ~(page - 1);
+            const uint64_t len = bytes + (uint64_t) (start - aligned);
+            if (::mlock((const void*) aligned, (size_t) len) == 0) {
+                std::fprintf(stderr, "ple: pinned the n-gram table in RAM (%.1f GiB)\n",
+                             (double) bytes / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "ple: mlock failed for the n-gram table (%s); raise ulimit -l; it stays in "
+                                     "the page cache\n", std::strerror(errno));
+            }
+#endif
+        }
+    }
     return true;
 }
 
