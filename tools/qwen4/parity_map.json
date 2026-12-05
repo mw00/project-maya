@@ -1278,6 +1278,14 @@
    "tested_on": "-"
   },
   {
+   "id": "sycl-port",
+   "feature": "The SYCL port (sycl/): GLM-5.3-Flash and DeepSeek-V4.1-Flash on Intel Arc Pro B60 cards, --backend sycl",
+   "covers": [
+    "branch:maya.py:check_sycl_pc"
+   ],
+   "status": "open: the port runs two models today (check_sycl_pc names glm and deepseek); the plan does not say whether maya-qwen4moe comes to it. The owner decides"
+  },
+  {
    "id": "amd-hip-setup",
    "feature": "The AMD setup with a ROCm older than 7",
    "covers": [
@@ -2417,6 +2425,25 @@
     "serve/test_qwen4moe_models.py"
    ],
    "note": "the GGUF read in place (pack_of), the trained context from its header with CONTEXT_TESTED and the contexts offered, the settings shown and applied as the engine's own flags, the choices, the description, what it runs from and what deleting it deletes, the drafting the config allows, and its catalog rows"
+  },
+  {
+   "id": "sycl-port-internals",
+   "feature": "The SYCL port's own switches: its host memory, its arena checks, its fills and spins, the cards the runtime sees, its kernel paths (the prompt's expert products, the copy lane, the attention, the recurrence) and its profiling queues",
+   "covers": [
+    "setting:MAYA_HOST_HELD",
+    "setting:MAYA_ARENA_ALIAS_CHECK",
+    "setting:MAYA_CHUNKED_FILL",
+    "setting:MAYA_HOST_UNCACHED",
+    "setting:MAYA_SPIN_MAX",
+    "setting:MAYA_SYCL_MMQ_SIMD",
+    "setting:MAYA_SYCL_MMQ_F16",
+    "setting:MAYA_SYCL_ATTN_XMX",
+    "setting:MAYA_SYCL_COPY_LANE",
+    "setting:MAYA_SYCL_KDA_CHUNK",
+    "setting:ONEAPI_DEVICE_SELECTOR",
+    "setting:*_KPROF"
+   ],
+   "status": "n/a: the SYCL port's own kernel, host and lane switches, as maya's are under maya-internals; ONEAPI_DEVICE_SELECTOR is the oneAPI runtime's, naming the cards the port runs on; *_KPROF is the port's profiling-queue switch, claimed by pattern because the tool masks its name; maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
   }
  ]
 }
