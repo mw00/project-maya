@@ -734,7 +734,17 @@ def without_reasoning(answer):
 # Text beyond the hold has gone out already and stays the answer's.  The tokens are the same; only their label moves.
 # MAYA_THINK_RECLOSE_HOLD=0: no hold (as before).
 THINK_RECLOSE_HOLD = max(0, int(os.environ.get("MAYA_THINK_RECLOSE_HOLD") or 400))
-THINK_CLOSED = "think_closed"       # _answer's own item: (THINK_CLOSED, tokens so far); never leaves run()
+THINK_CLOSED = "think_closed"       # _answer's own item: (THINK_CLOSED, tokens so far); run() drops it
+
+
+def without_think_closed(answer):
+    """run()'s items with THINK_CLOSED dropped: the token-only close's own item (the tokens so far).
+    reclose_as_reasoning consumes it for DeepSeek; on GLM (not a DSML template) nothing did, so it reached the
+    chunk writer as a bare int and the answer died at "done" - mid-answer on a stream, a 400 without one."""
+    for item in answer:
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == THINK_CLOSED:
+            continue
+        yield item
 
 
 def reclose_as_reasoning(answer, limit: int | None = None):
@@ -6343,6 +6353,8 @@ class Service:
         if (getattr(self.template, "deepseek", False) or getattr(self.template, "nemochonk", False)) and \
                 self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
+        elif self.think_end_id is not None:
+            answer = without_think_closed(answer)      # the token-only close's own item (GLM): bookkeeping, not a client's
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
         return answer
