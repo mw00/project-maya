@@ -8555,6 +8555,44 @@ int main(int argc, char** argv) {
                     host_res[(size_t) L.i] = L.slot;
                 }
                 if (!xcache.sync_queued(e)) return false;
+                // MAYA_REFILL_VERIFY=1: read the lent slots back and compare them with the arena, and the entries
+                // just below each stage's lend floor - a slot refilled with the wrong bytes, or a prompt buffer
+                // written outside its carve, would corrupt the decode that follows this refill
+                static const bool refill_verify = std::getenv("MAYA_REFILL_VERIFY") != nullptr;
+                if (refill_verify && !lent_now.empty()) {
+                    auto verify_lent = [&](const LentSlot& L) {
+                        const uint8_t* b = srcp->blob(L.i / g.n_expert, L.i % g.n_expert);
+                        const int64_t nb = (int64_t) maya::kernels::cpu::expert_layout().blob_bytes(L.i / g.n_expert);
+                        std::string rerr;
+                        bool ok = false;
+                        if (L.stage == 0) {
+                            const maya::core::OnDevice on0(-1);
+                            ok = xcache.verify_slot(L.slot, b, rerr, nb);
+                        } else {
+                            GpuStage& st = *stages[(size_t) L.stage - 1];
+                            const maya::core::OnDevice on(st.dev);
+                            ok = st.cache.verify_slot(L.slot, b, rerr, nb);
+                        }
+                        if (!ok)
+                            std::fprintf(stderr, "maya serve: REFILL VERIFY FAILED: entry %d (layer %d expert %d) "
+                                                 "slot %d stage %d%s%s\n", L.i, L.i / g.n_expert, L.i % g.n_expert,
+                                         L.slot, L.stage, rerr.empty() ? "" : ": ", rerr.c_str());
+                    };
+                    const size_t nv = lent_now.size();
+                    verify_lent(lent_now[0]);
+                    verify_lent(lent_now[nv / 2]);
+                    verify_lent(lent_now[nv - 1]);
+                    std::vector<int32_t> floor_(stages.size() + 1, INT32_MAX);
+                    for (const LentSlot& L : lent_now)
+                        floor_[(size_t) L.stage] = std::min(floor_[(size_t) L.stage], L.slot);
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        if (host_res[i] < 0) continue;
+                        const int st_i = stages.empty() ? 0 : stage_of((int64_t) (i / g.n_expert));
+                        const int32_t f = floor_[(size_t) st_i];
+                        if (f == INT32_MAX || host_res[i] >= f || host_res[i] < f - 4) continue;
+                        verify_lent(LentSlot{(int32_t) i, host_res[i], st_i});
+                    }
+                }
                 res_upload();
                 lent_now.clear();
                 lent_chunk = 0;
