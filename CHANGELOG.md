@@ -25,11 +25,10 @@ or `MAYA_GLM_WIN_THREADS` each looked like a cure in one or two runs, but none w
 ahead thread off still froze); no launch default was changed for them.
 
 **Bisect and root cause:** the regression came with v1.1.88's #1347 - `fast_boundary` counting a demotion in flight as a
-missing spare's future slot (`spares_coming`). Reverting just that change to the v1.1.87 rule, while keeping the other
-two always-on GLM changes of v1.1.88, gave **5/5 clean** runs on the reporter's box where the baseline froze 2/3;
-re-adding only #1347 froze in the first run of a three-run check (still in progress). The builders test the remaining
-two changes separately as controls. The change here is to drop `spares_coming` again; the tier then follows the older,
-fixed-move rule that v1.1.87 used.
+missing spare's future slot (`spares_coming`). Reverting all three always-on GLM changes of v1.1.88 gave 5/5 clean runs
+on the reporter's box where the baseline froze 2/3. Re-adding only #1347 brought the freeze back. Keeping the other two
+changes at their normal defaults and reverting only #1347 - the change in this PR - then gave **5/5 clean** runs with
+the same 130,408-token prompt. The tier follows the older, fixed-move rule that v1.1.87 used.
 
 **Also fixed:** with the FAIL mode on, a timed-out wait used to be followed by a hang in `decode_dflash`'s `drain`
 destructor - it waited again on the same stuck streams, so the engine still wedged after the request had been aborted.
