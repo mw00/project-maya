@@ -29,7 +29,7 @@ constexpr int q4k_fitq_in_nt  = 256;
 constexpr int q4k_fitq_mm_nt  = 256;
 constexpr int q4k_fitq_out_nt = 128;
 constexpr int q4k_fitq_tmax   = 8;    // columns of one product launch
-constexpr int q4k_fitq_kc     = 512;  // inputs of xh staged in group memory at a time
+constexpr int q4k_fitq_kc     = 256;  // inputs of xh (and tiles of the payload) staged in group memory at a time
 
 struct q4a_fitq_in {
     const float *    x     = nullptr;
@@ -168,9 +168,11 @@ Q4_DEV void q4k_fitq_in(const q4_item & it, unsigned char * lds, const q4a_fitq_
     }
 }
 
-// group memory of q4k_fitq_mm: xh staging [tmax][kc], the two halves' sums [2][tmax][128]
-constexpr size_t q4k_fitq_mm_lds_bytes() {
-    return sizeof(float) * ((size_t) q4k_fitq_tmax * q4k_fitq_kc + 2u * q4k_fitq_tmax * 128u);
+// group memory of q4k_fitq_mm: xh staging [tmax][kc], the two halves' sums [2][tmax][128], and the payload of the
+// work-group's 8 bands for kc inputs [8][kc / 16][W] (W: the code's words a tile; 0 for plain8)
+constexpr size_t q4k_fitq_mm_lds_bytes(int W) {
+    return sizeof(float) * ((size_t) q4k_fitq_tmax * q4k_fitq_kc + 2u * q4k_fitq_tmax * 128u) +
+           sizeof(uint32_t) * 8u * (size_t) (q4k_fitq_kc / 16) * (size_t) W;
 }
 
 // the stored block of view block ob
@@ -220,6 +222,7 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
     static_assert(NT == 256, "q4k_fitq_mm: 16 groups of 16 lanes");
     float *        xs   = reinterpret_cast<float *>(lds);        // [tmax][kc]
     float *        part = xs + q4k_fitq_tmax * q4k_fitq_kc;      // [2][tmax][128]
+    uint32_t *     ps   = reinterpret_cast<uint32_t *>(part + 2 * q4k_fitq_tmax * 128);  // [8][kc / 16][W]
     const int      tid  = it.tid();
     const int      g    = tid >> 4;    // group 0 .. 15
     const int      L    = tid & 15;    // lane: the row of the band
@@ -246,6 +249,17 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
             const int t = j / q4k_fitq_kc, i = j % q4k_fitq_kc;
             xs[j]       = i < kn ? ar.xh[(int64_t) t * K + k0 + i] : 0.0f;
         }
+        if (CODE >= 0) {  // the 8 bands' tiles of these inputs, read with consecutive words (one run a band)
+            constexpr int    CI    = CODE < 0 ? 0 : CODE;
+            constexpr int    W     = q4k_fitq_code<CI>::W;
+            const int        words = (kn / 16) * W;
+            const uint32_t * pay   = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload);
+            for (int j = tid; j < 8 * words; j += NT) {
+                const int b = j / words, i = j % words;
+                ps[b * (q4k_fitq_kc / 16) * W + i] =
+                    pay[((uint64_t) (sb * 8 + b) * (uint64_t) kt + (uint64_t) (k0 / 16)) * (uint64_t) W + (uint64_t) i];
+            }
+        }
         q4_sync(it);
         for (int kb = k0 / 16 + half; kb < (k0 + kn) / 16; kb += 2) {
             const int xr = kb * 16 - k0;  // the tile's first input in xs
@@ -260,8 +274,7 @@ Q4_DEV void q4k_fitq_mm(const q4_item & it, unsigned char * lds, const q4a_fitq_
                 constexpr int    CI = CODE < 0 ? 0 : CODE;
                 using C            = q4k_fitq_code<CI>;
                 const float      cf = (float) C::c256 / 256.0f;
-                const uint32_t * w  = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload) +
-                                     ((uint64_t) (srow >> 4) * (uint64_t) kt + (uint64_t) kb) * C::W;
+                const uint32_t * w  = ps + (band * (q4k_fitq_kc / 16) + (kb - k0 / 16)) * C::W;
                 Q4_UNROLL
                 for (int k = 0; k < 4; ++k) {
                     const uint32_t r = q4k_fitq_step<CI>(w, 4 * L + k);
@@ -400,6 +413,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
     uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 rows of q
     uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));  // 64 scaled columns
     float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));                      // the tile's sums
+    uint32_t * pw = reinterpret_cast<uint32_t *>(take((size_t) 16 * 48 * 4));  // the round's 16 tiles' words
     constexpr int CI = CODE < 0 ? 0 : CODE;
     // this thread's staging: row (tid % 16) of FITQ tile (tid / 16) of the round's 4 x 4, and column tid / 4 of x
     const int tile = tid / 16, trow = tid % 16, tr = tile / 4, tc = tile % 4;
@@ -419,6 +433,17 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
 #endif
     for (int k0 = 0; k0 < K; k0 += q4k_fitq_gemm_rk) {
         const int nk = K - k0 < q4k_fitq_gemm_rk ? K - k0 : q4k_fitq_gemm_rk;  // a multiple of 16
+        if (CODE >= 0) {  // the round's tiles: a run of consecutive words for each of the 4 bands
+            constexpr int    Wc  = q4k_fitq_code<CI>::W;
+            const int        run = (nk / 16) * Wc;
+            const uint32_t * pay = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload);
+            for (int j = tid; j < 4 * run; j += NT) {
+                const int b = j / run, i = j % run;
+                pw[b * 4 * Wc + i] = pay[((uint64_t) (sr0 / 16 + b) * (uint64_t) kt + (uint64_t) (k0 / 16)) *
+                                             (uint64_t) Wc + (uint64_t) i];
+            }
+            q4_sync(it);
+        }
         // the weights: q of one row of one tile (16 values), exact in F16; tiles past K are zeroed
         {
             uint16_t * dst = ws + (size_t) (tr * 16 + trow) * q4k_fitq_gemm_stride + tc * 16;
@@ -433,8 +458,9 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
                     }
                 } else {
                     using C            = q4k_fitq_code<CI>;
-                    const uint32_t * w = reinterpret_cast<const uint32_t *>(ar.span + ar.off_payload) +
-                                         ((uint64_t) (srow >> 4) * (uint64_t) kt + (uint64_t) kb) * C::W;
+                    const uint32_t * w = pw + (tr * 4 + tc) * C::W;
+                    (void) srow;
+                    (void) kb;
                     Q4_UNROLL
                     for (int k = 0; k < 4; ++k) {
                         const uint32_t r = q4k_fitq_step<CI>(w, 4 * trow + k);
@@ -516,7 +542,7 @@ Q4_DEV void q4k_fitq_gemm(const q4_item & it, unsigned char * lds, const q4a_fit
 }
 
 constexpr size_t q4k_fitq_gemm_lds_bytes() {
-    return 32u * 4u + (size_t) 64 * q4k_fitq_gemm_stride * 2 * 2 + (size_t) 64 * 64 * 4;
+    return 32u * 5u + (size_t) 64 * q4k_fitq_gemm_stride * 2 * 2 + (size_t) 64 * 64 * 4 + (size_t) 16 * 48 * 4;
 }
 
 // the finish of 8 columns of the GEMM's raw sums: grid (view rows / 128, ceil(T / 8))
@@ -614,6 +640,7 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
     uint16_t * ws = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
     uint16_t * xs = reinterpret_cast<uint16_t *>(take((size_t) 64 * q4k_fitq_gemm_stride * 2));
     float *    cb = reinterpret_cast<float *>(take((size_t) 64 * 64 * 4));
+    uint32_t * pw = reinterpret_cast<uint32_t *>(take((size_t) 16 * 48 * 4));
     const int  tile = tid / 16, trow = tid % 16, tr = tile / 4, tc = tile % 4;
     const int  W    = q4k_fitq_words(code);
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -632,6 +659,16 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
 #endif
     for (int k0 = 0; k0 < K; k0 += q4k_fitq_gemm_rk) {
         const int nk = K - k0 < q4k_fitq_gemm_rk ? K - k0 : q4k_fitq_gemm_rk;
+        if (code >= 0 && span != nullptr) {  // the round's tiles: a run of consecutive words for each of the 4 bands
+            const int        run = (nk / 16) * W;
+            const uint32_t * pay = reinterpret_cast<const uint32_t *>(span + g.off_payload);
+            for (int j = tid; j < 4 * run; j += NT) {
+                const int b = j / run, i = j % run;
+                pw[b * 4 * W + i] =
+                    pay[((uint64_t) (v0 / 16 + b) * (uint64_t) kt + (uint64_t) (k0 / 16)) * (uint64_t) W + (uint64_t) i];
+            }
+        }
+        q4_sync(it);
         {
             uint16_t * dst = ws + (size_t) (tr * 16 + trow) * q4k_fitq_gemm_stride + tc * 16;
             const int  kb  = k0 / 16 + tc;
@@ -643,8 +680,7 @@ Q4_DEV void q4k_fitq_ggemm(const q4_item & it, unsigned char * lds, const q4a_fi
                         dst[c] = q4_f32_to_f16((float) u[c]);
                     }
                 } else {
-                    const uint32_t * w = reinterpret_cast<const uint32_t *>(span + g.off_payload) +
-                                         ((uint64_t) (srow >> 4) * (uint64_t) kt + (uint64_t) kb) * (uint64_t) W;
+                    const uint32_t * w = pw + (tr * 4 + tc) * W;
                     switch (code) {
                         case 0: q4k_fitq_stage_row<0>(w, trow, dst); break;
                         case 1: q4k_fitq_stage_row<1>(w, trow, dst); break;

@@ -152,6 +152,12 @@ void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t *
     *part_floats = ks > 1 ? (uint64_t) ks * q4k_fitq_tmax * (uint64_t) a.w.n_out : 0;
 }
 
+// the words of one tile of a code (FORMAT.md 6.1 - 6.3; plain8: none)
+static int fitq_words(int code) {
+    static const int w[7] = {16, 20, 24, 28, 32, 40, 48};
+    return code >= 0 && code < 7 ? w[code] : 0;
+}
+
 int q4g_fitq_slices(const q4a_mm & a, int n_cu) {
     const int nb   = a.w.n_out / 128;
     const int kt   = a.w.n_in / 16;
@@ -280,7 +286,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
         x.ks            = ks;
         x.part          = part;
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) ks, 1u), dim3((unsigned) q4k_fitq_mm_nt),
-                  q4k_fitq_mm_lds_bytes(), s, x);
+                  q4k_fitq_mm_lds_bytes(fitq_words(sl.code)), s, x);
         Q4G_CHECK(Q4G(GetLastError)());
         if (ks > 1) {
             Q4_LAUNCH(ko, dim3((unsigned) (a.w.n_out / 128), 1u, 1u), dim3((unsigned) q4k_fitq_out_nt),
