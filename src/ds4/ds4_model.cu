@@ -765,6 +765,25 @@ struct Chunk {
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
     uint8_t* eg_rows = nullptr;
     int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
+    // (DS4_PREFILL_CPU) a layer's CPU share of a chunk: the chunk's inputs and the rows' tokens read back, the CPU
+    // lane's outputs by sorted row (pinned); the share's first virtual slot (flow_rest leaves it and those after to the
+    // CPU), its rows [pc_r0, pc_r1), the thread computing it, the event of its outputs' last upload
+    float* pc_x = nullptr;
+    float* pc_y = nullptr;
+    int* pc_tok = nullptr;
+    size_t pc_x_n = 0, pc_y_n = 0, pc_tok_n = 0;
+    int pc_v0 = INT_MAX, pc_r0 = 0, pc_r1 = 0;
+    std::thread pc_th;
+    cudaEvent_t pc_ev = nullptr;
+    bool pc_ev_set = false;
+    long long pc_experts = 0, pc_rows = 0, pc_layers = 0;
+    long long pc_run_experts = 0;   // (the last run's CPU share, kept past pcpu_report for pick_path's pm_learn)
+    double pc_ms = 0.0, pc_wait_ms = 0.0, pc_plan_sum = 0.0;
+    // (the layer's share: the plan's time for it, the lane's own - the thread writes it, read after the join; the runs
+    // this device gave a share: pcpu_learn)
+    double pc_plan_ms = 0.0, pc_last_ms = 0.0;
+    int pc_runs = 0;
+    double pc_link = 0.0;   // (DS4_PREFILL_CPU: this device's host-to-device link, bytes a second; 0: not measured)
     // the CPU lane's experts streamed in: ring_n VRAM slots of ring_stride bytes in kParts parts, a batch a part,
     // kParts batches in flight on the copy stream (filled / freed: each part's last copy, its last use)
     static constexpr int kParts = 4;
@@ -2527,6 +2546,11 @@ struct Model::Impl {
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+        for (size_t i = 0; i < chunks.size() && i < devs.size(); ++i)   // (DS4_PREFILL_CPU: the share's, its chunk's)
+            if (chunks[i]) {
+                cudaSetDevice(devs[i].id);
+                pcpu_free(*chunks[i]);
+            }
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -5128,6 +5152,7 @@ struct Model::Impl {
                          cs_margin, cs_every);
         }
         if (pk.gguf) make_pools();
+        if (chunk > 0) pcpu_time_lane();   // (DS4_PREFILL_CPU: the lane's times, before any request)
         if (chunk > 0) {
             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
             // An OS that will not lock them all keeps them unpinned (#521: Windows counts page-locked memory against its
@@ -5391,6 +5416,7 @@ struct Model::Impl {
                 workers.back()->start();
             }
         if (cp_pin_last()) cp_pin();   // (#589: after every pinned buffer above, before the paths are timed)
+        if (chunk > 0) pcpu_kept();    // (DS4_PREFILL_CPU: the times an earlier start learned, the copies' pin known)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (!init_peer_ar(err)) return false; // after expert placement: optional scratch does not shrink the expert cache
 #endif
@@ -5731,6 +5757,7 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 if (di < chunks.size() && chunks[di] != nullptr) {
                     Chunk& c = *chunks[di];
+                    pcpu_free(c);   // (DS4_PREFILL_CPU: none yet at the load - the share's buffers come with a prompt)
                     if (c.blas != nullptr) cublasDestroy(c.blas);
                     for (cudaStream_t s : {c.cs, c.ar_aux.s2, c.ar_s, c.ar_aux2.s2})
                         if (s != nullptr) cudaStreamDestroy(s);
@@ -5920,6 +5947,20 @@ struct Model::Impl {
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
                 if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
+                if (pcpu_cfg().on && !pcpu_cfg().exp_set) {   // (DS4_PREFILL_CPU: a streamed expert's time by this link)
+                    c.pc_link = std::round(link_h2d(d) / 1e6) * 1e6;   // (in MB/s, as pcpu_save keeps it)
+                    double lo = 0, hi = 0;
+                    for (const Layer& l : L)
+                        if (l.nm == 1 && !l.mtp && l.dev == (int) di) {
+                            const double ms = pcpu_exp_ms(c, l);
+                            lo = lo > 0 ? std::min(lo, ms) : ms;
+                            hi = std::max(hi, ms);
+                        }
+                    if (c.pc_link > 0 && hi > 0)
+                        std::fprintf(stderr, "ds4: CUDA%d DS4_PREFILL_CPU: a streamed expert %.2f-%.2f ms at its %.1f GB/s "
+                                             "link (DS4_PREFILL_CPU_EXPERT_MS sets one for every GPU)\n",
+                                     d.id, lo, hi, c.pc_link / 1e9);
+                }
             }
             const size_t down_b = flow_down_bytes((int) di);   // (the flow's down scratch, where it takes one)
             if (down_b > 0 && !dalloc(d, c.down, down_b, err)) return false;
@@ -6794,7 +6835,16 @@ struct Model::Impl {
         // of 921 likely ones unpicked, 7 GB of 84 read for nothing; Radeon 8065S, 128 and 512 tokens - 44 of 945 and
         // 21 of 1568, the early reads 9-12% faster there)
         static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.2;
-        const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
+        // (DS4_PREFILL_CPU: none on a layer the CPU share takes - the likely ones read early are the stream's, so the
+        // lane could take none of them, and as the cache's counts follow the decode they drift to experts the prompt
+        // picks for a row or two: 3x RX 7900 XTX on PCIe 3, 550-token agent turns, three rounds with a decode between -
+        // early reads queued 5K -> 27K a round and the share shrank, the second and third rounds 32-35% slower than
+        // without them; two Xeon E5-2697 v2 + 2x RTX 3090, the same rounds: ~1,070-token turns on an 8K start -9 %,
+        // fresh 700 / 1,650 tokens -9-14 / -5-7 %, the 8K start itself -1 % - its layers before the cut keep theirs,
+        // where all of them off, DS4_SPEC_Q=2, was +2-4 %; #959. DS4_PREFILL_CPU_EARLY=1 keeps them)
+        const bool lane = !pcpu_cfg().early && pcpu_takes(c, l, mi, T);
+        const bool early = !lane && (c.it_spec < 2u * (uint64_t) c.ring_n ||
+                                     (double) c.it_spec_unused <= waste * (double) c.it_spec);
         for (int e : l.host_list) {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
@@ -6828,6 +6878,7 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
+            if (v >= c.pc_v0) continue;   // (DS4_PREFILL_CPU: the CPU lane's share, computed on the host)
             if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
     }
@@ -7043,6 +7094,494 @@ struct Model::Impl {
         }
         return true;
     }
+    // MAYA_DS4_PREFILL_CPU=1 (read as DS4_PREFILL_CPU): a prompt chunk's least-picked CPU-lane experts computed by the
+    // CPU lane while the device streams the rest over PCIe (as MAYA_GLM_PREFILL_CPU does for GLM). A short prompt
+    // streams nearly every CPU-lane expert it routes to, most of them for one to three rows (2x RTX 3090 on PCIe 3,
+    // Maya-S: 600 new tokens streamed 7,700 experts, 1,500 of them for one row). Per layer the experts held in RAM
+    // (pcpu_ram: the share reads nothing from the drive) not read early (flow_spec) are taken fewest rows first while
+    // the lane's estimated time stays under the stream's for the rest (pcpu_time_lane the lane's, pcpu_exp_ms a
+    // streamed expert on that device); their virtual slots move behind the streamed ones and the chunk is sorted
+    // again, so the stream sees only its own and the CPU's rows are one range, combined after the layer's streamed and
+    // VRAM experts - the CPU's sums of those experts, not the GPU's, so the last bits can move as with the window
+    // path. Two Xeon E5-2697 v2 (AVX, no AVX2) + 2x RTX 3090 on PCIe 3.0 x16, Maya-S, layer split: fresh prompts of
+    // 326 / 602 / 1,638 tokens -43 / -42 / -30 %, an agent's turn of 500-700 new tokens -38-39 % (with
+    // DS4_FLOW_COPY_DMA=1 and DS4_PREFILL_CPU_EXPERT_MS set by hand: -58 / -57 / -43 % and -49-54 % against neither).
+    // Off by default; chunks of more than DS4_PREFILL_CPU_MAX_T rows, tensor-parallel layers and packed / helper
+    // layouts as before.
+    struct PcpuCfg {
+        bool on = false;
+        int max_t = 4096;
+        double row_ms = 0.49;  // (where the lane was not timed: a slow lane's row, so the share starts small)
+        double exp_ms = 0.9;   // (where a device's link was not measured: about a PCIe 3.0 x16 link's)
+        bool row_set = false;  // (DS4_PREFILL_CPU_ROW_MS given: that, not the load's measurement)
+        bool exp_set = false;  // (DS4_PREFILL_CPU_EXPERT_MS given: that for every device, not its link's)
+        bool early = false;    // (DS4_PREFILL_CPU_EARLY=1: early reads on the layers the share takes too, pcpu_takes)
+    };
+    static const PcpuCfg& pcpu_cfg() {
+        static const PcpuCfg c = [] {
+            PcpuCfg p;
+            const char* v = ds4_env("DS4_PREFILL_CPU");
+            p.on = v != nullptr && std::atoi(v) != 0;
+            if (const char* m = ds4_env("DS4_PREFILL_CPU_MAX_T")) p.max_t = std::max(1, std::atoi(m));
+            if (const char* r = ds4_env("DS4_PREFILL_CPU_ROW_MS")) {
+                p.row_ms = std::max(1e-4, std::atof(r));
+                p.row_set = true;
+            }
+            if (const char* e = ds4_env("DS4_PREFILL_CPU_EXPERT_MS")) {
+                p.exp_ms = std::max(1e-4, std::atof(e));
+                p.exp_set = true;
+            }
+            if (const char* q = ds4_env("DS4_PREFILL_CPU_EARLY")) p.early = std::atoi(q) != 0;
+            return p;
+        }();
+        return c;
+    }
+    // a streamed expert's time on this device, ms: the layer's expert bytes over the device's link (link_h2d, measured
+    // at the load) in steps of 0.05 ms, so a restart's slightly different measurement plans the same shares unless a
+    // layer's time sits at a step's edge; DS4_PREFILL_CPU_EXPERT_MS for every device where it is set, its default where
+    // the link was not measured (one value for every device gave the slowest link the smallest CPU share on a layer
+    // split of a 5090 on PCIe 5 x8 and two 3090s on PCIe 4 x4 / x8, #959)
+    static double pcpu_exp_ms(const Chunk& c, const Layer& l) {
+        const PcpuCfg& cf = pcpu_cfg();
+        if (cf.exp_set || c.pc_link <= 0) return cf.exp_ms;
+        return std::max(0.05, std::round((double) unit(l) / c.pc_link * 1e3 / 0.05) * 0.05);
+    }
+    // THE CPU LANE'S TIME FOR THE PLAN, KEPT.  The plan takes pc_call_ms a lane call - an expert's rows, at most
+    // kExl3CpuMaxN of them, whose weights the lane reads once - plus pc_row_ms a row.  A row's time alone (one number,
+    // as before) missed by the share's shape: on two Xeon E5-2697 v2 + 2x RTX 3090 the load's time a row planned
+    // 15-46% more than the lane took for prompts of 40-8,300 tokens (1.8-4.8 rows an expert), so the share came out
+    // smaller than the stream left room for; as a call plus a row (a call there about 2.7 rows' time) the lane took
+    // 0.86-1.13 of the plan's time on the same prompts (1.9-6.1 rows an expert).  The load times both with the GPUs
+    // idle (pcpu_time_lane); a prompt's lane then shares the memory with the stream's reads - an i9-10980XE
+    // (quad-channel DDR4) took 12-18% longer than the load's timing, a Ryzen 5950X (dual-channel, the copies unpinned)
+    // about twice as long (#959) - so the first runs' own lane times scale both (pcpu_learn), and the result is kept in
+    // the times file (DS4_LANE_CAL, <pack>/lane-times.txt) with each GPU's link (pcpu_exp_ms): every later start reads
+    // them (pcpu_kept) and plans the same shares - the same answers - where each start timed its own before (two starts
+    // of the same build and prompt gave different answers).  The line belongs to the PC - its CPU,
+    // the lane's threads, the pack's layer, how the stream reads and the GPUs - not to the build (kPcpuEpoch: raised by
+    // hand in a release whose lane kernels change speed on purpose); deleting it times and learns again.
+    // DS4_PREFILL_CPU_ROW_MS: that a row and nothing a call, as before - nothing timed, learned or kept.
+    // (plan_streams' host_list is made before each prompt, not yet here)
+    static constexpr int kPcpuEpoch = 1;
+    static constexpr int kPcpuLearn = 64;   // the layers' shares pcpu_learn takes the median of
+    std::mutex pc_mu;                       // (the plan's times: the devices plan side by side, pcpu_learn sets them)
+    double pc_call_ms = 0.0, pc_row_ms = 0.0;   // (0 a row: not timed - cf.row_ms a row, nothing a call)
+    bool pc_kept = false;                   // (read from the times file, or learned: nothing more to learn)
+    bool pc_save = false;                   // (learned: written at the run's end, pcpu_report)
+    std::vector<double> pc_learn_r;         // (the layers' lane times over the plan's)
+    int pc_il = -1;                         // (the layer timed)
+    std::string pc_key;                     // (its line in the times file; "": none)
+    static double pcpu_round(double ms) { return std::round(ms * 1e4) / 1e4; }   // (as the times file keeps it)
+    // the CPU lane's times at the load: the first layer with 64 experts on the lane (no VRAM slot; held in RAM,
+    // pcpu_ram), those 64 for one row each and the first 32 of them for four rows each in turn, six passes of each, the
+    // first a warm-up, the fastest of the other five (whatever else runs meanwhile only slows a pass, and the middle of
+    // three once read about four times what the other loads read, i9-10980XE, #959): a call of four rows less one of
+    // one row is three rows; not timed: cf.row_ms a row (two Ivy Bridge Xeons' row alone, about four times what a
+    // Threadripper 5975WX's lane takes, #959)
+    void pcpu_time_lane() {
+        const PcpuCfg& cf = pcpu_cfg();
+        if (!cf.on || cf.row_set) return;
+        const Layer* lp = nullptr;
+        std::vector<int> es;
+        for (const Layer& l : L) {
+            if (l.nm != 1 || l.mtp || l.packed_host || l.slot.size() < (size_t) l.n_exp) continue;
+            es.clear();
+            for (int e = 0; e < l.n_exp && es.size() < 64; ++e)
+                if (l.slot[(size_t) e] < 0 && pcpu_ram(l, e)) es.push_back(e);
+            if (es.size() == 64) {
+                lp = &l;
+                break;
+            }
+        }
+        if (lp == nullptr) {
+            std::fprintf(stderr, "ds4: DS4_PREFILL_CPU: no layer with 64 experts in RAM on the CPU lane to time: "
+                                 "%.2f ms a row (DS4_PREFILL_CPU_ROW_MS sets it; the share takes only experts held in "
+                                 "RAM)\n", cf.row_ms);
+            return;
+        }
+        const int D = g.dim;
+        std::vector<float> x((size_t) 4 * D);   // (four tokens' inputs: small values, no zeros)
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.01f * (float) ((int) (i % 13) - 6) + 0.001f;
+        std::vector<Ent> one, four;
+        for (int i = 0; i < 64; ++i) {
+            Ent en;
+            en.e = es[(size_t) i];
+            en.n = 1;
+            en.slot0 = i;
+            one.push_back(en);
+            if (i >= 32 || 4 * (i + 1) > kSlots) continue;
+            en.n = 4;
+            en.slot0 = 4 * i;
+            for (int k = 0; k < 4; ++k) en.tok[k] = k;
+            four.push_back(en);
+        }
+        std::vector<double> t1, t4;
+        for (int rep = 0; rep < 6; ++rep) {
+            double t0 = now_ms();
+            cpu_experts(*lp, x.data(), one, (size_t) D);
+            if (rep > 0) t1.push_back(now_ms() - t0);
+            t0 = now_ms();
+            cpu_experts(*lp, x.data(), four, (size_t) D);
+            if (rep > 0) t4.push_back(now_ms() - t0);
+        }
+        std::sort(t1.begin(), t1.end());
+        std::sort(t4.begin(), t4.end());
+        const double c1 = t1[0] / (double) one.size(), c4 = t4[0] / (double) four.size();
+        pc_row_ms = std::max(1e-4, pcpu_round((c4 - c1) / 3.0));
+        pc_call_ms = std::max(0.0, pcpu_round(c1 - pc_row_ms));
+        pc_il = lp->il;
+        std::fprintf(stderr, "ds4: DS4_PREFILL_CPU: the CPU lane %.4f ms a call + %.4f a row (layer %d: %zu experts of "
+                             "one row, %zu of four, the fastest of 5 passes each - the slowest %.4f / %.4f ms a call), "
+                             "the GPUs idle: the first prompts' own lane times correct it "
+                             "(DS4_PREFILL_CPU_ROW_MS sets a row's time alone)\n",
+                     pc_call_ms, pc_row_ms, lp->il, one.size(), four.size(), t1.back() / (double) one.size(),
+                     t4.back() / (double) four.size());
+    }
+    // the timed layer's line in the times file (pcpu_kept, pcpu_save): the PC's CPU and threads, the pack's layer, how
+    // the stream reads the lane's experts, the GPUs ("": none)
+    std::string pcpu_line_key() const {
+        const std::string file = lane_file();
+        if (file.empty() || pc_il < 0) return std::string();
+        std::string cpu;
+#if defined(_WIN32)
+        if (const char* v = std::getenv("PROCESSOR_IDENTIFIER")) cpu = v;
+#else
+        if (FILE* f = std::fopen("/proc/cpuinfo", "r")) {
+            char line[512];
+            while (cpu.empty() && std::fgets(line, sizeof line, f))
+                if (std::strncmp(line, "model name", 10) == 0)
+                    if (const char* p = std::strchr(line, ':')) cpu = p + 1;
+            std::fclose(f);
+        }
+#endif
+        std::string k = "cpu share " + std::to_string(kPcpuEpoch) + " | ";
+        for (char ch : cpu)   // (one line, no tab or '|': the key's separators)
+            if (ch != '\t' && ch != '\n' && ch != '\r' && ch != '|' && !(ch == ' ' && k.back() == ' ')) k += ch;
+        while (k.back() == ' ') k.pop_back();
+        if (k.back() == '|') k += " ?";
+        const char* dma = std::getenv("DS4_FLOW_COPY_DMA");
+        const bool dmad = copy_mode && cp_dma && dma != nullptr && std::atoi(dma) != 0;
+        const Layer& l = L[(size_t) pc_il];
+        k += " x" + std::to_string(std::thread::hardware_concurrency()) + " | " + std::to_string(cpu_threads()) +
+             " threads, " + std::to_string(NH) + (NH > 1 ? " nodes" : " node") + " | " + o.pack + " | layer " +
+             std::to_string(pc_il) + " " + lane_fmt(l) + " | " + (dmad ? "copies DMA'd" : "staged") + " |";
+        for (const Dev& d : devs) {
+            char bus[32] = "?";
+            if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d.id) != cudaSuccess) cudaGetLastError();
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, d.id) != cudaSuccess) {
+                cudaGetLastError();
+                prop.name[0] = 0;
+            }
+            k += std::string(" ") + bus + " " + prop.name + ",";
+        }
+        k.pop_back();
+        return k;
+    }
+    // once loaded (the copies pinned, the links timed): the times an earlier start learned on this PC, if kept - the
+    // lane's call and row, each GPU's link in MB/s (DS4_PREFILL_CPU_EXPERT_MS: not the links)
+    void pcpu_kept() {
+        const PcpuCfg& cf = pcpu_cfg();
+        if (!cf.on || cf.row_set || pc_il < 0) return;
+        pc_key = pcpu_line_key();
+        if (pc_key.empty()) return;
+        const std::string v = pcie::cal_get(lane_file(), pc_key);
+        std::vector<double> x;
+        for (const char* p = v.c_str(); *p != 0;) {
+            char* q = nullptr;
+            const double d = std::strtod(p, &q);
+            if (q == p) break;
+            x.push_back(d);
+            p = q;
+        }
+        if (x.size() != 2 + devs.size() || !(x[0] >= 0) || !(x[1] > 0)) return;
+        std::string links;
+        bool fill = false;   // (a link the line lacks - learned with DS4_PREFILL_CPU_EXPERT_MS set - timed now: added)
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (cf.exp_set || di >= chunks.size() || chunks[di] == nullptr) continue;
+            if (x[2 + di] > 0) {
+                chunks[di]->pc_link = x[2 + di] * 1e6;
+                links += (links.empty() ? "" : " / ") + std::to_string((int) x[2 + di]);
+            } else if (chunks[di]->pc_link > 0) {
+                fill = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(pc_mu);
+            pc_call_ms = x[0];
+            pc_row_ms = x[1];
+            pc_kept = true;
+            pc_save = fill;
+        }
+        std::fprintf(stderr, "ds4: DS4_PREFILL_CPU: the CPU lane %.4f ms a call + %.4f a row%s%s%s, as learned "
+                             "under the prompts' load at an earlier start (%s, its `cpu share` line: deleted, the "
+                             "next start times and learns again)\n",
+                     x[0], x[1], links.empty() ? "" : ", the links ", links.c_str(), links.empty() ? "" : " MB/s",
+                     lane_file().c_str());
+    }
+    // a layer's share timed: the lane's own time over the plan's, from a device's second run on (the first may still
+    // read the lane's pages in) and at least 64 rows (a call's overheads); at kPcpuLearn of them the plan's times
+    // scaled by their median, kept (pcpu_save) - the same for every later run and start
+    void pcpu_learn(const Chunk& c, int rows) {
+        if (c.pc_runs < 1 || rows < 64 || !(c.pc_plan_ms > 0) || !(c.pc_last_ms > 0)) return;
+        std::lock_guard<std::mutex> lk(pc_mu);
+        if (pc_kept || !(pc_row_ms > 0)) return;
+        pc_learn_r.push_back(c.pc_last_ms / c.pc_plan_ms);
+        if ((int) pc_learn_r.size() < kPcpuLearn) return;
+        std::sort(pc_learn_r.begin(), pc_learn_r.end());
+        const size_t n = pc_learn_r.size();
+        const double f = 0.5 * (pc_learn_r[(n - 1) / 2] + pc_learn_r[n / 2]);
+        const double c0 = pc_call_ms, r0 = pc_row_ms;
+        pc_call_ms = pcpu_round(c0 * f);
+        pc_row_ms = std::max(1e-4, pcpu_round(r0 * f));
+        pc_kept = true;
+        pc_save = !pc_key.empty();
+        std::fprintf(stderr, "ds4: DS4_PREFILL_CPU: the CPU lane took %.2fx the load's timing under the prompts' "
+                             "load (the median of %zu layers' shares, %.2f-%.2f) - %.4f ms a call + %.4f a row from "
+                             "now on%s\n",
+                     f, n, pc_learn_r.front(), pc_learn_r.back(), pc_call_ms, pc_row_ms,
+                     pc_save ? ", kept for the next starts" : " (DS4_LANE_CAL=none: timed again at the next start)");
+        pc_learn_r.clear();
+        pc_learn_r.shrink_to_fit();
+    }
+    // (a run's end: what pcpu_learn learned, into the times file - the lane's call and row, each GPU's link in MB/s)
+    void pcpu_save() {
+        char v[64];
+        {
+            std::lock_guard<std::mutex> lk(pc_mu);
+            if (!pc_save) return;
+            pc_save = false;
+            std::snprintf(v, sizeof v, "%.4f %.4f", pc_call_ms, pc_row_ms);
+        }
+        std::string vals = v;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            const bool c = di < chunks.size() && chunks[di] != nullptr;
+            std::snprintf(v, sizeof v, " %.0f", c ? chunks[di]->pc_link / 1e6 : 0.0);
+            vals += v;
+        }
+        std::lock_guard<std::mutex> lk(ln_put_mu);
+        lane_cal_put(lane_file(), pc_key, vals);
+    }
+    // (the lane's scratch, c_xh / c_yd / the pools: one caller at a time - the devices run chunks side by side, and a
+    // prompt's CPU share holds it from its first call to its last outputs read; cpu_experts takes it too)
+    std::recursive_mutex lane_mu;
+    std::atomic<long long> pcpu_busy{0};   // (the share found the lane taken: should never happen, reported if it does)
+    template <class P>
+    static bool pcpu_grow(P*& ptr, size_t& have, size_t want, std::string& err) {
+        if (have >= want) return true;
+        if (ptr != nullptr) cudaFreeHost(ptr);
+        ptr = nullptr;
+        have = 0;
+        void* q = nullptr;
+        if (cudaMallocHost(&q, want) != cudaSuccess) {
+            err = "DS4_PREFILL_CPU: pinned host buffer of " + std::to_string(want >> 20) + " MB failed";
+            return false;
+        }
+        ptr = static_cast<P*>(q);
+        have = want;
+        return true;
+    }
+    // chunk c's share given back with the chunk (Impl's end, alloc_chunks_fit's failed tries; the chunk's device
+    // current): its lane joined, the last upload out of pc_y done, the pinned inputs, tokens and outputs and the event
+    static void pcpu_free(Chunk& c) {
+        if (c.pc_th.joinable()) c.pc_th.join();
+        if (c.pc_ev != nullptr) {
+            if (c.pc_ev_set) (void) cudaEventSynchronize(c.pc_ev);
+            (void) cudaEventDestroy(c.pc_ev);
+        }
+        for (void* p : {(void*) c.pc_x, (void*) c.pc_y, (void*) c.pc_tok})
+            if (p != nullptr) (void) cudaFreeHost(p);
+        (void) cudaGetLastError();
+        c.pc_ev = nullptr;
+        c.pc_ev_set = false;
+        c.pc_x = c.pc_y = nullptr;
+        c.pc_tok = nullptr;
+        c.pc_x_n = c.pc_y_n = c.pc_tok_n = 0;
+        c.pc_v0 = INT_MAX;
+    }
+    // expert e of layer l held in RAM where the lane reads it, so the share never reads from the drive: a GGUF's
+    // (read from the files' mapping where it has no copy) its copy (copy_experts) or its RAM tier slot; an EXL3 pack's
+    // read into RAM at the load, not mapped from the files (file_experts) - as pcpu_time_lane's sample
+    bool pcpu_ram(const Layer& l, int e) const {
+        if (l.lay.fmt == gg::kFmtMXFP4) return !l.ram.empty() && l.ram[(size_t) e] >= 0;
+        return !file_experts;
+    }
+    // (chunk c's layer L0 of T rows, member mi) one the CPU share runs on (pcpu_plan; rhp: a helper engine's prompt
+    // share takes it instead, rh_p_ok - the lead's member 0, as flow_layer's caller decides; a layer none of whose
+    // streamed experts is in RAM keeps its early reads)
+    bool pcpu_takes(const Chunk& c, const Layer& L0, int mi, int T) const {
+        const PcpuCfg& cf = pcpu_cfg();
+        if (!cf.on || T > cf.max_t || L0.nm != 1 || member(L0, mi).packed_host || flow_helper ||
+            L0.host_list.empty() || (mi == 0 && rh_p_ok(L0, c, T)))
+            return false;
+        for (int e : L0.host_list)
+            if (pcpu_ram(L0, e)) return true;
+        return false;
+    }
+    // after the layer's routing (bounds b by virtual slot, read back): choose the CPU share, sort again, read back the
+    // inputs and start the lane on them; b2 the new bounds (empty: no share, b as it was)
+    bool pcpu_plan(Dev& d, Chunk& c, Layer& L0, Layer& l, int T, const std::vector<int>& b, std::vector<int>& b2,
+                   std::string& err) {
+        const PcpuCfg& cf = pcpu_cfg();
+        c.pc_v0 = INT_MAX;
+        if (!cf.on || T > cf.max_t || L0.nm != 1 || l.packed_host || flow_helper || L0.host_list.empty()) return true;
+        int* vs = l.vs_pin;
+        const int pv = L0.pv_n, ns = c.n_spec, D = g.dim;
+        // (rows, expert): the CPU-lane experts with rows, not read early, held in RAM (pcpu_ram); n_rest: every one
+        // with rows not read early, in RAM or not - the stream's unless the share takes it (one not in RAM always is)
+        std::vector<std::pair<int, int>> cand;
+        int n_rest = 0;
+        for (int e : L0.host_list) {
+            const int v = vs[e];
+            const int r = b[(size_t) v + 1] - b[(size_t) v];
+            if (v < pv + ns || r <= 0) continue;
+            ++n_rest;
+            if (pcpu_ram(l, e)) cand.push_back({r, e});
+        }
+        std::sort(cand.begin(), cand.end());   // (fewest rows first, then by expert: the same choice every run)
+        const int n_items = ns + n_rest;
+        const double exp_ms = pcpu_exp_ms(c, L0);
+        double call_ms = 0.0, row_ms = cf.row_ms;
+        {
+            std::lock_guard<std::mutex> lk(pc_mu);
+            if (pc_row_ms > 0) call_ms = pc_call_ms, row_ms = pc_row_ms;
+        }
+        double rows = 0;
+        int calls = 0, j = 0;
+        for (; j < (int) cand.size(); ++j) {
+            const int r = cand[(size_t) j].first, nc = (r + kc::kExl3CpuMaxN - 1) / kc::kExl3CpuMaxN;
+            const double cpu_t = (calls + nc) * call_ms + (rows + r) * row_ms;
+            const double pcie_t = (double) (n_items - (j + 1)) * exp_ms;
+            if (cpu_t > pcie_t) break;
+            rows += r;
+            calls += nc;
+        }
+        if (j == 0) return true;
+        c.pc_plan_ms = calls * call_ms + rows * row_ms;
+        c.pc_plan_sum += c.pc_plan_ms;
+        std::vector<char> cpu_e((size_t) L0.n_exp, 0);
+        for (int i = 0; i < j; ++i) cpu_e[(size_t) cand[(size_t) i].second] = 1;
+        int v = pv + ns;
+        for (int e : L0.host_list)   // (index order: the stream's slots ascending, as flow_rest pushes them)
+            if (vs[e] >= pv + ns && !cpu_e[(size_t) e]) vs[e] = v++;
+        const int v0 = v;
+        for (int e : L0.host_list)
+            if (cpu_e[(size_t) e]) vs[e] = v++;
+        const int n_vs = pv + (int) L0.host_list.size();
+        cudaStream_t s = d.st;
+        const size_t xn = (size_t) T * D, tn = (size_t) T * l.k_exp;
+        if (c.pc_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pc_ev, cudaEventDisableTiming));
+        if (!pcpu_grow(c.pc_x, c.pc_x_n, xn * 4, err) || !pcpu_grow(c.pc_tok, c.pc_tok_n, tn * 4, err))
+            return false;
+        CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));
+        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
+        CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(c.pc_x, c.x, xn * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(c.pc_tok, c.row_tok, tn * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        b2.assign(c.bounds_pin, c.bounds_pin + n_vs + 1);
+        const int r0 = b2[(size_t) v0], r1 = b2[(size_t) n_vs];
+        // (the last layer's outputs may still be uploading from pc_y: done before the lane writes it again)
+        if (c.pc_ev_set) CK(cudaEventSynchronize(c.pc_ev));
+        if (!pcpu_grow(c.pc_y, c.pc_y_n, (size_t) (r1 - r0) * D * 4, err)) return false;
+        // (the share's slots set only now: a plan that failed above, its slots already moved, leaves pc_v0 at INT_MAX,
+        // so no later flow_rest skips an expert - the caller's PcpuEnd resets it on every other way out)
+        c.pc_v0 = v0;
+        c.pc_r0 = r0;
+        c.pc_r1 = r1;
+        std::vector<std::pair<int, int>> ex;   // (expert, its rows' first) in virtual slot order
+        for (int e : L0.host_list)
+            if (cpu_e[(size_t) e]) ex.push_back({e, vs[e]});
+        std::sort(ex.begin(), ex.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& z) {
+            return a.second < z.second;
+        });
+        c.pc_experts += j;
+        c.pc_rows += c.pc_r1 - c.pc_r0;
+        ++c.pc_layers;
+        const Layer* lp = &l;
+        Chunk* cp = &c;
+        c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), b2c = b2, D] {
+            std::unique_lock<std::recursive_mutex> lk(lane_mu, std::try_to_lock);
+            if (!lk.owns_lock()) {
+                pcpu_busy.fetch_add(1, std::memory_order_relaxed);
+                lk.lock();
+            }
+            const double t0 = now_ms();
+            std::vector<Ent> ents;
+            std::vector<int> slot_row;
+            int slots = 0;
+            auto flush = [&] {
+                if (ents.empty()) return;
+                cpu_experts(*lp, cp->pc_x, ents, (size_t) D);
+                for (int sl = 0; sl < slots; ++sl)
+                    std::memcpy(cp->pc_y + (size_t) slot_row[(size_t) sl] * D, c_yd.data() + (size_t) sl * D,
+                                (size_t) D * 4);
+                ents.clear();
+                slot_row.clear();
+                slots = 0;
+            };
+            for (const auto& x : ex) {
+                const int rb = b2c[(size_t) x.second], re = b2c[(size_t) x.second + 1];
+                for (int r = rb; r < re;) {
+                    const int n = std::min(re - r, kc::kExl3CpuMaxN);
+                    if (slots + n > kSlots) flush();
+                    Ent en;
+                    en.e = x.first;
+                    en.n = n;
+                    en.slot0 = slots;
+                    for (int i = 0; i < n; ++i) {
+                        en.tok[i] = cp->pc_tok[r + i];
+                        slot_row.push_back(r + i - cp->pc_r0);
+                    }
+                    slots += n;
+                    ents.push_back(en);
+                    r += n;
+                }
+            }
+            flush();
+            cp->pc_last_ms = now_ms() - t0;
+            cp->pc_ms += cp->pc_last_ms;
+        });
+        return true;
+    }
+    // a run's CPU share on this device (DS4_PREFILL_STATS), then counted from 0 again
+    void pcpu_report(bool on, int gpu, Chunk& c) {
+        if (on && c.pc_layers > 0)
+            std::fprintf(stderr, "DS4_PREFILL_CPU gpu=%d layers=%lld experts=%lld rows=%lld cpu_ms=%.1f wait_ms=%.1f "
+                                 "lane_busy=%lld plan_ms=%.1f\n",
+                         gpu, c.pc_layers, c.pc_experts, c.pc_rows, c.pc_ms, c.pc_wait_ms,
+                         pcpu_busy.load(std::memory_order_relaxed), c.pc_plan_sum);
+        c.pc_run_experts = c.pc_experts;
+        if (c.pc_layers > 0) ++c.pc_runs;
+        c.pc_layers = c.pc_experts = c.pc_rows = 0;
+        c.pc_ms = c.pc_wait_ms = c.pc_plan_sum = 0.0;
+        pcpu_save();
+    }
+    // after the layer's streamed and VRAM experts: the CPU share's outputs into the sums (in pieces of c.C rows)
+    bool pcpu_finish(Dev& d, Chunk& c, const Layer& l, int T, std::string& err) {
+        if (!c.pc_th.joinable()) return true;
+        const double tw = now_ms();
+        c.pc_th.join();
+        c.pc_wait_ms += now_ms() - tw;
+        pcpu_learn(c, c.pc_r1 - c.pc_r0);
+        const int D = g.dim;
+        cudaStream_t s = d.st;
+        for (int a = c.pc_r0; a < c.pc_r1; a += c.C) {
+            const int n = std::min(c.C, c.pc_r1 - a);
+            CK(cudaMemcpyAsync(c.y, c.pc_y + (size_t) (a - c.pc_r0) * D, (size_t) n * D * 4, cudaMemcpyHostToDevice,
+                               s));
+            if (c.acc64 != nullptr && chunk_par())
+                moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + n, D, s);
+            else
+                moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + n, D, s);
+        }
+        CK(cudaEventRecord(c.pc_ev, s));
+        c.pc_ev_set = true;
+        c.pc_v0 = INT_MAX;
+        (void) err;
+        return true;
+    }
+
     // layer L0 of chunk k routed (bounds b, the device's copy d_bounds): its streamed experts as they land, the VRAM
     // ones in shares between them (the device works while the reads run)
     bool flow_layer(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, std::string& err,
@@ -12152,6 +12691,8 @@ struct Model::Impl {
 
     void cpu_experts(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
+        // (the lane's scratch - c_xh, c_yd, the pools - one caller at a time: DS4_PREFILL_CPU's thread, the decode)
+        std::lock_guard<std::recursive_mutex> lane_lk(lane_mu);
         if (ldx == 0) ldx = (size_t) g.dim;
         static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
         double tph = stats ? now_ms() : 0.0;
@@ -16730,10 +17271,22 @@ struct Model::Impl {
         return std::string(MAYA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + o.pack + " | " + bus + " " +
                prop.name;
     }
+    std::mutex ln_put_mu;   // (one writer of the times file at a time: decode's lane_put, a prompt's pcpu_save)
+    bool ln_put_warned = false;   // (a failed write of the times file: logged once a start; under ln_put_mu)
+    void lane_cal_put(const std::string& file, const std::string& key, const std::string& vals) {
+        if (pcie::cal_put(file, key, vals,
+                          [](const std::string& a, const std::string& b) { return os::replace_file(a, b); }) ||
+            ln_put_warned)
+            return;
+        ln_put_warned = true;
+        std::fprintf(stderr, "ds4: WARNING - the lane's times file %s could not be written (a read-only pack? "
+                             "DS4_LANE_CAL=<a writable file> keeps them): what this start timed and learned is taken "
+                             "again at the next start\n", file.c_str());
+    }
     void lane_put(const std::string& key, const std::string& vals) {
-        if (!ln_file.empty())
-            pcie::cal_put(ln_file, key, vals,
-                          [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
+        if (ln_file.empty()) return;
+        std::lock_guard<std::mutex> lk(ln_put_mu);
+        lane_cal_put(ln_file, key, vals);
     }
 
     // the staging slots on each GPU whose layers may stream, before place_experts - its VRAM experts take what they
@@ -19539,9 +20092,21 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
-            if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
+            // (DS4_PREFILL_CPU: the bounds after the CPU share moved behind the stream's; not with a helper engine's
+            // prompt chunk, rhp - the two take a chunk's experts by different plans)
+            struct PcpuEnd {   // (every way out, a failed plan, stream or upload's too: the lane joined, no share left)
+                Chunk& c;
+                ~PcpuEnd() {
+                    if (c.pc_th.joinable()) c.pc_th.join();
+                    c.pc_v0 = INT_MAX;
+                }
+            } pcpu_end_{c};
+            std::vector<int> b2;
+            if (!rhp && !pcpu_plan(d, c, L0, l, T, b, b2, err)) return false;
+            if (!flow_layer(d, c, L0, mi, wp.k, T, b2.empty() ? b : b2, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)))
                 return false;
+            if (!pcpu_finish(d, c, l, T, err)) return false;
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
             static const bool flow_ar_dma = [] {
                 const char* on = ds4_env("DS4_FLOW_AR_DMA");
@@ -19975,6 +20540,7 @@ struct Model::Impl {
             lm_layers.store((int) li + 1, std::memory_order_release);
         }
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
+        pcpu_report(S.collect_prefill, d.id, c);
         return true;
     }
     bool run_dev_chunks(int di, const Run& run, std::string& err) {
@@ -20033,6 +20599,7 @@ struct Model::Impl {
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
+            c.pc_run_experts = 0;
             c.lc_il = -1;
             c.lc_used = 0;
             c.lc_first = c.lc_chk = 0;
@@ -20389,6 +20956,7 @@ struct Model::Impl {
                 if (e) cudaEventDestroy(e);
         }
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
+        pcpu_report(S.collect_prefill, d.id, c);
         if (!c.flow && S.copied + S.skipped + S.pooled > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
             std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu experts copied, %zu unpicked experts skipped, %zu out "
                                  "of the helper's pool%s\n",
@@ -22282,7 +22850,8 @@ struct Model::Impl {
             double picked = 0;
             for (const auto& cp : chunks)
                 if (cp != nullptr && cp->flow)
-                    picked += (double) (cp->it_file + cp->it_ram + cp->it_helper) - (double) cp->it_spec_unused;
+                    picked += (double) (cp->it_file + cp->it_ram + cp->it_helper) + (double) cp->pc_run_experts -
+                              (double) cp->it_spec_unused;   // (DS4_PREFILL_CPU: the CPU share's picks too, not streamed)
             if (!tp) pm_learn(n, picked);
         }
         if (logits_all) n_logits = (T_last - 1) % kWin + 1;   // (sample() takes the last row of d.logits)
