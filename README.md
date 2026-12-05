@@ -26,6 +26,47 @@ with <b><a href="https://github.com/needmorevram">@needmorevram</a></b></p>
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya is free. If it runs well on your PC, sponsoring it pays for the test hardware and the work on it.</sub></p>
 
+
+## This build (`maya-ling-alt`): patches, credits, and implemented paths
+
+### Credits and gratitude
+
+This branch builds on the outstanding upstream work of:
+
+- **Peasant Smith ([@mw00](https://github.com/mw00))** — creator and lead of [Project Maya](https://github.com/mw00/project-maya); the base engine, server, and model pipeline all come from here.
+- **[@needmorevram](https://github.com/needmorevram)** — co-maintainer of Project Maya.
+- **[@alesha-pro](https://github.com/alesha-pro)** — contributed the base Ling-3.2-air engine, `maya-ling` (#1224), which this branch extends.
+- **[@Ajay9o9](https://github.com/Ajay9o9)** — split GGUF loading and the CUDA 13 build fix for that engine.
+- **[cobra91](https://github.com/cobra91)** — author of PR [#1369](https://github.com/mw00/project-maya/pull/1369) (manual `--layer-split`) and PR [#1370](https://github.com/mw00/project-maya/pull/1370) (opt-in `--tp`). We merged both patches into the Ling engine; the TP code is preserved as an opt-in path, although it does not work with our `Maya-M IQ2_S` weight layout (layer 5 mixes gate/up quant types), so production uses manual layer split.
+- **Derek Koch ([@Antero128](https://github.com/Antero128))** — author of PR [#1342](https://github.com/mw00/project-maya/pull/1342), the `any_device` decode path for AMD RX 7000/9000. It arrived through the upstream rebase and remains in our signature.
+- **[neyisyavuz-afk](https://github.com/neyisyavuz-afk)** — author of **[HyperLing](https://github.com/neyisyavuz-afk/hyperling)** v0.2.0 (`01c396c`), a Project Maya fork focused on Ling-3.2-air. We ported its fused prefill and one-pass decode kernels and adapted them to this box's `sm_120` and the existing cache/server design. We are grateful for the engineering and benchmarks @neyisyavuz-afk published, which made the port possible.
+- The **[ninfer-all](https://github.com/iamwavecut/ninfer-all)** repository by Valeriy Selitskiy ([@iamwavecut](https://github.com/iamwavecut), Apache-2.0) — its NVFP4 / rk4v4 KV-quantization design in `nvfp4_codec.cuh` inspired our 4-bit latent-KV path; no ninfer-all code was copied into this branch.
+
+We are grateful to all of them. Maya's engine, server, and model pipeline are the foundation this branch stands on; HyperLing's fused prefill and one-pass decode kernels are the main source of the improvements in this branch.
+
+---
+
+### System, patches, and features
+
+**System environment.** Two RTX 5090 32 GB cards without NVLink, driver 620.73.04 / CUDA 13.4, `sm_120` (not `sm_120a`; no TMA/tcgen05/wgmma/FP4-MMA paths), opt-in shared-memory ceiling 101,376 B, `ncu` unavailable (ERR_NVGPUCTRPERM). Model: `Ling-3.2-air-Maya-M IQ2_S`. Production serves multiple sessions at 1M context with dual-card manual layer split, `--kv nvfp4`, MTP, RAM KV cache, and disk KV cache. Hardware limits are why TP stays opt-in and why most new kernels are opt-in too.
+
+**Patches and upstream code applied.**
+
+- PR #1369 — manual multi-GPU layer split (`--layer-split`); this is the production topology.
+- PR #1370 — opt-in multi-GPU tensor parallel; kept behind `--tp`, not used in production because of the IQ2_S layer-5 gate/up type conflict.
+- PR #1342 — upstream AMD `any_device` decode path; retained in `glmd_dec` with the safer signature `(..., bool any_device=false, int kv_fmt=0)`.
+- HyperLing v0.2.0 — ported `ling_mla_pf.hpp` / `ling_mla_plan.hpp`, PF2/PF3 fused MLA-prefill kernels, the I2 one-pass MLA-decode kernel and split planner, the MTP catch-up KV-row idea, and the forced-tool / as-written prompt-prefix fixes. Our env names are `LING_MLA_PF`, `MAYA_LING_MLA_DEC`, and `--mtp-catchup kv`; all default off.
+
+**Features added on this branch.** Multi-session serving, 1M context, multi-session MTP with full draft distribution and Leviathan rejection sampling, 4-bit latent KV (`nvfp4` / `rk4v4`), content-addressed disk KV with UUID + XXH3 + lazy catalog + GC, RAM segment pool with cold flush, segment paging and HOT KV residency, vision-aware prefix reuse, expanded-KV codecs with per-session quota, prompt-lookup / forced-tool prefix repair, and the P2 error-path fixes. The current production configuration is `A-nv-cap6`: PF3 + I2 + `--mtp-catchup kv` + expanded-KV `nvfp4`/cap6; long-context needle checks pass, concurrent routes do not cross-talk, and the service is healthy. API `cached_tokens` is unreliable for prefix-hit diagnosis; use the engine's `ling ram: match/shard` log instead.
+
+**Paths that worked.** PF3 fused prefill improves prompt encoding; I2 one-pass decode improves token generation; `--mtp-catchup kv` helps decode further; 4-bit latent KV and compressed expanded-KV reduce KV/cache footprint; host KV plus expert RAM tiering makes small-VRAM cards viable; KV prefix cache with disk snapshots enables prefix reuse across restarts; image-aware prefix matching avoids cross-picture KV reuse; paging and HOT KV residency are kept for large concurrency and prefix sharing.
+
+**Paths not adopted.** TP is incompatible with our IQ2_S weight layout; YaRN RoPE is unnecessary because native RoPE already covers the target context; absorbed / latent-space fused prefill and BK32 int8 paths were not faster than the adopted tiled path; rk4v4-e8 / rk8v4 were not implemented; `MAYA_LING_MLA_COMBINE` was never wired to a kernel; `MAYA_LING_MLA_DEC_UNPACK=2` gave no benefit; `--lookup-min-gram > 8` is effectively a no-op; paging is not a universal decode win; KDA half-precision snapshots, per-slot CUDA graph, and unconditional hot-expert rotation are left off or deferred; absorbed stays opt-in / research-only.
+
+---
+
+*The original Project Maya README begins below.*
+
 Models this size usually need a datacenter. Maya runs five of them on the hardware you already have:
 **GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1017**, **MiniMax-M3.1-Flash**, **Hy4-Flash**, **Ling-3.2-air** and **Inkling 2 Small** - and the smaller **Inkling 2 Mini**. Each model has an engine built for it. It
 keeps the experts your conversation uses most on the GPU, the next ones in RAM and the rest on your NVMe SSD, and moves

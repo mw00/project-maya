@@ -24,6 +24,47 @@
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya 是免费的。如果它在你的电脑上运行良好，欢迎赞助，用于购买测试硬件和支持开发。</sub></p>
 
+
+## 本构建（`maya-ling-alt`）：补丁、致谢与已实现路径
+
+### 致谢与感谢
+
+这个分支建立在以下上游贡献者出色工作之上：
+
+- **Peasant Smith ([@mw00](https://github.com/mw00))** —— [Project Maya](https://github.com/mw00/project-maya) 的创建者与主导者；基础引擎、服务端和模型流水线都来自这里。
+- **[@needmorevram](https://github.com/needmorevram)** —— Project Maya 联合维护者。
+- **[@alesha-pro](https://github.com/alesha-pro)** —— 贡献了 Ling-3.2-air 基础引擎 `maya-ling`（#1224），本分支在其之上扩展。
+- **[@Ajay9o9](https://github.com/Ajay9o9)** —— 为该引擎实现了 split GGUF 加载与 CUDA 13 构建修复。
+- **[cobra91](https://github.com/cobra91)** —— PR [#1369](https://github.com/mw00/project-maya/pull/1369)（手动 `--layer-split`）和 PR [#1370](https://github.com/mw00/project-maya/pull/1370)（opt-in `--tp`）的作者。我们把两个补丁都集成进 Ling 引擎；TP 代码保留为可选路径，但在我们的 `Maya-M IQ2_S` 权重布局上无法工作（第 5 层 gate/up 量化类型混合），因此生产环境使用手动层切分。
+- **Derek Koch ([@Antero128](https://github.com/Antero128))** —— PR [#1342](https://github.com/mw00/project-maya/pull/1342) 的作者，贡献了面向 AMD RX 7000/9000 的 `any_device` 解码路径。它经由上游 rebase 进入本分支，并保留在函数签名中。
+- **[neyisyavuz-afk](https://github.com/neyisyavuz-afk)** —— **[HyperLing](https://github.com/neyisyavuz-afk/hyperling)** v0.2.0（`01c396c`）的作者。这是一个专注于 Ling-3.2-air 的 Project Maya 分支。我们移植了其中适配本机 sm_120 与现有缓存/服务端设计的融合 prefill 与 one-pass decode 内核；感谢 @neyisyavuz-afk 公开的工程实现与基准测试，让这次移植成为可能。
+- **[ninfer-all](https://github.com/iamwavecut/ninfer-all)** 仓库（作者 Valeriy Selitskiy / [@iamwavecut](https://github.com/iamwavecut)，Apache-2.0）—— 其中 `nvfp4_codec.cuh` 的 NVFP4 / rk4v4 KV 量化设计启发了我们的 4-bit latent-KV 路径；本分支没有复制 ninfer-all 的代码。
+
+感谢以上所有贡献者。Maya 的引擎、服务端与模型流水线是本分支的基础；HyperLing 的融合 prefill 与 one-pass decode 内核是本分支提速的主要来源。
+
+---
+
+### 系统、补丁与特性
+
+**系统环境。** 两块 RTX 5090 32 GB，无 NVLink；驱动 620.73.04 / CUDA 13.4；`sm_120`（不是 `sm_120a`，没有 TMA / tcgen05 / wgmma / FP4-MMA 路线）；opt-in 共享内存上限 101,376 B；`ncu` 不可用（ERR_NVGPUCTRPERM）。模型为 `Ling-3.2-air-Maya-M IQ2_S`。生产环境以双卡手动层切分提供多会话 1M 上下文，使用 `--kv nvfp4`、MTP、内存 KV 缓存与磁盘 KV 缓存。硬件限制是 TP 保持 opt-in、且多数新内核也保持 opt-in 的原因。
+
+**已应用的补丁与上游代码。**
+
+- PR #1369 —— 手动多 GPU 层切分（`--layer-split`）；这是生产环境的拓扑。
+- PR #1370 —— opt-in 多 GPU 张量并行；保留在 `--tp` 之后，但因 IQ2_S 第 5 层 gate/up 类型冲突而不用于生产。
+- PR #1342 —— 上游 AMD `any_device` 解码路径；保留在 `glmd_dec` 中，签名改为更安全的 `(..., bool any_device=false, int kv_fmt=0)`。
+- HyperLing v0.2.0 —— 移植了 `ling_mla_pf.hpp` / `ling_mla_plan.hpp`、PF2/PF3 融合 MLA-prefill 内核、I2 one-pass MLA-decode 内核与 split planner、MTP catch-up KV-row 思路，以及 forced-tool / as-written 提示前缀修复。我们的环境变量名为 `LING_MLA_PF`、`MAYA_LING_MLA_DEC` 和 `--mtp-catchup kv`，默认全部关闭。
+
+**本分支新增特性。** 多会话服务、1M 上下文、多会话 MTP（完整 draft 分布 + Leviathan 拒绝采样）、4-bit latent KV（`nvfp4` / `rk4v4`）、内容寻址磁盘 KV（UUID + XXH3 + lazy catalog + GC）、带冷刷盘的 RAM 段池、段级分页与 HOT KV 常驻、视觉感知前缀复用、带每会话配额的 expanded-KV codec、prompt-lookup / forced-tool 前缀修复，以及 P2 错误路径修复。当前生产配置为 `A-nv-cap6`：PF3 + I2 + `--mtp-catchup kv` + expanded-KV `nvfp4`/cap6；长上下文 needle 命中、并发路由零串扰、服务健康。API `cached_tokens` 不可靠，前缀命中请查引擎 `ling ram: match/shard` 日志。
+
+**有效的路径。** PF3 融合 prefill 提升 prompt 编码；I2 one-pass decode 提升生成速度；`--mtp-catchup kv` 进一步帮助 decode；4-bit latent KV 与压缩 expanded-KV 降低 KV/缓存占用；host KV 配合专家 RAM 分层让小显存显卡可用；KV 前缀缓存与磁盘快照支持跨重启前缀复用；图片感知前缀匹配避免跨图片 KV 复用；paging 与 HOT KV 常驻保留用于大并发和前缀共享。
+
+**未采用的路径。** TP 与本机 IQ2_S 权重布局不兼容；YaRN RoPE 非必需，原生 RoPE 已覆盖目标上下文；absorbed / latent-space 融合 prefill 与 BK32 int8 路线未优于已采用的 tiled 路径；rk4v4-e8 / rk8v4 未实现；`MAYA_LING_MLA_COMBINE` 从未接到内核；`MAYA_LING_MLA_DEC_UNPACK=2` 无收益；`--lookup-min-gram > 8` 等于关闭；paging 不是通用解码加速；KDA 半精度快照、per-slot CUDA graph、无条件冷热专家轮换保持关闭或暂缓；absorbed 仅作 opt-in 研究路径。
+
+---
+
+*以下为 Project Maya 原作者的原始 README 内容。*
+
 这么大的模型通常需要数据中心。Maya 让你用手头现有的硬件运行其中五个：
 **GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air** 和 **Inkling 2 Small**，以及更小的 **Inkling 2 Mini**。每个模型都有专门为它打造的引擎。引擎把你的对话最常用的专家 (experts) 放在 GPU 上，接下来会用到的放在内存里，其余的放在 NVMe 固态硬盘上，并随着聊天不断调整。它会测量你的 GPU、CPU、内存和固态硬盘并自动调优。数据不会离开你的机器。
 
