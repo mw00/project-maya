@@ -1360,7 +1360,7 @@ int run(int argc, char ** argv) {
         rq.min_p        = a.spec_min_p;
         rq.min_p_given  = a.spec_min_p_given;
         rq.cal_file     = a.ignore_cal ? std::string() : a.cal_file;
-        rq.backend_name = "cpu";
+        rq.backend_name = a.backend;  // (the backend this start runs on: its own default, and its own cal record)
         rq.engine       = q4::engine_version();
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;

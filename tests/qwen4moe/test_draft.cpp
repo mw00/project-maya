@@ -947,7 +947,24 @@ void test_choice() {
     rq.has_mtp = true;
     rq.mode    = "auto";
     CHECK(std::string(q4::choose_drafting(rq, {}, log).name()) == "off");  // no record, no requests: cpu's default
-    rq.cal_file = cal;
+    // a GPU backend with nothing measured and nothing to measure with: its own default, the MTP block on (plan 6, D8:
+    // the block inside every main file).  The line names that backend, not the CPU's rule - one CUDA run logged "the
+    // cpu backend's default" and stayed off
+    rq.backend_name = "cuda";
+    {
+        std::ostringstream gpu_log;
+        const q4::drafting_choice g = q4::choose_drafting(rq, {}, gpu_log);
+        CHECKF(std::string(g.name()) == "mtp", "%s", g.why.c_str());
+        CHECKF(g.why.find("the cuda backend's default: the MTP block on") != std::string::npos, "%s", g.why.c_str());
+        CHECK(gpu_log.str().empty());
+        rq.has_mtp = false;
+        const q4::drafting_choice n = q4::choose_drafting(rq, {}, gpu_log);
+        CHECKF(std::string(n.name()) == "off", "%s", n.why.c_str());
+        CHECKF(n.why.find("no usable MTP block") != std::string::npos, "%s", n.why.c_str());
+        rq.has_mtp = true;
+    }
+    rq.backend_name = "cpu";
+    rq.cal_file     = cal;
     CHECK(std::string(q4::choose_drafting(rq, {}, log).name()) == "mtp");  // the record
     // a measurement on a fake whose rows depend on the last input (lookup pays there), written to the cal-file
     rq.model_key = "c:3";

@@ -10,6 +10,8 @@ on a fake install: no network, no GPU, no engine build.
     where the built engine takes its flag; Intel: text only, no drafting;
   - the config (its name, arguments, start command, reserve flag, a setup again keeping the user's choices), the
     calibration reset, the bench's chat format, the two-GPU mode said "not yet";
+  - --drafting auto's trial requests: serve/server.py's qwen4_draft_ids in the model's own tokenizer and template,
+    written once in the data folder and given to the engine at the start (MAYA_Q4_DRAFT_IDS) for auto alone;
   - the routing: a folder holding a Qwen4 MoE GGUF goes to qwen4moe, a Qwen3.8 one routes as before, a dense Qwen4 is
     refused with the detector's line (tools/qwen4moe_detect.py, used as it is).
 
@@ -1012,6 +1014,121 @@ class Start(TempDir):
             self.assertIs(maya.bench_chat("qwen4moe", self.root), Q4S.thinking_off)
         for line in ("maya-qwen4moe: model 20.1 GiB in RAM", "qwen4moe serve: prompt 2048 tokens (512 a step)"):
             self.assertTrue(maya.REPORT_LINES.search(line), line)
+
+
+# ---------------------------------------------------------------------------------------------------- drafting
+class Drafting(TempDir):
+    """--drafting auto: the requests maya-qwen4moe's first start on a PC measures drafting on, given the way maya-hy4's
+    and maya-ik2's are - serve/server.py's qwen4_draft_ids writes them in the model's own tokenizer and chat template,
+    once, into the data folder, and child_env hands them to the engine (MAYA_Q4_DRAFT_IDS) for auto alone."""
+
+    @staticmethod
+    def fake(seen):
+        """The model's tokenizer and template as serve/qwen4_tokenizer.py and serve/frontend.py give them."""
+        class Tok:
+            @staticmethod
+            def encode(text, parse_special=False):
+                seen.append((text, parse_special))
+                return [11, 22, 33]
+
+        class Chat:
+            def __init__(self, path):
+                pass
+
+            def render(self, msgs, enable_thinking=True):
+                return f"<u>{msgs[0]['content']}<a>{enable_thinking}"
+        return Tok, Chat
+
+    def test_the_setups_auto_start_measures_on_the_models_own_ids(self):
+        import serve.server as SV
+        path, _ = Start.config(self)                                   # (the config the setup writes: --drafting auto)
+        c = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(c["args"][c["args"].index("--drafting") + 1], "auto")
+        tok = Path(c["tokenizer"])
+        (tok / "merges.txt").write_text("a b\n", encoding="utf-8")
+        (tok / "chat_template.jinja").write_text("{{ messages[0]['content'] }} {{ enable_thinking }}",
+                                                 encoding="utf-8")
+        seen = []
+        Tok, Chat = self.fake(seen)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            env = SV.child_env(c)
+            ids = Path(env["MAYA_Q4_DRAFT_IDS"])
+            self.assertEqual(ids.parent, self.root / "data")
+            self.assertTrue(ids.name.startswith("qwen4-draft-ids-"))
+            body = ids.read_text(encoding="utf-8").splitlines()
+            self.assertEqual((body[0][:7], body[1:]), ("# maya:", ["11,22,33"] * len(SV.QWEN4_DRAFT_QS)))
+            self.assertEqual(len(seen), len(SV.QWEN4_DRAFT_QS))
+            self.assertTrue(all(p and t.endswith("<a>False") for t, p in seen))    # (thinking off)
+            self.assertEqual(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"], str(ids))       # (written once: not tokenized
+            self.assertEqual(len(seen), len(SV.QWEN4_DRAFT_QS))                    #  again at the next start)
+
+    def test_the_real_tokenizer_and_template_write_three_lines_of_ids(self):
+        """Nothing faked: the goldens' Qwen4 vocabulary written as a pack (as an install's tokenizer/ folder is) and
+        tools/qwen4's own chat template - so a change to Qwen4Tokenizer.encode's or ChatTemplate.render's shape fails
+        here, instead of hiding behind the function's "none of it" (a start that measures nothing)."""
+        import serve.server as SV
+        from serve import qwen4_tokenizer as Q4T
+        from serve.frontend import ChatTemplate
+        g = json.loads((ROOT / "tests" / "qwen4moe" / "tokenizer" / "goldens.json").read_text(encoding="utf-8"))
+        v = g["vocabularies"]["qwen4"]
+        tok = Q4T.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
+        pack = Q4T.write_pack_dir(tok, self.root / "tok")
+        (pack / "chat_template.jinja").write_bytes((ROOT / "tools" / "qwen4" / "chat_template.jinja").read_bytes())
+        chat = ChatTemplate(pack / "chat_template.jinja")
+        with mock.patch.object(SV, "ROOT", self.root):
+            ids = SV.qwen4_draft_ids({"tokenizer": str(pack)})
+            self.assertIsNotNone(ids)                                   # (the real path still gives the engine a file)
+            lines = ids.read_text(encoding="utf-8").splitlines()[1:]
+            self.assertEqual(len(lines), len(SV.QWEN4_DRAFT_QS))
+            for line, q in zip(lines, SV.QWEN4_DRAFT_QS):
+                got = [int(i) for i in line.split(",")]
+                rendered = chat.render([{"role": "user", "content": q}], enable_thinking=False)
+                self.assertTrue(got and max(got) < tok.n_vocab)
+                self.assertEqual(got, tok.encode(rendered, parse_special=True))
+                self.assertEqual(tok.decode(got), rendered)             # (the ids are that prompt, thinking closed)
+                self.assertTrue(rendered.endswith("<think></think>"), rendered[-40:])
+
+    def test_only_auto_and_every_tokenizer_its_own_file(self):
+        import serve.server as SV
+        path, _ = Start.config(self)
+        c = json.loads(path.read_text(encoding="utf-8"))
+        tok = Path(c["tokenizer"])
+        (tok / "merges.txt").write_text("a b\n", encoding="utf-8")
+        (tok / "chat_template.jinja").write_text("{{ messages[0]['content'] }}", encoding="utf-8")
+        seen = []
+        Tok, Chat = self.fake(seen)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            for how in ("off", "on", "mtp", "lookup", "mtp+lookup"):
+                c["args"][c["args"].index("--drafting") + 1] = how
+                self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))   # (the config says what to draft with)
+            # a config that names no mode at all (hand-edited, or written by anything but today's setup) starts in
+            # the engine's own default, auto: it measures too
+            at = c["args"].index("--drafting")
+            named = c["args"][at:at + 2]
+            del c["args"][at:at + 2]
+            self.assertIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))
+            c["args"][at:at] = named
+            c["args"][c["args"].index("--drafting") + 1] = "auto"
+            first = Path(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"])
+            (tok / "vocab.json").write_text('{"a": 1}', encoding="utf-8")   # (another model: another vocabulary)
+            second = Path(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"])
+            self.assertNotEqual(second, first)
+            self.assertEqual(sorted(p.name for p in (self.root / "data").iterdir()), sorted([first.name, second.name]))
+            with mock.patch.dict(os.environ, {"MAYA_Q4_DRAFT_IDS": str(self.root / "mine.txt")}):
+                self.assertEqual(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"], str(self.root / "mine.txt"))
+        (tok / "vocab.json").write_text('{"a": 2}', encoding="utf-8")   # (a vocabulary with no file yet)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=None):
+            self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))       # (no Qwen4 tokenizer: nothing to write)
+        (tok / "chat_template.jinja").unlink()
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))       # (no template: the engine's own fallback)
 
 
 # ---------------------------------------------------------------------------------------------------- routing

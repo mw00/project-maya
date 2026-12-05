@@ -91,7 +91,10 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
   one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
   they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
-  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); and
+  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); the
+  drafting's `MAYA_Q4_DRAFT_IDS` (the requests `--drafting auto` measures on, 8: a file of a line of comma-separated
+  ids each; the server writes it for `auto`, in the model's own tokenizer and chat template with thinking off, once
+  into `data/qwen4-draft-ids-<tag>.txt`, and a value the user set wins); and
   `MAYA_Q4_NO_REUSE` (1: every prompt is read from 0, for cold measurements; the state, its restore points and the
   kept conversations are still kept; default 0).
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
@@ -798,8 +801,12 @@ the turn token itself.
     `off`, and is written to the cal-file (`measuring this PC once, before the first answer: drafting (...)`,
     `measuring this PC: <i> of <n> choices done in <s> s - about <r> s more`, `measured this PC once in <n> s:
     drafting - <choice> (...)`). A choice whose greedy tokens differ from `off`'s turns drafting off (a WARNING).
-    Without requests: the backend's default, `off` on the CPU reference (a GPU backend: the MTP block). The server
-    does not send draft ids yet (8.1).
+    Without requests: the backend's default, `off` on the CPU reference (a GPU backend: the MTP block on a model
+    with one). The server sends them (1.2, `child_env`): QWEN4_DRAFT_QS (a code request, an explanation, a plain
+    one) rendered in the model's own chat template with thinking off and tokenized by its own vocabulary, into
+    `data/qwen4-draft-ids-<tag>.txt` (the name hashes the vocabulary, its merges, its tokenizer.json and the
+    template, so another model or tokenizer writes its own file), once, and for `auto` alone - a config that names
+    no mode starts in the engine's own default, auto, and gets them too.
   - `--spec-min-p <p>` sets the MTP draft's confidence floor (default 0.5).
 - INFO: `spec=<choice>`, `mtp=0|1`, `lookup=0|1`, and `spec_min_p=` with a source on; the generic `mtp=` and
   `lookup=` drive the Monitor's Speculation without a server change (server.py:3031-3057).
@@ -822,7 +829,6 @@ the turn token itself.
 
 ### 8.1 Not done yet
 
-- The server writing `MAYA_Q4_DRAFT_IDS` (requests in the model's template) for `auto`.
 - A drafter that reads the layer tap (`backend::tap_layers` / `tap_read`): the tap is implemented on the CPU backend
   (its logits stay bit-equal), no drafter reads it yet.
 - `--parallel N` with drafting (3.4).
@@ -981,7 +987,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 
 ### 10.3 Later
 
-`--parallel` with `multi=` (3.4); the server's draft ids for `--drafting auto` (8.1); the GPU path: VRAM lines, the context-cost line, STAT tiers
+`--parallel` with `multi=` (3.4); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6);
 `cvec=`, `ablate=`; the tune key `cpu_threads`. Server-side work these need is
