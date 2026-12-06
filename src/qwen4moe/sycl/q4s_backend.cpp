@@ -33,6 +33,7 @@
 #include "../q4_dev_forward.h"
 #include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
+#include "q4s_dec_mm.h"
 #include "q4s_decode_fast.h"
 #include "q4s_ctx.h"
 #include "q4s_xmx.h"
@@ -270,6 +271,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_decode_check(q);
                 q4s_fb_check(q);
                 q4s_decode_fast_check(q);
+                q4s_dec_mm_check(q);
             });
         }
     }
@@ -364,6 +366,11 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
         pf_span sp_v(q, PF_GEMV);
+        if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) &&
+            (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4s_dec_mm_supported(a)) {
+            q4s_run("dec_mm", [&] { q4s_dec_mm(q, a); });
+            return;
+        }
         // T <= 8 column by column: the fast GEMV family (gpu/q4k_gemvf.h) for a class the mask lets through and a
         // type it has; else G3's dp4a path for a mask class of Q4_WQ8TYPES; else the canonical GEMV (bit for bit)
         const int  P     = fast_prec();
@@ -463,6 +470,13 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
             }
         }
+        if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) && fast_cls_ != q4fast_head &&
+            q4s_dec_mm_multi_supported(a, n)) {
+            sycl::queue & q = queue(l);
+            pf_span       sp_v(q, PF_GEMV);
+            q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n); });
+            return;
+        }
         for (int i = 0; i < n && a != nullptr; ++i) {
             mm(l, a[i]);
         }
@@ -523,7 +537,13 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         hc_combine(l, h);
         norm(l, n);
     }
-    bool shexp_gu_swiglu(const q4_launch &, const q4a_mm &, const q4a_mm &, float *) override {
+    bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
+        if (fast_ && q4s_shexp_gu_swiglu_supported(gate, up, y)) {
+            sycl::queue & q = queue(l);
+            pf_span       sp_v(q, PF_GEMV);
+            q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y); });
+            return true;
+        }
         return false;
     }
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
