@@ -440,13 +440,15 @@ public:
     // (the checkpoint just written) is never chosen.  Segments are deleted only when
     // their last referencing checkpoint goes away.
     bool evict(uint64_t max_bytes, uint64_t reserve_bytes, const std::string& protect_rid,
-               size_t* evicted_out, std::string& err) {
+               size_t* evicted_out, std::string& err,
+               const std::unordered_set<std::string>* protect_segs = nullptr) {
         if (evicted_out) *evicted_out = 0;
         if (max_bytes == 0) return true;
         if (reserve_bytes > max_bytes) { err = "reservation exceeds index cap"; return false; }
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
         std::vector<CkptRow> rows;
-        if (!load_all(rows, err)) return false;
-        if (rows.empty()) return true;
+        if (!load_all(rows, err)) { rollback(); return false; }
+        if (rows.empty()) { if (!commit(err)) return false; return true; }
 
         std::unordered_map<std::string, const CkptRow*> by_rid;
         std::unordered_map<std::string, std::vector<std::string>> children;
@@ -475,18 +477,22 @@ public:
             for (const auto& r : rows) {
                 if (r.rid == protect_rid) continue;
                 if (!alive.count(r.rid) || !leaf.count(r.rid)) continue;
-                if (!best || r.last_used_ms < best->last_used_ms) best = &r;
+                if (!best || r.last_used_ms < best->last_used_ms ||
+                    (r.last_used_ms == best->last_used_ms && r.created_ms < best->created_ms)) best = &r;
             }
             if (!best) break;   // only protected nodes remain (or none)
             del_ckpts.push_back(best->rid);
             total -= best->ckpt_bytes;
             alive.erase(best->rid);
             leaf.erase(best->rid);
-            for (const auto& s : best->segs) {
-                auto it = seg_refs.find(s.hash);
+            for (const auto& seg : best->segs) {
+                auto it = seg_refs.find(seg.hash);
                 if (it != seg_refs.end() && --it->second == 0) {
-                    del_segs.push_back(s.hash);
-                    total -= seg_bytes[s.hash];
+                    // An incoming checkpoint may already reference this hash.
+                    // Keep the file (and its kv_seg row) but stop counting it
+                    // here: reserve_bytes accounts for the incoming reference.
+                    if (!protect_segs || !protect_segs->count(seg.hash)) del_segs.push_back(seg.hash);
+                    total -= seg_bytes[seg.hash];
                 }
             }
             if (!best->parent.empty() && alive.count(best->parent)) {
@@ -497,9 +503,8 @@ public:
                 if (!any_child) leaf.insert(best->parent);
             }
         }
-        if (del_ckpts.empty()) return true;
+        if (del_ckpts.empty()) { if (!commit(err)) return false; return true; }
 
-        if (!exec("BEGIN IMMEDIATE", err)) return false;
         sqlite3_stmt* dc = nullptr;
         sqlite3_stmt* dcs = nullptr;
         sqlite3_stmt* ds = nullptr;

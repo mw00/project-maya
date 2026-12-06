@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -972,6 +973,12 @@ inline bool unpack_segment_payload(const RestoreExpect& ex, const std::vector<ui
 // Writes <dir>/segments/<hash16>.seg atomically.  `hash16` MUST equal
 // segment_hash(payload) (content addressing is enforced here).  If the file
 // already exists the write is skipped = natural deduplication.
+
+inline std::string unique_tmp(const std::filesystem::path& final_p) {
+    static std::atomic<uint64_t> seq{0};
+    return final_p.string() + ".tmp." + std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+}
+
 inline bool save_segment_file(const std::string& dir, const std::string& hash16,
                               const RestoreExpect& ex, uint32_t n_tokens,
                               const std::vector<uint8_t>& payload, std::string& err,
@@ -1025,7 +1032,7 @@ inline bool save_segment_file(const std::string& dir, const std::string& hash16,
         return false;
     }
 
-    const std::string tmp_p = final_p.string() + ".tmp";
+    const std::string tmp_p = unique_tmp(final_p);
     std::ofstream f(tmp_p, std::ios::binary);
     if (!f) {
         err = "cannot open segment temp file " + tmp_p;
@@ -1686,7 +1693,7 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
 
     const std::string rid = detail::checkpoint_hash(saved, ex);
     const auto final_p = std::filesystem::path(dir) / "ckpt" / (rid + ".ckpt");
-    const std::string tmp_p = final_p.string() + ".tmp";
+    const std::string tmp_p = unique_tmp(final_p);
     std::ofstream f(tmp_p, std::ios::binary);
     if (!f) {
         err = "cannot open checkpoint temp file " + tmp_p;

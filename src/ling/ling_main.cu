@@ -1341,9 +1341,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             std::fprintf(stderr, "ling ram: block pack failed: %s\n", err.c_str());
             return false;
         }
-        const std::string id = ling::kv_store::new_block_id(ram_flush_dir);
-        const uint64_t cap_b = (uint64_t) model.opts().restore_dir_max_mb * (1ULL << 20);
-        if (!ling::paging_restore::save_segment_file(ram_flush_dir, id, one, b.n_tokens, payload, err, cap_b, false)) {
+        const std::string id = ling::kv_store::content_segment_id(payload, one, b.n_tokens);
+        if (!ling::paging_restore::save_segment_file(ram_flush_dir, id, one, b.n_tokens, payload, err, 0, false)) {
             std::fprintf(stderr, "ling ram: block flush failed: %s\n", err.c_str());
             return false;
         }

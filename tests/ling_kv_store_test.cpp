@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,55 @@ int main() {
         assert(mat.mla_lat == snap.mla_lat && mat.states == snap.states);
     }
 
+    // Re-saving a snapshot that shares the first two 2-token blocks must not
+    // rewrite those shards.  Only the changed last block gets new files.
+    std::map<std::string, std::filesystem::file_time_type> before_mtime;
+    for (const auto& de : std::filesystem::directory_iterator(root / "segments"))
+        if (de.path().extension() == ".seg")
+            before_mtime[de.path().filename().string()] = de.last_write_time();
+    {
+        auto snap2 = snap;
+        snap2.tokens[4] = 9;
+        snap2.states[0][0] += 1.0f;
+        for (int l = 0; l < 2; ++l) {
+            auto& lat = snap2.mla_lat[(size_t) l];
+            for (size_t i = 32; i < lat.size(); ++i) lat[i] = (uint8_t) (lat[i] ^ 0x5a);
+            auto& kpe = snap2.mla_kpe[(size_t) l];
+            for (size_t i = 8; i < kpe.size(); ++i) kpe[i] = (uint16_t) (kpe[i] + 1);
+        }
+        std::string e2;
+        if (!save(snap2, ex, opt, e2)) {
+            std::cerr << "second save failed: " << e2 << "\n";
+            return 1;
+        }
+        size_t segs2 = 0;
+        for (const auto& de : std::filesystem::directory_iterator(root / "segments"))
+            if (de.path().extension() == ".seg") ++segs2;
+        assert(segs2 == 8);  // 4 reused shards + 2 new shards for the changed last block
+        for (const auto& kv : before_mtime) {
+            const auto p = root / "segments" / kv.first;
+            assert(std::filesystem::exists(p));
+            assert(std::filesystem::last_write_time(p) == kv.second);  // not rewritten
+        }
+        std::vector<RestoreSnapshotData> out2;
+        if (!load(opt.root, ex, opt.cap_bytes, out2, &logs) || out2.size() != 2) {
+            std::cerr << "load after second save failed\n";
+            return 1;
+        }
+        for (const auto& r : out2) {
+            if (r.tokens == snap.tokens) {
+                assert(r.mla_lat == snap.mla_lat && r.mla_kpe == snap.mla_kpe);
+                assert(r.states == snap.states && r.convs == snap.convs);
+            } else if (r.tokens == snap2.tokens) {
+                assert(r.mla_lat == snap2.mla_lat && r.mla_kpe == snap2.mla_kpe);
+                assert(r.states == snap2.states && r.convs == snap2.convs);
+            } else {
+                std::cerr << "unexpected snapshot in load result\n";
+                return 1;
+            }
+        }
+    }
+
     if (!touch(opt.root, snap.tokens, err)) {
         std::cerr << "touch failed: " << err << "\n";
         return 1;
@@ -133,9 +184,22 @@ int main() {
                               std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) std::cerr << "copy failed: " << ec.message() << "\n";
         assert(!ec);
+        ling::kv_index::Db idx;
+        std::string ierr0;
+        assert(idx.open(root.string(), ierr0));
+        std::vector<ling::kv_index::CkptRow> rows;
+        assert(idx.load_all(rows, ierr0) && rows.size() == 2);
+        std::set<std::string> shared;
+        for (const auto& s : rows[0].segs)
+            for (const auto& t : rows[1].segs)
+                if (s.hash == t.hash) shared.insert(s.hash);
+        assert(!shared.empty());
         std::filesystem::path victim;
         for (const auto& de : std::filesystem::directory_iterator(bad_root / "segments")) {
-            if (de.path().extension() == ".seg") { victim = de.path(); break; }
+            const auto stem = de.path().stem().string();
+            if (de.path().extension() == ".seg" && shared.count(stem)) {
+                victim = de.path(); break;  // corrupt a shard shared by both checkpoints
+            }
         }
         assert(!victim.empty());
         {
@@ -149,7 +213,7 @@ int main() {
             f.write(&c, 1);
         }
         std::vector<RestoreSnapshotData> bad_cat;
-        assert(ling::kv_store::load_catalog(bad_root.string(), ex, bad_cat, &logs) && bad_cat.size() == 1);
+        assert(ling::kv_store::load_catalog(bad_root.string(), ex, bad_cat, &logs) && bad_cat.size() == 2);
         RestoreSnapshotData bad_mat;
         assert(!ling::kv_store::materialize(bad_root.string(), ex, bad_cat[0], bad_mat, err));
         ling::kv_index::Db db;

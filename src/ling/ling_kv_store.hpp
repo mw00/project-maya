@@ -21,8 +21,10 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
+#include "ling_hash.hpp"
 #include "ling_kv_index.hpp"
 #include "ling_restore.hpp"
 
@@ -51,6 +53,34 @@ inline std::string new_block_id(const std::string& root) {
         if (!std::filesystem::exists(paging_restore::seg_file(root, std::string(b, 32)), ec) || ec)
             return std::string(b, 32);
     }
+}
+
+// Deterministic content id for a packed segment.  The id is two seeded XXH3
+// digests (128-bit) over the payload plus the layout that produced it, so an
+// unchanged prefix block resolves to the same .seg file.  new_block_id() is
+// still kept for callers that need an opaque unique id; the segment header
+// checksum remains the integrity check on read.
+inline std::string content_segment_id(const std::vector<uint8_t>& payload,
+                                      const sys::RestoreExpect& ex,
+                                      uint32_t n_tokens) {
+    ling::hash::Xxh3 h1(0x9e3779b97f4a7c15ULL);
+    ling::hash::Xxh3 h2(0xbf58476d1ce4e5b9ULL);
+    auto mix = [&](const void* p, size_t n) { h1.update(p, n); h2.update(p, n); };
+    const uint32_t ver = paging_restore::kSegFormatVersion;
+    mix(&ver, sizeof ver);
+    mix(&n_tokens, sizeof n_tokens);
+    mix(&ex.mla_lat_row_bytes, sizeof ex.mla_lat_row_bytes);
+    mix(&ex.mla_kpe_row_bytes, sizeof ex.mla_kpe_row_bytes);
+    mix(&ex.key.kv_q8, sizeof ex.key.kv_q8);
+    mix(ex.key.model_id.data(), ex.key.model_id.size());
+    mix(ex.key.quant_tag.data(), ex.key.quant_tag.size());
+    mix(ex.key.engine_version.data(), ex.key.engine_version.size());
+    mix(&ex.key.gguf_fingerprint, sizeof ex.key.gguf_fingerprint);
+    mix(payload.data(), payload.size());
+    char b[33] = {};
+    std::snprintf(b, sizeof b, "%016llx%016llx",
+                  (unsigned long long) h1.digest(), (unsigned long long) h2.digest());
+    return std::string(b, 32);
 }
 
 struct Options {
@@ -134,6 +164,46 @@ inline void upsert_index(const std::string& root, const paging_restore::SegCheck
     }
 }
 
+// Ask the SQLite index to make room for `reserve` bytes before new shards are
+// written.  This is the only cap path used by kv_store: it deletes whole old
+// checkpoints and their unreferenced shards, so it cannot leave stale refs.
+inline bool reserve_index_cap(const std::string& root, uint64_t cap_bytes,
+                              uint64_t reserve,
+                              const std::unordered_set<std::string>& protect,
+                              std::string& err) {
+    if (cap_bytes == 0 || reserve == 0) return true;
+    kv_index::Db idx;
+    if (!idx.open(root, err)) return false;
+    return idx.evict(cap_bytes, reserve, std::string(), nullptr, err, &protect);
+}
+
+// Conservative ckpt-file size estimate used for cap reservation only; the real
+// size is recorded from the file by upsert_index().
+inline uint64_t checkpoint_reserve_bytes(const sys::RestoreSnapshotData& snap,
+                                         const std::vector<std::vector<paging_restore::SegRef>>& refs,
+                                         const sys::RestoreExpect& ex) {
+    uint64_t b = paging_restore::kCkptFixedHeaderBytes;
+    auto add = [&](uint64_t x) { if (!sys::checked_add_u64(b, x, b)) b = UINT64_MAX; };
+    add((uint64_t) snap.tokens.size() * sizeof(int32_t));
+    add((uint64_t) snap.pics.size() * (sizeof(int64_t) + sizeof(uint64_t)));
+    for (const auto& v : snap.states) add((uint64_t) v.size() * sizeof(float));
+    for (const auto& v : snap.convs) add((uint64_t) v.size() * sizeof(float));
+    for (const auto& block : refs)
+        for (const auto& r : block) add(r.hash16.size() + sizeof(int32_t));
+    add(ex.key.model_id.size() + ex.key.quant_tag.size() + ex.key.engine_version.size());
+    return b;
+}
+
+inline bool ckpt_file_exists(const std::string& root, const std::string& rid) {
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(root) / "ckpt" / (rid + ".ckpt"), ec) && !ec;
+}
+
+inline void remove_ckpt_file(const std::string& root, const std::string& rid) {
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(root) / "ckpt" / (rid + ".ckpt"), ec);
+}
+
 // Writes a snapshot.  The caller still owns the live KV; this only reads host
 // bytes, so it is safe to call while the engine is serving (it is synchronous).
 inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect& ex,
@@ -172,79 +242,107 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
     const size_t n_blocks = (n_tok + opt.seg_tok - 1) / opt.seg_tok;
     std::vector<std::vector<paging_restore::SegRef>> layer_segs(n_blocks);
 
-    // Parallel writes must not race the directory-cap scan in save_segment_file.
-    // Reserve the whole payload once, then write with max_dir_bytes=0; the final
-    // checkpoint save still enforces the cap and the existence check below
-    // catches a cap that is too small for this snapshot.
-    uint64_t reserve = 0;
-    for (size_t off = 0; off < n_tok; off += opt.seg_tok) {
-        const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
-        uint64_t one = 0, all = 0;
-        if (!sys::checked_mul_u64(cnt, ex.mla_lat_row_bytes, one) ||
-            !sys::checked_add_u64(one, (uint64_t) cnt * ex.mla_kpe_row_bytes, one) ||
-            !sys::checked_mul_u64(one, n_mla, all) ||
-            !sys::checked_add_u64(reserve, all + paging_restore::kSegFixedHeaderBytes, reserve)) {
-            err = "kv-store segment reserve size overflow";
-            return false;
-        }
-    }
-    if (opt.cap_bytes > 0) {
-        if (!paging_restore::enforce_paging_dir_cap(opt.root, opt.cap_bytes, reserve,
-                                                   nullptr, &err)) return false;
-    }
+    // Build checkpoint refs and discover which shards are genuinely new.
+    // Segment ids are content-derived, so an unchanged prefix block resolves to
+    // an existing .seg file and is referenced, never rewritten.
+    auto pack_one = [&](size_t off, uint32_t cnt, uint32_t l,
+                        std::vector<uint8_t>& payload) -> bool {
+        sys::RestoreExpect one = ex;
+        one.n_mla_layers = 1;
+        const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * lrow;
+        const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
+        std::vector<std::vector<uint8_t>> lat(1);
+        std::vector<std::vector<uint16_t>> kpe(1);
+        lat[0].assign(lp, lp + (size_t) cnt * lrow);
+        kpe[0].assign(kp, kp + (size_t) cnt * kpe_elems);
+        std::string lerr;
+        return paging_restore::pack_segment_payload(one, lat, kpe, cnt, payload, lerr);
+    };
 
-    std::atomic<size_t> next_block{0};
-    std::atomic<bool> failed{false};
-    std::mutex err_mu;
-    std::string first_err;
-    auto write_block = [&](size_t bi) {
+    std::vector<std::pair<size_t, uint32_t>> pending;  // (block, layer)
+    std::unordered_set<std::string> protect;
+    uint64_t all_bytes = 0;
+    for (size_t bi = 0; bi < n_blocks; ++bi) {
         const size_t off = bi * opt.seg_tok;
         const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
         auto& refs = layer_segs[bi];
         refs.resize(n_mla);
-        sys::RestoreExpect one = ex;
-        one.n_mla_layers = 1;
         for (uint32_t l = 0; l < n_mla; ++l) {
-            if (failed.load(std::memory_order_relaxed)) return;
-            const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * lrow;
-            const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
-            std::vector<std::vector<uint8_t>> lat(1);
-            std::vector<std::vector<uint16_t>> kpe(1);
-            lat[0].assign(lp, lp + (size_t) cnt * lrow);
-            kpe[0].assign(kp, kp + (size_t) cnt * kpe_elems);
+            std::vector<uint8_t> payload;
+            if (!pack_one(off, cnt, l, payload)) {
+                err = "kv-store segment pack failed";
+                return false;
+            }
+            const std::string h = content_segment_id(payload, ex, cnt);
+            refs[(size_t) l] = {h, (int) cnt};
+            protect.insert(h);
+            uint64_t sb = 0;
+            if (!sys::checked_add_u64((uint64_t) payload.size(),
+                                      paging_restore::kSegFixedHeaderBytes, sb) ||
+                !sys::checked_add_u64(all_bytes, sb, all_bytes)) {
+                err = "kv-store segment reserve size overflow";
+                return false;
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(paging_restore::seg_file(opt.root, h), ec) || ec)
+                pending.emplace_back(bi, l);
+        }
+    }
+
+    // The SQLite index is the single eviction authority.  Never delete files
+    // behind its back here: that is what left stale refs and missing-block
+    // cold-flush failures.  Make room by evicting whole old checkpoints first,
+    // then index the new checkpoint and evict again with it protected.
+    uint64_t reserve = all_bytes;
+    if (!sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
+        err = "kv-store checkpoint reserve size overflow";
+        return false;
+    }
+    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve, protect, err)) return false;
+
+    std::atomic<size_t> next_pending{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::string first_err;
+    auto write_pending = [&]() {
+        for (;;) {
+            const size_t k = next_pending.fetch_add(1, std::memory_order_relaxed);
+            if (k >= pending.size() || failed.load(std::memory_order_relaxed)) return;
+            const size_t bi = pending[k].first;
+            const uint32_t l = pending[k].second;
+            const size_t off = bi * opt.seg_tok;
+            const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
             std::vector<uint8_t> payload;
             std::string lerr;
-            if (!paging_restore::pack_segment_payload(one, lat, kpe, cnt, payload, lerr)) {
+            if (!pack_one(off, cnt, l, payload)) {
                 std::lock_guard<std::mutex> lock(err_mu);
-                if (first_err.empty()) first_err = lerr;
+                if (first_err.empty()) first_err = "kv-store segment pack failed";
                 failed.store(true, std::memory_order_relaxed);
                 return;
             }
-            const std::string h = new_block_id(opt.root);
+            sys::RestoreExpect one = ex;
+            one.n_mla_layers = 1;
+            const std::string h = content_segment_id(payload, ex, cnt);
+            std::error_code already;
+            if (std::filesystem::exists(paging_restore::seg_file(opt.root, h), already) && !already)
+                continue;
             if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, lerr, 0, false)) {
                 std::lock_guard<std::mutex> lock(err_mu);
                 if (first_err.empty()) first_err = lerr;
                 failed.store(true, std::memory_order_relaxed);
                 return;
             }
-            refs[(size_t) l] = {h, (int) cnt};
         }
     };
 
-    const int threads = std::max(1, std::min<int>(write_threads_from_env(), (int) n_blocks));
-    if (threads <= 1 || n_blocks <= 1) {
-        for (size_t bi = 0; bi < n_blocks; ++bi) write_block(bi);
+    const int threads = std::max(1, std::min<int>(write_threads_from_env(), (int) pending.size()));
+    if (threads <= 1 || pending.empty()) {
+        write_pending();
     } else {
         std::vector<std::thread> pool;
         pool.reserve((size_t) threads);
         for (int t = 0; t < threads; ++t) {
-            pool.emplace_back([&]() {
-                for (;;) {
-                    const size_t bi = next_block.fetch_add(1, std::memory_order_relaxed);
-                    if (bi >= n_blocks || failed.load(std::memory_order_relaxed)) break;
-                    write_block(bi);
-                }
-            });
+            pool.emplace_back([&]() { write_pending(); });
         }
         for (auto& th : pool) th.join();
     }
@@ -260,7 +358,12 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
     ck.n_kv = (int) n_tok;
     ck.layer_segs = std::move(layer_segs);
 
-    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, opt.cap_bytes)) return false;
+    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
+    const bool ckpt_existed = ckpt_file_exists(opt.root, rid);
+    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, 0)) {
+        if (!ckpt_existed) remove_ckpt_file(opt.root, rid);
+        return false;
+    }
 
     // A cap that is smaller than one snapshot can evict the shards we just
     // wrote.  Detect that here instead of leaving an unrecoverable checkpoint.
@@ -269,13 +372,13 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
             std::error_code ec;
             if (!std::filesystem::exists(paging_restore::seg_file(opt.root, sr.hash16), ec) || ec) {
                 err = "kv-store cap is smaller than the snapshot being written";
+                if (!ckpt_existed) remove_ckpt_file(opt.root, rid);
                 return false;
             }
         }
     }
 
     // The index is best-effort: a broken index must not lose the snapshot bytes.
-    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
     if (rid_out) *rid_out = rid;
     upsert_index(opt.root, ck, rid, opt);
     if (std::getenv("MAYA_LING_KV_TIMING")) {
@@ -323,17 +426,43 @@ inline bool save_checkpoint_refs(const sys::RestoreSnapshotData& snap,
         }
     }
 
-    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, opt.cap_bytes)) return false;
+    std::unordered_set<std::string> protect;
+    uint64_t reserve = 0;
+    for (const auto& block : ck.layer_segs) {
+        for (const auto& sr : block) {
+            protect.insert(sr.hash16);
+            std::error_code sec;
+            const uint64_t sz = std::filesystem::file_size(
+                paging_restore::seg_file(opt.root, sr.hash16), sec);
+            if (sec) { err = "kv-store cannot size referenced block " + sr.hash16; return false; }
+            if (!sys::checked_add_u64(reserve, sz, reserve)) {
+                err = "kv-store checkpoint reserve size overflow";
+                return false;
+            }
+        }
+    }
+    if (!sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
+        err = "kv-store checkpoint reserve size overflow";
+        return false;
+    }
+    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve, protect, err)) return false;
+
+    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
+    const bool ckpt_existed = ckpt_file_exists(opt.root, rid);
+    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, 0)) {
+        if (!ckpt_existed) remove_ckpt_file(opt.root, rid);
+        return false;
+    }
     for (const auto& block : ck.layer_segs) {
         for (const auto& sr : block) {
             std::error_code ec;
             if (!std::filesystem::exists(paging_restore::seg_file(opt.root, sr.hash16), ec) || ec) {
                 err = "kv-store checkpoint refs were evicted by the cap";
+                if (!ckpt_existed) remove_ckpt_file(opt.root, rid);
                 return false;
             }
         }
     }
-    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
     if (rid_out) *rid_out = rid;
     upsert_index(opt.root, ck, rid, opt);
     return true;
