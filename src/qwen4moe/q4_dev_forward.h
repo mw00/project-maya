@@ -15,6 +15,7 @@
 #pragma once
 #include "gpu/q4a_common.h"
 #include "gpu/q4a_fast.h"
+#include "gpu/q4a_head.h"
 #include "q4_dev.h"
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
@@ -131,19 +132,14 @@ struct q4a_fb {
     q4a_state     st{};                    // qsa_pool / qsa_keep (the unfinished pool), ple_conv (the history)
     q4a_state     ka{};                    // qsa_keep: the whole-cell raw keys of this layer (base null: none kept)
     const q4_step * step = nullptr;        // optional device step header (for graph-safe n0/slot/n_pools/pool0)
+    uint8_t *     snap_base   = nullptr;   // optional per-token snapshots [T-1] (ple_conv)
+    uint64_t      snap_stride = 0u;
 };
 
-// Power-of-2 KV split bucket for graph-stable FlashDecoding dispatch (T <= 8).
+// Coarse KV split bucket for graph-stable FlashDecoding dispatch (T <= 8): keeps 1..2048 in a single bucket so
+// multi-T speculative graphs capture once instead of re-capturing at every 64/128/256/512/1024 boundary.
 inline int32_t q4_attn_ns_bucket(int32_t max_keep) {
-    const int32_t c = (max_keep + 63) / 64;
-    if (c <= 1) {
-        return 1;
-    }
-    int32_t p = 1;
-    while (p < c && p < 64) {
-        p <<= 1;
-    }
-    return p;
+    return max_keep <= 2048 ? 32 : 64;
 }
 
 class q4_dev_fb {
@@ -220,6 +216,20 @@ class q4_dev_fb {
         (void) l;
         (void) a;
     }
+    // Monotonic counter bumped whenever an internal device scratch buffer reallocates (graph cache invalidation).
+    virtual uint64_t scratch_gen() const { return 0; }
+    // Fast GPU top-10 of one logits row (bit-exact with q4k_draft_pick; used by MTP draft_p).
+    virtual bool topk10_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void topk10_row(const q4_launch & l, const float * logits, int32_t n, int32_t id_base, q4a_top * out) {
+        (void) l;
+        (void) logits;
+        (void) n;
+        (void) id_base;
+        (void) out;
+    }
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
@@ -289,6 +299,16 @@ struct q4_fwd {
     bool                 sym_ok    = false;
     const q4w_views *    sym_views = nullptr;
     std::vector<float *> sym_buf;
+    // in-pass speculative verify state snapshots [0 .. spec_snap_max - 2] (for zero-replay seq_cut)
+    bool                   spec_snap_on          = false;
+    int32_t                spec_snap_max         = 0;
+    uint8_t *              spec_snap_main        = nullptr;  // [K][sl->slot_bytes] (non-HTP)
+    uint8_t *              spec_snap_ple0        = nullptr;  // [K][ple_bytes] (HTP dev 0)
+    uint64_t               spec_snap_ple0_stride = 0;
+    std::vector<uint8_t *> spec_snap_htp;                    // [d] -> [K][htp_sl->slot_bytes] (HTP dev d)
+    float *                spec_snap_last_h      = nullptr;  // [K][hc_dim] (dev 0)
+    // MTP GPU draft_pick output buffers ([20] on dev 0, [10] on dev 1)
+    q4a_top *              draft_top[2]          = { nullptr, nullptr };
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
@@ -311,7 +331,7 @@ void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
 // One draft step of the MTP block (q4_ref.cpp mtp_step): the record's single input (its token row) with the hc-wide
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to
 // f.logits. The record's cells are the trunk's plus the drafts so far. Needs f.mtp.
-void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out);
+void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only = false);
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);

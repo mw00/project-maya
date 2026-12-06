@@ -588,6 +588,22 @@ struct runner {
         c.hist   = (int32_t) hp.ple_hist();
         c.st     = f.L.dev == 1 ? q4a_state{f.htp[1].state, f.htp_sl->slot_bytes, f.htp_sl->ple_hist}
                                 : state_at(f.sl->ple_hist);
+        if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max) {
+            if (f.L.dev == 1) {
+                if (f.spec_snap_htp.size() > 1 && f.spec_snap_htp[1] != nullptr && f.htp_sl->ple_hist != q4_none) {
+                    c.snap_base   = f.spec_snap_htp[1] + f.htp_sl->ple_hist;
+                    c.snap_stride = f.htp_sl->slot_bytes;
+                }
+            } else if (!f.htp.empty()) {
+                if (f.spec_snap_ple0 != nullptr) {
+                    c.snap_base   = f.spec_snap_ple0;
+                    c.snap_stride = f.spec_snap_ple0_stride;
+                }
+            } else if (f.spec_snap_main != nullptr && f.sl->ple_hist != q4_none) {
+                c.snap_base   = f.spec_snap_main + f.sl->ple_hist;
+                c.snap_stride = f.sl->slot_bytes;
+            }
+        }
         f.fb->fb(f.L, c);
     }
 
@@ -723,6 +739,11 @@ struct runner {
                 ga.ld_y          = (int32_t) vdl;
                 ga.wy            = nullptr;
                 ga.wy_floats     = 0;
+                if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && (size_t) k < f.spec_snap_htp.size() &&
+                    f.spec_snap_htp[(size_t) k] != nullptr) {
+                    ga.snap_base   = f.spec_snap_htp[(size_t) k];
+                    ga.snap_stride = f.htp_sl->slot_bytes;
+                }
                 f.ops->gdn_conv(f.L, ga);
                 f.ops->gdn_prep(f.L, ga);
                 if (f.fast && T >= 32 && ga.S <= 128) {
@@ -926,6 +947,10 @@ struct runner {
         g.ld_y      = (int32_t) d.vd;
         g.wy        = nullptr;
         g.wy_floats = 0;
+        if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && f.spec_snap_main != nullptr) {
+            g.snap_base   = f.spec_snap_main;
+            g.snap_stride = f.sl->slot_bytes;
+        }
         f.ops->gdn_conv(f.L, g);
         f.ops->gdn_prep(f.L, g);
         if (f.fast && T >= 32 && g.S <= 128) {
@@ -1858,6 +1883,11 @@ struct runner {
             ga.ld_y          = (int32_t) vdl;
             ga.wy            = nullptr;
             ga.wy_floats     = 0;
+            if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && (size_t) k < f.spec_snap_htp.size() &&
+                f.spec_snap_htp[(size_t) k] != nullptr) {
+                ga.snap_base   = f.spec_snap_htp[(size_t) k];
+                ga.snap_stride = f.htp_sl->slot_bytes;
+            }
             f.ops->gdn_conv(f.L, ga);
             f.ops->gdn_prep(f.L, ga);
             if (T >= 32 && ga.S <= 128) {
@@ -2463,6 +2493,9 @@ struct runner {
             }
         }
         if (last_h != nullptr) {
+            if (f.spec_snap_on && f.spec_snap_last_h != nullptr && T > 1 && T <= f.spec_snap_max) {
+                f.ops->copy(f.L, f.spec_snap_last_h, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+            }
             f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
         }
         if (st.n_out > 0) {
@@ -2580,6 +2613,9 @@ struct runner {
             }
         }
         if (last_h != nullptr) {
+            if (f.spec_snap_on && f.spec_snap_last_h != nullptr && T > 1 && T <= f.spec_snap_max) {
+                f.ops->copy(f.L, f.spec_snap_last_h, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+            }
             f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
@@ -2596,7 +2632,7 @@ struct runner {
     // ---- the MTP block (q4_ref.cpp mtp_ubatch): input t's token row (the record's; the block of the model file
     // drafts with the trunk's embedding) with the hc-wide h_in[t]; the attention layer n_layer with its own experts.
     // h_out: the residual of the single input (a draft step) is copied there and the MTP head's logits row written.
-    void mtp_block(const float * h_in, float * h_out) {
+    void mtp_block(const float * h_in, float * h_out, bool top_only = false) {
         const uint32_t il = hp.n_layer;
         if (f.plan->dev.layers.size() <= il) {
             throw error("GPU backend: the MTP block is not on the device");
@@ -2635,7 +2671,38 @@ struct runner {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
-            mm(f.plan->dev.output, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            const q4_wdesc & W = f.plan->dev.output;
+            if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(0)) {
+                if (W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 && W.tp->parts[1].dev == 1 &&
+                    f.tp_mb && f.draft_top[1] != nullptr && f.fb->topk10_supported(1) &&
+                    (uint64_t) d.E * sizeof(float) <= f.tp_mb_slot) {
+                    const q4_tp_part & P0 = W.tp->parts[0];
+                    const q4_tp_part & P1 = W.tp->parts[1];
+                    const q4_fwd_tp &  X1 = f.tp.at(1);
+                    const q4_launch    L1{ 1, q4_queue_compute };
+                    q4a_tp_xfer        tx0{};
+                    tx0.src[0] = B(B_CUR);
+                    tx0.dst[0] = X1.x;
+                    tx0.len[0] = (uint64_t) d.E * sizeof(float);
+                    f.fb->tp_mb_send(0, tx0);
+                    f.fb->tp_mb_recv(0, tx0);
+                    mm_on(L1, P1.w, X1.x, d.E, 1, X1.y, P1.rows);
+                    f.fb->topk10_row(L1, X1.y, P1.rows, P1.row0, f.draft_top[1]);
+                    q4a_tp_xfer tx1{};
+                    tx1.src[0] = f.draft_top[1];
+                    tx1.dst[0] = f.draft_top[0] + Q4A_DRAFT_K;
+                    tx1.len[0] = (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top);
+                    f.fb->tp_mb_send(1, tx1);
+                    mm_on(f.L, P0.w, B(B_CUR), d.E, 1, f.logits, P0.rows);
+                    f.fb->topk10_row(f.L, f.logits, P0.rows, 0, f.draft_top[0]);
+                    f.fb->tp_mb_recv(1, tx1);
+                } else {
+                    mm(W, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+                    f.fb->topk10_row(f.L, f.logits, (int32_t) hp.n_vocab, 0, f.draft_top[0]);
+                }
+            } else {
+                mm(W, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            }
         }
     }
 };
@@ -2731,7 +2798,7 @@ float * q4_dev_mtp_h(q4_fwd & f, int which) {
     return f.buf[(size_t) B_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
 }
 
-void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out) {
+void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only) {
     if (f.fb == nullptr || !f.mtp || (int) f.buf.size() != B_N) {
         throw q4::error("GPU backend: the MTP block is not set up");
     }
@@ -2739,7 +2806,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
-    r.mtp_block(h_in, h_out);
+    r.mtp_block(h_in, h_out, top_only);
 }
 
 void q4_dev_ops::mm_multi(const q4_launch & l, const q4a_mm * a, int n) {

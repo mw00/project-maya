@@ -89,9 +89,26 @@ to 7.4e-7 of max |y| (`tests/qwen4moe/test_fitq.cpp`).
   columns, each with its expert's code and unit from the descriptor's device arrays. Tiles of up to 64 columns on the
   matrix units (`q4k_fitq_ggemm`, `q4k_fitq_gout`) when the experts average 16 columns or more; otherwise tiles of up
   to 8 through the GEMV above (`q4k_fitq_item`: grid z picks the tile, its code chosen at run time), as in decode.
+- **Fast mode (`sm_80+`, default on unless `--repeatable` or `MAYA_Q4_GPU_EXACT=1`)**:
+  - **FITQ IMMA A8 (`gpu/q4k_fitq_imma.h`, `q4g_fitq.cu`)**: at load time, FITQ packed/plain8 tiles are repacked once on
+    GPU into `m16n8k32` `s8` tensor-core layout; inputs are fused-Hadamard-rotated and per-column/per-row `int8`
+    quantized (`q4k_fitq_rot_a8_*`), then multiplied via `mma.sync.aligned.m16n8k32.s32.s8.s8.s32` for both single
+    matrices (`T <= 8` GEMV and `T > 8` GEMM) and dynamically planned grouped MoE experts.
+  - **Attention, dense BF16/F32, norms, GDN (`gpu/q4k_attn_fast.h`, `q4k_fast_mm.h`, `q4k_gdn_fast.h`)**: Ampere+ F16
+    TC FlashAttention / FlashDecoding with coarse split-KV buckets (`ns_bkt = 32` for `<= 2048`, `64` above), dual
+    `cp.async16` BF16 TC GEMM + fused `hc_up_mix`, multi-warp vectorized RMSNorm/GEMV, and BF16 TC GDN WY chunk prefill.
+  - **On-device MoE & symmetric full-duplex 2-GPU TP2 (`gpu/q4k_moe_fast.h`, `q4k_tp_mailbox.h`)**: routing, tile
+    planning, dynamic SwiGLU, and local partial sums run entirely on GPU with zero host round-trips; a zero-copy mapped
+    pinned host mailbox with wave-pipelined full-duplex BF16 exchanges (`q4k_tp_xchg`) mirrors trunk HC/PLE/output/router
+    state across both GPUs (`sym_tp2`) so only 2 full-duplex exchanges per layer run with whole-step concurrent 2-GPU
+    CUDA graphs (`wg_cache_`, invalidated automatically via `scratch_gen()` on any scratch growth).
+  - **MTP drafting (`seq_cut` + GPU top-10 `draft_pick`)**: speculative verify steps (`T = 2..8`) capture per-token
+    intermediate GDN/PLE/`last_h` states in-pass so rejected rounds roll directly back to `len0 + keep` on device in
+    ~0.14 ms without `rp_take()` or `flush_carry()` replay; `draft_p()` runs 2-stage GPU top-10 across both cards
+    (80 B exchange, 160 B D2H) with bit-exact full-vocabulary tie-breaking.
 
-Not built yet: FITQ on the SYCL backend (the kernels are CUDA / HIP's), and a CUDA graph of the decode step (the
-engine has none for any format yet).
+Not built yet: FITQ on the SYCL backend (the kernels are CUDA / HIP's). `--repeatable` (or `MAYA_Q4_GPU_EXACT=1`)
+disables all fast-mode kernels and preserves the canonical bit-exact path untouched across 1-GPU, EP, TP2, and MTP.
 
 ## 5. Tiers, KV and several GPUs
 
@@ -235,24 +252,23 @@ of the BF16 model (`fitq eval` capture of the original checkpoint):
 
 | | KLD mean | top-1 same | PPL |
 | --- | --- | --- | --- |
-| maya-qwen4moe, FITQ 4.0 bpw, CUDA (one GPU, `--gpus 0,1` or `--tp 2`: the same bits) | 0.0616 | 90.1 % | 7.008 |
+| maya-qwen4moe, FITQ 4.0 bpw, CUDA `--repeatable` (1-GPU, EP, TP2: identical bits) | 0.0616 | 90.07 % | 7.008 |
+| maya-qwen4moe, FITQ 4.0 bpw, CUDA fast mode (`--gpus 0,1 --tp 2`) | 0.0619 | 90.31 % | 6.995 |
+| maya-qwen4moe, FITQ 4.0 bpw, CUDA fast mode (1-GPU / `--gpus 0,1` EP) | 0.0625 / 0.0631 | 90.26 % / 89.92 % | 7.018 / 6.983 |
 | fitq's own reference (A8 route) on the same positions | 0.0638 | 90.3 % | |
 | BF16 | 0 | 100 % | 7.054 |
 
-Speed, RTX 5060 Ti 16 GB cards (PCIe 3.0 x8, no peer access), greedy (`--ids`, `-n 128`): a 4,022-token prompt then
-128 tokens, and a 100-token prompt then its 74 tokens (to the end id). Every row of one model writes the same tokens:
+Speed on RTX 5060 Ti 16 GB cards (GPUs 4 & 5, PCIe 3.0 x8, no peer access), FITQ 4.0 bpw:
+- One-shot (`--prompt-ids`, `-n 256 --no-stop`, cold graph capture included): 4,022-token prompt and 100-token prompt.
+- Served (`--serve`, warm graph): 256-token answers (`--drafting off` and `--drafting mtp`).
 
-| Setup | 4K prompt | Decode at 4K | Decode, short |
-| --- | --- | --- | --- |
-| FITQ 4.0 bpw, one GPU (2,937 experts in pinned RAM), `--no-promote` | 18.6 s | 14.2 tokens/s | 19.6 tokens/s |
-| FITQ 4.0 bpw, one GPU, the hot cache (default) | 18.6 s | 17.5 tokens/s | 24.7 tokens/s |
-| FITQ 4.0 bpw, `--gpus 0,1` (every expert in VRAM) | 14.3 s | 22.9 tokens/s | 40.2 tokens/s |
-| FITQ 4.0 bpw, `--gpus 0,1 --tp 2` (the heads split) | 12.7 s | 23.2 tokens/s | 41.0 tokens/s |
-| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1` | 20.6 s | 20.5 tokens/s | |
-| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1 --tp 2` | 17.4 s | 21.6 tokens/s | |
+| Setup | 4K prompt | Decode at 4K | Short decode (1-shot) | `--serve` warm decode |
+| --- | --- | --- | --- | --- |
+| FITQ 4.0 bpw, one GPU (`--gpus 0`, 2,937 experts in RAM + hot cache) | 12.54 s | 38.8 tok/s | 33.5 tok/s | |
+| FITQ 4.0 bpw, `--gpus 0,1` (EP, all experts in VRAM) | 1.33 s | 83.9 tok/s | 89.4 tok/s | |
+| FITQ 4.0 bpw, `--gpus 0,1 --tp 2` (symmetric TP2, `--drafting off`) | **1.157 s** (`3,475 tok/s`) | **97.5 tok/s** | **98.1 tok/s** | **106.3–107.6 tok/s** |
+| FITQ 4.0 bpw, `--gpus 0,1 --tp 2` + `--drafting mtp` (default / `spec=4`) | **1.16 s** | | | **140–147 / 159.2 tok/s** |
+| FITQ 4.0 bpw, `--gpus 0,1 --tp 2 --repeatable` (canonical exact) | 12.7 s | 23.2 tok/s | 45.2 tok/s | |
 
-(The GGUF on one card starts without a VRAM cap now: 6,128 of its experts in VRAM, the same tokens as two cards; the
-upload had been giving every run without the heads split an unused copy of the trunk's head parts, 0.7 to 1 GB the plan
-did not count.) A decode step is bound by the host's round trips -
-the routing at every MoE layer, and the copies between the two GPUs without peer access - not by launches: GPU 0 is
-busy about three quarters of a decode step, and decode graphs do not change that (section 5).
+Under `--repeatable`, one GPU, `--gpus 0,1` EP, `--gpus 0,1 --tp 2`, and `--drafting mtp` (`spec=4` / `spec=8` with
+zero-replay `seq_cut`) all produce bit-for-bit identical greedy tokens and identical KLD (`0.061596`).

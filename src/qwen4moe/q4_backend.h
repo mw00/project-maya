@@ -164,6 +164,7 @@ struct append_options {
                                                 // smaller steps, never larger ones
     bool                 cvec       = false;    // this call's inputs run with the loaded control vector
     bool                 ablate     = false;    // ... with the refusal direction projected out of the writes
+    bool                 spec_cut   = false;    // speculative verify: backend may snapshot per-input states for seq_cut()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -242,6 +243,15 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+    // Fast speculative rollback: when append() ran with opt.spec_cut = true on T > 1 tokens and captured per-input
+    // intermediate states, seq_cut() rolls seq directly back to new_len (len0 < new_len < len0 + T) without a restore
+    // point or replaying the kept tokens. Returns true if cut; false falls back to seq_restore().
+    virtual int32_t       seq_cut_max() const { return 0; }
+    virtual bool          seq_cut(int32_t seq, int64_t new_len) {
+        (void) seq;
+        (void) new_len;
+        return false;
+    }
 
     // --- steering (optional) ------------------------------------------------------------------------------------
     // True when this backend applies a steer_table of that kind (set_steer and append_options).

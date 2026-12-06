@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <ostream>
@@ -148,11 +149,16 @@ int32_t spec_residual(const std::vector<std::pair<int32_t, double>> & p, const f
 
 // The row a step reads must be finite: a NaN there is the conversation's state dropped.
 void check_row(const float * row, uint32_t n_vocab, int64_t at) {
+    // IEEE-754 float is non-finite iff all 8 exponent bits (0x7f800000) are set; branchless scan vectorizes cleanly.
+    uint32_t bad = 0u;
     for (uint32_t i = 0; i < n_vocab; ++i) {
-        if (!std::isfinite(row[i])) {
-            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
-                             "dropped", (long long) at));
-        }
+        uint32_t u = 0u;
+        std::memcpy(&u, row + i, sizeof(u));
+        bad |= ((u & 0x7f800000u) == 0x7f800000u) ? 1u : 0u;
+    }
+    if (bad != 0u) {
+        throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
+                         "dropped", (long long) at));
     }
 }
 
@@ -769,10 +775,15 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.push_back(pending_);
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
     if (prop_.tokens.empty()) {
-        plan_.logits = logits_mode::last;
+        plan_.logits   = logits_mode::last;
+        plan_.spec_cut = false;
     } else {
-        plan_.logits = logits_mode::all;
-        if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
+        plan_.logits   = logits_mode::all;
+        const int32_t cut_max = s_.be->seq_cut_max();
+        plan_.spec_cut = carry_.empty() && cut_max >= 2 && (int64_t) plan_.input.size() <= (int64_t) cut_max;
+        if (plan_.spec_cut) {
+            rp_drop();
+        } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
             rp_drop();
             rp_ = s_.be->rp_take(s_.seq);
         }
@@ -865,10 +876,16 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
     const size_t keep = base_ + 1 + j;
     if (keep < n_in) {
-        s_.be->seq_restore(s_.seq, rp_.id);
-        s_.live->resize((size_t) rp_.pos);
-        carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
-        ++st_.rollbacks;
+        if (plan_.spec_cut && keep > 0 && s_.be->seq_cut(s_.seq, len0 + (int64_t) keep)) {
+            s_.live->resize((size_t) (len0 + (int64_t) keep));
+            carry_.clear();
+            ++st_.rollbacks;
+        } else {
+            s_.be->seq_restore(s_.seq, rp_.id);
+            s_.live->resize((size_t) rp_.pos);
+            carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+            ++st_.rollbacks;
+        }
     } else {
         carry_.clear();
     }
@@ -889,6 +906,7 @@ void spec_decoder::round() {
     ao.logits_out = &rows_;
     ao.cvec       = s_.cvec;
     ao.ablate     = s_.ablate;
+    ao.spec_cut   = p.spec_cut;
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);

@@ -10,6 +10,7 @@
 
 #include "q4_gpu.h"
 #include "q4a_fast.h"
+#include "q4a_head.h"
 #include "q4a_mm.h"
 #include "q4a_norm.h"
 #include "q4k_gemv.h"
@@ -1339,5 +1340,143 @@ Q4_DEV void q4k_norm_fast(const q4_item & it, unsigned char * lds, const q4a_nor
             }
             yr[i] = v;
         }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// Fast 2-stage top-10 of one logits row (bit-exact ordering with q4k_draft_pick: logit desc, id asc, NaN last).
+
+constexpr int    q4kf_topk10_blocks   = 32;
+constexpr size_t q4kf_topk10_part_lds = (size_t) (256 / 16) * (size_t) Q4A_DRAFT_K * sizeof(q4a_top);
+constexpr size_t q4kf_topk10_mrg_lds  = (size_t) q4kf_topk10_blocks * (size_t) Q4A_DRAFT_K * sizeof(q4a_top);
+
+Q4_DEV bool q4kf_top_before(float av, int32_t ai, float bv, int32_t bi) {
+    if (ai < 0) {
+        return false;
+    }
+    if (bi < 0) {
+        return true;
+    }
+    const bool an = av != av, bn = bv != bv;
+    if (an || bn) {
+        return an != bn ? bn : ai < bi;
+    }
+    return av > bv || (av == bv && ai < bi);
+}
+
+Q4_DEV void q4kf_top_insert(float * v, int32_t * id, float av, int32_t ai) {
+    if (!q4kf_top_before(av, ai, v[Q4A_DRAFT_K - 1], id[Q4A_DRAFT_K - 1])) {
+        return;
+    }
+    int p = 0;
+    while (p + 1 < Q4A_DRAFT_K && !q4kf_top_before(av, ai, v[p], id[p])) {
+        ++p;
+    }
+    for (int j = Q4A_DRAFT_K - 1; j > p; --j) {
+        v[j]  = v[j - 1];
+        id[j] = id[j - 1];
+    }
+    v[p]  = av;
+    id[p] = ai;
+}
+
+Q4_DEV void q4kf_top_merge(q4a_top * dst, const q4a_top * src) {
+    q4a_top out[Q4A_DRAFT_K];
+    int     ia = 0, ib = 0;
+    for (int j = 0; j < Q4A_DRAFT_K; ++j) {
+        const bool take_src = ib >= Q4A_DRAFT_K ? false
+                              : ia >= Q4A_DRAFT_K ? true
+                                                  : q4kf_top_before(src[ib].v, src[ib].id, dst[ia].v, dst[ia].id);
+        if (take_src) {
+            out[j] = src[ib];
+            ++ib;
+        } else {
+            out[j] = dst[ia];
+            ++ia;
+        }
+    }
+    for (int j = 0; j < Q4A_DRAFT_K; ++j) {
+        dst[j] = out[j];
+    }
+}
+
+template <int NT>
+Q4_DEV void q4k_topk10_part(const q4_item & it, unsigned char * lds, const float * logits, int32_t n, int32_t id_base,
+                            q4a_top * out_part) {
+    static_assert(NT == 256, "q4k_topk10_part: NT = 256");
+    constexpr int NB     = q4kf_topk10_blocks;
+    constexpr int STRIDE = NB * NT;
+    float         ov[Q4A_DRAFT_K], mv[Q4A_DRAFT_K];
+    int32_t       oi[Q4A_DRAFT_K], mi[Q4A_DRAFT_K];
+    Q4_UNROLL
+    for (int j = 0; j < Q4A_DRAFT_K; ++j) {
+        ov[j] = q4_neg_inf();
+        oi[j] = -1;
+    }
+    for (int i = it.bx() * NT + it.tid(); i < n; i += STRIDE) {
+        const float v = logits[i];
+        if (oi[Q4A_DRAFT_K - 1] < 0 || !(v < ov[Q4A_DRAFT_K - 1])) {
+            q4kf_top_insert(ov, oi, v, id_base + i);
+        }
+    }
+    Q4_UNROLL
+    for (int j = 0; j < Q4A_DRAFT_K; ++j) {
+        mv[j] = ov[j];
+        mi[j] = oi[j];
+    }
+    const int lb = q4_lane(it) & ~15;
+    for (int d = 1; d <= 15; ++d) {
+        const int src = lb + ((q4_lane16(it) + d) & 15);
+        for (int r = 0; r < Q4A_DRAFT_K; ++r) {
+            const float   v  = q4_shfl(it, ov[r], src);
+            const int32_t id = q4_shfl(it, oi[r], src);
+            q4kf_top_insert(mv, mi, v, id);
+        }
+    }
+    constexpr int NG = NT / 16;
+    q4a_top * tab    = q4_lds_take<q4a_top>(lds, (size_t) NG * Q4A_DRAFT_K);
+    if (q4_lane16(it) == 0) {
+        q4a_top * g = tab + (size_t) q4_group16(it) * Q4A_DRAFT_K;
+        for (int j = 0; j < Q4A_DRAFT_K; ++j) {
+            g[j].v  = mv[j];
+            g[j].id = mi[j];
+        }
+    }
+    q4_sync(it);
+    for (int step = 1; step < NG; step <<= 1) {
+        const int nmerge = NG / (2 * step);
+        for (int m = it.tid(); m < nmerge; m += NT) {
+            q4a_top *       dst = tab + (size_t) (m * 2 * step) * Q4A_DRAFT_K;
+            const q4a_top * src = dst + (size_t) step * Q4A_DRAFT_K;
+            q4kf_top_merge(dst, src);
+        }
+        q4_sync(it);
+    }
+    if (it.tid() < Q4A_DRAFT_K) {
+        out_part[(size_t) it.bx() * Q4A_DRAFT_K + it.tid()] = tab[it.tid()];
+    }
+}
+
+template <int NT>
+Q4_DEV void q4k_topk10_merge(const q4_item & it, unsigned char * lds, const q4a_top * part, q4a_top * out) {
+    static_assert(NT == 256, "q4k_topk10_merge: NT = 256");
+    constexpr int NB  = q4kf_topk10_blocks;
+    constexpr int TOT = NB * Q4A_DRAFT_K;
+    q4a_top *     tab = q4_lds_take<q4a_top>(lds, (size_t) TOT);
+    for (int i = it.tid(); i < TOT; i += NT) {
+        tab[i] = part[i];
+    }
+    q4_sync(it);
+    for (int step = 1; step < NB; step <<= 1) {
+        const int nmerge = NB / (2 * step);
+        for (int m = it.tid(); m < nmerge; m += NT) {
+            q4a_top *       dst = tab + (size_t) (m * 2 * step) * Q4A_DRAFT_K;
+            const q4a_top * src = dst + (size_t) step * Q4A_DRAFT_K;
+            q4kf_top_merge(dst, src);
+        }
+        q4_sync(it);
+    }
+    if (it.tid() < Q4A_DRAFT_K) {
+        out[it.tid()] = tab[it.tid()];
     }
 }

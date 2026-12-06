@@ -312,6 +312,16 @@ template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_row_entry(const
             float * y = a.y + t * D + r;
             *y        = *y + (a.c[t * D + r] + q4x_silu(sum));
         }
+        if (a.snap_base != nullptr && a.T > 1) {
+            for (int64_t ts = 1; ts < a.T; ++ts) {
+                float * sh = reinterpret_cast<float *>(a.snap_base + (uint64_t) (ts - 1) * a.snap_stride) +
+                             (int64_t) r * H;
+                for (int64_t j = 0; j < H; ++j) {
+                    const int64_t s = ts + j;
+                    sh[j]           = s < H ? hist[s] : a.a[(s - H) * D + r];
+                }
+            }
+        }
         for (int64_t j = 0; j < H; ++j) {
             const int64_t s = a.T + j;
             hist[j]         = s < H ? hist[s] : a.a[(s - H) * D + r];
@@ -735,6 +745,17 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_tp_xchg_entry(const q4a_tp_xchg a) {
     q4k_tp_xchg<256>(q4_item(), lds, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_topk10_part_entry(const float * logits, int32_t n, int32_t id_base,
+                                                             q4a_top * out_part) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_topk10_part<256>(q4_item(), lds, logits, n, id_base, out_part);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_topk10_merge_entry(const q4a_top * part, q4a_top * out) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_topk10_merge<256>(q4_item(), lds, part, out);
+}
+
 void q4fb_check() {
 #define Q4FB_CK(OP) q4g_check_kernel(&q4fb_elem_entry<OP>, q4fb_nt, "q4fb_elem<" #OP ">");
     Q4FB_CK(q4fb_embed)
@@ -802,6 +823,8 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_tp_send_entry, 256, "q4fb_tp_send");
     q4g_check_kernel(&q4fb_tp_recv_entry, 256, "q4fb_tp_recv");
     q4g_check_kernel(&q4fb_tp_xchg_entry, 256, "q4fb_tp_xchg");
+    q4g_check_kernel(&q4fb_topk10_part_entry, 256, "q4fb_topk10_part");
+    q4g_check_kernel(&q4fb_topk10_merge_entry, 256, "q4fb_topk10_merge");
 }
 
 // ================================================================================================================
@@ -852,7 +875,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
-        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &fq_z_, &x3_x_, &x3_p_, &att_p_, &gdn_wy_}) {
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &fq_z_, &x3_x_, &x3_p_, &att_p_, &gdn_wy_, &topk_part_}) {
             for (size_t d = 0; d < v->size(); ++d) {
                 try {
                     release((int) d, (*v)[d], q4_mem::device);
@@ -863,6 +886,27 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     void set_fast(bool on) override { fast_ = on; }
+
+    uint64_t scratch_gen() const override { return scratch_gen_; }
+
+    bool topk10_supported(int dev) const override {
+        (void) dev;
+        return fast_;
+    }
+
+    void topk10_row(const q4_launch & l, const float * logits, int32_t n, int32_t id_base, q4a_top * out) override {
+        if (n <= 0) {
+            return;
+        }
+        const uint64_t pfloats = ((uint64_t) q4kf_topk10_blocks * (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top) + 3u) / 4u;
+        q4a_top *      part    = reinterpret_cast<q4a_top *>(grow(topk_part_, topk_part_n_, l.dev, pfloats));
+        const q4g_stream_t s   = st(l);
+        auto * kp              = &q4fb_topk10_part_entry;
+        auto * km              = &q4fb_topk10_merge_entry;
+        Q4_LAUNCH(kp, dim3((unsigned) q4kf_topk10_blocks), dim3(256u), q4kf_topk10_part_lds, s, logits, n, id_base, part);
+        Q4_LAUNCH(km, dim3(1u), dim3(256u), q4kf_topk10_mrg_lds, s, part, out);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
 
     bool moe_gpu_supported(int dev) const override {
         return fast_ && is_sm80(dev);
@@ -1209,7 +1253,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 const int tb_cnt = (a.T + bq - 1) / bq;
                 const int base   = tb_cnt * a.nkv;
                 int       ns     = 1;
-                if (base < ncu && max_keep > 64) {
+                if (base < ncu && ((a.step != nullptr && a.T <= 8) || max_keep > 64)) {
                     const int target = (2 * ncu + base - 1) / base;
                     const int cap_k  = (a.step != nullptr && a.T <= 8) ? q4_attn_ns_bucket(max_keep)
                                                                        : ((max_keep + 63) / 64);
@@ -1225,11 +1269,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 fa.n_hg = 1;
                 fa.bq   = bq;
                 if (ns > 1) {
-                    const uint64_t o_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
-                    const uint64_t m_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
-                    float *        buf = grow(att_p_, att_pn_, l.dev, o_n + m_n);
-                    fa.part_o          = buf;
-                    fa.part_ml         = buf + o_n;
+                    const uint64_t o_n  = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
+                    const uint64_t m_n  = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
+                    const uint64_t need = a.T <= 8 ? std::max<uint64_t>(o_n + m_n, (uint64_t) 8 * (uint64_t) a.nh * 64u *
+                                                                                       ((uint64_t) a.kv.hd + 2u))
+                                                   : (o_n + m_n);
+                    float *        buf  = grow(att_p_, att_pn_, l.dev, need);
+                    fa.part_o           = buf;
+                    fa.part_ml          = buf + o_n;
                 }
                 auto * k = &q4fb_attn_tc_entry;
                 Q4_LAUNCH(k, dim3((unsigned) ns, (unsigned) base, 1u), dim3(128u), q4kf_tc_lds, s, fa);
@@ -1241,7 +1288,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 const int n_hg = (grp + 7) / 8;
                 const int base = a.T * a.nkv * n_hg;
                 int       ns   = 1;
-                if (base < ncu && max_keep > 32) {
+                if (base < ncu && ((a.step != nullptr && a.T <= 8) || max_keep > 32)) {
                     const int target = (2 * ncu + base - 1) / base;
                     const int cap_k  = (a.step != nullptr && a.T <= 8) ? q4_attn_ns_bucket(max_keep)
                                                                        : ((max_keep + 31) / 32);
@@ -1257,11 +1304,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 fa.n_hg = n_hg;
                 fa.bq   = 1;
                 if (ns > 1) {
-                    const uint64_t o_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
-                    const uint64_t m_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
-                    float *        buf = grow(att_p_, att_pn_, l.dev, o_n + m_n);
-                    fa.part_o          = buf;
-                    fa.part_ml         = buf + o_n;
+                    const uint64_t o_n  = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
+                    const uint64_t m_n  = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
+                    const uint64_t need = a.T <= 8 ? std::max<uint64_t>(o_n + m_n, (uint64_t) 8 * (uint64_t) a.nh * 64u *
+                                                                                       ((uint64_t) a.kv.hd + 2u))
+                                                   : (o_n + m_n);
+                    float *        buf  = grow(att_p_, att_pn_, l.dev, need);
+                    fa.part_o           = buf;
+                    fa.part_ml          = buf + o_n;
                 }
                 const size_t lb = (size_t) 8 * (size_t) a.kv.hd * 4u + 1280u;
                 if (a.kv.hd <= 256) {
@@ -1515,10 +1565,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q8_n_.resize((size_t) dev + 1, 0);
         }
         if (q8_n_[(size_t) dev] < floats) {
+            const uint64_t cap = std::max<uint64_t>(floats, 65536u);
             release(dev, q8_[(size_t) dev], q4_mem::device);
             q8_[(size_t) dev]   = nullptr;
-            q8_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
-            q8_n_[(size_t) dev] = floats;
+            q8_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) cap * sizeof(float), q4_mem::device));
+            q8_n_[(size_t) dev] = cap;
+            ++scratch_gen_;
         }
         return q8_[(size_t) dev];
     }
@@ -1529,10 +1581,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             n.resize((size_t) dev + 1, 0);
         }
         if (n[(size_t) dev] < floats) {
+            const uint64_t cap = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
+                                     ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
+                                     : floats;
             release(dev, v[(size_t) dev], q4_mem::device);
             v[(size_t) dev] = nullptr;
-            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
-            n[(size_t) dev] = floats;
+            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) cap * sizeof(float), q4_mem::device));
+            n[(size_t) dev] = cap;
+            ++scratch_gen_;
         }
         return v[(size_t) dev];
     }
@@ -1542,11 +1598,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             n.resize((size_t) dev + 1, 0);
         }
         if (n[(size_t) dev] < floats) {
+            const uint64_t cap = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
+                                     ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
+                                     : floats;
             release(dev, v[(size_t) dev], q4_mem::device);
             v[(size_t) dev] = nullptr;
-            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
-            n[(size_t) dev] = floats;
-            fill(q4_launch{ dev, q4_queue_compute }, v[(size_t) dev], 0, (size_t) floats * sizeof(float));
+            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) cap * sizeof(float), q4_mem::device));
+            n[(size_t) dev] = cap;
+            fill(q4_launch{ dev, q4_queue_compute }, v[(size_t) dev], 0, (size_t) cap * sizeof(float));
+            ++scratch_gen_;
         }
         return v[(size_t) dev];
     }
@@ -1581,8 +1641,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     std::vector<uint64_t>      fq_xn_, fq_pn_, fq_zn_;
     std::vector<float *>       x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
     std::vector<uint64_t>      x3_xn_, x3_pn_;
-    std::vector<float *>       att_p_, gdn_wy_;
-    std::vector<uint64_t>      att_pn_, gdn_wyn_;
+    std::vector<float *>       att_p_, gdn_wy_, topk_part_;
+    std::vector<uint64_t>      att_pn_, gdn_wyn_, topk_part_n_;
+    uint64_t                   scratch_gen_ = 0u;
     std::vector<int>           cu_;
     mutable std::vector<int>   sm80_;
     bool                  fast_ = false;

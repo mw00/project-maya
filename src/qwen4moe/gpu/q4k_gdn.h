@@ -140,6 +140,16 @@ Q4_DEV void q4k_gdn_conv(const q4_item & it, unsigned char * lds, const q4a_gdn 
         for (int i = 0; i + 1 < Q4K_GDN_DC_MAX; ++i) {
             win[i] = win[i + 1];
         }
+        if (a.snap_base != nullptr && t0 == 0 && t + 1 < T && k1 > 0) {
+            float * sp = reinterpret_cast<float *>(a.snap_base + (uint64_t) t * a.snap_stride + a.st.off) +
+                         (size_t) c * (size_t) k1;
+            Q4_UNROLL
+            for (int j = 0; j < Q4K_GDN_DC_MAX; ++j) {
+                if (j < k1) {
+                    sp[j] = win[j];
+                }
+            }
+        }
     }
     // the window after the step: inputs T - k1 .. T - 1, written by the first tile (the one that read it)
     if (t0 == 0) {
@@ -320,6 +330,14 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
         q4_sync(it);  // the lane sums of o and the next token's k and q; the d sums were read before it
         if (l == 0) {
             a.o[(size_t) t * (size_t) vd + (size_t) (h * S + j)] = q4k_gdn_sum16(ro) * scale;
+        }
+        if (a.snap_base != nullptr && t + 1 < T) {
+            float * ms = reinterpret_cast<float *>(a.snap_base + (uint64_t) t * a.snap_stride + a.ssm_off) +
+                         (size_t) row * S + (size_t) l * R;
+            Q4_UNROLL
+            for (int e = 0; e < R; ++e) {
+                ms[e] = m[e];
+            }
         }
     }
     Q4_UNROLL
