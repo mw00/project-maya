@@ -1529,6 +1529,7 @@ class dev_backend final : public q4::backend {
         tiers_->profile_out = knobs.profile_out;
         // a step that reads its selection back to the host (the routing profile, the experts on the drive)
         f_.host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
+        f_.group_mapped_experts = di.backend == "cuda";
 
         // the raw indexer keys' rows (see above), now that the plan names the QSA layers
         uint64_t kraw_at = 0;

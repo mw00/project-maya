@@ -586,11 +586,11 @@ struct runner {
         // (4.3's tiles and cols: the expert's rows, its slots' columns), silu(gate) * up, the shared expert as
         // before, one grouped launch of the down rows into the lane buffer, then the slots summed in slot order
         // with the router weights and the shared expert added. A slot's result does not depend on where it lands,
-        // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
-        // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
-        // (above) and keeps the batched path: the read-back is accounting, not placement.
+        // so this is the per-slot path's arithmetic. On CUDA the expert table can also point to mapped RAM; without
+        // a drive tier every routed row is readable from the device. A routing profile reads the selection back to
+        // the host (above) and keeps the batched path: the read-back is accounting, not placement.
         const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
-                        e.down.experts == nullptr && e.down.data != nullptr;
+                        (e.down.experts != nullptr ? f.group_mapped_experts : e.down.data != nullptr);
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles  = counts + ne;
