@@ -2560,8 +2560,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
                 st += " active=" + std::to_string(acts.size());
                 std::printf("%s\n", st.c_str());
+                std::fflush(stdout);   // (the line's own flush - a step without one did not pay the write)
             }
-            std::fflush(stdout);
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
@@ -2677,13 +2677,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dys.push_back(a.tok);
                     dix.push_back(i);
                 }
-                // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another
+                // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
+                // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
-                if (nd > 1 && !one_pass) {   // (more drafters than one pass holds - four with DSpark's block: a drafter
-                                             //  pass each cost more than their drafts won, so a token of each)
-                    for (int j : dix) tried[(size_t) j] = 0;
+                int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= it + 2)
+                if (nd > 1 && !one_pass && m.draft_block() >= 1)
+                    for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
+                        if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
+                if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
+                    for (int j : dix) tried[(size_t) j] = 0;   //  than their drafts won, so a token of each)
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
@@ -2691,6 +2695,45 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
+                    }
+                } else if (nd > 1) {
+                    // the groups launched together where the head is one GPU (each one's launch overlapping the
+                    // one before it on the GPU, their read backs draft_multi_take's one wait); a split head's
+                    // rounds one wait a group, as before
+                    const bool defer = m.can_defer_drafts();
+                    int gs[8], gj[8], gn[8], ng = 0;   // (the deferred groups: slot, first conversation, count)
+                    for (int j0 = 0; j0 < nd && !failed;) {
+                        int n = std::min(nd - j0, cap);
+                        while (n >= 2 && !m.can_draft_multi(&dsv[(size_t) j0], n)) --n;
+                        if (n >= 2 && defer && ng < 8) {
+                            const int sl = m.draft_multi_defer(&dsv[(size_t) j0], &dys[(size_t) j0], n, err);
+                            if ((failed = sl < 0) == false) gs[ng] = sl, gj[ng] = j0, gn[ng] = n, ++ng;
+                            j0 += n;
+                        } else if (n >= 2) {
+                            std::vector<std::vector<int>> dd;
+                            std::vector<std::vector<float>> cc;
+                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
+                            for (int j = 0; j < n && !failed; ++j) {
+                                drafts[(size_t) dix[(size_t) (j0 + j)]] = std::move(dd[(size_t) j]);
+                                confs[(size_t) dix[(size_t) (j0 + j)]] = std::move(cc[(size_t) j]);
+                            }
+                            j0 += n;
+                        } else {   // (one a group does not hold: alone, as nd == 1 drafts)
+                            bind(dsv[(size_t) j0]);
+                            failed = !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                              confs[(size_t) dix[(size_t) j0]], err);
+                            ++j0;
+                        }
+                    }
+                    for (int g = 0; g < ng; ++g) {   // (one wait covered them all; a failed round's groups taken
+                        std::vector<std::vector<int>> dd;   //  too, their stages free for the next round)
+                        std::vector<std::vector<float>> cc;
+                        const bool ok = m.draft_multi_take(gs[g], dd, cc, err);
+                        if (!ok) failed = true;
+                        for (int j = 0; ok && !failed && j < gn[g]; ++j) {
+                            drafts[(size_t) dix[(size_t) (gj[g] + j)]] = std::move(dd[(size_t) j]);
+                            confs[(size_t) dix[(size_t) (gj[g] + j)]] = std::move(cc[(size_t) j]);
+                        }
                     }
                 } else
                     for (int j = 0; j < nd && !failed; ++j) {
@@ -2768,12 +2811,32 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     }
                     if (!m.step_multi(sv.data(), tv.data(), nn, err)) cancel_all();
                     else {
+                        // the round's picks one sampler launch and one read back where every request is greedy on
+                        // the same settings (the serve traffic's common case); a mixed round a row its own, as before
+                        bool one = true;
+                        for (int i = 0; i < nn && one; ++i) {
+                            const Req &f = need[(size_t) 0]->r, &r = need[(size_t) i]->r;
+                            one = r.temperature <= 0.0f && r.logprobs < 0 && r.pen_n == f.pen_n &&
+                                  r.pen_repeat == f.pen_repeat && r.pen_freq == f.pen_freq &&
+                                  r.pen_present == f.pen_present && r.bias == f.bias;
+                        }
+                        std::vector<int> win;
+                        if (one) {
+                            penalties(need[(size_t) 0]->r);   // (every request's the same: the round's one setting)
+                            win = m.sample_multi_window(nn);
+                            one = (int) win.size() == nn;
+                            for (int i = 0; i < nn && one; ++i) one = win[(size_t) i] >= 0;
+                        }
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
-                            penalties(a.r);
+                            if (!one) penalties(a.r);
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
-                            a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
-                                                   a.counter++);
+                            if (one) {
+                                a.tok = win[(size_t) i];
+                                ++a.counter;   // (the window's picks the per-row calls' greedy ones: the same tokens)
+                            } else
+                                a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                                       a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
                             a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
@@ -2792,15 +2855,30 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         sv[(size_t) i] = need[(size_t) i]->seq;
                     }
                     if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
-                    else
+                    else {
+                        // the windows' greedy picks one sampler launch and one read back where every request is
+                        // greedy on the same settings (the serve traffic's common case); a mixed round a window
+                        // its own, as before
+                        std::vector<int> pre;
+                        bool pre_all = true;
+                        for (int i = 0; i < nn && pre_all; ++i) {
+                            const Req &f = need[(size_t) 0]->r, &r = need[(size_t) i]->r;
+                            pre_all = r.temperature <= 0.0f && r.pen_n == f.pen_n && r.pen_repeat == f.pen_repeat &&
+                                      r.pen_freq == f.pen_freq && r.pen_present == f.pen_present && r.bias == f.bias;
+                        }
+                        if (pre_all) {
+                            penalties(need[(size_t) 0]->r);   // (every request's the same: the round's one setting)
+                            pre_all = m.verify_multi_sample_all(pre, err);
+                            if (!pre_all) std::fprintf(stderr, "ds4: %s (the windows sample their own)\n", err.c_str());
+                        }
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
                             const std::vector<int>& d = drafts[(size_t) i];
-                            penalties(a.r);
+                            if (!pre_all) penalties(a.r);   // (its own settings: the round's one did not cover it)
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
                             int acc = 0, next = -1;
                             if (!m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
-                                                a.counter, acc, next, err)) {
+                                                a.counter, acc, next, err, pre_all ? &pre : nullptr)) {
                                 cancel_all();
                                 break;
                             }
@@ -2817,6 +2895,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
                             next_tok(a);
                         }
+                    }
                 }
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
