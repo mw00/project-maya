@@ -502,6 +502,47 @@ class GGUFTemplateEfforts(unittest.TestCase):
                 self.assertIn("Supported efforts are xhigh, high, low and off", str(e.exception))
 
 
+class EffortWordsByFamily(unittest.TestCase):
+    """#1541, the report's own call: ChatTemplate.render given a level and enable_thinking=True directly (a run config's
+    default reaches it so, server.py's default effort).  Qwen4's template is told its own words - high stays high, the
+    server's max is its xhigh - and Qwen3.8's (serve/chat_template.jinja) keeps the Qwen3.x map as before (QWEN_EFFORT:
+    high is its medium, max its xhigh).  auto tells neither template a level."""
+
+    LEVELS = ("low", "high", "max", "auto")
+
+    @staticmethod
+    def told(tpl, level):
+        """(the reasoning_effort the template itself received, and the prompt)"""
+        seen, real = {}, tpl.template
+
+        class Spy:
+            def render(self, **kw):
+                seen.update(kw)
+                return real.render(**kw)
+
+        tpl.template = Spy()
+        try:
+            prompt = tpl.render([{"role": "user", "content": "hi"}], None, add_generation_prompt=True,
+                                reasoning_effort=level, enable_thinking=True)
+        finally:
+            tpl.template = real
+        return seen.get("reasoning_effort"), prompt
+
+    def test_qwen4_gets_its_own_words(self):
+        tpl = ChatTemplate(ROOT / "tools" / "qwen4" / "chat_template.jinja")
+        self.assertTrue(tpl.qwen4)
+        got = {lv: self.told(tpl, lv) for lv in self.LEVELS}
+        self.assertEqual({lv: g[0] for lv, g in got.items()}, {"low": "low", "high": "high", "max": "xhigh", "auto": None})
+        self.assertEqual({lv: re.search(r"Reasoning effort is set to (\w+)\.", g[1]).group(1) for lv, g in got.items()},
+                         {"low": "low", "high": "high", "max": "xhigh", "auto": "high"})
+
+    def test_qwen38_keeps_the_qwen3x_words(self):
+        tpl = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
+        self.assertFalse(tpl.qwen4)
+        self.assertEqual({lv: self.told(tpl, lv)[0] for lv in self.LEVELS},
+                         {"low": "low", "high": "medium", "max": "xhigh", "auto": None})
+
+
 class OffLikeNone(unittest.TestCase):
     """reasoning_effort "off" is read as "none" (thinking off) for every model, by every route that takes a level."""
 
