@@ -97,10 +97,9 @@ SOURCES = "sources.json"                  # beside tokenizer/: what it was made 
 # the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
 PLE_FLAG, MTP_FLAG, MMPROJ_FLAG = "--ple", "--mtp", "--mmproj"
 # The compute backends maya-qwen4moe is built with: the CPU reference always, and the GPU backends its build carries
-# (src/qwen4moe/q4_main.cpp: --backend cuda / hip, one of them a build; the SYCL kernels are in the tree but the
-# program has no --backend sycl path yet, so a SYCL build computes on the CPU and sycl is not listed).  A build asks
+# (src/qwen4moe/q4_main.cpp: --backend cuda / hip / sycl, one of them a build).  A build asks
 # the built program itself (engine_backends, its --backends line); ENGINE_BACKENDS stands for a build not made yet.
-ENGINE_BACKENDS = ("cpu", "cuda", "hip")
+ENGINE_BACKENDS = ("cpu", "cuda", "hip", "sycl")
 GPU_BACKENDS = ("cuda", "hip", "sycl")     # what a --backend may name; the engine's own list is ENGINE_BACKENDS
 BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's backend -> the engine's --backend
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
@@ -827,6 +826,18 @@ def hw_of(vrams, ram_gb: float, unified: bool = False):
     return QF.make_hw(gpus, ram_gb, unified=unified, os_name="linux", reserve_mib=0)
 
 
+def engine_cards(vrams) -> list:
+    """The graphics memory the engine's GPU backend really plans on: one card.  The backend computes on a single
+    device (src/qwen4moe/q4_dev_backend.cpp: "one device"; q4_main.cpp opens the first id of --gpus and nothing
+    else), so the fit counts that card alone - two 16 GB cards are 16 GB for every tensor of the model, not 32.
+    A model whose weights do not fit the card is not resident there: the plan keeps its hottest routed experts on the
+    GPU and the rest in RAM (q4_dev_tiers.cpp), which is the fit planner's gpu+ram mode.  The card is vrams[0]: the
+    engine's device 0, and maya.py starts the engine with CUDA_DEVICE_ORDER=PCI_BUS_ID, so that is the first card
+    the setup picked.  Integrated-memory PCs count one budget already (fit_verdict's unified branch)."""
+    cards = [float(v or 0) for v in (vrams or [])]
+    return cards[:1]
+
+
 def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parallel: int = 1, table=None) -> int:
     """The cache a context of ctx tokens asks for, bytes: 10 attention layers x 2 KV heads x 256 x 2 (K and V) x the
     format, the indexer's keys and the fixed DeltaNet state, plus the MTP layer's cache (docs/qwen4moe/GPU_DESIGN.md
@@ -845,7 +856,9 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
-    the disk).  unified: an integrated-memory PC, whose budget is apu_budget_gb.  An EXL3 quant is planned with its
+    the disk).  The cards are engine_cards' - the one the engine's GPU backend computes on (a second card does not
+    make a bigger model resident: what does not fit the card goes to RAM, the "gpu+ram" mode; #1559).
+    unified: an integrated-memory PC, whose budget is apu_budget_gb.  An EXL3 quant is planned with its
     manifest's figures (fit_table; man: the manifest, None: read).  Returns {"mode", "mode_name", "speed",
     "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
     import qwen4moe_fit as QF
@@ -857,7 +870,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
         hw = hw_of([budget], budget, unified=True)
         hw["ram_gib"] = float(ram_total_gb if ram_total_gb is not None else ram_gb)
     else:
-        hw = hw_of(vrams, ram_gb)
+        hw = hw_of(engine_cards(vrams), ram_gb)
     try:
         p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=plan_table)
     except (ValueError, OSError) as e:      # (a GGUF of the user's own: the planner has no table row for it)
@@ -973,7 +986,7 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
             t = QF.load_table()
             if all(n in t["quants"] for n in names):
                 hw = hw_of([apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]), ram_total_gb or ram_gb)]
-                           if unified else vrams,
+                           if unified else engine_cards(vrams),
                            (ram_total_gb or ram_gb) if unified else ram_gb, unified=unified)
                 best = QF.suggest(hw, kv=kv_of(kv), table=t)   # (its floor: room for a 256K context, D7)
                 if best["quant"] in names:
@@ -986,7 +999,7 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
         gpu = budget - room_gb(ctx, kv)
         both = gpu
     else:
-        gpu = sum(float(v or 0) for v in vrams) - room_gb(ctx, kv)
+        gpu = sum(engine_cards(vrams)) - room_gb(ctx, kv)     # (one card: the engine's device 0)
         both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
     fits = [n for n in names if main_gb(man, n) <= gpu]
     if fits:
@@ -1037,14 +1050,12 @@ def engine_backend(backend: str | None, exe=None) -> str:
 
 def cpu_note(backend: str | None, exe=None) -> str:
     """Why a config runs on the CPU, in one clause for the setup's line: the PC's backend is not in the engine's build
-    (an Intel card's SYCL kernels are not in the program yet, or a build from another PC), or the PC has no GPU.
+    (a build from another PC, or one made without that backend), or the PC has no GPU.
     exe: the built program - its own --backends line words the last clause after the build that was read; a build
     from before that line answers nothing (built_backends: None) and the clause is as it was."""
     b = BACKEND_OF.get(str(backend or ""))
     if b is None:
         return "this PC has no GPU the engine computes on"
-    if b == "sycl":
-        return "its SYCL kernels are not in the program yet (there is no --backend sycl path in it)"
     said = built_backends(exe)                     # (the program's own answer: the backends this build carries)
     if said is not None:
         if b in said:                              # (it carries it: this config runs on the CPU as it asks)
@@ -1380,19 +1391,23 @@ def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: b
 
 
 # ---------------------------------------------------------------------------------------------------- the config
-def engine_args(first: Path, ctx: int, kv: str, gpus: int, drafting: str, cal_file: Path,
+def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: Path,
                 reserve_gb: float | None = None, table: Path | None = None, mtp: Path | None = None,
                 mmproj: Path | None = None, backend: str = "cpu") -> list:
     """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
-    cache, the backend (none: the engine's default, the CPU), the GPUs as the engine counts them (0..N-1 of the
-    config's), the reserve, drafting, the options' files, the calibration store, and the expert profile - the one a
-    backend learned beside the store first, the shipped starting one otherwise."""
+    cache, the backend (none: the engine's default, the CPU), the GPU ids (the PC's own, which the engine opens with
+    CUDA_DEVICE_ORDER=PCI_BUS_ID - maya.py - so that --gpus 0 is the first card the setup picked; a count 0..N-1 is
+    taken as the ids), the reserve, drafting, the options' files, the calibration store, and the expert profile - the
+    one a backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
             "--kv", kv_of(kv)]
+    if isinstance(gpus, int):
+        gpus = list(range(max(0, gpus)))
+    gpus = [int(g) for g in (gpus or [])]
     if backend and backend != "cpu":
         args += ["--backend", backend]
-    if gpus > 1:
-        args += ["--gpus", ",".join(str(i) for i in range(gpus))]
+    if len(gpus) > 1:
+        args += ["--gpus", ",".join(str(i) for i in gpus)]
     if reserve_gb is not None:
         args += ["--reserve-gb", f"{reserve_gb:.1f}"]
     args += ["--drafting", drafting]

@@ -89,7 +89,7 @@ void test_start(ctx_ops & ops) {
                     d, i.name.c_str(), i.arch.c_str(), i.warp, i.n_cu, (unsigned long long) (i.mem_total >> 20),
                     (unsigned long long) (i.mem_free >> 20), (unsigned long long) (i.max_alloc >> 20),
                     (unsigned long long) i.lds_max, (int) i.integrated);
-        CHECK(i.index == d && i.backend == "sycl" && i.warp == Q4_SYCL_SG && !i.graphs);
+        CHECK(i.index == d && i.backend == "sycl" && i.warp == Q4_SYCL_SG);
         CHECK(!i.arch.empty() && i.arch.find(' ') == std::string::npos);
         CHECK(i.mem_total > 0 && i.mem_free > 0 && i.mem_free <= i.mem_total && i.max_alloc > 0 && i.lds_max > 0);
         CHECK(!i.mma_f16 && !i.mma_bf16 && !i.dot_i8);
@@ -256,10 +256,29 @@ void test_events(ctx_ops & ops) {
 }
 
 void test_graphs(ctx_ops & ops) {
-    CHECK(throws([&] { ops.graph_begin(on(0, 0)); }));
-    CHECK(throws([&] { ops.graph_end(on(0, 0)); }));
-    CHECK(throws([&] { ops.graph_launch(on(0, 0), 0); }));
-    ops.graph_free(0);  // nothing to free: ignored
+    if (!ops.info(0).graphs) {
+        CHECK(throws([&] { ops.graph_begin(on(0, 0)); }));
+        CHECK(throws([&] { ops.graph_end(on(0, 0)); }));
+        CHECK(throws([&] { ops.graph_launch(on(0, 0), 0); }));
+        ops.graph_free(0);  // nothing to free: ignored
+    } else {
+        uint8_t * a = static_cast<uint8_t *>(ops.alloc(0, 256, q4_mem::device));
+        uint8_t * b = static_cast<uint8_t *>(ops.alloc(0, 256, q4_mem::device));
+        ops.fill(on(0, 0), a, 0x5a, 256);
+        ops.fill(on(0, 0), b, 0x00, 256);
+        ops.sync(on(0, 0));
+        ops.graph_begin(on(0, 0));
+        ops.copy(on(0, 0), b, a, 256);
+        const int g = ops.graph_end(on(0, 0));
+        ops.graph_launch(on(0, 0), g);
+        ops.sync(on(0, 0));
+        std::vector<uint8_t> h(256, 0);
+        ops.copy(on(0, 0), h.data(), b, 256);
+        CHECK(h[0] == 0x5a && h[255] == 0x5a);
+        ops.graph_free(g);
+        ops.release(0, a, q4_mem::device);
+        ops.release(0, b, q4_mem::device);
+    }
     alignas(16) unsigned char none[64] = {};
     CHECK(throws([&] { ops.attn(on(0, 0), *reinterpret_cast<const q4a_attn *>(none)); }));
 }

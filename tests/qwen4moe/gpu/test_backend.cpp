@@ -7,8 +7,12 @@
 //   logits   prompt rows (logits all) and greedy decode rows: N(1e-5) per row (||y - r|| <= 1e-5 ||r|| and
 //            max |y - r| <= 1e-4 max |r|); argmax equal wherever the reference's top-two margin is above 1e-3
 //   chunked  the same prompt in steps of 5 inputs = one step (bit for bit)
+//   prefill  the batched prompt path of the MoE (grouped experts, design 4.7) = the per-slot path (bit for bit)
 //   restore  a restore point taken inside the prompt, restored, the rest appended again = the first run (bit for bit)
 //   copy     seq_copy, then the same token on both = the same row (bit for bit)
+//   taps     the tap rows of a prompt and two inputs against the reference's: N(1e-5)
+//   graphs   steps of up to 8 inputs replay a captured graph (the emulation records and replays it as CUDA does), so
+//            the chunked check (steps of 5 against one eager step) also holds graphs to eager runs, bit for bit
 //   draft    with the model's MTP block on both: before each decode step draft_p (3 drafts, p_min 0) gives the
 //            reference's tokens and probabilities (within 1e-4), and leaves the sequence as it was (the decode rows
 //            after it still match); after a restore the drafts equal those of the first run (bit for bit)
@@ -33,19 +37,59 @@
 //            (Q4_EMU_DEVICES, set to 2 here unless given), a GPU build when the machine has two
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
-// Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
+// Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>; through
+// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>). Usage: run
+// from the repository root.
 
-#include "gpu/q4g_ctx.cu"
-#include "gpu/q4g_decode.cu"
-#include "gpu/q4g_elem.cu"
-#include "gpu/q4g_fitq.cu"
-#include "gpu/q4g_gemm.cu"
-#include "gpu/q4g_gdn.cu"
-#include "gpu/q4g_gemv.cu"
-#include "gpu/q4g_norm.cu"
-#include "gpu/q4g_selftest.cu"
-#include "gpu/q4g_exl3.cu"
-#include "gpu/q4g_backend.cu"
+#if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
+#    include "sycl/q4s_ctx.cpp"
+#    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_elem.cpp"
+#    include "sycl/q4s_gdn.cpp"
+#    include "sycl/q4s_gemm.cpp"
+#    include "sycl/q4s_gemv.cpp"
+#    include "sycl/q4s_gemvf.cpp"
+#    include "sycl/q4s_hc.cpp"
+#    include "sycl/q4s_head.cpp"
+#    include "sycl/q4s_moe.cpp"
+#    include "sycl/q4s_norm.cpp"
+#    include "sycl/q4s_pfil.cpp"
+#    include "sycl/q4s_ple.cpp"
+#    include "sycl/q4s_qsa.cpp"
+#    include "sycl/q4s_selftest.cpp"
+#    include "sycl/q4s_backend.cpp"
+#else
+#    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
+#    include "gpu/q4g_attn.cu"
+#    include "gpu/q4g_attn_fast.cu"
+#    include "gpu/q4g_decode.cu"
+#    include "gpu/q4g_elem.cu"
+#    include "gpu/q4g_exl3.cu"
+#    include "gpu/q4g_fitq.cu"
+#    include "gpu/q4g_gdn.cu"
+#    include "gpu/q4g_gdn_fast.cu"
+#    include "gpu/q4g_gemm_tc.cu"
+#    include "gpu/q4g_pf_tc.cu"
+#    include "gpu/q4g_attn_pf.cu"
+#    include "gpu/q4g_gemm.cu"
+#    include "gpu/q4g_gemvf.cu"
+#    include "gpu/q4g_gemvp.cu"
+#    include "gpu/q4g_gemv.cu"
+#    include "gpu/q4g_gemvx.cu"
+#    include "gpu/q4g_dec_mm.cu"
+#    include "gpu/q4g_hc.cu"
+#    include "gpu/q4g_head.cu"
+#    include "gpu/q4g_hcfast.cu"
+#    include "gpu/q4g_moe.cu"
+#    include "gpu/q4g_moefast.cu"
+#    include "gpu/q4g_norm.cu"
+#    include "gpu/q4g_ple.cu"
+#    include "gpu/q4g_qsa.cu"
+#    include "gpu/q4g_selftest.cu"
+#    include "gpu/q4g_pfil.cu"
+#    include "gpu/q4g_backend.cu"
+#endif
 
 #include "q4_convo.h"
 #include "q4_model.h"
@@ -97,7 +141,7 @@ row_cmp compare(const std::vector<float> & y, const std::vector<float> & r, int6
             if (r[r0 + i] > r[r0 + ar]) {
                 ar2 = ar;
                 ar  = (int) i;
-            } else if (ar2 < 0 || (i != ar && r[r0 + i] > r[r0 + ar2])) {
+            } else if (i != ar && (ar2 < 0 || r[r0 + i] > r[r0 + ar2])) {  // never the best itself
                 ar2 = (int) i;
             }
         }
@@ -529,6 +573,8 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         std::vector<float> rc   = append(*cpu, sc, p, q4::logits_mode::all);
         std::printf("  cpu prompt done\n");
         std::vector<float> rg   = append(*gpu, sg, p, q4::logits_mode::all);
+        CHECK(rg.size() == rc.size() && rc.size() == p.size() * (size_t) V, "%s: prompt rows %zu, cpu %zu",
+              name.c_str(), rg.size() / (size_t) V, rc.size() / (size_t) V);
         check_n((std::string(kv) + " prompt rows").c_str(), compare(rg, rc, V), eps);
         // greedy decode from the reference's tokens
         std::vector<float> lc(rc.end() - V, rc.end()), lg;
@@ -588,6 +634,19 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         const int32_t s2 = gpu->seq_new();
         std::vector<float> rk = append(*gpu, s2, p, q4::logits_mode::all, 5);
         CHECK(compare(rk, rg, V).same, "%s: steps of 5 differ from one step", name.c_str());
+        // prefill: the batched prompt path (the slots grouped by expert, one grouped GEMM over each expert's slots,
+        // the down rows in the lane buffer, the slots summed in slot order) = the per-slot path, bit for bit: both
+        // run the canonical bodies, only the order the slots are computed in changes
+        {
+            q4::gpu_backend_options gp = go;
+            gp.prefill                 = 1;
+            auto               gpu2    = q4::make_gpu_backend(*m, gp);
+            const int32_t      s5      = gpu2->seq_new();
+            std::vector<float> rp      = append(*gpu2, s5, p, q4::logits_mode::all);
+            CHECK(compare(rp, rg, V).same, "%s: the batched prompt path differs from the per-slot one", name.c_str());
+            std::printf("  %-28s %s\n", "prefill = per-slot",
+                        compare(rp, rg, V).same ? "bit for bit" : "DIFFERS");
+        }
         // copy: s2 becomes sg's copy; the same token on both gives the same row
         gpu->seq_copy(sg, s2);
         CHECK(gpu->seq_len(s2) == gpu->seq_len(sg), "%s: seq_copy length", name.c_str());
@@ -619,11 +678,97 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         CHECK(d1 == d2 && q1 == q2 && (int) d1.size() == (mtp ? 4 : 0), "%s: drafts after a restore differ",
               name.c_str());
         gpu->rp_free(ar.snaps[0].id);
+        // verify window: multi-round window appends cut back to 1..4 kept inputs match fresh runs bit for bit
+        {
+            CHECK(gpu->info().verify_window >= 4, "%s: verify_window %d < 4", name.c_str(),
+                  gpu->info().verify_window);
+            const int32_t sw  = gpu->seq_new();
+            const int32_t ref = gpu->seq_new();
+            append(*gpu, sw, p, q4::logits_mode::none);
+            append(*gpu, ref, p, q4::logits_mode::none);
+            std::vector<int32_t> stream = tokens(60, (uint32_t) V, 313);
+            size_t               pos    = 0;
+            for (int round = 0; round < 5 && pos + 5 < stream.size(); ++round) {
+                const int wlen = 2 + (round % 4);  // 2..5
+                const int keep = 1 + (round % wlen);
+                std::vector<int32_t> win_in(stream.begin() + (ptrdiff_t) pos,
+                                            stream.begin() + (ptrdiff_t) (pos + (size_t) wlen));
+                std::vector<int32_t> kept_in(win_in.begin(), win_in.begin() + keep);
+                std::vector<float>   rw, rr;
+                q4::seq_input        si;
+                si.n      = (int64_t) win_in.size();
+                si.tokens = win_in.data();
+                q4::append_options ao;
+                ao.logits        = q4::logits_mode::all;
+                ao.logits_out    = &rw;
+                ao.verify_window = true;
+                gpu->append(sw, si, ao);
+                gpu->window_keep(sw, gpu->seq_len(sw) - (int64_t) (wlen - keep));
+                CHECK(gpu->seq_len(sw) == gpu->seq_len(ref) + keep, "%s: window_keep length round %d",
+                      name.c_str(), round);
+                rr = append(*gpu, ref, kept_in, q4::logits_mode::all);
+                CHECK(rw.size() == (size_t) wlen * (size_t) V &&
+                          std::equal(rr.begin(), rr.end(), rw.begin()),
+                      "%s: window rows differ from kept prefix (round %d, keep %d/%d)",
+                      name.c_str(), round, keep, wlen);
+                std::vector<int32_t> dw, dr;
+                std::vector<float>   pw, pr;
+                gpu->draft_p(sw, stream[pos + (size_t) keep], 3, 0.0f, dw, pw);
+                gpu->draft_p(ref, stream[pos + (size_t) keep], 3, 0.0f, dr, pr);
+                CHECK(dw == dr && pw == pr, "%s: drafts after window_keep differ (round %d)",
+                      name.c_str(), round);
+                pos += (size_t) keep;
+            }
+            const std::vector<int32_t> nxt = {stream[pos]};
+            const std::vector<float>   nw  = append(*gpu, sw, nxt, q4::logits_mode::last);
+            const std::vector<float>   nr  = append(*gpu, ref, nxt, q4::logits_mode::last);
+            CHECK(compare(nw, nr, V).same, "%s: next row after 5 verify-window rounds differs", name.c_str());
+            // contract refusals: calling window_keep without an active window, or out-of-range length
+            std::string why;
+            CHECK(refused([&] { gpu->window_keep(sw, gpu->seq_len(sw)); }, why),
+                  "%s: window_keep without active window was accepted", name.c_str());
+            {
+                q4::seq_input      si;
+                int32_t            two[2] = {1, 2};
+                si.n                      = 2;
+                si.tokens                 = two;
+                q4::append_options ao;
+                ao.logits        = q4::logits_mode::none;
+                ao.verify_window = true;
+                gpu->append(sw, si, ao);
+                const int64_t cur = gpu->seq_len(sw);
+                CHECK(refused([&] { gpu->window_keep(sw, cur - 2); }, why),
+                      "%s: window_keep below window start was accepted", name.c_str());
+                CHECK(refused([&] { gpu->window_keep(sw, cur + 1); }, why),
+                      "%s: window_keep past window end was accepted", name.c_str());
+                gpu->window_keep(sw, cur - 1);
+            }
+            gpu->seq_free(sw);
+            gpu->seq_free(ref);
+            std::printf("  %-28s bit for bit (5 rounds + refusals)\n", "verify window");
+        }
         // taps: one row per input of the last append, per layer
         CHECK(gpu->tap_layers({0, 1}), "%s: tap_layers", name.c_str());
         append(*gpu, s3, {5, 6}, q4::logits_mode::none);
         std::vector<float> tr;
         CHECK(gpu->tap_read(s3, tr) && tr.size() == (size_t) (2 * 2 * m->hp().n_embd), "%s: tap_read", name.c_str());
+        // the tap rows against the reference's: the prompt, then two inputs, on a fresh sequence of each
+        gpu->seq_free(s2);
+        const int32_t s4 = gpu->seq_new();
+        CHECK(cpu->tap_layers({0, 1}), "%s: the reference's tap_layers", name.c_str());
+        cpu->seq_clear(sc);
+        append(*cpu, sc, p, q4::logits_mode::none);
+        append(*gpu, s4, p, q4::logits_mode::none);
+        append(*cpu, sc, {5, 6}, q4::logits_mode::none);
+        append(*gpu, s4, {5, 6}, q4::logits_mode::none);
+        std::vector<float> tc, tg;
+        CHECK(cpu->tap_read(sc, tc) && gpu->tap_read(s4, tg) && tc.size() == tg.size() &&
+                  tg.size() == (size_t) (2 * 2 * m->hp().n_embd),
+              "%s: tap rows %zu, reference %zu", name.c_str(), tg.size(), tc.size());
+        if (tc.size() == tg.size() && !tc.empty()) {
+            check_n("f32 tap rows", compare(tg, tc, m->hp().n_embd), eps);
+        }
+        cpu->tap_layers({});
     }
 }
 
@@ -969,7 +1114,8 @@ int main(int argc, char ** argv) {
 #if defined(Q4_GPU_EMU)
     setenv("Q4_EMU_DEVICES", "2", 0);  // expert parallel needs a second device (a value given wins)
 #endif
-    std::vector<std::string> names = {"q4tiny-full", "q4tiny-split", "q4tiny-sparse", "q4tiny-wide"};
+    // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
+    std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     if (argc > 1) {
         names.assign(argv + 1, argv + argc);
     }
@@ -1011,7 +1157,8 @@ int main(int argc, char ** argv) {
     for (const std::string & n : names) {
         try {
             const bool full = full_all || n == names[0];
-            run_model(n, std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, full ? 3 : 2, full);
+            run_model(n, std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : (n == "q4tiny-sparse" ? 20 : 10),
+                      full ? 3 : 2, full);
         } catch (const std::exception & e) {
             CHECK(false, "%s: %s", n.c_str(), e.what());
         }

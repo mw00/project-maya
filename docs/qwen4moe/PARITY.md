@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 17, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
 
 Rows: 115 (done 42, partial 26, planned 22, open 2, n/a 23).
 
@@ -800,7 +800,7 @@ The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair sl
 
 serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files
 
-- Branches: 7 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
+- Branches: 8 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
 
 ### server-own
 
@@ -2545,6 +2545,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "glm" [family]` | maya | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "hy4" [family]` | hy4 | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
+| `serve/server.py` | `child_env` | `models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env [family]` | qwen4moe | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") == "ling" and "spec" in info [engine_kind]` | ling | drafting-mode |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |

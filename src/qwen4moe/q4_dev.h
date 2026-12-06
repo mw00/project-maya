@@ -29,7 +29,8 @@ struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (n
 struct q4a_hc;      // gpu/q4a_hc.h (G6)
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
-struct q4a_attn;    // gpu/q4a_attn.h (G8): attention prep, attention, merge
+struct q4a_attn;    // gpu/q4a_attn.h (G8): attention, merge
+struct q4a_attn_prep;  // gpu/q4a_attn.h (G8): attention prep
 struct q4a_qsa;     // gpu/q4a_attn.h (G8): indexer pools, scores, top-k
 struct q4a_gdn;     // gpu/q4a_gdn.h (G9)
 struct q4a_ple;     // gpu/q4a_ple.h (G10)
@@ -145,7 +146,7 @@ class q4_dev_ops {
     virtual void moe_fill(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7 prefill: slot lists
     virtual void moe_up(const q4_launch & l, const q4a_moe & a)        = 0;  // 4.7
     virtual void moe_down(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7
-    virtual void attn_prep(const q4_launch & l, const q4a_attn & a)    = 0;  // 4.8.2
+    virtual void attn_prep(const q4_launch & l, const q4a_attn_prep & a) = 0;  // 4.8.2
     virtual void qsa_pool(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.3
     virtual void qsa_score(const q4_launch & l, const q4a_qsa & a)     = 0;  // 4.8.5
     virtual void qsa_topk(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.6
@@ -193,7 +194,7 @@ class q4_dev_ops {
     X(moe_fill, q4a_moe)   \
     X(moe_up, q4a_moe)     \
     X(moe_down, q4a_moe)   \
-    X(attn_prep, q4a_attn) \
+    X(attn_prep, q4a_attn_prep) \
     X(qsa_pool, q4a_qsa)   \
     X(qsa_score, q4a_qsa)  \
     X(qsa_topk, q4a_qsa)   \
@@ -325,9 +326,10 @@ struct gpu_backend_options {
     std::string        kv_type      = "f16";          // "f16", "q8", "f32"
     bool               mtp          = false;          // MTP block alongside (draft())
     bool               repeatable   = false;          // canonical paths only (5.3)
+    int                prefill      = -1;             // batched prompt steps (4.7): -1 = with the fast paths, off
+                                                      // with --repeatable; 0 / 1 forces it (MAYA_Q4_GPU_PREFILL)
     // decode graphs (6.3; q4_dev_ops::seg_begin): a small step's segments between the host's round trips recorded and
-    // replayed as graphs. Off by default: on two RTX 5060 Ti a decode step is bound by the routing's round trips, not
-    // by launches (the host keeps ahead of the GPU), and a replay's start costs what the launches did
+    // replayed as graphs (whole-step graphs and per-layer graphs are enabled separately on fast paths)
     bool               graphs       = false;
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
@@ -336,6 +338,7 @@ struct gpu_backend_options {
     int                cpu_lane_max_t = 8;            // max step T using CPU lane for non-VRAM experts
     int                direct_io    = -1;             // Direct I/O SSD reads: -1 auto, 0 off, 1 on
     int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
     // KV streaming: the KV pages in pinned RAM (read in place by the GPU) but every sequence's newest kv_resident
     // cells in VRAM, older pages moving out as it grows. -1 auto (when the plan puts the KV pages in RAM: a long
     // context VRAM is short for), 0 off (pages in VRAM, or all of them in RAM), 1 on, 2 auto and also where the pages

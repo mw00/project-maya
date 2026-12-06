@@ -75,12 +75,16 @@ struct q4a_attn_prep {
 // (ceil(pools_cap/4)). Members in order: cells before n0 from the state's unfinished block (raw keys in the KV
 // type), the others from kraw rounded through the KV type; acc = first, acc = acc + next, acc = acc*(1/kp), RMSNorm
 // (eps), * k_norm, RoPE at the pool's row (q4a_rope_pool_rows) -> the pooled key in the KV type (q4a_pool_key).
-// q4k_qsa_tail<64>, grid (1), launched after it: the step's cells from max(n_pools*kp, n0) to n0 + T - 1 go to the
-// unfinished block at index c % kp, rounded to the KV type.
+// q4k_qsa_tail<64>, grid (1), launched after it: every cell of the step goes to the whole-cell rows (ka, when its base
+// is not null) rounded to the KV type, and the cells from max(n_pools*kp, n0) to n0 + T - 1 to the unfinished block at
+// index c % kp.
 struct q4a_qsa_pool {
     q4a_seq       seq;
     q4a_kv        kv;
     q4a_state     st;                                  // the layer's unfinished block: [kp] rows of idim, kv_type
+    q4a_state     ka{};                                // the whole-cell rows of this layer: [n_ctx] rows, kv_type
+                                                       // (base null: the backend keeps none: a state record then has no
+                                                       // raw keys to re-pool a cut from)
     const float * kraw   = nullptr;  int32_t ldk = 0;  // [T][ldk]: idx_k output (raw keys, FP32)
     const float * k_norm = nullptr;                    // [idim]
     int32_t       kp = 0, idim = 0, n_rot = 0;
@@ -127,4 +131,13 @@ struct q4a_attn {
     float *         part = nullptr;      // [Ta][nh][64][hd + 2]
     float *         out  = nullptr;      // [T][nh][hd]: att*sigmoid(gate)
     float *         pregate = nullptr;   // [T][nh][hd]: att, when set
+};
+
+// The argument of the q4_dev_ops QSA family (q4_dev.h declares q4a_qsa): qsa_pool reads pool and pools_cap (the
+// most pools one step completes, q4_step_layout::pools_cap); qsa_score reads sel and max_pools (>= the record's
+// n_pools) and runs the score and the top-k of every sub-batch, so qsa_topk has nothing of its own. Host only.
+struct q4a_qsa {
+    q4a_qsa_pool pool;
+    q4a_qsa_sel  sel;
+    int32_t      pools_cap = 0, max_pools = 0;
 };

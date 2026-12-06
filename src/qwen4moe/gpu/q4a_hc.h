@@ -49,3 +49,10 @@ struct q4a_hc_combine {
     int32_t       hc;                   // streams
     int32_t       n_embd;               // stream width E
 };
+
+// The argument of the two q4_dev_ops families of this package (q4_dev.h declares q4a_hc): hc_up_mix reads mix,
+// hc_combine reads combine.
+struct q4a_hc {
+    q4a_hc_mix     mix;
+    q4a_hc_combine combine;
+};

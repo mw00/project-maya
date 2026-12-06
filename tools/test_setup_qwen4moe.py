@@ -10,6 +10,8 @@ on a fake install: no network, no GPU, no engine build.
     where the built engine takes its flag; Intel: text only, no drafting;
   - the config (its name, arguments, start command, reserve flag, a setup again keeping the user's choices), the
     calibration reset, the bench's chat format, the two-GPU mode said "not yet";
+  - --drafting auto's trial requests: serve/server.py's qwen4_draft_ids in the model's own tokenizer and template,
+    written once in the data folder and given to the engine at the start (MAYA_Q4_DRAFT_IDS) for auto alone;
   - the routing: a folder holding a Qwen4 MoE GGUF goes to qwen4moe, a Qwen3.8 one routes as before, a dense Qwen4 is
     refused with the detector's line (tools/qwen4moe_detect.py, used as it is);
   - needmorevramog's EXL3 quant (the manifest's "exl3"): offered beside the GGUFs and never suggested, its names, its
@@ -309,8 +311,12 @@ class Suggestion(unittest.TestCase):
         s = lambda vrams, ram, kv="q8", **kw: Q4S.suggested(self.man, vrams, ram, kv=kv, **kw)   # noqa: E731
         self.assertEqual(s([32.0], 64), "UD-Q5_K_XL")               # one V100 32 GB: a size up on the smaller cache
         self.assertEqual(s([32.0], 64, kv="f16"), "UD-Q4_K_XL")     # D7's starting point with the F16 cache
-        self.assertEqual(s([32.0, 32.0], 128), "UD-Q8_K_XL")        # two V100s
-        self.assertEqual(s([32.0] * 3, 192), "UD-Q8_K_XL")          # three V100s (BF16: by name only)
+        # (two and three V100s: the GPU backend of the engine build runs one device, so the fit counts one card -
+        #  engine_cards - and the same quant as one card is suggested; a second card does not make a bigger one
+        #  resident, it takes the experts that do not fit the card in RAM, which the picker says)
+        self.assertEqual(s([32.0, 32.0], 128), "UD-Q5_K_XL")
+        self.assertEqual(s([32.0] * 3, 192), "UD-Q5_K_XL")          # (BF16: by name only)
+        self.assertEqual(s([32.0, 32.0], 128, kv="f16"), "UD-Q4_K_XL")
         self.assertEqual(s([180.0], 12, unified=True, ram_total_gb=192), "UD-Q8_K_XL")   # 192 GB of unified memory
         self.assertEqual(s([12.0], 64), "UD-Q4_K_XL")               # Arc B580 12 GB + 64 GB RAM: experts in RAM
         self.assertEqual(s([24.0], 64), "UD-Q4_K_XL")               # (a 24 GB card: part of the experts in RAM)
@@ -358,8 +364,9 @@ class Suggestion(unittest.TestCase):
         self.assertIn("runs on the GPU at 32K", one["UD-Q4_K_XL"])  # (its main file fits the card)
         self.assertIn("runs on the GPU at 32K", one["UD-Q6_K_XL"])
         self.assertIn("runs on the GPU + RAM at 32K", one["UD-Q8_K_XL"])   # (the experts VRAM leaves over, in RAM)
-        two = rows_for([32.0, 32.0], 128)                          # two V100s: the largest quant on the cards
-        self.assertIn("runs on the GPU at 32K", two["UD-Q8_K_XL"])
+        two = rows_for([32.0, 32.0], 128)                          # two V100s: the fit counts one card (engine_cards)
+        self.assertIn("runs on the GPU at 32K", two["UD-Q6_K_XL"])
+        self.assertIn("runs on the GPU + RAM at 32K", two["UD-Q8_K_XL"])   # (40.5 GB: the experts over the card in RAM)
         apu = rows_for([118.0], 128, apu=True, total=128.0)        # an APU with 128 GB: one pool
         self.assertIn("runs in unified memory at 32K", apu["UD-Q8_K_XL"])
         cpu = rows_for([], 64)                                     # no GPU at all: the CPU computes it
@@ -382,8 +389,11 @@ class Suggestion(unittest.TestCase):
         self.assertEqual(big["mode"], "drive")                     # (113 GB: the rest is read from the drive)
         self.assertGreater(big["ssd_gb"], 0)
         self.assertTrue(big["runs"])                               # (never refused as too big)
+        # (#1559: two cards are one card for the fit: the GPU backend plans one device, so a 40.5 GB quant is not
+        #  resident on two 32 GB cards either - its experts over one card's room go to RAM)
         both = v("UD-Q8_K_XL", [32.0, 32.0], 128, ram_total_gb=128)
-        self.assertEqual(both["mode"], "gpu")                      # (two cards hold it whole)
+        self.assertEqual(both["mode"], "gpu+ram")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
         apu = v("UD-Q8_K_XL", [118.0], 128, unified=True, ram_total_gb=128)
         self.assertEqual(apu["mode"], "unified")                   # (an APU: one pool of 128 GB, one copy)
         cpu = v("UD-Q4_K_XL", [], 64, ram_total_gb=64)
@@ -392,6 +402,47 @@ class Suggestion(unittest.TestCase):
         arc = v("UD-Q4_K_XL", [12.0], 64, ram_total_gb=64)         # (an Arc B580 12 GB: 12 + the RAM)
         self.assertEqual(arc["mode"], "gpu+ram")
         self.assertEqual(Q4S.where_text(arc["mode"]), "on the GPU + RAM")
+
+
+# ---------------------------------------------------------------------------------------------------- the backends
+class TwoCardsSixteen(TempDir):
+    """#1559: a PC of two 16 GB cards (Linux, an RTX 4070 Ti SUPER 16 GB + a Tesla V100 16 GB, 64 GB of RAM), UD-Q5_K_S
+    at a 64K context on the Q8 cache.  The GPU backend of the engine build plans and computes on one device
+    (src/qwen4moe/q4_dev_backend.cpp), so the fit counts 16 GB of card, not 32: Q5_K_S is not resident there - 121 of
+    its 256 experts a layer stay on the card and the rest go to RAM - and the setup's line says what the engine maps
+    (the main file and its engram table, 41.3 GB) beside the one card.  Before the fix the planner's two-card layer
+    split read as "resident"; the engine then put everything on one card and died out of memory at its start."""
+
+    man = real_manifest()
+
+    def test_the_fit_counts_one_card_not_the_sum(self):
+        v = Q4S.fit_verdict("UD-Q5_K_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
+        self.assertEqual(v["mode"], "gpu+ram")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
+        plan = v["plan"]
+        self.assertEqual([g["index"] for g in plan["gpus"]], [0])          # (the one card the engine computes on)
+        self.assertLessEqual(plan["gpus"][0]["used"], 16 * 2 ** 30)         # (never above the card's 16 GiB)
+        self.assertGreater(plan["gpus"][0]["experts"], 0)                   # (what the card holds, on it)
+        self.assertLess(plan["gpus"][0]["experts_per_layer"], 256)
+        self.assertGreater(plan["ram"]["experts"], 0)                       # (the rest of the experts, in RAM)
+        # (the engine's log maps the main file and its engram table: 38.41 GiB, not the main file's 25.9 GB)
+        self.assertAlmostEqual(Q4S.main_gb(self.man, "UD-Q5_K_S"), 25.9, places=1)
+        self.assertAlmostEqual(Q4S.download_gb(self.man, "UD-Q5_K_S"), 41.3, places=1)
+
+    def test_a_quant_that_fits_the_card_stays_resident(self):
+        # (the fix takes nothing away where the engine really is resident: UD-IQ1_S is 9.1 GB of main file)
+        v = Q4S.fit_verdict("UD-IQ1_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
+        self.assertEqual(v["mode"], "gpu")
+        self.assertEqual(len(v["plan"]["gpus"]), 1)
+
+    def test_the_config_names_the_pcs_own_gpus(self):
+        two = {"backend": "cuda", "gpus": [{"index": 1, "vram_gb": 16.0}, {"index": 2, "vram_gb": 16.0}]}
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
+                                         backend="cuda"),                   # (the ids, not 0,1 of a count)
+                         ["--serve", "--model", "/m/a.gguf", "--max-context", "65536", "--kv", "q8",
+                          "--backend", "cuda", "--gpus", "1,2", "--drafting", "auto", "--cal-file", "/c.txt"])
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", 2, "auto", Path("/c.txt"), backend="cuda")[9:11],
+                         ["--gpus", "0,1"])                                     # (a count still means 0..N-1)
 
 
 # ---------------------------------------------------------------------------------------------------- the backends
@@ -427,7 +478,7 @@ class Backends(TempDir):
         self.assertEqual(Q4S.engine_backend("cuda", sycl), "cpu")
         nothing = self.root / "none"
         self.assertEqual(Q4S.engine_backend("cuda", nothing), "cuda")     # (not built yet: ENGINE_BACKENDS)
-        self.assertEqual(Q4S.engine_backend("intel", nothing), "cpu")
+        self.assertEqual(Q4S.engine_backend("intel", nothing), "sycl")    # (its SYCL backend is one of them now)
 
     def test_why_the_cpu(self):
         self.assertIn("SYCL", Q4S.cpu_note("intel"))
@@ -1017,6 +1068,121 @@ class Start(TempDir):
             self.assertTrue(maya.REPORT_LINES.search(line), line)
 
 
+# ---------------------------------------------------------------------------------------------------- drafting
+class Drafting(TempDir):
+    """--drafting auto: the requests maya-qwen4moe's first start on a PC measures drafting on, given the way maya-hy4's
+    and maya-ik2's are - serve/server.py's qwen4_draft_ids writes them in the model's own tokenizer and chat template,
+    once, into the data folder, and child_env hands them to the engine (MAYA_Q4_DRAFT_IDS) for auto alone."""
+
+    @staticmethod
+    def fake(seen):
+        """The model's tokenizer and template as serve/qwen4_tokenizer.py and serve/frontend.py give them."""
+        class Tok:
+            @staticmethod
+            def encode(text, parse_special=False):
+                seen.append((text, parse_special))
+                return [11, 22, 33]
+
+        class Chat:
+            def __init__(self, path):
+                pass
+
+            def render(self, msgs, enable_thinking=True):
+                return f"<u>{msgs[0]['content']}<a>{enable_thinking}"
+        return Tok, Chat
+
+    def test_the_setups_auto_start_measures_on_the_models_own_ids(self):
+        import serve.server as SV
+        path, _ = Start.config(self)                                   # (the config the setup writes: --drafting auto)
+        c = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(c["args"][c["args"].index("--drafting") + 1], "auto")
+        tok = Path(c["tokenizer"])
+        (tok / "merges.txt").write_text("a b\n", encoding="utf-8")
+        (tok / "chat_template.jinja").write_text("{{ messages[0]['content'] }} {{ enable_thinking }}",
+                                                 encoding="utf-8")
+        seen = []
+        Tok, Chat = self.fake(seen)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            env = SV.child_env(c)
+            ids = Path(env["MAYA_Q4_DRAFT_IDS"])
+            self.assertEqual(ids.parent, self.root / "data")
+            self.assertTrue(ids.name.startswith("qwen4-draft-ids-"))
+            body = ids.read_text(encoding="utf-8").splitlines()
+            self.assertEqual((body[0][:7], body[1:]), ("# maya:", ["11,22,33"] * len(SV.QWEN4_DRAFT_QS)))
+            self.assertEqual(len(seen), len(SV.QWEN4_DRAFT_QS))
+            self.assertTrue(all(p and t.endswith("<a>False") for t, p in seen))    # (thinking off)
+            self.assertEqual(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"], str(ids))       # (written once: not tokenized
+            self.assertEqual(len(seen), len(SV.QWEN4_DRAFT_QS))                    #  again at the next start)
+
+    def test_the_real_tokenizer_and_template_write_three_lines_of_ids(self):
+        """Nothing faked: the goldens' Qwen4 vocabulary written as a pack (as an install's tokenizer/ folder is) and
+        tools/qwen4's own chat template - so a change to Qwen4Tokenizer.encode's or ChatTemplate.render's shape fails
+        here, instead of hiding behind the function's "none of it" (a start that measures nothing)."""
+        import serve.server as SV
+        from serve import qwen4_tokenizer as Q4T
+        from serve.frontend import ChatTemplate
+        g = json.loads((ROOT / "tests" / "qwen4moe" / "tokenizer" / "goldens.json").read_text(encoding="utf-8"))
+        v = g["vocabularies"]["qwen4"]
+        tok = Q4T.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
+        pack = Q4T.write_pack_dir(tok, self.root / "tok")
+        (pack / "chat_template.jinja").write_bytes((ROOT / "tools" / "qwen4" / "chat_template.jinja").read_bytes())
+        chat = ChatTemplate(pack / "chat_template.jinja")
+        with mock.patch.object(SV, "ROOT", self.root):
+            ids = SV.qwen4_draft_ids({"tokenizer": str(pack)})
+            self.assertIsNotNone(ids)                                   # (the real path still gives the engine a file)
+            lines = ids.read_text(encoding="utf-8").splitlines()[1:]
+            self.assertEqual(len(lines), len(SV.QWEN4_DRAFT_QS))
+            for line, q in zip(lines, SV.QWEN4_DRAFT_QS):
+                got = [int(i) for i in line.split(",")]
+                rendered = chat.render([{"role": "user", "content": q}], enable_thinking=False)
+                self.assertTrue(got and max(got) < tok.n_vocab)
+                self.assertEqual(got, tok.encode(rendered, parse_special=True))
+                self.assertEqual(tok.decode(got), rendered)             # (the ids are that prompt, thinking closed)
+                self.assertTrue(rendered.endswith("<think></think>"), rendered[-40:])
+
+    def test_only_auto_and_every_tokenizer_its_own_file(self):
+        import serve.server as SV
+        path, _ = Start.config(self)
+        c = json.loads(path.read_text(encoding="utf-8"))
+        tok = Path(c["tokenizer"])
+        (tok / "merges.txt").write_text("a b\n", encoding="utf-8")
+        (tok / "chat_template.jinja").write_text("{{ messages[0]['content'] }}", encoding="utf-8")
+        seen = []
+        Tok, Chat = self.fake(seen)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            for how in ("off", "on", "mtp", "lookup", "mtp+lookup"):
+                c["args"][c["args"].index("--drafting") + 1] = how
+                self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))   # (the config says what to draft with)
+            # a config that names no mode at all (hand-edited, or written by anything but today's setup) starts in
+            # the engine's own default, auto: it measures too
+            at = c["args"].index("--drafting")
+            named = c["args"][at:at + 2]
+            del c["args"][at:at + 2]
+            self.assertIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))
+            c["args"][at:at] = named
+            c["args"][c["args"].index("--drafting") + 1] = "auto"
+            first = Path(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"])
+            (tok / "vocab.json").write_text('{"a": 1}', encoding="utf-8")   # (another model: another vocabulary)
+            second = Path(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"])
+            self.assertNotEqual(second, first)
+            self.assertEqual(sorted(p.name for p in (self.root / "data").iterdir()), sorted([first.name, second.name]))
+            with mock.patch.dict(os.environ, {"MAYA_Q4_DRAFT_IDS": str(self.root / "mine.txt")}):
+                self.assertEqual(SV.child_env(c)["MAYA_Q4_DRAFT_IDS"], str(self.root / "mine.txt"))
+        (tok / "vocab.json").write_text('{"a": 2}', encoding="utf-8")   # (a vocabulary with no file yet)
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=None):
+            self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))       # (no Qwen4 tokenizer: nothing to write)
+        (tok / "chat_template.jinja").unlink()
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch("serve.qwen4_tokenizer.load_tokenizer", return_value=Tok), \
+                mock.patch("serve.frontend.ChatTemplate", Chat):
+            self.assertNotIn("MAYA_Q4_DRAFT_IDS", SV.child_env(c))       # (no template: the engine's own fallback)
+
+
 # ---------------------------------------------------------------------------------------------------- routing
 class Routing(TempDir):
     def family(self, **kw):
@@ -1095,11 +1261,12 @@ class IntelAndMixed(TempDir):
             rows[:] = opts
             return len(opts) - 1
         with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False):
-            self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-            self.assertEqual(len(rows), 2)                            # (no SYCL kernels yet: not offered)
-            with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):
-                self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
+            self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
+            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B computes on Intel now)
             self.assertEqual(rows[-1][0], "Qwen4-35B-A3B")
+            with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
+                self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
+                self.assertEqual(len(rows), 2)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"
@@ -1899,7 +2066,7 @@ class Fitq(TempDir):
         name, mark, note = rows[-1]
         self.assertEqual((name, mark), ("Qwen4-35B-A3B · FITQ 4.0 bpw", None))
         self.assertIn("main file 19.6 GB, its engram table 10.6 GB (in RAM); runs on the GPU at 32K", note)
-        self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [16.0, 16.0], 128, 131072, man=self.man)["mode"], "gpu")
+        self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [32.0], 128, 131072, man=self.man)["mode"], "gpu")
         self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [16.0], 64, 131072, man=self.man)["mode_name"], "hybrid")
         self.assertIn("(needmorevramog's FITQ quant)", note)
 

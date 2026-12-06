@@ -801,13 +801,16 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.push_back(pending_);
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
     if (prop_.tokens.empty()) {
-        plan_.logits   = logits_mode::last;
-        plan_.spec_cut = false;
+        plan_.logits        = logits_mode::last;
+        plan_.spec_cut      = false;
+        plan_.verify_window = false;
     } else {
-        plan_.logits   = logits_mode::all;
+        plan_.logits          = logits_mode::all;
         const int32_t cut_max = s_.be->seq_cut_max();
-        plan_.spec_cut = carry_.empty() && cut_max >= 2 && (int64_t) plan_.input.size() <= (int64_t) cut_max;
-        if (plan_.spec_cut) {
+        plan_.spec_cut        = carry_.empty() && cut_max >= 2 && (int64_t) plan_.input.size() <= (int64_t) cut_max;
+        const int32_t vw      = s_.be->info().verify_window;
+        plan_.verify_window   = !plan_.spec_cut && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
+        if (plan_.spec_cut || plan_.verify_window) {
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
             rp_drop();
@@ -911,7 +914,14 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     }
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
     const size_t keep = base_ + 1 + j;
-    if (keep < n_in) {
+    if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) {
+            ++st_.rollbacks;
+        }
+    } else if (keep < n_in) {
         if (plan_.spec_cut && keep > 0 && s_.be->seq_cut(s_.seq, len0 + (int64_t) keep)) {
             s_.live->resize((size_t) (len0 + (int64_t) keep));
             carry_.clear();
@@ -992,7 +1002,14 @@ void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
         ++j;
     }
     const size_t keep = base_ + 1 + j;
-    if (keep < n_in) {
+    if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) {
+            ++st_.rollbacks;
+        }
+    } else if (keep < n_in) {
         if (plan_.spec_cut && keep > 0 && s_.be->seq_cut(s_.seq, len0 + (int64_t) keep)) {
             s_.live->resize((size_t) (len0 + (int64_t) keep));
             carry_.clear();
@@ -1024,11 +1041,12 @@ void spec_decoder::round() {
     in.tokens = p.input.data();
     in.pos    = first_positions((size_t) in.n);
     append_options ao;
-    ao.logits     = p.logits;
-    ao.logits_out = &rows_;
-    ao.cvec       = s_.cvec;
-    ao.ablate     = s_.ablate;
-    ao.spec_cut   = p.spec_cut;
+    ao.logits        = p.logits;
+    ao.logits_out    = &rows_;
+    ao.cvec          = s_.cvec;
+    ao.ablate        = s_.ablate;
+    ao.spec_cut      = p.spec_cut;
+    ao.verify_window = p.verify_window;
     if (s_.smp->pure_greedy() && !s_.want_lp && !s_.shape) {
         std::vector<int32_t> ids;
         append_result        ar;

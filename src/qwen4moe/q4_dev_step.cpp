@@ -388,7 +388,6 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
 
 namespace {
 
-// writes n bytes of data at off and zeroes the rest of the area (cap bytes)
 }  // namespace
 
 void q4_step_builder::begin_record(uint8_t * rec) {
@@ -402,7 +401,7 @@ void q4_step_builder::begin_record(uint8_t * rec) {
 
 // an area of the record: n bytes of data, then zeros to its cap (only as far as an earlier build into this buffer
 // left bytes; past that it holds zeros already)
-void q4_step_builder::put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap) {
+void q4_step_builder::put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap, bool zero_tail) {
     if (cap == 0) {
         return;
     }
@@ -414,11 +413,11 @@ void q4_step_builder::put_area(uint8_t * rec, uint32_t off, const void * data, s
     if (n > 0 && data != rec + off) {
         std::memmove(rec + off, data, n);
     }
-    const size_t z = std::min(cap, std::max(prev, n));
-    if (z > n) {
+    const size_t z = zero_tail ? std::min(cap, std::max(prev, n)) : std::min(cap, n);
+    if (zero_tail && z > n) {
         std::memset(rec + off + n, 0, z - n);
     }
-    fill_[off] = n;
+    fill_[off] = zero_tail ? n : std::max(prev, n);
     if (z > 0) {
         ranges_.emplace_back(off, (uint32_t) z);
     }
@@ -534,7 +533,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     h.n0    = (int32_t) n0;
     h.slot  = in.slot;
     h.n_out = in.n_out;
-    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable);
+    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows);
     if (embd) {
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {
@@ -560,8 +559,8 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         for (int64_t i = 0; i < T; ++i) {
             tok[i] = embd ? pp_.embd_tok : in.tokens[i];
         }
-        put_area(rec, lay_.off_tok, tok, (size_t) T * 4, (size_t) Tcap * 4);
-        put_area(rec, lay_.off_pin, pin.data(), (size_t) T * 16, (size_t) Tcap * 16);
+        put_area(rec, lay_.off_tok, tok, (size_t) T * 4, (size_t) Tcap * 4, opt_.zero_tail);
+        put_area(rec, lay_.off_pin, pin.data(), (size_t) T * 16, (size_t) Tcap * 16, opt_.zero_tail);
     }
 
     // ---- RoPE rows: the input's rotary position; each new pool at [t, y, x, t] of its first cell
@@ -572,7 +571,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             q4_input_pos(rp_, embd, pin.data() + i * 4, prope);
             q4_rope_row(rp_, prope, rope + i * n_rot);
         }
-        put_area(rec, lay_.off_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4);
+        put_area(rec, lay_.off_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4, opt_.zero_tail);
         auto *        pool  = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
         const int32_t n_new = h.n_pools - h.pool0;
         for (int32_t k = 0; k < n_new; ++k) {
@@ -581,7 +580,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             q4_rope_row(rp_, p, pool + (int64_t) k * n_rot);
         }
         put_area(rec, lay_.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
-                 (size_t) lay_.pools_cap * (size_t) n_rot * 4);
+                 (size_t) lay_.pools_cap * (size_t) n_rot * 4, opt_.zero_tail);
     }
 
     // ---- embedding rows, or the token rows decoded on the host
@@ -610,7 +609,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             }
             n = (size_t) (T * E) * 4;
         }
-        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
+        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4, opt_.zero_tail);
     }
 
     // ---- PLE rows through the row cache (q4_dev_ple.h), or straight from the mapped table
@@ -632,7 +631,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
                 q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);
             }
         }
-        put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4);
+        put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);
     }
 
     // ---- the output rows
@@ -641,7 +640,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         for (int32_t i = 0; i < in.n_out; ++i) {
             out[i] = in.out ? in.out[i] : (int32_t) (T - in.n_out + i);
         }
-        put_area(rec, lay_.off_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4);
+        put_area(rec, lay_.off_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4, opt_.zero_tail);
     }
 
     // ---- the MTP input
@@ -696,7 +695,7 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     h.n0            = (int32_t) n0;
     h.slot          = slot;
     h.n_out         = 1;
-    h.flags         = flags & (q4_step_mtp | q4_step_repeatable);
+    h.flags         = flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows);
     if (opt_.tok_rows) {
         h.flags |= q4_step_tok_rows;
     }

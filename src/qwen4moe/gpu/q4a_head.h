@@ -69,4 +69,5 @@ struct q4a_head {
                                           //     (count = stop - 1, or n_max when nothing stopped)
     int32_t *     tokens  = nullptr;      // [n_max]: the top id of each iteration
     float *       p_top   = nullptr;      // [n_max]: its probability among the top k
+    q4a_top *     scratch = nullptr;      // optional [n_blocks * Q4A_DRAFT_K] scratch for 2-stage parallel pick
 };

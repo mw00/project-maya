@@ -14,6 +14,7 @@
 #include "q4_steer.h"
 #include "q4_threads.h"
 #include "cpu/q4_cpu.h"  // [cpu lane]
+#include "cpu/q4_cpu_prof.h"  // [cpu lane] the per-family clock, off unless MAYA_Q4_CPU_PROF is set
 
 #include <algorithm>
 #include <array>
@@ -981,17 +982,24 @@ void ref_engine::impl::hc_mix(const float * res, int64_t T, const vecf & w_norm,
     matmul(w_up, lo.data(), n_lo, T, gate.data(), hc_dim);
     dump("hc_gate", il, gate.data(), hc_dim, T);
 
-    // sigmoid-gated mean over the streams (ggml_dsv4_hc_pre_gated: the sum over streams, then the 1/hc scale)
-    for (int64_t t = 0; t < T; ++t) {
-        for (int64_t i = 0; i < n_embd; ++i) {
-            float sum = 0.0f;
+    // sigmoid-gated mean over the streams (ggml_dsv4_hc_pre_gated: the sum over streams, then the 1/hc scale). One
+    // output element per iteration, summed over the streams in the same order as before: the values do not depend on
+    // how the rows are cut, and the loop is the hot part of the prompt step on the CPU (hc_dim x hc exponentials per
+    // token, 2 x n_layer calls per pass); at one token it is small enough that the pool's handoff costs what it saves.
+    // [cpu lane] this loop and the GDN's SwiGLU below moved onto the pool outside the dispatch hook; section 15 of
+    // docs/qwen4moe/CPU_LANE.md says so.
+    tp.parallel_for(T * n_embd, [&](int64_t b, int64_t e) {
+        for (int64_t q = b; q < e; ++q) {
+            const int64_t t   = q / n_embd;
+            const int64_t i   = q % n_embd;
+            float         sum = 0.0f;
             for (int64_t s = 0; s < hc; ++s) {
                 const int64_t k = t * hc_dim + s * n_embd + i;
                 sum += xn[k] * op_sigmoid(gate[k]);
             }
             mixed[t * n_embd + i] = inv_hc * sum;
         }
-    }
+    }, 64);
     dump(mixed_name, mixed_il, mixed, n_embd, T);
 
     if (!w_di && w_inj && inject) {
@@ -1256,9 +1264,11 @@ void ref_engine::impl::gdn_layer(int il, gdn_state & g, const float * cur, int64
         }
     }, 16);
     dump("conv_output_raw", il, conv.data(), cd, T, 1);
-    for (auto & v : conv) {
-        v = op_silu(v);
-    }
+    tp.parallel_for(T * cd, [&](int64_t b, int64_t e) {  // [cpu lane] the GDN's SwiGLU on the pool
+        for (int64_t i = b; i < e; ++i) {
+            conv[(size_t) i] = op_silu(conv[(size_t) i]);
+        }
+    }, 1024);
     dump("conv_output_silu", il, conv.data(), cd, T, 1);
 
     vecf q((size_t) (T * kd)), k((size_t) (T * kd)), v((size_t) (T * vd));
@@ -2010,6 +2020,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
     const int64_t n0 = (int64_t) st.trunk.cells.size();
     const bool    do_cvec = cvec && steer[0].n_embd == (int32_t) n_embd;
     const bool    do_ablate = ablate && steer[1].n_embd == (int32_t) n_embd;
+    const double  t_pass = cpu::prof::on() ? cpu::prof::now() : 0.0;  // [cpu lane] the pass's wall clock
 
     // the cells of this micro-batch exist before the graph runs (apply_ubatch)
     for (int64_t t = 0; t < T; ++t) {
@@ -2070,31 +2081,52 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
 
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
     for (int64_t il = 0; il < n_layer; ++il) {
+        // [cpu lane] the `cpu::prof::scope` lines in this loop are the per-family clock of cpu/q4_cpu_prof.h: they are
+        // compiled out at run time unless MAYA_Q4_CPU_PROF is set (CPU_LANE.md section 15), and they do not change a
+        // value: each one only reads the clock around a call that was already here.
         const layer_w & L = lw[il];
         if (layer_fn) {
             layer_fn(cur_seq, (int32_t) il, res.data(), T);
         }
         if (L.ple) {
+            cpu::prof::scope pf(cpu::prof::f_ple);
             ple_layer((int) il, st, ple_emb.data(), res.data(), T);
         }
-        hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, (int) il,
-               "hc_mixed", (int) il, cur.data(), inject.data());
+        {
+            cpu::prof::scope pf(cpu::prof::f_hc_mix);
+            hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, (int) il,
+                   "hc_mixed", (int) il, cur.data(), inject.data());
+        }
         if (L.recr) {
+            cpu::prof::scope pf(cpu::prof::f_gdn);
             gdn_layer((int) il, st.gdn[(size_t) gdn_slot[il]], cur.data(), T, blk.data());
         } else {
+            cpu::prof::scope pf(cpu::prof::f_attn);
             attn_layer((int) il, st.trunk, st.trunk.attn[(size_t) attn_slot[il]], n0, ub, cur.data(), blk.data());
         }
         if (do_ablate) {
             steer_rows(steer[1], il, blk.data(), T, n_embd);  // the attention's write, before hc_post
         }
-        hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
-        hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
-               "hc_mixed", (int) il, cur.data(), inject.data());
-        ffn_layer((int) il, ub, cur.data(), T, blk.data());
+        {
+            cpu::prof::scope pf(cpu::prof::f_hc_combine);
+            hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
+        }
+        {
+            cpu::prof::scope pf(cpu::prof::f_hc_mix);
+            hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
+                   "hc_mixed", (int) il, cur.data(), inject.data());
+        }
+        {
+            cpu::prof::scope pf(cpu::prof::f_moe);
+            ffn_layer((int) il, ub, cur.data(), T, blk.data());
+        }
         if (do_ablate) {
             steer_rows(steer[1], il, blk.data(), T, n_embd);  // the FFN's write
         }
-        hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
+        {
+            cpu::prof::scope pf(cpu::prof::f_hc_combine);
+            hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
+        }
         if (do_cvec) {
             steer_rows(steer[0], il, res.data(), T, hc_dim);  // after the FFN write, on every stream
         }
@@ -2114,8 +2146,12 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             const int64_t t = ub.out_rows[(size_t) r];
             std::copy(res.begin() + t * hc_dim, res.begin() + (t + 1) * hc_dim, rows.begin() + r * hc_dim);
         }
-        head(rows.data(), n_out, head_norm, head_down, head_up, output, -1, logits);
+        {
+            cpu::prof::scope pf(cpu::prof::f_head);
+            head(rows.data(), n_out, head_norm, head_down, head_up, output, -1, logits);
+        }
     }
+    cpu::prof::report(T == 1 ? "decode" : "prompt", T, cpu::prof::on() ? cpu::prof::now() - t_pass : 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

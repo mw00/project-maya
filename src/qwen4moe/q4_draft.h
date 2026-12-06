@@ -259,8 +259,9 @@ class spec_decoder {
     // logits_mode::last, input.size() for logits_mode::all) after the append. round() does both.
     struct plan {
         std::vector<int32_t> input;
-        logits_mode          logits   = logits_mode::last;
-        bool                 spec_cut = false;  // verify step uses backend::seq_cut instead of rp_take + replay
+        logits_mode          logits        = logits_mode::last;
+        bool                 spec_cut      = false;  // verify step uses backend::seq_cut instead of rp_take + replay
+        bool                 verify_window = false;
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);

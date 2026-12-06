@@ -91,3 +91,11 @@ Q4A_HD float * q4a_gdn_conv_state(const q4a_gdn & a, int32_t s) {
 Q4A_HD float * q4a_gdn_ssm(const q4a_gdn & a, int32_t s) {
     return reinterpret_cast<float *>(a.st.base + (uint64_t) s * a.st.slot_bytes + a.ssm_off);
 }
+
+Q4A_HD float * q4a_gdn_conv_win(const q4a_gdn & a, int32_t snap) {
+    return reinterpret_cast<float *>(q4a_state_win_at(a.st, snap));
+}
+
+Q4A_HD float * q4a_gdn_ssm_win(const q4a_gdn & a, int32_t snap) {
+    return reinterpret_cast<float *>(a.st.win + (uint64_t) snap * a.st.slot_bytes + a.ssm_off);
+}

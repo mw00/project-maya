@@ -130,6 +130,10 @@ struct q4a_mm {
     int32_t       pre_xq_T  = 0;        // rows stored in pre_xq (fitq_align64 layout)
     int32_t       tok_div   = 0;        // when > 0 with cols != nullptr: activation row = cols[slot] / tok_div
     bool          swiglu_in = false;    // when true on FITQ K=512: fused silu(x[0..K-1])*x[K..2K-1] inside rot_a8_512
+    // The activation columns' power-of-two scales, one per column, when the caller has already computed them (the AMD
+    // prompt bodies' fast path): csx[t] scales column t of x (the column q4k_mm_col gives, the one the fast GEMV's
+    // quantisation would use) so that its values fit an F16. A null pointer leaves each body computing its own.
+    float * csx = nullptr;
 };
 
 // Several canonical GEMVs that read the same columns, in one launch (q4_dev_ops::mm_multi): products i's work-groups

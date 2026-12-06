@@ -2802,13 +2802,6 @@ def ik2_draft_ids(cfg: dict) -> Path | None:
         return None
 
 
-QWEN4MOE_DRAFT_PROMPTS = (
-    "Explain the difference between a mutex and a read-write lock in two short paragraphs.",
-    "Write a small Python function that merges overlapping integer intervals and returns them sorted.",
-    "Return a compact JSON object listing three HTTP status codes (200, 404, 503) with a short label for each.",
-)
-
-
 def qwen4moe_cal_file(cfg: dict) -> Path:
     """Default per-model calibration store path in data/ when a qwen4moe config omits --cal-file."""
     args = cfg.get("args") or []
@@ -2817,42 +2810,46 @@ def qwen4moe_cal_file(cfg: dict) -> Path:
     return ROOT / "data" / f"qwen4moe-calibration-{tag}.txt"
 
 
-def qwen4moe_draft_ids(cfg: dict) -> Path | None:
-    """Render and cache representative Qwen4 prompts into token ID lines for maya-qwen4moe --drafting auto."""
+QWEN4_DRAFT_QS = HY4_DRAFT_QS   # (the same three: code, an explanation, plain text - the engine's trial is about
+                                #  drafting, not about what the model is asked)
+
+
+def qwen4_draft_ids(cfg: dict) -> Path | None:
+    """The requests maya-qwen4moe's --drafting auto times at its first start here (MAYA_Q4_DRAFT_IDS): QWEN4_DRAFT_QS
+    in the model's own chat template, thinking off - a line of token ids each, written once into the data folder (a
+    file a tokenizer and template; its name hashes both, so another model or tokenizer writes its own).  None: no
+    tokenizer or template, or not written - the engine then falls back to its backend's default and says it did not
+    measure (off on the CPU, the MTP block on a GPU)."""
     tdir = Path(cfg.get("tokenizer") or "")
     vocab, tpl = tdir / "vocab.json", tdir / "chat_template.jinja"
     if not cfg.get("tokenizer") or not vocab.is_file() or not tpl.is_file():
         return None
     try:
-        tag = hashlib.md5(vocab.read_bytes() + tpl.read_bytes() + repr(QWEN4MOE_DRAFT_PROMPTS).encode()).hexdigest()[:10]
+        # (the vocabulary, its merges and the reader's switch file, when written: a model with another tokenizer must
+        #  not reuse these ids)
+        tokfiles = [p for p in (vocab, tdir / "merges.txt", tdir / "tokenizer.json") if p.is_file()]
+        tag = hashlib.md5(b"".join(p.read_bytes() for p in tokfiles) + tpl.read_bytes() +
+                          repr(QWEN4_DRAFT_QS).encode()).hexdigest()[:10]
     except OSError:
         return None
-    path = ROOT / "data" / f"qwen4moe-draft-ids-{tag}.txt"
+    path = ROOT / "data" / f"qwen4-draft-ids-{tag}.txt"
     if path.is_file():
         return path
     try:
         from serve.frontend import ChatTemplate
-        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
-        tok = load_qwen4_tokenizer(tdir)
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4
+        tok, chat = load_qwen4(tdir), ChatTemplate(tpl)
         if tok is None:
-            import strata_tokenizer as ST
-            tok = ST.Tokenizer.from_dir(tdir)
-        chat = ChatTemplate(tpl)
-        lines = []
-        for q in QWEN4MOE_DRAFT_PROMPTS:
-            text = chat.render([{"role": "user", "content": q}], enable_thinking=False)
-            ids = tok.encode(text, parse_special=True)
-            if ids:
-                lines.append(",".join(map(str, ids)))
-        if not lines:
-            return None
+            return None   # (not a Qwen4 tokenizer directory: no ids are written for it)
+        lines = [",".join(map(str, tok.encode(chat.render([{"role": "user", "content": q}], enable_thinking=False),
+                                              parse_special=True))) for q in QWEN4_DRAFT_QS]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text("# maya-qwen4moe: calibration prompts in the model chat template (one comma-separated line each)\n"
-                       + "\n".join(lines) + "\n", encoding="utf-8")
+        tmp.write_text("# maya: requests in the model's chat template, a line each - the answers maya-qwen4moe's "
+                       "--drafting auto times at its first start on a PC\n" + "\n".join(lines) + "\n", encoding="utf-8")
         os.replace(tmp, path)
         return path
-    except Exception:  # noqa: BLE001 - fall back to engine default if tokenizer cannot render
+    except Exception:  # noqa: BLE001 - none: the engine takes its backend's default
         return None
 
 
@@ -2919,15 +2916,15 @@ def child_env(cfg: dict) -> dict:
             ids = ik2_draft_ids(cfg)
             if ids is not None:
                 env["IK2_DRAFT_IDS"] = str(ids)
-    # Qwen4 MoE (maya-qwen4moe): auto-calibration store and chat-templated calibration prompts for --drafting auto
+    # Qwen4-35B-A3B (maya-qwen4moe): auto-calibration store and trial prompts for --drafting auto
     if models.family(cfg) == "qwen4moe":
         q4_args = cfg.get("args") or []
-        if "--ignore-cal" not in q4_args:
-            if "--cal-file" not in q4_args:
-                env.setdefault("MAYA_Q4_CAL_FILE", str(qwen4moe_cal_file(cfg)))
-            if models.flag(q4_args, "--drafting", "auto") == "auto" and "MAYA_Q4_DRAFT_IDS" not in env \
-                    and "--draft-ids" not in q4_args:
-                ids = qwen4moe_draft_ids(cfg)
+        if "--ignore-cal" not in q4_args and "--cal-file" not in q4_args:
+            env.setdefault("MAYA_Q4_CAL_FILE", str(qwen4moe_cal_file(cfg)))
+        if "MAYA_Q4_DRAFT_IDS" not in env and "--draft-ids" not in q4_args:
+            how = q4_args[q4_args.index("--drafting") + 1] if "--drafting" in q4_args[:-1] else "auto"
+            if how == "auto":
+                ids = qwen4_draft_ids(cfg)
                 if ids is not None:
                     env["MAYA_Q4_DRAFT_IDS"] = str(ids)
     dirs =[d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]

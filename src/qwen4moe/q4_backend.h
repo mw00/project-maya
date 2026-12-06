@@ -107,6 +107,7 @@ struct backend_info {
     bool        cpu_lane      = false;  // hybrid CPU compute lane for non-VRAM experts
     bool        direct_io     = false;  // Direct I/O (O_DIRECT / NO_BUFFERING) SSD reads for drive-tier experts
     std::vector<backend_vram> vram;     // per-GPU memory breakdown (empty on CPU backend)
+    int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -192,9 +193,10 @@ struct append_options {
     std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
-    bool                 cvec       = false;    // this call's inputs run with the loaded control vector
-    bool                 ablate     = false;    // ... with the refusal direction projected out of the writes
-    bool                 spec_cut   = false;    // speculative verify: backend may snapshot per-input states for seq_cut()
+    bool                 cvec          = false; // this call's inputs run with the loaded control vector
+    bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    bool                 spec_cut      = false; // speculative verify: backend may snapshot per-input states for seq_cut()
+    bool                 verify_window = false; // keep intermediate device state for window_keep()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -294,6 +296,14 @@ class backend {
         (void) seq;
         (void) new_len;
         return false;
+    }
+
+    // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
+    // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
+    virtual void          window_keep(int32_t seq, int64_t len) {
+        (void) seq;
+        (void) len;
+        throw error("this backend does not support a verify window");
     }
 
     // --- steering (optional) ------------------------------------------------------------------------------------

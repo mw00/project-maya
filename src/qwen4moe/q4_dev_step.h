@@ -35,8 +35,10 @@ class q4_ple_cache;
 enum : int32_t {
     q4_step_embd       = 1,  // the inputs are embedding rows (in off_embd); else tokens
     q4_step_mtp        = 2,  // the MTP block runs alongside (6.4)
-    q4_step_repeatable = 4,  // canonical paths only (5.3)
-    q4_step_tok_rows   = 8,  // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
+    q4_step_repeatable = 4,   // canonical paths only (5.3)
+    q4_step_tok_rows   = 8,   // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
+    q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
+    q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
@@ -225,6 +227,7 @@ struct q4_batch_item {
 
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
     q4::thread_pool * pool         = nullptr;  // threads that read missed PLE rows (nullptr: the calling thread)
     int32_t           n_slots      = 0;        // sequence slots of the state block; > 0: build refuses slot >= it
@@ -281,7 +284,7 @@ class q4_step_builder {
 
   private:
     void begin_record(uint8_t * rec);
-    void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap);
+    void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap, bool zero_tail = true);
     std::vector<std::pair<uint32_t, uint32_t>> ranges_;
     std::unordered_map<uint32_t, size_t>      fill_;  // per area: the bytes an earlier build may have left nonzero
     const uint8_t *                           fill_rec_ = nullptr;
