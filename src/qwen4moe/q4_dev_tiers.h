@@ -119,6 +119,12 @@ class q4_expert_tiers {
     uint64_t lookups() const { return lookups_; }        // drive-tier experts asked for
     uint64_t hits() const { return hits_; }              // of those, already in the ring
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
+    // routing counts kept elsewhere (the device router's), added to these ([n_planned * n_expert] at most)
+    void add_counts(const std::vector<uint32_t> & c) {
+        for (size_t i = 0; i < c.size() && i < counts_.size(); ++i) {
+            counts_[i] += c[i];
+        }
+    }
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
 
   private:

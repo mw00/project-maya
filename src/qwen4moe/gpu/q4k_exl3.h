@@ -218,7 +218,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
         constexpr int nw  = 8 * K;                  // words a tile
         constexpr int per = (16 * nw + NT - 1) / NT;  // words a thread loads a step
         const int     kq  = (k0 + kn) / 16;
-        uint32_t      pre[per];
+        uint32_t      pre[per] = {};
         const auto    fetch = [&](int ks) {
             Q4_UNROLL
             for (int j = 0; j < per; ++j) {
@@ -316,6 +316,82 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
             ar.part[((int64_t) it.by() * T + t) * a.w.n_out + ob * 128 + tid] = ys[t * 128 + tid];
         }
     }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// grouped (q4_dev_ops::mm_group): the matrices of a table in one launch each of the input transform, the product
+// and the slices' sums, matrix z of the grid's third dimension (the output's second for the sums); each runs the
+// bodies above with its own trellis, sign-scale vectors, columns and y, so its bits are a single matrix's. xh holds
+// tstride columns of n_in a matrix, part ks * tstride * n_out a matrix.
+struct q4a_exl3_group {
+    q4a_mm            base;
+    const q4a_mm_gm * mats    = nullptr;
+    int32_t           n_mat   = 0;
+    int32_t           ks      = 1;
+    int32_t           tstride = 8;
+    float *           xh      = nullptr;
+    float *           part    = nullptr;
+    const int32_t *   n_dev   = nullptr;  // the count in device memory (n_mat its bound), or nullptr
+};
+
+// whether matrix z of the launch is one of the table's (the count may be the router's, in device memory)
+Q4_DEV bool q4k_exl3_group_has(const q4a_exl3_group & g, int z) {
+    return z < (g.n_dev != nullptr ? *g.n_dev : g.n_mat);
+}
+
+Q4_DEV q4a_exl3_mm q4k_exl3_group_mat(const q4a_exl3_group & g, int z) {
+    const q4a_mm_gm m = g.mats[z];
+    q4a_exl3_mm     a;
+    a.mm       = g.base;
+    a.mm.w.data = m.data;
+    a.mm.w.suh  = m.suh;
+    a.mm.w.svh  = m.svh;
+    a.mm.cols   = m.cols;
+    a.mm.y      = m.y;
+    a.mm.T      = m.T;
+    a.xh        = g.xh + (size_t) z * (size_t) g.tstride * (size_t) g.base.w.n_in;
+    a.ks        = g.ks;
+    a.part      = g.part != nullptr ? g.part + (size_t) z * (size_t) g.ks * (size_t) g.tstride * (size_t) g.base.w.n_out
+                                    : nullptr;
+    return a;
+}
+
+template <int NT>
+Q4_DEV void q4k_exl3_had_in_g(const q4_item & it, unsigned char * lds, const q4a_exl3_group & g) {
+    if (!q4k_exl3_group_has(g, it.bz())) {  // (the whole work-group: no barrier is left waiting)
+        return;
+    }
+    const q4a_mm_gm m = g.mats[it.bz()];
+    if (it.by() >= m.T) {
+        return;
+    }
+    q4a_exl3_had h;
+    h.x    = g.base.x;
+    h.ldx  = g.base.ldx;
+    h.cols = m.cols;
+    h.suh  = m.suh;
+    h.xh   = g.xh + (size_t) it.bz() * (size_t) g.tstride * (size_t) g.base.w.n_in;
+    h.n_in = g.base.w.n_in;
+    h.T    = m.T;
+    q4k_exl3_had_in<NT>(it, lds, h);
+}
+
+template <int NT, int K, int TC>
+Q4_DEV void q4k_exl3_mm_g(const q4_item & it, unsigned char * lds, const q4a_exl3_group & g) {
+    if (!q4k_exl3_group_has(g, it.bz())) {
+        return;
+    }
+    q4k_exl3_mm<NT, K, TC>(it, lds, q4k_exl3_group_mat(g, it.bz()));
+}
+
+template <int NT> Q4_DEV void q4k_exl3_out(const q4_item & it, unsigned char * lds, const q4a_exl3_mm & ar);
+
+template <int NT>
+Q4_DEV void q4k_exl3_out_g(const q4_item & it, unsigned char * lds, const q4a_exl3_group & g) {
+    if (!q4k_exl3_group_has(g, it.by())) {
+        return;
+    }
+    q4k_exl3_out<NT>(it, lds, q4k_exl3_group_mat(g, it.by()));
 }
 
 // the slices' sums added in slice order, then the output transform and the store: grid (n_out / 128, T)... one

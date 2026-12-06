@@ -70,6 +70,22 @@ struct q4a_mm {
     const int32_t * cols = nullptr;     // gather/scatter: column t reads x row cols[t] and writes y row cols[t]
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
+    // two matrices of one type and width in one canonical GEMV (q4_dev_ops::mm_split_built): rows r >= n_lo are row
+    // r - n_lo of w_hi (the HC down and inject projections of one input); each row's dot is a single matrix's
+    const uint8_t * w_hi = nullptr;
+};
+
+// One matrix of a grouped EXL3 product (q4_dev_ops::mm_group, an MoE layer's experts at once): an expert's trellis
+// and sign-scale vectors, its columns (q4a_mm::cols: the rows of x it reads and of y it writes), their count and
+// its y. The group's other fields (shape, type, codebook, x, ldx, ldy, epilogue) are the base q4a_mm's.
+struct q4a_mm_gm {
+    const uint8_t *  data = nullptr;
+    const uint16_t * suh  = nullptr;
+    const uint16_t * svh  = nullptr;
+    const int32_t *  cols = nullptr;
+    float *          y    = nullptr;
+    int32_t          T    = 0;  // 1 .. 8
+    int32_t          pad_ = 0;
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts

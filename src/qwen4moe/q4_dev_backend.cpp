@@ -291,6 +291,20 @@ class dev_backend final : public q4::backend {
         upload_pages(true);
         f_.dev_i32 = static_cast<int32_t *>(take(b_i32));
         f_.dev_f32 = static_cast<float *>(take(b_f32));
+        if (ops_->mm_group_built()) {  // an MoE layer's grouped EXL3 matrices: gate, up and down of every expert
+            f_.dev_gm = static_cast<q4a_mm_gm *>(take(3ull * hp.n_expert * sizeof(q4a_mm_gm)));
+            f_.group  = std::getenv("MAYA_Q4_NO_GROUP") == nullptr;
+        }
+        // the device router (q4_fwd::droute): not with a drive tier (its ring is filled from the host) or expert
+        // groups (routed on the host)
+        if (f_.dev_gm != nullptr && ops_->route_built() && hp.n_expert_groups <= 1 &&
+            (tiers_ == nullptr || tiers_->n_file() == 0)) {
+            f_.dev_sel    = static_cast<int32_t *>(take(64 * sizeof(int32_t)));
+            f_.dev_gn     = static_cast<int32_t *>(take(4 * sizeof(int32_t)));
+            f_.dev_counts = static_cast<uint32_t *>(take((uint64_t) plan_.n_planned * hp.n_expert * sizeof(uint32_t)));
+            ops_->fill(L_, f_.dev_counts, 0, (size_t) plan_.n_planned * hp.n_expert * sizeof(uint32_t));
+            f_.droute = f_.group && std::getenv("MAYA_Q4_HOST_ROUTE") == nullptr;
+        }
         f_.logits  = static_cast<float *>(take(b_logit));
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
@@ -338,6 +352,14 @@ class dev_backend final : public q4::backend {
     }
 
     ~dev_backend() override {
+        if (f_.dev_counts != nullptr && tiers_ != nullptr) {  // the device router's counts into the tiers' profile
+            try {
+                std::vector<uint32_t> c((size_t) plan_.n_planned * m_.hp().n_expert);
+                ops_->copy(L_, c.data(), f_.dev_counts, c.size() * sizeof(uint32_t));
+                tiers_->add_counts(c);
+            } catch (...) {
+            }
+        }
         try {
             ops_->sync(L_);
         } catch (...) {
@@ -919,7 +941,9 @@ class dev_backend final : public q4::backend {
         n.t_cap = Tc_;
         n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ * (rp_on_dev() ? 2 : 1) +
                   4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
-                  4 * T * (k0 + np) + 4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
+                  4 * T * (k0 + np) + 4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab +
+                  3ull * hp.n_expert * 48 + 256 +  // (the grouped EXL3 table, q4a_mm_gm)
+                  64 * 4 + 16 + 4ull * hp.n_layer_all * hp.n_expert + 1024;  // (the device router's buffers)
         for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
             n.fixed += 4 * x + 256;
         }
@@ -1518,10 +1542,39 @@ class dev_backend final : public q4::backend {
             h.s_act  = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) nff));
             h.s_down = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) E));
             h.s_cols = reinterpret_cast<int32_t *>(take_d(4ull * (uint64_t) (Tc_ * k0)));
+            if (f_.droute) {  // the device router's: this helper's expert addresses (on device 0) and staging blocks
+                std::vector<const uint8_t *> addr((size_t) np * 3 * ne, nullptr);
+                for (uint32_t il = 0; il < np; ++il) {
+                    const std::vector<std::vector<const uint8_t *>> * src[3] = {&h.gate, &h.up, &h.down};
+                    for (int k = 0; k < 3; ++k) {
+                        const auto & v = (*src[k])[il];
+                        for (uint32_t e = 0; e < ne && e < v.size(); ++e) {
+                            addr[((size_t) il * 3 + (size_t) k) * ne + e] = v[e];
+                        }
+                    }
+                }
+                h.rt_addr = static_cast<const uint8_t **>(take(addr.size() * sizeof(const uint8_t *)));
+                ops_->copy(L_, h.rt_addr, addr.data(), addr.size() * sizeof(const uint8_t *));
+                h.stage0 = static_cast<uint8_t *>(take(q4_route_stage_bytes(E)));
+                h.stage  = take_d(q4_route_stage_bytes(E));
+            }
             ops_->sync(lc);
             f_.helpers.push_back(std::move(h));
         }
         f_.down_in = static_cast<float *>(take(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) E));
+        if (f_.droute) {  // where each expert lies, for the device router: 0 here, h + 1 on helper h
+            std::vector<int8_t> loc((size_t) np * ne, 0);
+            f_.helper_layer.assign(np, 0);
+            for (uint32_t il = 0; il < np; ++il) {
+                for (uint32_t e = 0; e < ne; ++e) {
+                    const int8_t h = f_.helper_of[il][e];
+                    loc[(size_t) il * ne + e] = (int8_t) (h + 1);
+                    f_.helper_layer[il]       = f_.helper_layer[il] || h >= 0;
+                }
+            }
+            f_.dev_loc = static_cast<int8_t *>(take(loc.size()));
+            ops_->copy(L_, f_.dev_loc, loc.data(), loc.size());
+        }
         helper_note_ = ", " + std::to_string(n_placed) + " routed experts (" + fmt_mib(b_placed) + ") on " +
                        std::to_string(f_.helpers.size()) + " helper GPU" + (f_.helpers.size() > 1 ? "s" : "");
     }

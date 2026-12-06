@@ -13,6 +13,7 @@
 
 #include "../q4_dev_forward.h"
 #include "../q4_exact.h"
+#include "q4a_moe.h"
 #include "q4a_selftest.h"
 #include "q4g_ctx.h"
 #include "q4k_decode.h"
@@ -35,6 +36,12 @@ q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 // EXL3 (gpu/q4g_exl3.cu)
 int  q4g_exl3_slices(const q4a_mm & a, int n_cu);
 void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
+void q4g_exl3_mm_group(q4g_stream_t s, const q4a_mm & base, const q4a_mm_gm * mats, int n_mat, int max_T, int ks,
+                       float * xh, float * part, const int32_t * n_dev);
+// the exact router (gpu/q4g_route.cu)
+void q4g_route(q4g_stream_t s, const q4a_route & a);
+void q4g_route_merge(q4g_stream_t s, const q4a_route_merge & a);
+void q4g_route_check();
 void q4g_exl3_check();
 
 // ================================================================================================================
@@ -489,6 +496,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_gdn_check();
             q4g_decode_check();
             q4g_exl3_check();
+            q4g_route_check();
             q4fb_check();
         }
     }
@@ -517,6 +525,26 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
 
     void fb(const q4_launch & l, const q4a_fb & a) override { q4fb_launch(st(l), a); }
 
+    bool mm_group_built() const override { return true; }
+    bool mm_split_built() const override { return true; }
+
+    bool route_built() const override { return true; }
+    void route(const q4_launch & l, const q4a_route & a) override { q4g_route(st(l), a); }
+    void route_merge(const q4_launch & l, const q4a_route_merge & a) override { q4g_route_merge(st(l), a); }
+
+    void mm_group(const q4_launch & l, const q4a_mm & base, const q4a_mm_gm * mats, int32_t n_mat, int32_t max_T,
+                  const int32_t * n_dev) override {
+        if (n_mat <= 0) {
+            return;
+        }
+        const int ks = q4g_exl3_slices(base, n_cu(l.dev));  // (the single product's split: the same sums)
+        float *   xh = x3_buf(l.dev, (uint64_t) n_mat * (uint64_t) max_T * (uint64_t) base.w.n_in);
+        float *   pt = ks > 1 ? x3_part(l.dev, (uint64_t) n_mat * (uint64_t) ks * (uint64_t) max_T *
+                                             (uint64_t) base.w.n_out)
+                              : nullptr;
+        q4g_exl3_mm_group(st(l), base, mats, n_mat, max_T, ks, xh, pt, n_dev);
+    }
+
     void mm(const q4_launch & l, const q4a_mm & a) override {
         const q4g_stream_t s = st(l);
         if (a.T <= 0 || a.w.n_out == 0) {
@@ -529,7 +557,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_exl3_mm(s, a, ks, xh, pt);
             return;
         }
-        const bool fast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_q8_supported(a.w.type);
+        const bool fast = fast_ && a.cols == nullptr && a.w_hi == nullptr && a.w.n_in % 32 == 0 &&
+                          q4g_gemv_q8_supported(a.w.type);
         q4a_mm     c    = a;
         if (fast) {
             const int64_t ldq = q4_q8_row_floats(a.w.n_in);

@@ -137,3 +137,57 @@ inline size_t q4a_router_lds(int32_t nt, int32_t ne, int32_t k0, int32_t n_group
     b        = q4a_lds_step(b, (size_t) (nt / 16) * 4u);   // redi
     return b;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The exact router of a step of at most 8 inputs and its expert tables (q4_dev_ops::route, gpu/q4k_route.h): the
+// GPU backend's host routing (q4_dev_forward.cpp moe) bit for bit - the reference's softmax with glibc's expf, the
+// top k0 in the total order (probability descending, index ascending), the weights over their double sum clamped -
+// then the slots grouped by expert (the experts in increasing order, each one's slots in slot order) and, for each
+// device holding experts, the grouped EXL3 table of its experts (q4a_mm_gm; q4_dev_ops::mm_group with its counts).
+
+// one expert tensor of the layer: where expert e's bytes and sign-scale vectors lie
+struct q4a_route_x {
+    const uint8_t *         data   = nullptr;  // expert 0, the others stride bytes apart (table nullptr)
+    const uint8_t * const * table  = nullptr;  // or a device table of per-expert addresses (q4_wdesc::experts)
+    uint64_t                stride = 0;
+    const uint16_t *        suh    = nullptr;  // [ne][n_in]
+    const uint16_t *        svh    = nullptr;  // [ne][n_out]
+    int32_t                 n_in = 0, n_out = 0;
+};
+
+// the table of one device: the experts e with loc[e] == dev
+struct q4a_route_t {
+    int32_t         dev = 0;
+    q4a_route_x     gate, up, down;
+    const int32_t * cols = nullptr;  // that device's copy of the slot lists (its table points into it)
+    float *         y_gu = nullptr;  // gate rows [T k0][2 nff] there, up rows from + nff
+    float *         y_dn = nullptr;  // down rows [T k0][n_embd]
+    int32_t         nff  = 0;
+    q4a_mm_gm *     gm   = nullptr;  // [3 Z]: gate / up entries from 0 (2 an expert), down from 2 Z
+    int32_t *       gn   = nullptr;  // [2]: the gate / up entries, the down entries
+};
+
+constexpr int q4a_route_tabs = 4;  // devices one router fills tables for at most
+
+struct q4a_route {
+    const float *  logits = nullptr;  // [T][ld]
+    int32_t        ld = 0, T = 0, ne = 0, k0 = 0;
+    int32_t *      sel    = nullptr;  // [T k0]: the experts by slot
+    float *        wts    = nullptr;  // [T k0]: their weights
+    int32_t *      cols   = nullptr;  // [T k0]: the slots grouped by expert
+    uint32_t *     counts = nullptr;  // [ne]: the layer's routing counts (adds), or nullptr
+    const int8_t * loc    = nullptr;  // [ne]: the table (tabs index) of expert e, nullptr: all in tabs[0]
+    int32_t        Z      = 0;        // a table's capacity in experts (min(ne, T k0) at least)
+    int32_t        n_tabs = 1;
+    q4a_route_t    tabs[q4a_route_tabs];
+};
+
+// the rows of a helper's expert outputs into the step's: row s of dst from src when expert sel[s] is in table `which`
+struct q4a_route_merge {
+    const int32_t * sel = nullptr;
+    const int8_t *  loc = nullptr;
+    const float *   src = nullptr;
+    float *         dst = nullptr;
+    int32_t         n = 0, S = 0;  // floats a row, slots
+    int32_t         which = 1;     // the helper's table
+};

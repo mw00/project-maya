@@ -413,12 +413,17 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
 }
 
 void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) {
+    copy_peer_on(q4_launch{ src_dev, q4_queue_compute }, dst_dev, dst, src, n);
+}
+
+void q4g_ops_base::copy_peer_on(const q4_launch & from, int dst_dev, void * dst, const void * src, size_t n) {
+    const int src_dev = from.dev;
     p_->check_dev(dst_dev);
     p_->check_dev(src_dev);
     if (n == 0) {
         return;
     }
-    const q4_launch    ls{ src_dev, q4_queue_compute };
+    const q4_launch    ls = from;
     const q4_launch    ld{ dst_dev, q4_queue_compute };
     const q4g_stream_t sd = p_->native(ld);
     const q4g_stream_t ss = p_->native(ls);  // the source device is the current one for the copy

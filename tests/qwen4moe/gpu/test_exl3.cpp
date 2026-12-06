@@ -9,6 +9,8 @@
 //   epilogues   scale, col, scale_silu_lo with and without y2, the cols gather / scatter: the same bar, against the
 //               CPU's result through the same epilogue
 //   repeat      the same launch twice: the same bits
+//   grouped     q4g_exl3_mm_group (an MoE layer's experts at once: matrices of one shape, each with its own columns
+//               and y) against one q4g_exl3_mm a matrix: the same bits (both shapes of an expert, 1 to 4 columns)
 //   refusals    a weight without suh / svh, sizes not in blocks of 128, grouped tiles
 //
 // Built as the CPU emulation at widths 16, 32 and 64 (q4_gpu_test_exl3_w<W>), and for a GPU.
@@ -264,6 +266,66 @@ Q4T_CASE(repeat) {
     const std::vector<float> first = dy.download();
     gpu_mm(a, 0);
     q4t::check_bits("split product twice", dy.download(), first);
+}
+
+Q4T_CASE(grouped) {
+    q4t::rng r(0xe3130005);
+    struct shape {
+        int64_t n_in, n_out;
+    };
+    for (const shape & sh : {shape{2048, 512}, shape{512, 2048}}) {
+        const int                              n_mat = 5, slots = 16;
+        std::vector<std::unique_ptr<exl3_mat>> ms;
+        for (int k = 0; k < n_mat; ++k) {
+            ms.emplace_back(new exl3_mat(r, 4, 2, sh.n_in, sh.n_out));
+        }
+        const std::vector<float> x  = q4t::normal_vec(r, (size_t) (slots * sh.n_in));
+        q4t::dev_buf<float>      dx(x);
+        // matrix k: 1 + k % 4 columns, distinct slots
+        std::vector<int32_t> cols;
+        std::vector<int>     first, nT;
+        for (int k = 0; k < n_mat; ++k) {
+            first.push_back((int) cols.size());
+            nT.push_back(1 + k % 4);
+            for (int t = 0; t < nT.back(); ++t) {
+                cols.push_back((int32_t) ((k * 3 + t * 5) % slots));
+            }
+        }
+        q4t::dev_buf<int32_t> dc(cols);
+        const int64_t         ldy = sh.n_out;
+        q4t::dev_buf<float>   y1((size_t) (n_mat * slots * ldy)), y2((size_t) (n_mat * slots * ldy));
+        y1.upload(std::vector<float>(y1.n, 0.0f));
+        y2.upload(std::vector<float>(y2.n, 0.0f));
+        q4a_mm base{};
+        base.w   = ms[0]->w;
+        base.x   = dx.p;
+        base.ldx = (int32_t) sh.n_in;
+        base.ldy = (int32_t) ldy;
+        std::vector<q4a_mm_gm> gm;
+        int                    max_t = 1;
+        for (int k = 0; k < n_mat; ++k) {
+            q4a_mm a = base;
+            a.w      = ms[(size_t) k]->w;
+            a.cols   = dc.p + first[(size_t) k];
+            a.y      = y1.p + (int64_t) k * slots * ldy;
+            a.T      = nT[(size_t) k];
+            gpu_mm(a, 0);
+            gm.push_back({a.w.data, a.w.suh, a.w.svh, a.cols, y2.p + (int64_t) k * slots * ldy, a.T, 0});
+            max_t = std::max(max_t, a.T);
+        }
+        std::vector<uint8_t> gb(gm.size() * sizeof(q4a_mm_gm));
+        std::memcpy(gb.data(), gm.data(), gb.size());
+        q4t::dev_buf<uint8_t> dgm(gb);
+        const int             ks = q4g_exl3_slices(base, 36);
+        q4t::dev_buf<float>   xh((size_t) (n_mat * max_t * sh.n_in)), part((size_t) (n_mat * ks * max_t * sh.n_out));
+        q4g_exl3_mm_group((q4g_stream_t) 0, base, reinterpret_cast<const q4a_mm_gm *>(dgm.p), n_mat, max_t, ks, xh.p,
+                          part.p, nullptr);
+        sync_dev();
+        char what[96];
+        std::snprintf(what, sizeof what, "grouped %lld x %lld, %d matrices, 1 to 4 columns", (long long) sh.n_in,
+                      (long long) sh.n_out, n_mat);
+        q4t::check_bits(what, y2.download(), y1.download());
+    }
 }
 
 Q4T_CASE(refusals) {

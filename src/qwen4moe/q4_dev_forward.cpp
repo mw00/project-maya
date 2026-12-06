@@ -10,9 +10,11 @@
 // here is written for this engine.
 
 #include "q4_dev_forward.h"
+#include "q4_route.h"
 
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_mm.h"
+#include "gpu/q4a_moe.h"
 #include "gpu/q4a_norm.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
@@ -104,14 +106,14 @@ struct runner {
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
-            const int32_t * cols = nullptr) {
-        mm_on(f.L, w, x, ldx, Tn, y, ldy, epi, alpha, n_lo, y2, ldy2, cols);
+            const int32_t * cols = nullptr, const uint8_t * w_hi = nullptr) {
+        mm_on(f.L, w, x, ldx, Tn, y, ldy, epi, alpha, n_lo, y2, ldy2, cols, w_hi);
     }
 
     // the same on another device's queue (a helper device's experts)
-    void mm_on(const q4_launch & l, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy,
-               int32_t epi = 0, float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
-               const int32_t * cols = nullptr) {
+    void mm_on(const q4_launch & l, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y,
+               int64_t ldy, int32_t epi = 0, float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr,
+               int64_t ldy2 = 0, const int32_t * cols = nullptr, const uint8_t * w_hi = nullptr) {
         if (w.data == nullptr) {
             throw error("GPU backend: a weight the step needs is not on the device");
         }
@@ -128,6 +130,7 @@ struct runner {
         a.y2    = y2;
         a.ldy2  = (int32_t) ldy2;
         a.cols  = cols;
+        a.w_hi  = w_hi;
         f.ops->mm(l, a);
     }
 
@@ -228,9 +231,21 @@ struct runner {
         const float inv_hc = 1.0f / (float) d.hc;
         norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
         int64_t n_lo = 0;
+        // down and inject of one input in one launch when they have one type and width (the backend's split rows):
+        // each row's dot and epilogue are the two launches' (silu(v / hc) for down, v / hc into inject)
+        const bool split = di.data == nullptr && inj.data != nullptr && inject != nullptr && f.ops->mm_split_built() &&
+                           inj.type == down.type && inj.n_in == down.n_in && inj.row_bytes == down.row_bytes &&
+                           inj.experts == nullptr && down.experts == nullptr && inj.expert_stride == 0 &&
+                           down.expert_stride == 0 && down.suh == nullptr && inj.n_out == d.hc;
         if (di.data != nullptr) {
             n_lo = di_lo;
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc);
+        } else if (split) {
+            n_lo           = down.n_out;
+            q4_wdesc both  = down;
+            both.n_out     = down.n_out + inj.n_out;
+            mm(both, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc,
+               nullptr, inj.data);
         } else {
             n_lo = down.n_out;
             mm(down, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo);
@@ -247,7 +262,7 @@ struct runner {
         a.y      = mixed;
         a.alpha  = inv_hc;
         f.fb->fb(f.L, a);
-        if (di.data == nullptr && inj.data != nullptr && inject != nullptr) {
+        if (di.data == nullptr && inj.data != nullptr && inject != nullptr && !split) {
             mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc);
         }
     }
@@ -457,77 +472,146 @@ struct runner {
     }
 
     // ---- MoE (q4_ref.cpp ffn_layer): the router's logits are read back, the routing runs on the host
-    void moe(int il, const q4w_layer & L) {
-        const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
-        const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
-        mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+    // the routed experts of a step of at most 64 slots, routed on the device (gpu/q4k_route.h): the router writes the
+    // experts, the weights, the slot lists and each device's table of its experts; a helper gets the slot lists, its
+    // table and the input rows in one copy and returns its expert rows in another; the grouped EXL3 products read
+    // their counts from the router. The same bits as moe_host (test_route).
+    void moe_dev(int il, const q4w_layer & L, int64_t ne, int64_t k0, int64_t nff) {
+        const int32_t S = (int32_t) (T * k0), Z = (int32_t) std::min<int64_t>(ne, T * k0);
+        const auto    rx = [](const q4_wdesc & w) {
+            q4a_route_x x;
+            x.data   = w.data;
+            x.table  = w.experts;
+            x.stride = w.expert_stride;
+            x.suh    = w.suh;
+            x.svh    = w.svh;
+            x.n_in   = w.n_in;
+            x.n_out  = w.n_out;
+            return x;
+        };
+        const bool helped = f.dev_loc != nullptr && (size_t) il < f.helper_layer.size() && f.helper_layer[(size_t) il];
+        q4a_route  ra{};
+        ra.logits = B(B_RL);
+        ra.ld     = (int32_t) ne;
+        ra.T      = (int32_t) T;
+        ra.ne     = (int32_t) ne;
+        ra.k0     = (int32_t) k0;
+        ra.sel    = f.dev_sel;
+        ra.wts    = f.dev_f32;
+        ra.cols   = f.dev_i32;
+        ra.counts = f.dev_counts != nullptr ? f.dev_counts + (size_t) il * (size_t) ne : nullptr;
+        ra.loc    = helped ? f.dev_loc + (size_t) il * (size_t) ne : nullptr;
+        ra.Z      = Z;
+        ra.n_tabs = helped ? 1 + (int32_t) f.helpers.size() : 1;
+        q4a_route_t & t0 = ra.tabs[0];
+        t0.dev  = 0;
+        t0.gate = rx(L.gate_exps);
+        t0.up   = rx(L.up_exps);
+        t0.down = rx(L.down_exps);
+        t0.cols = f.dev_i32;
+        t0.y_gu = B(B_GU);
+        t0.y_dn = B(B_DOWN);
+        t0.nff  = (int32_t) nff;
+        t0.gm   = f.dev_gm;
+        t0.gn   = f.dev_gn;
+        for (size_t hi = 0; helped && hi < f.helpers.size(); ++hi) {
+            const q4_fwd::helper & H  = f.helpers[hi];
+            q4a_route_t &          th = ra.tabs[hi + 1];
+            const uint8_t * const * a = H.rt_addr + (size_t) il * 3 * (size_t) ne;
+            const auto hx = [&](const q4a_route_x & w0, int k, const std::vector<const uint16_t *> & suh,
+                                const std::vector<const uint16_t *> & svh) {
+                q4a_route_x x = w0;
+                x.data        = nullptr;
+                x.table       = a + (size_t) k * (size_t) ne;
+                x.stride      = 0;
+                x.suh         = suh[(size_t) il];
+                x.svh         = svh[(size_t) il];
+                return x;
+            };
+            th.dev  = (int32_t) hi + 1;
+            th.gate = hx(t0.gate, 0, H.gate_suh, H.gate_svh);
+            th.up   = hx(t0.up, 1, H.up_suh, H.up_svh);
+            th.down = hx(t0.down, 2, H.down_suh, H.down_svh);
+            th.cols = reinterpret_cast<const int32_t *>(H.stage + q4_route_stage_cols);
+            th.y_gu = H.s_gu;
+            th.y_dn = H.s_down;
+            th.nff  = (int32_t) nff;
+            th.gm   = reinterpret_cast<q4a_mm_gm *>(H.stage0 + q4_route_stage_gm);
+            th.gn   = reinterpret_cast<int32_t *>(H.stage0 + q4_route_stage_gn);
+        }
+        f.ops->route(f.L, ra);
+        q4a_fb g = fb0(q4fb_moe_gather);
+        g.n      = (int32_t) d.E;
+        g.k0     = (int32_t) k0;
+        g.a      = B(B_CUR);
+        g.y      = B(B_XS);
+        f.fb->fb(f.L, g);
+        q4a_mm gu{};
+        gu.w   = L.gate_exps;
+        gu.ldx = (int32_t) d.E;
+        gu.ldy = (int32_t) (2 * nff);
+        q4a_mm dn{};
+        dn.w   = L.down_exps;
+        dn.ldx = (int32_t) nff;
+        dn.ldy = (int32_t) d.E;
+        // the helpers' experts first (their work runs beside device 0's)
+        for (size_t hi = 0; helped && hi < f.helpers.size(); ++hi) {
+            q4_fwd::helper & H = f.helpers[hi];
+            f.ops->copy(f.L, H.stage0 + q4_route_stage_cols, f.dev_i32, (size_t) S * sizeof(int32_t));
+            f.ops->copy(f.L, H.stage0 + q4_route_stage_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+            // over from device 0's copy queue (without peer access the runtime stages it through host memory, which
+            // the compute queue need not wait for)
+            const q4_launch lcp{ f.L.dev, q4_queue_copy };
+            const int       ev = f.ops->event_record(f.L);
+            f.ops->event_wait(lcp, ev);
+            f.ops->event_free(ev);
+            f.ops->copy_peer_on(lcp, H.L.dev, H.stage, H.stage0,
+                                (size_t) (q4_route_stage_cur + (uint64_t) (T * d.E) * sizeof(float)));
+            q4a_fb hg = fb0(q4fb_moe_gather);
+            hg.n      = (int32_t) d.E;
+            hg.k0     = (int32_t) k0;
+            hg.a      = reinterpret_cast<const float *>(H.stage + q4_route_stage_cur);
+            hg.y      = H.s_xs;
+            f.fb->fb(H.L, hg);
+            q4a_mm_gm *     hgm = reinterpret_cast<q4a_mm_gm *>(H.stage + q4_route_stage_gm);
+            const int32_t * hgn = reinterpret_cast<const int32_t *>(H.stage + q4_route_stage_gn);
+            q4a_mm          hgu = gu;
+            hgu.x               = H.s_xs;
+            f.ops->mm_group(H.L, hgu, hgm, 2 * Z, (int32_t) T, hgn);
+            elem_on(H.L, q4_elem_swiglu, H.s_gu, 2 * nff, H.s_gu + nff, 2 * nff, H.s_act, nff, S, nff);
+            q4a_mm hdn = dn;
+            hdn.x      = H.s_act;
+            f.ops->mm_group(H.L, hdn, hgm + 2 * Z, Z, (int32_t) T, hgn + 1);
+        }
+        gu.x = B(B_XS);
+        f.ops->mm_group(f.L, gu, f.dev_gm, 2 * Z, (int32_t) T, f.dev_gn);
+        elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, S, nff);
+        dn.x = B(B_ACT);
+        f.ops->mm_group(f.L, dn, f.dev_gm + 2 * Z, Z, (int32_t) T, f.dev_gn + 1);
+        // the helpers' rows back (copy_peer makes device 0's queue wait from here: after its own experts) and in
+        for (size_t hi = 0; helped && hi < f.helpers.size(); ++hi) {
+            const q4_fwd::helper & H = f.helpers[hi];
+            f.ops->copy_peer(f.L.dev, f.down_in, H.L.dev, H.s_down, (size_t) S * (size_t) d.E * sizeof(float));
+            q4a_route_merge m;
+            m.sel = f.dev_sel;
+            m.loc = ra.loc;
+            m.src = f.down_in;
+            m.dst = B(B_DOWN);
+            m.n     = (int32_t) d.E;
+            m.S     = S;
+            m.which = (int32_t) hi + 1;
+            f.ops->route_merge(f.L, m);
+        }
+    }
+
+    // the routed experts after a host routing: the router's logits to the host, q4_route_host, the tiers, the slot
+    // lists and the weights back to the device, then the experts (grouped EXL3 or one product each, helpers first)
+    void moe_host(int il, const q4w_layer & L, int64_t ne, int64_t k0, int64_t nff) {
         std::vector<float> probs((size_t) (T * ne));
         f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
-        for (int64_t t = 0; t < T; ++t) {  // softmax (the reference's softmax_inplace at scale 1)
-            float * x  = probs.data() + t * ne;
-            float   mx = -INFINITY;
-            for (int64_t i = 0; i < ne; ++i) {
-                x[i] *= 1.0f;
-                mx = std::max(mx, x[i]);
-            }
-            double sum = 0.0;
-            for (int64_t i = 0; i < ne; ++i) {
-                const float e = std::exp(x[i] - mx);
-                x[i]          = e;
-                sum += (double) e;
-            }
-            const float inv = (float) (1.0 / sum);
-            for (int64_t i = 0; i < ne; ++i) {
-                x[i] *= inv;
-            }
-        }
-        std::vector<float> selp = probs;
-        if (hp.n_expert_groups > 1) {
-            const int64_t ng = hp.n_expert_groups, per = ne / ng, nused = hp.n_group_used;
-            std::vector<int32_t> ord((size_t) std::max(per, ng));
-            std::vector<float>   gsc((size_t) ng);
-            for (int64_t t = 0; t < T; ++t) {
-                const float * pr = selp.data() + t * ne;
-                for (int64_t gi = 0; gi < ng; ++gi) {
-                    const float * gp = pr + gi * per;
-                    std::iota(ord.begin(), ord.begin() + per, 0);
-                    std::sort(ord.begin(), ord.begin() + per, [gp](int32_t a, int32_t b) { return gp[a] > gp[b]; });
-                    double sum = 0.0;
-                    sum += (double) gp[ord[0]];
-                    sum += (double) gp[ord[1]];
-                    gsc[(size_t) gi] = (float) sum;
-                }
-                std::iota(ord.begin(), ord.begin() + ng, 0);
-                std::sort(ord.begin(), ord.begin() + ng, [&](int32_t a, int32_t b) { return gsc[a] > gsc[b]; });
-                std::vector<uint8_t> keep_g((size_t) ng, 0);
-                for (int64_t j = 0; j < nused; ++j) {
-                    keep_g[(size_t) ord[(size_t) j]] = 1;
-                }
-                float * row = selp.data() + t * ne;
-                for (int64_t gi = 0; gi < ng; ++gi) {
-                    if (!keep_g[(size_t) gi]) {
-                        std::fill(row + gi * per, row + (gi + 1) * per, -INFINITY);
-                    }
-                }
-            }
-        }
-        std::vector<int32_t> sel((size_t) (T * k0)), o((size_t) ne);
-        std::vector<float>   wts((size_t) (T * k0));
-        for (int64_t t = 0; t < T; ++t) {
-            const float * pr = selp.data() + t * ne;
-            std::iota(o.begin(), o.end(), 0);
-            std::sort(o.begin(), o.end(), [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
-            double sum = 0.0;
-            for (int64_t j = 0; j < k0; ++j) {
-                sel[(size_t) (t * k0 + j)] = o[(size_t) j];
-                wts[(size_t) (t * k0 + j)] = probs[(size_t) (t * ne + o[(size_t) j])];
-                sum += (double) wts[(size_t) (t * k0 + j)];
-            }
-            const float wclamp = std::max((float) sum, 6.103515625e-5f);
-            for (int64_t j = 0; j < k0; ++j) {
-                wts[(size_t) (t * k0 + j)] = wts[(size_t) (t * k0 + j)] / wclamp;
-            }
-        }
+        std::vector<int32_t> sel;
+        std::vector<float>   wts;
+        q4_route_host(probs, T, ne, k0, hp, sel, wts);
         // experts a helper device holds (q4_fwd::helper) run there: the tiers prepare device 0's only
         const bool helped = !f.helper_of.empty() && (size_t) il < f.helper_of.size();
         bool       any_h  = false;
@@ -580,7 +664,8 @@ struct runner {
                 q4_fwd::helper & H = f.helpers[hi];
                 bool            mine = false;
                 for (int64_t e = 0; e < ne && !mine; ++e) {
-                    mine = first[(size_t) e + 1] > first[(size_t) e] && f.helper_of[(size_t) il][(size_t) e] == (int8_t) hi;
+                    mine = first[(size_t) e + 1] > first[(size_t) e] &&
+                           f.helper_of[(size_t) il][(size_t) e] == (int8_t) hi;
                 }
                 if (!mine) {
                     continue;
@@ -614,11 +699,11 @@ struct runner {
                     }
                     const int32_t * c = H.s_cols + b;
                     if (merged) {
-                        mm_on(H.L, view(L.gate_up_exps, H.gate_up, H.gu_suh, H.gu_svh, e), H.s_xs, d.E, n, H.s_gu, 2 * nff,
-                              0, 1.0f, 0, nullptr, 0, c);
+                        mm_on(H.L, view(L.gate_up_exps, H.gate_up, H.gu_suh, H.gu_svh, e), H.s_xs, d.E, n, H.s_gu,
+                              2 * nff, 0, 1.0f, 0, nullptr, 0, c);
                     } else {
-                        mm_on(H.L, view(L.gate_exps, H.gate, H.gate_suh, H.gate_svh, e), H.s_xs, d.E, n, H.s_gu, 2 * nff,
-                              0, 1.0f, 0, nullptr, 0, c);
+                        mm_on(H.L, view(L.gate_exps, H.gate, H.gate_suh, H.gate_svh, e), H.s_xs, d.E, n, H.s_gu,
+                              2 * nff, 0, 1.0f, 0, nullptr, 0, c);
                         mm_on(H.L, view(L.up_exps, H.up, H.up_suh, H.up_svh, e), H.s_xs, d.E, n, H.s_gu + nff, 2 * nff,
                               0, 1.0f, 0, nullptr, 0, c);
                     }
@@ -627,13 +712,57 @@ struct runner {
                 for (int64_t e = 0; e < ne; ++e) {
                     const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
                     if (n > 0 && f.helper_of[(size_t) il][(size_t) e] == (int8_t) hi) {
-                        mm_on(H.L, view(L.down_exps, H.down, H.down_suh, H.down_svh, e), H.s_act, nff, n, H.s_down, d.E, 0,
-                              1.0f, 0, nullptr, 0, H.s_cols + b);
+                        mm_on(H.L, view(L.down_exps, H.down, H.down_suh, H.down_svh, e), H.s_act, nff, n, H.s_down,
+                              d.E, 0, 1.0f, 0, nullptr, 0, H.s_cols + b);
                     }
                 }
             }
         }
-        for (int64_t e = 0; e < ne; ++e) {
+        // EXL3 experts of a step of at most 8 inputs: every expert's gate and up in one grouped product, its down in
+        // another (q4_dev_ops::mm_group: each matrix's bits are its own mm's)
+        const bool grouped = f.group && f.dev_gm != nullptr && f.ops->mm_group_built() && !merged && T <= 8 &&
+                             q4::is_exl3_type(L.gate_exps.type) && L.up_exps.type == L.gate_exps.type &&
+                             L.up_exps.cb == L.gate_exps.cb && q4::is_exl3_type(L.down_exps.type);
+        if (grouped) {
+            std::vector<q4a_mm_gm> gm;
+            gm.reserve((size_t) (3 * ne));
+            int32_t max_t = 1;
+            for (int64_t e = 0; e < ne; ++e) {
+                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                if (n == 0 || on_helper(e)) {
+                    continue;
+                }
+                const q4_wdesc g = expert_view(f, L.gate_exps, e), u = expert_view(f, L.up_exps, e);
+                gm.push_back({g.data, g.suh, g.svh, f.dev_i32 + b, B(B_GU), (int32_t) n, 0});
+                gm.push_back({u.data, u.suh, u.svh, f.dev_i32 + b, B(B_GU) + nff, (int32_t) n, 0});
+                max_t = std::max(max_t, (int32_t) n);
+            }
+            const size_t n_gu = gm.size();
+            for (int64_t e = 0; e < ne; ++e) {
+                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                if (n > 0 && !on_helper(e)) {
+                    const q4_wdesc w = expert_view(f, L.down_exps, e);
+                    gm.push_back({w.data, w.suh, w.svh, f.dev_i32 + b, B(B_DOWN), (int32_t) n, 0});
+                }
+            }
+            if (!gm.empty()) {
+                f.ops->copy(f.L, f.dev_gm, gm.data(), gm.size() * sizeof(q4a_mm_gm));
+                q4a_mm gu{};
+                gu.w   = L.gate_exps;
+                gu.x   = B(B_XS);
+                gu.ldx = (int32_t) d.E;
+                gu.ldy = (int32_t) (2 * nff);
+                f.ops->mm_group(f.L, gu, f.dev_gm, (int32_t) n_gu, max_t);
+                elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
+                q4a_mm dn{};
+                dn.w   = L.down_exps;
+                dn.x   = B(B_ACT);
+                dn.ldx = (int32_t) nff;
+                dn.ldy = (int32_t) d.E;
+                f.ops->mm_group(f.L, dn, f.dev_gm + n_gu, (int32_t) (gm.size() - n_gu), max_t);
+            }
+        }
+        for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n == 0 || on_helper(e)) {
                 continue;
@@ -646,8 +775,10 @@ struct runner {
                 mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
             }
         }
-        elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
-        for (int64_t e = 0; e < ne; ++e) {
+        if (!grouped) {
+            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
+        }
+        for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n > 0 && !on_helper(e)) {
                 mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
@@ -658,7 +789,8 @@ struct runner {
             for (size_t hi = 0; hi < f.helpers.size(); ++hi) {
                 bool mine = false;
                 for (int64_t e = 0; e < ne && !mine; ++e) {
-                    mine = first[(size_t) e + 1] > first[(size_t) e] && f.helper_of[(size_t) il][(size_t) e] == (int8_t) hi;
+                    mine = first[(size_t) e + 1] > first[(size_t) e] &&
+                           f.helper_of[(size_t) il][(size_t) e] == (int8_t) hi;
                 }
                 if (!mine) {
                     continue;
@@ -676,6 +808,21 @@ struct runner {
                     }
                 }
             }
+        }
+    }
+
+    void moe(int il, const q4w_layer & L) {
+        const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
+        const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
+        mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+        // a decode or verify step of EXL3 experts: routed on the device, no host round trip (moe_dev); else on the host
+        const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
+        if (f.droute && T * k0 <= 64 && ne <= 256 && !merged && q4::is_exl3_type(L.gate_exps.type) &&
+            L.up_exps.type == L.gate_exps.type && L.up_exps.cb == L.gate_exps.cb &&
+            q4::is_exl3_type(L.down_exps.type)) {
+            moe_dev(il, L, ne, k0, nff);
+        } else {
+            moe_host(il, L, ne, k0, nff);
         }
         const bool sh = L.down_sh.data != nullptr;
         if (sh) {

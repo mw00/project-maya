@@ -75,6 +75,13 @@ class q4_dev_fb {
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
+// the staging block of a helper's routed step (q4_fwd::helper::stage0 / stage): the slot lists [64], the table's
+// counts [2], its entries [3 * 64] (gate / up from 0, down from 2 Z), then up to 8 input rows of n_embd floats
+constexpr uint64_t q4_route_stage_cols = 0, q4_route_stage_gn = 256, q4_route_stage_gm = 272, q4_route_stage_cur = 9728;
+inline uint64_t q4_route_stage_bytes(int64_t n_embd) {
+    return q4_route_stage_cur + 8ull * (uint64_t) n_embd * 4u;
+}
+
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -94,6 +101,17 @@ struct q4_fwd {
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
     int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
     float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
+    q4a_mm_gm *     dev_gm  = nullptr;    // [3 * n_expert]: an MoE layer's grouped EXL3 matrices (q4_dev_ops::mm_group)
+    bool            group   = true;       // the grouped EXL3 experts if the backend has them (MAYA_Q4_NO_GROUP=1: off)
+    // the device router (q4_dev_ops::route, gpu/q4k_route.h) of steps of at most 64 slots with EXL3 experts: no host
+    // round trip a layer. Off with MAYA_Q4_HOST_ROUTE=1, a drive tier (its ring is filled from the host) or expert
+    // groups (routed on the host).
+    bool       droute     = false;
+    int32_t *  dev_sel    = nullptr;  // [64]: the experts by slot
+    int32_t *  dev_gn     = nullptr;  // [2]: device 0's table counts
+    uint32_t * dev_counts = nullptr;  // [n_planned][n_expert]: routing counts (added to the tiers' at the end)
+    int8_t *   dev_loc    = nullptr;  // [n_planned][n_expert]: 0 on device 0, h + 1 on helper h (nullptr: no helper)
+    std::vector<uint8_t> helper_layer;  // [n_planned]: a helper holds experts of the layer
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut
@@ -123,6 +141,12 @@ struct q4_fwd {
         // the slot lists
         float *   s_cur = nullptr, *s_xs = nullptr, *s_gu = nullptr, *s_act = nullptr, *s_down = nullptr;
         int32_t * s_cols = nullptr;
+        // the device router's (droute): device 0's table of this helper's expert addresses [n_planned][3][n_expert]
+        // (gate, up, down; nullptr where the expert is not here), and a staging block on device 0 and its copy here:
+        // the slot lists, the table's counts and entries (route stage layout below), the step's input rows
+        const uint8_t ** rt_addr = nullptr;
+        uint8_t *        stage0  = nullptr;
+        uint8_t *        stage   = nullptr;
     };
     std::vector<helper>               helpers;
     std::vector<std::vector<int8_t>> helper_of;   // [layer][expert]: the helper holding it, -1: none

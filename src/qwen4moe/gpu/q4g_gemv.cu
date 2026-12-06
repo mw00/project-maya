@@ -56,7 +56,7 @@ template <uint32_t TYPE> void q4g_gemv_t(q4g_stream_t s, const q4a_mm & a) {
         // few rows of an element type: the staged kernel (q4k_gemv_lds), when the alignment it needs holds
         const auto al16 = [](const void * p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
         if (a.w.n_out < 4096 && a.w.n_in >= 512 && a.w.n_in % 32 == 0 && a.w.row_bytes % 16 == 0 &&
-            al16(a.w.data) && al16(a.x) && (a.T == 1 || a.ldx % 4 == 0)) {
+            al16(a.w.data) && al16(a.x) && (a.T == 1 || a.ldx % 4 == 0) && (a.w_hi == nullptr || al16(a.w_hi))) {
             const int tc = q4_gemv_tc(a.T);
             const int C  = q4k_gemv_lds_chunk<q4g_gemv_lds_nt>(TYPE, tc, a.w.n_in);
             void (*kl)(const q4a_mm, const int) = nullptr;

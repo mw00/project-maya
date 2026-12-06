@@ -57,6 +57,46 @@ int q4k_exl3_tc(int tn) {
     return tn <= 1 ? 1 : tn <= 2 ? 2 : tn <= 4 ? 4 : 8;
 }
 
+// grouped (q4_dev_ops::mm_group)
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_had_in_g_entry(const q4a_exl3_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_had_in_g<NT>(q4_item(), lds, g);
+}
+
+template <int NT, int K, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_mm_g_entry(const q4a_exl3_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_mm_g<NT, K, TC>(q4_item(), lds, g);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_out_g_entry(const q4a_exl3_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_out_g<NT>(q4_item(), lds, g);
+}
+
+using q4k_exl3_mm_g_fn = void (*)(const q4a_exl3_group);
+template <int K> q4k_exl3_mm_g_fn q4k_exl3_mm_g_kernel_k(int TC) {
+    switch (TC) {
+        case 1: return &q4k_exl3_mm_g_entry<q4k_exl3_mm_nt, K, 1>;
+        case 2: return &q4k_exl3_mm_g_entry<q4k_exl3_mm_nt, K, 2>;
+        case 4: return &q4k_exl3_mm_g_entry<q4k_exl3_mm_nt, K, 4>;
+        default: return &q4k_exl3_mm_g_entry<q4k_exl3_mm_nt, K, 8>;
+    }
+}
+
+q4k_exl3_mm_g_fn q4k_exl3_mm_g_kernel(int K, int TC) {
+    switch (K) {
+        case 1: return q4k_exl3_mm_g_kernel_k<1>(TC);
+        case 2: return q4k_exl3_mm_g_kernel_k<2>(TC);
+        case 3: return q4k_exl3_mm_g_kernel_k<3>(TC);
+        case 4: return q4k_exl3_mm_g_kernel_k<4>(TC);
+        case 5: return q4k_exl3_mm_g_kernel_k<5>(TC);
+        case 6: return q4k_exl3_mm_g_kernel_k<6>(TC);
+        case 7: return q4k_exl3_mm_g_kernel_k<7>(TC);
+        case 8: return q4k_exl3_mm_g_kernel_k<8>(TC);
+    }
+    throw q4::error("q4g_exl3_mm_group: " + std::to_string(K) + " bits a weight: 1 to 8 are built");
+}
+
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_out_entry(const q4a_exl3_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_exl3_out<NT>(q4_item(), lds, a);
@@ -131,6 +171,48 @@ void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
     }
 }
 
+// the grouped product (q4_dev_ops::mm_group): every matrix of mats (device memory) in one launch of each kernel; ks as
+// the single product's (q4g_exl3_slices of base), xh tstride = max_T columns of n_in a matrix, part (ks > 1) ks *
+// max_T * n_out floats a matrix
+void q4g_exl3_mm_group(q4g_stream_t s, const q4a_mm & base, const q4a_mm_gm * mats, int n_mat, int max_T, int ks,
+                       float * xh, float * part, const int32_t * n_dev) {
+    if (!q4::is_exl3_type(base.w.type)) {
+        throw q4::error("q4g_exl3_mm_group: not an EXL3 weight");
+    }
+    if (n_mat <= 0) {
+        return;
+    }
+    if (mats == nullptr || max_T < 1 || max_T > q4k_exl3_tmax || base.w.n_in % 128 != 0 || base.w.n_out % 128 != 0 ||
+        base.tiles != nullptr || base.w.cb < 0 || base.w.cb > 2 || n_mat > 65535 || xh == nullptr ||
+        (ks > 1 && part == nullptr) || ks < 1) {
+        throw q4::error("q4g_exl3_mm_group: a table of matrices of up to 8 columns, sizes in blocks of 128, its "
+                        "scratch");
+    }
+    q4a_exl3_group g;
+    g.base    = base;
+    g.mats    = mats;
+    g.n_mat   = n_mat;
+    g.ks      = ks;
+    g.tstride = max_T;
+    g.xh      = xh;
+    g.part    = ks > 1 ? part : nullptr;
+    g.n_dev   = n_dev;
+    auto * kh = &q4k_exl3_had_in_g_entry<q4k_exl3_had_nt>;
+    Q4_LAUNCH(kh, dim3((unsigned) (base.w.n_in / 128), (unsigned) max_T, (unsigned) n_mat),
+              dim3((unsigned) q4k_exl3_had_nt), 128 * sizeof(float), s, g);
+    Q4G_CHECK(Q4G(GetLastError)());
+    auto * km = q4k_exl3_mm_g_kernel(q4::exl3_bits(base.w.type), q4k_exl3_tc(max_T));
+    Q4_LAUNCH(km, dim3((unsigned) (base.w.n_out / 128), (unsigned) ks, (unsigned) n_mat),
+              dim3((unsigned) q4k_exl3_mm_nt), q4k_exl3_mm_lds_bytes(), s, g);
+    Q4G_CHECK(Q4G(GetLastError)());
+    if (ks > 1) {
+        auto * ko = &q4k_exl3_out_g_entry<q4k_exl3_had_nt>;
+        Q4_LAUNCH(ko, dim3((unsigned) (base.w.n_out / 128), (unsigned) n_mat, 1u), dim3((unsigned) q4k_exl3_had_nt),
+                  (size_t) q4k_exl3_tmax * 128 * sizeof(float), s, g);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
 void q4g_exl3_check() {
     q4g_check_kernel(&q4k_exl3_had_in_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_had_in<128>");
     for (int K = 1; K <= 8; ++K) {
@@ -139,4 +221,11 @@ void q4g_exl3_check() {
         }
     }
     q4g_check_kernel(&q4k_exl3_out_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_out<128>");
+    q4g_check_kernel(&q4k_exl3_had_in_g_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_had_in_g<128>");
+    for (int K = 1; K <= 8; ++K) {
+        for (int tc : {1, 2, 4, 8}) {
+            q4g_check_kernel(q4k_exl3_mm_g_kernel(K, tc), q4k_exl3_mm_nt, "q4k_exl3_mm_g<256, K, TC>");
+        }
+    }
+    q4g_check_kernel(&q4k_exl3_out_g_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_out_g<128>");
 }

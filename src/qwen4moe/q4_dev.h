@@ -23,6 +23,9 @@
 
 // The argument structs of the kernel families (plain structs, design 4.0 and 4.14), defined by their packages:
 struct q4a_mm;      // gpu/q4a_mm.h (G2): GEMV, GEMM, and the decoders' test launcher (decode_rows)
+struct q4a_mm_gm;   // gpu/q4a_mm.h: one matrix of mm_group
+struct q4a_route;   // gpu/q4a_moe.h: the exact router (route)
+struct q4a_route_merge;
 struct q4a_norm;    // gpu/q4a_norm.h (G5): RMSNorm and its variants, RoPE inside the norm
 struct q4a_rope;    // gpu/q4a_norm.h (G5): a rotation without a norm (name chosen by G1; G5 defines it)
 struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (name chosen by G1; G5 defines it)
@@ -93,6 +96,11 @@ class q4_dev_ops {
     // (an event inside the call), so the work queued there afterwards sees the bytes. Not while either compute queue
     // is being captured into a graph (throws q4::error): a split step copies between its devices' graphs.
     virtual void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) = 0;
+    // The same from the source device's queue src (its copy queue: the compute queue goes on meanwhile; the caller
+    // makes src wait for what the copy reads); the default takes the compute queue.
+    virtual void copy_peer_on(const q4_launch & src, int dst_dev, void * dst, const void * p, size_t n) {
+        copy_peer(dst_dev, dst, src.dev, p, n);
+    }
     // memset (seq_clear zeroes a state); into pageable host memory: synchronous, as copy
     virtual void fill(const q4_launch & l, void * dst, int byte, size_t n) = 0;
 
@@ -141,6 +149,30 @@ class q4_dev_ops {
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
+
+    // ---- optional: EXL3 matrices of one shape at once (an MoE layer's experts, gpu/q4k_exl3.h): mats (device
+    // memory, n_mat entries, each of T <= 8 columns, max_T the largest) with base's shape, type, codebook, x, ldx,
+    // ldy and epilogue (base.T, cols, y unused); each matrix's result is mm's of that matrix, bit for bit
+    virtual bool mm_group_built() const { return false; }
+    // whether mm honours q4a_mm::w_hi (two matrices of one type and width in one canonical GEMV)
+    virtual bool mm_split_built() const { return false; }
+    // n_dev: the count in device memory (the router's), n_mat its bound; nullptr: n_mat
+    virtual void mm_group(const q4_launch & l, const q4a_mm & base, const q4a_mm_gm * mats, int32_t n_mat,
+                          int32_t max_T, const int32_t * n_dev = nullptr) {
+        (void) l, (void) base, (void) mats, (void) n_mat, (void) max_T, (void) n_dev;
+        throw q4::error("mm_group: not built by this backend");
+    }
+    // ---- optional: the exact router of a step of at most 8 inputs and its expert tables (gpu/q4k_route.h), and the
+    // merge of a helper device's expert output rows
+    virtual bool route_built() const { return false; }
+    virtual void route(const q4_launch & l, const q4a_route & a) {
+        (void) l, (void) a;
+        throw q4::error("route: not built by this backend");
+    }
+    virtual void route_merge(const q4_launch & l, const q4a_route_merge & a) {
+        (void) l, (void) a;
+        throw q4::error("route_merge: not built by this backend");
+    }
 };
 
 // The kernel families of q4_dev_ops with their argument structs, for code that must name every one of them (a test
