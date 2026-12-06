@@ -53,6 +53,18 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
     q4k_shexp_gu_swiglu_q5k<G32, TC>(q4_item(), lds, gate, up, y);
 }
 
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q4k_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q4k<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_q4k_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q4k_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
 void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
     q4a_check_mm(a, "gemv");
     const int    tc  = q4_gemv_tc(a.T);
@@ -81,6 +93,25 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
             default: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 8> : &q4k_dec_bf16_entry<4, 8>; break;
         }
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else if (a.w.type == q4::T_Q4_K) {
+        const int    nb    = a.w.n_in / 256;
+        const int    g32   = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb   = 8 / g32;
+        const int    grid  = (a.w.n_out + rpb - 1) / rpb;
+        const size_t qlds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        void (*k)(const q4a_mm) = nullptr;
+#define Q4_DEC_Q4K_PICK(TC)                                                                         \
+    k = g32 == 1 ? &q4k_dec_q4k_entry<1, TC>                                                        \
+      : g32 == 2 ? &q4k_dec_q4k_entry<2, TC>                                                        \
+                 : &q4k_dec_q4k_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q4K_PICK(1); break;
+            case 2: Q4_DEC_Q4K_PICK(2); break;
+            case 4: Q4_DEC_Q4K_PICK(4); break;
+            default: Q4_DEC_Q4K_PICK(8); break;
+        }
+#undef Q4_DEC_Q4K_PICK
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_Q5_K) {
         const int nb   = a.w.n_in / 256;
         const int g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
@@ -153,6 +184,27 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
             default: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 8> : &q4k_dec_bf16_multi_entry<4, 8>; break;
         }
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
+    } else if (ty == q4::T_Q4_K) {
+        const int    nb   = a[0].w.n_in / 256;
+        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb  = 8 / g32;
+        const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
+        const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
+        const int    s2   = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+#define Q4_DEC_Q4KM_PICK(TC)                                                                        \
+    k = g32 == 1 ? &q4k_dec_q4k_multi_entry<1, TC>                                                  \
+      : g32 == 2 ? &q4k_dec_q4k_multi_entry<2, TC>                                                  \
+                 : &q4k_dec_q4k_multi_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q4KM_PICK(1); break;
+            case 2: Q4_DEC_Q4KM_PICK(2); break;
+            case 4: Q4_DEC_Q4KM_PICK(4); break;
+            default: Q4_DEC_Q4KM_PICK(8); break;
+        }
+#undef Q4_DEC_Q4KM_PICK
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_Q5_K) {
         const int nb  = a[0].w.n_in / 256;
         const int g32 = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
@@ -212,6 +264,12 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_TC(q4k_dec_bf16_entry, 4, "q4k_dec_bf16")
     Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 1, "q4k_dec_bf16_multi")
     Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 4, "q4k_dec_bf16_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 1, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 2, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 4, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 1, "q4k_dec_q4k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 2, "q4k_dec_q4k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 4, "q4k_dec_q4k_multi")
     Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 1, "q4k_dec_q5k")
     Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 2, "q4k_dec_q5k")
     Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 4, "q4k_dec_q5k")

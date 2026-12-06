@@ -26,8 +26,55 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+
+template <int G32>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_GEMV_NT) q4k_moef_q4k_up_entry(const q4a_moe a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moef_q4k_up<G32>(q4_item(), lds, a);
+}
+
+template <int G32>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_GEMV_NT) q4k_moef_q4k_down_entry(const q4a_moe a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moef_q4k_down<G32>(q4_item(), lds, a);
+}
+
+void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a) {
+    const int      nb  = a.n_embd / 256;
+    const int      g32 = nb >= 4 ? 4 : (nb >= 2 ? 2 : 1);
+    const int      rpb = 8 / g32;
+    const unsigned gx  = (unsigned) ((a.n_ff + rpb - 1) / rpb);
+    const unsigned gy  = (unsigned) (a.T * a.k_il);
+    const size_t   lds = 32u * sizeof(float);
+    auto *         k   = g32 == 1 ? &q4k_moef_q4k_up_entry<1>
+                       : g32 == 2 ? &q4k_moef_q4k_up_entry<2>
+                                  : &q4k_moef_q4k_up_entry<4>;
+    Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a) {
+    const int      nb  = a.n_ff / 256;
+    const int      g32 = nb >= 4 ? 4 : (nb >= 2 ? 2 : 1);
+    const int      rpb = 8 / g32;
+    const unsigned gx  = (unsigned) ((a.n_embd + rpb - 1) / rpb);
+    const unsigned gy  = (unsigned) a.T;
+    const size_t   lds = 16u * sizeof(float);
+    auto *         k   = g32 == 1 ? &q4k_moef_q4k_down_entry<1>
+                       : g32 == 2 ? &q4k_moef_q4k_down_entry<2>
+                                  : &q4k_moef_q4k_down_entry<4>;
+    Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_moef_check() {
 #define Q4_CASE(T)                                                                                                      q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 1>");                                                            q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 2>");
     Q4_MOEF_TYPES(Q4_CASE)
 #undef Q4_CASE
+    q4g_check_kernel(&q4k_moef_q4k_up_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_up<1>");
+    q4g_check_kernel(&q4k_moef_q4k_up_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_up<2>");
+    q4g_check_kernel(&q4k_moef_q4k_up_entry<4>, Q4_GEMV_NT, "q4k_moef_q4k_up<4>");
+    q4g_check_kernel(&q4k_moef_q4k_down_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_down<1>");
+    q4g_check_kernel(&q4k_moef_q4k_down_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_down<2>");
+    q4g_check_kernel(&q4k_moef_q4k_down_entry<4>, Q4_GEMV_NT, "q4k_moef_q4k_down<4>");
 }

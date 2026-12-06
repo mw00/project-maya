@@ -471,7 +471,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if defined(Q4_GPU_HIP)
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
 #endif
-        if (!canonical && decmm_ && fast_ && fast_cls_ != q4fast_head && q4g_dec_mm_supported(a)) {
+        if (!canonical && decmm_ && fast_ && (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
             q4g_dec_mm(s, a);
             return;
         }
@@ -683,6 +683,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
         const q4g_stream_t s = st(l);
         if (!moe_fast(a)) {
+            if (decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 && q4g_moef_q4k_up_supported(a)) {
+                q4g_moef_q4k_up(s, a);
+                return;
+            }
             q4g_moe_up(s, a);
             return;
         }
@@ -737,6 +741,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
         if (!moe_fast(a)) {
+            if (decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 && q4g_moef_q4k_down_supported(a)) {
+                q4g_moef_q4k_down(s, a);
+                return;
+            }
             q4g_moe_down(s, a);
             return;
         }

@@ -78,13 +78,13 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         Q4G_CHECK(Q4G(GetLastError)());
         return;
     }
-    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q4_K && a.T >= 1 && a.T <= 8 && a.w.n_in % 256 == 0) {
+    if (force_g == 0 && force_nck == 0 && a.cols == nullptr && a.w.type == q4::T_Q4_K && a.T >= 1 && a.T <= 8 && a.w.n_in % 256 == 0) {
         const int    tc   = q4_gemv_tc(a.T);
         const int    nb   = a.w.n_in / 256;
         const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = (size_t) (16 * tc) * sizeof(float);
+        const size_t lds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
         void (*k)(const q4a_mm) = nullptr;
 #define Q4_PICK_Q4K(TC)                                                             k = g32 == 1 ? &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 1, TC>                           : g32 == 2 ? &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 2, TC>                                      : &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 4, TC>;
         switch (tc) {

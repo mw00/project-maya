@@ -21,9 +21,9 @@
 constexpr int q4g_embed_nt      = 64;
 constexpr int q4g_mtp_in_nt     = 128;
 constexpr int q4g_draft_pick_nt    = 512;
-constexpr int q4g_draft_pick_p1_nt = 256;
+constexpr int q4g_draft_pick_p1_nt = 512;
 constexpr int q4g_draft_pick_p1_nb = 64;
-constexpr int q4g_draft_pick_p2_nt = 64;
+constexpr int q4g_draft_pick_p2_nt = 256;
 
 template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_embed_entry(const q4a_head a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -92,11 +92,11 @@ void q4g_draft_pick(q4g_stream_t s, const q4a_head & a) {
     if (a.scratch != nullptr && a.n_vocab >= 4096) {
         void (*k1)(const q4a_head) = &q4k_draft_pick_p1_entry<q4g_draft_pick_p1_nt>;
         Q4_LAUNCH(k1, dim3((unsigned) q4g_draft_pick_p1_nb, 1u, 1u), dim3((unsigned) q4g_draft_pick_p1_nt),
-                  q4k_draft_pick_lds_bytes(q4g_draft_pick_p1_nt), s, a);
+                  q4k_draft_pick_p1_lds_bytes(q4g_draft_pick_p1_nt), s, a);
         Q4G_CHECK(Q4G(GetLastError)());
         void (*k2)(const q4a_head) = &q4k_draft_pick_p2_entry<q4g_draft_pick_p2_nt, q4g_draft_pick_p1_nb>;
         Q4_LAUNCH(k2, dim3(1u, 1u, 1u), dim3((unsigned) q4g_draft_pick_p2_nt),
-                  q4k_draft_pick_p2_lds_bytes(q4g_draft_pick_p1_nb), s, a);
+                  q4k_draft_pick_p2_lds_bytes(q4g_draft_pick_p2_nt), s, a);
         Q4G_CHECK(Q4G(GetLastError)());
         return;
     }
