@@ -59,6 +59,12 @@ SIZES = {
     "small": {"name": "Inkling 2 Small", "base": 142.0, "experts": 133.8, "host": 3.5, "off_host": 3.5,
               "scratch": 2304, "min_vram": 11.0, "amd_min_vram": 11.0, "apu_min": 143.0, "min_total": 150.0,
               "card_gb": 12, "amd_gb": 12, "apu_gb": 150, "peer_room": 1.5, "split_ram": True},
+    # (Inkling-2-Mini as an EXL3 pack - tools/ik2/pack_exl3.py, 4.0 bpw experts: 11.4 GiB of them where the GGUF's are
+    #  14.7; everything else as the GGUF's figures)
+    "mini-exl3": {"name": "Inkling 2 Mini", "base": BASE_GIB - EXPERTS_GIB + 11.4, "experts": 11.4, "host": HOST_GIB,
+                  "off_host": OFF_HOST_GIB, "scratch": SCRATCH_TOKEN_BYTES, "min_vram": MIN_VRAM_GB,
+                  "amd_min_vram": AMD_MIN_VRAM_GB, "apu_min": AMD_APU_MIN_GB, "min_total": MIN_TOTAL_GB - 3.3,
+                  "card_gb": 8, "amd_gb": 12, "apu_gb": 24, "peer_room": 0.3, "split_ram": False},
     # (Inkling-2-Small's IQ1_S-mix, 129.7 GB: its experts in fewer bits, 18.9 GiB less - the files' sizes; the dense
     #  weights, embedding, cache, scratch and drafter as the IQ2_XXS-mix's)
     "small-iq1s": {"name": "Inkling 2 Small", "base": 123.1, "experts": 114.9, "host": 3.5, "off_host": 3.5,
