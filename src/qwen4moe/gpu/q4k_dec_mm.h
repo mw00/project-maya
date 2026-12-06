@@ -564,6 +564,21 @@ inline bool q4g_dec_mm_supported(const q4a_mm & a) {
         a.x == nullptr || a.y == nullptr) {
         return false;
     }
+#if defined(Q4_GPU_HIP)
+    if (a.w.type == q4::T_F32) {
+        return (a.w.n_in % 128) == 0;
+    }
+    if (a.w.type == q4::T_BF16) {
+        return a.T == 1 && (a.w.n_in % 128) == 0;
+    }
+    if (a.w.type == q4::T_Q5_K) {
+        return a.T == 1 && (a.w.n_in % 256) == 0;
+    }
+    if (a.w.type == q4::T_Q8_0) {
+        return (a.w.n_in % 32) == 0 && (a.w.n_in / 32) >= 8;
+    }
+    return false;
+#else
     if (a.w.type == q4::T_F32 || a.w.type == q4::T_BF16) {
         return (a.w.n_in % 128) == 0;
     }
@@ -574,6 +589,7 @@ inline bool q4g_dec_mm_supported(const q4a_mm & a) {
         return (a.w.n_in % 32) == 0 && (a.w.n_in / 32) >= 32 && a.w.n_out <= 1024;
     }
     return false;
+#endif
 }
 
 inline bool q4g_dec_mm_multi_supported(const q4a_mm * a, int n) {

@@ -113,9 +113,32 @@ Q4_DEV void q4k_kv_store(const q4_item & it, const float * buf, uint8_t * row, u
             reinterpret_cast<uint16_t *>(row)[i] = q4_f32_to_f16(buf[i]);
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            const float * xb   = buf + b * 32;
+            float         amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *   bp = row + b * 34;
+            if (l == 0) {
+                const uint16_t h = q4_f32_to_f16(d);
+                bp[0]            = (uint8_t) (h & 0xffu);
+                bp[1]            = (uint8_t) (h >> 8);
+            }
+            bp[2 + l]      = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            bp[2 + 16 + l] = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, row + b * 34, nullptr);
         }
+#endif
     } else {
         for (int i = l; i < n; i += 16) {
             reinterpret_cast<float *>(row)[i] = buf[i];
@@ -131,9 +154,30 @@ Q4_DEV void q4k_kv_round(const q4_item & it, float * buf, uint32_t kt, int n) {
             buf[i] = q4_f16_to_f32(q4_f32_to_f16(buf[i]));
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            float * xb   = buf + b * 32;
+            float   amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float    d  = amax / 127.0f;
+            const float    id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t h  = q4_f32_to_f16(d);
+            const float    dh = q4_f16_to_f32(h);
+            const uint8_t  q0 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            const uint8_t  q1 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+            xb[l]             = (float) (int8_t) q0 * dh;
+            xb[16 + l]        = (float) (int8_t) q1 * dh;
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, nullptr, buf + b * 32);
         }
+#endif
     }
 }
 

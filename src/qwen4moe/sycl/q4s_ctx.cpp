@@ -263,11 +263,16 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
     };
     ctx = std::make_unique<sycl::context>(chosen, handler);
     devs.resize(chosen.size());
+    const char * prof_env_q = std::getenv("Q4_PROF");
+    const bool   prof_on_q  = prof_env_q != nullptr && std::atoi(prof_env_q) != 0;
+    const sycl::property_list q_props =
+        prof_on_q ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+                  : sycl::property_list{sycl::property::queue::in_order{}};
     for (size_t i = 0; i < chosen.size(); ++i) {
         dev_ctx & d = devs[i];
         d.d         = chosen[i];
         for (int k = 0; k < q4_n_queues; ++k) {
-            d.q[k] = std::make_unique<sycl::queue>(*ctx, d.d, handler, sycl::property::queue::in_order{});
+            d.q[k] = std::make_unique<sycl::queue>(*ctx, d.d, handler, q_props);
         }
         q4_dev_info & di = d.info;
         di.index         = (int) i;

@@ -20,6 +20,18 @@
 
 #include <cstdint>
 
+#if defined(Q4_GPU_CUDA)
+Q4_DEV float q4g_fast_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
+Q4_DEV float q4g_fast_silu(float x) { return x / (1.0f + __expf(-x)); }
+Q4_DEV float q4g_fast_softplus(float x) { return x > 20.0f ? x : __logf(1.0f + __expf(x)); }
+Q4_DEV float q4g_fast_expf(float x) { return __expf(x); }
+#else
+Q4_DEV float q4g_fast_sigmoid(float x) { return q4x_sigmoid(x); }
+Q4_DEV float q4g_fast_silu(float x) { return q4x_silu(x); }
+Q4_DEV float q4g_fast_softplus(float x) { return q4x_softplus(x); }
+Q4_DEV float q4g_fast_expf(float x) { return q4x_expf(x); }
+#endif
+
 constexpr int q4k_gdn_fast_nt = 256;
 
 // Grid: (cd / 256), where cd = 2 * Hk * 128 + Hv * 128 (multiple of 256).
@@ -53,8 +65,8 @@ Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const 
         if (bx == 0 && tid < a.Hv) {
             const float bl            = a.b[(size_t) t * (size_t) a.ld_b + (size_t) tid];
             const float al            = a.al[(size_t) t * (size_t) a.ld_al + (size_t) tid];
-            a.beta[(size_t) t * (size_t) a.Hv + (size_t) tid] = q4x_sigmoid(bl);
-            a.g[(size_t) t * (size_t) a.Hv + (size_t) tid]    = q4x_softplus(al + a.dt[tid]) * a.a[tid];
+            a.beta[(size_t) t * (size_t) a.Hv + (size_t) tid] = q4g_fast_sigmoid(bl);
+            a.g[(size_t) t * (size_t) a.Hv + (size_t) tid]    = q4g_fast_softplus(al + a.dt[tid]) * a.a[tid];
         }
 
         float val = 0.0f;
@@ -69,7 +81,7 @@ Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const 
                     sum = sum + xv * w[i];
                 }
             }
-            val = q4x_silu(sum);
+            val = q4g_fast_silu(sum);
             Q4_UNROLL
             for (int j = 0; j < Q4K_GDN_DC_MAX; ++j) {
                 if (j < k1) {
@@ -167,7 +179,7 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
         }
         q4_sync(it);
 
-        const float eg = q4x_expf(a.g[(size_t) t * (size_t) a.Hv + (size_t) h]);
+        const float eg = q4g_fast_expf(a.g[(size_t) t * (size_t) a.Hv + (size_t) h]);
         const float bt = a.beta[(size_t) t * (size_t) a.Hv + (size_t) h];
         const float vj = xt[2 * kd + h * 128 + j];
 
@@ -254,7 +266,7 @@ Q4_DEV void q4k_gdn_out_t1(const q4_item & it, unsigned char * lds, const q4a_gd
         const float scale = 1.0f / q4_sqrtf(ss / 128.0f + a.eps);
         const float zv    = a.z[(size_t) t * (size_t) a.ld_z + (size_t) h * 128u + (size_t) e];
         a.y[(size_t) t * (size_t) a.ld_y + (size_t) h * 128u + (size_t) e] =
-            ((xv * scale) * a.norm_w[e]) * q4x_sigmoid(zv);
+            ((xv * scale) * a.norm_w[e]) * q4g_fast_sigmoid(zv);
     }
 }
 

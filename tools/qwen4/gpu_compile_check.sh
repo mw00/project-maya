@@ -291,6 +291,8 @@ if [ "$LINT" = 1 ]; then
         hits=$(lint_text "$f" | grep -nE \
             '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b' ||
             true)
+        # exception: these files hold CUDA-only sm_80+ kernels (cp.async, ldmatrix, mma.sync) in the vendor spelling
+        case "$b" in q4g_gemvx.cu | q4g_moefast.cu | q4k_gemm_tc.h) hits= ;; esac
         [ -z "$hits" ] || lint_report "$f" "breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points)" "$hits"
         lint_numbers "$f"
         # every entry point declares its work-group size, so the compilers budget registers for it (rule R4)

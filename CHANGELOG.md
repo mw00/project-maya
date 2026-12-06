@@ -19,6 +19,44 @@ Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
 - **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_MAX_ALLOC_MB`, and for a prompt: `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend; `MAYA_GLM_PREFILL_BLAS` and `MAYA_GLM_PREFILL_BF16_TC` say what this backend does, `MAYA_GLM_RAM_HEADROOM_GB` what the `sycl` setup writes.
 - **Not yet:** EXL3's multi-token expert kernels and the tensor-core paths; and of the three targets the port was measured against (a prompt at 400 tokens/s, a decode at 20 on one B60 and at 45 on two) the prompt's is passed for 8K prompts on one B60 on PCIe x8 and missed on PCIe x4, where the card's link is the limit, and neither decode is reached (11.6 tokens/s on one B60 on PCIe x8, 15.4 to 17.8 on two with drafting, over five starts, 33.8 with an MI50 beside each).
 
+## v1.2.4 - 2026-12-06
+
+Qwen4-35B-A3B gets much faster on NVIDIA RTX 30-series cards, with kernels written for them by @alesha-pro
+(#1579). Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed on NVIDIA RTX 30-series
+Measured by the author on one RTX 3090 with UD-IQ4_XS and 8-bit KV, against v1.2.2.
+- **Prompt reading 2.0x faster on a 2,000-token prompt and 2.3x on an 8,000-token prompt.** The grouped experts,
+  the dense projections, the Gated DeltaNet layers and the prompt attention have tensor-core kernels for these
+  cards, and the sparse attention's selection runs in parallel.
+- **Decode 1.6x faster, and 2.2x faster with drafting.** The routed experts, the projections, the stream mixer,
+  the router and the attention have decode kernels for these cards.
+- **Drafting now gives the same answers as drafting off on these cards.**
+
+### Qwen4-35B-A3B: other NVIDIA cards
+- On one V100 32 GB, prompt reading is 3% faster than v1.2.3.
+
+Thanks to @alesha-pro for this work.
+
+## v1.2.3 - 2026-12-06
+
+A third round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe, led by Intel Arc: prompts are now read on
+the card's matrix engine and decode has its own fast kernels. Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.2 on the same PC.
+- **Intel Arc: prompt reading 2.7x faster on an Arc B580 12 GB** (Windows 11), now 516 tok/s. The dense
+  projections, the grouped experts and the prompt attention run on the card's matrix engine (XMX), with a larger
+  prompt batch.
+- **Intel Arc: decode 35% faster, and 55% faster with drafting** (`--drafting mtp`), now 53 and 61 tok/s. Decode
+  has fast kernels for the attention, the router and the experts, several tokens are taken in one launch, and the
+  draft is picked on the card.
+- **NVIDIA: decode 6% faster on one V100 32 GB**, with and without drafting, and prompt reading 2% faster. The
+  routed experts run in fewer steps on the card and the KV cache is stored in parallel.
+- **AMD Radeon (Linux): decode 6% faster with drafting** on a Radeon 8065S, with a multi-row exact GEMV.
+
+On NVIDIA and AMD, drafting gives the same answers as drafting off.
+
 ## v1.2.2 - 2026-12-06
 
 A second round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe: prompts are read on the cards' tensor and

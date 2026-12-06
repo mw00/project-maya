@@ -37,6 +37,7 @@ enum : int32_t {
     q4_step_repeatable = 4,   // canonical paths only (5.3)
     q4_step_tok_rows   = 8,   // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
+    q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
