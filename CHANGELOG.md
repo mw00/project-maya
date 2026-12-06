@@ -4,6 +4,26 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.2 - 2026-12-06
+
+A second round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe: prompts are read on the cards' tensor and
+matrix cores, and drafting now makes decode faster. Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.1 on the same PC.
+- **NVIDIA: prompt reading 5.4x faster on one V100 32 GB.** The dense projections, the grouped experts and the
+  prompt attention now run on the tensor cores, with a larger prompt batch.
+- **NVIDIA: decode 46% faster with drafting, 19% faster without.** A round's MTP drafts are now checked in one
+  step on the card and cut back there, the draft is picked on the card, and the decode kernels take several
+  tokens in one launch. Drafting gives the same answers as drafting off.
+- **AMD Radeon (Linux): prompt reading 2.2x faster and decode 34% faster with drafting** on a Radeon 8065S, with
+  matrix-core kernels for the dense projections, the experts and the prompt attention.
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same V100): prompt reading 20% and decode 11% faster.
+- On NVIDIA and AMD, `--drafting auto` now starts with MTP drafting on.
+
+Thanks to @Ajay9o9, whose measurements and proposals pointed the way for the drafting changes: checking a round's
+drafts in one step on the card, picking the draft there, and wider loads in the exact GEMV.
+
 ## v1.2.1 - 2026-12-06
 
 Qwen4-35B-A3B gets much faster on every build of its engine, maya-qwen4moe, and now runs on Intel Arc cards too.
