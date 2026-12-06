@@ -820,10 +820,22 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
         pf_span pf(*this, l, PF_ATTN_PREP, a.seq.T_cap > 8);
+#if defined(Q4_GPU_CUDA)
+        if (attnfast_ && any_fast_ && q4g_attn_prep_fast_supported(a)) {
+            q4g_attn_prep_fast(st(l), a);
+            return;
+        }
+#endif
         q4g_attn_prep(st(l), a);
     }
     void qsa_pool(const q4_launch & l, const q4a_qsa & a) override {
         pf_span pf(*this, l, PF_QSA_POOL, a.pool.seq.T_cap > 8);
+#if defined(Q4_GPU_CUDA)
+        if (attnfast_ && any_fast_ && q4g_qsa_pool_fast_supported(a.pool)) {
+            q4g_qsa_pool_fast(st(l), a.pool, a.pools_cap);
+            return;
+        }
+#endif
         q4g_qsa_pool(st(l), a.pool, a.pools_cap);
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
@@ -840,6 +852,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_qsa_select_pf(st(l), a.sel, a.max_pools, nullptr, 0);
             return;
         }
+#if defined(Q4_GPU_CUDA)
+        if (attnfast_ && any_fast_ && q4g_qsa_score_fast_supported(a.sel)) {
+            q4g_qsa_score_fast(st(l), a.sel, a.max_pools);
+            return;
+        }
+#endif
         q4g_qsa_select(st(l), a.sel, a.max_pools);
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
