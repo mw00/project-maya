@@ -95,6 +95,22 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
             }
         }
         q4_sync(it);
+#if defined(Q4_GPU_CUDA)
+        const uint64_t rbytes = q4a_kv_row_bytes(a.kv.kv_type, n);
+        uint8_t *      dst_ka = (on && a.ka.base != nullptr) ? q4a_state_at(a.ka, st.slot) + (uint64_t) c * rbytes : nullptr;
+        uint8_t *      dst_pl = (on && c >= c0) ? q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n) : nullptr;
+        if (dst_ka != nullptr) {
+            q4k_kv_store(it, buf, dst_ka, a.kv.kv_type, n);
+            if (dst_pl != nullptr) {
+                for (uint64_t bi = (uint64_t) l; bi < rbytes; bi += 16u) {
+                    dst_pl[bi] = dst_ka[bi];
+                }
+            }
+        } else if (dst_pl != nullptr) {
+            q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
+        }
+        q4_sync(it);
+#else
         if (on && a.ka.base != nullptr) {
             q4k_kv_store(it, buf, q4a_state_at(a.ka, st.slot) + (uint64_t) c * q4a_kv_row_bytes(a.kv.kv_type, n),
                          a.kv.kv_type, n);
@@ -104,6 +120,7 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
             q4k_kv_store(it, buf, q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n), a.kv.kv_type, n);
         }
         q4_sync(it);
+#endif
     }
 }
 
@@ -159,6 +176,73 @@ template <int NT> Q4_DEV void q4k_qsa_score(const q4_item & it, unsigned char * 
         }
     }
 }
+
+#if defined(Q4_GPU_CUDA)
+template <int NT> Q4_DEV void q4k_qsa_score_cu(const q4_item & it, unsigned char * lds, const q4a_qsa_sel & a) {
+    static_assert(NT == 256, "q4k_qsa_score_cu: NT is 256 (16 pools per work-group)");
+    const q4_step & st = *a.seq.step;
+    const int       y  = it.by(), t = a.t0 + y;
+    if (t >= st.T) {
+        return;
+    }
+    const int pad   = q4a_kpool_pad(st.n_pools);
+    const int pbase = it.bx() * 16;
+    if (pbase >= pad) {
+        return;
+    }
+    const int      nv = q4a_pools_visible(st.n_pools, st.n0 + t, a.kp);
+    const int      ni = a.ih * a.idim;
+    const uint32_t kt = a.kv.kv_type;
+    float *        qs = reinterpret_cast<float *>(lds);
+    for (int i = it.tid(); i < ni; i += NT) {
+        qs[i] = a.iq[(int64_t) t * ni + i];
+    }
+    q4_sync(it);
+    float *    row = a.score + (int64_t) y * a.ld_score;
+    const int  p   = pbase + q4_group16(it);
+    const int  l   = q4_lane16(it);
+    const bool vis = p < nv;
+    const uint8_t * key = vis ? q4a_pool_key(a.kv, st.slot, p, a.kp, a.idim) : nullptr;
+    float           s   = 0.0f;
+    if (kt == q4a_kv_q8_0 && a.idim == 128 && a.ih == 4) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (vis) {
+            const uint8_t * bp  = key + (l >> 2) * 34;
+            const float     d   = q4_f16_to_f32((uint16_t) (bp[0] | (bp[1] << 8)));
+            const int       off = (l & 3) * 8;
+            const int       e0  = 8 * l;
+            Q4_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                const float kvv = (float) (int8_t) bp[2 + off + k] * d;
+                a0 = q4x_fma(qs[e0 + k], kvv, a0);
+                a1 = q4x_fma(qs[128 + e0 + k], kvv, a1);
+                a2 = q4x_fma(qs[256 + e0 + k], kvv, a2);
+                a3 = q4x_fma(qs[384 + e0 + k], kvv, a3);
+            }
+        }
+        const float d0 = q4_sum16(it, a0);
+        const float d1 = q4_sum16(it, a1);
+        const float d2 = q4_sum16(it, a2);
+        const float d3 = q4_sum16(it, a3);
+        s = (q4_max(d0, 0.0f) * a.wgt) + (q4_max(d1, 0.0f) * a.wgt);
+        s = s + (q4_max(d2, 0.0f) * a.wgt);
+        s = s + (q4_max(d3, 0.0f) * a.wgt);
+    } else {
+        for (int h = 0; h < a.ih; ++h) {
+            const float d = q4k_kv_dot(it, qs + h * a.idim, key, kt, vis ? a.idim : 0);
+            const float w = q4_max(d, 0.0f) * a.wgt;
+            s             = s + w;
+        }
+    }
+    if (l == 0) {
+        if (vis) {
+            row[p] = s + 0.0f;
+        } else if (p < pad) {
+            row[p] = q4k_ninf();
+        }
+    }
+}
+#endif
 
 // ----------------------------------------------------------------------------------------------------------------
 // q4k_qsa_topk (4.8.6)

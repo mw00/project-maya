@@ -30,6 +30,13 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_qsa_score_entry(const
     q4k_qsa_score<NT>(q4_item(), lds, a);
 }
 
+#if defined(Q4_GPU_CUDA)
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_qsa_score_cu_entry(const q4a_qsa_sel a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_qsa_score_cu<NT>(q4_item(), lds, a);
+}
+#endif
+
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_qsa_topk_entry(const q4a_qsa_sel a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_qsa_topk<NT>(q4_item(), lds, a);
@@ -61,9 +68,16 @@ void q4g_qsa_select(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, int t
         const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
         a.t0          = t0;
         {
+#if defined(Q4_GPU_CUDA)
+            const unsigned gx_cu = (unsigned) (q4a_kpool_pad(max_pools) / 16);
+            auto *         k     = &q4k_qsa_score_cu_entry<q4g_qsa_score_nt>;
+            Q4_LAUNCH(k, dim3(gx_cu, (unsigned) n, 1u), dim3((unsigned) q4g_qsa_score_nt),
+                      (size_t) lds, s, a);
+#else
             auto * k = &q4k_qsa_score_entry<q4g_qsa_score_nt>;
             Q4_LAUNCH(k, dim3(gx, (unsigned) n, 1u), dim3((unsigned) q4g_qsa_score_nt),
                       (size_t) lds, s, a);
+#endif
             Q4G_CHECK(Q4G(GetLastError)());
         }
         {
@@ -79,5 +93,8 @@ void q4g_qsa_check() {
     q4g_check_kernel(&q4k_qsa_pool_entry<q4g_qsa_pool_nt>, q4g_qsa_pool_nt, "q4k_qsa_pool<64>");
     q4g_check_kernel(&q4k_qsa_tail_entry<q4g_qsa_pool_nt>, q4g_qsa_pool_nt, "q4k_qsa_tail<64>");
     q4g_check_kernel(&q4k_qsa_score_entry<q4g_qsa_score_nt>, q4g_qsa_score_nt, "q4k_qsa_score<256>");
+#if defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_qsa_score_cu_entry<q4g_qsa_score_nt>, q4g_qsa_score_nt, "q4k_qsa_score_cu<256>");
+#endif
     q4g_check_kernel(&q4k_qsa_topk_entry<q4g_qsa_topk_nt>, q4g_qsa_topk_nt, "q4k_qsa_topk<512>");
 }
