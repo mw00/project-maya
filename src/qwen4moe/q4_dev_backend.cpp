@@ -193,6 +193,7 @@ class dev_backend final : public q4::backend {
         // decode steps as captured graphs (design 6.3) where the device runs them and the vendor gains from them: not
         // on HIP RDNA (gfx10xx-gfx12xx); MAYA_Q4_GPU_GRAPHS=0/1 overrides
         graphs_ = di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
+        win_rows_ = di.backend == "cuda" && di.arch == "sm_86";
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             graphs_ = di.graphs && std::atoi(e) != 0;
         }
@@ -647,7 +648,7 @@ class dev_backend final : public q4::backend {
                 si.tokens = in.tokens + done;
                 si.n_out  = n_out;
                 si.slot   = seq;
-                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window | (win_rows_ ? q4_step_win_rows : 0) : 0);
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_step_record(st, rec);
@@ -1833,6 +1834,7 @@ class dev_backend final : public q4::backend {
     int64_t                          win_len0_ = 0, win_len1_ = 0;
     uint32_t                         kv_type_ = q4::T_F16;
     bool                             mtp_     = false;
+    bool                             win_rows_ = false;  // q4_step_win_rows on a verify window
     bool                             graphs_  = false;  // decode steps as captured graphs (run_step)
     std::map<uint64_t, int>          graphs_map_;        // step shape -> graph handle
     std::map<uint64_t, int>          mtp_graphs_;        // (slot, parity, flags) -> MTP graph handle

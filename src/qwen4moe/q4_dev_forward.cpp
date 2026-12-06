@@ -168,7 +168,7 @@ struct runner {
         // A verify window must use the same reduction as a single decoded token.
         // Keep the token's HC streams together when their combined row count would
         // otherwise cross the fast norm's eight-row dispatch threshold.
-        if ((st.flags & q4_step_window) != 0 && rows > 8 && d.hc <= 8 &&
+        if ((st.flags & q4_step_win_rows) != 0 && rows > 8 && d.hc <= 8 &&
             rows % d.hc == 0 && (groups == 1 || groups == d.hc) && rope == nullptr) {
             a.rows = (int32_t) d.hc;
             for (int64_t r = 0; r < rows; r += d.hc) {
