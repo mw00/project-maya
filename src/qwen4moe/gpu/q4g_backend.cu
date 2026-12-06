@@ -769,6 +769,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     // MAYA_Q4_GPU_CSX=0 makes the AMD prompt bodies compute the activation columns' scales themselves (the A/B of the
     // once-a-launch pass above)
+#if defined(Q4_GPU_HIP)
     static bool csx_on() {
         static const bool k = [] {
             const char * e = std::getenv("MAYA_Q4_GPU_CSX");
@@ -776,6 +777,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }();
         return k;
     }
+#endif
     float *      q8_buf(int dev, uint64_t floats) {  // reserve_fast took it at creation
         if ((size_t) dev >= q8_.size() || q8_n_[(size_t) dev] < floats) {
             throw q4::error("GPU backend: the fast GEMV's input scratch was not reserved for " +
