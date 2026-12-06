@@ -17,7 +17,11 @@
 #include <cstdint>
 
 constexpr int q4k_attn_fast_nt    = 256;
+#if defined(Q4_GPU_CUDA)
 constexpr int q4k_attn_fast_chunk = 16;
+#else
+constexpr int q4k_attn_fast_chunk = 32;  // the split the HIP and SYCL verify windows reproduce
+#endif
 
 Q4A_HD int32_t q4k_attn_fast_ns(int32_t n_kept) {
     if (n_kept <= 0) {
