@@ -12,7 +12,9 @@
 
 #pragma once
 
+#include "../gpu/q4a_attn.h"
 #include "../gpu/q4a_hc.h"
+#include "../gpu/q4k_attn.h"
 #include "../gpu/q4k_gemm.h"
 #include "../gpu/q4k_gemm_tc.h"
 #include "../gpu/q4k_pf_tc.h"
@@ -34,6 +36,16 @@
 #define Q4_SYCL_PF_BK 64
 #define Q4_SYCL_PF_STR 72   // 64 + 8 halfs (144 B, bank-conflict-free)
 
+#define Q4_SYCL_APF_NT 256
+#define Q4_SYCL_APF_BQ 4
+#define Q4_SYCL_APF_GRP 8
+#define Q4_SYCL_APF_BM 32
+#define Q4_SYCL_APF_BK 32
+#define Q4_SYCL_APF_HD 256
+#define Q4_SYCL_APF_QSTR 264  // 256 + 8 halfs (16-byte aligned, bank-conflict-free)
+#define Q4_SYCL_APF_KSTR 40   // 32 + 8 halfs (16-byte aligned, bank-conflict-free)
+#define Q4_SYCL_APF_PSTR 40   // 32 + 8 halfs (16-byte aligned, bank-conflict-free)
+
 #if defined(Q4_SYCL_HAS_XMX) || defined(Q4_SYCL_XMX)
 bool   q4s_xmx_ready(sycl::queue & q);
 void   q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a);
@@ -44,6 +56,8 @@ size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a);
 void   q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes);
 size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a);
 void   q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes);
+bool   q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a);
+void   q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a);
 void   q4s_xmx_check(sycl::queue & q);
 #else
 inline bool   q4s_xmx_ready(sycl::queue &) { return false; }
@@ -60,6 +74,10 @@ inline void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t) {
 inline size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
 inline void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
     throw q4::error("q4s_xmx_hc_mix_tc: not built");
+}
+inline bool   q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }
+inline void   q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
+    throw q4::error("q4s_xmx_attn_pf: not built");
 }
 inline void q4s_xmx_check(sycl::queue &) {}
 #endif
@@ -614,6 +632,956 @@ inline void xmx_tile_loop(const q4_item & it, unsigned char * lds, const q4a_mm 
             }
         }
         sycl::group_barrier(sg);
+    }
+}
+
+
+// Transposed K load: K[32][256] -> Kt[256][40] (bank-conflict-free across consecutive c = tid & 31)
+inline void xmx_apf_load_kt(uint16_t * kt_buf, const uint8_t * src_row, uint32_t kt, int b, int c) {
+    uint16_t * dst = kt_buf + (size_t) (b * 32) * Q4_SYCL_APF_KSTR + c;
+    if (src_row == nullptr) {
+        Q4_UNROLL
+        for (int j = 0; j < 32; ++j) {
+            dst[(size_t) j * Q4_SYCL_APF_KSTR] = 0;
+        }
+        return;
+    }
+    if (kt == q4a_kv_q8_0) {
+        const uint8_t * bp = src_row + b * 34;
+        const float     d  = q4_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+        const uint8_t * qp = bp + 2;
+        Q4_UNROLL
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t w = q4d_le16(qp + 2 * j);
+            const int8_t   q0 = (int8_t) (w & 0xFFu);
+            const int8_t   q1 = (int8_t) (w >> 8);
+            dst[(size_t) (2 * j + 0) * Q4_SYCL_APF_KSTR] = q4_f32_to_f16((float) q0 * d);
+            dst[(size_t) (2 * j + 1) * Q4_SYCL_APF_KSTR] = q4_f32_to_f16((float) q1 * d);
+        }
+    } else if (kt == q4a_kv_f16) {
+        const uint16_t * src = reinterpret_cast<const uint16_t *>(src_row + b * 64);
+        Q4_UNROLL
+        for (int j = 0; j < 32; ++j) {
+            dst[(size_t) j * Q4_SYCL_APF_KSTR] = src[j];
+        }
+    } else {
+        const float * src = reinterpret_cast<const float *>(src_row + b * 128);
+        Q4_UNROLL
+        for (int j = 0; j < 32; ++j) {
+            dst[(size_t) j * Q4_SYCL_APF_KSTR] = q4_f32_to_f16(src[j]);
+        }
+    }
+}
+
+inline void xmx_apf_load_kt_f32_lo(uint16_t * kt_buf, const uint8_t * src_row, int b, int c) {
+    uint16_t * dst = kt_buf + (size_t) (b * 32) * Q4_SYCL_APF_KSTR + c;
+    if (src_row == nullptr) {
+        Q4_UNROLL
+        for (int j = 0; j < 32; ++j) {
+            dst[(size_t) j * Q4_SYCL_APF_KSTR] = 0;
+        }
+        return;
+    }
+    const float * src = reinterpret_cast<const float *>(src_row + b * 128);
+    Q4_UNROLL
+    for (int j = 0; j < 32; ++j) {
+        const float    v = src[j];
+        const uint16_t h = q4_f32_to_f16(v);
+        dst[(size_t) j * Q4_SYCL_APF_KSTR] = q4_f32_to_f16((v - q4_f16_to_f32(h)) * 2048.0f);
+    }
+}
+
+// Row-major KV load: 1 thread decodes 32 elements [b*32 .. b*32+31] into dst_row + b*32
+inline void xmx_apf_load_kv_row(uint16_t * dst_row, const uint8_t * src_row, uint32_t kt, int b) {
+    uint32_t * o2 = reinterpret_cast<uint32_t *>(dst_row + b * 32);
+    if (src_row == nullptr) {
+        Q4_UNROLL
+        for (int j = 0; j < 16; ++j) {
+            o2[j] = 0u;
+        }
+        return;
+    }
+    if (kt == q4a_kv_q8_0) {
+        const uint8_t * bp = src_row + b * 34;
+        const float     d  = q4_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+        const uint8_t * qp = bp + 2;
+        Q4_UNROLL
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t w  = q4d_le16(qp + 2 * j);
+            const uint32_t h0 = q4_f32_to_f16((float) (int8_t) (w & 0xFFu) * d);
+            const uint32_t h1 = q4_f32_to_f16((float) (int8_t) (w >> 8) * d);
+            o2[j]             = h0 | (h1 << 16);
+        }
+    } else if (kt == q4a_kv_f16) {
+        const uint8_t * sp = src_row + b * 64;
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const q4f_w4 u = q4f_ld16(sp + j * 16);
+            o2[4 * j + 0]  = u.v[0];
+            o2[4 * j + 1]  = u.v[1];
+            o2[4 * j + 2]  = u.v[2];
+            o2[4 * j + 3]  = u.v[3];
+        }
+    } else {
+        const float * src = reinterpret_cast<const float *>(src_row + b * 128);
+        Q4_UNROLL
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t h0 = q4_f32_to_f16(src[2 * j]);
+            const uint32_t h1 = q4_f32_to_f16(src[2 * j + 1]);
+            o2[j]             = h0 | (h1 << 16);
+        }
+    }
+}
+
+inline void xmx_apf_load_kv_row_f32_lo(uint16_t * dst_row, const uint8_t * src_row, int b) {
+    uint32_t * o2 = reinterpret_cast<uint32_t *>(dst_row + b * 32);
+    if (src_row == nullptr) {
+        Q4_UNROLL
+        for (int j = 0; j < 16; ++j) {
+            o2[j] = 0u;
+        }
+        return;
+    }
+    const float * src = reinterpret_cast<const float *>(src_row + b * 128);
+    Q4_UNROLL
+    for (int j = 0; j < 16; ++j) {
+        const float    v0 = src[2 * j];
+        const float    v1 = src[2 * j + 1];
+        const uint16_t h0 = q4_f32_to_f16(v0);
+        const uint16_t h1 = q4_f32_to_f16(v1);
+        const uint32_t l0 = q4_f32_to_f16((v0 - q4_f16_to_f32(h0)) * 2048.0f);
+        const uint32_t l1 = q4_f32_to_f16((v1 - q4_f16_to_f32(h1)) * 2048.0f);
+        o2[j]             = l0 | (l1 << 16);
+    }
+}
+
+// Tiled causal XMX Flash Attention for batched prompt reading on Intel Xe2 (hd = 256, grp = 8, BQ = 4 -> 32 query rows,
+// BK = 32 KV cells per tile, 16 sub-groups of 16 lanes). Both dense-causal (4 tokens x 8 heads = 32 rows, split-K=2)
+// and sparse QSA (per-token 8 GQA heads sharing a.pools[t], split-K=8) execute on row_major joint_matrix<8, 16, 16>
+// with FP22 P (and FP22 Q/K/V when Q_SPLIT=true for F32 KV) and zero dynamic local arrays.
+template <bool Q_SPLIT>
+inline void xmx_attn_pf_body(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+    using half_t = sycl::half;
+
+    const q4_step & st = *a.seq.step;
+    const int       t0 = it.bx() * Q4_SYCL_APF_BQ;
+    if (t0 >= st.T) {
+        return;
+    }
+    const int             g    = it.by();
+    const int             tid  = it.tid();
+    const int             sgi  = tid >> 4;
+    const int             ln   = tid & 15;
+    const sycl::sub_group sg   = it.ndi.get_sub_group();
+    const uint32_t        kt   = a.kv.kv_type;
+    const float           ninf = q4k_ninf();
+
+    constexpr size_t kv_halfs = (size_t) Q4_SYCL_APF_HD * Q4_SYCL_APF_KSTR;  // 10240 >= 32 * 264 = 8448
+    unsigned char *  p        = lds;
+    uint16_t *       Q_hi     = take32<uint16_t>(p, (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_QSTR);
+    uint16_t *       Q_lo     = Q_SPLIT ? take32<uint16_t>(p, (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_QSTR) : nullptr;
+    uint16_t *       KV_buf   = take32<uint16_t>(p, kv_halfs);
+    uint16_t *       P_hi     = take32<uint16_t>(p, (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR);
+    uint16_t *       P_lo     = take32<uint16_t>(p, (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR);
+    float *          wbuf     = take32<float>(p, 16u * 128u);
+    float *          wbuf_lo  = Q_SPLIT ? take32<float>(p, 16u * 128u) : nullptr;
+    float *          row_m    = q4_lds_take<float>(p, Q4_SYCL_APF_BM);
+    float *          row_l    = q4_lds_take<float>(p, Q4_SYCL_APF_BM);
+    float *          row_a    = q4_lds_take<float>(p, Q4_SYCL_APF_BM);
+    const uint8_t ** kr       = q4_lds_take<const uint8_t *>(p, Q4_SYCL_APF_BK);
+    const uint8_t ** vr       = q4_lds_take<const uint8_t *>(p, Q4_SYCL_APF_BK);
+    int32_t *        cpos     = q4_lds_take<int32_t>(p, Q4_SYCL_APF_BK * 3);
+    int32_t *        qpos     = q4_lds_take<int32_t>(p, Q4_SYCL_APF_BQ * 3);
+    int32_t *        qrank    = q4_lds_take<int32_t>(p, Q4_SYCL_APF_BQ);
+    int32_t *        flags    = q4_lds_take<int32_t>(p, 4);
+
+    // Load Q[32][256] into Q_hi (+ Q_lo when Q_SPLIT): 8 threads per row, 32 floats per thread
+    {
+        const int  r   = tid >> 3;
+        const int  b   = tid & 7;
+        const int  q   = r >> 3;
+        const int  h   = g * Q4_SYCL_APF_GRP + (r & 7);
+        const int  t   = t0 + q;
+        uint32_t * oh2 = reinterpret_cast<uint32_t *>(Q_hi + (size_t) r * Q4_SYCL_APF_QSTR + b * 32);
+        uint32_t * ol2 = Q_SPLIT ? reinterpret_cast<uint32_t *>(Q_lo + (size_t) r * Q4_SYCL_APF_QSTR + b * 32) : nullptr;
+        if (t < st.T) {
+            const float * src = a.q + ((int64_t) t * a.nh + h) * Q4_SYCL_APF_HD + b * 32;
+            Q4_UNROLL
+            for (int j = 0; j < 8; ++j) {
+                const q4f_w4   u  = q4f_ld16(src + j * 4);
+                const float    v0 = q4_as_f32(u.v[0]);
+                const float    v1 = q4_as_f32(u.v[1]);
+                const float    v2 = q4_as_f32(u.v[2]);
+                const float    v3 = q4_as_f32(u.v[3]);
+                const uint16_t h0 = q4_f32_to_f16(v0);
+                const uint16_t h1 = q4_f32_to_f16(v1);
+                const uint16_t h2 = q4_f32_to_f16(v2);
+                const uint16_t h3 = q4_f32_to_f16(v3);
+                oh2[2 * j + 0]    = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                oh2[2 * j + 1]    = (uint32_t) h2 | ((uint32_t) h3 << 16);
+                if constexpr (Q_SPLIT) {
+                    const uint32_t l0 = q4_f32_to_f16((v0 - q4_f16_to_f32(h0)) * 2048.0f);
+                    const uint32_t l1 = q4_f32_to_f16((v1 - q4_f16_to_f32(h1)) * 2048.0f);
+                    const uint32_t l2 = q4_f32_to_f16((v2 - q4_f16_to_f32(h2)) * 2048.0f);
+                    const uint32_t l3 = q4_f32_to_f16((v3 - q4_f16_to_f32(h3)) * 2048.0f);
+                    ol2[2 * j + 0]    = l0 | (l1 << 16);
+                    ol2[2 * j + 1]    = l2 | (l3 << 16);
+                }
+            }
+        } else {
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                oh2[j] = 0u;
+                if constexpr (Q_SPLIT) {
+                    ol2[j] = 0u;
+                }
+            }
+        }
+    }
+
+    if (tid < Q4_SYCL_APF_BM) {
+        row_m[tid] = ninf;
+        row_l[tid] = 0.0f;
+        row_a[tid] = 0.0f;
+    }
+    if (tid == 0) {
+        int any_sp = 0;
+        int r_max  = -1;
+        Q4_UNROLL
+        for (int q = 0; q < Q4_SYCL_APF_BQ; ++q) {
+            const int t = t0 + q;
+            if (t < st.T) {
+                const int rk = st.n0 + t;
+                qrank[q]     = rk;
+                if (rk > r_max) {
+                    r_max = rk;
+                }
+                if (a.kp == 0) {
+                    const int32_t * pin = q4a_pin(a.seq) + (int64_t) t * 4;
+                    qpos[q * 3 + 0]     = pin[0];
+                    qpos[q * 3 + 1]     = pin[1];
+                    qpos[q * 3 + 2]     = pin[2];
+                } else {
+                    if (a.n_sel[t] != (rk + 1) / a.kp) {
+                        any_sp = 1;
+                    }
+                }
+            } else {
+                qrank[q] = -1;
+            }
+        }
+        flags[0] = any_sp;
+        flags[1] = r_max;
+    }
+    q4_sync(it);
+
+    const int any_sparse = flags[0];
+    const int rank_max   = flags[1];
+    if (rank_max < 0) {
+        return;
+    }
+
+    // Shared output register file: dense uses o_reg[0..3][0..7], sparse reuses o_reg[0][0..7]
+    float o_reg[4][8];
+    float * wb    = wbuf + (size_t) sgi * 128;
+    float * wb_lo = Q_SPLIT ? (wbuf_lo + (size_t) sgi * 128) : nullptr;
+    const int d_out = sgi * 16 + ln;
+
+    if (!any_sparse) {
+        Q4_UNROLL
+        for (int m = 0; m < 4; ++m) {
+            Q4_UNROLL
+            for (int r_l = 0; r_l < 8; ++r_l) {
+                o_reg[m][r_l] = 0.0f;
+            }
+        }
+
+        const int qk_m  = sgi & 3;
+        const int qk_n  = (sgi >> 2) & 1;
+        const int qk_d0 = (sgi >> 3) * 128;
+
+        for (int c0 = 0; c0 <= rank_max; c0 += Q4_SYCL_APF_BK) {
+            const int nc = (rank_max + 1 - c0) < Q4_SYCL_APF_BK ? (rank_max + 1 - c0) : Q4_SYCL_APF_BK;
+
+            if (tid < Q4_SYCL_APF_BK) {
+                if (tid < nc) {
+                    const int cell = c0 + tid;
+                    kr[tid]        = q4a_k_row(a.kv, st.slot, cell, g);
+                    vr[tid]        = q4a_v_row(a.kv, st.slot, cell, g);
+                    if (a.kp == 0) {
+                        const int32_t * cp = q4a_cell_pos(a.kv, st.slot, cell);
+                        cpos[tid * 3 + 0]  = cp[0];
+                        cpos[tid * 3 + 1]  = cp[1];
+                        cpos[tid * 3 + 2]  = cp[2];
+                    }
+                } else {
+                    kr[tid] = nullptr;
+                    vr[tid] = nullptr;
+                }
+            }
+            q4_sync(it);
+
+            // 1. Load K_hi transposed into KV_buf as Kt[256][40]
+            xmx_apf_load_kt(KV_buf, kr[tid & 31], kt, tid >> 5, tid & 31);
+            q4_sync(it);
+
+            // 2. QK^T via split-K = 2 XMX -> wbuf[sgi][128] (8x16 row-major)
+            {
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa;
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major>       fb;
+                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc_hi;
+                mx::joint_matrix_fill(sg, acc_hi, 0.0f);
+                const half_t * qah =
+                    reinterpret_cast<const half_t *>(Q_hi + (size_t) (qk_m * 8) * Q4_SYCL_APF_QSTR + qk_d0);
+                const half_t * ktb =
+                    reinterpret_cast<const half_t *>(KV_buf + (size_t) qk_d0 * Q4_SYCL_APF_KSTR + qk_n * 16);
+
+                if constexpr (Q_SPLIT) {
+                    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc_lo;
+                    mx::joint_matrix_fill(sg, acc_lo, 0.0f);
+                    const half_t * qal =
+                        reinterpret_cast<const half_t *>(Q_lo + (size_t) (qk_m * 8) * Q4_SYCL_APF_QSTR + qk_d0);
+                    Q4_UNROLL
+                    for (int dk = 0; dk < 128; dk += 16) {
+                        mx::joint_matrix_load(
+                            sg, fb,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                            Q4_SYCL_APF_KSTR);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qah + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_hi, fa, fb, acc_hi);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qal + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_lo, fa, fb, acc_lo);
+                    }
+                    if (kt == q4a_kv_f32) {
+                        q4_sync(it);
+                        xmx_apf_load_kt_f32_lo(KV_buf, kr[tid & 31], tid >> 5, tid & 31);
+                        q4_sync(it);
+                        Q4_UNROLL
+                        for (int dk = 0; dk < 128; dk += 16) {
+                            mx::joint_matrix_load(
+                                sg, fa,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(qah + dk),
+                                Q4_SYCL_APF_QSTR);
+                            mx::joint_matrix_load(
+                                sg, fb,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(
+                                    ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                                Q4_SYCL_APF_KSTR);
+                            mx::joint_matrix_mad(sg, acc_lo, fa, fb, acc_lo);
+                        }
+                    }
+                    mx::joint_matrix_store(
+                        sg, acc_lo,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            wb_lo),
+                        16, mx::layout::row_major);
+                } else {
+                    Q4_UNROLL
+                    for (int dk = 0; dk < 128; dk += 16) {
+                        mx::joint_matrix_load(
+                            sg, fb,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                            Q4_SYCL_APF_KSTR);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qah + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_hi, fa, fb, acc_hi);
+                    }
+                }
+                mx::joint_matrix_store(
+                    sg, acc_hi,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wb),
+                    16, mx::layout::row_major);
+            }
+            q4_sync(it);
+
+            // 3. Online softmax (16 sub-groups -> 2 rows per sub-group, each lane handles cols ln and ln + 16)
+            {
+                const int c_a  = ln;
+                const int c_b  = ln + 16;
+                const int cl_a = c0 + c_a;
+                const int cl_b = c0 + c_b;
+                const int a0   = (a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 0] : 0;
+                const int a1   = (a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 1] : 0;
+                const int a2   = (a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 2] : 0;
+                const int b0   = (a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 0] : 0;
+                const int b1   = (a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 1] : 0;
+                const int b2   = (a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 2] : 0;
+
+                Q4_UNROLL
+                for (int ri = 0; ri < 2; ++ri) {
+                    const int r   = sgi * 2 + ri;
+                    const int q   = r >> 3;
+                    const int rk  = qrank[q];
+                    const int qm  = r >> 3;
+                    const int r_l = r & 7;
+
+                    bool ok_a = (c_a < nc) && (cl_a <= rk);
+                    bool ok_b = (c_b < nc) && (cl_b <= rk);
+                    if (a.kp == 0) {
+                        const int p0 = qpos[q * 3 + 0];
+                        const int p1 = qpos[q * 3 + 1];
+                        const int p2 = qpos[q * 3 + 2];
+                        if (ok_a && (a0 > p0 || (a0 == p0 && (a1 > p1 || (a1 == p1 && a2 > p2))))) {
+                            ok_a = false;
+                        }
+                        if (ok_b && (b0 > p0 || (b0 == p0 && (b1 > p1 || (b1 == p1 && b2 > p2))))) {
+                            ok_b = false;
+                        }
+                    }
+
+                    const int off0 = r_l * 16 + ln;
+                    float     s_a  = ninf;
+                    float     s_b  = ninf;
+                    if (ok_a) {
+                        float v = wbuf[(size_t) qm * 128 + off0] + wbuf[(size_t) (qm + 8) * 128 + off0];
+                        if constexpr (Q_SPLIT) {
+                            v += (wbuf_lo[(size_t) qm * 128 + off0] + wbuf_lo[(size_t) (qm + 8) * 128 + off0]) *
+                                 (1.0f / 2048.0f);
+                        }
+                        s_a = v * a.scale;
+                    }
+                    if (ok_b) {
+                        float v = wbuf[(size_t) (qm + 4) * 128 + off0] + wbuf[(size_t) (qm + 12) * 128 + off0];
+                        if constexpr (Q_SPLIT) {
+                            v += (wbuf_lo[(size_t) (qm + 4) * 128 + off0] +
+                                  wbuf_lo[(size_t) (qm + 12) * 128 + off0]) *
+                                 (1.0f / 2048.0f);
+                        }
+                        s_b = v * a.scale;
+                    }
+
+                    const float m_tile = q4_max16(it, q4_max(s_a, s_b));
+                    const float m_old  = row_m[r];
+                    const float m_new  = q4_max(m_old, m_tile);
+                    float       alpha  = 0.0f;
+                    float       pv_a   = 0.0f;
+                    float       pv_b   = 0.0f;
+                    if (m_new > ninf) {
+                        alpha = (m_old > ninf) ? q4x_expf(m_old - m_new) : 0.0f;
+                        pv_a  = (s_a > ninf) ? q4x_expf(s_a - m_new) : 0.0f;
+                        pv_b  = (s_b > ninf) ? q4x_expf(s_b - m_new) : 0.0f;
+                    }
+                    const float    l_tile = q4_sum16(it, pv_a + pv_b);
+                    const float    psa    = pv_a * 32768.0f;
+                    const float    psb    = pv_b * 32768.0f;
+                    const uint16_t pha    = q4_f32_to_f16(psa);
+                    const uint16_t phb    = q4_f32_to_f16(psb);
+                    const uint16_t pla    = q4_f32_to_f16((psa - q4_f16_to_f32(pha)) * 2048.0f);
+                    const uint16_t plb    = q4_f32_to_f16((psb - q4_f16_to_f32(phb)) * 2048.0f);
+                    P_hi[(size_t) r * Q4_SYCL_APF_PSTR + c_a] = pha;
+                    P_hi[(size_t) r * Q4_SYCL_APF_PSTR + c_b] = phb;
+                    P_lo[(size_t) r * Q4_SYCL_APF_PSTR + c_a] = pla;
+                    P_lo[(size_t) r * Q4_SYCL_APF_PSTR + c_b] = plb;
+                    if (ln == 0) {
+                        row_m[r] = m_new;
+                        row_l[r] = row_l[r] * alpha + l_tile;
+                        row_a[r] = alpha;
+                    }
+                }
+            }
+            q4_sync(it);
+
+            // 4. Load V_hi[32][256] row-major into KV_buf (stride 264)
+            xmx_apf_load_kv_row(KV_buf + (size_t) (tid >> 3) * Q4_SYCL_APF_QSTR, vr[tid >> 3], kt, tid & 7);
+            q4_sync(it);
+
+            // 5. FP22 PV via 16-subgroup XMX (single accumulator reused for P_hi then P_lo to minimize GRF pressure)
+            {
+                const int      d_base  = sgi * 16;
+                const half_t * ph_base = reinterpret_cast<const half_t *>(P_hi);
+                const half_t * pl_base = reinterpret_cast<const half_t *>(P_lo);
+                const half_t * v_base  = reinterpret_cast<const half_t *>(KV_buf);
+
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major> fb0, fb1;
+                mx::joint_matrix_load(
+                    sg, fb0,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        v_base + d_base),
+                    Q4_SYCL_APF_QSTR);
+                mx::joint_matrix_load(
+                    sg, fb1,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        v_base + (size_t) 16 * Q4_SYCL_APF_QSTR + d_base),
+                    Q4_SYCL_APF_QSTR);
+
+                Q4_UNROLL
+                for (int m = 0; m < 4; ++m) {
+                    mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa0, fa1;
+                    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc;
+
+                    mx::joint_matrix_fill(sg, acc, 0.0f);
+                    mx::joint_matrix_load(
+                        sg, fa0,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            ph_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR),
+                        Q4_SYCL_APF_PSTR);
+                    mx::joint_matrix_load(
+                        sg, fa1,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            ph_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR + 16),
+                        Q4_SYCL_APF_PSTR);
+                    mx::joint_matrix_mad(sg, acc, fa0, fb0, acc);
+                    mx::joint_matrix_mad(sg, acc, fa1, fb1, acc);
+                    mx::joint_matrix_store(
+                        sg, acc,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            wb),
+                        16, mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    Q4_UNROLL
+                    for (int r_l = 0; r_l < 8; ++r_l) {
+                        o_reg[m][r_l] = o_reg[m][r_l] * row_a[m * 8 + r_l] + wb[r_l * 16 + ln] * (1.0f / 32768.0f);
+                    }
+                    sycl::group_barrier(sg);
+
+                    mx::joint_matrix_fill(sg, acc, 0.0f);
+                    mx::joint_matrix_load(
+                        sg, fa0,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            pl_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR),
+                        Q4_SYCL_APF_PSTR);
+                    mx::joint_matrix_load(
+                        sg, fa1,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            pl_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR + 16),
+                        Q4_SYCL_APF_PSTR);
+                    mx::joint_matrix_mad(sg, acc, fa0, fb0, acc);
+                    mx::joint_matrix_mad(sg, acc, fa1, fb1, acc);
+                    mx::joint_matrix_store(
+                        sg, acc,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            wb),
+                        16, mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    Q4_UNROLL
+                    for (int r_l = 0; r_l < 8; ++r_l) {
+                        o_reg[m][r_l] += wb[r_l * 16 + ln] * (1.0f / (2048.0f * 32768.0f));
+                    }
+                    sycl::group_barrier(sg);
+                }
+
+                if constexpr (Q_SPLIT) {
+                    if (kt == q4a_kv_f32) {
+                        q4_sync(it);
+                        xmx_apf_load_kv_row_f32_lo(KV_buf + (size_t) (tid >> 3) * Q4_SYCL_APF_QSTR, vr[tid >> 3],
+                                                   tid & 7);
+                        q4_sync(it);
+                        mx::joint_matrix_load(
+                            sg, fb0,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(v_base + d_base),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_load(
+                            sg, fb1,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(
+                                v_base + (size_t) 16 * Q4_SYCL_APF_QSTR + d_base),
+                            Q4_SYCL_APF_QSTR);
+                        Q4_UNROLL
+                        for (int m = 0; m < 4; ++m) {
+                            mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major> fa0,
+                                fa1;
+                            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic>
+                                acc_vlo;
+                            mx::joint_matrix_fill(sg, acc_vlo, 0.0f);
+                            mx::joint_matrix_load(
+                                sg, fa0,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(
+                                    ph_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR),
+                                Q4_SYCL_APF_PSTR);
+                            mx::joint_matrix_load(
+                                sg, fa1,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(
+                                    ph_base + (size_t) (m * 8) * Q4_SYCL_APF_PSTR + 16),
+                                Q4_SYCL_APF_PSTR);
+                            mx::joint_matrix_mad(sg, acc_vlo, fa0, fb0, acc_vlo);
+                            mx::joint_matrix_mad(sg, acc_vlo, fa1, fb1, acc_vlo);
+                            mx::joint_matrix_store(
+                                sg, acc_vlo,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(wb),
+                                16, mx::layout::row_major);
+                            sycl::group_barrier(sg);
+                            Q4_UNROLL
+                            for (int r_l = 0; r_l < 8; ++r_l) {
+                                o_reg[m][r_l] += wb[r_l * 16 + ln] * (1.0f / (2048.0f * 32768.0f));
+                            }
+                            sycl::group_barrier(sg);
+                        }
+                    }
+                }
+            }
+            q4_sync(it);
+        }
+
+        // 6. Finalize: att = o / l, out = att * sigmoid(gate) (coalesced across ln = 0..15)
+        Q4_UNROLL
+        for (int m = 0; m < 4; ++m) {
+            Q4_UNROLL
+            for (int r_l = 0; r_l < 8; ++r_l) {
+                const int r = m * 8 + r_l;
+                const int q = r >> 3;
+                const int t = t0 + q;
+                if (t < st.T) {
+                    const int     h   = g * Q4_SYCL_APF_GRP + (r & 7);
+                    const int64_t off = ((int64_t) t * a.nh + h) * Q4_SYCL_APF_HD + d_out;
+                    const float   att = o_reg[m][r_l] / row_l[r];
+                    if (a.pregate != nullptr) {
+                        a.pregate[off] = att;
+                    }
+                    a.out[off] = att * q4x_sigmoid(a.gate[off]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Sparse QSA XMX path (kp > 0 and n_sel < (rank + 1) / kp, e.g. context > 2K):
+    // Per token q (0..3), all 8 GQA query heads share a.pools[t] -> 8 x 256 Q against 32 selected KV cells per tile:
+    //   QK^T: 16 sub-groups = 2 col-tiles x 8 split-K (32 dims each) -> wbuf[16][128]
+    //   Softmax: 8 sub-groups (1 per head) reduce split-K and write FP22 P_hi / P_lo [8][40]
+    //   PV: 16 sub-groups (16 output dims each) accumulate into o_reg[0][0..7]
+    const int kp    = a.kp;
+    const int sp_n  = sgi & 1;         // 0..1 -> cols [0..15] or [16..31]
+    const int sp_d0 = (sgi >> 1) * 32; // split-K = 8: 0, 32, ..., 224
+
+    for (int q = 0; q < Q4_SYCL_APF_BQ; ++q) {
+        const int t = t0 + q;
+        if (t >= st.T) {
+            break;
+        }
+        const int       rk     = st.n0 + t;
+        const int       n_sel  = a.n_sel[t];
+        const int       n_tail = (rk + 1) % kp;
+        const int       n_kept = n_sel * kp + n_tail;
+        const int32_t * pl     = a.pools + (int64_t) t * a.ld_pools;
+
+        Q4_UNROLL
+        for (int r_l = 0; r_l < 8; ++r_l) {
+            o_reg[0][r_l] = 0.0f;
+        }
+        if (tid < 8) {
+            row_m[tid] = ninf;
+            row_l[tid] = 0.0f;
+            row_a[tid] = 0.0f;
+        }
+        q4_sync(it);
+
+        const half_t * qh_tok = reinterpret_cast<const half_t *>(Q_hi + (size_t) (q * 8) * Q4_SYCL_APF_QSTR);
+        const half_t * ql_tok =
+            Q_SPLIT ? reinterpret_cast<const half_t *>(Q_lo + (size_t) (q * 8) * Q4_SYCL_APF_QSTR) : nullptr;
+
+        for (int e0 = 0; e0 < n_kept; e0 += Q4_SYCL_APF_BK) {
+            const int nc = (n_kept - e0) < Q4_SYCL_APF_BK ? (n_kept - e0) : Q4_SYCL_APF_BK;
+            if (tid < Q4_SYCL_APF_BK) {
+                if (tid < nc) {
+                    const int e    = e0 + tid;
+                    const int cell = e < n_sel * kp ? pl[e / kp] * kp + e % kp : rk + 1 - n_tail + (e - n_sel * kp);
+                    kr[tid]        = q4a_k_row(a.kv, st.slot, cell, g);
+                    vr[tid]        = q4a_v_row(a.kv, st.slot, cell, g);
+                } else {
+                    kr[tid] = nullptr;
+                    vr[tid] = nullptr;
+                }
+            }
+            q4_sync(it);
+
+            // 1. Load K_hi transposed into Kt[256][40]
+            xmx_apf_load_kt(KV_buf, kr[tid & 31], kt, tid >> 5, tid & 31);
+            q4_sync(it);
+
+            // 2. QK^T [8 x 256] @ [256 x 32] via split-K = 8 XMX -> wbuf[sgi][128]
+            {
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa;
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major>       fb;
+                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc_hi;
+                mx::joint_matrix_fill(sg, acc_hi, 0.0f);
+                const half_t * qah = qh_tok + sp_d0;
+                const half_t * ktb =
+                    reinterpret_cast<const half_t *>(KV_buf + (size_t) sp_d0 * Q4_SYCL_APF_KSTR + sp_n * 16);
+
+                if constexpr (Q_SPLIT) {
+                    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc_lo;
+                    mx::joint_matrix_fill(sg, acc_lo, 0.0f);
+                    const half_t * qal = ql_tok + sp_d0;
+                    Q4_UNROLL
+                    for (int dk = 0; dk < 32; dk += 16) {
+                        mx::joint_matrix_load(
+                            sg, fb,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                            Q4_SYCL_APF_KSTR);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qah + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_hi, fa, fb, acc_hi);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qal + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_lo, fa, fb, acc_lo);
+                    }
+                    if (kt == q4a_kv_f32) {
+                        q4_sync(it);
+                        xmx_apf_load_kt_f32_lo(KV_buf, kr[tid & 31], tid >> 5, tid & 31);
+                        q4_sync(it);
+                        Q4_UNROLL
+                        for (int dk = 0; dk < 32; dk += 16) {
+                            mx::joint_matrix_load(
+                                sg, fa,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(qah + dk),
+                                Q4_SYCL_APF_QSTR);
+                            mx::joint_matrix_load(
+                                sg, fb,
+                                sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>(
+                                    ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                                Q4_SYCL_APF_KSTR);
+                            mx::joint_matrix_mad(sg, acc_lo, fa, fb, acc_lo);
+                        }
+                    }
+                    mx::joint_matrix_store(
+                        sg, acc_lo,
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                            wb_lo),
+                        16, mx::layout::row_major);
+                } else {
+                    Q4_UNROLL
+                    for (int dk = 0; dk < 32; dk += 16) {
+                        mx::joint_matrix_load(
+                            sg, fb,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ktb + (size_t) dk * Q4_SYCL_APF_KSTR),
+                            Q4_SYCL_APF_KSTR);
+                        mx::joint_matrix_load(
+                            sg, fa,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(qah + dk),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_mad(sg, acc_hi, fa, fb, acc_hi);
+                    }
+                }
+                mx::joint_matrix_store(
+                    sg, acc_hi,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wb),
+                    16, mx::layout::row_major);
+            }
+            q4_sync(it);
+
+            // 3. Online softmax for 8 heads (sub-groups 0..7, 1 head per sub-group, cols ln and ln + 16)
+            if (sgi < 8) {
+                const int r_l  = sgi;
+                const int c_a  = ln;
+                const int c_b  = ln + 16;
+                const int off0 = r_l * 16 + ln;
+                float     s_a  = ninf;
+                float     s_b  = ninf;
+                if (c_a < nc) {
+                    float v = 0.0f;
+                    Q4_UNROLL
+                    for (int sk = 0; sk < 8; ++sk) {
+                        v += wbuf[(size_t) (2 * sk) * 128 + off0];
+                        if constexpr (Q_SPLIT) {
+                            v += wbuf_lo[(size_t) (2 * sk) * 128 + off0] * (1.0f / 2048.0f);
+                        }
+                    }
+                    s_a = v * a.scale;
+                }
+                if (c_b < nc) {
+                    float v = 0.0f;
+                    Q4_UNROLL
+                    for (int sk = 0; sk < 8; ++sk) {
+                        v += wbuf[(size_t) (2 * sk + 1) * 128 + off0];
+                        if constexpr (Q_SPLIT) {
+                            v += wbuf_lo[(size_t) (2 * sk + 1) * 128 + off0] * (1.0f / 2048.0f);
+                        }
+                    }
+                    s_b = v * a.scale;
+                }
+                const float m_tile = q4_max16(it, q4_max(s_a, s_b));
+                const float m_old  = row_m[r_l];
+                const float m_new  = q4_max(m_old, m_tile);
+                float       alpha  = 0.0f;
+                float       pv_a   = 0.0f;
+                float       pv_b   = 0.0f;
+                if (m_new > ninf) {
+                    alpha = (m_old > ninf) ? q4x_expf(m_old - m_new) : 0.0f;
+                    pv_a  = (s_a > ninf) ? q4x_expf(s_a - m_new) : 0.0f;
+                    pv_b  = (s_b > ninf) ? q4x_expf(s_b - m_new) : 0.0f;
+                }
+                const float    l_tile = q4_sum16(it, pv_a + pv_b);
+                const float    psa    = pv_a * 32768.0f;
+                const float    psb    = pv_b * 32768.0f;
+                const uint16_t pha    = q4_f32_to_f16(psa);
+                const uint16_t phb    = q4_f32_to_f16(psb);
+                const uint16_t pla    = q4_f32_to_f16((psa - q4_f16_to_f32(pha)) * 2048.0f);
+                const uint16_t plb    = q4_f32_to_f16((psb - q4_f16_to_f32(phb)) * 2048.0f);
+                P_hi[(size_t) r_l * Q4_SYCL_APF_PSTR + c_a] = pha;
+                P_hi[(size_t) r_l * Q4_SYCL_APF_PSTR + c_b] = phb;
+                P_lo[(size_t) r_l * Q4_SYCL_APF_PSTR + c_a] = pla;
+                P_lo[(size_t) r_l * Q4_SYCL_APF_PSTR + c_b] = plb;
+                if (ln == 0) {
+                    row_m[r_l] = m_new;
+                    row_l[r_l] = row_l[r_l] * alpha + l_tile;
+                    row_a[r_l] = alpha;
+                }
+            }
+            q4_sync(it);
+
+            // 4. Load V_hi[32][256] row-major into KV_buf
+            xmx_apf_load_kv_row(KV_buf + (size_t) (tid >> 3) * Q4_SYCL_APF_QSTR, vr[tid >> 3], kt, tid & 7);
+            q4_sync(it);
+
+            // 5. FP22 PV [8 x 32] @ [32 x 256] via all 16 sub-groups -> o_reg[0][0..7]
+            {
+                const int      d_base  = sgi * 16;
+                const half_t * ph_base = reinterpret_cast<const half_t *>(P_hi);
+                const half_t * pl_base = reinterpret_cast<const half_t *>(P_lo);
+                const half_t * v_base  = reinterpret_cast<const half_t *>(KV_buf);
+
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa0, fa1;
+                mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major>       fb0, fb1;
+                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc;
+
+                mx::joint_matrix_load(
+                    sg, fb0,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        v_base + d_base),
+                    Q4_SYCL_APF_QSTR);
+                mx::joint_matrix_load(
+                    sg, fb1,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        v_base + (size_t) 16 * Q4_SYCL_APF_QSTR + d_base),
+                    Q4_SYCL_APF_QSTR);
+
+                mx::joint_matrix_fill(sg, acc, 0.0f);
+                mx::joint_matrix_load(
+                    sg, fa0,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        ph_base),
+                    Q4_SYCL_APF_PSTR);
+                mx::joint_matrix_load(
+                    sg, fa1,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        ph_base + 16),
+                    Q4_SYCL_APF_PSTR);
+                mx::joint_matrix_mad(sg, acc, fa0, fb0, acc);
+                mx::joint_matrix_mad(sg, acc, fa1, fb1, acc);
+                mx::joint_matrix_store(
+                    sg, acc,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wb),
+                    16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                Q4_UNROLL
+                for (int r_l = 0; r_l < 8; ++r_l) {
+                    o_reg[0][r_l] = o_reg[0][r_l] * row_a[r_l] + wb[r_l * 16 + ln] * (1.0f / 32768.0f);
+                }
+                sycl::group_barrier(sg);
+
+                mx::joint_matrix_fill(sg, acc, 0.0f);
+                mx::joint_matrix_load(
+                    sg, fa0,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        pl_base),
+                    Q4_SYCL_APF_PSTR);
+                mx::joint_matrix_load(
+                    sg, fa1,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        pl_base + 16),
+                    Q4_SYCL_APF_PSTR);
+                mx::joint_matrix_mad(sg, acc, fa0, fb0, acc);
+                mx::joint_matrix_mad(sg, acc, fa1, fb1, acc);
+                mx::joint_matrix_store(
+                    sg, acc,
+                    sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wb),
+                    16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                Q4_UNROLL
+                for (int r_l = 0; r_l < 8; ++r_l) {
+                    o_reg[0][r_l] += wb[r_l * 16 + ln] * (1.0f / (2048.0f * 32768.0f));
+                }
+                sycl::group_barrier(sg);
+
+                if constexpr (Q_SPLIT) {
+                    if (kt == q4a_kv_f32) {
+                        q4_sync(it);
+                        xmx_apf_load_kv_row_f32_lo(KV_buf + (size_t) (tid >> 3) * Q4_SYCL_APF_QSTR, vr[tid >> 3],
+                                                   tid & 7);
+                        q4_sync(it);
+                        mx::joint_matrix_load(
+                            sg, fb0,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(v_base + d_base),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_load(
+                            sg, fb1,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(
+                                v_base + (size_t) 16 * Q4_SYCL_APF_QSTR + d_base),
+                            Q4_SYCL_APF_QSTR);
+                        mx::joint_matrix_fill(sg, acc, 0.0f);
+                        mx::joint_matrix_load(
+                            sg, fa0,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ph_base),
+                            Q4_SYCL_APF_PSTR);
+                        mx::joint_matrix_load(
+                            sg, fa1,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(ph_base + 16),
+                            Q4_SYCL_APF_PSTR);
+                        mx::joint_matrix_mad(sg, acc, fa0, fb0, acc);
+                        mx::joint_matrix_mad(sg, acc, fa1, fb1, acc);
+                        mx::joint_matrix_store(
+                            sg, acc,
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(wb),
+                            16, mx::layout::row_major);
+                        sycl::group_barrier(sg);
+                        Q4_UNROLL
+                        for (int r_l = 0; r_l < 8; ++r_l) {
+                            o_reg[0][r_l] += wb[r_l * 16 + ln] * (1.0f / (2048.0f * 32768.0f));
+                        }
+                        sycl::group_barrier(sg);
+                    }
+                }
+            }
+            q4_sync(it);
+        }
+
+        // Finalize token t (coalesced across ln = 0..15)
+        Q4_UNROLL
+        for (int r_l = 0; r_l < 8; ++r_l) {
+            const int     h   = g * Q4_SYCL_APF_GRP + r_l;
+            const int64_t off = ((int64_t) t * a.nh + h) * Q4_SYCL_APF_HD + d_out;
+            const float   att = o_reg[0][r_l] / row_l[r_l];
+            if (a.pregate != nullptr) {
+                a.pregate[off] = att;
+            }
+            a.out[off] = att * q4x_sigmoid(a.gate[off]);
+        }
     }
 }
 

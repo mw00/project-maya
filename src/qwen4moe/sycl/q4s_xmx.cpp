@@ -17,6 +17,7 @@ template <uint32_t TYPE, bool SPLIT> class q4s_k_tc_w16;
 template <bool FP22> class q4s_k_xmx_hgemm;
 template <uint32_t TYPE> class q4s_k_xmx_pf_tc;
 template <int NT> class q4s_k_tc_hcmix;
+template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
 
 namespace {
 
@@ -36,6 +37,17 @@ constexpr size_t q4s_pf_tc_lds = (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR * sizeo
                                  (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR * sizeof(uint16_t) +
                                  (size_t) (2 * Q4_SYCL_PF_BM + Q4_SYCL_PF_BN) * sizeof(float) +
                                  (size_t) Q4_SYCL_PF_BN * sizeof(int32_t) + 128;
+
+template <bool Q_SPLIT> constexpr size_t q4s_attn_pf_lds() {
+    constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_HD * Q4_SYCL_APF_KSTR;
+    constexpr size_t q_halfs   = (Q_SPLIT ? 2u : 1u) * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_QSTR;
+    constexpr size_t p_halfs   = 2u * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR;
+    constexpr size_t wb_floats = (Q_SPLIT ? 2u : 1u) * 16u * 128u;
+    return (kv_halfs + q_halfs + p_halfs) * sizeof(uint16_t) +
+           (wb_floats + 3u * Q4_SYCL_APF_BM) * sizeof(float) +
+           (size_t) (Q4_SYCL_APF_BK * 3 + Q4_SYCL_APF_BQ * 3 + Q4_SYCL_APF_BQ + 4) * sizeof(int32_t) +
+           (size_t) (2 * Q4_SYCL_APF_BK) * sizeof(void *) + 256u;
+}
 
 constexpr int32_t q4s_tc_slab_rows = 4096;
 
@@ -336,6 +348,37 @@ void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, si
     launch_hcmix_gate<Q4_TC_NT>(q, hm);
 }
 
+bool q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a) {
+    if (a.kv.hd != Q4_SYCL_APF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_SYCL_APF_GRP || a.seq.T_cap < 16) {
+        return false;
+    }
+    if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
+        return false;
+    }
+    return q4s_xmx_ready(q);
+}
+
+template <bool Q_SPLIT> static void launch_attn_pf(sycl::queue & q, const q4a_attn & a) {
+    const size_t n_qblk = (size_t) ((a.seq.T_cap + Q4_SYCL_APF_BQ - 1) / Q4_SYCL_APF_BQ);
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4s_attn_pf_lds<Q_SPLIT>()), h);
+        h.parallel_for<q4s_k_xmx_attn_pf<Q_SPLIT>>(
+            q4s_range(n_qblk, (size_t) a.kv.nkv, 1, Q4_SYCL_APF_NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_SYCL_APF_NT) {
+                q4s_xmx::xmx_attn_pf_body<Q_SPLIT>(q4_item(ndi), q4s_lds_ptr(lds), a);
+            });
+    });
+}
+
+void q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a) {
+    (void) q4k_attn_args_check(a, 1);
+    if (a.kv.kv_type == q4a_kv_f32) {
+        launch_attn_pf<true>(q, a);
+    } else {
+        launch_attn_pf<false>(q, a);
+    }
+}
+
 void q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a) {
     q4a_check_gemm(a, "gemm_mma");
     if (a.w.n_out == 0) {
@@ -377,6 +420,8 @@ void q4s_xmx_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_tc_x16<false>>(q, Q4_TC_NT, "q4s_tc_x16<F16>");
     q4s_check_kernel<q4s_k_tc_x16<true>>(q, Q4_TC_NT, "q4s_tc_x16<FP22>");
     q4s_check_kernel<q4s_k_tc_hcmix<Q4_TC_NT>>(q, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
+    q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
+    q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
 #    define Q4_CHECK(T)                                                                                                 \
         q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");            \
         q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");                \
@@ -401,6 +446,10 @@ void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t) {
 size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
 void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
     throw q4::error("q4s_xmx_hc_mix_tc: not built for this sub-group size");
+}
+bool   q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }
+void   q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
+    throw q4::error("q4s_xmx_attn_pf: not built for this sub-group size");
 }
 void q4s_xmx_check(sycl::queue &) {}
 

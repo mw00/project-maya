@@ -604,7 +604,15 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l); pf_span sp(q, PF_QSA_SEL); q4s_run("qsa_score", [&] { q4s_qsa_select(q, a.sel, a.max_pools); });
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_ATTN); q4s_run("attn", [&] { q4s_attn(q, a); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_ATTN);
+        q4s_run("attn", [&] {
+            if (prompt_fast_ && gemm_env() != 1 && q4s_xmx_attn_pf_supported(q, a)) {
+                q4s_xmx_attn_pf(q, a);
+            } else {
+                q4s_attn(q, a);
+            }
+        });
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_PLE); q4s_run("ple_gate", [&] { q4s_ple_gate(q, a); });
