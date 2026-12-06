@@ -124,8 +124,10 @@ The tokenizer is read from the folder's `tokenizer.json`; the chat template is t
 How the engine reads EXL3 (the tile format, the codebooks, the map to the GGUF's tensors, the GPU kernels) and what
 it was checked against is in [qwen4moe/EXL3.md](qwen4moe/EXL3.md). Against exllamav3's own run of the same quant
 (1,020 positions of code and prose): mean KL 0.021, the same top token 94 %, perplexity 5.48 to exllamav3's 5.50. On
-one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 16 tokens/s, faster than
-UD-Q4_K_M on the same card (8.7), whose larger files leave twice as many experts in RAM.
+one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 24 tokens/s, faster than
+UD-Q4_K_M on the same card (8.9), whose larger files leave twice as many experts in RAM; on two, where the second card
+holds and computes the experts the first has no room for, both run at about 34 tokens/s, and the EXL3 quant at about
+40 with MTP drafting on code.
 
 ## Setting it up
 
@@ -183,9 +185,12 @@ measurements show that it drafts better, which they have not. The setup takes `-
 on this PC whether drafting pays and keep the answer in
 `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt`.
 
-Nothing drafts on this branch yet: the CPU backend drafts nothing, so whatever the flag, the start logs
+The CPU backend drafts nothing, so whatever the flag, a CPU start logs
 `drafting: off - the CPU backend drafts nothing (--drafting auto)`, `--cal-file` says "nothing to measure on the CPU
-backend", and INFO reports `spec=off mtp=0`.
+backend", and INFO reports `spec=off mtp=0`. A GPU start with `--drafting mtp` drafts with the MTP block, as many
+tokens a round as pay for their cost on that PC (`spec_adapt`, [PROTOCOL.md](qwen4moe/PROTOCOL.md)); the written
+tokens are the same as without. The EXL3 quant on two RTX 5060 Ti: 40 tokens/s on code against 32, 33 on prose
+against 32.
 
 ## Pictures
 

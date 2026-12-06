@@ -160,6 +160,11 @@ two products and an add).
   quant: the CPU reference mean KL 0.0210 (median 0.0053), perplexity 5.496 to exllamav3's 5.497; the GPU with F16 KV
   0.0212 (5.484). The GPU against the CPU reference: F16 KV mean KL 0.0046 (median 0.0007, top token 97.4 % the
   same); Q8 KV 0.012.
-- Speed on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873 in RAM), a 53-token prompt and 32 tokens: decode
-  16.3 tokens/s, the prompt in 0.85 s; unsloth's UD-Q4_K_M on the same card: 8.7 tokens/s, 2.1 s (its larger files
-  leave 3750 experts in RAM). The CPU reference: about 1.1 tokens/s.
+- Speed, a 53-token coding prompt and 32 tokens (Q8 KV): on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873
+  in RAM) decode 23.8 tokens/s, the prompt in 0.65 s; on two (`--gpus 0,1`: the second card holds and computes the
+  experts the first has no room for) 34.5 tokens/s and 0.42 s. unsloth's UD-Q4_K_M on the same cards: 8.9 tokens/s
+  and 2.1 s on one (its larger files leave 3750 experts in RAM), 34.3 tokens/s and 0.93 s on two. The CPU reference
+  (AVX-512 lane): about 4.8 tokens/s, the prompt in 4.8 s, the GGUF path's speed.
+- MTP drafting (`--drafting mtp`, serve, 256 tokens on the two cards, the same tokens as without): code 40.4 tokens/s
+  against 32.3, prose 33.3 against 31.9. The head drafts while its drafts pay for their cost (`spec_adapt`,
+  PROTOCOL.md): mostly one or two a round here, as a rejected draft costs a replay of the round's kept inputs.
