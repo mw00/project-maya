@@ -313,6 +313,18 @@ struct runner {
             case q4fb_ple_conv:
                 a.n0   = st.n0;
                 a.slot = st.slot;
+                if (f.fast && T <= 8) {
+                    const uint8_t * r = f.rec;
+                    if (f.L.dev != 0) {
+                        for (const q4_fwd_htp & H : f.htp) {
+                            if (H.dev == f.L.dev) {
+                                r = H.rec;
+                                break;
+                            }
+                        }
+                    }
+                    a.step = reinterpret_cast<const q4_step *>(r);
+                }
                 break;
             default:
                 break;
@@ -845,7 +857,7 @@ struct runner {
         if (L.qsa) {
             mm(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
             const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
-            if (st.n_pools > st.pool0) {
+            if (st.n_pools > st.pool0 || (f.fast && T <= 8 && d.kp >= 1)) {
                 q4a_fb p  = fb0(q4fb_qsa_pool);
                 p.n       = (int32_t) d.idim;
                 p.a       = B(B_KRAW);

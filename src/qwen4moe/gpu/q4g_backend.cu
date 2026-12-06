@@ -202,31 +202,39 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
     } else if (OP == q4fb_ple_gated) {
         a.y[(int64_t) r * E + i] = a.a[(r / hc) * E + i] * a.b[r];
     } else if (OP == q4fb_kv_write) {  // i: kv head * hd + dim; r: input
-        const int32_t hd = a.kv.hd, h = i / hd, c = a.n0 + r;
+        const int32_t  n0   = a.step != nullptr ? a.step->n0 : a.n0;
+        const int32_t  slot = a.step != nullptr ? a.step->slot : a.slot;
+        const int32_t  hd = a.kv.hd, h = i / hd, c = n0 + r;
         const uint64_t rb = q4fb_rb(a.kv.kv_type, hd);
-        uint8_t *      pg = q4fb_page(a.kv, a.slot, c);
+        uint8_t *      pg = q4fb_page(a.kv, slot, c);
         const uint64_t at = (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + h) * rb;
         q4fb_st(pg + a.kv.k_off + at, a.kv.kv_type, i % hd, a.a + (int64_t) r * a.n + (int64_t) h * hd);
         q4fb_st(pg + a.kv.v_off + at, a.kv.kv_type, i % hd, a.b + (int64_t) r * a.n + (int64_t) h * hd);
     } else if (OP == q4fb_qsa_keep) {  // the raw keys of the cells after the last complete pool, rounded; and of every
                                        // cell of the step into the whole-cell rows (the state as bytes)
-        const int32_t  c  = a.n0 + r;
-        const uint64_t rb = q4fb_rb(a.kv.kv_type, a.n);
-        if (c >= a.n_pools * a.kp) {
-            uint8_t * row = q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * rb;
+        const int32_t  n0      = a.step != nullptr ? a.step->n0 : a.n0;
+        const int32_t  slot    = a.step != nullptr ? a.step->slot : a.slot;
+        const int32_t  n_pools = a.step != nullptr ? a.step->n_pools : a.n_pools;
+        const int32_t  c       = n0 + r;
+        const uint64_t rb      = q4fb_rb(a.kv.kv_type, a.n);
+        if (c >= n_pools * a.kp) {
+            uint8_t * row = q4a_state_at(a.st, slot) + (uint64_t) (c % a.kp) * rb;
             q4fb_st(row, a.kv.kv_type, i, a.a + (int64_t) r * a.n);
         }
         if (a.ka.base != nullptr) {
-            uint8_t * row = q4a_state_at(a.ka, a.slot) + (uint64_t) c * rb;
+            uint8_t * row = q4a_state_at(a.ka, slot) + (uint64_t) c * rb;
             q4fb_st(row, a.kv.kv_type, i, a.a + (int64_t) r * a.n);
         }
     } else if (OP == q4fb_qsa_score) {  // i: pool, r: input
-        const int32_t rank = a.n0 + r;
-        const int32_t vis  = (rank + 1) / a.kp < a.n_pools ? (rank + 1) / a.kp : a.n_pools;
-        float         s    = q4_neg_inf();
+        const int32_t n0      = a.step != nullptr ? a.step->n0 : a.n0;
+        const int32_t slot    = a.step != nullptr ? a.step->slot : a.slot;
+        const int32_t n_pools = a.step != nullptr ? a.step->n_pools : a.n_pools;
+        const int32_t rank    = n0 + r;
+        const int32_t vis     = (rank + 1) / a.kp < n_pools ? (rank + 1) / a.kp : n_pools;
+        float         s       = q4_neg_inf();
         if (i < vis) {
-            const int32_t  idim = a.kv.hd, ppp = a.kv.page_cells / a.kp;
-            const uint8_t * kp  = q4fb_page(a.kv, a.slot, i * a.kp) + a.kv.kp_off +
+            const int32_t   idim = a.kv.hd, ppp = a.kv.page_cells / a.kp;
+            const uint8_t * kp   = q4fb_page(a.kv, slot, i * a.kp) + a.kv.kp_off +
                                  (uint64_t) (i % ppp) * q4fb_rb(a.kv.kv_type, idim);
             s = 0.0f;
             for (int32_t h = 0; h < a.n; ++h) {
@@ -286,7 +294,8 @@ template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_row_entry(const
             return;
         }
         const int64_t D = a.n, H = a.hist;
-        float *       hist = reinterpret_cast<float *>(q4a_state_at(a.st, a.slot)) + (int64_t) r * H;
+        const int32_t slot = a.step != nullptr ? a.step->slot : a.slot;
+        float *       hist = reinterpret_cast<float *>(q4a_state_at(a.st, slot)) + (int64_t) r * H;
         const float * w    = a.w + (int64_t) r * a.kern;
         for (int64_t t = 0; t < a.T; ++t) {
             float sum = 0.0f;
@@ -310,16 +319,23 @@ template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_row_entry(const
 __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_pool_entry(const q4a_fb a) {
     const q4_item it = q4_item();
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    float *        x    = reinterpret_cast<float *>(lds);  // [idim + 1]
-    const int32_t  i = it.tid(), n = a.n, p = a.pool0 + it.bx();
+    float *        x       = reinterpret_cast<float *>(lds);  // [idim + 1]
+    const int32_t  n0      = a.step != nullptr ? a.step->n0 : a.n0;
+    const int32_t  slot    = a.step != nullptr ? a.step->slot : a.slot;
+    const int32_t  n_pools = a.step != nullptr ? a.step->n_pools : a.n_pools;
+    const int32_t  pool0   = a.step != nullptr ? a.step->pool0 : a.pool0;
+    if (it.bx() >= n_pools - pool0) {
+        return;
+    }
+    const int32_t  i = it.tid(), n = a.n, p = pool0 + it.bx();
     const uint32_t ty = a.kv.kv_type;
     const uint64_t rb = q4fb_rb(ty, n);
     if (i < n) {
         float acc = 0.0f;
         for (int32_t m = 0; m < a.kp; ++m) {
             const int32_t c = p * a.kp + m;
-            const float   v = c < a.n0 ? q4fb_ld(q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * rb, ty, i)
-                                       : q4fb_round(ty, a.a + (int64_t) (c - a.n0) * n, i);
+            const float   v = c < n0 ? q4fb_ld(q4a_state_at(a.st, slot) + (uint64_t) (c % a.kp) * rb, ty, i)
+                                     : q4fb_round(ty, a.a + (int64_t) (c - n0) * n, i);
             acc = m == 0 ? v : acc + v;
         }
         x[i] = acc * (1.0f / (float) a.kp);
@@ -363,7 +379,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_pool_entry(const q4a_fb a) {
     q4_sync(it);
     if (i < n) {
         const int32_t ppp = a.kv.page_cells / a.kp;
-        uint8_t *     row = q4fb_page(a.kv, a.slot, p * a.kp) + a.kv.kp_off + (uint64_t) (p % ppp) * rb;
+        uint8_t *     row = q4fb_page(a.kv, slot, p * a.kp) + a.kv.kp_off + (uint64_t) (p % ppp) * rb;
         q4fb_st(row, ty, i, x);
     }
 }
@@ -379,7 +395,9 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
     int32_t *      cs  = reinterpret_cast<int32_t *>(ps + NT);    // [NT]
     float *        red = reinterpret_cast<float *>(cs + NT);      // [NT / 16]
     const int32_t  r = it.bx(), t = r / a.nh, h = r % a.nh, kvh = h / (a.nh / a.nkv), tid = it.tid();
-    const int32_t  rank = a.n0 + t;
+    const int32_t  n0   = a.step != nullptr ? a.step->n0 : a.n0;
+    const int32_t  slot = a.step != nullptr ? a.step->slot : a.slot;
+    const int32_t  rank = n0 + t;
     const uint32_t ty   = a.kv.kv_type;
     const uint64_t rb   = q4fb_rb(ty, hd);
     for (int32_t k = tid; k < hd; k += NT) {
@@ -407,7 +425,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
             } else {
                 c = rank - ((rank + 1) % a.kp) + 1 + (j - cnt * a.kp);
             }
-            const uint8_t * kr = q4fb_page(a.kv, a.slot, c) + a.kv.k_off +
+            const uint8_t * kr = q4fb_page(a.kv, slot, c) + a.kv.k_off +
                                  (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + kvh) * rb;
             s = q4fb_dot_kv(qs, kr, ty, hd) * a.alpha;
         }
@@ -426,7 +444,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
                 float v = acc[k] * corr;
                 for (int32_t jj = 0; jj < nj; ++jj) {
                     const int32_t   cc = cs[jj];
-                    const uint8_t * vr = q4fb_page(a.kv, a.slot, cc) + a.kv.v_off +
+                    const uint8_t * vr = q4fb_page(a.kv, slot, cc) + a.kv.v_off +
                                          (uint64_t) ((cc % a.kv.page_cells) * a.kv.nkv + kvh) * rb;
                     v = v + ps[jj] * q4fb_ld(vr, ty, dd);
                 }
@@ -607,16 +625,19 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
             k = &q4fb_row_entry<q4fb_ple_conv>;
             Q4_LAUNCH(k, dim3(q4fb_cdiv(a.n, q4fb_nt)), nt, 0, s, a);
             break;
-        case q4fb_qsa_pool:
+        case q4fb_qsa_pool: {
             if (a.n > q4fb_nt) {
                 throw q4::error("GPU backend: an indexer head above 256 values is not built");
             }
-            if (a.n_pools > a.pool0) {
+            const int32_t np    = a.n_pools - a.pool0;
+            const int32_t g_cap = (a.T <= 8 && a.step != nullptr && a.kp > 0) ? (a.T / a.kp + 1) : 0;
+            const int32_t g     = np > g_cap ? np : g_cap;
+            if (g > 0) {
                 k = &q4fb_pool_entry;
-                Q4_LAUNCH(k, dim3((unsigned) (a.n_pools - a.pool0)), nt, (a.n + 1) * sizeof(float), s,
-                          a);
+                Q4_LAUNCH(k, dim3((unsigned) g), nt, (a.n + 1) * sizeof(float), s, a);
             }
             break;
+        }
         case q4fb_attn: {
             if (a.kv.hd > q4fb_ant * q4fb_dpt) {
                 throw q4::error("GPU backend: a head size above 512 is not built");
@@ -1004,7 +1025,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 int       ns     = 1;
                 if (base < ncu && max_keep > 64) {
                     const int target = (2 * ncu + base - 1) / base;
-                    const int cap_k  = (max_keep + 63) / 64;
+                    const int cap_k  = (a.step != nullptr && a.T <= 8) ? q4_attn_ns_bucket(max_keep)
+                                                                       : ((max_keep + 63) / 64);
                     ns               = target < cap_k ? target : cap_k;
                     if (ns > 64) {
                         ns = 64;
@@ -1035,7 +1057,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
                 int       ns   = 1;
                 if (base < ncu && max_keep > 32) {
                     const int target = (2 * ncu + base - 1) / base;
-                    const int cap_k  = (max_keep + 31) / 32;
+                    const int cap_k  = (a.step != nullptr && a.T <= 8) ? q4_attn_ns_bucket(max_keep)
+                                                                       : ((max_keep + 31) / 32);
                     ns               = target < cap_k ? target : cap_k;
                     if (ns > 64) {
                         ns = 64;

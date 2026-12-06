@@ -746,7 +746,7 @@ void q4g_ops_base::graph_begin(const q4_launch & l) {
     if (p_->seg.on) {
         throw q4::error("q4g_ctx: graph_begin inside a run of segments (seg_begin)");
     }
-    Q4G_CTX(Q4G(StreamBeginCapture)(p_->native(l), Q4G(StreamCaptureModeThreadLocal)));
+    Q4G_CTX(Q4G(StreamBeginCapture)(p_->native(l), Q4G(StreamCaptureModeRelaxed)));
 }
 
 int q4g_ops_base::graph_end(const q4_launch & l) {

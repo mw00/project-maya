@@ -130,7 +130,21 @@ struct q4a_fb {
     q4a_kv        kv{};                    // kv_write, qsa_pool, qsa_score, attn (pages, kp_off, k_off, v_off)
     q4a_state     st{};                    // qsa_pool / qsa_keep (the unfinished pool), ple_conv (the history)
     q4a_state     ka{};                    // qsa_keep: the whole-cell raw keys of this layer (base null: none kept)
+    const q4_step * step = nullptr;        // optional device step header (for graph-safe n0/slot/n_pools/pool0)
 };
+
+// Power-of-2 KV split bucket for graph-stable FlashDecoding dispatch (T <= 8).
+inline int32_t q4_attn_ns_bucket(int32_t max_keep) {
+    const int32_t c = (max_keep + 63) / 64;
+    if (c <= 1) {
+        return 1;
+    }
+    int32_t p = 1;
+    while (p < c && p < 64) {
+        p <<= 1;
+    }
+    return p;
+}
 
 class q4_dev_fb {
   public:

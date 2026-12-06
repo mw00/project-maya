@@ -564,6 +564,12 @@ class dev_backend final : public q4::backend {
                 f_.tp_mb_slot = (need_slot + 63u) & ~uint64_t(63u);
             }
         }
+        {
+            const char * gv = std::getenv("MAYA_Q4_GPU_GRAPHS");
+            const bool   off = gv != nullptr && std::string(gv) == "0";
+            fast_graphs_     = fast_mode && !off && di.graphs && f_.moe_gpu && f_.kv_stage == nullptr &&
+                           (ops_->n_devices() == 1 || (ops_->n_devices() == 2 && f_.tp_mb));
+        }
         // tensor parallel by heads: each device's local state, pages, page table, record and step buffers
         if (htp_n_ > 1 && plan_.head_tp == htp_n_) {
             const uint64_t np = hp.kpool > 0 ? (uint64_t) (opt.n_ctx / hp.kpool + 1) : 1;
@@ -706,7 +712,7 @@ class dev_backend final : public q4::backend {
         info_.gpus          = ops_->n_devices();
         info_.tp            = std::max(1, opt.tp);
         info_.tp_heads      = htp_n_ > 1;
-        info_.graphs        = graphs_;
+        info_.graphs        = graphs_ || fast_graphs_;
         info_.hot_cache     = opt.adapt_every > 0 && opt.adapt_swaps > 0 && tiers_->n_ram() + tiers_->n_file() > 0;
         info_.kv_resident   = (int64_t) kv_win_ * kl_.page_cells;
         info_.kv_host_bytes = kv_host_;
@@ -735,6 +741,23 @@ class dev_backend final : public q4::backend {
             ops_->sync(L_);
         } catch (...) {
         }
+        if (ops_->n_devices() == 2) {
+            try {
+                ops_->sync(q4_launch{ 1, q4_queue_compute });
+            } catch (...) {
+            }
+        }
+        for (const auto & e : wg_cache_) {
+            for (int d = 0; d < 2; ++d) {
+                if (e.g[d] >= 0) {
+                    try {
+                        ops_->graph_free(e.g[d]);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+        wg_cache_.clear();
         for (void * p : allocs_) {
             try {
                 ops_->release(0, p, q4_mem::device);
@@ -1032,7 +1055,7 @@ class dev_backend final : public q4::backend {
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_record(rec);
-                graph_step(T, 0, [&] { q4_dev_forward_step(f_, st); });
+                graph_step(st, 0, [&] { q4_dev_forward_step(f_, st); });
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     read_logits(dst, (size_t) (n_out * V));
@@ -1387,7 +1410,7 @@ class dev_backend final : public q4::backend {
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_record(rec);
-                graph_step(1, 1, [&] { q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]); });
+                graph_step(st, 1 + (i & 1), [&] { q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]); });
                 read_logits(lg.data(), (size_t) V);
                 // the 10 best of the row in one pass (larger first, ties to the lower id: what a partial sort with
                 // that order gives, without sorting the vocabulary's indices every draft)
@@ -2087,10 +2110,137 @@ class dev_backend final : public q4::backend {
         std::memcpy(dst, pin_logits_, n * sizeof(float));
     }
 
-    // A step of T inputs: a small one (a decode step, a draft, a check of drafts) runs as decode graphs - captured in
-    // segments between the host's round trips (the routing) and replayed (q4_dev_ops::seg_begin): the same kernels,
-    // one launch a segment; a prompt step runs eagerly. kind: 0 the trunk's step, 1 the MTP block's.
-    template <class F> void graph_step(int64_t T, int kind, F && run) {
+    struct wg_key {
+        int32_t kind = 0, T = 0, n_out = 0, slot = 0, n_pool = 0, qsa_sp = 0, ns_bkt = 0, flags = 0;
+        bool operator==(const wg_key & o) const {
+            return kind == o.kind && T == o.T && n_out == o.n_out && slot == o.slot && n_pool == o.n_pool &&
+                   qsa_sp == o.qsa_sp && ns_bkt == o.ns_bkt && flags == o.flags;
+        }
+    };
+    struct wg_entry {
+        wg_key key;
+        int    g[2] = { -1, -1 };
+        int    seen = 0;
+    };
+
+    wg_key make_wg_key(const q4_step & st, int kind) const {
+        const auto &  hp     = m_.hp();
+        const int32_t kp     = hp.kpool > 0 ? (int32_t) hp.kpool : 1;
+        int32_t       n_pool = 0;
+        int32_t       qsa_sp = 0;
+        if (hp.kpool > 0) {
+            const uint32_t np = (uint32_t) std::max<int32_t>(0, st.n_pools);
+            n_pool            = (int32_t) (np == 0u ? 0u : ((np + 63u) / 64u * 64u));
+            const int32_t nt  = std::min<int32_t>(n_pool, (int32_t) (hp.indexer_top_k / (uint32_t) kp));
+            qsa_sp            = (nt > 0 && nt < st.n_pools) ? 1 : 0;
+            if (!qsa_sp) {
+                n_pool = 0;  // dense QSA does not launch score/topk, so n_pool does not affect graph shape
+            }
+        }
+        int32_t flags = 0;
+        if (f_.steer[0].on) flags |= 1;
+        if (f_.steer[1].on) flags |= 2;
+        if (!f_.tap_layers.empty()) flags |= 4;
+        wg_key k;
+        k.kind   = kind;
+        k.T      = st.T;
+        k.n_out  = st.n_out;
+        k.slot   = st.slot;
+        k.n_pool = n_pool;
+        k.qsa_sp = qsa_sp;
+        k.ns_bkt = q4_attn_ns_bucket(st.n0 + st.T);
+        k.flags  = flags;
+        return k;
+    }
+
+    // A step of T inputs: whole-step concurrent CUDA graphs (1 or 2 GPUs) in fast mode with GPU MoE + mailbox,
+    // else segmented decode graphs when enabled, else eager. kind: 0 trunk, 1/2 MTP draft (h0->h1 / h1->h0).
+    template <class F> void graph_step(const q4_step & st, int kind, F && run) {
+        const int64_t T = st.T;
+        if (fast_graphs_ && T >= 1 && T <= 8 && !f_.steer[0].on && !f_.steer[1].on && f_.tap_layers.empty()) {
+            const wg_key key   = make_wg_key(st, kind);
+            wg_entry *   entry = nullptr;
+            for (wg_entry & e : wg_cache_) {
+                if (e.key == key) {
+                    entry = &e;
+                    break;
+                }
+            }
+            if (entry == nullptr) {
+                if (wg_cache_.size() >= 16u) {
+                    const wg_entry & old = wg_cache_.front();
+                    for (int d = 0; d < 2; ++d) {
+                        if (old.g[d] >= 0) {
+                            ops_->graph_free(old.g[d]);
+                        }
+                    }
+                    wg_cache_.erase(wg_cache_.begin());
+                }
+                wg_cache_.push_back(wg_entry{ key, { -1, -1 }, 0 });
+                entry = &wg_cache_.back();
+            }
+            const bool two = ops_->n_devices() == 2;
+            const q4_launch L1{ 1, q4_queue_compute };
+            if (entry->seen == 0) {
+                entry->seen = 1;
+                run();  // warm up device scratch allocations before capture
+                return;
+            }
+            if (entry->seen == 1) {
+                ops_->sync(L_);
+                if (two) {
+                    ops_->sync(L1);
+                }
+                bool cap0 = false, cap1 = false;
+                try {
+                    ops_->graph_begin(L_);
+                    cap0 = true;
+                    if (two) {
+                        ops_->graph_begin(L1);
+                        cap1 = true;
+                    }
+                    run();
+                    entry->g[0] = ops_->graph_end(L_);
+                    cap0        = false;
+                    if (two) {
+                        entry->g[1] = ops_->graph_end(L1);
+                        cap1        = false;
+                    }
+                    entry->seen = 2;
+                    if (const char * st = std::getenv("MAYA_Q4_GPU_GRAPHS_STATS"); st != nullptr && *st == '1') {
+                        std::fprintf(stderr, "wg_graph: captured key(kind=%d,T=%d,n_out=%d,slot=%d,np=%d,sp=%d,ns=%d) g=(%d,%d)\n",
+                                     key.kind, key.T, key.n_out, key.slot, key.n_pool, key.qsa_sp, key.ns_bkt,
+                                     entry->g[0], entry->g[1]);
+                    }
+                } catch (const std::exception & ex) {
+                    if (const char * st = std::getenv("MAYA_Q4_GPU_GRAPHS_STATS"); st != nullptr && *st == '1') {
+                        std::fprintf(stderr, "wg_graph: capture FAILED: %s\n", ex.what());
+                    }
+                    if (cap0) {
+                        try {
+                            const int h = ops_->graph_end(L_);
+                            ops_->graph_free(h);
+                        } catch (...) {
+                        }
+                    }
+                    if (cap1) {
+                        try {
+                            const int h = ops_->graph_end(L1);
+                            ops_->graph_free(h);
+                        } catch (...) {
+                        }
+                    }
+                    fast_graphs_ = false;
+                    run();
+                    return;
+                }
+            }
+            if (two) {
+                ops_->graph_launch(L1, entry->g[1]);
+            }
+            ops_->graph_launch(L_, entry->g[0]);
+            return;
+        }
         if (!graphs_ || T > 8) {
             run();
             return;
@@ -2214,6 +2364,8 @@ class dev_backend final : public q4::backend {
     q4::backend_counters             counters_;
     int64_t                          adapt_seen_ = 0;  // inputs since the hot cache's last adapt
     bool                             graphs_     = false;  // decode graphs (graph_step)
+    bool                             fast_graphs_ = false; // whole-step concurrent CUDA graphs (GPU MoE + mailbox)
+    std::vector<wg_entry>            wg_cache_;
     uint8_t *                        pin_        = nullptr;  // q4_fwd::pin (released with the backend)
     void *                           steer_dev_[2] = {nullptr, nullptr};  // set_steer's direction rows
     std::vector<float>               steer_scale_[2];

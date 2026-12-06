@@ -88,14 +88,17 @@ template <int NT> Q4_DEV void q4k_qsa_score_fast(const q4_item & it, unsigned ch
     }
     q4_sync(it);
 
-    const int      rank    = a.n0 + t;
+    const int      n0      = a.step != nullptr ? a.step->n0 : a.n0;
+    const int      slot    = a.step != nullptr ? a.step->slot : a.slot;
+    const int      n_pools = a.step != nullptr ? a.step->n_pools : a.n_pools;
+    const int      rank    = n0 + t;
     const int      vis_raw = (rank + 1) / a.kp;
-    const int      vis     = vis_raw < a.n_pools ? vis_raw : a.n_pools;
+    const int      vis     = vis_raw < n_pools ? vis_raw : n_pools;
     const bool     vis_p   = p < vis;
     const uint32_t ty      = a.kv.kv_type;
     const uint64_t rb      = q4kf_row_bytes(ty, idim);
     const int      ppp     = a.kv.page_cells / a.kp;
-    const uint8_t * kp     = vis_p ? (q4kf_page_base(a.kv, a.slot, p * a.kp) + a.kv.kp_off + (uint64_t) (p % ppp) * rb)
+    const uint8_t * kp     = vis_p ? (q4kf_page_base(a.kv, slot, p * a.kp) + a.kv.kp_off + (uint64_t) (p % ppp) * rb)
                                    : nullptr;
 
     float s = 0.0f;
@@ -212,9 +215,11 @@ template <int NT> Q4_DEV void q4k_qsa_topk_fast(const q4_item & it, unsigned cha
         return;
     }
     const int     tid     = it.tid();
-    const int     rank    = a.n0 + t;
+    const int     n0      = a.step != nullptr ? a.step->n0 : a.n0;
+    const int     n_pools = a.step != nullptr ? a.step->n_pools : a.n_pools;
+    const int     rank    = n0 + t;
     const int     nv_raw  = (rank + 1) / a.kp;
-    const int     nv      = nv_raw < a.n_pools ? nv_raw : a.n_pools;
+    const int     nv      = nv_raw < n_pools ? nv_raw : n_pools;
     const int     n_top   = a.n_top;
     const float * row     = a.a + (int64_t) t * a.lda;
     int32_t *     out     = a.out_i32 + (int64_t) t * n_top;
@@ -316,7 +321,9 @@ Q4_DEV void q4k_attn_split_fast(const q4_item & it, unsigned char * lds, const q
     const int      g    = q4_group16(it);
     const int      l    = q4_lane16(it);
     const int      hd   = a.kv.hd;
-    const int      rank = a.n0 + t;
+    const int      n0   = a.step != nullptr ? a.step->n0 : a.n0;
+    const int      slot = a.step != nullptr ? a.step->slot : a.slot;
+    const int      rank = n0 + t;
     const uint32_t ty   = a.kv.kv_type;
     const uint64_t rb   = q4kf_row_bytes(ty, hd);
 
@@ -375,7 +382,7 @@ Q4_DEV void q4k_attn_split_fast(const q4_item & it, unsigned char * lds, const q
         if (l == 0) {
             cs[g] = valid_k ? c : -1;
         }
-        const uint8_t * kr = valid_k ? (q4kf_page_base(a.kv, a.slot, c) + a.kv.k_off +
+        const uint8_t * kr = valid_k ? (q4kf_page_base(a.kv, slot, c) + a.kv.k_off +
                                         (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + kvh) * rb)
                                      : nullptr;
 
@@ -452,7 +459,7 @@ Q4_DEV void q4k_attn_split_fast(const q4_item & it, unsigned char * lds, const q
         const int nj = (j_end - j0) < 16 ? (j_end - j0) : 16;
         for (int jj = 0; jj < nj; ++jj) {
             const int       cc = cs[jj];
-            const uint8_t * vr = q4kf_page_base(a.kv, a.slot, cc) + a.kv.v_off +
+            const uint8_t * vr = q4kf_page_base(a.kv, slot, cc) + a.kv.v_off +
                                  (uint64_t) ((cc % a.kv.page_cells) * a.kv.nkv + kvh) * rb;
             Q4_UNROLL
             for (int k = 0; k < DPT; ++k) {
@@ -556,8 +563,10 @@ template <int NT> Q4_DEV void q4k_attn_tc(const q4_item & it, unsigned char * ld
         qs[row * HD_STR + dd] = hval;
     }
 
-    const int       rank0 = a.n0 + t0;
-    const int       rank1 = a.n0 + t0 + (bq_eff - 1);
+    const int       n0    = a.step != nullptr ? a.step->n0 : a.n0;
+    const int       slot  = a.step != nullptr ? a.step->slot : a.slot;
+    const int       rank0 = n0 + t0;
+    const int       rank1 = n0 + t0 + (bq_eff - 1);
     const int32_t * pk    = a.idx != nullptr ? (a.idx + (int64_t) t0 * a.n_top) : nullptr;
     if (tid == 0) {
         int32_t cnt = 0, nk = rank1 + 1;
@@ -576,7 +585,7 @@ template <int NT> Q4_DEV void q4k_attn_tc(const q4_item & it, unsigned char * ld
     const int      j_beg      = sp * chunk;
     const int      j_end      = (j_beg + chunk) < n_keep ? (j_beg + chunk) : n_keep;
     const uint64_t rb         = (uint64_t) HD * 2u;
-    const uint8_t * pg0       = q4kf_page_base(a.kv, a.slot, 0);
+    const uint8_t * pg0       = q4kf_page_base(a.kv, slot, 0);
     const uint64_t fallback_k = (uint64_t) (uintptr_t) (pg0 + a.kv.k_off);
     const uint64_t fallback_v = (uint64_t) (uintptr_t) (pg0 + a.kv.v_off);
 
@@ -596,7 +605,7 @@ template <int NT> Q4_DEV void q4k_attn_tc(const q4_item & it, unsigned char * ld
             const int jj = j0 + tid;
             if (jj < j_end) {
                 const int       c  = q4kf_kept_cell(pk, cnt, a.kp, rank0, jj);
-                const uint8_t * pg = q4kf_page_base(a.kv, a.slot, c);
+                const uint8_t * pg = q4kf_page_base(a.kv, slot, c);
                 const uint64_t  at = (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + kvh) * rb;
                 key_ids[tid]       = c;
                 key_k[tid]         = (uint64_t) (uintptr_t) (pg + a.kv.k_off + at);
