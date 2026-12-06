@@ -98,6 +98,69 @@ Q4_DEV void q4kf_tp_recv_rows_sys(uint8_t * dst, uint64_t out_pitch, uint64_t ru
     }
 }
 
+Q4_DEV void q4kf_tp_send_bf16(uint8_t * dst_bf16, const uint8_t * src_f32, uint64_t f32_bytes, uint64_t index,
+                              uint64_t stride) {
+    const uint64_t packs = f32_bytes >> 5;  // 8 floats (32 B) -> 8 bf16 (16 B)
+    const float *  sp    = reinterpret_cast<const float *>(src_f32);
+    for (uint64_t i = index; i < packs; i += stride) {
+        const q4_f4 f0 = q4_ld_f4(sp + (i << 3));
+        const q4_f4 f1 = q4_ld_f4(sp + (i << 3) + 4u);
+        q4_u4       pk;
+        pk.x = q4_pack_bf16x2_fast(f0.x, f0.y);
+        pk.y = q4_pack_bf16x2_fast(f0.z, f0.w);
+        pk.z = q4_pack_bf16x2_fast(f1.x, f1.y);
+        pk.w = q4_pack_bf16x2_fast(f1.z, f1.w);
+        q4_st_u4(dst_bf16 + (i << 4), pk);
+    }
+}
+
+Q4_DEV void q4kf_tp_recv_bf16_copy(uint8_t * dst_f32, const uint8_t * src_bf16, uint64_t f32_bytes, uint64_t index,
+                                   uint64_t stride) {
+    const uint64_t packs = f32_bytes >> 5;
+    float *        dp    = reinterpret_cast<float *>(dst_f32);
+    for (uint64_t i = index; i < packs; i += stride) {
+        const q4_u4 p = q4_ld_relaxed_sys_u4(src_bf16 + (i << 4));
+        q4_st_f4(dp + (i << 3),
+                 q4_f4{ q4_bf16_lo(p.x), q4_bf16_hi(p.x), q4_bf16_lo(p.y), q4_bf16_hi(p.y) });
+        q4_st_f4(dp + (i << 3) + 4u,
+                 q4_f4{ q4_bf16_lo(p.z), q4_bf16_hi(p.z), q4_bf16_lo(p.w), q4_bf16_hi(p.w) });
+    }
+}
+
+Q4_DEV void q4kf_tp_recv_bf16_add(uint8_t * dst_f32, const uint8_t * src_bf16, uint64_t f32_bytes, uint64_t index,
+                                  uint64_t stride) {
+    const uint64_t packs = f32_bytes >> 5;
+    float *        dp    = reinterpret_cast<float *>(dst_f32);
+    for (uint64_t i = index; i < packs; i += stride) {
+        const q4_f4 m0 = q4_ld_f4(dp + (i << 3));
+        const q4_f4 m1 = q4_ld_f4(dp + (i << 3) + 4u);
+        const q4_u4 p  = q4_ld_relaxed_sys_u4(src_bf16 + (i << 4));
+        q4_st_f4(dp + (i << 3), q4_f4{ m0.x + q4_bf16_lo(p.x), m0.y + q4_bf16_hi(p.x), m0.z + q4_bf16_lo(p.y),
+                                       m0.w + q4_bf16_hi(p.y) });
+        q4_st_f4(dp + (i << 3) + 4u, q4_f4{ m1.x + q4_bf16_lo(p.z), m1.y + q4_bf16_hi(p.z), m1.z + q4_bf16_lo(p.w),
+                                            m1.w + q4_bf16_hi(p.w) });
+    }
+}
+
+Q4_DEV void q4kf_tp_recv_bf16_rows(uint8_t * dst_f32, uint64_t out_pitch, uint64_t run_bytes, uint64_t run_stride,
+                                   uint32_t n_runs, const uint8_t * src_bf16, uint64_t f32_bytes, uint64_t index,
+                                   uint64_t stride) {
+    const uint64_t row_in  = run_bytes * (uint64_t) n_runs;
+    const uint64_t per_run = run_bytes >> 5;
+    const uint64_t per_row = row_in >> 5;
+    const uint64_t packs   = f32_bytes >> 5;
+    for (uint64_t i = index; i < packs; i += stride) {
+        const uint64_t tok = i / per_row;
+        const uint64_t rem = i - tok * per_row;
+        const uint64_t run = n_runs == 1u ? 0u : (rem / per_run);
+        const uint64_t col = (rem - run * per_run) << 5;
+        const q4_u4    p   = q4_ld_relaxed_sys_u4(src_bf16 + (i << 4));
+        float *        dp  = reinterpret_cast<float *>(dst_f32 + tok * out_pitch + run * run_stride + col);
+        q4_st_f4(dp, q4_f4{ q4_bf16_lo(p.x), q4_bf16_hi(p.x), q4_bf16_lo(p.y), q4_bf16_hi(p.y) });
+        q4_st_f4(dp + 4u, q4_f4{ q4_bf16_lo(p.z), q4_bf16_hi(p.z), q4_bf16_lo(p.w), q4_bf16_hi(p.w) });
+    }
+}
+
 Q4_DEV bool q4kf_tp_wait_eq(const uint32_t * flag, uint32_t seq, const uint32_t * ctrl, uint64_t timeout_ns) {
     const uint64_t t0    = q4_globaltimer_ns();
     uint32_t       polls = 0u;
@@ -169,11 +232,18 @@ Q4_DEV void q4k_tp_send(const q4_item & it, unsigned char * lds, const q4a_tp_se
 
     if (sh[2] == 0u) {
         uint8_t * dst_base = a.slots + slot * a.slot_bytes;
-        Q4_UNROLL
-        for (int p = 0; p < 3; ++p) {
-            if (a.len[p] > 0u) {
-                q4kf_tp_copy_bytes<false>(dst_base + a.off[p], a.src[p], a.len[p], index, stride);
+        if (a.len[0] > 0u) {
+            if (a.bf16_0 != 0u) {
+                q4kf_tp_send_bf16(dst_base + a.off[0], a.src[0], a.len[0], index, stride);
+            } else {
+                q4kf_tp_copy_bytes<false>(dst_base + a.off[0], a.src[0], a.len[0], index, stride);
             }
+        }
+        if (a.len[1] > 0u) {
+            q4kf_tp_copy_bytes<false>(dst_base + a.off[1], a.src[1], a.len[1], index, stride);
+        }
+        if (a.len[2] > 0u) {
+            q4kf_tp_copy_bytes<false>(dst_base + a.off[2], a.src[2], a.len[2], index, stride);
         }
         q4_sync(it);
         if (tid == 0u) {
@@ -230,17 +300,33 @@ Q4_DEV void q4k_tp_recv(const q4_item & it, unsigned char * lds, const q4a_tp_re
     if (sh[2] == 0u) {
         const uint8_t * inbox = a.slots + slot * a.slot_bytes;
         if (a.mode == q4_tp_recv_copy) {
-            Q4_UNROLL
-            for (int p = 0; p < 3; ++p) {
-                if (a.len[p] > 0u) {
-                    q4kf_tp_copy_bytes<true>(a.dst[p], inbox + a.off[p], a.len[p], index, stride);
+            if (a.len[0] > 0u) {
+                if (a.bf16_0 != 0u) {
+                    q4kf_tp_recv_bf16_copy(a.dst[0], inbox + a.off[0], a.len[0], index, stride);
+                } else {
+                    q4kf_tp_copy_bytes<true>(a.dst[0], inbox + a.off[0], a.len[0], index, stride);
                 }
             }
+            if (a.len[1] > 0u) {
+                q4kf_tp_copy_bytes<true>(a.dst[1], inbox + a.off[1], a.len[1], index, stride);
+            }
+            if (a.len[2] > 0u) {
+                q4kf_tp_copy_bytes<true>(a.dst[2], inbox + a.off[2], a.len[2], index, stride);
+            }
         } else if (a.mode == q4_tp_recv_add_f32) {
-            q4kf_tp_add_f32(a.dst[0], inbox, a.len[0], index, stride);
+            if (a.bf16_0 != 0u) {
+                q4kf_tp_recv_bf16_add(a.dst[0], inbox, a.len[0], index, stride);
+            } else {
+                q4kf_tp_add_f32(a.dst[0], inbox, a.len[0], index, stride);
+            }
         } else {
-            q4kf_tp_recv_rows_sys(a.dst[0], a.out_pitch, a.run_bytes, a.run_stride, a.n_runs, inbox, a.len[0], index,
-                                  stride);
+            if (a.bf16_0 != 0u) {
+                q4kf_tp_recv_bf16_rows(a.dst[0], a.out_pitch, a.run_bytes, a.run_stride, a.n_runs, inbox, a.len[0],
+                                       index, stride);
+            } else {
+                q4kf_tp_recv_rows_sys(a.dst[0], a.out_pitch, a.run_bytes, a.run_stride, a.n_runs, inbox, a.len[0],
+                                      index, stride);
+            }
         }
     }
 

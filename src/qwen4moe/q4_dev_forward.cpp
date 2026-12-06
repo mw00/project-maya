@@ -572,6 +572,7 @@ struct runner {
                 tx0.src[0] = B(B_CUR);
                 tx0.dst[0] = X.in;
                 tx0.len[0] = (uint64_t) (T * d.E) * sizeof(float);
+                tx0.bf16_0 = (tx0.len[0] & 31u) == 0u ? 1u : 0u;
                 f.fb->tp_mb_send(0, tx0);
                 f.fb->tp_mb_recv(0, tx0);
                 in = X.in;
@@ -646,6 +647,7 @@ struct runner {
                 mb_back.run_bytes  = (uint64_t) (Hkl * S) * sizeof(float);
                 mb_back.run_stride = (uint64_t) (Hk * S) * sizeof(float);
                 mb_back.out_pitch  = (uint64_t) d.vd * sizeof(float);
+                mb_back.bf16_0     = ((mb_back.run_bytes | mb_back.run_stride | mb_back.out_pitch) & 31u) == 0u ? 1u : 0u;
                 f.fb->tp_mb_send(1, mb_back);
             }
         }
@@ -685,6 +687,7 @@ struct runner {
                 tx0.src[0] = B(B_CUR);
                 tx0.dst[0] = X.in;
                 tx0.len[0] = b_in;
+                tx0.bf16_0 = (b_in & 31u) == 0u ? 1u : 0u;
                 if (picked != nullptr) {
                     tx0.src[1] = picked;
                     tx0.dst[1] = X.picked;
@@ -763,6 +766,7 @@ struct runner {
                 mb_back.run_bytes  = (uint64_t) nq * sizeof(float);
                 mb_back.run_stride = 0u;
                 mb_back.out_pitch  = (uint64_t) nq_all * sizeof(float);
+                mb_back.bf16_0     = ((mb_back.run_bytes | mb_back.out_pitch) & 31u) == 0u ? 1u : 0u;
                 f.fb->tp_mb_send(1, mb_back);
             }
         }
@@ -1123,6 +1127,16 @@ struct runner {
         const int32_t est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + n_devs - 1) / n_devs);
         const int64_t cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
 
+        // If shared expert weights are TP-split across GPUs (MAYA_Q4_TP_SPLIT=both), run shared expert BEFORE
+        // starting the EP mailbox exchange so GPU 0 and GPU 1 mailbox channels never interleave out of order.
+        const bool sh_tp = sh && (L.gate_sh.tp != nullptr || L.up_sh.tp != nullptr || L.down_sh.tp != nullptr);
+        if (sh_tp) {
+            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+        }
+
         // 3. Launch remote EP devices FIRST so they execute in full overlap with device 0
         const uint64_t b_cur   = (uint64_t) T * (uint64_t) d.E * sizeof(float);
         const uint64_t b_slots = (uint64_t) n_slots * sizeof(int32_t);
@@ -1137,6 +1151,7 @@ struct runner {
                 tx0.src[0] = B(B_CUR);
                 tx0.dst[0] = X.x;
                 tx0.len[0] = b_cur;
+                tx0.bf16_0 = (b_cur & 31u) == 0u ? 1u : 0u;
                 tx0.src[1] = f.dev_i32;
                 tx0.dst[1] = X.sel;
                 tx0.len[1] = b_slots;
@@ -1224,12 +1239,13 @@ struct runner {
                 mb_back.dst[0] = B(B_BLK);
                 mb_back.len[0] = b_cur;
                 mb_back.mode   = q4_tp_recv_add_f32;
+                mb_back.bf16_0 = (b_cur & 31u) == 0u ? 1u : 0u;
                 f.fb->tp_mb_send(1, mb_back);
             }
         }
 
         // 4. Device 0: shared expert + local routed experts in parallel with remote GPUs
-        if (sh) {
+        if (sh && !sh_tp) {
             mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
             mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
             elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);

@@ -79,6 +79,7 @@ struct q4a_tp_send {
     const uint32_t * ctrl       = nullptr;  // [64] mapped pinned host: ctrl[0] = abort
     uint64_t         slot_bytes = 0u;
     uint64_t         timeout_ns = 15000000000ull;
+    uint32_t         bf16_0     = 0u;  // 1: pack payload 0 FP32 -> BF16 on the wire (len[0] is FP32 bytes, % 32 == 0)
 };
 
 struct q4a_tp_recv {
@@ -93,8 +94,9 @@ struct q4a_tp_recv {
     uint64_t         slot_bytes = 0u;
     uint64_t         timeout_ns = 15000000000ull;
     uint32_t         mode       = q4_tp_recv_copy;
+    uint32_t         bf16_0     = 0u;  // 1: unpack payload 0 BF16 -> FP32 from the wire
     uint32_t         n_runs     = 1u;   // q4_tp_recv_rows: runs per token row (1 for attn/lm_head, 2 for GDN)
-    uint64_t         run_bytes  = 0u;   // bytes per run
+    uint64_t         run_bytes  = 0u;   // bytes per run (uncompressed FP32 bytes)
     uint64_t         run_stride = 0u;   // byte offset between consecutive runs within an output row
     uint64_t         out_pitch  = 0u;   // byte stride between output token rows
 };
@@ -105,6 +107,7 @@ struct q4a_tp_xfer {
     void *       dst[3]     = { nullptr, nullptr, nullptr };
     uint64_t     len[3]     = { 0u, 0u, 0u };
     uint32_t     mode       = q4_tp_recv_copy;
+    uint32_t     bf16_0     = 0u;
     uint32_t     n_runs     = 1u;
     uint64_t     run_bytes  = 0u;
     uint64_t     run_stride = 0u;
