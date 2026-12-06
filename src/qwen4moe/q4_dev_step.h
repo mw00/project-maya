@@ -214,7 +214,8 @@ struct q4_step_input {
 };
 
 struct q4_step_options {
-    bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              tok_rows     = false;
+    bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)    // decode token rows on the host into off_embd (3.3)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
     q4::thread_pool * pool         = nullptr;  // threads that read missed PLE rows (nullptr: the calling thread)
     int32_t           n_slots      = 0;        // sequence slots of the state block; > 0: build refuses slot >= it

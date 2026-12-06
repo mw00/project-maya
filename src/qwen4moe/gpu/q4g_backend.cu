@@ -36,6 +36,7 @@
 #include "q4k_dec_mm.h"
 #include "q4k_gemvx.h"
 #include "q4k_gemm_tc.h"
+#include "q4k_pf_tc.h"
 #include "q4k_hc.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
@@ -283,6 +284,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_gdn_fast_check();
 #if !defined(Q4_GPU_HIP)
             q4g_gemm_tc_check();
+            q4g_pf_tc_check();
 #endif
             q4g_hc_check();
             q4g_hcfast_check();
@@ -426,6 +428,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // canonical grouped GEMM for the A/B
             const bool pf_ok = prompt_fast_ && g != 1 && a.T >= 2048;
 #else
+            if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
+                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                const q4g_tc_bufs & tb =
+                    tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
+                q4g_pf_tc(s, a, tb);
+                return;
+            }
             const bool pf_ok = prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
 #endif
             if (pf_ok) {
@@ -945,7 +954,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
 #if !defined(Q4_GPU_HIP)
     const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
-                               uint64_t need_hcg) {
+                               uint64_t need_hcg, bool need_lo = true) {
         if ((size_t) dev >= tc_.size()) {
             tc_.resize((size_t) dev + 1);
         }
@@ -963,13 +972,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         if (b.cap_x16 < need_x16) {
             release(dev, b.x16, q4_mem::device);
-            release(dev, b.x16_lo, q4_mem::device);
             b.x16     = nullptr;
-            b.x16_lo  = nullptr;
             b.cap_x16 = 0;
             b.x16     = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
-            b.x16_lo  = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
             b.cap_x16 = need_x16;
+        }
+        if (need_lo && b.cap_x16_lo < need_x16) {
+            release(dev, b.x16_lo, q4_mem::device);
+            b.x16_lo     = nullptr;
+            b.cap_x16_lo = 0;
+            b.x16_lo     = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
+            b.cap_x16_lo = need_x16;
         }
         const uint64_t wr_cap = need_wr > 32768ULL ? 32768ULL : need_wr;
         if (b.cap_wr < wr_cap) {

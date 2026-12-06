@@ -1042,6 +1042,8 @@ int run(int argc, char ** argv) {
         a.prefill_chunk = cal_chunk;
         say(strf("maya-qwen4moe: calibration %s: prompt chunks of %lld tokens (measured on this PC)",
                  a.cal_file.c_str(), (long long) cal_chunk));
+    } else if (!a.prefill_chunk_given && a.backend == "cuda") {
+        a.prefill_chunk = 2048;
     }
     if (!bad.empty()) {
         return fail(bad, 2);
@@ -1173,6 +1175,9 @@ int run(int argc, char ** argv) {
         if (a.backend == gpu_name) {
             q4::gpu_backend_options g;
             g.n_ctx     = n_ctx;
+            if (a.prefill_chunk_given && a.prefill_chunk > 0) {
+                g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
+            }
             g.n_seq_max = std::max(1, a.parallel);
             g.kv_type   = a.kv;  // (the backend refuses a KV type it does not build yet)
             g.mtp        = mtp;

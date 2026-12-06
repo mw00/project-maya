@@ -1066,7 +1066,8 @@ struct q4g_tc_bufs {
     float *    inv_cs  = nullptr;
     float *    hc_gate = nullptr;
     uint64_t   cap_w16 = 0;
-    uint64_t   cap_x16 = 0;
+    uint64_t   cap_x16    = 0;
+    uint64_t   cap_x16_lo = 0;
     uint64_t   cap_wr  = 0;
     uint64_t   cap_cs  = 0;
     uint64_t   cap_hcg = 0;

@@ -198,6 +198,18 @@ class dev_backend final : public q4::backend {
         fb_->set_fast(false);
         L_   = q4_launch{0, q4_queue_compute};
         Tc_  = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
+        if (di.backend == "cuda" && opt.n_ubatch == 512) {
+            const uint64_t avail = di.mem_free > opt.vram_reserve ? di.mem_free - opt.vram_reserve : 0;
+            if (avail >= (16ULL << 30)) {
+                Tc_ = 2048;
+            }
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_UBATCH")) {
+            const int u = std::atoi(e);
+            if (u >= 1 && u <= 4096) {
+                Tc_ = u;
+            }
+        }
         n_s_ = opt.n_seq_max;
 
         // the MTP block (6.4): the block of the model file only (a separate MTP file drafts with its own embedding
@@ -269,13 +281,24 @@ class dev_backend final : public q4::backend {
         max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
         q4_step_options so;
-        so.tok_rows = true;
+        so.tok_rows  = true;
+        so.zero_tail = false;
         so.n_slots  = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
         out_cap_ = std::min<int32_t>(64, Tc_);
         const uint64_t kv_bytes = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
-        rec_h_.assign(lay.bytes + 16, 0);
+        if (di.backend != "emu") {
+            try {
+                rec_pin_ = static_cast<uint8_t *>(ops_->alloc(0, (size_t) lay.bytes + 16, q4_mem::host_pinned));
+                std::memset(rec_pin_, 0, (size_t) lay.bytes + 16);
+            } catch (...) {
+                rec_pin_ = nullptr;
+            }
+        }
+        if (rec_pin_ == nullptr) {
+            rec_h_.assign(lay.bytes + 16, 0);
+        }
 
         struct undo {  // a throw from here on frees what the constructor took (the destructor does not run)
             dev_backend * b;
@@ -360,6 +383,13 @@ class dev_backend final : public q4::backend {
         } catch (...) {
         }
         drop_graphs();
+        if (rec_pin_ != nullptr) {
+            try {
+                ops_->release(0, rec_pin_, q4_mem::host_pinned);
+            } catch (...) {
+            }
+            rec_pin_ = nullptr;
+        }
         for (void * p : allocs_) {
             try {
                 ops_->release(0, p, q4_mem::device);
@@ -582,9 +612,9 @@ class dev_backend final : public q4::backend {
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = align16(rec_h_.data());
+                uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
+                copy_step_rec(st, rec);
                 run_step(st);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -847,9 +877,9 @@ class dev_backend final : public q4::backend {
                 si.n_out      = 1;
                 si.slot       = seq;
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = align16(rec_h_.data());
+                uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
+                copy_step_rec(st, rec);
                 q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]);
                 ops_->copy(L_, lg.data(), f_.logits, (size_t) V * sizeof(float));
                 const int64_t k = std::min<int64_t>(10, V);
@@ -1509,6 +1539,38 @@ class dev_backend final : public q4::backend {
     // on, by replaying the graph captured at the first step of the same shape (6.3). What a captured step reads from
     // the host is fixed by T, n_out, the slot (its last_h) and the flags; the rest (n0, the pools, the page table)
     // the kernels read from the device.
+    void copy_step_rec(const q4_step & st, const uint8_t * rec) {
+        const q4_step_layout & L = builder_->layout();
+        if (st.T * 2 >= Tc_) {
+            ops_->copy(L_, f_.rec, rec, L.bytes);
+            return;
+        }
+        auto cp = [&](uint32_t off, size_t n) {
+            if (n > 0) {
+                ops_->copy(L_, static_cast<uint8_t *>(f_.rec) + off, rec + off, n);
+            }
+        };
+        cp(0, q4_step_header_bytes);
+        cp(L.off_tok, (size_t) st.T * 4);
+        cp(L.off_pin, (size_t) st.T * 16);
+        cp(L.off_rope, (size_t) st.T * (size_t) L.dims.n_rot * 4);
+        if (st.n_pools > st.pool0) {
+            cp(L.off_rope_pool, (size_t) (st.n_pools - st.pool0) * (size_t) L.dims.n_rot * 4);
+        }
+        if (L.dims.embd) {
+            cp(L.off_embd, (size_t) st.T * (size_t) L.dims.n_embd * 4);
+        }
+        if (L.dims.ple) {
+            cp(L.off_ple, (size_t) st.T * (size_t) L.dims.n_embd * 4);
+        }
+        if (st.n_out > 0) {
+            cp(L.off_out, (size_t) st.n_out * 4);
+        }
+        if (L.dims.mtp) {
+            cp(L.off_mtp_h, (size_t) L.dims.hc_dim * 4);
+        }
+    }
+
     void run_step(const q4_step & st) {
         // a step that reads its selection back to the host (q4_dev_forward.cpp, moe) cannot be captured
         if (!graphs_ || st.T > 8 || f_.host_sel) {
@@ -1593,6 +1655,7 @@ class dev_backend final : public q4::backend {
     uint64_t                         pages_ver_ = ~(uint64_t) 0;
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<uint8_t>             rec_h_;
+    uint8_t *                        rec_pin_ = nullptr;
     q4_fwd                           f_;
     std::vector<void *>              allocs_;
     uint64_t                         alloc_bytes_ = 0;
