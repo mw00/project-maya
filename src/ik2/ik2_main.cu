@@ -3255,8 +3255,9 @@ bool g_graph_full = false;  // the card has no device memory left for one more g
 bool graph_exec(FastGraph& G) {
     size_t fr = 0, tot = 0;
     const bool low = cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < ((size_t) 256 << 20);
+    cudaError_t e = cudaErrorMemoryAllocation;
     if (!low) {
-        const cudaError_t e = cudaGraphInstantiate(&G.exec, G.graph, 0);
+        e = cudaGraphInstantiate(&G.exec, G.graph, 0);
         if (e == cudaSuccess) return true;
         if (e != cudaErrorMemoryAllocation) CU(e);
         (void) cudaGetLastError();
@@ -3264,7 +3265,8 @@ bool graph_exec(FastGraph& G) {
     cudaGraphDestroy(G.graph);
     G.graph = nullptr, G.exec = nullptr;
     if (!g_graph_full)
-        std::fprintf(stderr, "maya-ik2: no device memory left for more CUDA graphs: the other steps run one by one\n");
+        std::fprintf(stderr, "maya-ik2: no CUDA graph could be instantiated (%s): the other steps run one by one\n",
+                     low ? "the card is low on memory" : cudaGetErrorString(e));
     g_graph_full = true;
     return false;
 }
@@ -5175,7 +5177,10 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     size_t reserve = 0;
     {
         const char* pf = getenv("IK2_SPLIT_FETCH");
-        bool want = !(pf && *pf && !std::atoi(pf)) && !g_offs.tab && !g_offs.stage.empty();
+        // (g_pfetch allocates each peer-s stage ring at 5588 regardless of tab mode: the ring-room must be
+        //  reserved whenever the stage exists - an unreserved share filled GPU 1 to 31.0 of 31.86 GiB and the
+        //  first st.data OOMed (test 2026-12-03, trace line 5588, free 312 MiB).)
+        bool want = !(pf && *pf && !std::atoi(pf)) && !g_offs.stage.empty();
         for (int d = 1; want && d <= g_peer_want; ++d) {
             CU(cudaSetDevice(d));
             want = k::arch_class() == cls0;
@@ -5234,7 +5239,9 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
 size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
     size_t fr = 0, tot = 0;
     CU(mem_info(&fr, &tot));
-    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
+    // (2026-12-03 two-R9700 runs: 256 MB left no room for the peer-s stage rings + the timing copies after a
+    //  31.0 GiB share - the first st.data OOMed at 312 MiB free; 1 GiB headroom on each peer card.)
+    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 1024.0) * 1048576.0 +
                         ((size_t) 8 << 20);
     size_t room = fr > keep ? fr - keep : 0;
     if (cls0 != k::arch_class() || whole_gib) room &= ~(((size_t) 1 << 30) - 1);
@@ -5392,7 +5399,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                       hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
-#ifndef MAYA_GPU_PORTABLE
+#if !defined(MAYA_GPU_PORTABLE) && !defined(MAYA_USE_HIP)   // (the ring is NVIDIA's: sm_70+ only; not on AMD)
     // (IK2_PEER_DIRECT_SIGNAL=1: the ring in host memory both cards map, its words at 0 - two_send_mail)
     if (const char* m = getenv("IK2_PEER_DIRECT_SIGNAL"); m && std::atoi(m)) {
         T.ml = k::mail_layout(C, c.E, K, kTwoWin);
@@ -5725,6 +5732,20 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         }
     }
     const bool part = part_setup(M, tier, us);   // (IK2_PART: every expert in host memory fetched in parts by every GPU)
+    if (!part && g_n_peer > 0)
+        std::printf("note: the split's parts are off - host-memory experts are fetched whole by one GPU each (%s)\n",
+                    (getenv("IK2_PART") && std::atoi(getenv("IK2_PART")) == 0) ? "IK2_PART=0"
+                        : "no mutual peer access (or a build/alignment constraint)");
+#ifdef MAYA_USE_HIP
+    if (g_n_peer > 0) {
+        const char* tg = getenv("IK2_TWO_GRAPH");
+        std::printf("AMD split (experimental): %d peer GPU(s); link: %s; parts: %s; mail: off (NVIDIA-only); "
+                    "lane parity: off (RDNA); IK2_TWO_GRAPH: %s\n",
+                    g_n_peer, g_peer[0].link.say.c_str(), g_mpart.on ? "on" : "off",
+                    tg && *tg ? tg : "default (on only if IK2_PART and every link is a peer copy)");
+        std::fflush(stdout);
+    }
+#endif
     // the peers' token tables: their own blocks, kFetchHere for the experts they fetch
     for (int p = 0; p < g_n_peer; ++p) {
         TwoGpu& T = g_peer[p];
@@ -10469,10 +10490,13 @@ void check_hardware(int n_gpu, bool serve) {
     if (n_gpu > 2 && old_two)
         refuse("--gpus " + std::to_string(n_gpu) + " with IK2_EP=1 / IK2_TP=1: the older modes are two GPUs only "
                "(without them: the split over all " + std::to_string(n_gpu) + ")");
-#ifdef MAYA_USE_HIP   // (the split runs GPU 0 on the offload path, not checked on AMD yet)
-    if (n_gpu >= 2 && !force)
-        refuse("--gpus " + std::to_string(n_gpu) + ": " + (n_gpu == 2 ? "two" : "several") +
-               " AMD GPUs are not supported yet" + run_anyway);
+#ifdef MAYA_USE_HIP   // (AMD: two GPUs (the split) allowed - both cards checked above (RDNA 3/4, 12 GB or more); 3+ refused)
+    if (n_gpu > 2 && !force)
+        refuse(std::string("--gpus ") + std::to_string(n_gpu) +
+               ": several AMD GPUs are not supported yet (two are; the split)" + run_anyway);
+    if (n_gpu == 2)
+        std::fprintf(stderr,
+            "NOTE maya-ik2: two AMD GPUs - the split (experimental on AMD; one card stays the default)\n");
 #endif
 #ifdef MAYA_USE_SYCL   // (Intel: one GPU and the offload path - the compat layer has no second device)
     if (n_gpu >= 2) refuse("--gpus " + std::to_string(n_gpu) + ": more than one Intel GPU is not supported yet");
@@ -11617,7 +11641,10 @@ int main(int argc, char** argv) {
         const size_t reserve = getenv("IK2_RESERVE_MB") ? (size_t) std::atoll(getenv("IK2_RESERVE_MB")) << 20
                                                         : (size_t) 3 << 29;
 #else
-        const size_t reserve = (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
+        // (2026-12-04 two-R9700: GPU 0 sat at 34.18/34.2 GiB - a later cudaMalloc OOMed at 453; IK2_RESERVE_MB
+        //  opens the same knob as on the SYCL path, so the tier keeps room for the vision encoder and the pools.)
+        const size_t reserve = getenv("IK2_RESERVE_MB") ? (size_t) std::atoll(getenv("IK2_RESERVE_MB")) << 20
+                                                        : (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
 #endif
         // (an APU: the host copy of the cache path is the same RAM again, so where every expert fits they all stay
         //  whatever their size - --cache-gb given: its cap as everywhere)

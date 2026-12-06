@@ -157,7 +157,8 @@ expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512 or A
 
 **Two GPUs** (`--gpus 2`, outside the hardware section 8 lists: with `IK2_UNSUPPORTED=1`): `IK2_EP=1` deals each layer's experts to both by how often they are picked
 (`IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
-Without it the layers are split between the GPUs.
+Without it the experts are split between the GPUs (the split). On AMD, `--gpus 2` runs the split on RDNA 3/4 cards
+(gfx11/gfx12) - dev/experimental, unmeasured upstream; one card stays the default. `IK2_EP` / `IK2_TP` on AMD stay refused.
 
 **Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
 `GEN`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
@@ -539,6 +540,14 @@ tensor-core instructions its kernels use), a build with no kernels for the GPU's
 `--gpus 3` or more. `IK2_UNSUPPORTED=1` runs it anyway where it can run at all: the older two-GPU modes (`IK2_EP=1`
 or `IK2_TP=1`, section 6) - untested here.
 
+**Two AMD GPUs** (`--gpus 2`, dev/experimental): the same split on two RDNA 3/4 cards (gfx11/gfx12, each 12 GiB or more).
+The first card runs the offload path (dense weights, the KV cache, its tier of the experts), the second holds the next
+experts by the profile's picks a byte; a token's MoE is split between the cards, and the answers are the one-card answers
+by construction (GPU 0's rows and sum order). The link at start is measured: a test copy each way, and where AMD's peer
+copies cannot pass, the traffic goes through pinned host memory (`IK2_HOST_STAGE=1` forces it). Do not trust it without
+numbers: compare greedy answers against one card, and compare tokens/s in the log. `IK2_PEER_DIRECT_SIGNAL` and lane
+parity stay NVIDIA-only on this branch.
+
 **Two NVIDIA GPUs** (`--gpus 2`, Linux; the setup offers it where two cards can be used, the larger first): where the
 first card holds every expert it runs alone (the resident path - faster there than the split: 2x V100 32 GB, one card
 86.7 tok/s against ~74 with the experts split). Else the split: the first card runs the offload path (the dense
@@ -579,8 +588,8 @@ adds every expert's rows in index order, as one card does - the same bits as GPU
 cards (cards of one kind; a card of another kind leaves its share to GPU 0). `IK2_PFX=0`: GPU 0 alone, as before;
 `IK2_PFX_LOG=1`: what each card ran a pass. Each other card keeps ~0.3 GB for it (a few dozen fewer experts there). Inkling 2
 Mini's prompts are not layer-major passes and stay on GPU 0. Where the first card alone holds every expert it still runs
-alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
-Windows yet (the same refusals as two cards).
+alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on Windows yet.
+On AMD, `--gpus 2` runs the split on RDNA 3/4 cards (experimental, unmeasured upstream); `IK2_EP` / `IK2_TP` stay refused.
 
 **The split's misses on every card's link** (two cards or more, cards of one kind): the experts no card holds stay in
 pinned RAM, and each of them now has one card that fetches it when a token picks it - GPU 0 or another card, over that
