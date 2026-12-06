@@ -28,6 +28,10 @@ from typing import Any
 # engine settings tuned for the AMD GPU's own prompt reading: the NVIDIA lead reads the prompts in link mode
 AMD_ONLY_ENV = ("MAYA_HIPBLASLT_TUNING", "MAYA_GLM_PREFILL_SUB", "MAYA_GLM_PREFILL_MB")
 
+# "helper_prompt" of a config: where a prompt takes an expert the helper owns and no host tier holds (the engine's
+# MAYA_GLM_HELPER_PROMPT, include/maya/core/glm_helper_link.hpp) - a discrete helper's (a Radeon card beside the lead)
+HELPER_PROMPTS = ("ram", "ssd", "p2p", "helper")
+
 
 def nvidia_cards() -> list[int]:
     """The NVIDIA cards nvidia-smi lists, by its index (none: no nvidia-smi, or it fails)."""
@@ -83,6 +87,19 @@ def helper_gpu(cfg: dict) -> int:
     """The AMD GPU the first helper runs on, by HIP's index ("helper_gpu" in the config; else the first): the engine
     names a helper's device with one number (MAYA_GLM_HELPER_DEVICE, src/program/glm_helper_server.cpp)."""
     return int(cfg.get("helper_gpu", 0))
+
+
+def helper_prompt(cfg: dict[str, Any]) -> str | None:
+    """Where a prompt takes an expert the helper owns and no host tier holds ("helper_prompt" in the config): "ram" -
+    the lead keeps a host copy of every such expert in its RAM tier; "ssd" - the pack's bytes; "p2p" - out of the
+    helper's VRAM through the link; "helper" - computed there.  Not set: the engine's own default.  A bad value refuses
+    the start (a typo'd config should not quietly change where a prompt's experts come from)."""
+    value = cfg.get("helper_prompt")
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in HELPER_PROMPTS:
+        raise SystemExit(f"[maya] config helper_prompt={value!r}: expected one of {', '.join(HELPER_PROMPTS)}")
+    return value
 
 
 def helper_cards(cfg: dict, listed: list[int]) -> list[int]:
@@ -157,6 +174,9 @@ def link_config(cfg: dict, cards: list[int] | None = None) -> dict:
     names; else the CUDA build of the first NVIDIA card."""
     out = dict(cfg)
     env = {k: v for k, v in (cfg.get("env") or {}).items() if k not in AMD_ONLY_ENV}
+    prompt = helper_prompt(cfg)
+    if prompt is not None:
+        env["MAYA_GLM_HELPER_PROMPT"] = prompt
     if is_exl3(cfg):
         # an EXL3 quant: the helper computes its experts too (decode windows and prompt chunks) - the engine's opt-in
         env.setdefault("MAYA_GLM_HELPER_EXL3", "1")

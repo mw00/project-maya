@@ -140,6 +140,30 @@ class GlmLinkTest(unittest.TestCase):
         self.assertEqual(e["MAYA_GLM_RESERVE_MB"], "1024")
 
     @unittest.skipIf(not Path("/proc").exists(), "Linux only")
+    def test_helper_prompt_goes_to_the_engine(self):
+        """"helper_prompt" of a config is the engine's MAYA_GLM_HELPER_PROMPT: where a prompt takes an expert the
+        helper owns and no host tier holds.  Not set: nothing is passed (the engine's own default)."""
+        with mock.patch.object(GL, "nvidia_cards", return_value=[0]):
+            for prompt in GL.HELPER_PROMPTS:
+                out, _ = GL.at_start(config(self.exe, mixed_gpus=True, helper_prompt=prompt))
+                self.assertEqual(out["env"]["MAYA_GLM_HELPER_PROMPT"], prompt)
+            out, _ = GL.at_start(config(self.exe, mixed_gpus=True))
+            self.assertNotIn("MAYA_GLM_HELPER_PROMPT", out["env"])
+        exe = Path(self.tmp.name) / "build-sycl" / "maya"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        with mock.patch.object(GL, "amd_cards", return_value=[0]):
+            out, _ = GL.at_start(config(exe, backend="sycl", mixed_gpus=True, helper_prompt="helper"))
+        self.assertEqual(out["env"]["MAYA_GLM_HELPER_PROMPT"], "helper")
+
+    def test_a_bad_helper_prompt_refuses_the_start(self):
+        for bad in ("P2P", "disk", "", True, 2):
+            with self.assertRaises(SystemExit) as raised:
+                GL.link_config(config(self.exe, helper_prompt=bad), [0])
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertIn(f"helper_prompt={bad!r}", str(raised.exception))
+
+    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_exl3_pack_opts_in(self):
         pack = Path(self.tmp.name) / "pack"
         pack.mkdir()
