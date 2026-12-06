@@ -857,12 +857,15 @@ struct runner {
         if (!(st.flags & q4_step_tok_rows)) {
             throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
         }
-        q4a_fb e = fb0(q4fb_embed);
-        e.n      = (int32_t) d.E;
-        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
-        e.y      = B(B_RES);
-        f.fb->fb(f.L, e);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        if (f.first) {  // (a later part of a layer split gets B_RES from the part before)
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
+        }
+        const uint32_t il_end = f.il1 < 0 ? hp.n_layer : (uint32_t) f.il1;
+        for (uint32_t il = (uint32_t) f.il0; il < il_end; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
@@ -889,6 +892,9 @@ struct runner {
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
             moe((int) il, L);
             hc_combine();
+        }
+        if (!f.last) {
+            return;
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
@@ -1021,6 +1027,13 @@ float * q4_dev_mtp_h(q4_fwd & f, int which) {
         return nullptr;
     }
     return f.buf[(size_t) B_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
+}
+
+float * q4_dev_res(q4_fwd & f) {
+    if ((int) f.buf.size() != B_N) {
+        throw q4::error("GPU backend: the forward's scratch is not allocated");
+    }
+    return f.buf[(size_t) B_RES];
 }
 
 void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out) {

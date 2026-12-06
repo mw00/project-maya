@@ -562,12 +562,13 @@ T atomicExch(T * p, T v) {
 // the runtime subset (hip* names: q4_gpu.h maps Q4G(x) to hip##x in the emulation)
 //
 // Every call is synchronous: a launch or an async copy has finished when it returns (except while its stream is
-// being captured into a graph, below). Several devices can be emulated (Q4_EMU_DEVICES=N, default 1, at most 16):
-// they share the host's memory, hipSetDevice selects the calling thread's current device, and peer access is
-// always possible. Each device has Q4_EMU_MEM_MB MiB of memory (default 4096): hipMalloc fails with
-// hipErrorOutOfMemory past it, and hipMemGetInfo reports what is left. Graphs: hipStreamBeginCapture on a stream
-// records its launches, async copies, memsets and event records instead of running them; hipGraphLaunch runs the
-// recorded work in order (with the argument values captured, as a CUDA/HIP graph does).
+// being captured into a graph, below). Several devices can be emulated (Q4_EMU_DEVICES=N, default 1, at most 16): they
+// share the host's memory, hipSetDevice selects the calling thread's current device, and peer access is always
+// possible. Each device has Q4_EMU_MEM_MB MiB of memory (default 4096): hipMalloc fails with hipErrorOutOfMemory past
+// it, and hipMemGetInfo reports what is left. They report themselves integrated (memory shared with the host), or
+// discrete with Q4_EMU_DISCRETE set (the layer split's test). Graphs: hipStreamBeginCapture on a stream records its
+// launches, async copies, memsets and event records instead of running them; hipGraphLaunch runs the recorded work in
+// order (with the argument values captured, as a CUDA/HIP graph does).
 
 enum hipError_t : int {
     hipSuccess                       = 0,
@@ -788,7 +789,7 @@ inline hipError_t hipGetDeviceProperties(hipDeviceProp_t * p, int d) {
     p->multiProcessorCount = 1;
     p->sharedMemPerBlock   = 65536;
     p->totalGlobalMem      = q4emu::device_mem();
-    p->integrated          = 1;
+    p->integrated          = std::getenv("Q4_EMU_DISCRETE") != nullptr ? 0 : 1;  // (Q4_EMU_DISCRETE: discrete)
     p->maxThreadsPerBlock  = 1024;
     p->canMapHostMemory    = 1;
     p->pciBusID            = d;

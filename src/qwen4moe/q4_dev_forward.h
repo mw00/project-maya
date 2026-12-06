@@ -83,6 +83,11 @@ inline uint64_t q4_route_stage_bytes(int64_t n_embd) {
 }
 
 struct q4_fwd {
+    // the layer split (design 6.1): this device's trunk layers [il0, il1) (il1 < 0: to the end); the first takes the
+    // token rows, the last computes the head, last_h and the MTP block. The step's residual crosses to the next part
+    // between them (q4_dev_backend.cpp).
+    int32_t il0 = 0, il1 = -1;
+    bool    first = true, last = true;
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
     const q4::model *       m   = nullptr;
@@ -170,3 +175,6 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);
+
+// The residual of a step on this part's device ([T][hc_dim] floats): what a layer split copies to the next part
+float * q4_dev_res(q4_fwd & f);

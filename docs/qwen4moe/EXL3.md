@@ -161,10 +161,15 @@ two products and an add).
   0.0212 (5.484). The GPU against the CPU reference: F16 KV mean KL 0.0046 (median 0.0007, top token 97.4 % the
   same); Q8 KV 0.012.
 - Speed, a 53-token coding prompt and 32 tokens (Q8 KV): on one RTX 5060 Ti 16 GB (8367 routed experts in VRAM, 1873
-  in RAM) decode 23.8 tokens/s, the prompt in 0.65 s; on two (`--gpus 0,1`: the second card holds and computes the
-  experts the first has no room for) 34.5 tokens/s and 0.42 s. unsloth's UD-Q4_K_M on the same cards: 8.9 tokens/s
-  and 2.1 s on one (its larger files leave 3750 experts in RAM), 34.3 tokens/s and 0.93 s on two. The CPU reference
-  (AVX-512 lane): about 4.8 tokens/s, the prompt in 4.8 s, the GGUF path's speed.
-- MTP drafting (`--drafting mtp`, serve, 256 tokens on the two cards, the same tokens as without): code 40.4 tokens/s
-  against 32.3, prose 33.3 against 31.9. The head drafts while its drafts pay for their cost (`spec_adapt`,
-  PROTOCOL.md): mostly one or two a round here, as a rejected draft costs a replay of the round's kept inputs.
+  in RAM) decode 32 tokens/s, the prompt in 0.55 s; on two (`--gpus 0,1`) the layers split (design 6.1: layers 0-19
+  on the first card, 20-39 and the head on the second, 8.5 and 8.9 GB, every expert in VRAM) 61 tokens/s and 0.31 s,
+  the same logits as one card. unsloth's UD-Q4_K_M on one card: 8.9 tokens/s, 2.1 s (its larger files leave 3750
+  experts in RAM). The CPU reference (AVX-512 lane): about 4.8 tokens/s, the prompt in 4.8 s, the GGUF path's speed.
+- Serve, 256 tokens on the two cards: code 58.2 tokens/s, 70.2 with MTP drafting (`--drafting mtp`, the same
+  tokens); prose 58.2 and 60.6. exllamav3 (v1.7.0, its layer split; tensor parallel is slower on these cards without
+  peer access, 94.1): 104.9 and 123.8 on code (one draft), 101.2 and 105.2 on prose. The head drafts while its drafts
+  pay for their cost (`spec_adapt`, PROTOCOL.md): mostly one or two a round here, as a rejected draft costs a replay
+  of the round's kept inputs.
+- Several GPUs: the layer split when every weight fits the cards' VRAM together (`MAYA_Q4_NO_SPLIT=1`: off); else the
+  first card holds every layer and the others the routed experts it has no room for (helper GPUs,
+  `MAYA_Q4_NO_HELPER=1`: off).
