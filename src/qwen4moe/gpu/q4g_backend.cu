@@ -17,6 +17,7 @@
 #include "q4g_ctx.h"
 #include "q4k_attn_fast.h"
 #include "q4k_decode.h"
+#include "q4k_fast_mm.h"
 #include "q4k_gemm.h"
 #include "q4k_elem.h"
 #include "q4k_gdn.h"
@@ -457,8 +458,101 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_attn_merge_fast_entry(const q4a_attn_
     q4k_attn_merge_fast<256>(q4_item(), lds, fa);
 }
 
+template <int NT, int RPB, uint32_t TYPE, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4fb_gemv_dense_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemv_dense_fast<NT, RPB, TYPE, TC>(q4_item(), lds, a);
+}
+
+template <int NT, int RPB, uint32_t TYPE, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4fb_gemv_dense_multi_entry(const q4a_mm_multi m) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemv_dense_multi_fast<NT, RPB, TYPE, TC>(q4_item(), lds, m);
+}
+
+template <uint32_t TYPE>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4fb_gemm_bf16_tc_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemm_bf16_tc<128, TYPE>(q4_item(), lds, a);
+}
+
+template <int NT, int RPB>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4fb_norm_fast_entry(const q4a_norm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_norm_fast<NT, RPB>(q4_item(), lds, a);
+}
+
 unsigned q4fb_cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
+}
+
+template <int NT, int RPB, uint32_t TYPE>
+void q4fb_gemv_dense_rpb(q4g_stream_t s, const q4a_mm & a) {
+    void (*k)(const q4a_mm) = nullptr;
+    switch (q4_gemv_tc(a.T)) {
+        case 1: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 1>; break;
+        case 2: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 2>; break;
+        case 4: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 4>; break;
+        default: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 8>; break;
+    }
+    const size_t lb = (size_t) RPB * (size_t) (NT / 16) * sizeof(float);
+    Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, RPB)), dim3((unsigned) NT), lb, s, a);
+}
+
+template <uint32_t TYPE>
+void q4fb_gemv_dense_t(q4g_stream_t s, const q4a_mm & a) {
+    if (a.w.n_out <= 32) {
+        q4fb_gemv_dense_rpb<128, 1, TYPE>(s, a);
+    } else if (a.w.n_out <= 256) {
+        q4fb_gemv_dense_rpb<64, 2, TYPE>(s, a);
+    } else {
+        q4fb_gemv_dense_rpb<128, 4, TYPE>(s, a);
+    }
+}
+
+template <int NT, int RPB, uint32_t TYPE>
+void q4fb_gemv_dense_multi_rpb(q4g_stream_t s, q4a_mm_multi m) {
+    void (*k)(const q4a_mm_multi) = nullptr;
+    switch (q4_gemv_tc(m.mm[0].T)) {
+        case 1: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 1>; break;
+        case 2: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 2>; break;
+        case 4: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 4>; break;
+        default: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 8>; break;
+    }
+    m.block0[0] = 0;
+    for (int i = 0; i < m.n; ++i) {
+        m.block0[i + 1] = m.block0[i] + (m.mm[i].w.n_out + RPB - 1) / RPB;
+    }
+    const size_t lb = (size_t) RPB * (size_t) (NT / 16) * sizeof(float);
+    Q4_LAUNCH(k, dim3((unsigned) m.block0[m.n]), dim3((unsigned) NT), lb, s, m);
+}
+
+void q4fb_gemv_dense_multi(q4g_stream_t s, const q4a_mm * a, int n) {
+    q4a_mm_multi m;
+    m.n      = n;
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        q4a_check_mm(a[i], "gemv_dense_multi");
+        m.mm[i] = a[i];
+        rows += a[i].w.n_out;
+    }
+    if (rows == 0) {
+        return;
+    }
+    if (a[0].w.type == q4::T_BF16) {
+        if (rows <= 512) {
+            q4fb_gemv_dense_multi_rpb<64, 2, q4::T_BF16>(s, m);
+        } else {
+            q4fb_gemv_dense_multi_rpb<128, 4, q4::T_BF16>(s, m);
+        }
+    } else {
+        if (rows <= 512) {
+            q4fb_gemv_dense_multi_rpb<64, 2, q4::T_F32>(s, m);
+        } else {
+            q4fb_gemv_dense_multi_rpb<128, 4, q4::T_F32>(s, m);
+        }
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
 }
 
 void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
@@ -554,6 +648,19 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_attn_split_fast_entry<2>, 256, "q4fb_attn_split_fast<2>");
     q4g_check_kernel(&q4fb_attn_tc_entry, 128, "q4fb_attn_tc");
     q4g_check_kernel(&q4fb_attn_merge_fast_entry, 256, "q4fb_attn_merge_fast");
+#define Q4FB_CK_DENSE(TY, TC)                                                                          \
+    q4g_check_kernel(&q4fb_gemv_dense_entry<128, 1, q4::T_##TY, TC>, 128, "q4fb_gemv_dense<128,1>");   \
+    q4g_check_kernel(&q4fb_gemv_dense_entry<64, 2, q4::T_##TY, TC>, 64, "q4fb_gemv_dense<64,2>");      \
+    q4g_check_kernel(&q4fb_gemv_dense_entry<128, 4, q4::T_##TY, TC>, 128, "q4fb_gemv_dense<128,4>");   \
+    q4g_check_kernel(&q4fb_gemv_dense_multi_entry<64, 2, q4::T_##TY, TC>, 64, "q4fb_gemv_dmulti<64>"); \
+    q4g_check_kernel(&q4fb_gemv_dense_multi_entry<128, 4, q4::T_##TY, TC>, 128, "q4fb_gemv_dmulti<128>");
+    Q4FB_CK_DENSE(BF16, 1) Q4FB_CK_DENSE(BF16, 2) Q4FB_CK_DENSE(BF16, 4) Q4FB_CK_DENSE(BF16, 8)
+    Q4FB_CK_DENSE(F32, 1)  Q4FB_CK_DENSE(F32, 2)  Q4FB_CK_DENSE(F32, 4)  Q4FB_CK_DENSE(F32, 8)
+#undef Q4FB_CK_DENSE
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16>, 128, "q4fb_gemm_bf16_tc<BF16>");
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_F32>, 128, "q4fb_gemm_bf16_tc<F32>");
+    q4g_check_kernel(&q4fb_norm_fast_entry<256, 1>, 256, "q4fb_norm_fast<256,1>");
+    q4g_check_kernel(&q4fb_norm_fast_entry<256, 8>, 256, "q4fb_norm_fast<256,8>");
 }
 
 // ================================================================================================================
@@ -581,7 +688,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
-        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_, &att_p_}) {
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_, &att_p_, &gdn_wy_}) {
             for (size_t d = 0; d < v->size(); ++d) {
                 try {
                     release((int) d, (*v)[d], q4_mem::device);
@@ -710,6 +817,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             }
             return;
         }
+        if (fast_ && (a[0].w.type == q4::T_BF16 || a[0].w.type == q4::T_F32)) {
+            q4fb_gemv_dense_multi(st(l), a, n);
+            return;
+        }
         q4g_gemv_multi(st(l), a, n);
     }
 
@@ -734,11 +845,29 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             q4g_exl3_mm(s, a, ks, xh, pt);
             return;
         }
+        if (fast_ && a.tiles == nullptr && (a.w.type == q4::T_BF16 || a.w.type == q4::T_F32)) {
+            if (a.T > 8 && a.w.type == q4::T_BF16 && is_sm80(l.dev)) {
+                q4a_check_gemm(a, "gemm_bf16_tc");
+                auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, 64), q4fb_cdiv(a.T, 64)), dim3(128u), q4kf_bf16_gemm_lds, s, a);
+                Q4G_CHECK(Q4G(GetLastError)());
+                return;
+            }
+            if (a.T <= 8) {
+                q4a_check_mm(a, "gemv_dense_fast");
+                if (a.w.type == q4::T_BF16) {
+                    q4fb_gemv_dense_t<q4::T_BF16>(s, a);
+                } else {
+                    q4fb_gemv_dense_t<q4::T_F32>(s, a);
+                }
+                Q4G_CHECK(Q4G(GetLastError)());
+                return;
+            }
+        }
         if (a.T > 8 && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
-            // a prompt's columns through the GEMM (design 4.3): the canonical tiles are the GEMV's bits, column for
-            // column, each weight tile decoded once for 64 columns instead of once per 8; the matrix units with
-            // MAYA_Q4_GPU_FAST (repeatable off), as the GEMV's fast path
-            if (fast_ && q4g_gemm_mma_supported()) {
+            // a prompt's columns through the GEMM (design 4.3): keep FP32 weights (router) exact FP32;
+            // quantized types take the matrix-unit fast path when fast_ is on.
+            if (fast_ && a.w.type != q4::T_F32 && a.T >= 64 && q4g_gemm_mma_supported()) {
                 q4g_gemm_mma(s, a);
             } else {
                 q4g_gemm(s, a);
@@ -780,13 +909,36 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
-    void norm(const q4_launch & l, const q4a_norm & a) override { q4g_norm(st(l), a); }
+    void norm(const q4_launch & l, const q4a_norm & a) override {
+        if (fast_ && a.rows > 0) {
+            q4a_check_norm(a);
+            const q4g_stream_t s = st(l);
+            if (a.rows <= 64 && a.n >= 256) {
+                auto * k = &q4fb_norm_fast_entry<256, 1>;
+                Q4_LAUNCH(k, dim3((unsigned) a.rows), dim3(256u), 64u, s, a);
+            } else {
+                auto * k = &q4fb_norm_fast_entry<256, 8>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.rows, 8)), dim3(256u), 512u, s, a);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        q4g_norm(st(l), a);
+    }
     void rope(const q4_launch & l, const q4a_rope & a) override { q4g_rope(st(l), a); }
     void elem(const q4_launch & l, const q4a_elem & a) override { q4g_elem(st(l), a); }
     void gdn_conv(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_conv(st(l), a); }
     void gdn_prep(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_prep(st(l), a); }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_scan(st(l), a); }
-    void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
+    void gdn_wy(const q4_launch & l, const q4a_gdn & a) override {
+        q4a_gdn c = a;
+        if (c.wy == nullptr) {
+            const uint64_t need = q4a_gdn_wy_floats(c.Hv, c.S, c.seq.T_cap);
+            c.wy                = grow(gdn_wy_, gdn_wyn_, l.dev, need);
+            c.wy_floats         = need;
+        }
+        q4g_gdn_wy(st(l), c);
+    }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_out(st(l), a); }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override {
         if (q4::is_fitq_type(a.w.type) || q4::is_exl3_type(a.w.type)) {
@@ -883,8 +1035,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     std::vector<uint64_t> fq_xn_, fq_pn_;
     std::vector<float *>  x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
     std::vector<uint64_t> x3_xn_, x3_pn_;
-    std::vector<float *>  att_p_;
-    std::vector<uint64_t> att_pn_;
+    std::vector<float *>  att_p_, gdn_wy_;
+    std::vector<uint64_t> att_pn_, gdn_wyn_;
     std::vector<int>      cu_;
     std::vector<int>      sm80_;
     bool                  fast_ = false;

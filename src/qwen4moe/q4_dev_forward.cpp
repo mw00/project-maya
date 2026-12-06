@@ -574,7 +574,13 @@ struct runner {
                 ga.wy_floats     = 0;
                 f.ops->gdn_conv(f.L, ga);
                 f.ops->gdn_prep(f.L, ga);
-                f.ops->gdn_scan(f.L, ga);
+                if (f.fast && T >= 32 && ga.S <= 128) {
+                    q4a_gdn gw     = ga;
+                    gw.seq.T_cap   = (int32_t) T;
+                    f.ops->gdn_wy(f.L, gw);
+                } else {
+                    f.ops->gdn_scan(f.L, ga);
+                }
                 f.ops->gdn_out(f.L, ga);
             }
         }
@@ -715,7 +721,13 @@ struct runner {
         g.wy_floats = 0;
         f.ops->gdn_conv(f.L, g);
         f.ops->gdn_prep(f.L, g);
-        f.ops->gdn_scan(f.L, g);
+        if (f.fast && T >= 32 && g.S <= 128) {
+            q4a_gdn gw   = g;
+            gw.seq.T_cap = (int32_t) T;
+            f.ops->gdn_wy(f.L, gw);
+        } else {
+            f.ops->gdn_scan(f.L, g);
+        }
         f.ops->gdn_out(f.L, g);
         mm(L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
     }
