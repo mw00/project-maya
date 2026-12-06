@@ -410,7 +410,9 @@ reboot.
 What it costs the port: nothing while an engine runs, since the engine holds its card open. Afterwards any card that
 nothing else holds is at that risk, and the next start finds one card fewer; maya.py's setup takes the cards the
 runtime lists, so the dead one is passed over, not chosen. `sycl/tests/cold_starts.py` reads each card again after
-its last stop and fails on a card that fell asleep and did not come back. What the kernel keeps saying about a card
+its last stop and fails on a card that fell asleep and did not come back, and on a start whose engine loaded an
+expert profile and did not fill its tiers in its order - the engine says which order it filled them in, in a line at
+its warm-up. What the kernel keeps saying about a card
 that was gone before a run began it reports with its count and does not count, since nothing of the run can reach
 that card. Not determined: whether the failed wake lies in the switch's path, in the card or in the driver, and
 whether an engine's having run on the card matters (it failed in the one sleep of that card this day's runs saw).
@@ -652,15 +654,25 @@ the tables are plain `const` arrays that device code can index.
   source. `mmq_parity`: 480 products, both kernels the same bits, IQ3_S's rows 0.53 % from the double product
   (IQ2_S's figure: the q8 rounding). `mmq_parity --bench`, the same run: 1,762 GMAC/s for the GLM down product
   of 4096 by 2048 in IQ3_S (the SIMD product 164), beside 1,833 for IQ3_XXS and 1,497 for IQ2_S on the gate/up
-  shape. Measured through the server on Maya-M with an MI50 beside each B60: a 2K prompt in 8 s in `helper`, 24
-  in `p2p`, 42 in `ram` and 74 in `ssd` against 125 to 139 token by token; an 8K prompt in 27, 32, 46 and 75 s
+  shape. Measured through the server on Maya-M with an MI50 beside each B60: a 2K prompt in 9 s in `helper`, 24
+  in `p2p`, 40 in `ram` and 74 in `ssd` against 125 to 139 token by token; an 8K prompt in 28, 33, 44 and 75 s
   against 505 to 522. A short prompt pays for the staging of its experts' weights and not for its tokens: 35
-  tokens took 36 s in `ram`, 28 in `ssd` and 10 in `p2p` against 3 s token by token, and 2.3 s in `helper`, where
-  the helper computes its own experts' rows. On the fifteen known-answer patterns (`sycl/tests/known_patterns.py`,
-  `p2p` on both sides: the engine from before, reading token by token, against this one) the eleven patterns both
-  pass are answered word for word the same; one the other passes is lost, count-primes-10-to-30 ("11" against the
-  six primes - one of the three counting patterns this tree's engines fail in some starts on XS), and the other
-  fails a remainder, a word problem and a fruit count of its own.
+  tokens took 22 s in `ram`, 27 in `ssd` and 10 in `p2p` against 3 s token by token, and 3 s in `helper`, where
+  the helper computes its own experts' rows (36, 28 and 10 s, and 2.3 s, as first measured that afternoon - before
+  the warm order's fix, the next entry). On the fifteen known-answer patterns (`sycl/tests/known_patterns.py`,
+  `p2p` on both sides: the engine from before, reading token by token, against this one): 11 of 15 in three
+  comparisons, two before the fix and one after, the same eleven word for word the other's and
+  `count-primes-10-to-30` lost in each; the other passes 12 and fails three of its own.
+- The warm-up's order (2026-12-06): `fast_warm_order()` leads with the expert profile's pairs again. They were
+  dropped when the order moved into that function for the helper's planning, so a start with a profile - the setup's
+  shipped one included - filled its tiers in identifier order for a day, to no line's saying so: as many experts in
+  VRAM, not the most-routed ones. On two B60s without helpers that cost four to seven per cent of the decode in
+  Maya's bench (this tree's 15.7 and 15.4 tokens/s against the engine from the day before's 16.4 and 16.6, the two
+  interleaved in one session); the engines' own lines showed 71 against 81 per cent of the routed experts found in
+  VRAM on the first decode after a prompt. With the two lines back the same comparison reads 16.9 and 17.0 against
+  16.0 and 17.0, and the counters from token to token are that engine's, counter for counter. The engine now says at
+  its warm-up which order its tiers filled in (`glm fast: CUDA0 the tiers fill in the expert profile's order`), and
+  `tests/cold_starts.py` fails a start whose engine loaded a profile and filled them in any other order.
 - The prompt's attention (2026-12-03): `native/prompt_attn.cpp`, the twin's plain F32 kernel's sums for glm_batch's
   `mla_attn` on the card's matrix units, behind that kernel's door (`MAYA_SYCL_ATTN_XMX=1`, off by default): a
   work-group is 32 heads of a token (1024 work-items), the cells in steps of 32, the scores made transposed by sixteen

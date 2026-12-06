@@ -5404,13 +5404,16 @@ bool Glm5Model::save_expert_profile(const std::string& path, std::string& err) {
 // expert_prior.txt, written by tools/glm_expert_prior.py from routing traces; id order without either) - with a usage
 // file (MAYA_GLM_USAGE, opt-in) this user's experts first, blended with the pack's routing profile.  The tiers fill
 // by it (fast_warm: the pool, then a planned helper's, then the RAM tier), and a helper is planned by it before the
-// tier is sized (fast_helper_plan): built at each ask, the plan's and the warm's.
-const std::vector<std::vector<int>>& Glm5Model::fast_warm_order() {
+// tier is sized (fast_helper_plan): built at each ask, the plan's and the warm's.  With `say`, the line that names
+// what leads the order - said by the warm alone: nothing else told which experts a start had put in its tiers.
+const std::vector<std::vector<int>>& Glm5Model::fast_warm_order(bool say) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     const int NL = g.n_layers + 1;
     std::vector<std::vector<int>>& order = F->warm_order;
     order.assign((size_t) NL, {});
+    for (const auto& [il, e] : profile_)
+        if (il >= 0 && il < NL && e >= 0 && e < g.n_expert) order[(size_t) il].push_back(e);
     if (profile_.empty()) {
         std::ifstream pf(pack_dir_ + "/expert_prior.txt");
         std::string line;
@@ -5423,6 +5426,10 @@ const std::vector<std::vector<int>>& Glm5Model::fast_warm_order() {
                 if (e >= 0 && e < g.n_expert) order[(size_t) il].push_back(e);
         }
     }
+    size_t n_seeded = 0;
+    for (const auto& o : order) n_seeded += o.size();
+    const char* led = n_seeded == 0 ? "identifier order (no expert profile, and the pack has no expert_prior.txt)"
+                         : profile_.empty() ? "the pack's prior order (expert_prior.txt)" : "the expert profile's order";
     // With a usage file (MAYA_GLM_USAGE, opt-in) THIS user's experts first: the usage of earlier sessions
     // (save_usage) leads each layer's order, ahead of the expert profile's, its counts become the long memory
     // again, and the LFU counts start from them scaled to at most 32 (enough to keep
@@ -5515,6 +5522,9 @@ const std::vector<std::vector<int>>& Glm5Model::fast_warm_order() {
             if (!seen[(size_t) e]) clean.push_back(e);
         o.swap(clean);
     }
+    if (say)
+        std::fprintf(stderr, "glm fast: CUDA%d the tiers fill in %s%s\n", dev_,
+                     n_prof > 0 ? "this machine's usage order first, then " : "", led);
     return order;
 }
 
@@ -5535,7 +5545,7 @@ bool Glm5Model::fast_warm(std::string& err) {
     size_t n_moved = 0, n_batches = 0, n_reads = 0, n_runs = 0;   // glm-dsa B8.1: the file-order warm-up's counters
     const auto t0 = std::chrono::steady_clock::now();
     const int NL = g.n_layers + 1;
-    const auto& order = fast_warm_order();
+    const auto& order = fast_warm_order(true);
     struct Job {
         int il, e;
         uint8_t* dst;    // the RAM slot, or the VRAM slot (staged)

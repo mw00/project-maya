@@ -137,6 +137,18 @@ class JudgeTests(unittest.TestCase):
             "the kernel log gained 1 line(s) of the driver: xe 0000:03:00.0: [drm] *ERROR* GT reset",
             "xe 0000:03:00.0: [drm] *ERROR* GT reset"])
 
+    def test_a_profile_loaded_whose_order_did_not_fill_the_tiers_fails_with_it_named(self):
+        wrong = start()
+        wrong["engine_report"] = {"expert_profile_pairs": 13248, "tiers_fill_in": "identifier order"}
+        right = start()
+        right["engine_report"] = {"expert_profile_pairs": 13248, "tiers_fill_in": "the expert profile's order"}
+        silent = start()
+        silent["engine_report"] = {"expert_profile_pairs": 13248, "tiers_fill_in": None}
+        self.assertEqual(cold_starts.judge([right, start()], [], 1.0), (True, []))
+        self.assertEqual(cold_starts.judge([wrong, silent], [], 1.0), (False, [
+            "start 1: the engine loaded an expert profile and says the tiers fill in identifier order",
+            "start 2: the engine loaded an expert profile and said nothing on the order its tiers filled in"]))
+
     def test_no_start_at_all_does_not_pass(self):
         self.assertEqual(cold_starts.judge([], [], 1.0), (False, []))
 
@@ -264,6 +276,20 @@ class MainTests(unittest.TestCase):
             assert facts is not None
             self.assertEqual((facts["pass"], facts["driver_lines"], facts["not_listed"]), (False, dead[:3], {}))
 
+    def test_a_start_s_engine_account_is_in_its_report_line_with_the_order_its_tiers_filled_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            served = start()
+            served["engine_report"] = {"loaded_free_mib": 1558, "free_gib_after_the_prompt": 1.2,
+                                       "expert_profile_pairs": 13248, "tiers_fill_in": "the expert profile's order"}
+            code, facts = self.run_main(pathlib.Path(tmp), ["--starts", "1"], [served], [[], []])
+            self.assertEqual(code, 0)
+            assert facts is not None
+            self.assertEqual(facts["starts"][0]["engine_report"]["tiers_fill_in"], "the expert profile's order")
+            report = (pathlib.Path(tmp) / "out" / "restart.log").read_text()
+            self.assertIn("; the engine's own account: 1558 MiB free with everything loaded, 1.2 GiB after the prompt; "
+                          "the tiers fill in the expert profile's order", report)
+            self.assertTrue(report.endswith("PASS\n"), report)
+
     def test_a_server_that_did_not_come_up_exits_2_and_says_so(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = pathlib.Path(tmp) / "out"
@@ -287,14 +313,47 @@ class EngineAccountTests(unittest.TestCase):
                  "glm vram: prompt 27 tokens read in 4.3 s; VRAM free CUDA0 1.5 of 23.9 GB before, 1.2 after\n"
                  "glm vram: prompt 26 tokens read in 3.4 s; VRAM free CUDA0 1.2 of 23.9 GB before, 1.2 after\n")
         self.assertEqual(cold_starts.engine_report(lines),
-                         {"loaded_free_mib": 1558, "free_gib_after_the_prompt": 1.2})
+                         {"loaded_free_mib": 1558, "free_gib_after_the_prompt": 1.2, "expert_profile_pairs": None,
+                          "tiers_fill_in": None})
         self.assertEqual(cold_starts.engine_report("nothing of the kind\n"),
-                         {"loaded_free_mib": None, "free_gib_after_the_prompt": None})
+                         {"loaded_free_mib": None, "free_gib_after_the_prompt": None, "expert_profile_pairs": None,
+                          "tiers_fill_in": None})
         self.assertEqual(cold_starts.account(None), "")
         said = cold_starts.account(cold_starts.engine_report(lines))
         self.assertTrue(said.startswith("; ") and "1558 MiB" in said and "1.2 GiB" in said, said)
         self.assertNotIn("GiB", cold_starts.account(cold_starts.engine_report("CUDA0: 1558 MiB of VRAM free with "
                                                                      "everything loaded\n")))
+
+    def test_the_profile_an_engine_loaded_and_the_order_its_tiers_filled_in_are_read_from_its_lines(self):
+        profile = "glm fast: the expert profile /home/admin/code/project-maya/data/expert-profile-glm.bin ranks 13248 (layer, expert) pairs\n"
+        for filled in ("the expert profile's order", "the pack's prior order (expert_prior.txt)",
+                       "identifier order (no expert profile, and the pack has no expert_prior.txt)",
+                       "this machine's usage order first, then the expert profile's order"):
+            report = cold_starts.engine_report(profile + f"glm fast: CUDA1 the tiers fill in {filled}\n")
+            self.assertEqual((report["expert_profile_pairs"], report["tiers_fill_in"]), (13248, filled))
+            self.assertTrue(cold_starts.account(report).endswith(f"; the tiers fill in {filled}"))
+        both = cold_starts.engine_report("glm fast: CUDA0 the tiers fill in the expert profile's order\n"
+                                         "glm fast: CUDA1 the tiers fill in the expert profile's order\n")
+        self.assertEqual((both["expert_profile_pairs"], both["tiers_fill_in"]), (None, "the expert profile's order"))
+        self.assertEqual(cold_starts.account(both), "; the tiers fill in the expert profile's order")
+
+    def test_an_engine_that_loaded_a_profile_fills_its_tiers_in_its_order_or_the_start_does_not_pass(self):
+        profile = "glm fast: the expert profile /x/expert-profile-glm.bin ranks 13248 (layer, expert) pairs\n"
+
+        def fill(order: str) -> dict[str, Any]:
+            return cold_starts.engine_report(profile + f"glm fast: CUDA0 the tiers fill in {order}\n")
+
+        self.assertEqual(cold_starts.wrong_order(fill("the expert profile's order")), "")
+        self.assertEqual(cold_starts.wrong_order(fill("this machine's usage order first, then the expert profile's order")),
+                         "")
+        identifier = "identifier order (no expert profile, and the pack has no expert_prior.txt)"
+        self.assertEqual(cold_starts.wrong_order(fill(identifier)),
+                         f"the engine loaded an expert profile and says the tiers fill in {identifier}")
+        self.assertEqual(cold_starts.wrong_order(cold_starts.engine_report(profile)),
+                         "the engine loaded an expert profile and said nothing on the order its tiers filled in")
+        no_profile = cold_starts.engine_report("glm fast: CUDA0 the tiers fill in the pack's prior order (expert_prior.txt)\n")
+        self.assertEqual((no_profile["expert_profile_pairs"], cold_starts.wrong_order(no_profile)), (None, ""))
+        self.assertEqual(cold_starts.wrong_order(None), "")
 
 
 class IdleAndWakeTests(unittest.TestCase):

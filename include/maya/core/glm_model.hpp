@@ -725,7 +725,7 @@ public:
     std::string pack_dir_;
     std::string profile_path_;                             // --expert-profile (empty: the pack's own files)
     std::vector<std::pair<int32_t, int32_t>> profile_;     // its ranked (layer, expert) pairs, read by fast_setup
-    const std::vector<std::vector<int>>& fast_warm_order();   // each layer's experts, the most wanted first (built at each ask)
+    const std::vector<std::vector<int>>& fast_warm_order(bool say = false);   // each layer's experts, the most wanted first (built at each ask); say: its line on what leads it
     bool fast_warm(std::string& err);                      // load-time: stream every expert into the tiers
     bool fast_cpu_lane_setup(std::string& err);            // MAYA_GLM_CPU_LANE: the pool, its calibration, the split
     bool fast_helper_setup(std::string& err);              // MAYA_GLM_EXPERT_HELPER: complementary GPU cache

@@ -8,7 +8,8 @@ A start is cold when no engine is running before it. Each one: the server from t
 starts it), /health in service, one question answered over HTTP, then each card's free memory read with the probe's
 `--free` (the cards' figures alone: nothing is allocated); then the server is stopped and its engine has ended before
 the next start. What the engine itself says of its card's free memory (with everything loaded, and after the prompt)
-is kept from the lines it wrote to its log during that start. After the last stop the harness waits up to
+is kept from the lines it wrote to its log during that start, and so is the order the engine says its tiers filled
+in. After the last stop the harness waits up to
 --sleep-seconds for each card to fall asleep on its own and, when one has, reads it again, which wakes it: a card
 that does not come back fails the run, and one that stays awake (a desktop holds it) is said so. The kernel log
 (journalctl -k) is read once before the first start (its last lines are kept in <dir>/dmesg-before.log), and what the
@@ -18,7 +19,8 @@ card's flood fills holds about twenty on this machine) has as many copies of a r
 its start, and a difference of counts shows none of them (2026-11-29).
 
 It passes when every start answered, each engine ended at its server's stop, after each answer every card has at
-least --free-gib free, every card that fell asleep came back, and no line of the delta has the graphics driver (xe)
+least --free-gib free, every card that fell asleep came back, the engine filled its tiers in its expert profile's order
+where it loaded one, and no line of the delta has the graphics driver (xe)
 telling of a fault, an error, a reset, a hang or a card it could not wake, of a card the runtime listed in the run.
 What the kernel says of a card the runtime did not list in the run (dead or gone before it began) is written with its
 count and not counted: on 2026-11-29 the kernel reported a card whose wake-up had failed ten lines a second, whatever
@@ -52,6 +54,8 @@ TROUBLE = re.compile(r"Fault|ERROR|reset|hung|hang|wedged|timed?\s?out|CAT error
 FREE_LINE = re.compile(r"free=(-?[\d.]+)GiB .*pci=(\S+)")
 LOADED = re.compile(r"(\d+) MiB of VRAM free with everything loaded")
 PROMPT_READ = re.compile(r"VRAM free CUDA\d [\d.]+ of [\d.]+ GB before, ([\d.]+) after")
+PROFILE_LOADED = re.compile(r"glm fast: the expert profile \S+ ranks (\d+) \(layer, expert\) pairs")
+TIERS_FILL = re.compile(r"glm fast: CUDA\d the tiers fill in (.+)")
 ENGINE_EXIT, FAILED_EXIT = 2, 1
 
 
@@ -105,19 +109,43 @@ def free_memory(probe: pathlib.Path) -> dict[str, float]:
 
 def engine_report(text: str) -> dict[str, Any]:
     """What the engine says of its card's free memory in the lines it wrote during one start: what it had free with
-    everything loaded (MiB), and what after the last prompt it read (GiB); None for a figure the lines do not hold."""
+    everything loaded (MiB), and what after the last prompt it read (GiB); and of its expert profile: how many pairs
+    it loaded, and the order it says its tiers filled in. None for a figure the lines do not hold."""
     loaded, after = LOADED.findall(text), PROMPT_READ.findall(text)
+    profile, filled = PROFILE_LOADED.findall(text), TIERS_FILL.findall(text)
     return {"loaded_free_mib": int(loaded[-1]) if loaded else None,
-            "free_gib_after_the_prompt": float(after[-1]) if after else None}
+            "free_gib_after_the_prompt": float(after[-1]) if after else None,
+            "expert_profile_pairs": int(profile[-1]) if profile else None,
+            "tiers_fill_in": filled[-1] if filled else None}
 
 
 def account(report: dict[str, Any] | None) -> str:
-    """The engine's account for the report's line of a start: '' when it gave none."""
-    if not report or report["loaded_free_mib"] is None:
+    """The engine's account for the report's line of a start: its card's free memory and the order its tiers filled
+    in, each when it gave it; '' when it gave neither."""
+    if not report:
         return ""
-    after = report["free_gib_after_the_prompt"]
-    said = f"; the engine's own account: {report['loaded_free_mib']} MiB free with everything loaded"
-    return said + (f", {after:.1f} GiB after the prompt" if after is not None else "")
+    said = ""
+    if report["loaded_free_mib"] is not None:
+        said = f"; the engine's own account: {report['loaded_free_mib']} MiB free with everything loaded"
+        after = report["free_gib_after_the_prompt"]
+        said += f", {after:.1f} GiB after the prompt" if after is not None else ""
+    said += f"; the tiers fill in {report['tiers_fill_in']}" if report.get("tiers_fill_in") else ""
+    return said
+
+
+def wrong_order(report: dict[str, Any] | None) -> str:
+    """'' when a start's engine account is right on the order its tiers filled in; else why not. An engine that loaded
+    an expert profile fills its tiers in that profile's order - the most-routed experts in VRAM. 2026-12-06: the
+    profile's pairs were dropped from the order in a move, and for a day every start with a profile warmed its tiers
+    in identifier order, to no line's saying so."""
+    if not report or not report.get("expert_profile_pairs"):
+        return ""
+    filled = report.get("tiers_fill_in")
+    if filled is None:
+        return "the engine loaded an expert profile and said nothing on the order its tiers filled in"
+    if not filled.endswith("the expert profile's order"):
+        return f"the engine loaded an expert profile and says the tiers fill in {filled}"
+    return ""
 
 
 def idle_and_wake(pci: str, probe: pathlib.Path, seconds: int,
@@ -187,6 +215,8 @@ def judge(starts: list[dict[str, Any]], bad: list[str], free_gib: float,
     why = [f"start {i + 1} answered nothing (HTTP {s['status']})" for i, s in enumerate(starts) if not s["text"].strip()]
     why += [f"start {i + 1}: its engine had not ended 180 s after the server's stop" for i, s in enumerate(starts)
             if not s["engine_ended"]]
+    why += [f"start {i + 1}: {wrong_order(s.get('engine_report'))}"
+            for i, s in enumerate(starts) if wrong_order(s.get("engine_report"))]
     why += [f"start {i + 1}: {pci} has {gib:.2f} GiB free, under {free_gib:g}" for i, s in enumerate(starts)
             for pci, gib in s["free_gib"].items() if gib < free_gib]
     why += [f"the card at {card['pci']} fell asleep after the last stop and did not come back when read"
