@@ -2929,6 +2929,156 @@ __global__ void iota_rows_at_kernel(int* out, IotaRows r, int stride) {
     for (int i = threadIdx.x; i < r.n[t]; i += blockDim.x) out[(size_t) t * stride + i] = r.base[t] + i;
 }
 
+// one row and group's slice of x A: a thread an input value, the block's columns summed in a fixed tree
+__global__ void __launch_bounds__(kThreads) lora_down_kernel(const float* __restrict__ x, long long ldx, long long x_gs,
+                                                             const float* __restrict__ A, int in,
+                                                             float* __restrict__ part) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float red[kLoraRank][kThreads];
+    const int split = blockIdx.x, t = blockIdx.y, g = blockIdx.z, tid = threadIdx.x, i = split * kThreads + tid;
+    float v[kLoraRank];
+    if (i < in) {
+        const float xi = x[(long long) t * ldx + g * x_gs + i];
+        const float4* a4 = reinterpret_cast<const float4*>(A + ((size_t) g * in + i) * kLoraRank);
+#pragma unroll
+        for (int q = 0; q < kLoraRank / 4; ++q) {
+            const float4 w = a4[q];
+            v[4 * q] = xi * w.x, v[4 * q + 1] = xi * w.y, v[4 * q + 2] = xi * w.z, v[4 * q + 3] = xi * w.w;
+        }
+    } else
+#pragma unroll
+        for (int r = 0; r < kLoraRank; ++r) v[r] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kLoraRank; ++r) red[r][tid] = v[r];
+    __syncthreads();
+    for (int w = kThreads / 2; w > 0; w >>= 1) {
+        if (tid < w)
+#pragma unroll
+            for (int r = 0; r < kLoraRank; ++r) red[r][tid] += red[r][tid + w];
+        __syncthreads();
+    }
+    if (tid < kLoraRank) part[(((size_t) t * gridDim.z + g) * gridDim.x + split) * kLoraRank + tid] = red[tid][0];
+}
+
+// y += scale ((the row's parts summed in order) B): a thread an output value
+__global__ void __launch_bounds__(kThreads) lora_up_kernel(const float* __restrict__ part, int splits,
+                                                           const float* __restrict__ B, int out, float scale,
+                                                           float* __restrict__ y, long long ldy, long long y_gs) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float u[kLoraRank];
+    const int t = blockIdx.y, g = blockIdx.z, o = blockIdx.x * kThreads + threadIdx.x;
+    if (threadIdx.x < kLoraRank) {
+        const float* p = part + ((size_t) t * gridDim.z + g) * splits * kLoraRank + threadIdx.x;
+        float a = 0.0f;
+        for (int s = 0; s < splits; ++s) a += p[(size_t) s * kLoraRank];
+        u[threadIdx.x] = a;
+    }
+    __syncthreads();
+    if (o >= out) return;
+    const float* b = B + (size_t) g * kLoraRank * out + o;
+    float z = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kLoraRank; ++r) z += u[r] * b[(size_t) r * out];
+    y[(long long) t * ldy + g * y_gs + o] += scale * z;
+}
+
+constexpr float kLoopEps = 1e-6f;   // the entry's and LoopCD's rms epsilon
+constexpr int kEntryChunk = 256;    // cat(ns, na) values a block of the entry's down product takes
+
+// a row's rms(st), rms(a), rms(ns) into stat[row][0 .. 2]
+__global__ void __launch_bounds__(kThreads) entry_stats_kernel(const float* __restrict__ a, const float* __restrict__ st,
+                                                               int dim, float* __restrict__ stat) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t row = blockIdx.x;
+    const float* ar = a + row * dim;
+    const float* sr = st + row * dim;
+    float ss = 0.0f, sa = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += sr[i] * sr[i], sa += ar[i] * ar[i];
+    ss = block_sum(ss);
+    sa = block_sum(sa);
+    const float rs = sqrtf(ss / (float) dim + kLoopEps), ra = sqrtf(sa / (float) dim + kLoopEps);
+    float sn = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float n = sr[i] / rs;
+        sn += n * n;
+    }
+    sn = block_sum(sn);
+    if (threadIdx.x == 0) {
+        stat[row * 3] = rs;
+        stat[row * 3 + 1] = ra;
+        stat[row * 3 + 2] = sqrtf(sn / (float) dim + kLoopEps);
+    }
+}
+
+// one row's chunk of cat(ns, na) ea: a thread a column of ea, the chunk's values in order
+__global__ void entry_down_kernel(const float* __restrict__ a, const float* __restrict__ st, int dim,
+                                  const float* __restrict__ stat, const float* __restrict__ ea, int R,
+                                  float* __restrict__ part) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float v[kEntryChunk];
+    const int split = blockIdx.x, row = blockIdx.y, i0 = split * kEntryChunk, n = min(kEntryChunk, 2 * dim - i0);
+    const float rs = stat[(size_t) row * 3], ra = stat[(size_t) row * 3 + 1];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int k = i0 + i;
+        v[i] = k < dim ? st[(size_t) row * dim + k] / rs : a[(size_t) row * dim + (k - dim)] / ra;
+    }
+    __syncthreads();
+    for (int r = threadIdx.x; r < R; r += blockDim.x) {
+        float acc = 0.0f;
+        for (int i = 0; i < n; ++i) acc += v[i] * ea[(size_t) (i0 + i) * R + r];
+        part[((size_t) row * gridDim.x + split) * R + r] = acc;
+    }
+}
+
+// out = (a + tanh(gs) (ns (rms(a) / rms(ns)) - a)) + gm (u eb), u the row's parts summed in order
+__global__ void __launch_bounds__(kThreads) entry_out_kernel(const float* __restrict__ a, const float* st, int hc,
+                                                             int dim, const float* __restrict__ gs,
+                                                             const float* __restrict__ gm, const float* __restrict__ eb,
+                                                             int R, const float* __restrict__ stat,
+                                                             const float* __restrict__ part, int splits, float* out) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float u[kEntryRankMax];
+    const int row = blockIdx.y, d = blockIdx.x * kThreads + threadIdx.x;
+    for (int r = threadIdx.x; r < R; r += blockDim.x) {
+        const float* p = part + (size_t) row * splits * R + r;
+        float acc = 0.0f;
+        for (int s = 0; s < splits; ++s) acc += p[(size_t) s * R];
+        u[r] = acc;
+    }
+    __syncthreads();
+    if (d >= dim) return;
+    float delta = 0.0f;
+    for (int r = 0; r < R; ++r) delta += u[r] * eb[(size_t) r * dim + d];
+    const float rs = stat[(size_t) row * 3], k = stat[(size_t) row * 3 + 1] / stat[(size_t) row * 3 + 2];
+    const size_t i = (size_t) row * dim + d, j = (size_t) (row % hc) * dim + d;
+    const float av = a[i], sh = (st[i] / rs) * k;
+    out[i] = (av + tanhf(gs[j]) * (sh - av)) + gm[j] * delta;
+}
+
+// LoopCD, a block a row: h = m + omega (m - r), out = h (rms(m) / rms(h))
+__global__ void __launch_bounds__(kThreads) loop_cd_kernel(const float* m, const float* __restrict__ r, float omega,
+                                                           int dim, float* out) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t row = blockIdx.x;
+    const float* mr = m + row * dim;
+    const float* rr = r + row * dim;
+    float sm = 0.0f, sh = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float h = mr[i] + omega * (mr[i] - rr[i]);
+        sm += mr[i] * mr[i], sh += h * h;
+    }
+    sm = block_sum(sm);
+    sh = block_sum(sh);
+    const float k = sqrtf(sm / (float) dim + kLoopEps) / sqrtf(sh / (float) dim + kLoopEps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) out[row * dim + i] = (mr[i] + omega * (mr[i] - rr[i])) * k;
+}
+
 // a warp a vocabulary row: E[*tok] (shared memory) . H[v]
 __global__ void __launch_bounds__(kThreads) markov_kernel(float* __restrict__ logits, const uint16_t* __restrict__ E,
                                                           const uint16_t* __restrict__ H, const int* __restrict__ tok,
@@ -5375,6 +5525,31 @@ void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_s
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) { pdl_launch(iota_rows_kernel, T, 64, 0, s, out, n, stride); }
 void iota_rows_at(int* out, int T, const IotaRows& r, int stride, cudaStream_t s) {
     if (T > 0) pdl_launch(iota_rows_at_kernel, T, 64, 0, s, out, r, stride);
+}
+size_t lora_part_floats(int T, int in, int groups) { return (size_t) T * groups * cdiv(in, kThreads) * kLoraRank; }
+void lora_add(const LoraSite& w, float scale, const float* x, long long ldx, long long x_gs, float* y, long long ldy,
+              long long y_gs, int T, float* part, cudaStream_t s) {
+    if (T < 1 || w.a == nullptr) return;
+    const int splits = cdiv(w.in, kThreads);
+    pdl_launch(lora_down_kernel, dim3(splits, T, w.groups), kThreads, 0, s, x, ldx, x_gs, w.a, w.in, part);
+    pdl_launch(lora_up_kernel, dim3(cdiv(w.out, kThreads), T, w.groups), kThreads, 0, s, (const float*) part, splits,
+               w.b, w.out, scale, y, ldy, y_gs);
+}
+size_t entry_part_floats(int rows, int dim, int R) { return (size_t) rows * (3 + (size_t) cdiv(2 * dim, kEntryChunk) * R); }
+void loop_entry(const float* a, const float* st, int rows, int hc, int dim, const float* gs, const float* gm,
+                const float* ea, const float* eb, int R, float* out, float* part, cudaStream_t s) {
+    if (rows < 1 || R < 1 || R > kEntryRankMax) return;
+    const int splits = cdiv(2 * dim, kEntryChunk);
+    float* stat = part;
+    float* down = part + (size_t) rows * 3;
+    pdl_launch(entry_stats_kernel, rows, kThreads, 0, s, a, st, dim, stat);
+    pdl_launch(entry_down_kernel, dim3(splits, rows), std::min(R, 1024), 0, s, a, st, dim, (const float*) stat, ea, R,
+               down);
+    pdl_launch(entry_out_kernel, dim3(cdiv(dim, kThreads), rows), kThreads, 0, s, a, st, hc, dim, gs, gm, eb, R,
+               (const float*) stat, (const float*) down, splits, out);
+}
+void loop_cd(const float* m, const float* r, float omega, int rows, int dim, float* out, cudaStream_t s) {
+    if (rows > 0) pdl_launch(loop_cd_kernel, rows, kThreads, 0, s, m, r, omega, dim, out);
 }
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s) {
     pdl_launch(markov_kernel, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, E, H, tok, V, R);

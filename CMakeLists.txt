@@ -1265,6 +1265,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_route_count_test PRIVATE ${_maya_gpu_runtime_target})
     add_test(NAME ds4_route_count COMMAND ds4_route_count_test)
     set_tests_properties(ds4_route_count PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # the looped adapter's kernels against a double-precision reference at the model's shapes (needs a GPU, no model)
+    add_executable(ds4_loop_test tests/ds4_loop_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
+    target_include_directories(ds4_loop_test PRIVATE ${_maya_gpu_include_directories} include)
+    target_link_libraries(ds4_loop_test PRIVATE ${_maya_gpu_runtime_target})
+    add_test(NAME ds4_loop COMMAND ds4_loop_test)
+    set_tests_properties(ds4_loop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
     # blocks (needs a GPU, no model; built by name)
