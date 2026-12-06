@@ -1222,6 +1222,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         const double t0 = now() * 1e3;
+        const long long split0 = (long long) m.stats().split;
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         size_t from = 0;
         while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
@@ -1504,6 +1505,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
+        if ((long long) m.stats().split > split0)
+            std::fprintf(stderr, "maya hy4 serve: HY4_SPLIT: %lld layer chunks split between the GPU and the CPU lane\n",
+                         (long long) m.stats().split - split0);
     }
     slots.finish(state, held, dirty);   // (QUIT: the kept conversations to the folder before the engine ends)
     return 0;
@@ -2305,6 +2309,8 @@ int main(int argc, char** argv) {
     if (m.stats().streamed > 0)
         std::fprintf(stderr, "; %lld experts streamed, %.0f ms of copies into the bounce", (long long) m.stats().streamed,
                      m.stats().stream_ms);
+    if (m.stats().split > 0)
+        std::fprintf(stderr, "; %lld layer chunks split (HY4_SPLIT)", (long long) m.stats().split);
     std::fprintf(stderr, "\n");
     std::vector<int> out;
     int64_t pos = (int64_t) ids.size();

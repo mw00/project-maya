@@ -6261,6 +6261,8 @@ struct Model::Impl {
         r.mb_str.assign(G.size(), 0.0);
         r.prev_str.assign(G.size(), 0.0);
         r.prev_be.assign(G.size(), 0.0);
+        split_run.resize(G.size());
+        split_cp.resize(G.size());
         if (ps.on) {   // (HY4_PSTREAM: a chunk of min_T tokens or more is streamed, a shorter one computed on the CPU lane)
             r.mode = 3;
             std::snprintf(ps_route, sizeof ps_route, "INFO prompt route: chunks under %d tokens on the CPU lane, longer ones streamed (HY4_PSTREAM)", ps.min_T);
@@ -6275,6 +6277,13 @@ struct Model::Impl {
             info.push_back(std::string("INFO prompt route: pinned - a chunk's experts outside VRAM ") +
                            (s ? "streamed to the GPU" : "on the CPU lane") + " (" + (pin ? "HY4_ROUTE" : "HY4_STREAM") + ")");
             return;
+        }
+        if (split_on() && !prof) {
+            char sb[200];
+            std::snprintf(sb, sizeof sb, "INFO prompt route: split (HY4_SPLIT) - by the rates, a chunk's busiest experts "
+                          "outside VRAM streamed while the CPU lane computes the rest (%d copy threads)",
+                          split_copy_threads());
+            info.push_back(sb);
         }
         // (the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)
         const char* rf = std::getenv("HY4_ROUTE_FILE");
@@ -7543,7 +7552,10 @@ struct Model::Impl {
     // one copy, its sets run there and added to latout
     // (share: tensor parallel with the CPU lane, this member's share of the experts no member holds, from its own copy
     //  of the routing, through its own pinned bounce on a few threads of its own: the members stream side by side)
-    bool experts_streamed(Layer& l, Gpu& gp, int T, std::string& err, bool share = false) {
+    // (only: a split chunk's streamed experts (HY4_SPLIT) - the routes counted by the lane's side, the copies on the
+    //  GPU's own threads)
+    bool experts_streamed(Layer& l, Gpu& gp, int T, std::string& err, bool share = false,
+                          const std::vector<int>* only = nullptr) {
         const int nu = g.n_used, ne = g.n_expert;
         cudaStream_t s = gp.s;
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
@@ -7554,15 +7566,19 @@ struct Model::Impl {
         if (own_ids) {
             CK(cudaMemcpyAsync(ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
-        } else {
+        } else if (!only) {
             count_routes(l.il, T);
         }
-        std::vector<char> used((size_t) ne, 0);
-        for (int i = 0; i < T * nu; ++i)
-            if (share ? l.stream_e[(size_t) ids[i]] != 0 : l.on_lane(ids[i])) used[(size_t) ids[i]] = 1;
         std::vector<int> u;
-        for (int e = 0; e < ne; ++e)
-            if (used[(size_t) e]) u.push_back(e);
+        if (only) {
+            u = *only;
+        } else {
+            std::vector<char> used((size_t) ne, 0);
+            for (int i = 0; i < T * nu; ++i)
+                if (share ? l.stream_e[(size_t) ids[i]] != 0 : l.on_lane(ids[i])) used[(size_t) ids[i]] = 1;
+            for (int e = 0; e < ne; ++e)
+                if (used[(size_t) e]) u.push_back(e);
+        }
         if (l.tpm >= 0 && !u.empty()) {
             // (the slots still hold this layer's experts, the chunk's other half's: no copy where they cover this half's)
             const int m = l.tpm & 15;
@@ -7574,7 +7590,7 @@ struct Model::Impl {
         }
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
-        if (!share && stream_pipe() && u.size() > (size_t) kStage / 2) return streamed_pipe(l, gp, T, u, err);
+        if (!share && stream_pipe() && u.size() > (size_t) kStage / 2) return streamed_pipe(l, gp, T, u, err, only != nullptr);
         for (size_t p0 = 0; p0 < u.size(); p0 += (size_t) kStage) {
             const int np = (int) std::min(u.size() - p0, (size_t) kStage);
             const double tc = now_s();
@@ -7595,6 +7611,8 @@ struct Model::Impl {
                         for (int it; (it = next.fetch_add(1)) < np * 3;) copy(it);
                     });
                 for (auto& t : th) t.join();
+            } else if (only) {
+                split_copy(gp, np * 3, copy);
             } else {
                 std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
                 if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
@@ -7622,7 +7640,64 @@ struct Model::Impl {
         static const bool on = [] { const char* v = std::getenv("HY4_STREAM_PIPE"); return v && std::atoi(v) != 0; }();
         return on;
     }
-    bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err) {
+
+    // HY4_SPLIT=1 (off by default): with the route's rates fixed (route.mode 1), a prompt chunk's experts outside VRAM
+    // take both routes at once - the busiest streamed to the GPU from a thread of the GPU's own (split_run), their
+    // copies into the bounce on threads of its own (split_cp, HY4_SPLIT_COPY: 2), while the CPU lane computes the
+    // others.  split_pick decides by the same two rates, so a prompt takes the same split and gives the same tokens
+    // from start to start; the sums run in another order than either route's alone.
+    static bool split_on() {
+        static const bool on = [] { const char* v = std::getenv("HY4_SPLIT"); return v && std::atoi(v) != 0; }();
+        return on;
+    }
+    static int split_copy_threads() {
+        static const int n = [] {
+            const char* v = std::getenv("HY4_SPLIT_COPY");
+            return v ? std::max(1, std::min(16, std::atoi(v))) : 2;
+        }();
+        return n;
+    }
+    std::vector<std::unique_ptr<Crew>> split_run, split_cp;   // [GPU index] (made at a GPU's first split)
+    int gpu_index(const Gpu& gp) const {
+        const auto i = &gp - G.data();
+        return i >= 0 && (size_t) i < G.size() ? (int) i : -1;
+    }
+    // the lane's experts of the chunk sorted by their entries (most first, then by id) -> order; the streamed ones the
+    // first k, k the one whose longer side (its experts streamed, the rest on the lane) is the shortest.  0: all on the
+    // lane, order.size(): all streamed
+    size_t split_pick(const Layer& l, const int* ids, int n, double str_us, std::vector<int>& order) {
+        std::vector<int> cnt((size_t) g.n_expert, 0);
+        int64_t n_ent = 0;
+        for (int i = 0; i < n; ++i)
+            if (l.on_lane(ids[i])) ++cnt[(size_t) ids[i]], ++n_ent;
+        order.clear();
+        for (int e = 0; e < g.n_expert; ++e)
+            if (cnt[(size_t) e] > 0) order.push_back(e);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return cnt[(size_t) a] != cnt[(size_t) b] ? cnt[(size_t) a] > cnt[(size_t) b] : a < b;
+        });
+        const double mb = (double) l.blob * 1e-6;
+        size_t best = 0;
+        double best_t = (double) n_ent * route.lane_us;
+        int64_t done = 0;
+        for (size_t k = 1; k <= order.size(); ++k) {
+            done += cnt[(size_t) order[k - 1]];
+            const double t = std::max((double) k * mb * str_us, (double) (n_ent - done) * route.lane_us);
+            if (t < best_t) best_t = t, best = k;
+        }
+        return best;
+    }
+    // the bounce's copies of a split chunk's pass, n items, on the GPU's copy threads (the lane is computing)
+    void split_copy(Gpu& gp, int n, const std::function<void(int)>& f) {
+        Crew& c = *split_cp[(size_t) gpu_index(gp)];
+        std::atomic<int> next{0};
+        c.start([&](int) {
+            for (int it; (it = next.fetch_add(1)) < n;) f(it);
+        });
+        c.wait();
+    }
+
+    bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err, bool own_cp = false) {
         const int ne = g.n_expert, half = kStage / 2;
         cudaStream_t s = gp.s;
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
@@ -7640,33 +7715,36 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         const int npass = (int) ((u.size() + half - 1) / half);
-        auto fill = [&](int p) {   // (pass p's experts into its half of the bounce, on the lane's threads)
+        auto fill = [&](int p) -> bool {   // (pass p's experts into its half of the bounce, on the lane's threads)
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
             const double tc = now_s();
-            lane->parallel_for(np * 3, [&](int it) {
+            const std::function<void(int)> cp = [&](int it) {
                 const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                 uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
                 const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
                 std::memcpy(dst, src, role == 2 ? db : gb);
-            });
+            };
+            if (own_cp) split_copy(gp, np * 3, cp);
+            else lane->parallel_for(np * 3, cp);
             sst().stream_ms += (now_s() - tc) * 1e3;
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
             CK(cudaMemcpyAsync(gp.stage + (size_t) b * half * l.blob, bounce, (size_t) np * l.blob,
                                cudaMemcpyHostToDevice, gp.cs));
             CK(cudaEventRecord(gp.ev_in[b], gp.cs));
+            return true;
         };
         CK(cudaEventSynchronize(gp.ev_in[0]));
-        fill(0);
+        if (!fill(0)) return false;
         for (int p = 0; p < npass; ++p) {
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             if (p + 1 < npass) {
                 CK(cudaEventSynchronize(gp.ev_in[b ^ 1]));   // (that half's bounce: its last copy done)
-                fill(p + 1);
+                if (!fill(p + 1)) return false;
             }
             int* ph = b ? S.h_pmap2 : S.h_pmap;
             int* pd = b ? gp.pmap2 : gp.pmap;
@@ -7856,6 +7934,12 @@ struct Model::Impl {
             const int* slot = lane_on || l.tpm >= 0 ? l.slot_d : nullptr;
             bool streamed = false, lat_pre = false;   // (lat_pre: the experts' sum wrote latout's int8 rows)
             const bool share = l.tpm >= 0 && !l.stream_e.empty() && T >= kTpStream;
+            // (HY4_SPLIT: this chunk's streamed experts, on the GPU's own thread while the lane computes the rest)
+            bool split_go = false, split_ok = true;
+            std::vector<int> split_u;
+            std::vector<char> split_in;
+            std::string split_err;
+            const int split_gi = gpu_index(gp);
             if (T > W) {
                 // (HY4_LAT16: the latent rows in F16 once for every set of the layer - VRAM's and the streamed passes')
                 gp.lat16_cur = nullptr;
@@ -7891,6 +7975,21 @@ struct Model::Impl {
                     } else if (route.mode == 1) {
                         const size_t gi = l.gpu >= 0 && (size_t) l.gpu < route.str_us.size() ? (size_t) l.gpu : 0;
                         stream = route.str_us[gi] > 0 && mb * route.str_us[gi] < (double) n_ent * route.lane_us;
+                        if (split_on() && !prof && route.str_us[gi] > 0 && l.tpm < 0 && split_gi >= 0 &&
+                            (size_t) split_gi < split_run.size() && n_u > 1) {
+                            const size_t k = split_pick(l, S.h_ids, T * nu, route.str_us[gi], split_u);
+                            stream = k == split_u.size();
+                            if (k > 0 && k < split_u.size()) {
+                                split_u.resize(k);
+                                split_in.assign((size_t) g.n_expert, 0);
+                                for (int e : split_u) split_in[(size_t) e] = 1;
+                                if (!split_run[(size_t) split_gi]) {
+                                    split_run[(size_t) split_gi] = std::make_unique<Crew>(1);
+                                    split_cp[(size_t) split_gi] = std::make_unique<Crew>(split_copy_threads());
+                                }
+                                split_go = true;
+                            }
+                        }
                     } else {
                         bool timed = false;
                         const int side = route_turn(l, timed);
@@ -7904,9 +8003,23 @@ struct Model::Impl {
                         streamed = true;
                         if (S.route_side == 1 && ok) route_add(l, 1, now_s() - ts, S.route_amount);
                         S.route_side = -1;
+                    } else if (split_go && ok) {
+                        const int stage = t_pp_stage;   // (the streamer adds to the calling stage's counts)
+                        split_run[(size_t) split_gi]->start([&, stage](int) {
+                            t_pp_stage = stage;
+                            const cudaError_t de = cudaSetDevice(gp.dev);   // (a host thread's device is its own)
+                            if (de != cudaSuccess) {
+                                split_ok = false;
+                                split_err = std::string("HY4_SPLIT: cudaSetDevice: ") + cudaGetErrorString(de);
+                                return;
+                            }
+                            split_ok = experts_streamed(l, gp, T, split_err, false, &split_u);
+                        });
+                    } else {
+                        split_go = false;
                     }
                 }
-                gp.lat16_cur = nullptr;
+                if (!split_go) gp.lat16_cur = nullptr;   // (a split's streamer reads it: cleared after its wait)
             } else if (!routed_early && fxl) {   // (the GPU's misses copied first)
                 CK(cudaStreamWaitEvent(s, gp.fx_ev1, 0));
                 ok = ok && routed_token(l, gp, T, nullptr, gp.latout, gp.fxs.eptr, fx.mode == 2 ? gp.fxs.who : nullptr);
@@ -7922,7 +8035,7 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
                         const int e = S.h_ids[t * nu + j];
-                        if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
+                        if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e) && !(split_go && split_in[(size_t) e]))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
                 const double tc = now_s();
@@ -7932,6 +8045,15 @@ struct Model::Impl {
                     cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
                 }
                 const double ms = (now_s() - tc) * 1e3;
+                if (split_go) {   // (the streamed experts' sums queued before the lane's are added, below)
+                    split_run[(size_t) split_gi]->wait();
+                    gp.lat16_cur = nullptr;
+                    if (!split_ok) {
+                        err = split_err;
+                        return false;
+                    }
+                    sst().split += 1;
+                }
                 sst().cpu_ms += ms;
                 if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
                 if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)
@@ -9801,6 +9923,7 @@ struct Model::Impl {
         st.cpu_ms += s1.cpu_ms;
         st.streamed += s1.streamed;
         st.stream_ms += s1.stream_ms;
+        st.split += s1.split;
         s1 = Stats();
         for (int k = 0; k < ok_n; ++k) {   // (the serial loop's end and st.tokens: the chunks seen done)
             end = cp0[(size_t) k] + cT[(size_t) k];
