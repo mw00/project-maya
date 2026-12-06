@@ -122,6 +122,9 @@ class q4_dev_ops {
 
     // ---- kernel families (design section 4; Q4_DEV_FAMILIES below lists them with their argument structs)
     virtual void mm(const q4_launch & l, const q4a_mm & a)             = 0;  // 4.2, 4.3: GEMV (T <= 8) or GEMM
+    // n products (n <= 4) as mm gives them, in one launch where the library can (q4a_mm_multi: canonical GEMVs of one
+    // type and T); the default runs them one after another - the same results either way
+    virtual void mm_multi(const q4_launch & l, const q4a_mm * a, int n);  // (q4_dev_forward.cpp)
     virtual void quant_q8(const q4_launch & l, const q4a_mm & a)       = 0;  // 4.2: int8 blocks of x (q4k_gemv_q8)
     virtual void norm(const q4_launch & l, const q4a_norm & a)         = 0;  // 4.4 (with the RoPE of 4.5)
     virtual void rope(const q4_launch & l, const q4a_rope & a)         = 0;  // 4.5

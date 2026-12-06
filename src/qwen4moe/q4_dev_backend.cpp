@@ -287,7 +287,7 @@ class dev_backend final : public q4::backend {
         uint64_t htp_bytes = 0;
         if (htp_n_ > 1) {
             knobs.kv_ram = 0;  // (the heads' K/V in VRAM, or streamed; never all of it in RAM)
-            htp_bytes = htp_sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) Tc_ * (htp_buf_ + htp_gbuf_ + hp.n_embd) +
+            htp_bytes = htp_sl_.slot_bytes * (uint64_t) n_s_ * 3 + 4 * (uint64_t) Tc_ * (htp_buf_ + htp_gbuf_ + hp.n_embd) +
                         4 * (uint64_t) Tc_ * (uint64_t) (hp.kpool > 0 ? opt.n_ctx / hp.kpool + 1 : 1) +
                         4 * (uint64_t) n_s_ * (uint64_t) max_pg_ + lay.bytes + (16u << 20);
         }
@@ -318,6 +318,7 @@ class dev_backend final : public q4::backend {
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
                                       16 * (ep_rows + hp.n_expert) + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
+        need.fixed += 2 * (uint64_t) n_s_ * (sl_.slot_bytes + (htp_n_ > 1 ? htp_sl_.slot_bytes : 0) + 512);  // (rpd)
         need.fixed += htp_bytes + (htp_n_ > 1 ? 4 * (uint64_t) Tc_ * std::max(htp_buf_, htp_gbuf_) *
                                                     (uint64_t) (htp_n_ - 1) : 0);  // (and the further devices' outputs)
         uint64_t    kv_rb = 0;  // the largest attention layer's region of a page (the prompt steps' stage)
@@ -525,6 +526,20 @@ class dev_backend final : public q4::backend {
             tp_note_ += ", its attention and gated DeltaNet heads split over " + std::to_string(htp_n_) +
                         " GPUs (each GPU its heads' state and K/V)";
             upload_pages(true);
+        }
+        // device restore point slots (rpd_take): two a sequence, on the first device and, heads split, each head
+        // device's share
+        {
+            const int n_rpd = 2 * n_s_;
+            rpd_htp_.assign(f_.htp.size(), {});
+            for (int k = 0; k < n_rpd; ++k) {
+                rpd_main_.push_back(take(sl_.slot_bytes));
+                for (size_t d = 0; d < f_.htp.size(); ++d) {
+                    const int dev = f_.htp[d].dev;
+                    rpd_htp_[d].push_back(dev == 0 ? take(htp_sl_.slot_bytes) : ep_take(dev, htp_sl_.slot_bytes));
+                }
+            }
+            rpd_owner_.assign((size_t) n_rpd, -1);
         }
         // tensor parallel: each part device's input and rows, and the rows' landing place here, sized by the plan's parts
         if (opt.tp > 1) {
@@ -971,12 +986,24 @@ class dev_backend final : public q4::backend {
             throw error("rp_take: the sequence is empty");
         }
         rp_t r;
-        r.pos = len;
-        r.state.resize((size_t) sl_.slot_bytes);
-        htp_pull(seq);  // (tensor parallel by heads: the heads' state into the block first)
-        ops_->copy(L_, r.state.data(), slot_ptr(seq), (size_t) sl_.slot_bytes);
+        r.pos            = len;
         const int32_t id = next_rp_++;
-        rps_[id]         = std::move(r);
+        const int32_t k  = rpd_take();
+        if (k >= 0) {  // a device slot: the block (and each device's heads' block) copied on the device
+            r.dslot       = k;
+            rpd_owner_[k] = id;
+            ops_->copy(L_, rpd_main_[(size_t) k], slot_ptr(seq), (size_t) sl_.slot_bytes);
+            for (size_t d = 0; d < f_.htp.size(); ++d) {
+                const q4_fwd_htp & X = f_.htp[d];
+                ops_->copy(q4_launch{X.dev, q4_queue_compute}, rpd_htp_[d][(size_t) k],
+                           X.state + (uint64_t) seq * htp_sl_.slot_bytes, (size_t) htp_sl_.slot_bytes);
+            }
+        } else {
+            r.state.resize((size_t) sl_.slot_bytes);
+            htp_pull(seq);  // (tensor parallel by heads: the heads' state into the block first)
+            ops_->copy(L_, r.state.data(), slot_ptr(seq), (size_t) sl_.slot_bytes);
+        }
+        rps_[id] = std::move(r);
         q4::restore_point p;
         p.id    = id;
         p.pos   = len;
@@ -984,7 +1011,64 @@ class dev_backend final : public q4::backend {
         return p;
     }
 
-    void rp_free(int32_t rp) override { rps_.erase(rp); }
+    void rp_free(int32_t rp) override {
+        auto it = rps_.find(rp);
+        if (it != rps_.end() && it->second.dslot >= 0) {
+            rpd_owner_[(size_t) it->second.dslot] = -1;
+        }
+        rps_.erase(rp);
+    }
+
+    // ---- restore points in device slots (a draft round's: the state block is tens of MB, its copy to the host and
+    // back cost more than the round): rpd_slots_ slots on the first device (and each head device's share with the
+    // heads split); when they are all held the oldest point moves to the host, so the newest - the ones a round
+    // restores - stay on the device
+    int32_t rpd_take() {
+        if (rpd_main_.empty()) {
+            return -1;
+        }
+        for (size_t k = 0; k < rpd_owner_.size(); ++k) {
+            if (rpd_owner_[k] < 0) {
+                return (int32_t) k;
+            }
+        }
+        size_t oldest = 0;  // (ids grow: the smallest id is the oldest)
+        for (size_t k = 1; k < rpd_owner_.size(); ++k) {
+            oldest = rpd_owner_[k] < rpd_owner_[oldest] ? k : oldest;
+        }
+        rp_to_host(rpd_owner_[oldest]);
+        return (int32_t) oldest;
+    }
+
+    // a device point's block to the host: the first device's block, then each head device's heads written into it
+    // at their places in the reference layout (htp_move's runs)
+    void rp_to_host(int32_t id) {
+        rp_t &        r = rps_.at(id);
+        const int32_t k = r.dslot;
+        r.state.resize((size_t) sl_.slot_bytes);
+        ops_->copy(L_, r.state.data(), rpd_main_[(size_t) k], (size_t) sl_.slot_bytes);
+        const q4::hparams & hp  = m_.hp();
+        const int           n   = (int) f_.htp.size();
+        const uint64_t      dcm = hp.ssm_d_conv > 0 ? hp.ssm_d_conv - 1 : 0;
+        const uint64_t      SS  = (uint64_t) hp.ssm_d_state * hp.ssm_d_state;
+        for (int d = 0; d < n; ++d) {
+            const q4_launch     Ld{f_.htp[(size_t) d].dev, q4_queue_compute};
+            const q4w_gdn_heads g  = q4w_gdn_split(hp, d, n);
+            const uint8_t *     ls = static_cast<const uint8_t *>(rpd_htp_[(size_t) d][(size_t) k]);
+            for (int32_t il : gdn_layers_) {
+                for (const auto & run : id_runs(g.channels)) {
+                    ops_->copy(Ld, r.state.data() + sl_.conv[(size_t) il] + (uint64_t) run[1] * dcm * 4,
+                               ls + htp_sl_.conv[(size_t) il] + (uint64_t) run[0] * dcm * 4, (size_t) (run[2] * dcm * 4));
+                }
+                for (const auto & run : id_runs(g.vheads)) {
+                    ops_->copy(Ld, r.state.data() + sl_.ssm[(size_t) il] + (uint64_t) run[1] * SS * 4,
+                               ls + htp_sl_.ssm[(size_t) il] + (uint64_t) run[0] * SS * 4, (size_t) (run[2] * SS * 4));
+                }
+            }
+        }
+        rpd_owner_[(size_t) k] = -1;
+        r.dslot                = -1;
+    }
 
     void seq_restore(int32_t seq, int32_t rp) override {
         check_seq(seq);
@@ -995,6 +1079,19 @@ class dev_backend final : public q4::backend {
         seq_t & S = seqs_[(size_t) seq];
         if (S.cells.size() < it->second.pos) {
             throw error("seq_restore: the sequence holds fewer inputs than the restore point");
+        }
+        if (it->second.dslot >= 0) {  // a device point: copied back on each device
+            const size_t k = (size_t) it->second.dslot;
+            ops_->copy(L_, slot_ptr(seq), rpd_main_[k], (size_t) sl_.slot_bytes);
+            for (size_t d = 0; d < f_.htp.size(); ++d) {
+                const q4_fwd_htp & X = f_.htp[d];
+                ops_->copy(q4_launch{X.dev, q4_queue_compute}, X.state + (uint64_t) seq * htp_sl_.slot_bytes,
+                           rpd_htp_[d][k], (size_t) htp_sl_.slot_bytes);
+            }
+            S.cells.truncate(it->second.pos);
+            pages_->truncate(seq, it->second.pos);
+            upload_pages(false);
+            return;
         }
         if (it->second.pool) {
             ops_->copy(L_, slot_ptr(seq), it->second.state.data(), (size_t) sl_.slot_bytes);
@@ -1191,11 +1288,22 @@ class dev_backend final : public q4::backend {
                 upload_record(rec);
                 graph_step(1, 1, [&] { q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]); });
                 read_logits(lg.data(), (size_t) V);
+                // the 10 best of the row in one pass (larger first, ties to the lower id: what a partial sort with
+                // that order gives, without sorting the vocabulary's indices every draft)
                 const int64_t k = std::min<int64_t>(10, V);
-                std::iota(ord.begin(), ord.end(), 0);
-                std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int32_t a, int32_t b) {
-                    return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
-                });
+                int64_t       have = 0;
+                for (int64_t j = 0; j < V; ++j) {
+                    const float v = lg[(size_t) j];
+                    if (have == k && !(v > lg[(size_t) ord[(size_t) (k - 1)]])) {
+                        continue;  // (not above the 10th: ties go to the lower id, already held)
+                    }
+                    int64_t at = have < k ? have++ : k - 1;
+                    while (at > 0 && v > lg[(size_t) ord[(size_t) (at - 1)]]) {
+                        ord[(size_t) at] = ord[(size_t) (at - 1)];
+                        --at;
+                    }
+                    ord[(size_t) at] = (int32_t) j;
+                }
                 const float mx  = lg[(size_t) ord[0]];
                 float       sum = 0.0f;
                 for (int64_t j = 0; j < k; ++j) {
@@ -1230,7 +1338,8 @@ class dev_backend final : public q4::backend {
     struct rp_t {
         int64_t              pos  = 0;
         bool                 pool = true;  // the block is the point's own (a point read from a file has no pool)
-        std::vector<uint8_t> state;
+        std::vector<uint8_t> state;        // the block on the host (empty while it is in a device slot)
+        int32_t              dslot = -1;   // the device slot that holds it (rpd_*), -1: the host
     };
 
     // what the constructor takes on the device besides the weights and the KV pages (q4_dev_tiers.h)
@@ -1979,6 +2088,9 @@ class dev_backend final : public q4::backend {
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;
     std::map<int32_t, rp_t>          rps_;
+    std::vector<void *>              rpd_main_;     // device restore point slots (rpd_take), [k]
+    std::vector<std::vector<void *>> rpd_htp_;      // [head device][k]
+    std::vector<int32_t>             rpd_owner_;    // [k]: the point it holds, -1: free
     int32_t                          next_rp_ = 0;
     std::vector<int32_t>             tap_ids_;
     std::vector<void *>              taps_dev_;

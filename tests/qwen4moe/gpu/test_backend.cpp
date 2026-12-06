@@ -747,6 +747,29 @@ void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     r1 = append(*one, s1, {9}, q4::logits_mode::last);
     rc = append(*two, c2, {t2, 9}, q4::logits_mode::last);
     CHECK(r1 == rc, "%s: tensor parallel, one device's state read in, differs", name.c_str());
+    // more restore points than device slots (two a sequence; the points above still hold theirs): the oldest move
+    // to the host, each heads' share gathered; every one restored in turn gives one device's rows. (s1 and c2 hold
+    // the same inputs now)
+    {
+        std::vector<q4::restore_point> p1, p2;
+        for (int i = 0; i < 5; ++i) {
+            p1.push_back(one->rp_take(s1));
+            p2.push_back(two->rp_take(c2));
+            r1 = append(*one, s1, {11 + i}, q4::logits_mode::last);
+            r2 = append(*two, c2, {11 + i}, q4::logits_mode::last);
+        }
+        for (int i = 4; i >= 0; --i) {
+            one->seq_restore(s1, p1[(size_t) i].id);
+            two->seq_restore(c2, p2[(size_t) i].id);
+            r1 = append(*one, s1, {40 + i}, q4::logits_mode::last);
+            r2 = append(*two, c2, {40 + i}, q4::logits_mode::last);
+            CHECK(r1 == r2, "%s: restore point %d of 5 (device slots and the host) differs", name.c_str(), i);
+        }
+        for (size_t i = 0; i < p1.size(); ++i) {
+            one->rp_free(p1[i].id);
+            two->rp_free(p2[i].id);
+        }
+    }
     std::printf("  %-28s state written, read, copied and restored: the same bits\n", "tensor parallel (heads)");
 }
 

@@ -563,6 +563,25 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
 
     void fb(const q4_launch & l, const q4a_fb & a) override { q4fb_launch(st(l), a); }
 
+    // products of one input in one launch: canonical GEMVs (T <= 8, no gather) of one weight type with a decoder,
+    // the fast path off - each work-group the single product's (q4a_mm_multi); anything else one by one
+    void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+        bool fuse = n > 1 && !fast_;
+        for (int i = 0; i < n && fuse; ++i) {
+            fuse = a[i].T >= 1 && a[i].T <= 8 && a[i].cols == nullptr && a[i].tiles == nullptr &&
+                   a[i].w.type == a[0].w.type && a[i].T == a[0].T && !q4::is_fitq_type(a[i].w.type) &&
+                   !q4::is_exl3_type(a[i].w.type) && a[i].w.experts == nullptr && a[i].w.n_out > 0 &&
+                   q4g_gemv_supported(a[i].w.type);
+        }
+        if (!fuse) {
+            for (int i = 0; i < n; ++i) {
+                mm(l, a[i]);
+            }
+            return;
+        }
+        q4g_gemv_multi(st(l), a, n);
+    }
+
     void mm(const q4_launch & l, const q4a_mm & a) override {
         const q4g_stream_t s = st(l);
         if (a.T <= 0 || a.w.n_out == 0) {

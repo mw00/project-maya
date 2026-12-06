@@ -179,6 +179,18 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
   step before), the MoE routing's tables go through pinned memory (async), copies between GPUs without peer access
   go as two async copies through pinned slots (the host no longer waits on each), and the shared expert runs before
   the further GPUs' results are waited for. Decode after a 100-token prompt on two GPUs: 33.9 to 40.5 tokens/s.
+  Then, the same tokens again: the router and the shared expert's three products of the layer's input go in one
+  launch, as do a stream mixer's down projection and its inject (`q4_dev_ops::mm_multi`, `q4a_mm_multi`: each
+  work-group the single product's, so the same sums; checked against separate launches for every weight type), and
+  the shared expert runs while the host waits for the router's rows: 40.5 to 43.5 tokens/s (`--gpus 0,1`), 44.4
+  (`--tp 2`).
+- **Drafting.** A draft round takes a restore point before its check and restores it when a draft is refused; the
+  state block (the gated DeltaNet states, about 63 MB) went to host memory and back each round, which cost more
+  than the drafts saved (MTP drafts decoded at half the plain speed). Restore points now take device slots (two a
+  sequence, each head device its heads' share; the oldest moves to the host when all are held), and a draft's top
+  ten come from one pass over the row instead of a sort of the vocabulary. A 256-token coding answer with `--tp 2`:
+  40.2 tokens/s plain, 41.5 with MTP drafts (142 of 198 kept), the same tokens. A check step of four inputs still
+  costs twice a decode step: the canonical GEMV's per-column order makes its time grow with the columns.
 - **Drafting and several conversations.** `--drafting mtp`, `mtp+lookup` (the MTP block is FITQ too) and
   `--parallel N` work as with a GGUF, with the same greedy tokens.
 

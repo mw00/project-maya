@@ -137,12 +137,14 @@ Q4_DEV void q4k_gemv_dot(const q4_item & it, const uint8_t * row, int n, int L, 
     }
 }
 
+// (bx: the work-group's place in this product: its block index, or in a fused launch the block less the product's
+// first block, q4a_mm_multi)
 template <int NT, uint32_t TYPE, int TC>
-Q4_DEV void q4k_gemv(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+Q4_DEV void q4k_gemv_at(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_gemv: NT is a multiple of 64, at most Q4_NT_MAX");
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_gemv: TC is 1, 2, 4 or 8");
     (void) lds;
-    const int       r    = it.bx() * (NT / 16) + q4_group16(it);
+    const int       r    = bx * (NT / 16) + q4_group16(it);
     const uint8_t * base = q4d_expert(a.w, 0);
     const bool      live = r < a.w.n_out && base != nullptr;
     const float *   x[TC];
@@ -456,6 +458,11 @@ Q4_DEV void q4k_quant_q8(const q4_item & it, unsigned char * lds, const q4a_mm &
 }
 
 template <int NT, uint32_t TYPE, int TC>
+Q4_DEV void q4k_gemv(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    q4k_gemv_at<NT, TYPE, TC>(it, lds, a, it.bx());
+}
+
+template <int NT, uint32_t TYPE, int TC>
 Q4_DEV void q4k_gemv_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     using Q = q4q<TYPE>;
     using D = q4d<TYPE>;
@@ -605,6 +612,7 @@ bool q4s_gemv_q8_supported(uint32_t type);
 void q4s_gemv_check(sycl::queue & q);                  // at context creation (rule R4)
 #else
 void q4g_gemv(q4g_stream_t s, const q4a_mm & a);
+void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n);  // q4a_mm_multi: canonical GEMVs of one x, one launch
 void q4g_gemv_q8(q4g_stream_t s, const q4a_mm & a);
 void q4g_quant_q8(q4g_stream_t s, const q4a_mm & a);
 bool q4g_gemv_supported(uint32_t type);

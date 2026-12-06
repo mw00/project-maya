@@ -125,6 +125,16 @@ struct q4a_mm {
     int32_t       ks_tiles = 0;         // grouped: the step's tiles over every device, for the K-split (0: n_tiles)
 };
 
+// Several canonical GEMVs that read the same columns, in one launch (q4_dev_ops::mm_multi): products i's work-groups
+// are blocks block0[i] .. block0[i + 1] - 1 of the grid, each running exactly the single product's work-group (the
+// same rows, the same sums): fewer launches, and a short product's rows beside a longer one's. Up to 4, of one weight
+// type and one T.
+struct q4a_mm_multi {
+    int32_t n = 0;
+    q4a_mm  mm[4];
+    int32_t block0[5] = {0, 0, 0, 0, 0};
+};
+
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts
 // expert0 .. expert0 + n_experts - 1 of w into FP32, one work-group of 64 threads per (row, expert): grid
 // (n_rows, n_experts, 1). Output row (k, r) (the k-th expert of the launch, its r-th row) is

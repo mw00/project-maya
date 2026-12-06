@@ -309,6 +309,58 @@ Q4T_CASE(canonical) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// fused (q4g_gemv_multi): up to four products of one x in one launch, each the single launch's bits (CUDA / HIP)
+
+#if !defined(Q4_GPU_SYCL)
+Q4T_CASE(fused) {
+    q4t::rng r(0x6e3d0077);
+    size_t   bad = 0, n = 0;
+    for (uint32_t t : all_types()) {
+        const int64_t n_in = lengths_of(block_of(t)).front();
+        const int64_t outs[4] = {37, 1, 256, 70};
+        std::vector<std::unique_ptr<dev_weight>> W;
+        for (int64_t o : outs) {
+            W.emplace_back(new dev_weight(t, n_in, o, sane_weight(r, t, n_in, o)));
+        }
+        const std::vector<float> xh = q4t::normal_vec(r, (size_t) (8 * n_in));
+        q4t::dev_buf<float>      x(xh);
+        for (int T : {1, 3, 8}) {
+            std::vector<std::unique_ptr<q4t::dev_buf<float>>> one, many;
+            q4a_mm                                             a[4];
+            for (int i = 0; i < 4; ++i) {
+                one.emplace_back(new q4t::dev_buf<float>((size_t) (8 * outs[i])));
+                many.emplace_back(new q4t::dev_buf<float>((size_t) (8 * outs[i])));
+                a[i]       = q4a_mm{};
+                a[i].w     = W[(size_t) i]->w;
+                a[i].x     = x.p;
+                a[i].ldx   = (int32_t) n_in;
+                a[i].ldy   = (int32_t) outs[i];
+                a[i].T     = T;
+                a[i].epi   = i == 2 ? q4_epi_scale_silu_lo : (i == 3 ? q4_epi_scale : q4_epi_none);
+                a[i].alpha = 0.25f;
+                a[i].n_lo  = 100;
+                a[i].y     = one.back()->p;
+                gemv(a[i]);
+                a[i].y = many.back()->p;
+            }
+            q4g_gemv_multi((q4g_stream_t) 0, a, 4);
+            sync_dev();
+            for (int i = 0; i < 4; ++i) {
+                const std::vector<float> g = many[(size_t) i]->download(), w = one[(size_t) i]->download();
+                for (int64_t k = 0; k < T * outs[i]; ++k) {
+                    ++n;
+                    bad += q4t::same_bits(g[(size_t) k], w[(size_t) k]) ? 0 : 1;
+                }
+            }
+        }
+    }
+    q4t::record("fused: four products in one launch = each alone, every type, T 1 / 3 / 8, " + std::to_string(n) +
+                    " values",
+                "B", (double) bad, 0.0, bad == 0, "");
+}
+#endif
+
+// ----------------------------------------------------------------------------------------------------------------
 // epilogues, gather / scatter, the F8 scale
 
 Q4T_CASE(epilogues) {

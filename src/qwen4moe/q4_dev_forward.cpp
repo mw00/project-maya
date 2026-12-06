@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <initializer_list>
 #include <numeric>
 #include <string>
 
@@ -113,6 +114,44 @@ struct runner {
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
             const int32_t * cols = nullptr) {
         mm_on(f.L, w, x, ldx, Tn, y, ldy, epi, alpha, n_lo, y2, ldy2, cols);
+    }
+
+    // several products of one input in one launch where the library fuses them (q4_dev_ops::mm_multi; the same
+    // results as one by one): each {w, y, ldy, epi, alpha, n_lo}; a split or absent matrix runs on its own
+    struct mm_job {
+        const q4_wdesc * w;
+        float *          y;
+        int64_t          ldy;
+        int32_t          epi   = 0;
+        float            alpha = 1.0f;
+        int32_t          n_lo  = 0;
+    };
+    void mm_fused(const float * x, int64_t ldx, int64_t Tn, std::initializer_list<mm_job> jobs) {
+        q4a_mm  a[4];
+        int     n = 0;
+        for (const mm_job & j : jobs) {
+            if (j.w->data == nullptr && j.w->experts == nullptr) {
+                continue;  // (an absent matrix)
+            }
+            if (j.w->tp != nullptr || n == 4) {
+                mm(*j.w, x, ldx, Tn, j.y, j.ldy, j.epi, j.alpha, j.n_lo);
+                continue;
+            }
+            q4a_mm & m = a[n++];
+            m          = q4a_mm{};
+            m.w        = *j.w;
+            m.x        = x;
+            m.ldx      = (int32_t) ldx;
+            m.y        = j.y;
+            m.ldy      = (int32_t) j.ldy;
+            m.T        = (int32_t) Tn;
+            m.alpha    = j.alpha;
+            m.epi      = j.epi;
+            m.n_lo     = j.n_lo;
+        }
+        if (n > 0) {
+            f.ops->mm_multi(f.L, a, n);
+        }
     }
 
     void mm_on(const q4_launch & l, const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y,
@@ -351,9 +390,12 @@ struct runner {
         if (di.data != nullptr) {
             n_lo = di_lo;
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc);
-        } else {
+        } else {  // (with the inject: one launch for the two, both of the normed streams)
             n_lo = down.n_out;
-            mm(down, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo);
+            const bool inj_here = inj.data != nullptr && inject != nullptr;
+            mm_fused(B(B_XN), d.D, Tn,
+                     {mm_job{&down, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo},
+                      mm_job{inj_here ? &inj : &k_none_, inject, d.hc, q4_epi_scale, inv_hc, 0}});
         }
         if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
             throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
@@ -367,10 +409,8 @@ struct runner {
         a.y      = mixed;
         a.alpha  = inv_hc;
         f.fb->fb(f.L, a);
-        if (di.data == nullptr && inj.data != nullptr && inject != nullptr) {
-            mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc);
-        }
     }
+    static inline const q4_wdesc k_none_{};  // (mm_fused: a product that is not there)
 
     void hc_combine() {
         q4a_fb a = fb0(q4fb_hc_combine);
@@ -912,7 +952,16 @@ struct runner {
     void moe(int il, const q4w_layer & L) {
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
-        mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+        const bool    sh  = L.down_sh.data != nullptr;
+        const int64_t nsh = sh ? L.up_sh.n_out : 0;
+        if (sh && (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr)) {
+            throw error("GPU backend: a shared expert without its gate or gate projection is not built");
+        }
+        // the router and the shared expert's three products of the layer's input: one launch where they fuse
+        mm_fused(B(B_CUR), d.E, T,
+                 {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
+                  mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
+                  mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
         std::vector<float> probs((size_t) (T * ne));
         // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
         // host waits for the rows alone and routes while the device works
@@ -922,17 +971,9 @@ struct runner {
             f.ops->copy(f.L, f.pin, B(B_RL), probs.size() * sizeof(float));
             ev_rl = f.ops->event_record(f.L);
         }
-        const bool sh = L.down_sh.data != nullptr;
         if (sh) {
-            const int64_t nsh = L.up_sh.n_out;
-            if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
-                throw error("GPU backend: a shared expert without its gate or gate projection is not built");
-            }
-            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
             elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
             mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-            mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
             elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
         }
         if (sh_pin) {
@@ -1347,6 +1388,12 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     }
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
     r.mtp_block(h_in, h_out);
+}
+
+void q4_dev_ops::mm_multi(const q4_launch & l, const q4a_mm * a, int n) {
+    for (int i = 0; i < n; ++i) {
+        mm(l, a[i]);
+    }
 }
 
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {

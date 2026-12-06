@@ -24,6 +24,19 @@ template <int NT, uint32_t TYPE, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4
     q4k_gemv<NT, TYPE, TC>(q4_item(), lds, a);
 }
 
+// a fused launch (q4a_mm_multi): the product this work-group belongs to, and its place there
+template <int NT, uint32_t TYPE, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemv_multi_entry(const q4a_mm_multi m) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it = q4_item();
+    const int     b  = it.bx();
+    int           i  = 0;
+    while (i + 1 < m.n && b >= m.block0[i + 1]) {
+        ++i;
+    }
+    q4k_gemv_at<NT, TYPE, TC>(it, lds, m.mm[i], b - m.block0[i]);
+}
+
 template <int NT, uint32_t TYPE, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemv_q8_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_gemv_q8<NT, TYPE, TC>(q4_item(), lds, a);
@@ -48,6 +61,17 @@ template <uint32_t TYPE> void q4g_gemv_t(q4g_stream_t s, const q4a_mm & a) {
     }
     Q4_LAUNCH(k, dim3((unsigned) ((a.w.n_out + q4g_gemv_rows - 1) / q4g_gemv_rows)), dim3((unsigned) Q4_GEMV_NT), 0,
               s, a);
+}
+
+template <uint32_t TYPE> void q4g_gemv_multi_t(q4g_stream_t s, const q4a_mm_multi & m) {
+    void (*k)(const q4a_mm_multi) = nullptr;
+    switch (q4_gemv_tc(m.mm[0].T)) {
+        case 1: k = &q4k_gemv_multi_entry<Q4_GEMV_NT, TYPE, 1>; break;
+        case 2: k = &q4k_gemv_multi_entry<Q4_GEMV_NT, TYPE, 2>; break;
+        case 4: k = &q4k_gemv_multi_entry<Q4_GEMV_NT, TYPE, 4>; break;
+        default: k = &q4k_gemv_multi_entry<Q4_GEMV_NT, TYPE, 8>; break;
+    }
+    Q4_LAUNCH(k, dim3((unsigned) m.block0[m.n]), dim3((unsigned) Q4_GEMV_NT), 0, s, m);
 }
 
 template <uint32_t TYPE> void q4g_gemv_q8_t(q4g_stream_t s, const q4a_mm & a) {
@@ -87,6 +111,36 @@ void q4g_gemv(q4g_stream_t s, const q4a_mm & a) {
 #undef Q4_CASE
         default:
             throw q4::error("q4g_gemv: no decoder for type " + std::to_string(a.w.type));
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n) {
+    if (n < 1 || n > 4) {
+        throw q4::error("q4g_gemv_multi: 1 to 4 products");
+    }
+    q4a_mm_multi m;
+    m.n = n;
+    for (int i = 0; i < n; ++i) {
+        q4a_check_mm(a[i], "gemv_multi");
+        if (a[i].w.type != a[0].w.type || a[i].T != a[0].T || a[i].T > 8 || a[i].cols != nullptr) {
+            throw q4::error("q4g_gemv_multi: the products differ in type or columns, or gather columns");
+        }
+        m.mm[i]          = a[i];
+        m.block0[i + 1]  = m.block0[i] + (a[i].w.n_out + q4g_gemv_rows - 1) / q4g_gemv_rows;
+    }
+    if (m.block0[n] == 0) {
+        return;
+    }
+    switch (a[0].w.type) {
+#define Q4_CASE(T)                            \
+    case q4::T_##T:                           \
+        q4g_gemv_multi_t<q4::T_##T>(s, m);    \
+        break;
+        Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+        default:
+            throw q4::error("q4g_gemv_multi: no decoder for type " + std::to_string(a[0].w.type));
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
