@@ -31,7 +31,9 @@
 #include "../gpu/q4k_ple.h"
 #include "../gpu/q4k_qsa.h"
 #include "../q4_dev_forward.h"
+#include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
+#include "q4s_decode_fast.h"
 #include "q4s_ctx.h"
 #include "q4s_xmx.h"
 
@@ -245,7 +247,7 @@ void pf_fold() {
 // ================================================================================================================
 // the ops object
 
-class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops {
+class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops, public q4_dev_hcfast_ops {
   public:
     explicit q4s_ops(const std::vector<int> & devices) : q4s_ops_base(devices) {
         for (int d = 0; d < n_devices(); ++d) {
@@ -267,6 +269,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_head_check(q);
                 q4s_decode_check(q);
                 q4s_fb_check(q);
+                q4s_decode_fast_check(q);
             });
         }
     }
@@ -285,7 +288,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
     }
 
-    void set_fast(bool on) override { fast_ = on; }
+    void set_fast(bool on) override {
+        fast_ = on;
+        any_fast_ |= on;
+    }
     void set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void set_fast_class(uint32_t cls) override { fast_cls_ = cls; }
     void sync(const q4_launch & l) override {
@@ -465,7 +471,15 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4s_run("quant_q8", [&] { q4s_quant_q8(queue(l), a); });
     }
     void norm(const q4_launch & l, const q4a_norm & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_NORM); q4s_run("norm", [&] { q4s_norm(q, a); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_NORM);
+        q4s_run("norm", [&] {
+            if (any_fast_ && q4s_norm_fast_supported(a)) {
+                q4s_norm_fast(q, a);
+            } else {
+                q4s_norm(q, a);
+            }
+        });
     }
     void rope(const q4_launch & l, const q4a_rope & a) override {
         q4s_run("rope", [&] { q4s_rope(queue(l), a); });
@@ -487,14 +501,50 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     return;
                 }
             }
+            if (any_fast_ && q4s_hc_up_mix_q4k_supported(a.mix)) {
+                q4s_hc_up_mix_q4k(q, a.mix);
+                return;
+            }
             q4s_hc_up_mix(q, a.mix);
         });
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_HC_COMB); q4s_run("hc_combine", [&] { q4s_hc_combine(q, a.combine); });
     }
+    void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
+        if (any_fast_ && q4s_hc_combine_norm_supported(c, n)) {
+            sycl::queue & q = queue(l);
+            pf_span       sp(q, PF_HC_COMB);
+            q4s_run("hc_combine_norm", [&] { q4s_hc_combine_norm(q, c, n); });
+            return;
+        }
+        q4a_hc h{};
+        h.combine = c;
+        hc_combine(l, h);
+        norm(l, n);
+    }
+    bool shexp_gu_swiglu(const q4_launch &, const q4a_mm &, const q4a_mm &, float *) override {
+        return false;
+    }
+    bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
+        if (any_fast_ && q4s_gdn_fast_supported(g)) {
+            sycl::queue & q = queue(l);
+            pf_span       sp(q, PF_GDN);
+            q4s_run("gdn_step_t1", [&] { q4s_gdn_step_t1(q, g); });
+            return true;
+        }
+        return false;
+    }
     void router(const q4_launch & l, const q4a_router & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_ROUTER); q4s_run("router", [&] { q4s_router(q, a); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_ROUTER);
+        q4s_run("router", [&] {
+            if (any_fast_ && q4s_router_fast_supported(a)) {
+                q4s_router_fast(q, a);
+            } else {
+                q4s_router(q, a);
+            }
+        });
     }
     // the prefill dispatch (4.7): the router's counts, the experts' prefix sums and tiles, the slot lists
     void moe_count(const q4_launch & l, const q4a_moe & a) override {
@@ -513,6 +563,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
             if (!moe_fast(a)) {
+                if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
+                    q4s_moef_q4k_up(q, a);
+                    return;
+                }
                 q4s_moe_up(q, a);
                 return;
             }
@@ -539,6 +593,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
             g.y   = a.act;  // the gate rows at act[slot][0 .. n_ff), the up rows at act[slot][n_ff .. 2 * n_ff)
             g.ldy = a.lda;
+            if (!mr && q4s_moef_gu_supported(ty, w.row_bytes)) {
+                q4s_moef_gu_swiglu(q, g, a.up, P);
+                return;
+            }
             q4s_moevf_rows(q, g, P);
             if (!mr) {
                 g.mm.w = a.up;
@@ -564,6 +622,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
             if (!moe_fast(a)) {
+                if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
+                    q4s_moef_q4k_down(q, a);
+                    return;
+                }
                 q4s_moe_down(q, a);
                 return;
             }
@@ -607,7 +669,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_ATTN);
         q4s_run("attn", [&] {
-            if (prompt_fast_ && gemm_env() != 1 && q4s_xmx_attn_pf_supported(q, a)) {
+            if (any_fast_ && q4s_attn_fast_supported(a)) {
+                q4s_attn_fast(q, a);
+            } else if (prompt_fast_ && gemm_env() != 1 && q4s_xmx_attn_pf_supported(q, a)) {
                 q4s_xmx_attn_pf(q, a);
             } else {
                 q4s_attn(q, a);
@@ -735,6 +799,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     // below this prompt size the canonical GEMM wins; MAYA_Q4_GPU_GEMM=f16|mma overrides it
     int                   gemm_mma_min_ = 64;
     bool                  fast_         = false;  // this class's decode GEMV (q4fast_*)
+    bool                  any_fast_     = false;  // any class enabled (false under --repeatable)
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     uint32_t              fast_cls_     = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_       = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2
