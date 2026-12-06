@@ -26,6 +26,7 @@
 #include "q4k_decode.h"
 #include "q4k_attn.h"
 #include "q4k_attn_fast.h"
+#include "q4k_attn_pf.h"
 #include "q4k_elem.h"
 #include "q4k_fb.h"
 #include "q4k_gdn.h"
@@ -285,6 +286,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if !defined(Q4_GPU_HIP)
             q4g_gemm_tc_check();
             q4g_pf_tc_check();
+            q4g_attn_pf_check();
 #endif
             q4g_hc_check();
             q4g_hcfast_check();
@@ -778,6 +780,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_attn_fast(st(l), a);
             return;
         }
+#if !defined(Q4_GPU_HIP)
+        if (prompt_fast_ && gemmtc_ && q4g_attn_pf_supported(a)) {
+            q4g_attn_pf(st(l), a);
+            return;
+        }
+#endif
         q4g_attn(st(l), a);
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
