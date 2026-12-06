@@ -2309,7 +2309,7 @@ class Vision:
         gpu = cfg.get("gpu")   # "gpu": <n> means GPU <n>: still --gpu ("gpu": false is a bool, not GPU 0)
         if gpu is True or type(gpu) is int:
             args.append("--gpu")
-        else:   # on the CPU with no GPU visible: no context on it either (as the on-demand CPU start)
+        else:   # on the CPU with CUDA hidden: no context on a GPU either (as the on-demand CPU start)
             env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
