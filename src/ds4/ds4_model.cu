@@ -2316,7 +2316,7 @@ struct Model::Impl {
     // DS4_PROF: the GPU's time a decoded token by stage - events in stream order at a layer's start, after its
     // attention, after the routing and the shared expert, after the experts' gate / up, after the wait for the CPU
     // lane, after the down pass and the post - read after the token's sync, each the time since the mark before it
-    bool prof_on = std::getenv("DS4_PROF") != nullptr;
+    bool prof_on = std::getenv("DS4_PROF") != nullptr && std::atoi(std::getenv("DS4_PROF")) != 0;
     struct ProfMark {
         int dev;
         cudaEvent_t ev;
@@ -11101,24 +11101,72 @@ struct Model::Impl {
         vg.inter = (int) pk.num("vision.intermediate_size", 2816), vg.patch = (int) pk.num("vision.patch_size", 14);
         vg.merge = (int) pk.num("vision.downsample_ratio", 3), vg.theta = (float) pk.num("vision.rope_theta", 1e4);
         vg.max_tokens = (int) pk.num("vision.max_image_tokens", 1024), vg.out = g.dim;
+        auto f32_to_bf16_vec = [](const std::vector<float>& src, uint16_t* dst) {
+            for (size_t k = 0; k < src.size(); ++k) {
+                uint32_t u = 0;
+                std::memcpy(&u, &src[k], 4);
+                const uint32_t exp = u & 0x7F800000u;
+                if (exp == 0x7F800000u) {
+                    dst[k] = (uint16_t) ((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+                } else {
+                    const uint32_t round_bias = 0x7FFFu + ((u >> 16) & 1u);
+                    dst[k] = (uint16_t) ((u + round_bias) >> 16);
+                }
+            }
+        };
         const char* mark[3] = {"image_start", "image_newline", "image_end"};
         for (int i = 0; i < 3; ++i) {
             const Tensor* t = pk.get(mark[i]);
             img_mark[i].resize((size_t) g.dim);
-            if (t == nullptr || t->dtype != "BF16" || t->bytes != (uint64_t) g.dim * 2 || !pk.read(*t, img_mark[i].data())) {
-                err = std::string(mark[i]) + ": not a BF16 row of the model's width";
+            bool ok_mark = false;
+            if (t != nullptr && t->dtype == "BF16" && t->bytes == (uint64_t) g.dim * 2) {
+                ok_mark = pk.read(*t, img_mark[i].data());
+            } else if (t != nullptr && t->dtype == "F32" && t->bytes == (uint64_t) g.dim * 4) {
+                std::vector<float> tmp((size_t) g.dim);
+                if (pk.read(*t, tmp.data())) {
+                    f32_to_bf16_vec(tmp, img_mark[i].data());
+                    ok_mark = true;
+                }
+            }
+            if (!ok_mark) {
+                err = std::string(mark[i]) + ": not a BF16/F32 row of the model's width";
                 return false;
             }
         }
         const double t0 = now_ms();
         Dev& d = devs[0];
         std::string not_bf16;   // (a quant's own copy of the tower in another type - turboderp's EXL3: F16, #886)
-        auto read = [this, &not_bf16](const std::string& n, std::vector<int64_t>& shape, void* dst) {
+        auto read_one = [this, &not_bf16, &f32_to_bf16_vec](const Tensor* t, const std::string& n, void* dst) -> bool {
+            if (t != nullptr && t->dtype != "BF16" && t->dtype != "F32" && not_bf16.empty()) not_bf16 = n + " is " + t->dtype;
+            if (t == nullptr || (t->dtype != "BF16" && t->dtype != "F32")) return false;
+            if (dst == nullptr) return true;
+            if (t->dtype == "BF16") return pk.read(*t, dst);
+            std::vector<float> tmp((size_t) (t->bytes / 4));
+            if (!pk.read(*t, tmp.data())) return false;
+            f32_to_bf16_vec(tmp, (uint16_t*) dst);
+            return true;
+        };
+        auto read = [this, &read_one](const std::string& n, std::vector<int64_t>& shape, void* dst) {
             const Tensor* t = pk.get(n);
-            if (t != nullptr && t->dtype != "BF16" && not_bf16.empty()) not_bf16 = n + " is " + t->dtype;
-            if (t == nullptr || t->dtype != "BF16") return false;
-            shape = t->shape;
-            return dst == nullptr || pk.read(*t, dst);
+            if (t != nullptr) {
+                shape = t->shape;
+                return read_one(t, n, dst);
+            }
+            const std::string suf = ".mlp.w1.weight";
+            if (n.size() > suf.size() && n.compare(n.size() - suf.size(), suf.size(), suf) == 0) {
+                const std::string pfx = n.substr(0, n.size() - suf.size());
+                const Tensor* tg = pk.get(pfx + ".mlp.gate.weight");
+                const Tensor* tu = pk.get(pfx + ".mlp.up.weight");
+                if (tg != nullptr && tu != nullptr && tg->shape.size() == 2 && tg->shape == tu->shape) {
+                    shape = {tg->shape[0] * 2, tg->shape[1]};
+                    if (dst == nullptr) return read_one(tg, pfx + ".mlp.gate.weight", nullptr) &&
+                                               read_one(tu, pfx + ".mlp.up.weight", nullptr);
+                    const size_t half_elems = (size_t) tg->shape[0] * (size_t) tg->shape[1];
+                    return read_one(tg, pfx + ".mlp.gate.weight", dst) &&
+                           read_one(tu, pfx + ".mlp.up.weight", (uint16_t*) dst + half_elems);
+                }
+            }
+            return false;
         };
         if (!vt.load(vg, d.id, read, err)) {
             if (!not_bf16.empty())
