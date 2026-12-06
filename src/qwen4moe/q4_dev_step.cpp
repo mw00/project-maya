@@ -594,8 +594,19 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         } else if (opt_.tok_rows) {
             const q4::gguf_tensor * te = m_.w().tok_embd;
             const uint64_t          rb = q4::row_bytes(te->type, E);
-            for (int64_t i = 0; i < T; ++i) {
-                q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+            if (opt_.pool != nullptr && T >= 32) {
+                opt_.pool->parallel_for(
+                    T,
+                    [&](int64_t b, int64_t e) {
+                        for (int64_t i = b; i < e; ++i) {
+                            q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+                        }
+                    },
+                    16);
+            } else {
+                for (int64_t i = 0; i < T; ++i) {
+                    q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+                }
             }
             n = (size_t) (T * E) * 4;
         }
@@ -607,6 +618,15 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         auto * dst = reinterpret_cast<float *>(rec + lay_.off_ple);
         if (ple_ != nullptr) {
             ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
+        } else if (opt_.pool != nullptr && rows_.size() >= 32) {
+            opt_.pool->parallel_for(
+                (int64_t) rows_.size(),
+                [&](int64_t b, int64_t e) {
+                    for (int64_t r = b; r < e; ++r) {
+                        q4_ple_decode_row(tab_, rows_[(size_t) r], dst + (size_t) r * (size_t) tab_.head_dim);
+                    }
+                },
+                32);
         } else {
             for (size_t r = 0; r < rows_.size(); ++r) {
                 q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);

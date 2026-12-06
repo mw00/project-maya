@@ -23,6 +23,7 @@
 #include "q4_dev_forward.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
+#include "q4_threads.h"
 
 #include <algorithm>
 #include <array>
@@ -250,9 +251,14 @@ class dev_backend final : public q4::backend {
 
         max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
+        const int step_threads = std::min(16, std::max(1, q4::physical_core_count()));
+        if (step_threads > 1) {
+            step_pool_.reset(new q4::thread_pool(step_threads, q4::numa::mode::off));
+        }
         q4_step_options so;
         so.tok_rows = true;
         so.n_slots  = n_s_;
+        so.pool     = step_pool_.get();
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
         const int64_t  k0      = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
@@ -1951,15 +1957,19 @@ class dev_backend final : public q4::backend {
     void htp_pull(int32_t seq) const { htp_move(seq, true); }
     void htp_push(int32_t seq) const { htp_move(seq, false); }
 
-    // the record the builder just wrote to the device (and, tensor parallel by heads, to every device's copy): only
-    // the ranges it wrote (q4_step_builder::last_ranges), which keeps each copy equal to the host's buffer
+    // the record the builder just wrote to the device (and, tensor parallel by heads, the small areas each further
+    // device reads, skipping embd/ple which only device 0 uses)
     void upload_record(const uint8_t * rec) {
+        const q4_step_layout & lay = builder_->layout();
         for (const auto & r : builder_->last_ranges()) {
             ops_->copy(L_, f_.rec + r.first, rec + r.first, r.second);
         }
         for (size_t k = 1; k < f_.htp.size(); ++k) {
+            const q4_launch Lk{ f_.htp[k].dev, q4_queue_compute };
             for (const auto & r : builder_->last_ranges()) {
-                ops_->copy_peer(f_.htp[k].dev, f_.htp[k].rec + r.first, 0, f_.rec + r.first, r.second);
+                if (r.first != lay.off_embd && r.first != lay.off_ple) {
+                    ops_->copy(Lk, f_.htp[k].rec + r.first, rec + r.first, r.second);
+                }
             }
         }
     }
@@ -2075,6 +2085,7 @@ class dev_backend final : public q4::backend {
     q4_kv_layout                     kl_;
     std::unique_ptr<q4_kv_pages>     pages_;
     uint64_t                         pages_ver_ = ~(uint64_t) 0;
+    std::unique_ptr<q4::thread_pool> step_pool_;
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<uint8_t>             rec_h_;
     q4_fwd                           f_;
