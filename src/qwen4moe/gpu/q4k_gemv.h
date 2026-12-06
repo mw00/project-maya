@@ -199,6 +199,156 @@ Q4_DEV void q4k_gemv_dot_vec(const q4_item & it, const uint8_t * row, int n, con
         }
     }
 }
+
+// The element types' GEMV for few rows (q4g_gemv picks it below 4096 rows): NT / 16 rows a work-group, each row's
+// 16-lane group running the canonical chains (q4k_gemv_dot's products in its order: lane l's segments of 32, in
+// increasing order, across the chunks), over its rows and the T columns of x staged in group memory C inputs at a
+// time (C a multiple of 512: every lane's segments of a chunk lie in it) by every thread of the work-group with
+// 16-byte loads. A lane of the plain kernel waits on its segments one after another - n / 512 loads in a row, which
+// a matrix of 4 or 256 rows over 8192 inputs (the hyper-connections' projections) cannot hide behind other rows;
+// here a chunk's loads are all in flight at once. Group memory: TC * C floats, then NT / 16 rows of C values.
+// The caller checks what q4k_gemv_dot_vec needs (n a multiple of 32, at least 512, the row and every column of x
+// 16-byte aligned) and that the rows' byte length is a multiple of 16.
+// 16 bytes from global to group memory: an asynchronous copy where the device has them (sm_80 on: cp.async, many in
+// flight a thread), a load and a store elsewhere; q4k_cp_wait waits for the thread's copies (a barrier follows)
+Q4_DEV void q4k_cp16(void * lds_dst, const void * src) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned d = (unsigned) __cvta_generic_to_shared(lds_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+#    else
+    *reinterpret_cast<uint4 *>(lds_dst) = *reinterpret_cast<const uint4 *>(src);
+#    endif
+}
+
+Q4_DEV void q4k_cp_wait() {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_all;\n" ::);
+#    endif
+}
+
+template <int NT, uint32_t TYPE, int TC>
+Q4_DEV void q4k_gemv_lds(const q4_item & it, unsigned char * lds, const q4a_mm & a, int C) {
+    static_assert(q4k_gemv_vec_type<TYPE>, "q4k_gemv_lds: the element types");
+    constexpr int R   = NT / 16;
+    constexpr int EB  = TYPE == q4::T_F32 ? 4 : 2;
+    constexpr int SWB = 32 * EB + 16;  // a segment's weights in group memory, 16 bytes of padding after them
+    constexpr int SXF = 36;            // a segment's inputs, 4 floats of padding (the lanes' reads 16 apart: no bank
+                                       // conflicts)
+    constexpr int UPS = 32 * EB / 16;  // 16-byte units of a segment's weights
+    const int     nsc = C / 32;        // segments a chunk
+    float *       xs  = reinterpret_cast<float *>(lds);                                  // [TC][nsc][SXF]
+    uint8_t *     ws  = lds + (size_t) TC * (size_t) nsc * SXF * 4u;                    // [R][nsc][SWB]
+    const int     tid = it.tid();
+    const int     g   = q4_group16(it), l = q4_lane16(it);
+    const int     r0  = it.bx() * R;
+    const int     n   = a.w.n_in;
+    const bool    live = r0 + g < a.w.n_out;
+    const float * x[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        x[t] = a.x + (int64_t) q4k_mm_col(a, t) * a.ldx;
+    }
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int c0 = 0; c0 < n; c0 += C) {
+        const int cn = n - c0 < C ? n - c0 : C;
+        const int ns = cn / 32;
+        q4_sync(it);  // (the chunk before is read)
+        for (int row = 0; row < R; ++row) {
+            if (r0 + row >= a.w.n_out) {
+                break;
+            }
+            const uint8_t * src = a.w.data + (uint64_t) (r0 + row) * a.w.row_bytes + (uint64_t) c0 * EB;
+            uint8_t *       dst = ws + (size_t) row * nsc * SWB;
+#    pragma unroll 8
+            for (int u = tid; u < ns * UPS; u += NT) {
+                q4k_cp16(dst + (size_t) (u / UPS) * SWB + (size_t) (u % UPS) * 16u, src + (size_t) u * 16u);
+            }
+        }
+        for (int t = 0; t < TC && t < a.T; ++t) {
+            float * dst = xs + (size_t) t * nsc * SXF;
+#    pragma unroll 8
+            for (int u = tid; u < ns * 8; u += NT) {
+                q4k_cp16(dst + (u / 8) * SXF + (u % 8) * 4, x[t] + c0 + 4 * u);
+            }
+        }
+        q4k_cp_wait();
+        q4_sync(it);
+        if (live) {
+            for (int sg = l; sg < ns; sg += 16) {
+                float           v[32];
+                const uint8_t * wp = ws + ((size_t) g * nsc + sg) * SWB;
+                if (TYPE == q4::T_F32) {
+                    Q4_UNROLL
+                    for (int q = 0; q < 8; ++q) {
+                        const float4 f = reinterpret_cast<const float4 *>(wp)[q];
+                        v[4 * q]       = f.x;
+                        v[4 * q + 1]   = f.y;
+                        v[4 * q + 2]   = f.z;
+                        v[4 * q + 3]   = f.w;
+                    }
+                } else {
+                    Q4_UNROLL
+                    for (int q = 0; q < 4; ++q) {
+                        const uint4    u    = reinterpret_cast<const uint4 *>(wp)[q];
+                        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+                        Q4_UNROLL
+                        for (int k = 0; k < 4; ++k) {
+                            if (TYPE == q4::T_F16) {
+                                v[8 * q + 2 * k]     = q4d_f16(w[k] & 0xffffu);
+                                v[8 * q + 2 * k + 1] = q4d_f16(w[k] >> 16);
+                            } else {
+                                v[8 * q + 2 * k]     = q4_as_f32(w[k] << 16);
+                                v[8 * q + 2 * k + 1] = q4_as_f32(w[k] & 0xffff0000u);
+                            }
+                        }
+                    }
+                }
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    const float4 * xp = reinterpret_cast<const float4 *>(xs + ((size_t) t * nsc + sg) * SXF);
+                    Q4_UNROLL
+                    for (int q = 0; q < 8; ++q) {
+                        const float4 xv = xp[q];
+                        acc[t]          = q4_fma(v[4 * q], xv.x, acc[t]);
+                        acc[t]          = q4_fma(v[4 * q + 1], xv.y, acc[t]);
+                        acc[t]          = q4_fma(v[4 * q + 2], xv.z, acc[t]);
+                        acc[t]          = q4_fma(v[4 * q + 3], xv.w, acc[t]);
+                    }
+                }
+            }
+        }
+    }
+    // every lane of the sub-group reduces (rule R5), rows past the end included
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = q4_sum16(it, acc[t]);
+    }
+    if (live) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (l == t && t < a.T) {
+                q4k_mm_store<TYPE>(a, r0 + g, t, acc[t]);
+            }
+        }
+    }
+}
+
+// the group memory of q4k_gemv_lds for C inputs (segments padded) and its chunk: as many inputs as 48 KB holds (a
+// multiple of 512), at most n rounded up
+template <int NT> inline size_t q4k_gemv_lds_bytes(uint32_t type, int TC, int C) {
+    return (size_t) (C / 32) * (size_t) (TC * 36 * 4 + (NT / 16) * (32 * (type == q4::T_F32 ? 4 : 2) + 16));
+}
+
+template <int NT> inline int q4k_gemv_lds_chunk(uint32_t type, int TC, int n) {
+    const size_t per = q4k_gemv_lds_bytes<NT>(type, TC, 32);
+    int          c   = (int) (49152 / per) * 32 / 512 * 512;
+    const int    nr  = (n + 511) / 512 * 512;
+    return c < nr ? c : nr;
+}
 #endif
 
 template <int NT, uint32_t TYPE, int TC>
