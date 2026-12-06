@@ -784,8 +784,10 @@ void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64
         return;
     }
     if (w.x3t != nullptr) {  // EXL3 (q4_exl3.h): the output tiles spread over the pool
+        // the kernel lane's vector level for the products (none: the scalar path, as the plain FP32 one)
         exl3_matmul_parts(*w.x3t, w.slice, x, xs, T, y, ys,
-                          [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); });
+                          [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); },
+                          lane != nullptr ? (int) lane->level : 0);
         return;
     }
     if (lane != nullptr) {  // [cpu lane]
@@ -1850,7 +1852,86 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
         gu.resize((size_t) (T * k0 * 2 * nff));
     }
     vecf act((size_t) (T * k0 * nff)), down((size_t) (T * k0 * n_embd));
-    {
+    // EXL3 experts (q4_exl3.h): every selected expert's gate and up products, and the shared expert's, as one batch
+    // on the pool, then every down product as another - two parallel jobs a layer instead of one a matrix
+    const bool exl3_e  = !merged && exl3_ffn && !dumping();  // (the dumps read every product: the per-expert path)
+    const bool exl3_sh = exl3_e && L.down_sh && L.up_sh.x3t && L.gate_sh.x3t && L.down_sh.x3t;
+    const int64_t nsh0 = exl3_sh ? L.up_sh.n_out : 0;
+    vecf sh_up((size_t) (T * nsh0)), sh_gt((size_t) (T * nsh0)), sh_dn((size_t) (exl3_sh ? T * n_embd : 0));
+    if (exl3_e) {
+        const int simd = lane != nullptr ? (int) lane->level : 0;
+        auto      par  = [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); };
+        std::vector<std::vector<int64_t>> users((size_t) ne);  // slot = t*k0 + j
+        for (int64_t s = 0; s < T * k0; ++s) {
+            users[(size_t) sel[s]].push_back(s);
+        }
+        std::vector<int64_t> off((size_t) ne, -1);  // each used expert's first row in the packed buffers
+        int64_t              nrows = 0;
+        for (int64_t e = 0; e < ne; ++e) {
+            if (!users[(size_t) e].empty()) {
+                off[(size_t) e] = nrows;
+                nrows += (int64_t) users[(size_t) e].size();
+            }
+        }
+        vecf xp((size_t) (nrows * n_embd)), gp((size_t) (nrows * nff)), upk((size_t) (nrows * nff)),
+            dp((size_t) (nrows * n_embd));
+        std::vector<exl3_job> jobs;
+        for (int64_t e = 0; e < ne; ++e) {
+            const auto & us = users[(size_t) e];
+            if (us.empty()) {
+                continue;
+            }
+            const int64_t o = off[(size_t) e], m = (int64_t) us.size();
+            for (int64_t r = 0; r < m; ++r) {
+                const int64_t t = us[(size_t) r] / k0;
+                std::copy(cur + t * n_embd, cur + (t + 1) * n_embd, xp.begin() + (o + r) * n_embd);
+            }
+            const wmat & wg = L.gate_e[(size_t) e];
+            const wmat & wu = L.up_e[(size_t) e];
+            jobs.push_back({wg.x3t, wg.slice, xp.data() + o * n_embd, n_embd, m, gp.data() + o * nff, nff});
+            jobs.push_back({wu.x3t, wu.slice, xp.data() + o * n_embd, n_embd, m, upk.data() + o * nff, nff});
+        }
+        if (exl3_sh) {
+            jobs.push_back({L.gate_sh.x3t, 0, cur, n_embd, T, sh_gt.data(), nsh0});
+            jobs.push_back({L.up_sh.x3t, 0, cur, n_embd, T, sh_up.data(), nsh0});
+        }
+        exl3_matmul_batch(jobs, par, simd);
+        for (int64_t i = 0; i < nrows * nff; ++i) {  // swiglu: silu(gate) * up
+            gp[(size_t) i] = op_silu(gp[(size_t) i]) * upk[(size_t) i];
+        }
+        jobs.clear();
+        for (int64_t e = 0; e < ne; ++e) {
+            if (off[(size_t) e] < 0) {
+                continue;
+            }
+            const int64_t o = off[(size_t) e], m = (int64_t) users[(size_t) e].size();
+            const wmat &  wd = L.down_e[(size_t) e];
+            jobs.push_back({wd.x3t, wd.slice, gp.data() + o * nff, nff, m, dp.data() + o * n_embd, n_embd});
+        }
+        vecf sh_act;
+        if (exl3_sh) {
+            sh_act.resize(sh_gt.size());
+            for (size_t i = 0; i < sh_gt.size(); ++i) {
+                sh_act[i] = op_silu(sh_gt[i]) * sh_up[i];
+            }
+            jobs.push_back({L.down_sh.x3t, 0, sh_act.data(), nsh0, T, sh_dn.data(), n_embd});
+        }
+        exl3_matmul_batch(jobs, par, simd);
+        if (exl3_sh) {
+            sh_gt.swap(sh_act);  // (sh_gt now holds the swiglu, as the shared expert's code below keeps it)
+        }
+        // back into the slots' order (the arrays the dumps and the sums below read)
+        for (int64_t e = 0; e < ne; ++e) {
+            const auto & us = users[(size_t) e];
+            for (size_t r = 0; r < us.size(); ++r) {
+                const int64_t s = us[r], row = off[(size_t) e] + (int64_t) r;
+                std::copy(gp.begin() + row * nff, gp.begin() + (row + 1) * nff, act.begin() + s * nff);
+                std::copy(upk.begin() + row * nff, upk.begin() + (row + 1) * nff, upe.begin() + s * nff);
+                std::copy(dp.begin() + row * n_embd, dp.begin() + (row + 1) * n_embd, down.begin() + s * n_embd);
+            }
+        }
+        // (gte keeps zeros: only the dumps read the gate products, and a run that dumps takes the per-expert path)
+    } else {
         std::vector<std::vector<int64_t>> users((size_t) ne);  // slot = t*k0 + j
         for (int64_t s = 0; s < T * k0; ++s) {
             users[(size_t) sel[s]].push_back(s);
@@ -1935,19 +2016,25 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
     }
     dump("ffn_moe_out", il, moe.data(), n_embd, T);
 
-    // shared expert, scaled by a sigmoid gate of its own
+    // shared expert, scaled by a sigmoid gate of its own (an EXL3 one was computed with the routed experts above)
     const int64_t nsh = L.up_sh.n_out;
     vecf          up((size_t) (T * nsh)), gt((size_t) (T * nsh));
-    matmul(L.up_sh, cur, n_embd, T, up.data(), nsh);
-    dump("ffn_up", il, up.data(), nsh, T);
-    matmul(L.gate_sh, cur, n_embd, T, gt.data(), nsh);
-    dump("ffn_gate", il, gt.data(), nsh, T);
-    for (int64_t i = 0; i < T * nsh; ++i) {
-        gt[i] = op_silu(gt[i]) * up[i];
+    vecf          sh((size_t) (T * n_embd));
+    if (exl3_sh) {
+        up.swap(sh_up);
+        gt.swap(sh_gt);
+        sh.swap(sh_dn);
+    } else {
+        matmul(L.up_sh, cur, n_embd, T, up.data(), nsh);
+        dump("ffn_up", il, up.data(), nsh, T);
+        matmul(L.gate_sh, cur, n_embd, T, gt.data(), nsh);
+        dump("ffn_gate", il, gt.data(), nsh, T);
+        for (int64_t i = 0; i < T * nsh; ++i) {
+            gt[i] = op_silu(gt[i]) * up[i];
+        }
+        dump("ffn_swiglu", il, gt.data(), nsh, T);
+        matmul(L.down_sh, gt.data(), nsh, T, sh.data(), n_embd);
     }
-    dump("ffn_swiglu", il, gt.data(), nsh, T);
-    vecf sh((size_t) (T * n_embd));
-    matmul(L.down_sh, gt.data(), nsh, T, sh.data(), n_embd);
     dump("ffn_shexp", il, sh.data(), n_embd, T);
     vecf sg((size_t) T);
     matmul(L.shexp_gate_inp, cur, n_embd, T, sg.data(), 1);

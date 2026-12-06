@@ -6,6 +6,9 @@
 
 #include "q4_exl3.h"
 
+#include "cpu/q4_cpu.h"
+#include "cpu/q4_exl3_simd.h"
+
 #include "q4_check.h"
 #include "q4_os.h"
 #include "q4_quant.h"
@@ -117,6 +120,32 @@ const tile_layout & layout_of(int K) {
 
 }  // namespace
 
+namespace cpu {
+
+const exl3_layout & exl3_layout_of(int K) {
+    static exl3_layout     k[8];
+    static std::once_flag  once[8];
+    if (K < 1 || K > 8) {
+        throw error("EXL3: " + std::to_string(K) + " bits a weight");
+    }
+    std::call_once(once[K - 1], [K] {
+        const tile_layout & t = layout_of(K);
+        exl3_layout &       L = k[K - 1];
+        int                 n[16] = {0};
+        for (int p = 0; p < 256; ++p) {
+            L.i0[p]  = t.i0[p];
+            L.i1[p]  = t.i1[p];
+            L.sh[p]  = t.sh[p];
+            L.row[p] = k_perm.p[p] / 16;
+            L.col[p] = k_perm.p[p] % 16;
+            L.col_pos[L.col[p]][n[L.col[p]]++] = p;
+        }
+    });
+    return k[K - 1];
+}
+
+}  // namespace cpu
+
 void exl3_decode_tile(const uint8_t * tile, int K, const float * codebook, float * out256) {
     // the stream as 32-bit words, each the little-endian pair of two 16-bit words of the file; bits read MSB first
     const int nw = 8 * K;
@@ -153,6 +182,8 @@ struct exl3_dims {
     const uint8_t * trellis;
     const uint16_t *suh, *svh;
     const float *   cb;
+    int             cbi  = 2;  // the codebook's number
+    int             simd = 0;  // 0 the scalar path, 1 AVX2, 2 AVX-512 (cpu/q4_exl3_simd.h)
 };
 
 exl3_dims dims_of(const gguf_tensor & w, int64_t slice) {
@@ -169,11 +200,20 @@ exl3_dims dims_of(const gguf_tensor & w, int64_t slice) {
     d.suh     = w.x3->suh + (uint64_t) slice * (uint64_t) d.n_in;
     d.svh     = w.x3->svh + (uint64_t) slice * (uint64_t) d.n_out;
     d.cb      = exl3_codebook(w.x3->cb);
+    d.cbi     = w.x3->cb;
     return d;
 }
 
 // xh = H(x * suh) per block of 128, for T inputs
 void input_transform(const exl3_dims & d, const float * x, int64_t xs, int64_t T, float * xh) {
+#if defined(Q4_EXL3_SIMD)
+    if (d.simd > 0) {  // the same bits as below
+        for (int64_t t = 0; t < T; ++t) {
+            (d.simd == 2 ? cpu::exl3_in_avx512 : cpu::exl3_in_avx2)(x + t * xs, d.suh, d.n_in, xh + t * d.n_in);
+        }
+        return;
+    }
+#endif
     for (int64_t t = 0; t < T; ++t) {
         float * o = xh + t * d.n_in;
         for (int64_t i = 0; i < d.n_in; ++i) {
@@ -187,6 +227,16 @@ void input_transform(const exl3_dims & d, const float * x, int64_t xs, int64_t T
 
 // yr[t][o] for the output tile columns [nb0, nb1): sum over the inputs in order (tile rows, then rows in a tile)
 void tile_columns(const exl3_dims & d, const float * xh, int64_t T, int64_t nb0, int64_t nb1, float * yr) {
+#if defined(Q4_EXL3_SIMD)
+    if (d.simd == 2) {
+        cpu::exl3_cols_avx512(cpu::exl3_layout_of(d.K), d.trellis, d.K, d.cbi, d.n_in, d.n_out, xh, T, nb0, nb1, yr);
+        return;
+    }
+    if (d.simd == 1) {
+        cpu::exl3_cols_avx2(cpu::exl3_layout_of(d.K), d.trellis, d.K, d.cbi, d.n_in, d.n_out, xh, T, nb0, nb1, yr);
+        return;
+    }
+#endif
     const uint64_t tb = exl3_tile_bytes(d.K);
     float          tile[256];
     std::vector<float> acc((size_t) (T * 16));
@@ -213,6 +263,14 @@ void tile_columns(const exl3_dims & d, const float * xh, int64_t T, int64_t nb0,
 
 // y = H(yr) * svh per block of 128
 void output_transform(const exl3_dims & d, float * yr, int64_t T, float * y, int64_t ys) {
+#if defined(Q4_EXL3_SIMD)
+    if (d.simd > 0) {  // the same bits as below
+        for (int64_t t = 0; t < T; ++t) {
+            (d.simd == 2 ? cpu::exl3_out_avx512 : cpu::exl3_out_avx2)(yr + t * d.n_out, d.svh, d.n_out, y + t * ys);
+        }
+        return;
+    }
+#endif
     for (int64_t t = 0; t < T; ++t) {
         float * r = yr + t * d.n_out;
         for (int64_t b = 0; b < d.n_out; b += 128) {
@@ -224,14 +282,31 @@ void output_transform(const exl3_dims & d, float * yr, int64_t T, float * y, int
     }
 }
 
+// the vector lane to use: the one asked for if this CPU runs it (and the build has it), else the best below
+int simd_level(int asked) {
+#if defined(Q4_EXL3_SIMD)
+    const cpu::cpu_features & f = cpu::features();
+    const int best = cpu::runs_avx512(f) ? 2 : cpu::runs_avx2(f) ? 1 : 0;
+    return asked < 0 ? best : std::min(asked, best);
+#else
+    (void) asked;
+    return 0;
+#endif
+}
+
 }  // namespace
 
+int exl3_simd_best() {
+    return simd_level(-1);
+}
+
 void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
-                 int n_threads) {
+                 int n_threads, int simd) {
     if (T <= 0) {
         return;
     }
-    const exl3_dims    d = dims_of(w, slice);
+    exl3_dims d = dims_of(w, slice);
+    d.simd      = simd_level(simd);
     std::vector<float> xh((size_t) (T * d.n_in)), yr((size_t) (T * d.n_out));
     input_transform(d, x, xs, T, xh.data());
     const int nth = std::max(1, std::min<int>(n_threads, (int) d.nt));
@@ -251,15 +326,72 @@ void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t 
 }
 
 void exl3_matmul_parts(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y,
-                       int64_t ys, const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par) {
+                       int64_t ys, const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par,
+                       int simd) {
     if (T <= 0) {
         return;
     }
-    const exl3_dims    d = dims_of(w, slice);
+    exl3_dims d = dims_of(w, slice);
+    d.simd      = simd_level(simd);
     std::vector<float> xh((size_t) (T * d.n_in)), yr((size_t) (T * d.n_out));
     input_transform(d, x, xs, T, xh.data());
     par(d.nt, [&](int64_t a, int64_t b) { tile_columns(d, xh.data(), T, a, b, yr.data()); });
     output_transform(d, yr.data(), T, y, ys);
+}
+
+void exl3_matmul_batch(const std::vector<exl3_job> & jobs,
+                       const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par,
+                       int simd) {
+    const int              lvl = simd_level(simd);
+    std::vector<exl3_dims> d;
+    std::vector<int64_t>   x_off, y_off, nt_off;  // each job's place in xh / yr and in the tile columns
+    int64_t                nx = 0, ny = 0, ncols = 0;
+    for (const exl3_job & j : jobs) {
+        d.push_back(dims_of(*j.w, j.slice));
+        d.back().simd = lvl;
+        x_off.push_back(nx);
+        y_off.push_back(ny);
+        nt_off.push_back(ncols);
+        nx += j.T * d.back().n_in;
+        ny += j.T * d.back().n_out;
+        ncols += j.T > 0 ? d.back().nt : 0;
+    }
+    if (ncols == 0) {
+        return;
+    }
+    std::vector<float> xh((size_t) nx), yr((size_t) ny);
+    const bool         wide = nx > (int64_t) 1 << 16;  // (the transforms on the pool only when they are not small)
+    auto               in   = [&](int64_t a, int64_t b) {
+        for (int64_t k = a; k < b; ++k) {
+            if (jobs[(size_t) k].T > 0) {
+                input_transform(d[(size_t) k], jobs[(size_t) k].x, jobs[(size_t) k].xs, jobs[(size_t) k].T,
+                                xh.data() + x_off[(size_t) k]);
+            }
+        }
+    };
+    wide ? par((int64_t) jobs.size(), in) : in(0, (int64_t) jobs.size());
+    par(ncols, [&](int64_t a, int64_t b) {
+        // the jobs whose tile columns [nt_off, nt_off + nt) meet [a, b)
+        for (size_t k = 0; k < jobs.size(); ++k) {
+            if (jobs[k].T <= 0) {
+                continue;
+            }
+            const int64_t lo = std::max(a, nt_off[k]), hi = std::min(b, nt_off[k] + d[k].nt);
+            if (lo < hi) {
+                tile_columns(d[k], xh.data() + x_off[k], jobs[k].T, lo - nt_off[k], hi - nt_off[k],
+                             yr.data() + y_off[k]);
+            }
+        }
+    });
+    auto out = [&](int64_t a, int64_t b) {
+        for (int64_t k = a; k < b; ++k) {
+            if (jobs[(size_t) k].T > 0) {
+                output_transform(d[(size_t) k], yr.data() + y_off[(size_t) k], jobs[(size_t) k].T, jobs[(size_t) k].y,
+                                 jobs[(size_t) k].ys);
+            }
+        }
+    };
+    wide ? par((int64_t) jobs.size(), out) : out(0, (int64_t) jobs.size());
 }
 
 void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out) {
@@ -268,7 +400,7 @@ void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out) {
     std::vector<float> e((size_t) d.n_in, 0.0f), col((size_t) d.n_out);
     for (int64_t i = 0; i < d.n_in; ++i) {
         e[(size_t) i] = 1.0f;
-        exl3_matmul(w, slice, e.data(), d.n_in, 1, col.data(), d.n_out, 1);
+        exl3_matmul(w, slice, e.data(), d.n_in, 1, col.data(), d.n_out, 1, 0);  // (the scalar path: exact sums)
         e[(size_t) i] = 0.0f;
         for (int64_t o = 0; o < d.n_out; ++o) {
             out[o * d.n_in + i] = col[(size_t) o];

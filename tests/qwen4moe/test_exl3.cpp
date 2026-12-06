@@ -10,6 +10,10 @@
 //             ngram_codec.dequant_rows, float for float
 //   matmul    exl3_matmul = the dequantized matrix times x (double), single- and multi-threaded alike
 //   codebook  MUL1 values in [-10.4, 3.5], every entry an FP16 value
+//   lanes     every bitrate and codebook on random matrices through the CPU's vector lanes (AVX2, AVX-512, those this
+//             CPU runs) against the scalar path (their transforms, tile products and sums), within 1e-5 of the
+//             largest |y|
+//   batch     exl3_matmul_batch of several matrices = each one's exl3_matmul, bit for bit
 
 #include "q4_check.h"
 #include "q4_exl3.h"
@@ -17,6 +21,8 @@
 #include "q4_quant.h"
 
 #include <cmath>
+#include <functional>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -199,6 +205,101 @@ void codebook() {
     CHECKF(lo > -10.5f && hi < 3.6f && not16 == 0, "MUL1: range [%g, %g], %d values not FP16", lo, hi, not16);
 }
 
+// a random EXL3 matrix: its tensor and the storage it points into
+struct rnd_mat {
+    std::vector<uint8_t>  tr;
+    std::vector<uint16_t> suh, svh;
+    q4::exl3_side         side;
+    q4::gguf_tensor       t;
+    rnd_mat(std::mt19937 & r, int K, int cb, int64_t n_in, int64_t n_out, int64_t slices = 1) {
+        tr.resize(q4::exl3_slice_bytes(K, n_in, n_out) * (uint64_t) slices);
+        for (uint8_t & b : tr) {
+            b = (uint8_t) r();
+        }
+        suh.resize((size_t) (n_in * slices));
+        svh.resize((size_t) (n_out * slices));
+        for (uint16_t & h : suh) {
+            h = q4::fp32_to_fp16(((r() & 1) ? 1.0f : -1.0f) * (0.5f + (float) (r() % 100) / 100.0f));
+        }
+        for (uint16_t & h : svh) {
+            h = q4::fp32_to_fp16(((r() & 1) ? 1.0f : -1.0f) * (0.5f + (float) (r() % 100) / 100.0f));
+        }
+        side.K   = K;
+        side.cb  = cb;
+        side.suh = suh.data();
+        side.svh = svh.data();
+        t.name   = "rnd";
+        t.n_dims = 3;
+        t.ne[0]  = n_in;
+        t.ne[1]  = n_out;
+        t.ne[2]  = slices;
+        t.type   = q4::T_EXL3_BASE + (uint32_t) K;
+        t.data   = tr.data();
+        t.nbytes = tr.size();
+        t.x3     = &side;
+    }
+};
+
+void lanes() {
+    const int best = q4::exl3_simd_best();
+    std::printf("lanes: this CPU runs up to %s\n", best == 2 ? "AVX-512" : best == 1 ? "AVX2" : "the scalar path");
+    std::mt19937 r(7);
+    int          n = 0;
+    for (int K = 1; K <= 8; ++K) {
+        for (int cb = 0; cb <= 2; ++cb) {
+            for (int64_t shp = 0; shp < 2; ++shp) {
+                const int64_t n_in = shp ? 256 : 128, n_out = shp ? 384 : 256, T = shp ? 3 : 1;
+                rnd_mat       m(r, K, cb, n_in, n_out);
+                std::vector<float> x((size_t) (T * n_in));
+                for (float & v : x) {
+                    v = (float) ((int) (r() % 2001) - 1000) / 700.0f;
+                }
+                std::vector<float> y0((size_t) (T * n_out));
+                q4::exl3_matmul(m.t, 0, x.data(), n_in, T, y0.data(), n_out, 1, 0);
+                double mx = 0.0;
+                for (float v : y0) {
+                    mx = std::max(mx, (double) std::fabs(v));
+                }
+                for (int lvl = 1; lvl <= best; ++lvl) {
+                    std::vector<float> y((size_t) (T * n_out));
+                    q4::exl3_matmul(m.t, 0, x.data(), n_in, T, y.data(), n_out, 2, lvl);
+                    double worst = 0.0;
+                    for (size_t i = 0; i < y.size(); ++i) {
+                        worst = std::max(worst, std::fabs((double) y[i] - (double) y0[i]));
+                    }
+                    CHECKF(worst <= 1e-5 * mx, "lane %d, K %d, codebook %d, %lld x %lld: worst |d| %.3g of %.3g", lvl, K,
+                           cb, (long long) n_in, (long long) n_out, worst, mx);
+                    ++n;
+                }
+            }
+        }
+    }
+    std::printf("lanes: %d products against the scalar path\n", n);
+}
+
+void batch() {
+    std::mt19937 r(11);
+    rnd_mat      a(r, 4, 2, 256, 384), b(r, 3, 1, 128, 256), e(r, 4, 2, 512, 256, 3);
+    const int    best = q4::exl3_simd_best();
+    std::vector<float> xa(2 * 256), xb(128), xe(4 * 512);
+    for (auto * v : {&xa, &xb, &xe}) {
+        for (float & f : *v) {
+            f = (float) ((int) (r() % 2001) - 1000) / 900.0f;
+        }
+    }
+    std::vector<float> ya(2 * 384), yb(256), ye(4 * 256), wa(2 * 384), wb(256), we(4 * 256);
+    std::vector<q4::exl3_job> jobs = {{&a.t, 0, xa.data(), 256, 2, ya.data(), 384},
+                                      {&b.t, 0, xb.data(), 128, 1, yb.data(), 256},
+                                      {&e.t, 2, xe.data(), 512, 4, ye.data(), 256}};
+    auto serial = [](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { fn(0, n); };
+    q4::exl3_matmul_batch(jobs, serial, best);
+    q4::exl3_matmul(a.t, 0, xa.data(), 256, 2, wa.data(), 384, 1, best);
+    q4::exl3_matmul(b.t, 0, xb.data(), 128, 1, wb.data(), 256, 1, best);
+    q4::exl3_matmul(e.t, 2, xe.data(), 512, 4, we.data(), 256, 1, best);
+    CHECKF(ya == wa && yb == wb && ye == we, "batch: the results differ from the products one by one");
+    std::printf("batch: 3 products, bit for bit\n");
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +317,8 @@ int main() {
         matrix(g);
         rings(g);
         codebook();
+        lanes();
+        batch();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "test_exl3: %s\n", e.what());
         return 1;

@@ -52,15 +52,33 @@ void exl3_decode_tile(const uint8_t * tile, int K, const float * codebook, float
 void exl3_had128(float * x);
 
 // y[t * ys + o] = the matrix applied to x[t * xs + i], for T inputs; slice: which slice (expert) of a 3-D tensor.
-// n_threads > 1 spreads the output tiles over that many threads.
+// n_threads > 1 spreads the output tiles over that many threads. simd: the CPU's vector lane for the products - 0 the
+// scalar path, 1 AVX2, 2 AVX-512, -1 the best this CPU runs (a lane it cannot run falls back to the one below).
 void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
-                 int n_threads = 1);
+                 int n_threads = 1, int simd = -1);
+int exl3_simd_best();  // the lane simd = -1 takes on this CPU
 
 // The same with the output tile columns spread by par(n, fn), which runs fn(a, b) over [0, n) in parts (a thread pool's
 // parallel_for): the input and output transforms run on the calling thread.
 void exl3_matmul_parts(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y,
                        int64_t ys,
-                       const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par);
+                       const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par,
+                       int simd = -1);
+
+// A batch of independent products run as one parallel job (the experts of a layer): each product's input transform,
+// then the tile columns of all of them spread together by par, then each output transform. The same results as
+// exl3_matmul_parts product by product.
+struct exl3_job {
+    const gguf_tensor * w = nullptr;
+    int64_t             slice = 0;
+    const float *       x  = nullptr;
+    int64_t             xs = 0, T = 0;
+    float *             y  = nullptr;
+    int64_t             ys = 0;
+};
+void exl3_matmul_batch(const std::vector<exl3_job> & jobs,
+                       const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par,
+                       int simd = -1);
 
 // The full matrix of one slice as FP32 [n_out][n_in] (rows of outputs, as a GGUF matrix), for tests and small tensors.
 void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out);
