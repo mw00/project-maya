@@ -939,6 +939,7 @@ struct Glm5Model::FastState {
     GlmExpertHelper helper;   // opt-in, independent expert ownership on the secondary GPU
     uint8_t* helper_owned_d = nullptr;   // primary router excludes these experts from PCIe admission/prefetch
     uint64_t helper_swaps = 0;
+    uint64_t helper_kept = 0, helper_unkept = 0;   // a swap with no tier slot for the incoming expert: the outgoing one kept in a free slot of the tier / left to the pack
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
     std::atomic<uint64_t> helper_experts{0}, helper_routes{0}, helper_us{0};

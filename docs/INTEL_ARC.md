@@ -486,7 +486,10 @@ slots a MoE layer, empty after the warm. A prompt takes such an expert as the se
 
 Decode is the same in the four modes: the helper computes its own experts. At an idle boundary a swap that hands a
 tier slot's expert to the helper fetches the expert the helper gives up into that slot first, so the tier stays as
-large as it was. The three modes refuse an EXL3 pack (its experts are read by other calls than these paths make),
+large as it was; where the expert going to the helper has no slot of its own, the one leaving it is copied into a
+free slot of its layer's tier instead (since 2026-12-06), so that an expert which leaves a helper is not left to
+the pack alone - with no free slot the swap is as it was. The helper's line at the stop counts both kinds: "N
+outgoing experts kept in RAM, M left to the pack". The three modes refuse an EXL3 pack (its experts are read by other calls than these paths make),
 an expert larger than the link's 64 MiB stage (every insert of a planned helper travels through it), and a helper
 program built before the change, by name. The prompt exchange needs `MAYA_GLM_LINK_PROMPT` not to be 0.
 
@@ -515,6 +518,22 @@ times in the other modes and not once in `helper`. The cause is measured: the he
 through the exchange's call the same experts' sums are 1.55 % and 0.47 % from its own decode call's (the decode
 call's 1.2e-4 from the lead's) - and that is the integrated helper's prompt call too. The self-check covers that
 call now (`MAYA_GLM_HELPER_CHECK_PROMPT_TOL`, 0.1 by default: a fault is a large factor).
+
+**An expert that leaves a helper is kept in RAM (2026-12-06).** The swap named last in the paragraph before the
+measurements - the expert going to the helper has no tier slot - is rare by construction: `GlmExpertHelper::swaps`
+takes as a candidate an expert of the layer that neither the pool nor the helper holds and that was routed at least
+twice, and a tier slot has its tick moved when it is used, so an expert that stays hot keeps its slot and is in the
+tier at the boundary: its slot is handed to the expert the helper gives up. Counted in a start with the known-answer
+set (the helper's line at the stop): `p2p` 14 + 50 swaps and `helper` 18 + 30, and in each lead 0 outgoing experts
+kept by the new path and 0 left to the pack. (Until that count this document said a swap "can leave an expert with
+no copy anywhere but the pack (19 to 43 swaps a start)": none of the 112 was of that kind.) To see the path run,
+`MAYA_GLM_HELPER_KEEP_TEST=1` (debug, off by default) makes each chosen swap's incoming expert give its tier slot
+up before the loop, so every swap takes the new path. With it and `MAYA_GLM_TIER_VERIFY=1`, in a `p2p` start with
+the known-answer set: 21 + 49 swaps, 21 + 49 outgoing experts kept in RAM, 0 left to the pack; the device's tables
+read back after 1088 and 832 boundaries and held against the host's - no stale entry, no route through one; the
+helper's check as before (1.18e-4 and 9.56e-5); 13 of the 15 known answers (the two counting patterns), none lost
+from the run before the change, 11 of the 13 word for word its; the 2K prompt in 12.3 s and the 8K prompt in 19.7 s,
+the figures of `p2p` without the switch.
 
 **Measured: Maya-M with the same helpers (2026-12-06, through the server).** It starts in every mode now, `ram`
 included: an expert the helper takes that has no slot in the tier goes to it through the link's stage, which before
@@ -655,8 +674,6 @@ refuses them together).
   answer this model holds weakly moved - one of the fifteen known-answer patterns lost in one start and none in
   another, and sampled twenty times at temperature 1 its right answer came not once in that start against 7 and 8
   times in the other modes. The integrated helper's prompt call is the same code.
-- In `ssd`, `p2p` and `helper` a swap at a boundary can leave an expert with no copy anywhere but the pack (19 to
-  43 swaps a start on XS); in `ram` every expert had its copy in the tier.
 - `ssd` (`helper_prompt`) reads a helper's experts from the pack while a prompt runs: on XS a 2K prompt takes 27 s
   against 13 in `ram` and `p2p` (10.0 and 9.6 s of the two leads' time waited on the disk), an 8K prompt 29 s
   against 20.

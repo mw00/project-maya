@@ -3132,6 +3132,26 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         if (R.st[(size_t) rs] != FastState::kRHold && R.st[(size_t) rs] != FastState::kRHelper) primary[key] = 0;
     }
     const auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    // MAYA_GLM_HELPER_KEEP_TEST=1 (debug, off by default): before the loop every swap's incoming expert gives its tier
+    // slot up, so each swap takes the path of one whose incoming expert has no slot - on real traffic that path is
+    // rare, a hot expert keeping its slot - and under MAYA_GLM_TIER_VERIFY=1 (fast_boundary) its tables are checked
+    // at every boundary
+    static const bool keep_test = [] {
+        const char* v = getenv("MAYA_GLM_HELPER_KEEP_TEST");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (keep_test)
+        for (const auto& s : swaps) {
+            const int rs = F->ram_of[(size_t) s.in];
+            if (rs < 0) continue;
+            auto& R = F->rc[(size_t) F->layer_rc[(size_t) (s.in / g_.n_expert)]];
+            R.st[(size_t) rs] = FastState::kRFree;
+            R.key[(size_t) rs] = -1;
+            F->ram_of[(size_t) s.in] = -1;
+            const unsigned long long zero = 0;
+            if (!glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.in), &zero, sizeof(zero), cudaMemcpyHostToDevice),
+                                  "helper keep test: the incoming expert's RAM entry", err)) return false;
+        }
     for (const auto& s : swaps) {
         const int il = s.in / g_.n_expert;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
@@ -3140,10 +3160,31 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         // still owns them, and go into the slot the incoming one leaves - one expert for another, the tier as large as
         // it was)
         const bool hand_over = F->helper_planned && rs >= 0;
-        if (hand_over) {
+        // (and where the incoming expert has no tier slot either, the outgoing one is kept: its bytes go into a free
+        // slot of its layer's tier, so no later route reads them from the pack; with no free slot the swap is as it was)
+        int keep = -1;
+        const bool keep_in_tier = F->helper_planned && rs < 0 && !F->helper.integrated() && F->ram_of[(size_t) s.out] < 0;
+        if (keep_in_tier)
+            for (int s2 = 0; s2 < R.n && keep < 0; ++s2)
+                if (R.st[(size_t) s2] == FastState::kRFree) keep = s2;
+        const bool kept = keep >= 0;
+        if (hand_over || kept) {
             const int out = s.out;
             uint8_t* dst = F->stage[0];
             if (!F->helper.fetch(&out, 1, &dst, err)) return false;
+        }
+        if (kept) {   // the stage takes the incoming expert below: its copy into the tier comes first
+            std::memcpy(R.slot((size_t) keep), F->stage[0], F->L[(size_t) il].blob);
+            R.key[(size_t) keep] = s.out;
+            R.tick[(size_t) keep] = F->clock;
+            R.st[(size_t) keep] = FastState::kRHold;
+            F->ram_of[(size_t) s.out] = keep;
+            const unsigned long long ptr = (unsigned long long) (R.slot((size_t) keep));
+            if (!glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.out), &ptr, sizeof(ptr), cudaMemcpyHostToDevice),
+                                 "helper kept expert's RAM entry", err)) return false;
+            ++F->helper_kept;
+        } else if (keep_in_tier) {
+            ++F->helper_unkept;
         }
         const uint8_t* src = rs >= 0 ? R.slot((size_t) rs) : F->stage[0];
         if (rs < 0) for (int role = 0; role < 3; ++role) fast_read_part(il, s.in % g_.n_expert, role, F->stage[0], 0, 1);
@@ -5694,9 +5735,10 @@ void Glm5Model::fast_destroy() {
     win_lanes_stop();   // (after the service thread: it hands them their routes)
     F->cpu_pool.reset();
     if (F->helper.device() >= 0) {
-        std::fprintf(stderr, "glm helper: CUDA%d computed %llu experts in %llu routes, %.1f ms, %llu cache swaps\n", F->helper.device(),
+        std::fprintf(stderr, "glm helper: CUDA%d computed %llu experts in %llu routes, %.1f ms, %llu cache swaps, %llu outgoing experts kept in RAM, %llu left to the pack\n", F->helper.device(),
                      (unsigned long long) F->helper_experts.load(), (unsigned long long) F->helper_routes.load(),
-                     (double) F->helper_us.load() / 1000.0, (unsigned long long) F->helper_swaps);
+                     (double) F->helper_us.load() / 1000.0, (unsigned long long) F->helper_swaps,
+                     (unsigned long long) F->helper_kept, (unsigned long long) F->helper_unkept);
         if (F->helper_overlap)
             std::fprintf(stderr, "glm helper overlap: CUDA%d beside the CPU lane in %llu routes: the CPU lane's %.1f ms ran "
                                  "while the helper worked, then %.1f ms waiting for it; saved %s ms (each route's min of the "
