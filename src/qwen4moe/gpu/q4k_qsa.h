@@ -3,7 +3,8 @@
 // gpu/q4k_qsa.h - the QSA indexer kernel bodies (docs/qwen4moe/GPU_DESIGN.md 4.8.3, 4.8.5, 4.8.6):
 //   q4k_qsa_pool<64>    the pools a step completes: members summed in order, *(1/kp), RMSNorm, *idx_k_norm, RoPE at
 //                       the pool's row, the pooled key written in the KV type;
-//   q4k_qsa_tail<64>    the step's raw keys of the unfinished pool into the per-sequence state, in the KV type;
+//   q4k_qsa_tail<64>    the step's raw keys into the per-sequence state: every cell's whole-cell row (ka) and the
+//                       unfinished pool, in the KV type;
 //   q4k_qsa_score<256>  scores of the visible pools of one token: sum over heads of max(q_h . k_p, 0)*wgt;
 //   q4k_qsa_topk<512>   the n_top best by (score descending, pool ascending): radix select on the order-preserving
 //                       key of the score (11, 11 and 10 bits), the picks written ascending.
@@ -82,7 +83,9 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
     const int       c0 = st.n_pools * a.kp > st.n0 ? st.n_pools * a.kp : st.n0;
     const int       g = q4_group16(it), l = q4_lane16(it), n = a.idim;
     float *         buf = reinterpret_cast<float *>(lds) + g * n;
-    for (int cb = c0; cb < c1; cb += NT / 16) {
+    // every cell of the step: its whole-cell row (docs/qwen4moe/STATE.md 2, when the backend keeps them), then the
+    // cells that completed no pool yet into the unfinished block
+    for (int cb = st.n0; cb < c1; cb += NT / 16) {
         const int  c  = cb + g;
         const bool on = c < c1;
         if (on) {
@@ -92,7 +95,12 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
             }
         }
         q4_sync(it);
-        if (on) {
+        if (on && a.ka.base != nullptr) {
+            q4k_kv_store(it, buf, q4a_state_at(a.ka, st.slot) + (uint64_t) c * q4a_kv_row_bytes(a.kv.kv_type, n),
+                         a.kv.kv_type, n);
+        }
+        q4_sync(it);
+        if (on && c >= c0) {
             q4k_kv_store(it, buf, q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n), a.kv.kv_type, n);
         }
         q4_sync(it);

@@ -2,13 +2,13 @@
 //
 // q4_dev_forward.h - the schedule of one GPU step (docs/qwen4moe/GPU_DESIGN.md 4.13) and what it runs on (G12):
 //   - q4a_fb / q4_dev_fb: G12's own small device kernels for the kernel families whose packages have not landed yet
-//     (G6 hyper-connections, G7 MoE, G8 attention and QSA, G10 PLE, G11 head and MTP): correct, not fast. A backend's
+//     (G11 head and MTP) and the cell position table of the dense attention mask: correct, not fast. A backend's
 //     q4_dev_ops object also implements q4_dev_fb (gpu/q4g_backend.cu); the schedule finds it by dynamic_cast. When a
 //     package lands, the lead swaps the fallback calls of its family in q4_dev_forward.cpp for the package's
 //     q4_dev_ops method and drops the op here.
 //   - q4_fwd: the buffers and views of one device's step (made by q4_dev_backend.cpp), and q4_dev_forward_step().
-// The routing of the experts and the QSA top-k of a sparse step run on the host (the scores are read back): the
-// selections are then the CPU reference's own code on the device's scores.
+// The routing of the experts (G7) and the QSA top-k (G8) run on the device: a step reads nothing back before its
+// logits, and a decode step can be captured once and replayed (q4_dev_backend.cpp, design 6.3).
 //
 // Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - the qwen4exp graph. The code here is written for this
 // engine.
@@ -22,48 +22,31 @@
 
 class q4_expert_tiers;  // q4_dev_tiers.h
 
-// The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T is the host's (no graphs yet).
+// The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T, n0 and slot come from the device
+// record (seq), the grid is sized for seq.T_cap, so a captured step replays them (6.3).
 enum : int32_t {
-    q4fb_embed,        // y[t][s][:] = a[t][:]                          rows T, n = E, hc
-    q4fb_hc_mix,       // y[t][i] = (1/hc) sum_s a[t][s][i]*sigmoid(b[t][s][i])   a = xn, b = gate; T, n = E, hc
-    q4fb_hc_combine,   // y[t][s][i] = a[t][i]*(2*sigmoid(b[t][s])) + y[t][s][i]  a = blk, b = inject; T, n = E, hc
-    q4fb_kv_write,     // K (a) and V (b) rows [T][nkv*hd] of cells n0.. into the pages (kv)
-    q4fb_qsa_pool,     // the pools pool0 .. n_pools-1: mean of the raw keys (st: unfinished pool, a: kraw [T][idim]),
-                       // RMSNorm (eps) * w, rotated with the record's pool rows, into the pages (kv)
-    q4fb_qsa_keep,     // the raw keys (a) of the step's cells after the last complete pool into the state (st), and of
-                       // every step cell into the whole-cell rows (ka, when its base is not null)
-    q4fb_qsa_score,    // y[t][p] = sum_h max(q[t][h] . kpool[p], 0) * alpha for p < visible(t), -inf up to ldy
-                       // a = qn [T][ih*idim]; n = ih (heads), kv.hd = idim
-    q4fb_attn,         // attention of T queries (a = q [T][nh*hd]) over the kept cells, times sigmoid(b) (the gate,
-                       // ldb), into y [T][nh*hd]; idx: picked pools [T][n_top] (-1: none; nullptr: every visible cell)
-    q4fb_moe_gather,   // y[s][:] = a[s / k0][:]                        rows T*k0, n = E
-    q4fb_moe_combine,  // y[t] = sum_{j<k_il} a[t*k0+j]*w[t*k0+j] (+ b[t]*c[t])   n = E
-    q4fb_ple_gate,     // y[r] = sigmoid(sgn(s)*sqrt(max(|s|, 1e-6))), s = (a[r] . b[r]) * alpha, rows T*hc, n = E
-    q4fb_ple_gated,    // y[t][s][i] = a[t][i] * b[t*hc+s]
-    q4fb_ple_conv,     // the dilated causal conv of a [T][D] over the history (st), silu; y (res) += c + conv
-    q4fb_tap,          // y[t][i] = (sum_s a[t][s][i]) * alpha         T, n = E, hc (backend::tap_read)
-    q4fb_mtp_cat,      // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]   (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
+    q4fb_embed,     // y[t][s][:] = a[t][:]                                       rows T, n = E, hc
+    q4fb_tap,       // y[t][i] = (sum_s a[t][s][i]) * alpha                      T, n = E, hc (backend::tap_read)
+    q4fb_mtp_cat,   // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]        (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
+    q4fb_cell_pos,  // yi[slot][n0 + t][0..2] = the record's input positions (t, y, x) of input t; n_ctx: yi's cells
+    q4fb_moe_x,     // y[s][:] = a[s / k0][:] (row s of the prefill's gathered FFN input, s a slot) T * k_il, n = E
+    q4fb_moe_comb,  // y[t][:] = sum_j a[t * k0 + j][:] * wts[t][j] + b[t][:]    T, n = E, k_il slots
     q4fb_n_ops
 };
 
 struct q4a_fb {
     int32_t       op = 0;
-    int32_t       T = 0, n0 = 0, slot = 0, n = 0, hc = 1;
-    const float * a = nullptr;  int32_t lda = 0;
-    const float * b = nullptr;  int32_t ldb = 0;
-    const float * c = nullptr;  int32_t ldc = 0;
-    const float * w = nullptr;            // norm weight (qsa_pool), routing weights (moe_combine), conv taps (ple_conv)
-    float *       y = nullptr;  int32_t ldy = 0;
-    float         alpha = 1.0f, eps = 0.0f;
-    int32_t       k0 = 0, k_il = 0;       // moe: experts per token, experts summed
-    int32_t       kp = 0, n_pools = 0, pool0 = 0, n_top = 0;  // qsa
-    const int32_t * idx = nullptr;        // attn: picked pools [T][n_top]
-    const float * rope = nullptr;  int32_t n_rot = 0;  // qsa_pool: the pool rows [n_pools - pool0][n_rot]
-    int32_t       nh = 0, nkv = 0;        // attn: query heads, kv heads (hd: kv.hd)
-    int32_t       kern = 0, dil = 0, hist = 0;  // ple_conv
-    q4a_kv        kv{};                    // kv_write, qsa_pool, qsa_score, attn (pages, kp_off, k_off, v_off)
-    q4a_state     st{};                    // qsa_pool / qsa_keep (the unfinished pool), ple_conv (the history)
-    q4a_state     ka{};                    // qsa_keep: the whole-cell raw keys of this layer (base null: none kept)
+    q4a_seq       seq{};                  // the step record on the device; T_cap sizes the grid
+    int32_t       n = 0, hc = 1;
+    const float * a = nullptr;            // a row stride of n
+    const float * b = nullptr;
+    float *       y = nullptr;
+    float         alpha = 1.0f;
+    int32_t *     yi = nullptr;           // cell_pos: the cell position table [n_slots][n_ctx][3]
+    int32_t       n_ctx = 0;
+    int32_t       k0 = 0, k_il = 0;       // moe_x, moe_comb: the slots per input, the slots summed (in slot order)
+    const float * wts = nullptr;          // moe_comb: the routing weights [T][lwt]
+    int32_t       lwt = 0;
 };
 
 class q4_dev_fb {
@@ -72,7 +55,46 @@ class q4_dev_fb {
     virtual void fb(const q4_launch & l, const q4a_fb & a) = 0;
     // the canonical GEMV only (no fast path) for the next mm calls: true while repeatable
     virtual void set_fast(bool on) = 0;
+    // the prompt-sized mm (T > 8) may take the fast GEMM bodies (4.3) whatever its weight class: true while the
+    // batched prompt path runs (the bodies themselves are opt-in, MAYA_Q4_GPU_GEMM=f16|mma). The decode GEMV stays
+    // per class (set_fast)
+    virtual void set_prompt_fast(bool on) { (void) on; }
+    // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
+    // precision of the activation codes, a path a class does not have); 0: no class
+    virtual void set_fast_class(uint32_t cls) { (void) cls; }
+    // the device scratch of the fast path's quantised inputs, taken once at creation (no allocation inside a step):
+    // floats for T_cap columns of the widest input; an mm that needs more throws
+    virtual void reserve_fast(int dev, uint64_t floats) = 0;
 };
+
+// The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is
+// on by default only when the end-to-end check against the CPU reference (top-1, KL) passes with it.
+enum : uint32_t {
+    q4fast_head   = 1u << 0,  // the output head
+    q4fast_shexp  = 1u << 1,  // the shared expert's gate, up and down
+    q4fast_attn   = 1u << 2,  // attention q, k, v, o
+    q4fast_gdn    = 1u << 3,  // GDN qkv(z), z, beta/alpha, out
+    q4fast_router = 1u << 4,  // the router and the shared gate
+    q4fast_hc     = 1u << 5,  // the HC down / inject projections
+    q4fast_qsa    = 1u << 6,  // the QSA indexer projections
+    q4fast_ple    = 1u << 7,  // the PLE key / value projections
+    q4fast_mtp    = 1u << 8,  // the MTP block's eh_proj
+    q4fast_experts = 1u << 9,  // the routed experts (the decode MoE's two passes, q4k_gemvf.h)
+};
+// On by default: every class but the GDN's, at prec 2 (the 16-bit activation codes, q4g_backend.cu prec2_). The
+// reference is the CPU backend's canonical FP32 arithmetic (q4_real_gpu: MAYA_Q4_CPU_LANE=off), and on UD-IQ1_S with
+// one token per step this set gives chat 0 flips / KL max 1.400e-3, code 0 / 1.204e-08, multilingual 0 / 3.528e-08,
+// against 2.3e-11 .. 1.1e-11 for the canonical path itself; a V100 does 38.2 tok/s of decode against 23.0 canonical.
+// The GDN's qkv(z), z, beta/alpha and out products do not clear that gate: with them fast (every other class too) the
+// multilingual golden adds one top-1 flip, KL max 7.733e-3 and a worst logits row rel 1.237e-1 against 9.015e-05
+// without them -- a gated delta net carries each step's rounding of its own inputs into the next, so they stay
+// canonical (MAYA_Q4_GPU_FAST=<mask> is the per-class A/B: the leave-one-out over the ten classes points at bit 3
+// alone, every other class's removal leaves the flip in place).
+constexpr uint32_t q4_fast_default = q4fast_head | q4fast_shexp | q4fast_attn | q4fast_router | q4fast_hc |
+                                     q4fast_qsa | q4fast_ple | q4fast_mtp | q4fast_experts;
+// The prec2_ default: the same set. A class's activation codes at prec 2 are the 16-bit ones (q4f_plan); prec 1 is the
+// int8 code and the per-class A/B of MAYA_Q4_GPU_FASTP2=<mask>.
+constexpr uint32_t q4_fast_prec2_default = q4_fast_default;
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
 struct q4_fwd {
@@ -86,14 +108,21 @@ struct q4_fwd {
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
+    uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
+    int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
+    bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
+                                               // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
+    uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
     uint8_t *       pages = nullptr;
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
-    int32_t *       dev_i32 = nullptr;    // [T_cap * k0 + T_cap * n_top_max]: expert columns, picked pools
-    float *         dev_f32 = nullptr;    // [T_cap * k0]: routing weights
+    int32_t *       dev_i32 = nullptr;    // [q4_dev_forward_ints]: the chosen experts [T_cap][k0], the picked
+                                          // pools [T_cap][n_top_max], their counts [T_cap]
+    int32_t *       cell_pos = nullptr;   // [n_slots][n_ctx][3]: t, y, x of every cell (the dense attention mask)
+    float *         dev_f32 = nullptr;    // [T_cap * k0]: their routing weights
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut
@@ -105,14 +134,14 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
-    // host scratch
-    std::vector<float>   h_f;
-    std::vector<int32_t> h_i;
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
 // allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers.
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp);
+
+// The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
+int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
 
 // The trunk of one step whose record is on the device (f.rec): every layer, then the head on the step's out rows
 // (logits rows into f.logits); with f.mtp the MTP block then runs over the step's inputs without logits (6.4: input

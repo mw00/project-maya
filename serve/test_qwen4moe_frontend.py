@@ -26,6 +26,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sys
 import tempfile
@@ -424,6 +425,81 @@ class EffortMap(unittest.TestCase):
                 prompt, _ = self.prompt(tools=[TOOLS["get_time"]], **req,
                                         tool_choice={"type": "function", "function": {"name": "get_time"}})
                 self.assertTrue(prompt.endswith(OFF + "<tool_call>\n<function=get_time>\n"))
+
+
+class GGUFTemplateEfforts(unittest.TestCase):
+    """#1541, verified on the file: every effort the API takes, rendered into a Qwen4 chat template read from the model
+    GGUF itself (MAYA_TEST_Q4_GGUF: the first part of any Qwen4 model - the unsloth ones carry this template byte for
+    byte, and the model disk's copy is the check that matters), and into tools/qwen4/chat_template.jinja: no request
+    raises, and each level reaches the template as a word it takes.
+
+    The report - "effort high is handed to the template as medium" - was the qwen3.8 map (serve/frontend.py
+    QWEN_EFFORT: high -> medium, max -> xhigh), written for a template that has medium; Qwen4's takes xhigh, high, low
+    and off, and ChatTemplate.render returns for it before that map.  The words the template receives are the ones
+    below, and "medium" is the API's word for high here, never a word sent to it."""
+
+    # (the API's word -> the word the template is told; the template writes its own default, high, when none is given)
+    WANT = {None: "high", "auto": "high", "default": "high", "none": "off", "off": "off", "minimal": "off",
+            "disabled": "off", "no_think": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh",
+            "max": "xhigh", "maximum": "xhigh", "LOW": "low", " High ": "high"}
+
+    def templates(self):
+        """(its name, its ChatTemplate): the repository's, and the GGUF's own when MAYA_TEST_Q4_GGUF names one."""
+        yield "tools/qwen4/chat_template.jinja", ChatTemplate(ROOT / "tools" / "qwen4" / "chat_template.jinja")
+        gguf = os.environ.get("MAYA_TEST_Q4_GGUF")
+        if gguf and Path(gguf).is_file():
+            from serve.qwen4_tokenizer import Qwen4Tokenizer
+            source = Qwen4Tokenizer.from_gguf(gguf).chat_template
+            self.assertTrue(source.strip(), "%s carries no chat template" % gguf)
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "chat_template.jinja"
+                path.write_text(source, encoding="utf-8")
+                yield "%s's own" % Path(gguf).name, ChatTemplate(path)
+
+    @staticmethod
+    def prompt(tpl, **req):
+        messages, tools, kwargs = openai_to_messages({"messages": [{"role": "user", "content": "Hi"}], **req},
+                                                     qwen4=True)
+        return tpl.render(messages, tools, **kwargs)
+
+    @staticmethod
+    def effort(prompt):
+        m = re.search(r"Reasoning effort is set to (\w+)\.", prompt)
+        return m.group(1) if m else None
+
+    def test_the_words_the_template_receives(self):
+        for label, tpl in self.templates():
+            self.assertTrue(tpl.qwen4, "%s is not read as Qwen4's template" % label)
+            for word, want in self.WANT.items():
+                with self.subTest(template=label, effort=word):
+                    prompt = self.prompt(tpl, **({} if word is None else {"reasoning_effort": word}))
+                    got = self.effort(prompt)
+                    self.assertEqual(got, want)
+                    self.assertIn(got, qwen4moe_chat.EFFORTS)          # (a word the template itself takes)
+                    # (thinking off is the template's own, no reasoning turn opened)
+                    self.assertEqual(prompt.endswith(OFF), got == "off")
+                    # the template accepts the word on its own, rendered directly with it
+                    self.assertIn("Reasoning effort is set to %s." % got,
+                                  tpl.template.render(messages=[{"role": "user", "content": "Hi"}],
+                                                      reasoning_effort=got))
+
+    def test_the_words_an_openai_client_writes(self):
+        # (the same levels by their OpenAI names, in reasoning.effort: the field the report used)
+        for label, tpl in self.templates():
+            for req, want in (({"reasoning": {"effort": "high"}}, "high"), ({"reasoning": {"effort": "medium"}}, "high"),
+                              ({"reasoning": {"effort": "low"}}, "low"), ({"reasoning": {"effort": "max"}}, "xhigh"),
+                              ({"reasoning": {"effort": "none"}}, "off")):
+                with self.subTest(template=label, req=req):
+                    self.assertEqual(self.effort(self.prompt(tpl, **req)), want)
+
+    def test_a_word_the_template_does_not_take_is_its_own_400(self):
+        # (a word of neither the server's nor the template's goes as given, and the template's refusal is the
+        # request's 400 - the same for the template in the file)
+        for label, tpl in self.templates():
+            with self.subTest(template=label):
+                with self.assertRaises(TemplateError) as e:
+                    self.prompt(tpl, chat_template_kwargs={"reasoning_effort": "bogus"})
+                self.assertIn("Supported efforts are xhigh, high, low and off", str(e.exception))
 
 
 class OffLikeNone(unittest.TestCase):

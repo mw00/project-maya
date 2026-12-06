@@ -29,7 +29,8 @@ struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (n
 struct q4a_hc;      // gpu/q4a_hc.h (G6)
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
-struct q4a_attn;    // gpu/q4a_attn.h (G8): attention prep, attention, merge
+struct q4a_attn;    // gpu/q4a_attn.h (G8): attention, merge
+struct q4a_attn_prep;  // gpu/q4a_attn.h (G8): attention prep
 struct q4a_qsa;     // gpu/q4a_attn.h (G8): indexer pools, scores, top-k
 struct q4a_gdn;     // gpu/q4a_gdn.h (G9)
 struct q4a_ple;     // gpu/q4a_ple.h (G10)
@@ -123,7 +124,7 @@ class q4_dev_ops {
     virtual void moe_fill(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7 prefill: slot lists
     virtual void moe_up(const q4_launch & l, const q4a_moe & a)        = 0;  // 4.7
     virtual void moe_down(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7
-    virtual void attn_prep(const q4_launch & l, const q4a_attn & a)    = 0;  // 4.8.2
+    virtual void attn_prep(const q4_launch & l, const q4a_attn_prep & a) = 0;  // 4.8.2
     virtual void qsa_pool(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.3
     virtual void qsa_score(const q4_launch & l, const q4a_qsa & a)     = 0;  // 4.8.5
     virtual void qsa_topk(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.6
@@ -160,7 +161,7 @@ class q4_dev_ops {
     X(moe_fill, q4a_moe)   \
     X(moe_up, q4a_moe)     \
     X(moe_down, q4a_moe)   \
-    X(attn_prep, q4a_attn) \
+    X(attn_prep, q4a_attn_prep) \
     X(qsa_pool, q4a_qsa)   \
     X(qsa_score, q4a_qsa)  \
     X(qsa_topk, q4a_qsa)   \
@@ -292,11 +293,14 @@ struct gpu_backend_options {
     std::string        kv_type      = "f16";          // "f16", "q8", "f32"
     bool               mtp          = false;          // MTP block alongside (draft())
     bool               repeatable   = false;          // canonical paths only (5.3)
+    int                prefill      = -1;             // batched prompt steps (4.7): -1 = with the fast paths, off
+                                                      // with --repeatable; 0 / 1 forces it (MAYA_Q4_GPU_PREFILL)
     bool               graphs       = true;           // capture decode steps (6.3)
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
-    int                lane_threads = 0;              // CPU lane threads (0: hardware threads - 1)
-    int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
+    int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

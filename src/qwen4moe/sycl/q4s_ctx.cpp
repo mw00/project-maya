@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -121,6 +122,15 @@ struct q4s_ops_base::impl {
         sycl::event e;
         bool        live = false;
     };
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    using mod_graph  = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::modifiable>;
+    using exec_graph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+    struct graph_entry {
+        std::unique_ptr<exec_graph> exec;
+        int                         dev  = 0;
+        bool                        live = false;
+    };
+#endif
 
     static constexpr size_t k_bounce = (size_t) 8 << 20;  // the staging buffer of copy_peer without peer access
 
@@ -128,12 +138,23 @@ struct q4s_ops_base::impl {
     std::vector<dev_ctx>           devs;
     std::vector<ev_entry>          evs;
     std::vector<int>               ev_idle;
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    std::vector<graph_entry>       graphs;
+    std::vector<int>               graph_idle;
+    std::unique_ptr<mod_graph>     rec_graph;
+    int                            rec_dev   = -1;
+    int                            rec_queue = -1;
+#endif
     std::vector<uint8_t>           peer;  // [src * n + dst]: src's queue may write dst's memory (peer access on)
     bool                           stage_all = false;
     void *                         bounce    = nullptr;  // host USM, k_bounce bytes, made at the first staged copy
     std::shared_ptr<async_errors>  async     = std::make_shared<async_errors>();
 
     ~impl() {
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+        rec_graph.reset();
+        graphs.clear();
+#endif
         if (bounce != nullptr && ctx) {
             try {
                 sycl::free(bounce, *ctx);
@@ -259,7 +280,14 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.mem_free      = free_memory(d.d, di.mem_total);
         di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
         di.integrated    = integrated(d.d);
-        di.graphs        = false;
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+        const char * prof_env = std::getenv("Q4_PROF");
+        const bool   prof_on  = prof_env != nullptr && std::atoi(prof_env) != 0;
+        di.graphs             = !prof_on && d.d.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                    d.d.has(sycl::aspect::ext_oneapi_limited_graph);
+#else
+        di.graphs = false;
+#endif
         di.lds_max       = d.d.get_info<sycl::info::device::local_mem_size>();
 
         // the probe: the device must run sub-groups of Q4_SYCL_SG of consecutive work-items
@@ -559,23 +587,91 @@ void q4s_ops_base::sync(const q4_launch & l) {
 }
 
 void q4s_ops_base::graph_begin(const q4_launch & l) {
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    sycl::queue & q = p_->q(l);
+    if (!p_->devs[(size_t) l.dev].info.graphs) {
+        ctx_fail("graphs are not supported on this SYCL device");
+    }
+    if (p_->rec_graph) {
+        ctx_fail("graph_begin: a graph is already being recorded");
+    }
+    try {
+        p_->rec_graph = std::make_unique<impl::mod_graph>(*p_->ctx, p_->devs[(size_t) l.dev].d);
+        p_->rec_graph->begin_recording(q);
+        p_->rec_dev   = l.dev;
+        p_->rec_queue = l.queue;
+    } catch (const sycl::exception & ex) {
+        p_->rec_graph.reset();
+        p_->rec_dev   = -1;
+        p_->rec_queue = -1;
+        ctx_fail(std::string("graph_begin: ") + ex.what());
+    }
+#else
     (void) l;
-    ctx_fail("graphs are not offered on SYCL yet (q4_dev_info::graphs is false)");
+    ctx_fail("graphs are not offered on this SYCL toolchain");
+#endif
 }
 
 int q4s_ops_base::graph_end(const q4_launch & l) {
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    sycl::queue & q = p_->q(l);
+    if (!p_->rec_graph || p_->rec_dev != l.dev || p_->rec_queue != l.queue) {
+        ctx_fail("graph_end: no graph is being recorded on this queue");
+    }
+    std::unique_ptr<impl::mod_graph>  mg = std::move(p_->rec_graph);
+    std::unique_ptr<impl::exec_graph> ex;
+    p_->rec_dev   = -1;
+    p_->rec_queue = -1;
+    try {
+        mg->end_recording(q);
+        ex = std::make_unique<impl::exec_graph>(mg->finalize());
+    } catch (const sycl::exception & e) {
+        ctx_fail(std::string("graph_end: ") + e.what());
+    }
+    int h;
+    if (!p_->graph_idle.empty()) {
+        h = p_->graph_idle.back();
+        p_->graph_idle.pop_back();
+    } else {
+        h = (int) p_->graphs.size();
+        p_->graphs.emplace_back();
+    }
+    p_->graphs[(size_t) h] = impl::graph_entry{ std::move(ex), l.dev, true };
+    return h;
+#else
     (void) l;
-    ctx_fail("graphs are not offered on SYCL yet");
+    ctx_fail("graphs are not offered on this SYCL toolchain");
+#endif
 }
 
 void q4s_ops_base::graph_launch(const q4_launch & l, int graph) {
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    sycl::queue & q = p_->q(l);
+    if (graph < 0 || graph >= (int) p_->graphs.size() || !p_->graphs[(size_t) graph].live) {
+        ctx_fail("graph_launch: no graph " + std::to_string(graph));
+    }
+    try {
+        q.ext_oneapi_graph(*p_->graphs[(size_t) graph].exec);
+    } catch (const sycl::exception & ex) {
+        ctx_fail(std::string("graph_launch: ") + ex.what());
+    }
+#else
     (void) l;
     (void) graph;
-    ctx_fail("graphs are not offered on SYCL yet");
+    ctx_fail("graphs are not offered on this SYCL toolchain");
+#endif
 }
 
 void q4s_ops_base::graph_free(int graph) {
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    if (graph < 0 || graph >= (int) p_->graphs.size() || !p_->graphs[(size_t) graph].live) {
+        return;
+    }
+    p_->graphs[(size_t) graph] = impl::graph_entry{};
+    p_->graph_idle.push_back(graph);
+#else
     (void) graph;
+#endif
 }
 
 sycl::queue & q4s_ops_base::queue(const q4_launch & l) const {

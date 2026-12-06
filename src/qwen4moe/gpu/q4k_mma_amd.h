@@ -245,3 +245,19 @@ inline bool q4k_mma_amd_arch(const char * gcn) {
     }
     return false;
 }
+
+// RDNA 3 / 3.5 / 4 wave32 WMMA architectures only (excludes CDNA wave64 MFMA)
+inline bool q4k_wmma_amd_arch(const char * gcn) {
+    static const char * const k[] = {"gfx1100", "gfx1101", "gfx1102", "gfx1103",
+                                     "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"};
+    for (const char * a : k) {
+        size_t i = 0;
+        while (a[i] != 0 && gcn[i] == a[i]) {
+            ++i;
+        }
+        if (a[i] == 0 && (gcn[i] == 0 || gcn[i] == ':')) {
+            return true;
+        }
+    }
+    return false;
+}

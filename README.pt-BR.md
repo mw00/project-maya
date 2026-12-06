@@ -4,8 +4,8 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Inkling 2 Small (594 B) e Inkling 2 Mini (26 B) na sua própria GPU</b><br>
-privado e rápido · de uma a 16 GPUs NVIDIA · AMD e Windows · chat, imagens, API compatível com OpenAI e Anthropic · várias requisições ao mesmo tempo</p>
+<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) e Inkling 2 Mini (26 B) na sua própria GPU</b><br>
+privado e rápido · de uma a 16 GPUs NVIDIA · AMD, Intel Arc e Windows · chat, imagens, API compatível com OpenAI e Anthropic · várias requisições ao mesmo tempo</p>
 
 <p align="center">
 <a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
@@ -25,8 +25,8 @@ privado e rápido · de uma a 16 GPUs NVIDIA · AMD e Windows · chat, imagens, 
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>O Project Maya é gratuito. Se ele roda bem no seu PC, patrocinar ajuda a pagar o hardware de testes e o trabalho no projeto.</sub></p>
 
-Modelos desse tamanho costumam precisar de um datacenter. O Maya roda cinco deles no hardware que você já tem:
-**GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1017**, **MiniMax-M3.1-Flash**, **Hy4-Flash**, **Ling-3.2-air** e **Inkling 2 Small** - e o menor **Inkling 2 Mini**. Cada modelo tem um motor feito para ele. O motor mantém na GPU os especialistas (experts) que a sua conversa mais usa, os próximos na RAM e o resto no seu SSD NVMe, e os move conforme você conversa. Ele mede suas GPUs, CPU, RAM e SSD e se ajusta a eles. Nada sai da sua máquina.
+Modelos desse tamanho costumam precisar de um datacenter. O Maya roda sete deles no hardware que você já tem:
+**GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1017**, **MiniMax-M3.1-Flash**, **Hy4-Flash**, **Ling-3.2-air** e **Inkling 2 Small** - e os menores **Qwen4-35B-A3B** e **Inkling 2 Mini**. Cada modelo tem um motor feito para ele. O motor mantém na GPU os especialistas (experts) que a sua conversa mais usa, os próximos na RAM e o resto no seu SSD NVMe, e os move conforme você conversa. Ele mede suas GPUs, CPU, RAM e SSD e se ajusta a eles. Nada sai da sua máquina.
 
 - **Rápido:** até 149 tokens/s com duas RTX 5090 e uma RTX 4090, 124 com duas H100, 118 com quatro RTX 4090, 81 com uma RTX PRO 6000, mais de 30 com uma única RTX 5090. [Números reais de usuários reais](#how-fast-is-it).
 - **Perto do original:** as quantizações próprias do Maya do GLM-5.3-Flash mantêm 97,7-99,2% da precisão zero-shot do modelo FP8; o DeepSeek V4.1 · Maya-S escolhe o mesmo próximo token que o original em 92,6% das vezes, e o MiniMax M3.1 · Maya-S em 87,6% (a média das suas categorias).
@@ -315,7 +315,7 @@ Execute os dois comandos do [Início rápido](#quick-start) e responda a algumas
 - **Windows:** `START-MAYA.bat` em vez de `./setup.sh` - veja [docs/WINDOWS.md](docs/WINDOWS.md).
 - **AMD:** [docs/AMD_MAYA.md](docs/AMD_MAYA.md).
 - **Mac com Apple Silicon (experimental, só GLM-5.3-Flash):** `./maya.sh --backend metal` (em um Mac, `./maya.sh` escolhe o Metal sozinho) - veja [docs/METAL.md](docs/METAL.md). Compilado e testado por unidade nos Macs do GitHub, ainda não testado por nós com o modelo real (não temos um Mac): se você rodar, conte numa issue como foi.
-- **Intel Arc:** não é suportada pelo motor do Maya; um relato da comunidade com os GGUFs do DeepSeek Maya-XS no backend SYCL do llama.cpp: [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
+- **Intel Arc (prévia):** Inkling 2 Mini e Qwen4-35B-A3B, e de forma experimental GLM-5.3-Flash · Maya-XS e Hy4-Flash · Maya-XS, rodam em uma placa Arc dedicada (série A ou série B, 8 GB de VRAM ou mais), no Windows ou no Linux pelo WSL2; `START-MAYA.bat` / `./setup.sh` a escolhe sozinho (`--backend intel`). Precisa do compilador oneAPI DPC++/C++ da Intel; gráficos Intel integrados não são suportados. Veja as entradas v1.1.90, v1.1.93, v1.1.94 e v1.2.1 no [CHANGELOG.md](CHANGELOG.md). Os outros modelos ainda não rodam em Intel; um relato da comunidade com os GGUFs do DeepSeek Maya-XS no backend SYCL do llama.cpp: [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
 - **Atualização:** em **Settings › About and updates** na página, ou `git pull` e depois `./setup.sh`. O modelo não é baixado de novo.
 - **Arquivos do modelo baixados de outro jeito** (um gerenciador de downloads, outro PC, um cache do Hugging Face): `./maya.sh --import-model FOLDER` encontra os arquivos do Maya em FOLDER pelo tamanho e pela soma de verificação, não importa o nome, e os move para o lugar certo (`--copy` quando FOLDER está em outro disco; os originais ficam). Arquivos que não batem são deixados em paz.
 - **Todas as opções** (GPUs, contexto, uma pasta de modelo que você já tem, acesso remoto, ...): [docs/SETUP.md](docs/SETUP.md).

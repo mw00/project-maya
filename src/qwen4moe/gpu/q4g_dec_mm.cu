@@ -1,0 +1,282 @@
+// Project Maya - qwen4moe
+//
+// gpu/q4g_dec_mm.cu - CUDA / HIP / emulation entry points and launchers for coalesced T = 1..8 exact FP32 dense
+// decode GEMVs (F32, BF16, Q5_K, Q8_0) and fused Q5_K shared-expert gate+up+SwiGLU (gpu/q4k_dec_mm.h).
+//
+#include "q4k_dec_mm.h"
+
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_f32_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_f32<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_f32_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_f32_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_bf16_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_bf16<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_bf16_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_bf16_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q5k_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q5k<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_q5k_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q5k_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q8_0<G32, TC>(q4_item(), lds, a);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_shexp_gu_swiglu_q5k_entry(const q4a_mm gate, const q4a_mm up, float * y) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_shexp_gu_swiglu_q5k<G32, TC>(q4_item(), lds, gate, up, y);
+}
+
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q4k_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q4k<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_q4k_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q4k_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
+void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
+    q4a_check_mm(a, "gemv");
+    const int    tc  = q4_gemv_tc(a.T);
+    const size_t lds = (size_t) (16 * tc) * sizeof(float);
+    if (a.w.type == q4::T_F32) {
+        const int g32  = a.w.n_out >= 2048 ? 1 : 4;
+        const int rpb  = 8 / g32;
+        const int grid = (a.w.n_out + rpb - 1) / rpb;
+        void (*k)(const q4a_mm) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_f32_entry<1, 1> : &q4k_dec_f32_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_f32_entry<1, 2> : &q4k_dec_f32_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_f32_entry<1, 4> : &q4k_dec_f32_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_f32_entry<1, 8> : &q4k_dec_f32_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else if (a.w.type == q4::T_BF16) {
+        const int g32  = a.w.n_out >= 2048 ? 1 : 4;
+        const int rpb  = 8 / g32;
+        const int grid = (a.w.n_out + rpb - 1) / rpb;
+        void (*k)(const q4a_mm) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 1> : &q4k_dec_bf16_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 2> : &q4k_dec_bf16_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 4> : &q4k_dec_bf16_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 8> : &q4k_dec_bf16_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else if (a.w.type == q4::T_Q4_K) {
+        const int    nb    = a.w.n_in / 256;
+        const int    g32   = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb   = 8 / g32;
+        const int    grid  = (a.w.n_out + rpb - 1) / rpb;
+        const size_t qlds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        void (*k)(const q4a_mm) = nullptr;
+#define Q4_DEC_Q4K_PICK(TC)                                                                         \
+    k = g32 == 1 ? &q4k_dec_q4k_entry<1, TC>                                                        \
+      : g32 == 2 ? &q4k_dec_q4k_entry<2, TC>                                                        \
+                 : &q4k_dec_q4k_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q4K_PICK(1); break;
+            case 2: Q4_DEC_Q4K_PICK(2); break;
+            case 4: Q4_DEC_Q4K_PICK(4); break;
+            default: Q4_DEC_Q4K_PICK(8); break;
+        }
+#undef Q4_DEC_Q4K_PICK
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
+    } else if (a.w.type == q4::T_Q5_K) {
+        const int nb   = a.w.n_in / 256;
+        const int g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int rpb  = 8 / g32;
+        const int grid = (a.w.n_out + rpb - 1) / rpb;
+        void (*k)(const q4a_mm) = nullptr;
+#define Q4_DEC_Q5K_PICK(TC)                                                                         \
+    k = g32 == 1 ? &q4k_dec_q5k_entry<1, TC>                                                        \
+      : g32 == 2 ? &q4k_dec_q5k_entry<2, TC>                                                        \
+                 : &q4k_dec_q5k_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q5K_PICK(1); break;
+            case 2: Q4_DEC_Q5K_PICK(2); break;
+            case 4: Q4_DEC_Q5K_PICK(4); break;
+            default: Q4_DEC_Q5K_PICK(8); break;
+        }
+#undef Q4_DEC_Q5K_PICK
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else if (a.w.type == q4::T_Q8_0) {
+        void (*k)(const q4a_mm) = nullptr;
+        switch (tc) {
+            case 1: k = &q4k_dec_q8_0_entry<8, 1>; break;
+            case 2: k = &q4k_dec_q8_0_entry<8, 2>; break;
+            case 4: k = &q4k_dec_q8_0_entry<8, 4>; break;
+            default: k = &q4k_dec_q8_0_entry<8, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) a.w.n_out), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else {
+        throw q4::error("q4g_dec_mm: unsupported type");
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
+    q4a_mm b[3]    = {};
+    int    tot_out = 0;
+    for (int i = 0; i < n; ++i) {
+        q4a_check_mm(a[i], "gemv");
+        b[i] = a[i];
+        tot_out += a[i].w.n_out;
+    }
+    const uint32_t ty  = a[0].w.type;
+    const int      tc  = q4_gemv_tc(a[0].T);
+    const size_t   lds = (size_t) (16 * tc) * sizeof(float);
+    if (ty == q4::T_F32) {
+        const int g32 = tot_out >= 2048 ? 1 : 4;
+        const int rpb = 8 / g32;
+        const int s0  = (b[0].w.n_out + rpb - 1) / rpb;
+        const int s1  = (b[1].w.n_out + rpb - 1) / rpb;
+        const int s2  = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_f32_multi_entry<1, 1> : &q4k_dec_f32_multi_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_f32_multi_entry<1, 2> : &q4k_dec_f32_multi_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_f32_multi_entry<1, 4> : &q4k_dec_f32_multi_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_f32_multi_entry<1, 8> : &q4k_dec_f32_multi_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
+    } else if (ty == q4::T_BF16) {
+        const int g32 = tot_out >= 2048 ? 1 : 4;
+        const int rpb = 8 / g32;
+        const int s0  = (b[0].w.n_out + rpb - 1) / rpb;
+        const int s1  = (b[1].w.n_out + rpb - 1) / rpb;
+        const int s2  = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 1> : &q4k_dec_bf16_multi_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 2> : &q4k_dec_bf16_multi_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 4> : &q4k_dec_bf16_multi_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 8> : &q4k_dec_bf16_multi_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
+    } else if (ty == q4::T_Q4_K) {
+        const int    nb   = a[0].w.n_in / 256;
+        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb  = 8 / g32;
+        const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
+        const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
+        const int    s2   = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+#define Q4_DEC_Q4KM_PICK(TC)                                                                        \
+    k = g32 == 1 ? &q4k_dec_q4k_multi_entry<1, TC>                                                  \
+      : g32 == 2 ? &q4k_dec_q4k_multi_entry<2, TC>                                                  \
+                 : &q4k_dec_q4k_multi_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q4KM_PICK(1); break;
+            case 2: Q4_DEC_Q4KM_PICK(2); break;
+            case 4: Q4_DEC_Q4KM_PICK(4); break;
+            default: Q4_DEC_Q4KM_PICK(8); break;
+        }
+#undef Q4_DEC_Q4KM_PICK
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
+    } else if (ty == q4::T_Q5_K) {
+        const int nb  = a[0].w.n_in / 256;
+        const int g32 = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int rpb = 8 / g32;
+        const int s0  = (b[0].w.n_out + rpb - 1) / rpb;
+        const int s1  = (b[1].w.n_out + rpb - 1) / rpb;
+        const int s2  = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+#define Q4_DEC_Q5KM_PICK(TC)                                                                        \
+    k = g32 == 1 ? &q4k_dec_q5k_multi_entry<1, TC>                                                  \
+      : g32 == 2 ? &q4k_dec_q5k_multi_entry<2, TC>                                                  \
+                 : &q4k_dec_q5k_multi_entry<4, TC>;
+        switch (tc) {
+            case 1: Q4_DEC_Q5KM_PICK(1); break;
+            case 2: Q4_DEC_Q5KM_PICK(2); break;
+            case 4: Q4_DEC_Q5KM_PICK(4); break;
+            default: Q4_DEC_Q5KM_PICK(8); break;
+        }
+#undef Q4_DEC_Q5KM_PICK
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
+    } else {
+        throw q4::error("q4g_dec_mm_multi: unsupported type");
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y) {
+    q4a_check_mm(gate, "gemv");
+    q4a_check_mm(up, "gemv");
+    const int    tc   = q4_gemv_tc(gate.T);
+    const int    g32  = 4;
+    const int    rpb  = 8 / g32;
+    const int    grid = (gate.w.n_out + rpb - 1) / rpb;
+    const size_t lds  = (size_t) (32 * tc) * sizeof(float);
+    void (*k)(const q4a_mm, const q4a_mm, float *) = nullptr;
+    switch (tc) {
+        case 1: k = &q4k_shexp_gu_swiglu_q5k_entry<4, 1>; break;
+        case 2: k = &q4k_shexp_gu_swiglu_q5k_entry<4, 2>; break;
+        case 4: k = &q4k_shexp_gu_swiglu_q5k_entry<4, 4>; break;
+        default: k = &q4k_shexp_gu_swiglu_q5k_entry<4, 8>; break;
+    }
+    Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, gate, up, y);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_dec_mm_check() {
+#define Q4_DEC_CHK_TC(FN, G, NAME)                                                                  \
+    q4g_check_kernel(&FN<G, 1>, q4k_dec_nt, NAME "<" #G ", 1>");                                    \
+    q4g_check_kernel(&FN<G, 2>, q4k_dec_nt, NAME "<" #G ", 2>");                                    \
+    q4g_check_kernel(&FN<G, 4>, q4k_dec_nt, NAME "<" #G ", 4>");                                    \
+    q4g_check_kernel(&FN<G, 8>, q4k_dec_nt, NAME "<" #G ", 8>");
+    Q4_DEC_CHK_TC(q4k_dec_f32_entry, 1, "q4k_dec_f32")
+    Q4_DEC_CHK_TC(q4k_dec_f32_entry, 4, "q4k_dec_f32")
+    Q4_DEC_CHK_TC(q4k_dec_f32_multi_entry, 1, "q4k_dec_f32_multi")
+    Q4_DEC_CHK_TC(q4k_dec_f32_multi_entry, 4, "q4k_dec_f32_multi")
+    Q4_DEC_CHK_TC(q4k_dec_bf16_entry, 1, "q4k_dec_bf16")
+    Q4_DEC_CHK_TC(q4k_dec_bf16_entry, 4, "q4k_dec_bf16")
+    Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 1, "q4k_dec_bf16_multi")
+    Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 4, "q4k_dec_bf16_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 1, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 2, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 4, "q4k_dec_q4k")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 1, "q4k_dec_q4k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 2, "q4k_dec_q4k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q4k_multi_entry, 4, "q4k_dec_q4k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 1, "q4k_dec_q5k")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 2, "q4k_dec_q5k")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_entry, 4, "q4k_dec_q5k")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_multi_entry, 1, "q4k_dec_q5k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_multi_entry, 2, "q4k_dec_q5k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q5k_multi_entry, 4, "q4k_dec_q5k_multi")
+    Q4_DEC_CHK_TC(q4k_dec_q8_0_entry, 8, "q4k_dec_q8_0")
+    Q4_DEC_CHK_TC(q4k_shexp_gu_swiglu_q5k_entry, 4, "q4k_shexp_gu_swiglu_q5k")
+#undef Q4_DEC_CHK_TC
+}

@@ -18,8 +18,8 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 734 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 230, mm3 44, shared 59); 1 more names none and is not an item (`Models page: Refusal ablation`). 627 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (627).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 17, serve/models.py 52.
+- docs/SETTINGS.md: 735 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 231, mm3 44, shared 59); 1 more names none and is not an item (`Models page: Refusal ablation`). 628 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (628).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 18, serve/models.py 52.
 
 Rows: 117 (done 31, partial 23, planned 36, open 3, n/a 24).
 
@@ -414,7 +414,7 @@ The GPUs the engine uses (--gpus, ling --device); maya.py's GPU choice per famil
 A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's expert helper); its INFO / STAT keys
 
 - INFO / STAT keys: `helper` (ds4), `helper_allocated_bytes` (ds4), `helper_dead` (ds4), `helper_fb` (ds4), `helper_gpu` (ds4), `helper_held` (ds4), `helper_ms` (ds4), `helper_slots` (ds4)
-- docs/SETTINGS.md: 22 rows: `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, `MAYA_DS4_HELPER`, `MAYA_DS4_HELPER_CHECK`, `MAYA_DS4_HELPER_EXL3`, `MAYA_DS4_HELPER_GB`, `MAYA_DS4_HELPER_RECENT`, `MAYA_DS4_HELPER_RECENT_FILLS`, `MAYA_DS4_HELPER_RECENT_NEED`, `MAYA_DS4_HELPER_RECENT_WIN`, `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_WARM_CAP_GB`, `MAYA_GLM_EXPERT_HELPER`, `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE`, `MAYA_GLM_HELPER_CHECK`, `MAYA_GLM_HELPER_DMABUF`, `MAYA_GLM_HELPER_EXL3`, `MAYA_GLM_HELPER_OVERLAP`, `MAYA_GLM_HELPER_REG_DISCRETE`, `MAYA_GLM_HELPER_WARM`, `MAYA_GLM_HELPER_ZEROCOPY`, `MAYA_GLM_LINK_MULTI, MAYA_GLM_HELPER_WIN, MAYA_GLM_HELPER_WIN_CHECK`
+- docs/SETTINGS.md: 23 rows: `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, `MAYA_DS4_HELPER`, `MAYA_DS4_HELPER_CHECK`, `MAYA_DS4_HELPER_EXL3`, `MAYA_DS4_HELPER_GB`, `MAYA_DS4_HELPER_RECENT`, `MAYA_DS4_HELPER_RECENT_FILLS`, `MAYA_DS4_HELPER_RECENT_NEED`, `MAYA_DS4_HELPER_RECENT_WIN`, `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_WARM_CAP_GB`, `MAYA_GLM_EXPERT_HELPER`, `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE`, `MAYA_GLM_HELPER_CHECK, MAYA_GLM_HELPER_CHECK_TOL, MAYA_GLM_HELPER_CHECK_PROMPT_TOL`, `MAYA_GLM_HELPER_DMABUF`, `MAYA_GLM_HELPER_EXL3`, `MAYA_GLM_HELPER_OVERLAP`, `MAYA_GLM_HELPER_PROMPT`, `MAYA_GLM_HELPER_REG_DISCRETE`, `MAYA_GLM_HELPER_WARM`, `MAYA_GLM_HELPER_ZEROCOPY`, `MAYA_GLM_LINK_MULTI, MAYA_GLM_HELPER_WIN, MAYA_GLM_HELPER_WIN_CHECK`
 
 ### hy4-internals
 
@@ -802,7 +802,7 @@ The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair sl
 
 serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files
 
-- Branches: 7 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
+- Branches: 8 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
 
 ### server-own
 
@@ -1428,9 +1428,10 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_DMABUF` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_REG_DISCRETE` | maya | helper-gpu |
+| `MAYA_GLM_HELPER_PROMPT` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_EXL3` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_OVERLAP` | maya | helper-gpu |
-| `MAYA_GLM_HELPER_CHECK` | maya | helper-gpu |
+| `MAYA_GLM_HELPER_CHECK, MAYA_GLM_HELPER_CHECK_TOL, MAYA_GLM_HELPER_CHECK_PROMPT_TOL` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_ZEROCOPY` | maya | helper-gpu |
 | `MAYA_GLM_LINK_MULTI, MAYA_GLM_HELPER_WIN, MAYA_GLM_HELPER_WIN_CHECK` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_WARM` | maya | helper-gpu |
@@ -2574,6 +2575,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "glm" [family]` | maya | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "hy4" [family]` | hy4 | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
+| `serve/server.py` | `child_env` | `models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env [family]` | qwen4moe | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") == "ling" and "spec" in info [engine_kind]` | ling | drafting-mode |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |

@@ -132,8 +132,14 @@ inline void qsa_pool(const q4a_qsa_pool & a) {
         kv_put(kt, acc.data(), q4a_pool_key(a.kv, st.slot, p, kp, n), n);
     }
     const int c0 = std::max(st.n_pools * kp, st.n0);
-    for (int c = c0; c < st.n0 + st.T; ++c) {
-        kv_put(kt, a.kraw + (int64_t) (c - st.n0) * a.ldk, q4a_pool_raw_key(a.st, st.slot, c % kp, kt, n), n);
+    for (int c = st.n0; c < st.n0 + st.T; ++c) {  // every cell's whole-cell row (ka), then the unfinished block
+        if (a.ka.base != nullptr) {
+            kv_put(kt, a.kraw + (int64_t) (c - st.n0) * a.ldk,
+                   q4a_state_at(a.ka, st.slot) + (uint64_t) c * q4a_kv_row_bytes(kt, n), n);
+        }
+        if (c >= c0) {
+            kv_put(kt, a.kraw + (int64_t) (c - st.n0) * a.ldk, q4a_pool_raw_key(a.st, st.slot, c % kp, kt, n), n);
+        }
     }
 }
 

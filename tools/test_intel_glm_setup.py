@@ -54,7 +54,8 @@ class Picker(unittest.TestCase):
         self.assertEqual(rows[0][0], maya.IK2_SHOWN)                 # (Inkling 2 Mini first, as before)
         self.assertEqual(rows[1][0], maya.INTEL_GLM_SHOWN)
         self.assertIn("experimental", rows[1][1])
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[2][0], maya.QWEN4_SHOWN)               # (Qwen4-35B-A3B last: maya-qwen4moe on SYCL)
+        self.assertEqual(len(rows), 3)
         self.assertEqual(default, 0)
         with patch.object(maya, "choose", return_value=1):
             self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)

@@ -329,8 +329,20 @@ if(MAYA_QWEN4MOE)
     add_library(q4_sycl STATIC ${_q4_sycl_sources})
     target_include_directories(q4_sycl PUBLIC "${_q4_src}" "${_q4_src}/sycl")
     target_compile_definitions(q4_sycl PUBLIC Q4_WITH_SYCL=1)
-    target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
-                                           -Wdouble-promotion)  # kernel rule R10
+    set(_q4_sycl_xmx "${_q4_src}/sycl/q4s_xmx.cpp")
+    if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_targets MATCHES "intel_gpu_bmg_g21")
+      set(_q4_sycl_rest ${_q4_sycl_sources})
+      list(REMOVE_ITEM _q4_sycl_rest "${_q4_sycl_xmx}")
+      target_compile_definitions(q4_sycl PRIVATE Q4_SYCL_HAS_XMX=1)
+      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -Wdouble-promotion)
+      set_source_files_properties(${_q4_sycl_rest} PROPERTIES COMPILE_OPTIONS "-fsycl-targets=${_q4_sycl_targets}")
+      set_source_files_properties("${_q4_sycl_xmx}" PROPERTIES
+                                  COMPILE_DEFINITIONS "Q4_SYCL_XMX=1"
+                                  COMPILE_OPTIONS "-fsycl-targets=intel_gpu_bmg_g21")
+    else()
+      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
+                                             -Wdouble-promotion)  # kernel rule R10
+    endif()
     target_link_options(q4_sycl PUBLIC -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
     target_link_libraries(q4_sycl PUBLIC q4_core)
     if(MSVC)  # icx (cl mode) names the SYCL runtime only in objects compiled with -fsycl, but its -fsycl link registers
@@ -393,9 +405,11 @@ if(MAYA_QWEN4MOE)
       VERBATIM)
   endif()
 
-  # Windows SYCL builds: the DPC++ runtime the exe loads (sycl*.dll, the Unified Runtime loader and the Level Zero
-  # adapter) and the compiler runtime it needs (libmmd.dll, svml_dispmd.dll) go beside maya-qwen4moe.exe, so the zip
-  # runs on a PC that has the Arc driver - which brings Level Zero - but not oneAPI installed (GPU_DESIGN 1.4).
+  # Windows SYCL builds: the DPC++ runtime the exe loads (sycl*.dll, the Unified Runtime loader and its proxy loader
+  # - a direct import of sycl*.dll - and the Level Zero adapter) and the compiler runtime it needs (libmmd.dll,
+  # svml_dispmd.dll) go beside maya-qwen4moe.exe, so the zip runs on a PC that has the Arc driver - which brings
+  # Level Zero - but not oneAPI installed (GPU_DESIGN 1.4). The compiler's bin also holds the debug and preview
+  # runtimes of the same version (sycl9d.dll, sycl9-preview*.dll): they need the debug CRT, so they are not copied.
   if(WIN32 AND MAYA_ENABLE_SYCL AND TARGET q4_sycl AND TARGET maya-qwen4moe)
     set(Q4_SYCL_RUNTIME_DIR "" CACHE PATH "Windows SYCL builds: the folder of sycl*.dll (empty: the oneAPI compiler's bin)")
     set(_q4_sycl_dirs ${Q4_SYCL_RUNTIME_DIR})
@@ -411,8 +425,10 @@ if(MAYA_QWEN4MOE)
       file(GLOB _q4_sycl_rt "${_q4_dir}/sycl*.dll")
       if(_q4_sycl_rt)
         file(GLOB _q4_sycl_dlls "${_q4_dir}/sycl*.dll" "${_q4_dir}/ur_loader.dll"
+                                "${_q4_dir}/ur_win_proxy_loader.dll"
                                 "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_opencl.dll"
                                 "${_q4_dir}/libmmd.dll" "${_q4_dir}/svml_dispmd.dll")
+        list(FILTER _q4_sycl_dlls EXCLUDE REGEX "/sycl[0-9]+d\\.dll$|/sycl[0-9]+-preview")
         break()
       endif()
     endforeach()
@@ -526,6 +542,9 @@ if(MAYA_QWEN4MOE)
               target_link_options(${_tg} PRIVATE -fsanitize=address,undefined)
             endif()
             add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+            if(_n STREQUAL "test_backend")  # four models against the CPU reference: ~10 min per width
+              set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
+            endif()
           endif()
         endforeach()
       endforeach()

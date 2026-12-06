@@ -248,9 +248,10 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     if (reqs.empty() || !make) {
         c.mtp = default_on && rq.has_mtp;
         c.why = std::string("--drafting auto: not measured (no requests to measure with: MAYA_Q4_DRAFT_IDS / "
-                            "--draft-ids) - the ") + rq.backend_name + " backend's default" +
-                (default_on ? (rq.has_mtp ? "" : "; the model has no usable MTP block")
-                            : ": off on the CPU reference until a measurement shows drafting pays (a round takes a "
+                            "--draft-ids) - the ") + rq.backend_name + " backend's default: " +
+                (default_on ? (rq.has_mtp ? "the MTP block on"
+                                          : "off, as the model has no usable MTP block")
+                            : "off on the CPU reference until a measurement shows drafting pays (a round takes a "
                               "restore point, and the MTP block runs over every input)");
         return c;
     }

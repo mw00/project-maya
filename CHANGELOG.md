@@ -18,6 +18,57 @@ Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
 - **Checked against Maya's HIP build on an AMD MI50**, the same weights: GLM-5.3-Flash's distance from it is within what one build's distance from itself allows; known-answer patterns and real requests over the server hold beside it for both models with prompts read token by token; a teacher-forced run repeats itself from one start to the next on the port, a served request's first token excepted where this model holds it weakly (above). No two implementations of these models agree token for token, as before.
 - **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_MAX_ALLOC_MB`, and for a prompt: `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend; `MAYA_GLM_PREFILL_BLAS` and `MAYA_GLM_PREFILL_BF16_TC` say what this backend does, `MAYA_GLM_RAM_HEADROOM_GB` what the `sycl` setup writes.
 - **Not yet:** EXL3's multi-token expert kernels and the tensor-core paths; and of the three targets the port was measured against (a prompt at 400 tokens/s, a decode at 20 on one B60 and at 45 on two) the prompt's is passed for 8K prompts on one B60 on PCIe x8 and missed on PCIe x4, where the card's link is the limit, and neither decode is reached (11.6 tokens/s on one B60 on PCIe x8, 15.4 to 17.8 on two with drafting, over five starts, 33.8 with an MI50 beside each).
+
+## v1.2.2 - 2026-12-06
+
+A second round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe: prompts are read on the cards' tensor and
+matrix cores, and drafting now makes decode faster. Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.1 on the same PC.
+- **NVIDIA: prompt reading 5.4x faster on one V100 32 GB.** The dense projections, the grouped experts and the
+  prompt attention now run on the tensor cores, with a larger prompt batch.
+- **NVIDIA: decode 46% faster with drafting, 19% faster without.** A round's MTP drafts are now checked in one
+  step on the card and cut back there, the draft is picked on the card, and the decode kernels take several
+  tokens in one launch. Drafting gives the same answers as drafting off.
+- **AMD Radeon (Linux): prompt reading 2.2x faster and decode 34% faster with drafting** on a Radeon 8065S, with
+  matrix-core kernels for the dense projections, the experts and the prompt attention.
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same V100): prompt reading 20% and decode 11% faster.
+- On NVIDIA and AMD, `--drafting auto` now starts with MTP drafting on.
+
+Thanks to @Ajay9o9, whose measurements and proposals pointed the way for the drafting changes: checking a round's
+drafts in one step on the card, picking the draft there, and wider loads in the exact GEMV.
+
+## v1.2.1 - 2026-12-06
+
+Qwen4-35B-A3B gets much faster on every build of its engine, maya-qwen4moe, and now runs on Intel Arc cards too.
+Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.0 on the same PC.
+- **NVIDIA: prompt reading 6.6x and decode 5.3x faster on one V100 32 GB.** Every layer now computes on the card,
+  the steps of a token are fused into far fewer launches, and prompts are read in batches (grouped expert GEMM,
+  tiled attention).
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same card): prompt reading 2.4x, decode 4.4x faster.
+- **AMD Radeon (Linux): prompt reading 2.2x and decode 2.4x faster** on a Radeon 8065S, with matrix-core kernels
+  for prompt reading and decode.
+- **CPU: prompt reading about 14% faster** on a Ryzen AI Max+ and 26% on a two-socket Xeon, with AVX-512 and AVX2
+  expert kernels and placement per NUMA node.
+- `--drafting auto` now measures on the server's first requests and keeps drafting only where it is faster on
+  this PC.
+
+### Qwen4-35B-A3B on Intel Arc (new, preview)
+- **Intel Arc cards run Qwen4 on the GPU**, on Windows and on Linux. The setup and the picker choose it on an Intel
+  PC: `./maya.sh --setup --model qwen4` (Windows: `START-MAYA.bat --model qwen4`).
+- Measured on an Arc B580 12 GB, Windows 11, UD-IQ1_S: prompt reading 198 tok/s, decode 37 tok/s.
+
+### Fixes
+- **Qwen4 no longer stops with "q4g_ctx: out of memory on device 0"** when the setup's suggestion did not fit the
+  card (#1559): the setup now counts what the engine really maps on a card and the whole file set, `--gpus` and
+  `--reserve-gb` are honoured, and a start that does not fit moves the experts down a tier (RAM, then SSD)
+  instead of ending. Thanks to the four reporters.
+- On NVIDIA and AMD the exact path of the Qwen4 engine now matches the CPU's answers on the real model.
+
 ## v1.2.0 - 2026-12-05
 
 Qwen4-35B-A3B arrives on Maya with an engine of its own, maya-qwen4moe. It runs on NVIDIA cards from the V100 on,

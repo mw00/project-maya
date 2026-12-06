@@ -249,6 +249,28 @@ Q4_DEV float q4k_row_absmax4(const uint8_t * row, int n, int q) {
     return m;
 }
 
+// The activation columns' power-of-two scales (4.3's per-column scaling) into a.y[0 .. a.T): a 16-lane group owns a
+// column and its lanes read consecutive values, so the tile's reads are coalesced, and the maximum is the width-
+// independent q4_max16. The AMD prompt bodies read these instead of computing them again in every row tile of the
+// weight (at the first projection of a 512-input chunk that is 192 passes over the whole activation tile: measured at
+// 22% of the launch on gfx1151); the backend launches it once above a prompt GEMM and a grouped expert GEMM.
+template <int NT>
+Q4_DEV void q4k_csx_body(const q4_item & it, const q4a_mm & a) {
+    const int tid = it.tid();
+    const int c   = (int) it.bx() * (NT / 16) + (tid >> 4);
+    float     m   = 0.0f;
+    if (c < a.T) {
+        const float * x = a.x + (int64_t) q4k_mm_col(a, c) * a.ldx;
+        for (int k = tid & 15; k < a.w.n_in; k += 16) {
+            m = q4_max(m, q4_fabsf(x[k]));
+        }
+    }
+    m = q4_max16(it, m);
+    if ((tid & 15) == 0 && c < a.T) {
+        a.y[c] = q4k_pow2(-q4k_f16_expo(m));
+    }
+}
+
 // The power-of-two scales of a 64 x 64 tile (4.3), with every one of the NT = 256 threads: four per column of x (its
 // elements q, q + 4, ...) and four per weight row (q4k_row_absmax4), the four maxima combined through part (256 floats
 // of group-local memory; a maximum does not depend on the order, so the scales are those of one thread per column and
@@ -260,7 +282,7 @@ Q4_DEV void q4k_gemm_scales(const q4_item & it, const q4a_mm & a, const uint8_t 
     const int j   = tid >> 2;  // this thread's column of x and row of w
     const int q   = tid & 3;   // its quarter
     const int n   = a.w.n_in;
-    {
+    if (a.csx == nullptr) {  // the columns' largest |x|: four threads a column (the caller's scales when it passed them)
         const int t = it.by() * 64 + j;
         float     m = 0.0f;
         if (t < a.T) {
@@ -270,11 +292,14 @@ Q4_DEV void q4k_gemm_scales(const q4_item & it, const q4a_mm & a, const uint8_t 
             }
         }
         part[tid] = m;
+        q4_sync(it);
     }
-    q4_sync(it);
     if (tid < 64) {
-        const float m = q4_max(q4_max(part[4 * tid], part[4 * tid + 1]), q4_max(part[4 * tid + 2], part[4 * tid + 3]));
-        cs[tid]       = q4k_pow2(-q4k_f16_expo(m));
+        const int t = it.by() * 64 + tid;
+        cs[tid]     = a.csx != nullptr
+                          ? (t < a.T ? a.csx[t] : 1.0f)
+                          : q4k_pow2(-q4k_f16_expo(
+                                q4_max(q4_max(part[4 * tid], part[4 * tid + 1]), q4_max(part[4 * tid + 2], part[4 * tid + 3]))));
     }
     q4_sync(it);
     {
