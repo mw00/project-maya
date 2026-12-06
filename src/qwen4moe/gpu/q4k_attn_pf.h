@@ -931,7 +931,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                         acc_hi[i] = acc_hi[i] + acc_lo[i] * (1.0f / 2048.0f);
                     }
                 } else {
-                    #pragma unroll 1
+                    Q4_UNROLL_N(1)
                     for (int dk = 0; dk < 8; ++dk) {
                         acc_hi = q4p_mma(qf[dk], q4p_frag(kb + dk * 16), acc_hi, hi);
                     }
@@ -1037,13 +1037,13 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                     }
                 }
 
-                #pragma unroll 1
+                Q4_UNROLL_N(1)
                 for (int cn = 0; cn < 2; ++cn) {
                     const uint16_t *  vp  = KV_f16 + (size_t) (d_base + cn * 16 + row) * Q4_ATTNPF_VSTR;
                     const q4_wmma_h16 fb0 = q4p_frag(vp + 0);
                     const q4_wmma_h16 fb1 = q4p_frag(vp + 16);
 
-                    #pragma unroll 1
+                    Q4_UNROLL_N(1)
                     for (int rm = 0; rm < 2; ++rm) {
                         const int  pr = rm * 16 + row;
                         q4_wmma_f8 ah = q4p_mma(q4p_frag(P_hi + pr * Q4_ATTNPF_PSTR + 0), fb0, q4_wmma_f8{}, hi);
