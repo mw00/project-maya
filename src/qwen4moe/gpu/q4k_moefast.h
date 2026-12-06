@@ -13,13 +13,25 @@
 
 #define Q4_MOEF_TYPES(X) X(IQ1_S) X(IQ1_M) X(IQ2_XXS) X(IQ2_XS) X(Q4_K)
 
-inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes) {
+#if defined(Q4_GPU_CUDA)
+#define Q4_MOEF_AMPERE_TYPES(X) X(IQ3_S) X(IQ3_XXS) X(IQ2_S)
+#else
+#define Q4_MOEF_AMPERE_TYPES(X)
+#endif
+
+inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere) {
+#if !defined(Q4_GPU_CUDA)
+    (void) ampere;
+#endif
     if (!q4g_moevf_supported(type, row_bytes)) {
         return false;
     }
     switch (type) {
 #define Q4_CASE(T) case q4::T_##T: return true;
         Q4_MOEF_TYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) case q4::T_##T: return ampere;
+        Q4_MOEF_AMPERE_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: return false;
     }
@@ -318,4 +330,16 @@ void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
+#if defined(Q4_GPU_CUDA)
+inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {
+    constexpr int row_bytes = 8 * q4d<q4::T_IQ4_XS>::BYTES;
+    return a.T >= 1 && a.T <= 8 && !q4a_moe_merged(a) && a.n_embd == 2048 && a.n_ff > 0 && a.n_ff % 8 == 0 &&
+           a.gate.type == q4::T_IQ4_XS && a.up.type == q4::T_IQ4_XS &&
+           a.gate.row_bytes == row_bytes && a.up.row_bytes == row_bytes && a.gate.experts == nullptr &&
+           a.up.experts == nullptr && a.gate.data != nullptr && a.up.data != nullptr &&
+           ((reinterpret_cast<uintptr_t>(a.gate.data) | reinterpret_cast<uintptr_t>(a.up.data) |
+             a.gate.expert_stride | a.up.expert_stride) & 15u) == 0;
+}
+void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a);
+#endif
 void q4g_moef_check();

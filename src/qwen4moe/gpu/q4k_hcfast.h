@@ -331,4 +331,12 @@ inline bool q4g_hc_up_mix_q4k_supported(const q4a_hc_mix & a) {
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
+#if defined(Q4_GPU_CUDA)
+inline bool q4g_hc_rank256_supported(const q4a_hc_mix & a) {
+    return a.T >= 1 && a.T <= 8 && a.hc == 4 && a.w_up.n_in == 256 && a.n_embd > 0 && a.n_embd % 4 == 0 &&
+           a.w_up.data != nullptr && (reinterpret_cast<uintptr_t>(a.w_up.data) & 7u) == 0 &&
+           (a.w_up.type == q4::T_Q6_K || a.w_up.type == q4::T_Q8_0);
+}
+void q4g_hc_mix_rank256(q4g_stream_t s, const q4a_hc_mix & a);
+#endif
 void q4g_hcfast_check();
