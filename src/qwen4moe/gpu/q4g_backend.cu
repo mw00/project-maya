@@ -791,6 +791,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         g.ldy       = a.ldo;
         g.sh        = a.sh;
         g.ldsh      = a.ldh;
+#if defined(Q4_GPU_CUDA)
+        if (decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes)) {
+            q4g_moef_down_cu(s, g, P);
+            return;
+        }
+#endif
         q4g_moevf_down(s, g, P);
     }
 

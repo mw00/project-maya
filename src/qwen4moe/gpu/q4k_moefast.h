@@ -108,6 +108,134 @@ Q4_DEV void q4k_moevf_gu_swiglu(const q4_item & it, unsigned char * lds, const q
 }
 
 
+#if defined(Q4_GPU_CUDA)
+constexpr int q4k_moef_gu_cu_nt   = 128;
+constexpr int q4k_moef_down_cu_nt = 64;
+
+template <int NT, uint32_t TYPE, int P>
+Q4_DEV void q4k_moevf_gu_swiglu_cu(const q4_item & it, unsigned char * lds, const q4a_moevf & g, const q4_wdesc & up) {
+    using D = q4d<TYPE>;
+    using Q = q4fq<TYPE>;
+    static_assert(NT == 128, "q4k_moevf_gu_swiglu_cu: NT is 128");
+    static_assert(Q::ok, "q4k_moevf_gu_swiglu_cu: integer decoder required");
+    (void) lds;
+    const q4a_mm & a     = g.mm;
+    const int      t     = it.by() / g.k_il;
+    const int      ju    = it.by() - t * g.k_il;
+    const int      rho   = q4_group16(it);
+    const int      l     = q4_lane16(it);
+    const int      r     = 8 * it.bx() + rho;
+    const int      n     = a.w.n_in;
+    const int      n_out = a.w.n_out;
+    if (r >= n_out || t >= a.T) {
+        return;
+    }
+    const int64_t   s0 = (int64_t) t * g.k0;
+    const int       e  = g.sel[s0 + ju] >= 0 ? g.sel[s0 + ju] : 0;
+    const uint8_t * bg = q4d_expert(a.w, e);
+    const uint8_t * bu = q4d_expert(up, e);
+    if (bg == nullptr || bu == nullptr) {
+        return;
+    }
+    const uint64_t  rb   = a.w.row_bytes;
+    const uint8_t * rowg = bg + (uint64_t) r * rb;
+    const uint8_t * rowu = bu + (uint64_t) r * rb;
+    const float *   xr   = g.x + (int64_t) t * g.ldx;
+    const int       nb   = n / 32;
+    const int       xoff = P * (n / 4);
+    const float *   ds   = xr + xoff;
+    float           accg = 0.0f;
+    float           accu = 0.0f;
+    for (int u = l; u < nb; u += 16) {
+        const int    e0  = 32 * u;
+        const int *  qp  = (const int *) xr + 8 * P * u;
+        int          qv[8 * P];
+        Q4_UNROLL
+        for (int k = 0; k < 8 * P; ++k) {
+            qv[k] = qp[k];
+        }
+        const float  du  = ds[u];
+        const float  s_o = Q::OFF ? ds[nb + u] : 0.0f;
+        const uint64_t boff = (uint64_t) (e0 / D::QK) * (uint32_t) D::BYTES;
+        const int      i0   = e0 % D::QK;
+        int            cg[8];
+        float          scg[Q::NS];
+        float          offg = 0.0f;
+        Q::run(rowg + boff, i0, cg, scg, offg);
+        accg = q4_fma(du, q4f_unit_dot<Q, P>(cg, scg, offg, qv, s_o), accg);
+
+        int   cu[8];
+        float scu[Q::NS];
+        float offu = 0.0f;
+        Q::run(rowu + boff, i0, cu, scu, offu);
+        accu = q4_fma(du, q4f_unit_dot<Q, P>(cu, scu, offu, qv, s_o), accu);
+    }
+    const float sg = q4_sum16(it, accg);
+    const float su = q4_sum16(it, accu);
+    if (l == 0) {
+        g.y[(s0 + ju) * g.ldy + r] = q4x_silu(sg) * su;
+    }
+}
+
+template <int NT, uint32_t TYPE, int P>
+Q4_DEV void q4k_moevf_down_cu(const q4_item & it, unsigned char * lds, const q4a_moevf & g) {
+    using D = q4d<TYPE>;
+    using Q = q4fq<TYPE>;
+    static_assert(NT == 64, "q4k_moevf_down_cu: NT is 64");
+    static_assert(Q::ok, "q4k_moevf_down_cu: integer decoder required");
+    (void) lds;
+    const q4a_mm & a     = g.mm;
+    const int      t     = it.by();
+    const int      rho   = q4_group16(it);
+    const int      l     = q4_lane16(it);
+    const int      r     = 4 * it.bx() + rho;
+    const int      n     = a.w.n_in;
+    const int      n_out = a.w.n_out;
+    if (r >= n_out || t >= a.T) {
+        return;
+    }
+    const uint64_t rb   = a.w.row_bytes;
+    const int      nb   = n / 32;
+    const int      xoff = P * (n / 4);
+    const int64_t  s0   = (int64_t) t * g.k0;
+    float          v    = 0.0f;
+    for (int j = 0; j < g.k_il; ++j) {
+        const int       e    = g.sel[s0 + j] >= 0 ? g.sel[s0 + j] : 0;
+        const uint8_t * base = q4d_expert(a.w, e);
+        const float     wt   = g.wts[(int64_t) t * g.lwt + j];
+        if (base == nullptr) {
+            if (g.lane != nullptr) {
+                v = q4_fma(wt, g.lane[(int64_t) (s0 + j) * g.ldlane + r], v);
+            }
+            continue;
+        }
+        const uint8_t * row = base + (uint64_t) r * rb;
+        const float *   xr  = g.src + (int64_t) (s0 + j) * g.ldq;
+        const float *   ds  = xr + xoff;
+        float           acc = 0.0f;
+        for (int u = l; u < nb; u += 16) {
+            const int e0 = 32 * u;
+            int       c[8];
+            float     sc[Q::NS];
+            float     off = 0.0f;
+            Q::run(row + (uint64_t) (e0 / D::QK) * (uint32_t) D::BYTES, e0 % D::QK, c, sc, off);
+            const int * q  = (const int *) xr + 8 * P * u;
+            const float wv = q4f_unit_dot<Q, P>(c, sc, off, q, Q::OFF ? ds[nb + u] : 0.0f);
+            acc            = q4_fma(ds[u], wv, acc);
+        }
+        const float s = q4_sum16(it, acc);
+        v             = q4_fma(wt, s, v);
+    }
+    if (l == 0) {
+        float o = v;
+        if (g.sh != nullptr) {
+            o = o + g.sh[(int64_t) t * g.ldsh + r];
+        }
+        g.y[(int64_t) t * g.ldy + r] = o;
+    }
+}
+#endif
+
 Q4_DEV float q4m_q4k_blk_dot(const uint8_t * b, bool aligned4, int lane, int s0_idx, int s1_idx, float l0, float l1,
                              float l2, float l3, float sl, float h0, float h1, float h2, float h3, float sh) {
     const uint32_t dm   = aligned4 ? q4q_ld32(b) : q4d_le32(b);
@@ -318,4 +446,6 @@ void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
+bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes);
+void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 void q4g_moef_check();
