@@ -64,6 +64,8 @@ void q4g_gdn_conv(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_prep(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_scan(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);
+bool q4g_gdn_wy_tc_supported(const q4a_gdn & a);
+void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 
@@ -804,6 +806,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
         pf_span pf(*this, l, PF_QSA_SEL, a.sel.seq.T_cap > 8);
+        if (prompt_fast_ && gemmtc_ && a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel)) {
+            const uint64_t need_f = (uint64_t) a.sel.seq.T_cap * (uint64_t) a.sel.ld_score;
+            const uint64_t req_w  = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
+            const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
+            const int           ta_buf = (int) ((tb.cap_w16 / 2u) / (uint64_t) a.sel.ld_score);
+            if (ta_buf >= q4a_attn_ta) {
+                q4g_qsa_select_pf(st(l), a.sel, a.max_pools, reinterpret_cast<float *>(tb.w16), ta_buf);
+                return;
+            }
+            q4g_qsa_select_pf(st(l), a.sel, a.max_pools, nullptr, 0);
+            return;
+        }
         q4g_qsa_select(st(l), a.sel, a.max_pools);
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
@@ -836,6 +850,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        if (prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr && q4g_gdn_wy_tc_supported(a)) {
+            const uint64_t per_ch  = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
+            const uint64_t need_f  = q4a_gdn_wy_floats(a.Hv, a.S, a.seq.T_cap);
+            const uint64_t req_w   = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
+            const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
+            const uint64_t cap_f   = tb.cap_w16 / 2u;
+            if (cap_f >= per_ch) {
+                q4g_gdn_wy_tc(st(l), a, reinterpret_cast<float *>(tb.w16), cap_f);
+                return;
+            }
+        }
         q4g_gdn_scan(st(l), a);
     }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
