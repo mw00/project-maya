@@ -108,6 +108,25 @@ struct q4_fwd {
     // host scratch
     std::vector<float>   h_f;
     std::vector<int32_t> h_i;
+
+    // Helper devices (q4_dev_backend.cpp, design 6.2): routed experts that device 0's VRAM does not hold, in the VRAM
+    // of the other devices and computed there. A MoE layer with such experts selected copies its input rows to the
+    // helper, runs them there (gather, gate / up, swiglu, down) and copies their rows of the expert outputs back
+    // into device 0's, after device 0 has queued its own experts.
+    struct helper {
+        q4_launch L;
+        // per planned layer: each routed expert's bytes on this device for gate, up, gate_up, down (nullptr: not here)
+        std::vector<std::vector<const uint8_t *>> gate, up, gate_up, down;
+        // EXL3 (q4_exl3.h): the sign-scale vectors of the layer's expert tensors on this device, stacked as on device 0
+        std::vector<const uint16_t *> gate_suh, gate_svh, up_suh, up_svh, gu_suh, gu_svh, down_suh, down_svh;
+        // scratch: the layer's input rows, the gathered rows, gate|up, swiglu, the expert outputs (T_cap * k0 rows),
+        // the slot lists
+        float *   s_cur = nullptr, *s_xs = nullptr, *s_gu = nullptr, *s_act = nullptr, *s_down = nullptr;
+        int32_t * s_cols = nullptr;
+    };
+    std::vector<helper>               helpers;
+    std::vector<std::vector<int8_t>> helper_of;   // [layer][expert]: the helper holding it, -1: none
+    float *                          down_in = nullptr;  // device 0: the helpers' expert output rows [T_cap*k0][E]
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp

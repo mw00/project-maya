@@ -22,6 +22,7 @@
 
 #include "q4_dev_forward.h"
 #include "q4_dev_tiers.h"
+#include "q4_exl3.h"
 #include "q4_model.h"
 
 #include <algorithm>
@@ -289,6 +290,7 @@ class dev_backend final : public q4::backend {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
         }
         ops_->sync(L_);
+        setup_helpers(ms);
 
         seqs_.resize((size_t) n_s_);
         info_.name          = di.backend;
@@ -309,6 +311,7 @@ class dev_backend final : public q4::backend {
                                      fmt_mib(tiers_->ring_bytes()) + ")";
             }
         }
+        info_.description += helper_note_;  // the routed experts the helper GPUs hold (those of the RAM or drive tier)
         info_.n_vocab      = hp.n_vocab;
         info_.n_embd        = hp.n_embd;
         info_.n_ctx         = opt.n_ctx;
@@ -342,6 +345,13 @@ class dev_backend final : public q4::backend {
         for (void * p : taps_dev_) {
             try {
                 ops_->release(0, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
+        for (const auto & h : helper_allocs_) {
+            try {
+                ops_->sync(q4_launch{h.first, q4_queue_compute});
+                ops_->release(h.first, h.second, q4_mem::device);
             } catch (...) {
             }
         }
@@ -1331,6 +1341,154 @@ class dev_backend final : public q4::backend {
         std::memcpy(state.data() + off, src, (size_t) (count * sizeof(float)));
     }
 
+    // Helper devices (design 6.2; q4_dev_forward.h q4_fwd::helper): every device after the first takes, in hot order,
+    // routed experts that device 0's VRAM does not hold, as many as its free memory leaves room for beside its scratch
+    // and the reserve; the MoE step computes them there. MAYA_Q4_NO_HELPER=1 keeps to device 0.
+    void setup_helpers(const q4_mem_split & ms) {
+        const int nd = ops_->n_devices();
+        if (nd < 2 || std::getenv("MAYA_Q4_NO_HELPER") != nullptr) {
+            return;
+        }
+        const q4::hparams & hp = m_.hp();
+        const uint32_t      np = plan_.n_planned, ne = hp.n_expert;
+        const int64_t       k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const int64_t       nff = hp.n_ff_exp.empty() ? 0 : hp.n_ff_exp[0], E = hp.n_embd;
+        const auto          al = [](uint64_t v) { return (v + 255) / 256 * 256; };
+        // per planned layer: the expert tensors (gate, up, gate_up, down) and one expert's bytes of each
+        struct ltens {
+            const q4::gguf_tensor * t[4] = {nullptr, nullptr, nullptr, nullptr};
+            uint64_t                eb[4] = {0, 0, 0, 0};
+        };
+        std::vector<ltens> lt(np);
+        for (uint32_t il = 0; il < np; ++il) {
+            const q4::layer_tensors & L = m_.w().layers[il];
+            const q4::gguf_tensor *   ts[4] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_gate_up_exps, L.ffn_down_exps};
+            for (int k = 0; k < 4; ++k) {
+                if (ts[k] != nullptr) {
+                    lt[il].t[k]  = ts[k];
+                    lt[il].eb[k] = q4::row_bytes(ts[k]->type, ts[k]->ne[0]) * (uint64_t) ts[k]->ne[1];
+                }
+            }
+        }
+        // the sign-scale vectors of EXL3 expert tensors: every layer's, on every helper (small)
+        uint64_t sides = 0;
+        for (uint32_t il = 0; il < np; ++il) {
+            for (int k = 0; k < 4; ++k) {
+                const q4::gguf_tensor * t = lt[il].t[k];
+                if (t != nullptr && q4::is_exl3_type(t->type)) {
+                    sides += al((uint64_t) ne * (uint64_t) t->ne[0] * 2) + al((uint64_t) ne * (uint64_t) t->ne[1] * 2);
+                }
+            }
+        }
+        const uint64_t scratch = al(4ull * (uint64_t) Tc_ * (uint64_t) E) +
+                                 al(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) (E + 2 * nff + nff + E)) +
+                                 al(4ull * (uint64_t) (Tc_ * k0)) + (256ull << 20);  // + the EXL3 kernels' scratch
+        // the experts device 0's VRAM does not hold, in hot order (the plan's; by index when it has none)
+        std::vector<uint32_t> order = ms.hot;
+        if (order.empty()) {
+            for (uint32_t e = 0; e < ne; ++e) {
+                for (uint32_t il = 0; il < np; ++il) {
+                    order.push_back(il * ne + e);
+                }
+            }
+        }
+        f_.helper_of.assign(np, std::vector<int8_t>(ne, -1));
+        std::vector<uint64_t> budget((size_t) nd, 0), used((size_t) nd, 0);
+        for (int d = 1; d < nd; ++d) {
+            const q4_dev_info di = ops_->info(d);
+            const uint64_t    need = opt_.vram_reserve + scratch + sides;
+            budget[(size_t) d]     = di.mem_free > need ? di.mem_free - need : 0;
+        }
+        int      d_at = 1;
+        uint64_t n_placed = 0, b_placed = 0;
+        for (uint32_t x : order) {
+            const uint32_t il = x / ne, e = x % ne;
+            if (il >= np || plan_.host.layers[il].expert_tier.size() <= e ||
+                plan_.host.layers[il].expert_tier[e] == q4w_tier::vram || f_.helper_of[il][e] >= 0) {
+                continue;
+            }
+            uint64_t bytes = 0;
+            for (int k = 0; k < 4; ++k) {
+                bytes += lt[il].t[k] != nullptr ? al(lt[il].eb[k]) : 0;
+            }
+            while (d_at < nd && used[(size_t) d_at] + bytes > budget[(size_t) d_at]) {
+                ++d_at;
+            }
+            if (d_at >= nd) {
+                break;
+            }
+            used[(size_t) d_at] += bytes;
+            f_.helper_of[il][e] = (int8_t) (d_at - 1);
+            ++n_placed;
+            b_placed += bytes;
+        }
+        if (n_placed == 0) {
+            f_.helper_of.clear();
+            return;
+        }
+        // each helper: one pool for its experts and the sides, the scratch, then the copies (from the host bytes)
+        for (int d = 1; d < nd && used[(size_t) d] > 0; ++d) {
+            q4_fwd::helper h;
+            h.L                  = q4_launch{d, q4_queue_compute};
+            const q4_launch lc   = q4_launch{d, q4_queue_copy};
+            const auto      take_d = [&](uint64_t n) {
+                void * p = ops_->alloc(d, (size_t) std::max<uint64_t>(n, 16), q4_mem::device);
+                helper_allocs_.emplace_back(d, p);
+                return static_cast<uint8_t *>(p);
+            };
+            uint8_t * pool = take_d(used[(size_t) d] + sides);
+            uint64_t  off  = 0;
+            auto      put  = [&](const void * src, uint64_t n) {
+                uint8_t * dst = pool + off;
+                ops_->copy(lc, dst, src, (size_t) n);  // (from pageable host memory: synchronous)
+                off += al(n);
+                return dst;
+            };
+            h.gate.assign(np, {});
+            h.up.assign(np, {});
+            h.gate_up.assign(np, {});
+            h.down.assign(np, {});
+            std::vector<const uint16_t *> * sv[4][2] = {{&h.gate_suh, &h.gate_svh}, {&h.up_suh, &h.up_svh},
+                                                        {&h.gu_suh, &h.gu_svh}, {&h.down_suh, &h.down_svh}};
+            std::vector<std::vector<const uint8_t *>> * pv[4] = {&h.gate, &h.up, &h.gate_up, &h.down};
+            for (int k = 0; k < 4; ++k) {
+                sv[k][0]->assign(np, nullptr);
+                sv[k][1]->assign(np, nullptr);
+            }
+            for (uint32_t il = 0; il < np; ++il) {
+                for (int k = 0; k < 4; ++k) {
+                    const q4::gguf_tensor * t = lt[il].t[k];
+                    if (t == nullptr) {
+                        continue;
+                    }
+                    (*pv[k])[il].assign(ne, nullptr);
+                    if (q4::is_exl3_type(t->type)) {
+                        (*sv[k][0])[il] = reinterpret_cast<const uint16_t *>(
+                            put(t->x3->suh, (uint64_t) ne * (uint64_t) t->ne[0] * 2));
+                        (*sv[k][1])[il] = reinterpret_cast<const uint16_t *>(
+                            put(t->x3->svh, (uint64_t) ne * (uint64_t) t->ne[1] * 2));
+                    }
+                    for (uint32_t e = 0; e < ne; ++e) {
+                        if (f_.helper_of[il][e] == d - 1) {
+                            (*pv[k])[il][e] = put(t->data + (uint64_t) e * lt[il].eb[k], lt[il].eb[k]);
+                        }
+                    }
+                }
+            }
+            h.s_cur  = reinterpret_cast<float *>(take_d(4ull * (uint64_t) Tc_ * (uint64_t) E));
+            h.s_xs   = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) E));
+            h.s_gu   = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) (2 * nff)));
+            h.s_act  = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) nff));
+            h.s_down = reinterpret_cast<float *>(take_d(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) E));
+            h.s_cols = reinterpret_cast<int32_t *>(take_d(4ull * (uint64_t) (Tc_ * k0)));
+            ops_->sync(lc);
+            f_.helpers.push_back(std::move(h));
+        }
+        f_.down_in = static_cast<float *>(take(4ull * (uint64_t) (Tc_ * k0) * (uint64_t) E));
+        helper_note_ = ", " + std::to_string(n_placed) + " routed experts (" + fmt_mib(b_placed) + ") on " +
+                       std::to_string(f_.helpers.size()) + " helper GPU" + (f_.helpers.size() > 1 ? "s" : "");
+    }
+
     void * take(uint64_t bytes) {
         void * p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         allocs_.push_back(p);
@@ -1386,6 +1544,8 @@ class dev_backend final : public q4::backend {
     std::vector<uint8_t>             rec_h_;
     q4_fwd                           f_;
     std::vector<void *>              allocs_;
+    std::vector<std::pair<int, void *>> helper_allocs_;  // (device, memory) of the helper devices
+    std::string                         helper_note_;
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;
     std::map<int32_t, rp_t>          rps_;
