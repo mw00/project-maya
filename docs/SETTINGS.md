@@ -3154,3 +3154,56 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
+
+## DeepSeek V4.1: V100 mixed text/image prefill
+
+These switches retain the complete V36 route and its later mixed-prefill changes.
+They use the DeepSeek engine's existing `MAYA_DS4_*` namespace; `MAYA_IQ_*` selects
+an IQ kernel. The rows below give the exact names the source reads. Where a
+`MAYA_DS4_*` name has a `DS4_*` alias, the `MAYA_` spelling takes precedence.
+`DS4_FLOW_COPY_DMA` is read by its raw name only.
+
+The recorded A/B used one Linux V100 PCIe 32 GB (SM70), an AVX2 Xeon and a fixed
+cached text/image sequence. The measurements belong to the merged v1.1.93
+application. The source port onto v1.1.94 has CPU/static checks only.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_DS4_Q8_SM70_UNPACK` | off | `1`: packed-byte Q8 unpack on SM70; other architectures keep their dispatch. |
+| `MAYA_DS4_Q8_SM70_STAGED_MMA` | `0` | `1`: staged Volta Q8 MMA for eligible multi-row jobs; M=2 retains DP4A. `2`: compare with the reference on ordinary inputs. `0`: previous kernels. |
+| `MAYA_DS4_ATTN_V7_PACKED` | off | `1`: packed finite-FP4 row decoding in the existing V7 attention path on SM70. |
+| `MAYA_DS4_WIN_GRAPH` | `0` | `1`: reuse eligible expert-window CUDA graphs; `2`: reference-owned comparison. Unsupported/capture-failure cases retain ordinary kernels. |
+| `MAYA_DS4_PROMPT_DENSE_REUSE` (`DS4_PROMPT_DENSE_REUSE`) | `0` | `1`: reuse prompt dense projections on a single SM70 GPU; `2`: compare with the uncached projection. |
+| `MAYA_DS4_FLOW_BOUNDS_PULL` (`DS4_FLOW_BOUNDS_PULL`) | `0` | `1`: pull flow bounds without the host round trip on a single SM70 GPU; `2`: compare bounds. |
+| `DS4_FLOW_COPY_DMA` | automatic on eligible single Linux SM70 GPUs above 24 GiB; otherwise previous off default | Direct DMA from the existing pinned-RAM tier into the flow ring. Requires the existing native format, pinning and flow eligibility. Helpers, remote partitions and splits keep their previous default. `0`: previous staging copy; `1`: request direct DMA where supported. This is the one transport default changed by V36. |
+| `MAYA_DS4_DEMAND_DMA` (`DS4_DEMAND_DMA`) | off | `1`: native demand-DMA route on the eligible single-GPU V100 route; keeps the same expert bytes and event ownership. |
+| `MAYA_DS4_DEMAND_DMA_RESIDENT` (`DS4_DEMAND_DMA_RESIDENT`) | `0` | With demand DMA, `1` enables resident transfer scheduling; `2` selects its comparison mode. |
+| `MAYA_DS4_FETCH_PREFETCH` | off | `4`: prefetch four vectors in the SM70 mapped-fetch copy kernel. Other values keep the previous copy loop. |
+| `MAYA_DS4_FETCH_META` | off | `1`: snapshot mapped source/matrix/destination metadata once per fetch. |
+| `MAYA_DS4_FETCH_ZC_READY` | off | `1`: use mapped ready metadata for eligible slots; also enables the metadata path. |
+| `MAYA_DS4_FETCH_DIAG` | off | `1`: numeric copy timing and counters; keep off for ordinary speed runs. |
+| `MAYA_DS4_FETCH_CHECK` | off | `1`: compare copied bytes and destinations; also enables diagnostics. |
+| `MAYA_DS4_FETCH_META_CHECK` | off | `1`: compare metadata and ready contracts; also enables metadata and diagnostics. |
+| `MAYA_DS4_FLOW_UNUSED_DMA_SKIP` (`DS4_FLOW_UNUSED_DMA_SKIP`) | off | `1`: omit unsubmitted direct-RAM speculative copies with no routed rows on the eligible single-GPU flow route. |
+| `MAYA_DS4_FLOW_CPU_GU` (`DS4_FLOW_CPU_GU`) | `0` | `1`: CPU raw gate/up dots for eligible host-resident IQ2_XXS/IQ2_S experts. GPU retains quantization, SwiGLU, FP16 hidden rounding, down projection and combination. `2`: GPU reference stays live while scratch CPU results are compared. Requires a positive row limit. |
+| `MAYA_DS4_FLOW_CPU_GU_ROWS` (`DS4_FLOW_CPU_GU_ROWS`) | `0` | Maximum routed rows per expert for CPU gate/up, clamped to 0..16. The measured setting is `16`; `0` disables the path. |
+| `MAYA_DS4_FLOW_CPU_GU_COMPACT` (`DS4_FLOW_CPU_GU_COMPACT`) | off | `1`: prepare only the union of activation rows needed by eligible CPU gate/up jobs. |
+| `MAYA_DS4_FLOW_CPU_GU_WIDE` (`DS4_FLOW_CPU_GU_WIDE`) | off | `1`: wider CPU rows function with the same dot/reduction ordering. |
+| `MAYA_DS4_NO_LIGHT` | off | A value starting with `1` makes the CPU gate/up preparation retain the native path; other light-path compatibility checks remain in effect. |
+| `MAYA_IQ_CPU_GU_COALESCED` | off | Nonzero: coalesced mapped-result GPU epilogue for CPU gate/up. |
+| `MAYA_DS4_VISION_HEAD_BATCH` | `0` | `0`: original per-head attention; `1`: batch heads within the native query pieces; `2`: batch heads using dead scratch to derive larger query pieces. The measured choice is `2`. |
+| `MAYA_DS4_VISION_PROJECT_ROWS` | off | Nonzero: group vision output-projection rows using existing scratch storage; paired with head batching in the measured route. |
+| `MAYA_DS4_VISION_SPEED_CHECK` | off | Nonzero: encode with both paths, compare complete BF16 outputs and keep the original output live. This is a numerical comparison, not an ordinary speed run. |
+| `MAYA_DS4_VISION_PHASES` | off | Nonzero: numeric vision-phase timing/counters; keep off for ordinary speed runs. |
+
+The vision query tile remains the upstream automatic choice (169 on the recorded
+images). This patch adds no `MAYA_DS4_VISION_QUERY_TILE` setting. Existing
+`DS4_FLOW_STATS` enables numeric flow accounting; ordinary performance comparisons
+leave the added shadow checks and vision/fetch diagnostics off.
+
+The new compute paths are off by default. V36's automatic DMA transport changes
+copy scheduling on the single Linux V100 route above; `DS4_FLOW_COPY_DMA=0`
+restores staging. Recorded v1.1.93 operator comparisons matched raw gate/up,
+FP16 hidden and BF16 vision outputs, and cold logits matched stock. Warm logits
+differed in the merged application, which also includes separate cache protocol
+changes. Whole-answer token equality has not been measured on the v1.1.94 port.

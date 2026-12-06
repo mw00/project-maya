@@ -18,6 +18,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
 
 namespace maya::ds4 {
 namespace {
@@ -25,7 +28,8 @@ namespace {
 #define VK(call)                                                                      \
     do {                                                                              \
         cudaError_t e_ = (call);                                                      \
-        if (e_ != cudaSuccess) {                                                      \
+        if (e_ != cudaSuccess) { \
+            vision_check_cuda_status = (int) e_;                                                      \
             err = std::string("vision: ") + #call + ": " + cudaGetErrorString(e_);    \
             return false;                                                             \
         }                                                                             \
@@ -33,11 +37,136 @@ namespace {
 #define VB(call)                                                                                      \
     do {                                                                                              \
         cublasStatus_t e_ = (call);                                                                   \
-        if (e_ != CUBLAS_STATUS_SUCCESS) {                                                            \
+        if (e_ != CUBLAS_STATUS_SUCCESS) { \
+            vision_check_blas_status = (int) e_;                                                            \
             err = std::string("vision: ") + #call + ": cuBLAS status " + std::to_string((int) e_);   \
             return false;                                                                             \
         }                                                                                             \
     } while (0)
+
+
+
+// Per-thread options: a check never changes process environment or another encode.
+struct VisionSpeedChoice { int head_batch = 0; bool project_rows = false; };
+thread_local bool vision_speed_override = false;
+thread_local VisionSpeedChoice vision_speed_override_choice;
+thread_local int vision_speed_check_role = 0;  // 0 ordinary, 1 reference, 2 candidate
+thread_local int vision_check_cuda_status = 0, vision_check_blas_status = 0;
+struct VisionSpeedScope {
+    bool saved_override;
+    VisionSpeedChoice saved_choice;
+    int saved_role;
+    VisionSpeedScope(VisionSpeedChoice choice, int role)
+        : saved_override(vision_speed_override), saved_choice(vision_speed_override_choice),
+          saved_role(vision_speed_check_role) {
+        vision_speed_override = true;
+        vision_speed_override_choice = choice;
+        vision_speed_check_role = role;
+    }
+    ~VisionSpeedScope() {
+        vision_speed_override = saved_override;
+        vision_speed_override_choice = saved_choice;
+        vision_speed_check_role = saved_role;
+    }
+};
+VisionSpeedChoice vision_speed_choice() {
+    if (vision_speed_override) return vision_speed_override_choice;
+    const char* hb = std::getenv("MAYA_DS4_VISION_HEAD_BATCH");
+    const char* pr = std::getenv("MAYA_DS4_VISION_PROJECT_ROWS");
+    return {hb != nullptr ? std::atoi(hb) : 0, pr != nullptr && std::atoi(pr) != 0};
+}
+struct VisionRunCoverage {
+    int head_batch = 0, project_rows = 0, qb = 0, native_qb = 0, min_group = 0, max_group = 0;
+    size_t attention_calls = 0, projection_calls = 0, batched_groups = 0, scatter_calls = 0;
+};
+thread_local VisionRunCoverage vision_run_coverage;
+double vision_check_now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool vision_bf16_nonfinite(uint16_t v) { return (v & 0x7f80u) == 0x7f80u; }
+float vision_bf16_float(uint16_t v) {
+    const uint32_t bits = (uint32_t) v << 16;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+struct VisionSpanComparison {
+    size_t common = 0, bit_diffs = 0, unpaired = 0, finite_pairs = 0;
+    size_t reference_nonfinite = 0, candidate_nonfinite = 0;
+    double maxabs = 0;
+};
+VisionSpanComparison vision_compare_rows(const std::vector<uint16_t>& reference,
+                                        const std::vector<uint16_t>& candidate) {
+    VisionSpanComparison out;
+    for (uint16_t v : reference) out.reference_nonfinite += vision_bf16_nonfinite(v);
+    for (uint16_t v : candidate) out.candidate_nonfinite += vision_bf16_nonfinite(v);
+    out.common = std::min(reference.size(), candidate.size());
+    out.unpaired = std::max(reference.size(), candidate.size()) - out.common;
+    for (size_t i = 0; i < out.common; ++i) {
+        out.bit_diffs += reference[i] != candidate[i];
+        if (!vision_bf16_nonfinite(reference[i]) && !vision_bf16_nonfinite(candidate[i])) {
+            ++out.finite_pairs;
+            const double a = vision_bf16_float(reference[i]), b = vision_bf16_float(candidate[i]);
+            out.maxabs = std::max(out.maxabs, std::abs(a - b));
+        }
+    }
+    return out;
+}
+
+// Diagnostic only. No payloads, paths, hashes or request identifiers are emitted.
+// Events stay on the original streams; report only queries already completed work.
+struct VisionPhases {
+    struct Sample { const char* name; cudaEvent_t a = nullptr, b = nullptr; };
+    bool on = false;
+    std::vector<Sample> samples;
+    size_t copy_bytes = 0;
+    VisionPhases() {
+        const char* v = std::getenv("MAYA_DS4_VISION_PHASES");
+        on = v != nullptr && std::atoi(v) != 0;
+    }
+    ~VisionPhases() {
+        for (auto& v : samples) {
+            if (v.a) cudaEventDestroy(v.a);
+            if (v.b) cudaEventDestroy(v.b);
+        }
+    }
+    size_t begin(const char* name, cudaStream_t stream) {
+        if (!on) return (size_t) -1;
+        Sample v{name};
+        if (cudaEventCreate(&v.a) != cudaSuccess || cudaEventCreate(&v.b) != cudaSuccess ||
+            cudaEventRecord(v.a, stream) != cudaSuccess) {
+            if (v.a) cudaEventDestroy(v.a);
+            if (v.b) cudaEventDestroy(v.b);
+            return (size_t) -1;  // optional diagnostics never become an inference gate
+        }
+        samples.push_back(v);
+        return samples.size() - 1;
+    }
+    void end(size_t i, cudaStream_t stream) {
+        if (i != (size_t) -1) cudaEventRecord(samples[i].b, stream);
+    }
+    void report(int patches, int cells, int qb, int rb, int dim, int heads, int layers, size_t room) {
+        if (!on) return;
+        std::fprintf(stderr, "MAYA_VISION_NUMERIC check_role=%d patches=%d cells=%d qb=%d rb=%d dim=%d heads=%d layers=%d room_bytes=%zu weight_h2d_bytes=%zu",
+                     vision_speed_check_role, patches, cells, qb, rb, dim, heads, layers, room, copy_bytes);
+        const char* names[] = {"setup", "patch", "copy", "copy_wait", "qkv", "attention_projection", "mlp", "aligner", "d2h"};
+        size_t incomplete = 0;
+        for (const char* name : names) {
+            double ms = 0;
+            size_t count = 0;
+            for (const auto& v : samples) {
+                if (std::strcmp(v.name, name) != 0) continue;
+                float dt = 0;
+                if (cudaEventQuery(v.b) == cudaSuccess && cudaEventElapsedTime(&dt, v.a, v.b) == cudaSuccess) {
+                    ms += dt;
+                    ++count;
+                } else ++incomplete;
+            }
+            std::fprintf(stderr, " %s_ms=%.3f %s_n=%zu", name, ms, name, count);
+        }
+        std::fprintf(stderr, " incomplete=%zu\n", incomplete);
+    }
+};
 
 constexpr int kT = 256;                  // threads of the row kernels
 constexpr int kSmT = 512, kSmPer = 20;   // softmax: a row of up to 10240 keys in registers
@@ -148,6 +277,35 @@ __global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__
     }
 }
 
+__global__ void __launch_bounds__(kSmT) softmax_heads_kernel(const float* __restrict__ s, int n, uint16_t* __restrict__ p,
+                                                                          int rows_per_head) {
+    const size_t row = (size_t) blockIdx.y * rows_per_head + blockIdx.x;
+    const float* sr = s + row * n;
+    uint16_t* pr = p + row * n;
+    float v[kSmPer];
+    float m = -FLT_MAX;
+#pragma unroll
+    for (int k = 0; k < kSmPer; ++k) {
+        const int e = threadIdx.x + k * kSmT;
+        v[k] = e < n ? sr[e] : -FLT_MAX;
+        m = fmaxf(m, v[k]);
+    }
+    m = block_reduce(m, true);
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kSmPer; ++k) {
+        const int e = threadIdx.x + k * kSmT;
+        v[k] = e < n ? expf(v[k] - m) : 0.0f;
+        sum += v[k];
+    }
+    const float inv = 1.0f / block_reduce(sum, false);
+#pragma unroll
+    for (int k = 0; k < kSmPer; ++k) {
+        const int e = threadIdx.x + k * kSmT;
+        if (e < n) pr[e] = bfr(v[k] * inv);
+    }
+}
+
 // mid = silu(gate) * up, gate | up the halves of w1's row (BF16 steps, as the reference's)
 __global__ void silu_mul_kernel(const float* __restrict__ y, int inter, uint16_t* __restrict__ mid) {
     const int r = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -175,6 +333,17 @@ __global__ void bias_act_kernel(const float* __restrict__ y, const uint16_t* __r
     float v = bf(bfr(y[(size_t) r * n + e] + bf(bias[e])));
     if (gelu) v = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f));
     out[(size_t) r * n + e] = bfr(v);
+}
+
+
+// Copy raw BF16 bits from packed [head][query][hd] into [query][all_heads*hd].
+// The caller selects dead y_/xn_ scratch; no extra room or conversion.
+__global__ void scatter_head_rows_kernel(const uint16_t* __restrict__ packed, int nq, int hd,
+                                         int heads, int dim, uint16_t* __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) heads * nq * hd) return;
+    const int d = (int) (i % hd), q = (int) (i / hd % nq), h = (int) (i / ((size_t) hd * nq));
+    out[(size_t) q * dim + h * hd + d] = packed[i];
 }
 
 int cdiv(int a, int b) { return (a + b - 1) / b; }
@@ -429,7 +598,76 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, uint8_t* roo
     // (load's note: on AMD made at the first picture, after the engine's streams)
     if ((blas_ == nullptr || st_ == nullptr || cs_ == nullptr) && !make_handles(blas_, st_, cs_, err)) return false;
     cur_ = room_;
-    const bool ok = run(rgb, width, height, room, rows, n_h, n_w, err);
+    bool ok = false;
+    const char* sc = std::getenv("MAYA_DS4_VISION_SPEED_CHECK");
+    if (sc == nullptr || std::atoi(sc) == 0) {
+        ok = run(rgb, width, height, room, rows, n_h, n_w, err);
+    } else {
+        const VisionSpeedChoice chosen = vision_speed_choice();
+        vision_run_coverage = {};
+        vision_check_cuda_status = vision_check_blas_status = 0;
+        const double reference_start = vision_check_now_ms();
+        {
+            VisionSpeedScope reference({0, false}, 1);
+            // These are the caller's live rows and geometry. Candidate never owns them.
+            ok = run(rgb, width, height, room, rows, n_h, n_w, err);
+        }
+        const double reference_ms = vision_check_now_ms() - reference_start;
+        const VisionRunCoverage reference_coverage = vision_run_coverage;
+        const int reference_cuda_status = vision_check_cuda_status, reference_blas_status = vision_check_blas_status;
+        std::vector<uint16_t> candidate_rows;
+        int candidate_h = 0, candidate_w = 0;
+        bool candidate_ok = false, candidate_attempted = false;
+        std::string candidate_error;  // never logged, never assigned to the reference's err
+        double candidate_ms = 0;
+        VisionRunCoverage candidate_coverage;
+        int work_sync_status = 0, copy_sync_status = 0;
+        int candidate_cuda_status = 0, candidate_blas_status = 0;
+        if (ok) {
+            vision_run_coverage = {};
+            vision_check_cuda_status = vision_check_blas_status = 0;
+            const double candidate_start = vision_check_now_ms();
+            {
+                VisionSpeedScope candidate(chosen, 2);
+                candidate_attempted = true;
+                candidate_ok = run(rgb, width, height, room, candidate_rows, candidate_h, candidate_w, candidate_error);
+            }
+            // A candidate that returns before its final sync can still own queued work.
+            // Drain both original streams before comparing or handing the room back.
+            work_sync_status = (int) cudaStreamSynchronize((cudaStream_t) st_);
+            copy_sync_status = (int) cudaStreamSynchronize((cudaStream_t) cs_);
+            candidate_ms = vision_check_now_ms() - candidate_start;
+            candidate_coverage = vision_run_coverage;
+            candidate_cuda_status = vision_check_cuda_status;
+            candidate_blas_status = vision_check_blas_status;
+        }
+        VisionSpanComparison compared;
+        const bool comparable = ok && candidate_ok && work_sync_status == 0 && copy_sync_status == 0;
+        if (comparable) compared = vision_compare_rows(rows, candidate_rows);
+        else if (ok) {
+            for (uint16_t v : rows) compared.reference_nonfinite += vision_bf16_nonfinite(v);
+        }
+        const int shape_mismatch = comparable && (n_h != candidate_h || n_w != candidate_w || rows.size() != candidate_rows.size());
+        std::fprintf(stderr,
+            "MAYA_VISION_SPEED_CHECK_NUMERIC reference_ok=%d candidate_attempted=%d candidate_ok=%d compared=%d live_reference=1 work_sync_status=%d copy_sync_status=%d reference_cuda_status=%d reference_blas_status=%d candidate_cuda_status=%d candidate_blas_status=%d width=%d height=%d patch=%d merge=%d patches=%zu grid_h=%d grid_w=%d candidate_grid_h=%d candidate_grid_w=%d dim=%d out=%d heads=%d layers=%d max_tokens=%d room_bytes=%zu reference_head_batch=%d reference_project_rows=%d candidate_head_batch=%d candidate_project_rows=%d reference_qb=%d candidate_qb=%d row_piece=%d row_tail=%zu reference_query_tail=%zu candidate_query_tail=%zu reference_min_group=%d reference_max_group=%d candidate_min_group=%d candidate_max_group=%d reference_attention_calls=%zu candidate_attention_calls=%zu reference_projection_calls=%zu candidate_projection_calls=%zu candidate_batched_groups=%zu candidate_scatter_calls=%zu reference_values=%zu candidate_values=%zu common_values=%zu bit_diffs=%zu unpaired_values=%zu shape_mismatch=%d reference_nonfinite=%zu candidate_nonfinite=%zu finite_pairs=%zu maxabs=%.9g reference_ms=%.3f candidate_ms=%.3f\n",
+            (int) ok, (int) candidate_attempted, (int) candidate_ok, (int) comparable, work_sync_status, copy_sync_status,
+            reference_cuda_status, reference_blas_status, candidate_cuda_status, candidate_blas_status,
+            width, height, g_.patch, g_.merge, ok ? (size_t) (height / g_.patch) * (width / g_.patch) : 0,
+            ok ? n_h : 0, ok ? n_w : 0, candidate_h, candidate_w, g_.dim, g_.out, g_.heads, g_.layers, g_.max_tokens, room_,
+            reference_coverage.head_batch, reference_coverage.project_rows, chosen.head_batch, (int) chosen.project_rows,
+            reference_coverage.qb, candidate_coverage.qb, rb_, ok ? (size_t) (height / g_.patch) * (width / g_.patch) % rb_ : 0,
+            reference_coverage.qb > 0 ? (size_t) (height / g_.patch) * (width / g_.patch) % reference_coverage.qb : 0,
+            candidate_coverage.qb > 0 ? (size_t) (height / g_.patch) * (width / g_.patch) % candidate_coverage.qb : 0,
+            reference_coverage.min_group, reference_coverage.max_group, candidate_coverage.min_group, candidate_coverage.max_group,
+            reference_coverage.attention_calls, candidate_coverage.attention_calls, reference_coverage.projection_calls,
+            candidate_coverage.projection_calls, candidate_coverage.batched_groups, candidate_coverage.scatter_calls,
+            ok ? rows.size() : 0, candidate_ok ? candidate_rows.size() : 0, compared.common, compared.bit_diffs, compared.unpaired,
+            shape_mismatch, compared.reference_nonfinite, compared.candidate_nonfinite, compared.finite_pairs, compared.maxabs,
+            reference_ms, candidate_ms);
+        // Record the candidate comparison and continue with the reference result.
+        // Discard all candidate rows; the reference's result, geometry and err remain live.
+        if (!candidate_ok || work_sync_status != 0 || copy_sync_status != 0) cudaGetLastError();
+    }
     // every copy and kernel of this encode done before the room goes back to its owner (one that failed half way too)
     cudaStreamSynchronize((cudaStream_t) st_);
     cudaStreamSynchronize((cudaStream_t) cs_);
@@ -483,8 +721,11 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     un_ = qkv_;      // (after the last block's attention)
     a16_ = un_ + (size_t) lay_.cells * D * M * M;
     outb_ = a16_ + (size_t) lay_.cells * g.out;
+    VisionPhases phases;
+    const size_t setup_phase = phases.begin("setup", s);
     VK(cudaMemcpyAsync(room, pre_host_, lay_.pre, cudaMemcpyHostToDevice, s));
     VB(cublasSetWorkspace(h, ws_, kWs));
+    phases.end(setup_phase, s);
     // the weights in the order the encode takes them: the blocks, then the aligner's in pieces of a slot
     std::vector<Piece> pcs;
     for (int l = 0; l < g.layers; ++l) pcs.push_back({host_ + (size_t) l * block_n_, block_n_});
@@ -496,7 +737,10 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     auto fetch = [&](size_t i) -> bool {
         const int k = (int) (i % 2);
         VK(cudaStreamWaitEvent(cs, (cudaEvent_t) used_[k], 0));
+        const size_t cp = phases.begin("copy", cs);
         VK(cudaMemcpyAsync(slot_[k], pcs[i].host, pcs[i].n * 2, cudaMemcpyHostToDevice, cs));
+        phases.end(cp, cs);
+        if (phases.on) phases.copy_bytes += pcs[i].n * 2;
         VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
         return true;
     };
@@ -504,10 +748,12 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     auto take = [&]() -> const uint16_t* {   // the next piece's slot, once its copy is in (the one after it started)
         const int k = (int) (pi % 2);
         if (pi + 1 < pcs.size() && !fetch(pi + 1)) return nullptr;
+        const size_t wait = phases.begin("copy_wait", s);
         if (cudaStreamWaitEvent(s, (cudaEvent_t) copied_[k], 0) != cudaSuccess) {
             err = "vision: waiting for a weight copy failed";
             return nullptr;
         }
+        phases.end(wait, s);
         return slot_[k];
     };
     auto done = [&]() {   // the piece's work is queued: its slot is free once that ran
@@ -516,41 +762,109 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     };
     if (!fetch(0)) return false;
 
+    const size_t patch_phase = phases.begin("patch", s);
     // the patches
     VK(cudaMemcpyAsync(rgb_, rgb, (size_t) N * 3 * P * P, cudaMemcpyHostToDevice, s));
     patchify_kernel<<<N, 3 * P * P, 0, s>>>(rgb_, width, gw, P, patch_);
     if (!gemm(h, pe_w_, 3 * P * P, patch_, 3 * P * P, x_, CUDA_R_32F, D, N, 3 * P * P, D, 1.0f, err)) return false;
     add_rows_kernel<<<N, kT, 0, s>>>(x_, nullptr, 0, pe_b_, D);
 
+    phases.end(patch_phase, s);
+    const VisionSpeedChoice selected_speed = vision_speed_choice();
+    const int head_batch_mode = selected_speed.head_batch;
+    const bool batch_heads = head_batch_mode != 0;
+    const bool repack_heads = head_batch_mode == 2;
+    const bool project_rows = selected_speed.project_rows;
+    // Both flags default off. Physical capacities are those of the original lay_.s/p;
+    // y_ already holds max_n_*D FP32 values (checked at load), so packed BF16 O fits.
+    // Mode 2: original S+P are one FP32 score scratch; dead y_ stores
+    // BF16 probabilities; dead xn_ stores packed BF16 O. All live Q/K/V
+    // remain in qkv_, and the original full o_ remains the destination.
+    const size_t score_elems = repack_heads ? (lay_.slot0 - lay_.s) / sizeof(float) : (size_t) qb_ * max_n_;
+    const size_t prob_elems = repack_heads ? (lay_.o - lay_.y) / sizeof(uint16_t) : (size_t) qb_ * max_n_;
+    const size_t packed_elems = repack_heads ? (lay_.qkv - lay_.xn) / sizeof(uint16_t) : (lay_.o - lay_.y) / sizeof(uint16_t);
+    uint16_t* work_p = repack_heads ? reinterpret_cast<uint16_t*>(y_) : p_;
+    size_t attention_calls = 0, projection_calls = 0, batched_groups = 0, scatter_calls = 0;
+    int min_group = g.heads, max_group = 0;
     const float scale = 1.0f / std::sqrt((float) hd);
-    const int qb = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, (size_t) qb_ * max_n_ / (size_t) N));
+    const int native_qb = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, (size_t) qb_ * max_n_ / (size_t) N));
+    const size_t planned_heads = std::min({(size_t) g.heads, score_elems / N, prob_elems / N, packed_elems / hd});
+    const int qb = repack_heads ? (int) std::min({(size_t) N, score_elems / planned_heads / N,
+                            prob_elems / planned_heads / N, packed_elems / planned_heads / hd}) : native_qb;
     for (int l = 0; l < g.layers; ++l) {
         const uint16_t* wqkv = take();
         if (wqkv == nullptr) return false;
         const uint16_t *wo = wqkv + (size_t) H3 * D, *w1 = wo + (size_t) D * D, *w2 = w1 + (size_t) 2 * I * D;
+        const size_t qkv_phase = phases.begin("qkv", s);
         rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n1_[l], D, g.eps, xn_);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
             if (!gemm(h, wqkv, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, H3, nr, D, H3, 1.0f, err)) return false;
             qkv_rope_kernel<<<nr, kT, 0, s>>>(y_, bqkv_[l], r0, gw, inv_freq_, g.heads, hd, qkv_);
         }
+        phases.end(qkv_phase, s);
+        const size_t attn_phase = phases.begin("attention_projection", s);
         for (int q0 = 0; q0 < N; q0 += qb) {
             const int nq = std::min(qb, N - q0);
             const float one = 1.0f, zero = 0.0f;
-            for (int hh = 0; hh < g.heads; ++hh) {
-                // S^T (keys x queries, column-major) = K Q^T: row-major S [query][key]
-                VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, CUDA_R_16BF, H3,
-                                qkv_ + (size_t) q0 * H3 + hh * hd, CUDA_R_16BF, H3, &zero, s_, CUDA_R_32F, N,
-                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-                softmax_kernel<<<nq, kSmT, 0, s>>>(s_, N, p_);
-                // O^T (hd x queries) = V^T P^T: row-major O [query][head's hd] at column hh * hd
-                VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, CUDA_R_16BF, H3,
-                                p_, CUDA_R_16BF, N, &zero, o_ + hh * hd, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
+            // Mode 1 keeps native query pieces. Mode 2 derives the piece size
+            // from scratch that is dead during attention. Head dimension stays.
+            const int group = batch_heads ? (int) std::min({(size_t) g.heads,
+                    score_elems / ((size_t) nq * N), prob_elems / ((size_t) nq * N),
+                    packed_elems / ((size_t) nq * hd)}) : 1;
+            uint16_t* output = o_ + (project_rows ? (size_t) q0 * D : 0);
+            for (int hh = 0; hh < g.heads;) {
+                const int nh = std::min(group, g.heads - hh);
+                min_group = std::min(min_group, nh);
+                max_group = std::max(max_group, nh);
+                if (nh == 1) {
+                    // This is the original pair of GEMMs, unchanged strides/types.
+                    VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, CUDA_R_16BF, H3,
+                                    qkv_ + (size_t) q0 * H3 + hh * hd, CUDA_R_16BF, H3, &zero, s_, CUDA_R_32F, N,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    softmax_kernel<<<nq, kSmT, 0, s>>>(s_, N, work_p);
+                    VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, CUDA_R_16BF, H3,
+                                    work_p, CUDA_R_16BF, N, &zero, output + hh * hd, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F,
+                                    CUBLAS_GEMM_DEFAULT));
+                } else {
+                    const long long plane = (long long) nq * N;
+                    // The BF16 packed output is contiguous per head, so no overlapping
+                    // strided-batch destinations or writes into another head's padding.
+                    uint16_t* packed = repack_heads ? xn_ : reinterpret_cast<uint16_t*>(y_);
+                    VB(cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale,
+                            qkv_ + D + hh * hd, CUDA_R_16BF, H3, (long long) hd,
+                            qkv_ + (size_t) q0 * H3 + hh * hd, CUDA_R_16BF, H3, (long long) hd,
+                            &zero, s_, CUDA_R_32F, N, plane, nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    softmax_heads_kernel<<<dim3(nq, nh), kSmT, 0, s>>>(s_, N, work_p, nq);
+                    VB(cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one,
+                            qkv_ + 2 * D + hh * hd, CUDA_R_16BF, H3, (long long) hd,
+                            work_p, CUDA_R_16BF, N, plane, &zero, packed, CUDA_R_16BF, hd,
+                            (long long) hd * nq, nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    const size_t elems = (size_t) nh * nq * hd;
+                    scatter_head_rows_kernel<<<(unsigned) ((elems + kT - 1) / kT), kT, 0, s>>>(
+                            packed, nq, hd, nh, D, output + hh * hd);
+                    ++batched_groups;
+                    ++scatter_calls;
+                }
+                attention_calls += 2;
+                hh += nh;
             }
-            if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, err)) return false;
-            add_rows_kernel<<<nq, kT, 0, s>>>(x_ + (size_t) q0 * D, y_, D, bo_[l], D);
+            if (!project_rows) {
+                if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, err)) return false;
+                add_rows_kernel<<<nq, kT, 0, s>>>(x_ + (size_t) q0 * D, y_, D, bo_[l], D);
+                ++projection_calls;
+            }
         }
+        if (project_rows) {
+            for (int r0 = 0; r0 < N; r0 += rb_) {
+                const int nr = std::min(rb_, N - r0);
+                if (!gemm(h, wo, D, o_ + (size_t) r0 * D, D, y_, CUDA_R_32F, D, nr, D, D, 1.0f, err)) return false;
+                add_rows_kernel<<<nr, kT, 0, s>>>(x_ + (size_t) r0 * D, y_, D, bo_[l], D);
+                ++projection_calls;
+            }
+        }
+        phases.end(attn_phase, s);
+        const size_t mlp_phase = phases.begin("mlp", s);
         rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n2_[l], D, g.eps, xn_);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
@@ -559,8 +873,10 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
             if (!gemm(h, w2, I, mid_, I, y_, CUDA_R_32F, D, nr, I, D, 1.0f, err)) return false;
             add_rows_kernel<<<nr, kT, 0, s>>>(x_ + (size_t) r0 * D, y_, D, nullptr, D);
         }
+        phases.end(mlp_phase, s);
         done();
     }
+    const size_t aligner_phase = phases.begin("aligner", s);
     rmsnorm_kernel<<<N, kT, 0, s>>>(x_, norm_, D, g.eps, xn_);
 
     // the aligner
@@ -581,10 +897,20 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         done();
     }
     bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al2_b_, g.out, 0, outb_);
+    phases.end(aligner_phase, s);
     rows.resize((size_t) L * g.out);
+    const size_t d2h_phase = phases.begin("d2h", s);
     VK(cudaMemcpyAsync(rows.data(), outb_, rows.size() * 2, cudaMemcpyDeviceToHost, s));
+    phases.end(d2h_phase, s);
     VK(cudaStreamSynchronize(s));
     VK(cudaGetLastError());
+    vision_run_coverage = {head_batch_mode, (int) project_rows, qb, native_qb, min_group, max_group,
+                           attention_calls, projection_calls, batched_groups, scatter_calls};
+    const char* diag = std::getenv("MAYA_DS4_VISION_PHASES");
+    if (diag != nullptr && std::atoi(diag) != 0)
+        std::fprintf(stderr, "MAYA_VISION_NEXT_NUMERIC check_role=%d head_batch=%d project_rows=%d qb=%d native_qb=%d attention_calls=%zu projection_calls=%zu batched_groups=%zu scatter_calls=%zu\n",
+                     vision_speed_check_role, head_batch_mode, (int) project_rows, qb, native_qb, attention_calls, projection_calls, batched_groups, scatter_calls);
+    phases.report(N, L, qb, rb_, D, g.heads, g.layers, room_);
     return true;
 }
 
