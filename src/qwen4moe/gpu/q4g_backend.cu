@@ -343,7 +343,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         // batched prompt switch (4.7) gates them as well: MAYA_Q4_GPU_PREFILL=0 leaves every prompt GEMM canonical
         const int  gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
+#if defined(Q4_GPU_HIP)
+            // AMD: the prompt body serves every class, not only a mask class. A class the mask keeps canonical at a
+            // decode step (the GDN's, whose fast GEMV does not clear the golden gate) has no fast path to prefer at a
+            // prompt either, and the canonical GEMM reads it 3.2x slower (2235 us a launch against 701 at a 512-input
+            // chunk, Radeon 8065S): at a prompt the batched body is the design's (its own 2e-3 bar), so the mask has
+            // nothing to say about a prompt - only about a step.
+            const bool ok = (fast_ || prompt_fast_) && q4g_gemm_mma_supported();
+#else
             const bool ok = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
+#endif
             pf_span pf(*this, l, PF_GEMM, true);
             if (!ok || (gemm_k == 0 && a.T < gemm_mma_min_)) {
                 q4g_gemm(s, a);
@@ -382,7 +391,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // from four full tiles' worth of columns on (a chunk of 256 inputs at eight slots): below that the
             // dispatch's tiles are narrower than a quarter of its 64 columns and the canonical grouped GEMM, which
             // shares a decode between 4 columns only, is the better and the exact one
-            if (prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048) {
+#if defined(Q4_GPU_HIP)
+            // AMD: the grouped body is the default of a prompt (its matrix-unit body is the design's, run to run
+            // bit-identical: tests/qwen4moe/gpu_real/q4_real_pfil_amd.cpp); MAYA_Q4_GPU_GEMM=canon keeps the
+            // canonical grouped GEMM for the A/B
+            const bool pf_ok = prompt_fast_ && g != 1 && a.T >= 2048;
+#else
+            const bool pf_ok = prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
+#endif
+            if (pf_ok) {
 #if defined(Q4_GPU_HIP)
                 // the column scales once for the launch, as for the dense bodies above
                 if (!csx_on()) {
