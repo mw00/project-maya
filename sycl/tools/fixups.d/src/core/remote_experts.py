@@ -60,11 +60,13 @@ STARTED = (
 CLOSED = (
     "    child_ = -1;\n"
     "    link_ = false;\n"
+    "    link_tier_ = false;\n"
     "    integrated_ = false;\n"
     "}\n",
     "    child_ = -1;\n"
     "    if (link_) links_standing.fetch_sub(1);   // (the SYCL port: the closed link's number is free again)\n"
     "    link_ = false;\n"
+    "    link_tier_ = false;\n"
     "    integrated_ = false;\n"
     "}\n")
 

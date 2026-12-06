@@ -71,6 +71,8 @@ public:
     /// sum into out[t] (tokens with ne[t] == 0: left alone) - compute()'s result for that token, bit for bit (the
     /// same kernels; every token's arithmetic its own).  One call at a time, as enqueue / wait.
     int win_cap() const { return link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapWin) ? hlink::kWinTokens : 0; }
+    /// (kCapOwn: this helper program takes an expert by key - a prompt's and a fetch's)
+    bool holds_by_key() const { return link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapOwn) != 0; }
     bool win_post(int gu_type, int d_type, size_t down_off, float limit, int T, const int* ne, const int* keys,
                   const float* w, const float* const* x, std::string& err);
     bool win_wait(int T, const int* ne, float* const* out, std::string& err);
@@ -109,6 +111,11 @@ public:
     float* pf_x(int slot = 0) const { return (float*) pf_at(slot, &hlink::PfLayout::x, pf_); }
     const float* pf_out(int slot = 0) const { return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_); }
     const float* pf_out_dev(int slot = 0) const { return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_); }
+    /// Lead side after a call: the helper's weighted sum - the exchange's out rows of slot, bytes of them - as this
+    /// GPU reads it, on stream s: the exchange's own rows where its runtime mapped it for the GPU (pf_out_dev), else
+    /// a copy into this GPU's memory made on s first (a runtime that registers no existing memory: the SYCL port's
+    /// lead).  nullptr when that copy did not go.
+    const float* pf_out_rows(int slot, size_t bytes, cudaStream_t s);
     int32_t* pf_pos(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_); }
     float* pf_rw(int slot = 0) const { return (float*) pf_at(slot, &hlink::PfLayout::rw, pf_); }
     int32_t* pf_rtok(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_); }
@@ -116,12 +123,21 @@ public:
     int32_t* pf_cnts(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::cnts, pf_); }
     bool pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
                  std::string& err, int slot = 0,
-                 const maya::kernels::exl3::ExpertLayout* xl = nullptr);
+                 const maya::kernels::exl3::ExpertLayout* xl = nullptr, bool by_key = false);
     bool pf_wait(std::string& err, double* helper_ms = nullptr);
+    /// Lead side (kFetch, kCapOwn): the bytes of the n experts the helper owns (keys), each copied into dst[i] - out of
+    /// the helper's VRAM into the call's stage, then a host copy - for a prompt that takes a helper-owned expert no host
+    /// tier holds.  One call at a time, as replace().
+    bool fetch(const int* keys, int n, uint8_t* const* dst, std::string& err);
+    /// Helper program: the bytes of expert `key` as this helper holds them, at the address its GPU reads them at (a
+    /// discrete card's VRAM copy, an APU's mapped tier), their size in bytes - nullptr, and why in err, when it holds
+    /// no such expert (a prompt by key, a fetch).
+    const uint8_t* held(int key, size_t& bytes, std::string& err) const;
     /// Helper side (the helper program): the exchange mapped here (registered with this GPU), then one layer's call.
     bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err);
     /// blobs: the n experts' blobs in this process (the helper program translated the lead's addresses); any expert
-    /// of the shared tier, owned for decode or not (an APU reads it in place)
+    /// of the shared tier, owned for decode or not (an APU reads it in place).  The lead's pf_post(by_key = true)
+    /// names each expert by its key instead, and the helper program passes the bytes it holds itself (kCapOwn).
     bool pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
                 const uint8_t* const* blobs, std::string& err, int slot = 0);
     /// helper program: the same for an EXL3 pack's experts (lay: the layer's blob layout) - each expert's rows
@@ -147,6 +163,7 @@ private:
     Pending pend_;
     // the linked helper (a second program): its control block, its process, the last request's sequence
     bool link_ = false;
+    bool link_tier_ = false;   // the helper program maps this process's tier (the regions open_link handed it): it reads an expert there by address
     hlink::Ctl* ctl_ = nullptr;
     int ctl_fd_ = -1, child_ = -1;
     uint32_t seq_ = 0;
@@ -163,6 +180,8 @@ private:
         return base + b + L.*field;
     }
     uint8_t* pf_dev_ = nullptr;
+    uint8_t* pf_out_stage_ = nullptr;   // pf_out_rows' copy of the out rows, for a GPU its runtime did not map the exchange for
+    size_t pf_out_bytes_ = 0;
     hlink::PfLayout pf_lay_{0, 0};
     size_t pf_bytes_ = 0;
     int pf_cap_ = 0, pf_fd_ = -1;

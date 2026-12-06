@@ -26,9 +26,32 @@ inline bool wanted() {
 
 constexpr uint32_t kMagic = 0x4d474c4bu;   // "MGLK"
 constexpr int kMaxEmbd = 8192;
-constexpr size_t kStage = (size_t) 64 << 20;   // a replacement's bytes when they are not in the shared tier
+constexpr size_t kStage = (size_t) 64 << 20;   // an insert's or a replacement's bytes when they are not in the shared tier; a fetch's
 
-enum Op : int32_t { kOpen = 1, kReserve = 2, kInsert = 3, kReplace = 4, kCompute = 5, kQuit = 6, kPfOpen = 7, kPrompt = 8, kComputeX3 = 9, kPromptX3 = 10, kComputeWin = 11 };
+// MAYA_GLM_HELPER_PROMPT: where a prompt takes an expert a DISCRETE linked helper owns when the lead keeps no host copy
+// of it (glm_fast_path.cu plans the RAM tier by it).  ram: the lead keeps a host copy of every such expert and prestages
+// it (the first behaviour); ssd: the pack's bytes, read as any expert outside the tier; p2p: fetched from the helper's
+// VRAM through the stage (kFetch); helper: computed there (the prompt exchange, each expert by key: kCapOwn).
+// An integrated helper (an APU) reads the tier in place: none of this is for it.
+enum class Prompt { Ram, Ssd, P2p, Helper };
+inline bool prompt_from(const char* word, Prompt& out) {
+    if (word == nullptr || *word == '\0' || std::strcmp(word, "ram") == 0) out = Prompt::Ram;
+    else if (std::strcmp(word, "ssd") == 0) out = Prompt::Ssd;
+    else if (std::strcmp(word, "p2p") == 0) out = Prompt::P2p;
+    else if (std::strcmp(word, "helper") == 0) out = Prompt::Helper;
+    else return false;
+    return true;
+}
+inline Prompt prompt() {
+    Prompt p = Prompt::Ram;   // (a word that is none of them: fast_setup refuses the start and says so)
+    (void) prompt_from(std::getenv("MAYA_GLM_HELPER_PROMPT"), p);
+    return p;
+}
+inline const char* prompt_name(Prompt p) {
+    return p == Prompt::Ssd ? "ssd" : p == Prompt::P2p ? "p2p" : p == Prompt::Helper ? "helper" : "ram";
+}
+
+enum Op : int32_t { kOpen = 1, kReserve = 2, kInsert = 3, kReplace = 4, kCompute = 5, kQuit = 6, kPfOpen = 7, kPrompt = 8, kComputeX3 = 9, kPromptX3 = 10, kComputeWin = 11, kFetch = 12 };
 
 // The prompt exchange (a second memfd): one MoE layer of a prompt chunk at a time.  The lead writes the chunk's FFN
 // input x (T rows), the sorted rows' positions and weights (pos/rw, T x K) and, for the rows of the experts the helper
@@ -55,7 +78,7 @@ struct PfLayout {
         pos = at;  at += up(cap_tokens * kPfMaxK * sizeof(int32_t));
         rw = at;   at += up(cap_tokens * kPfMaxK * sizeof(float));
         rtok = at; at += up((cap_tokens * kPfMaxK + 512) * sizeof(int32_t));
-        keys = at; at += up(kPfMaxExperts * sizeof(uint64_t));   // each expert's blob: a LEAD address (shared tier)
+        keys = at; at += up(kPfMaxExperts * sizeof(uint64_t));   // each expert's blob: a LEAD address (shared tier); or its KEY (kPrompt with Ctl::d = 2: kCapOwn)
         cnts = at; at += up(kPfMaxExperts * sizeof(int32_t));
         bytes = at;
     }
@@ -80,9 +103,9 @@ inline size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd) {
 // kComputeWin: a verify window's layer in ONE call - every token's own plan (its keys and weights, in its route's
 // order), input row and result row; the helper runs the token path's kernels for all of them in one gate/up and one
 // down launch (kernels::glmf::moe_experts_multi), so each token's sum is kCompute's for it, bit for bit.  The call
-// lives in Ctl::stage (which only a kReplace uses otherwise, never beside a call): the header at 0, the input rows at
-// win_x_off(), the result rows at win_out_off(), a row every kMaxEmbd floats.  Ctl::caps says whether the helper
-// program has it (kCapWin, kOpen's answer; a helper built before it leaves 0 there).
+// lives in Ctl::stage (which only a kReplace or a kFetch uses otherwise, never beside a call): the header at 0, the
+// input rows at win_x_off(), the result rows at win_out_off(), a row every kMaxEmbd floats.  Ctl::caps says whether the
+// helper program has it (kCapWin, kOpen's answer; a helper built before it leaves 0 there).
 constexpr uint32_t kCapWin = 1u;
 constexpr int kWinTokens = 16;
 struct WinCall {
@@ -94,6 +117,22 @@ struct WinCall {
 };
 constexpr size_t win_x_off() { return 4096; }
 constexpr size_t win_out_off() { return win_x_off() + (size_t) kWinTokens * kMaxEmbd * sizeof(float); }
+
+// kCapOwn (kOpen's answer): this helper program holds each expert it owns at an address its GPU reads itself - a
+// discrete card's VRAM copy, an APU's mapped tier - and so takes an expert by KEY: a prompt's (kPrompt with Ctl::d = 2:
+// PfLayout::keys are keys) and a fetch's.  kFetch: the bytes of experts the helper owns, for a lead that keeps no host
+// copy of them (a discrete helper beside a lead of another vendor: no card-to-card copy exists between the two
+// runtimes, so the bytes go the helper's VRAM -> Ctl::stage -> the lead).  The call's header at the stage's start, the
+// lead's places for the blobs after it (each aligned, together at most fetch_room() bytes); the helper copies
+// and answers.  A helper built before it leaves the bit out of caps.
+constexpr uint32_t kCapOwn = 2u;
+constexpr int kFetchMax = 32;
+struct FetchCall {
+    int32_t n;                     // the experts, each a key the helper owns (keys[0..n))
+    int32_t keys[kFetchMax];
+    uint64_t off[kFetchMax];       // each blob's place in the stage, as the lead asked for it
+};
+constexpr size_t fetch_room() { return kStage - 4096; }   // the bytes a call's blobs have, after the header's page
 
 struct alignas(64) Ctl {
     uint32_t magic;
@@ -136,8 +175,12 @@ const std::vector<Block>& blocks();
 Ctl* ctl_alloc(int& fd);
 /// whether [p, p + bytes) lies in one of the shared blocks (the helper program can read it in place)
 bool in_shared(const void* p, size_t bytes);
-/// lead side: the prompt exchange block (memfd, mapped, faulted in; not in blocks()); nullptr on failure
-void* xchg_alloc(size_t bytes, int& fd);
+/// lead side: the prompt exchange (not in blocks()), in two steps - the memory file first (xchg_create: its fd, -1 on
+/// failure; no page allocated yet, the helper program inherits the fd), then mapped, every page faulted in, once the
+/// helper's answer says it reads it (xchg_map; nullptr on failure).  An exchange nobody reads would be pinned RAM for
+/// nothing: 1 GiB at the default chunk.
+int xchg_create(size_t bytes);
+void* xchg_map(int fd, size_t bytes);
 /// helper side: [host, host + bytes) is a block this process's GPU reads at its own address `dev` (the block's pages
 /// imported as buffers, not a registration of the host range); device_view: the GPU address standing for host
 /// pointer p, nullptr when p lies in no such block (the caller then asks its runtime, as before)
