@@ -112,6 +112,7 @@ struct q4_fwd {
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
                                                // profile, the experts on the drive): such a step is never captured
+    bool                    group_mapped_experts = false;
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device

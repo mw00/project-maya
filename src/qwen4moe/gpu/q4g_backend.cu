@@ -441,14 +441,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // canonical grouped GEMM for the A/B
             const bool pf_ok = prompt_fast_ && g != 1 && a.T >= 2048;
 #else
-            if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
+            const bool contiguous = a.w.experts == nullptr;
+            if (contiguous && prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
                 const int64_t       ldk = (a.w.n_in + 31) & ~31;
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
                 q4g_pf_tc(s, a, tb);
                 return;
             }
-            const bool pf_ok = prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
+            const bool pf_ok = contiguous && prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
 #endif
             if (pf_ok) {
 #if defined(Q4_GPU_HIP)
