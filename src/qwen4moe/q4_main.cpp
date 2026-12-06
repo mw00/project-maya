@@ -1042,7 +1042,7 @@ int run(int argc, char ** argv) {
         a.prefill_chunk = cal_chunk;
         say(strf("maya-qwen4moe: calibration %s: prompt chunks of %lld tokens (measured on this PC)",
                  a.cal_file.c_str(), (long long) cal_chunk));
-    } else if (!a.prefill_chunk_given && a.backend == "cuda") {
+    } else if (!a.prefill_chunk_given && (a.backend == "cuda" || a.backend == "hip")) {
         a.prefill_chunk = 2048;
     }
     if (!bad.empty()) {

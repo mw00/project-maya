@@ -21,6 +21,9 @@
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 #    include <mma.h>
+#elif defined(Q4_GPU_HIP)
+#    include "q4k_amd_mma.h"
+typedef uint32_t q4_v4u __attribute__((ext_vector_type(4)));
 #endif
 
 #define Q4_TC_NT 256
@@ -695,7 +698,14 @@ constexpr size_t q4k_tc_hgemm_lds() {
 template <int BM, int BN>
 constexpr size_t q4k_tc_hgemm_x22_lds() {
     const size_t ab = (size_t) (BM + 2 * BN) * (size_t) Q4_TC_STR * sizeof(uint16_t);
-    const size_t wb = (size_t) 8 * 256u * sizeof(float);
+    const size_t wb = (size_t) 8 * 16u * 17u * sizeof(float);
+    return ab > wb ? ab : wb;
+}
+
+template <int BM, int BN>
+constexpr size_t q4k_tc_hgemm_1p_lds() {
+    const size_t ab = (size_t) (BM + BN) * (size_t) Q4_TC_STR * sizeof(uint16_t);
+    const size_t wb = (size_t) 8 * 16u * 17u * sizeof(float);
     return ab > wb ? ab : wb;
 }
 
@@ -891,6 +901,131 @@ Q4_DEV void q4k_tc_hgemm_fp22(const q4_item & it, unsigned char * lds, const q4a
             q4_sync(it);
         }
     }
+#elif defined(Q4_MMA_AMD_WMMA)
+    static_assert(BM == 64 || BM == 128, "q4k_tc_hgemm_fp22: BM is 64 or 128");
+    static_assert(BN == 64 || BN == 128, "q4k_tc_hgemm_fp22: BN is 64 or 128");
+    constexpr int WM      = (BM == 128 && BN == 128) ? 2 : 4;
+    constexpr int WN      = 8 / WM;
+    constexpr int M_FRAGS = BM / (WM * 16);
+    constexpr int N_FRAGS = BN / (WN * 16);
+    constexpr int A_VEC   = BM / 64;
+    constexpr int B_VEC   = BN / 64;
+
+    const int tid   = it.tid();
+    const int wrp   = q4_warp_id(it);
+    const int lane  = (int) q4_lane(it);
+    const int row   = lane & 15;
+    const int hi    = lane >> 4;
+    const int r0    = it.bx() * BM;
+    const int t0    = it.by() * BN;
+    const int ldk   = a.ldk;
+    const int r_vec = tid >> 2;
+    const int k_vec = (tid & 3) * 8;
+
+    uint16_t * smAh = reinterpret_cast<uint16_t *>(lds);
+    uint16_t * smAl = smAh + (size_t) BM * Q4_TC_STR;
+    uint16_t * smBh = smAl + (size_t) BM * Q4_TC_STR;
+    uint16_t * smBl = smBh + (size_t) BN * Q4_TC_STR;
+
+    q4_wmma_f8 acc_hi[M_FRAGS][N_FRAGS];
+    q4_wmma_f8 acc_lo[M_FRAGS][N_FRAGS];
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            acc_hi[mi][ni] = q4_wmma_f8{};
+            acc_lo[mi][ni] = q4_wmma_f8{};
+        }
+    }
+
+    const q4_v4u zero4  = {0u, 0u, 0u, 0u};
+    const int    warp_m = wrp / WN;
+    const int    warp_n = wrp % WN;
+    const int    r_warp = warp_m * (M_FRAGS * 16);
+    const int    c_warp = warp_n * (N_FRAGS * 16);
+
+    for (int k0 = 0; k0 < ldk; k0 += Q4_TC_BK) {
+        Q4_UNROLL
+        for (int i = 0; i < A_VEC; ++i) {
+            const int  rl = r_vec + i * 64;
+            const int  rg = r0 + rl;
+            const bool ok = rg < a.n_rows;
+            *reinterpret_cast<q4_v4u *>(smAh + (size_t) rl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.w16 + (int64_t) rg * ldk + k0 + k_vec) : zero4;
+            *reinterpret_cast<q4_v4u *>(smAl + (size_t) rl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.w16_lo + (int64_t) rg * ldk + k0 + k_vec) : zero4;
+        }
+        Q4_UNROLL
+        for (int i = 0; i < B_VEC; ++i) {
+            const int  cl = r_vec + i * 64;
+            const int  tg = t0 + cl;
+            const bool ok = tg < a.mm.T;
+            *reinterpret_cast<q4_v4u *>(smBh + (size_t) cl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg * ldk + k0 + k_vec) : zero4;
+            *reinterpret_cast<q4_v4u *>(smBl + (size_t) cl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.x16_lo + (int64_t) tg * ldk + k0 + k_vec) : zero4;
+        }
+        q4_sync(it);
+
+        Q4_UNROLL
+        for (int ks = 0; ks < Q4_TC_BK; ks += 16) {
+            q4_wmma_h16 bfh[N_FRAGS];
+            Q4_UNROLL
+            for (int ni = 0; ni < N_FRAGS; ++ni) {
+                bfh[ni] = q4p_frag(smBh + (size_t) (c_warp + ni * 16 + row) * Q4_TC_STR + ks);
+            }
+            Q4_UNROLL
+            for (int mi = 0; mi < M_FRAGS; ++mi) {
+                const q4_wmma_h16 afh = q4p_frag(smAh + (size_t) (r_warp + mi * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int ni = 0; ni < N_FRAGS; ++ni) {
+                    acc_hi[mi][ni] = q4p_mma(afh, bfh[ni], acc_hi[mi][ni], hi);
+                }
+                const q4_wmma_h16 afl = q4p_frag(smAl + (size_t) (r_warp + mi * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int ni = 0; ni < N_FRAGS; ++ni) {
+                    acc_lo[mi][ni] = q4p_mma(afl, bfh[ni], acc_lo[mi][ni], hi);
+                }
+            }
+            Q4_UNROLL
+            for (int ni = 0; ni < N_FRAGS; ++ni) {
+                const q4_wmma_h16 bfl = q4p_frag(smBl + (size_t) (c_warp + ni * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int mi = 0; mi < M_FRAGS; ++mi) {
+                    const q4_wmma_h16 afh = q4p_frag(smAh + (size_t) (r_warp + mi * 16 + row) * Q4_TC_STR + ks);
+                    acc_lo[mi][ni]        = q4p_mma(afh, bfl, acc_lo[mi][ni], hi);
+                }
+            }
+        }
+        q4_sync(it);
+    }
+
+    float *    wbuf  = reinterpret_cast<float *>(lds) + (size_t) wrp * (16u * 17u);
+    const bool is_f8 = a.is_f8 != 0;
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                wbuf[row * 17 + q4p_mma_row(i, hi)] = acc_hi[mi][ni][i] + acc_lo[mi][ni][i] * (1.0f / 2048.0f);
+            }
+            q4_sync(it);
+            const int rb = r0 + r_warp + mi * 16;
+            const int tb = t0 + c_warp + ni * 16;
+            Q4_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                const int o  = k * 32 + lane;
+                const int rl = rb + (o & 15);
+                const int t  = tb + (o >> 4);
+                if (rl < a.n_rows && t < a.mm.T) {
+                    const float v = wbuf[(o >> 4) * 17 + (o & 15)] * a.inv_wr[rl] * a.inv_cs[t];
+                    q4k_tc_store(a.mm, a.row_off + rl, t, v, is_f8);
+                }
+            }
+            q4_sync(it);
+        }
+    }
 #else
     (void) it;
     (void) lds;
@@ -1064,6 +1199,121 @@ Q4_DEV void q4k_tc_hgemm_x22(const q4_item & it, unsigned char * lds, const q4a_
             q4_sync(it);
         }
     }
+#elif defined(Q4_MMA_AMD_WMMA)
+    static_assert(BM == 64 || BM == 128, "q4k_tc_hgemm_x22: BM is 64 or 128");
+    static_assert(BN == 64 || BN == 128, "q4k_tc_hgemm_x22: BN is 64 or 128");
+    constexpr int WM      = (BM == 128 && BN == 128) ? 2 : 4;
+    constexpr int WN      = 8 / WM;
+    constexpr int M_FRAGS = BM / (WM * 16);
+    constexpr int N_FRAGS = BN / (WN * 16);
+    constexpr int A_VEC   = BM / 64;
+    constexpr int B_VEC   = BN / 64;
+
+    const int tid   = it.tid();
+    const int wrp   = q4_warp_id(it);
+    const int lane  = (int) q4_lane(it);
+    const int row   = lane & 15;
+    const int hi    = lane >> 4;
+    const int r0    = it.bx() * BM;
+    const int t0    = it.by() * BN;
+    const int ldk   = a.ldk;
+    const int r_vec = tid >> 2;
+    const int k_vec = (tid & 3) * 8;
+
+    uint16_t * smA  = reinterpret_cast<uint16_t *>(lds);
+    uint16_t * smBh = smA + (size_t) BM * Q4_TC_STR;
+    uint16_t * smBl = smBh + (size_t) BN * Q4_TC_STR;
+
+    q4_wmma_f8 acc_hi[M_FRAGS][N_FRAGS];
+    q4_wmma_f8 acc_lo[M_FRAGS][N_FRAGS];
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            acc_hi[mi][ni] = q4_wmma_f8{};
+            acc_lo[mi][ni] = q4_wmma_f8{};
+        }
+    }
+
+    const q4_v4u zero4  = {0u, 0u, 0u, 0u};
+    const int    warp_m = wrp / WN;
+    const int    warp_n = wrp % WN;
+    const int    r_warp = warp_m * (M_FRAGS * 16);
+    const int    c_warp = warp_n * (N_FRAGS * 16);
+
+    for (int k0 = 0; k0 < ldk; k0 += Q4_TC_BK) {
+        Q4_UNROLL
+        for (int i = 0; i < A_VEC; ++i) {
+            const int rl = r_vec + i * 64;
+            const int rg = r0 + rl;
+            *reinterpret_cast<q4_v4u *>(smA + (size_t) rl * Q4_TC_STR + k_vec) =
+                (rg < a.n_rows) ? *reinterpret_cast<const q4_v4u *>(a.w16 + (int64_t) rg * ldk + k0 + k_vec) : zero4;
+        }
+        Q4_UNROLL
+        for (int i = 0; i < B_VEC; ++i) {
+            const int  cl = r_vec + i * 64;
+            const int  tg = t0 + cl;
+            const bool ok = tg < a.mm.T;
+            *reinterpret_cast<q4_v4u *>(smBh + (size_t) cl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg * ldk + k0 + k_vec) : zero4;
+            *reinterpret_cast<q4_v4u *>(smBl + (size_t) cl * Q4_TC_STR + k_vec) =
+                ok ? *reinterpret_cast<const q4_v4u *>(a.x16_lo + (int64_t) tg * ldk + k0 + k_vec) : zero4;
+        }
+        q4_sync(it);
+
+        Q4_UNROLL
+        for (int ks = 0; ks < Q4_TC_BK; ks += 16) {
+            q4_wmma_h16 af[M_FRAGS];
+            Q4_UNROLL
+            for (int mi = 0; mi < M_FRAGS; ++mi) {
+                af[mi] = q4p_frag(smA + (size_t) (r_warp + mi * 16 + row) * Q4_TC_STR + ks);
+            }
+            Q4_UNROLL
+            for (int ni = 0; ni < N_FRAGS; ++ni) {
+                const q4_wmma_h16 bfh = q4p_frag(smBh + (size_t) (c_warp + ni * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int mi = 0; mi < M_FRAGS; ++mi) {
+                    acc_hi[mi][ni] = q4p_mma(af[mi], bfh, acc_hi[mi][ni], hi);
+                }
+            }
+            Q4_UNROLL
+            for (int ni = 0; ni < N_FRAGS; ++ni) {
+                const q4_wmma_h16 bfl = q4p_frag(smBl + (size_t) (c_warp + ni * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int mi = 0; mi < M_FRAGS; ++mi) {
+                    acc_lo[mi][ni] = q4p_mma(af[mi], bfl, acc_lo[mi][ni], hi);
+                }
+            }
+        }
+        q4_sync(it);
+    }
+
+    float *    wbuf  = reinterpret_cast<float *>(lds) + (size_t) wrp * (16u * 17u);
+    const bool is_f8 = a.is_f8 != 0;
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                wbuf[row * 17 + q4p_mma_row(i, hi)] = acc_hi[mi][ni][i] + acc_lo[mi][ni][i] * (1.0f / 2048.0f);
+            }
+            q4_sync(it);
+            const int rb = r0 + r_warp + mi * 16;
+            const int tb = t0 + c_warp + ni * 16;
+            Q4_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                const int o  = k * 32 + lane;
+                const int rl = rb + (o & 15);
+                const int t  = tb + (o >> 4);
+                if (rl < a.n_rows && t < a.mm.T) {
+                    const float v = wbuf[(o >> 4) * 17 + (o & 15)] * a.inv_wr[rl] * a.inv_cs[t];
+                    q4k_tc_store(a.mm, a.row_off + rl, t, v, is_f8);
+                }
+            }
+            q4_sync(it);
+        }
+    }
 #else
     (void) it;
     (void) lds;
@@ -1223,6 +1473,155 @@ Q4_DEV void q4k_tc_hgemm(const q4_item & it, unsigned char * lds, const q4a_tc_g
                 const int t  = tb + (o >> 4);
                 if (rl < a.n_rows && t < a.mm.T) {
                     const float v = wbuf[o] * a.inv_wr[rl] * a.inv_cs[t];
+                    q4k_tc_store(a.mm, a.row_off + rl, t, v, is_f8);
+                }
+            }
+            q4_sync(it);
+        }
+    }
+#elif defined(Q4_MMA_AMD_WMMA)
+    static_assert(BM == 64 || BM == 128, "q4k_tc_hgemm: BM is 64 or 128");
+    static_assert(BN == 64 || BN == 128, "q4k_tc_hgemm: BN is 64 or 128");
+    constexpr int WM      = (BM == 128 && BN == 128) ? 2 : 4;
+    constexpr int WN      = 8 / WM;
+    constexpr int M_FRAGS = BM / (WM * 16);
+    constexpr int N_FRAGS = BN / (WN * 16);
+    constexpr int A_VEC   = BM / 64;
+    constexpr int B_VEC   = BN / 64;
+
+    const int tid   = it.tid();
+    const int wrp   = q4_warp_id(it);
+    const int lane  = (int) q4_lane(it);
+    const int row   = lane & 15;
+    const int hi    = lane >> 4;
+    // Swizzle CTA grid into 8-row-block vertical strips so W tiles stay hot in L2/MALL across all N-tiles
+    const int gx    = (a.n_rows + BM - 1) / BM;
+    const int gy    = (a.mm.T + BN - 1) / BN;
+    const int lin   = it.by() * gx + it.bx();
+    constexpr int SWZ = 8;
+    const int strip_sz = SWZ * gy;
+    const int strip    = lin / strip_sz;
+    const int rem      = lin - strip * strip_sz;
+    const int bx_base  = strip * SWZ;
+    const int w_strip  = (gx - bx_base < SWZ) ? (gx - bx_base) : SWZ;
+    const int swz_bx   = bx_base + (rem % w_strip);
+    const int swz_by   = rem / w_strip;
+    const int r0    = swz_bx * BM;
+    const int t0    = swz_by * BN;
+    const int ldk   = a.ldk;
+    const int r_vec = tid >> 2;
+    const int k_vec = (tid & 3) * 8;
+
+    uint16_t * smA = reinterpret_cast<uint16_t *>(lds);
+    uint16_t * smB = smA + (size_t) BM * Q4_TC_STR;
+
+    q4_wmma_f8 acc[M_FRAGS][N_FRAGS];
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            acc[mi][ni] = q4_wmma_f8{};
+        }
+    }
+
+    const q4_v4u zero4 = {0u, 0u, 0u, 0u};
+    q4_v4u       wa[A_VEC];
+    q4_v4u       xb[B_VEC];
+
+    if (ldk > 0) {
+        Q4_UNROLL
+        for (int i = 0; i < A_VEC; ++i) {
+            const int rl = r_vec + i * 64;
+            const int rg = r0 + rl;
+            *reinterpret_cast<q4_v4u *>(smA + (size_t) rl * Q4_TC_STR + k_vec) =
+                (rg < a.n_rows) ? *reinterpret_cast<const q4_v4u *>(a.w16 + (int64_t) rg * ldk + k_vec) : zero4;
+        }
+        Q4_UNROLL
+        for (int i = 0; i < B_VEC; ++i) {
+            const int cl = r_vec + i * 64;
+            const int tg = t0 + cl;
+            *reinterpret_cast<q4_v4u *>(smB + (size_t) cl * Q4_TC_STR + k_vec) =
+                (tg < a.mm.T) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg * ldk + k_vec) : zero4;
+        }
+        q4_sync(it);
+    }
+
+    const int warp_m = wrp / WN;
+    const int warp_n = wrp % WN;
+    const int r_warp = warp_m * (M_FRAGS * 16);
+    const int c_warp = warp_n * (N_FRAGS * 16);
+
+    for (int k0 = 0; k0 < ldk; k0 += Q4_TC_BK) {
+        const int kn = k0 + Q4_TC_BK;
+        if (kn < ldk) {
+            Q4_UNROLL
+            for (int i = 0; i < A_VEC; ++i) {
+                const int rg = r0 + r_vec + i * 64;
+                wa[i]        = (rg < a.n_rows)
+                                   ? *reinterpret_cast<const q4_v4u *>(a.w16 + (int64_t) rg * ldk + kn + k_vec)
+                                   : zero4;
+            }
+            Q4_UNROLL
+            for (int i = 0; i < B_VEC; ++i) {
+                const int tg = t0 + r_vec + i * 64;
+                xb[i]        = (tg < a.mm.T)
+                                   ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg * ldk + kn + k_vec)
+                                   : zero4;
+            }
+        }
+
+        for (int ks = 0; ks < Q4_TC_BK; ks += 16) {
+            q4_wmma_h16 bf[N_FRAGS];
+            Q4_UNROLL
+            for (int ni = 0; ni < N_FRAGS; ++ni) {
+                bf[ni] = q4p_frag(smB + (size_t) (c_warp + ni * 16 + row) * Q4_TC_STR + ks);
+            }
+            Q4_UNROLL
+            for (int mi = 0; mi < M_FRAGS; ++mi) {
+                const q4_wmma_h16 af = q4p_frag(smA + (size_t) (r_warp + mi * 16 + row) * Q4_TC_STR + ks);
+                Q4_UNROLL
+                for (int ni = 0; ni < N_FRAGS; ++ni) {
+                    acc[mi][ni] = q4p_mma(af, bf[ni], acc[mi][ni], hi);
+                }
+            }
+        }
+        q4_sync(it);
+
+        if (kn < ldk) {
+            Q4_UNROLL
+            for (int i = 0; i < A_VEC; ++i) {
+                const int rl = r_vec + i * 64;
+                *reinterpret_cast<q4_v4u *>(smA + (size_t) rl * Q4_TC_STR + k_vec) = wa[i];
+            }
+            Q4_UNROLL
+            for (int i = 0; i < B_VEC; ++i) {
+                const int cl = r_vec + i * 64;
+                *reinterpret_cast<q4_v4u *>(smB + (size_t) cl * Q4_TC_STR + k_vec) = xb[i];
+            }
+            q4_sync(it);
+        }
+    }
+
+    float *    wbuf  = reinterpret_cast<float *>(lds) + (size_t) wrp * (16u * 17u);
+    const bool is_f8 = a.is_f8 != 0;
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                wbuf[row * 17 + q4p_mma_row(i, hi)] = acc[mi][ni][i];
+            }
+            q4_sync(it);
+            const int rb = r0 + r_warp + mi * 16;
+            const int tb = t0 + c_warp + ni * 16;
+            Q4_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                const int o  = k * 32 + lane;
+                const int rl = rb + (o & 15);
+                const int t  = tb + (o >> 4);
+                if (rl < a.n_rows && t < a.mm.T) {
+                    const float v = wbuf[(o >> 4) * 17 + (o & 15)] * a.inv_wr[rl] * a.inv_cs[t];
                     q4k_tc_store(a.mm, a.row_off + rl, t, v, is_f8);
                 }
             }

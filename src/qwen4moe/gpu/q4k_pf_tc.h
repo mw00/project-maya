@@ -381,6 +381,183 @@ Q4_DEV void q4k_pf_tc_wmma(const q4_item & it, unsigned char * lds, const q4a_pf
             q4_sync(it);
         }
     }
+#elif defined(Q4_MMA_AMD_WMMA)
+    static_assert(NT == Q4_PFTC_NT, "q4k_pf_tc_wmma: NT is 256");
+    const int ti = it.by();
+    if (a.mm.tiles == nullptr || ti >= a.mm.n_tiles) {
+        return;
+    }
+    const int e    = (int) a.mm.tiles[3 * ti + 0];
+    const int col0 = (int) a.mm.tiles[3 * ti + 1];
+    const int ncol = (int) a.mm.tiles[3 * ti + 2];
+    if (e < 0 || ncol <= 0 || ncol > Q4_PFTC_BN) {
+        return;
+    }
+
+    constexpr int WN      = 2;
+    constexpr int M_FRAGS = 2;  // 128 / (4 * 16)
+    constexpr int N_FRAGS = 2;  // 64 / (2 * 16)
+
+    const int       tid  = it.tid();
+    const int       wrp  = q4_warp_id(it);
+    const int       lane = (int) q4_lane(it);
+    const int       row  = lane & 15;
+    const int       hi   = lane >> 4;
+    const int       row0 = it.bx() * Q4_PFTC_BM;
+    const int       n    = a.mm.w.n_in;
+    const int       ldk  = a.ldk;
+    const uint8_t * base = q4d_expert(a.mm.w, e);
+
+    unsigned char * p        = lds;
+    uint16_t *      smA      = q4_lds_take<uint16_t>(p, (size_t) Q4_PFTC_BM * Q4_PFTC_STR);
+    uint16_t *      smB      = q4_lds_take<uint16_t>(p, (size_t) Q4_PFTC_BN * Q4_PFTC_STR);
+    float *         wr       = q4_lds_take<float>(p, Q4_PFTC_BM);
+    float *         inv_wr   = q4_lds_take<float>(p, Q4_PFTC_BM);
+    float *         inv_cs_c = q4_lds_take<float>(p, Q4_PFTC_BN);
+    int32_t *       slot_c   = q4_lds_take<int32_t>(p, Q4_PFTC_BN);
+
+    if (tid < Q4_PFTC_BN) {
+        const int     t  = col0 + tid;
+        const int32_t sl = (tid < ncol && t < a.mm.T) ? a.mm.cols[t] : -1;
+        slot_c[tid]      = sl;
+        inv_cs_c[tid]    = sl >= 0 ? a.inv_cs[sl] : 1.0f;
+    }
+
+    if constexpr (TYPE == q4::T_F16) {
+        if (tid < Q4_PFTC_BM) {
+            wr[tid]     = 1.0f;
+            inv_wr[tid] = 1.0f;
+        }
+    } else if constexpr (q4k_pftc_has_fast_bound<TYPE>) {
+        if (tid < Q4_PFTC_BM) {
+            const int r = row0 + tid;
+            float     m = 0.0f;
+            if (r < a.mm.w.n_out && base != nullptr) {
+                m = q4k_pftc_fast_bound<TYPE>(base + (uint64_t) r * a.mm.w.row_bytes, n);
+            }
+            const int expo = q4k_f16_expo(m);
+            wr[tid]        = q4k_pow2(-expo);
+            inv_wr[tid]    = q4k_pow2(expo);
+        }
+    } else {
+        const int rl = tid >> 1;
+        const int h  = tid & 1;
+        const int r  = row0 + rl;
+        float     m  = 0.0f;
+        if (r < a.mm.w.n_out && base != nullptr) {
+            const uint8_t * wrow = base + (uint64_t) r * a.mm.w.row_bytes;
+            m = q4_max(q4k_row_absmax4<TYPE>(wrow, n, h), q4k_row_absmax4<TYPE>(wrow, n, h + 2));
+        }
+        const float m_other = q4_shfl_xor(it, m, 1);
+        if (h == 0) {
+            const int expo = q4k_f16_expo(q4_max(m, m_other));
+            wr[rl]         = q4k_pow2(-expo);
+            inv_wr[rl]     = q4k_pow2(expo);
+        }
+    }
+    q4_sync(it);
+
+    q4_wmma_f8 acc[M_FRAGS][N_FRAGS];
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            acc[mi][ni] = q4_wmma_f8{};
+        }
+    }
+
+    const int       rl_load = tid >> 1;
+    const int       hf_load = tid & 1;
+    const bool      w_ok    = (row0 + rl_load < a.mm.w.n_out) && (base != nullptr);
+    const uint8_t * wrow    = w_ok ? (base + (uint64_t) (row0 + rl_load) * a.mm.w.row_bytes) : nullptr;
+    const float     w_sc    = wr[rl_load];
+
+    const int     c_load = tid >> 3;
+    const int     k_vec  = (tid & 7) * 8;
+    const int32_t sl0   = slot_c[c_load];
+    const int32_t sl1   = slot_c[c_load + 32];
+    const q4_v4u  zero4 = {0u, 0u, 0u, 0u};
+
+    const int warp_m = wrp / WN;
+    const int warp_n = wrp % WN;
+    const int r_warp = warp_m * (M_FRAGS * 16);
+    const int c_warp = warp_n * (N_FRAGS * 16);
+
+    q4_v4u xb0 = (sl0 >= 0 && k_vec < ldk) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) sl0 * ldk + k_vec) : zero4;
+    q4_v4u xb1 = (sl1 >= 0 && k_vec < ldk) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) sl1 * ldk + k_vec) : zero4;
+
+    for (int k0 = 0; k0 < n; k0 += Q4_PFTC_BK) {
+        uint16_t * dstA = smA + (size_t) rl_load * Q4_PFTC_STR + hf_load * 32;
+        if (w_ok && k0 + hf_load * 32 < n) {
+            if constexpr (TYPE == q4::T_IQ1_S || TYPE == q4::T_IQ2_XXS) {
+                q4p_row16<TYPE>(wrow, k0 + hf_load * 32, 16, w_sc, dstA);
+                q4p_row16<TYPE>(wrow, k0 + hf_load * 32 + 16, 16, w_sc, dstA + 16);
+            } else {
+                q4k_pftc_decode32<TYPE>(wrow, k0 + hf_load * 32, n, w_sc, dstA);
+            }
+        } else {
+            q4_v4u * d4 = reinterpret_cast<q4_v4u *>(dstA);
+            d4[0] = zero4;
+            d4[1] = zero4;
+            d4[2] = zero4;
+            d4[3] = zero4;
+        }
+        *reinterpret_cast<q4_v4u *>(smB + (size_t) c_load * Q4_PFTC_STR + k_vec)        = xb0;
+        *reinterpret_cast<q4_v4u *>(smB + (size_t) (c_load + 32) * Q4_PFTC_STR + k_vec) = xb1;
+        q4_sync(it);
+
+        const int kn = k0 + Q4_PFTC_BK;
+        if (kn < n) {
+            xb0 = (sl0 >= 0 && kn + k_vec < ldk)
+                      ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) sl0 * ldk + kn + k_vec)
+                      : zero4;
+            xb1 = (sl1 >= 0 && kn + k_vec < ldk)
+                      ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) sl1 * ldk + kn + k_vec)
+                      : zero4;
+        }
+
+        if (c_warp < ncol) {
+            Q4_UNROLL
+            for (int ks = 0; ks < Q4_PFTC_BK; ks += 16) {
+                const q4_wmma_h16 af0 = q4p_frag(smA + (size_t) (r_warp + row) * Q4_PFTC_STR + ks);
+                const q4_wmma_h16 af1 = q4p_frag(smA + (size_t) (r_warp + 16 + row) * Q4_PFTC_STR + ks);
+                Q4_UNROLL
+                for (int ni = 0; ni < N_FRAGS; ++ni) {
+                    const q4_wmma_h16 bf = q4p_frag(smB + (size_t) (c_warp + ni * 16 + row) * Q4_PFTC_STR + ks);
+                    acc[0][ni]           = q4p_mma(af0, bf, acc[0][ni], hi);
+                    acc[1][ni]           = q4p_mma(af1, bf, acc[1][ni], hi);
+                }
+            }
+        }
+        q4_sync(it);
+    }
+
+    float *    wbuf  = reinterpret_cast<float *>(smA) + (size_t) wrp * (16u * 17u);
+    const bool is_f8 = a.is_f8 != 0;
+    Q4_UNROLL
+    for (int mi = 0; mi < M_FRAGS; ++mi) {
+        Q4_UNROLL
+        for (int ni = 0; ni < N_FRAGS; ++ni) {
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                wbuf[row * 17 + q4p_mma_row(i, hi)] = acc[mi][ni][i];
+            }
+            q4_sync(it);
+            const int rb = r_warp + mi * 16;
+            const int cb = c_warp + ni * 16;
+            Q4_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                const int o  = k * 32 + lane;
+                const int rl = rb + (o & 15);
+                const int c  = cb + (o >> 4);
+                if (row0 + rl < a.mm.w.n_out && c < ncol && slot_c[c] >= 0) {
+                    const float v = wbuf[(o >> 4) * 17 + (o & 15)] * inv_wr[rl] * inv_cs_c[c];
+                    q4k_tc_store(a.mm, row0 + rl, col0 + c, v, is_f8);
+                }
+            }
+            q4_sync(it);
+        }
+    }
 #else
     (void) it;
     (void) lds;

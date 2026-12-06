@@ -88,7 +88,11 @@ bool q4g_tc_w_exact_f16(uint32_t t) {
 }
 
 void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
+#if !defined(Q4_GPU_HIP)
     if (g.n_rows >= 128 && g.mm.T >= 128) {
+#else
+    if (false) {
+#endif
         auto *       k = &q4k_tc_hgemm_fp22_entry<128, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
         const size_t sm = q4k_tc_hgemm_lds<128, 128>();
@@ -116,29 +120,49 @@ void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
     if (g.n_rows >= 128 && g.mm.T >= 128) {
         auto *       k = &q4k_tc_hgemm_entry<128, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
+#if defined(Q4_GPU_HIP)
+        const size_t sm = q4k_tc_hgemm_1p_lds<128, 128>();
+#else
         const size_t sm = q4k_tc_hgemm_lds<128, 128>();
+#endif
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else if (g.n_rows >= 128) {
         auto *       k = &q4k_tc_hgemm_entry<128, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
+#if defined(Q4_GPU_HIP)
+        const size_t sm = q4k_tc_hgemm_1p_lds<128, 64>();
+#else
         const size_t sm = q4k_tc_hgemm_lds<128, 64>();
+#endif
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else if (g.mm.T >= 128) {
         auto *       k = &q4k_tc_hgemm_entry<64, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
+#if defined(Q4_GPU_HIP)
+        const size_t sm = q4k_tc_hgemm_1p_lds<64, 128>();
+#else
         const size_t sm = q4k_tc_hgemm_lds<64, 128>();
+#endif
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else {
         auto *       k = &q4k_tc_hgemm_entry<64, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
+#if defined(Q4_GPU_HIP)
+        const size_t sm = q4k_tc_hgemm_1p_lds<64, 64>();
+#else
         const size_t sm = q4k_tc_hgemm_lds<64, 64>();
+#endif
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
 void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g) {
+#if !defined(Q4_GPU_HIP)
     if (g.n_rows >= 128 && g.mm.T >= 128) {
+#else
+    if (false) {
+#endif
         auto *       k = &q4k_tc_hgemm_x22_entry<128, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
         const size_t sm = q4k_tc_hgemm_x22_lds<128, 128>();
@@ -182,6 +206,13 @@ bool q4g_gemm_tc_supported() {
         return false;
     }
     return f.binaryVersion >= 70;
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    q4g_device_prop_t p{};
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || Q4G(GetDeviceProperties)(&p, dev) != Q4G(Success)) {
+        return false;
+    }
+    return q4k_wmma_amd_arch(p.gcnArchName);
 #else
     return false;
 #endif
@@ -349,5 +380,13 @@ void q4g_gemm_tc_check() {
     q4g_check_kernel(&q4k_tc_hgemm_x22_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_x22<128,64>");
     q4g_check_kernel(&q4k_tc_hgemm_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm<128,128>");
     q4g_check_kernel(&q4k_tc_hgemm_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm<128,64>");
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (q4g_gemm_tc_supported()) {
+        q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_fp22<128,128>");
+        q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_fp22<128,64>");
+        q4g_check_kernel(&q4k_tc_hgemm_x22_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_x22<128,128>");
+        q4g_check_kernel(&q4k_tc_hgemm_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm<128,128>");
+        q4g_check_kernel(&q4k_tc_hgemm_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm<128,64>");
+    }
 #endif
 }

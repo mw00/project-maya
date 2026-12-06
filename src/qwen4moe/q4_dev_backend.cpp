@@ -199,7 +199,7 @@ class dev_backend final : public q4::backend {
         fb_->set_fast(false);
         L_   = q4_launch{0, q4_queue_compute};
         Tc_  = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
-        if (di.backend == "cuda" && opt.n_ubatch == 512) {
+        if ((di.backend == "cuda" || di.backend == "hip") && opt.n_ubatch == 512) {
             const uint64_t avail = di.mem_free > opt.vram_reserve ? di.mem_free - opt.vram_reserve : 0;
             if (avail >= (16ULL << 30)) {
                 Tc_ = 2048;

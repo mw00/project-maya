@@ -39,6 +39,13 @@ bool q4g_pf_tc_supported() {
         return false;
     }
     return f.binaryVersion >= 70;
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    q4g_device_prop_t p{};
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || Q4G(GetDeviceProperties)(&p, dev) != Q4G(Success)) {
+        return false;
+    }
+    return q4k_wmma_amd_arch(p.gcnArchName);
 #else
     return false;
 #endif
@@ -99,5 +106,11 @@ void q4g_pf_tc_check() {
     q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ1_S>");
     q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ2_XXS>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ2_XXS>");
     q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, Q4_K>");
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (q4g_pf_tc_supported()) {
+        q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ1_S>");
+        q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ2_XXS>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, IQ2_XXS>");
+        q4g_check_kernel(&q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_Q4_K>, Q4_PFTC_NT, "q4k_pf_tc_wmma<256, Q4_K>");
+    }
 #endif
 }
