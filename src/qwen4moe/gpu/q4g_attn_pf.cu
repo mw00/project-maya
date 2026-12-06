@@ -39,6 +39,24 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
         }
     }
     return ok == 1;
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
+        return false;
+    }
+    if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
+        return false;
+    }
+    static int ok = -1;
+    if (ok < 0) {
+        ok      = 0;
+        int dev = 0;
+        q4g_device_prop_t p{};
+        if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+            q4k_wmma_amd_arch(p.gcnArchName)) {
+            ok = 1;
+        }
+    }
+    return ok == 1;
 #else
     (void) a;
     return false;
@@ -70,5 +88,13 @@ void q4g_attn_pf_check() {
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
     q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true>");
     q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false>");
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    q4g_device_prop_t p{};
+    if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+        q4k_wmma_amd_arch(p.gcnArchName)) {
+        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true>");
+        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false>");
+    }
 #endif
 }
