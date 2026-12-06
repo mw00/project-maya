@@ -137,6 +137,70 @@ Q4_DEV void q4k_gemv_dot(const q4_item & it, const uint8_t * row, int n, int L, 
     }
 }
 
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+// The element types (F32, F16, BF16) with segments of 32 values, loaded 16 bytes at a time: the products and their
+// order are q4k_gemv_dot's (one q4_fma chain a column over the lane's segments, in increasing element order), only the
+// loads differ - q4d's run reads a value a byte at a time, which leaves a 16-lane group waiting on 64 to 128 loads per
+// segment (a 8192 x 256 F16 matrix: 78 us for 4 MB). The caller checks that n is a multiple of 32 and that the row and
+// every column of x start 16-byte aligned.
+template <uint32_t TYPE>
+constexpr bool q4k_gemv_vec_type = TYPE == q4::T_F32 || TYPE == q4::T_F16 || TYPE == q4::T_BF16;
+
+template <uint32_t TYPE> Q4_DEV void q4k_gemv_vec_load(const uint8_t * row, int e0, float (&v)[32]) {
+    if (TYPE == q4::T_F32) {
+        const float4 * p = reinterpret_cast<const float4 *>(row + 4 * (int64_t) e0);
+        Q4_UNROLL
+        for (int q = 0; q < 8; ++q) {
+            const float4 f = p[q];
+            v[4 * q]       = f.x;
+            v[4 * q + 1]   = f.y;
+            v[4 * q + 2]   = f.z;
+            v[4 * q + 3]   = f.w;
+        }
+    } else {
+        const uint4 * p = reinterpret_cast<const uint4 *>(row + 2 * (int64_t) e0);
+        Q4_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            const uint4    u    = p[q];
+            const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {  // little endian: the lower half is the earlier value
+                if (TYPE == q4::T_F16) {
+                    v[8 * q + 2 * k]     = q4d_f16(w[k] & 0xffffu);
+                    v[8 * q + 2 * k + 1] = q4d_f16(w[k] >> 16);
+                } else {
+                    v[8 * q + 2 * k]     = q4_as_f32(w[k] << 16);
+                    v[8 * q + 2 * k + 1] = q4_as_f32(w[k] & 0xffff0000u);
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t TYPE, int TC>
+Q4_DEV void q4k_gemv_dot_vec(const q4_item & it, const uint8_t * row, int n, const float * const (&x)[TC],
+                             float (&acc)[TC]) {
+    const int nseg = n / 32;
+    for (int s = q4_lane16(it); s < nseg; s += 16) {
+        const int e0 = s * 32;
+        float     v[32];
+        q4k_gemv_vec_load<TYPE>(row, e0, v);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            const float4 * xp = reinterpret_cast<const float4 *>(x[t] + e0);
+            Q4_UNROLL
+            for (int q = 0; q < 8; ++q) {
+                const float4 xv = xp[q];
+                acc[t]          = q4_fma(v[4 * q], xv.x, acc[t]);
+                acc[t]          = q4_fma(v[4 * q + 1], xv.y, acc[t]);
+                acc[t]          = q4_fma(v[4 * q + 2], xv.z, acc[t]);
+                acc[t]          = q4_fma(v[4 * q + 3], xv.w, acc[t]);
+            }
+        }
+    }
+}
+#endif
+
 template <int NT, uint32_t TYPE, int TC>
 Q4_DEV void q4k_gemv(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_gemv: NT is a multiple of 64, at most Q4_NT_MAX");
@@ -159,6 +223,21 @@ Q4_DEV void q4k_gemv(const q4_item & it, unsigned char * lds, const q4a_mm & a) 
         const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
         const int       n   = a.w.n_in;
         const int       L   = q4_seg_len(n);
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+        bool vec = false;
+        if constexpr (q4k_gemv_vec_type<TYPE>) {
+            vec = L == 32 && n % 32 == 0 && (reinterpret_cast<uintptr_t>(row) & 15u) == 0;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                vec = vec && (reinterpret_cast<uintptr_t>(x[t]) & 15u) == 0;
+            }
+            if (vec) {
+                q4k_gemv_dot_vec<TYPE, TC>(it, row, n, x, acc);
+            }
+        }
+        if (vec) {
+        } else
+#endif
         if (L == 32) {
             q4k_gemv_dot<TYPE, TC, 32>(it, row, n, 32, x, acc);
         } else {

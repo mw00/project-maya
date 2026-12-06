@@ -248,7 +248,7 @@ void twin_store(const q4a_mm & a, const float * col_scale, int r, int t, float v
 
 std::vector<int64_t> lengths_of(int qk) {
     switch (qk) {
-        case 1: return {1, 15, 16, 17, 33, 96, 513, 1000, 4128};  // 513, 1000: L 32 with a short last segment
+        case 1: return {1, 15, 16, 17, 33, 96, 513, 1000, 2048, 4128};  // 513, 1000: L 32 with a short last segment
         case 32: return {32, 96, 4128};
         case 64: return {64, 192, 4160};
         default: return {256, 768, 4352};
@@ -265,7 +265,9 @@ Q4T_CASE(canonical) {
         for (int64_t n_in : lengths_of(block_of(t))) {
             const int64_t n_out = n_outs[k++ % 3];
             dev_weight    W(t, n_in, n_out, sane_weight(r, t, n_in, n_out));
-            const int64_t ldx = n_in + 3, ldy = n_out + 2;
+            // 2048: every column of x 16-byte aligned (the element types' vector loads, q4k_gemv_dot_vec, at every T);
+            // the others misaligned past the first (the byte loads)
+            const int64_t ldx = n_in == 2048 ? n_in + 4 : n_in + 3, ldy = n_out + 2;
             const std::vector<float> xh = q4t::normal_vec(r, (size_t) (8 * ldx));
             q4t::dev_buf<float>      x(xh), y((size_t) (8 * ldy));
             // the CPU twin: every row with every column
