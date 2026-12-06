@@ -39,7 +39,7 @@ namespace gg = maya::ds4::gguf;
 
 namespace {
 
-const int kTypes[] = {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_M};
+const int kTypes[] = {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S};
 
 void put_scale(int type, uint8_t* blk, uint16_t d) {   // (IQ1_M: the F16 in the top nibbles of its 4 scale words)
     if (type != GGML_TYPE_IQ1_M) {

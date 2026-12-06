@@ -1458,6 +1458,25 @@ log says `ds4: CPU lane iq2_xs rows: AVX-512` when they apply.
 | --- | --- | --- |
 | `DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
 
+## DeepSeek: CPU-lane rows for AVX-512 without VBMI
+
+On a CPU with AVX-512 (F, BW, VL, DQ) but no VBMI - Skylake-SP and Cascade Lake Xeons - the CPU lane can take
+IQ2_XXS, IQ3_XXS, IQ3_S and IQ2_S experts on rows that keep the type's whole grid in registers as small codes
+(IQ2_XXS: three magnitudes, eight 2-bit codes an entry, the grid in 8 zmm; IQ3_XXS and IQ3_S: 4-bit level codes)
+instead of a table load per group of weights, or (IQ2_S) gather the grid codes. All are off by default and give
+ggml-cpu's numbers bit for bit; `ds4_iq512_rows_test` checks IQ2_S too. On a dual-socket Xeon Gold (Skylake-SP),
+a DeepSeek-V4 expert ran 39% faster at 20 threads on one socket with its weights in cache (44% on one thread);
+from RAM the memory channels set the pace. Over a whole token the gain depends on how many of the layer's picks
+the CPU lane takes.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `DS4_X512_IQ2XXS` | off (0) | `1`: IQ2_XXS on the AVX-512 rows; `2`: on the register-grid rows; `7`: the register-grid rows with each step's scales taken by one `vpermd` (about 2% a token over `2`) |
+| `DS4_X512_IQ3XXS` | off (0) | `2`: IQ3_XXS on the register-grid rows; `3`: the same with the scales by one `vpermd` (the down step alone 3-5% faster, a whole token unchanged) |
+| `DS4_X512_IQ3S` | off (0) | `2`: IQ3_S on the register-grid rows |
+| `DS4_Q8K_FAST` | off (0) | `1`: the CPU lane rounds its activations to Q8_K with AVX2 (about 21.6 -> 5.2 us a call on the Xeon above, 4-7% a token there), used only when the AVX2 form gives ggml's reference bytes on a test set at start (ties, zeros, outliers, both signs) |
+| `DS4_X512_IQ2S` | off (0) | `1` / `2`: IQ2_S on the AVX-512 rows from one / two tokens a call; `3`: the grid codes by gather (an outer layer's expert 17% faster, a token 2.4% at three CPU experts a layer, level at one) |
+
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch
 
 A GGUF pack's Q8_0 (and low-bit dense) GEMVs round their activations to int8 first. This used to take one small launch

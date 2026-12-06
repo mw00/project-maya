@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1014,11 +1015,417 @@ bool g_iq2v_multi = false, g_iq2sv_multi = false;
 // rows above, IQ4_XS the native lane's), and whether a call of several tokens takes it too (else those rows)
 int g_iq3v = 0, g_iq4v = 0;
 bool g_iq3v_multi = false, g_iq4v_multi = false;
+bool g_x512_21 = false, g_x512_22 = false;   // IQ3_S / IQ2_S on these rows
+bool g_x512_16 = false;   // IQ2_XXS on these rows: DS4_X512_IQ2XXS=1 (=2: the register-grid rows below)
+// ---- IQ2_XXS rows with the grid in registers, for AVX-512 without VBMI (Skylake-SP).  Every iq2xxs_grid byte
+// is one of three magnitudes (8, 25, 43), so an entry is eight 2-bit codes: 16 bits, the whole grid 8 zmm.  Code layout
+// c' = even weights 2m at bits 2m (low byte), odd weights 2m + 1 at bits 8 + 2m (high byte), so that one per-word shift
+// by 2m leaves word m's two bytes holding their own weight's code in bits 0-1.  A block: its 32 grid indices to words
+// by one vpshufb, their codes by 4 vpermi2w + blends; its 32 sign indices' bytes (ksigns, the parity by a nibble table)
+// and 8 scales 2 s + 1 in vectors.  A 64-value step: vpermw (each code to its qword), vpsrlvw, and, vpshufb (code ->
+// magnitude) - then the token loop as the x512 rows.  Integer lanes and float steps as those rows: ggml's bits.
+alignas(64) uint16_t g_code2x[256];
+bool g_code2x_ok = false;
+bool g_iq2xxs_v2 = false;
+bool build_code2x() {
+    for (int i = 0; i < 256; ++i) {
+        unsigned c = 0;
+        for (int wv = 0; wv < 8; ++wv) {
+            const unsigned b = (unsigned) ((iq2xxs_grid[i] >> (8 * wv)) & 255u);
+            const unsigned l = b == 8 ? 0u : b == 25 ? 1u : b == 43 ? 2u : 3u;
+            if (l == 3u) return false;
+            c |= l << ((wv & 1) ? 8 + (wv & ~1) : wv);   // (weight 2m at 2m, 2m + 1 at 8 + 2m)
+        }
+        g_code2x[i] = (uint16_t) c;
+    }
+    return true;
+}
+#define IQV2_ATTR IQX_TARGET("avx512f,avx512bw,avx512vl,avx512dq,bmi2,avx2,fma")
+int g_iq2xxs_sm = 0;
+template <int NT, int SM = 0>
+IQV2_ATTR void rows_iq2xxs_v2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                              int r1) {
+    __m512i T[8];
+    for (int k = 0; k < 8; ++k) T[k] = _mm512_load_si512((const void*) (g_code2x + 32 * k));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i b6 = _mm512_set1_epi16(64), b7 = _mm512_set1_epi16(128);
+    // grid index bytes -> words: in each 128-bit lane (two chunks: g g g g s s s s g g g g s s s s) bytes 0-3, 8-11
+    const __m512i gsh = _mm512_broadcast_i32x4(_mm_setr_epi8(0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1));
+    // code -> magnitude (bits 0-1 after the and)
+    const __m512i mag = _mm512_broadcast_i32x4(_mm_setr_epi8(8, 25, 43, 0, 8, 25, 43, 0, 8, 25, 43, 0, 8, 25, 43, 0));
+    const __m512i k3 = _mm512_set1_epi8(3);
+    const __m512i wsh = _mm512_set4_epi32(0x00060004, 0x00020000, 0x00060004, 0x00020000);   // word m of a qword: 2 m
+    __m512i rep[4], spx[4];   // step j: word 4 k + m <- code 8 j + k; scale words 0-15 <- 8 j + 2, 16-31 <- 8 j + 6
+    for (int j = 0; j < 4; ++j) {
+        alignas(64) uint16_t p[32], s[32];
+        for (int k = 0; k < 8; ++k)
+            for (int m = 0; m < 4; ++m) p[4 * k + m] = (uint16_t) (8 * j + k);
+        for (int k = 0; k < 32; ++k) s[k] = (uint16_t) (8 * j + (k < 16 ? 2 : 6));
+        rep[j] = _mm512_load_si512((const void*) p);
+        spx[j] = _mm512_load_si512((const void*) s);
+    }
+    // sign words (dwords 1, 3, .. 15 of the 64 bytes), each four times, shifted to its four 7-bit fields
+    const __m512i sgA = _mm512_setr_epi32(1, 1, 1, 1, 3, 3, 3, 3, 5, 5, 5, 5, 7, 7, 7, 7);
+    const __m512i sgB = _mm512_setr_epi32(9, 9, 9, 9, 11, 11, 11, 11, 13, 13, 13, 13, 15, 15, 15, 15);
+    const __m512i sh7 = _mm512_set4_epi32(21, 14, 7, 0);
+    const __m512i k127 = _mm512_set1_epi32(127), k15 = _mm512_set1_epi32(15), one32 = _mm512_set1_epi32(1);
+    const __m512i oddn = _mm512_broadcast_i32x4(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    __m512i sdx[4];   // (SM 2: step j's dwords 0-7 <- 4 j + 1, 8-15 <- 4 j + 3)
+    for (int j = 0; j < 4; ++j) {
+        alignas(64) int32_t p[16];
+        for (int k = 0; k < 16; ++k) p[k] = 4 * j + (k < 8 ? 1 : 3);
+        sdx[j] = _mm512_load_si512((const void*) p);
+    }
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * sizeof(block_iq2_xxs);
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            const __m512i q = _mm512_loadu_si512((const void*) (blk + 2));
+            // the block's 32 grid codes (word 8 j + k: step j's entry k)
+            const __m512i idx = _mm512_shuffle_epi8(q, gsh);
+            const __m512i r0v = _mm512_permutex2var_epi16(T[0], idx, T[1]);
+            const __m512i r1v = _mm512_permutex2var_epi16(T[2], idx, T[3]);
+            const __m512i r2v = _mm512_permutex2var_epi16(T[4], idx, T[5]);
+            const __m512i r3v = _mm512_permutex2var_epi16(T[6], idx, T[7]);
+            const __mmask32 m6 = _mm512_test_epi16_mask(idx, b6), m7 = _mm512_test_epi16_mask(idx, b7);
+            const __m512i codes = _mm512_mask_blend_epi16(m7, _mm512_mask_blend_epi16(m6, r0v, r1v), _mm512_mask_blend_epi16(m6, r2v, r3v));
+            // the block's 32 sign bytes (step j: bytes 8 j .. 8 j + 7)
+            __m512i sa = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(sgA, q), sh7), k127);
+            __m512i sb = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(sgB, q), sh7), k127);
+            sa = _mm512_or_si512(sa, _mm512_shuffle_epi8(oddn, _mm512_and_si512(_mm512_xor_si512(sa, _mm512_srli_epi32(sa, 4)), k15)));
+            sb = _mm512_or_si512(sb, _mm512_shuffle_epi8(oddn, _mm512_and_si512(_mm512_xor_si512(sb, _mm512_srli_epi32(sb, 4)), k15)));
+            const __m128i xa = _mm512_cvtepi32_epi8(sa), xb = _mm512_cvtepi32_epi8(sb);
+            uint64_t smv[4];
+            smv[0] = (uint64_t) _mm_cvtsi128_si64(xa);
+            smv[1] = (uint64_t) _mm_extract_epi64(xa, 1);
+            smv[2] = (uint64_t) _mm_cvtsi128_si64(xb);
+            smv[3] = (uint64_t) _mm_extract_epi64(xb, 1);
+            // the 8 scales 2 s + 1 (word 4 c + 2: chunk c)
+            const __m512i scl = _mm512_or_si512(_mm512_srli_epi32(q, 27), one32);
+            const __m512i scl2 = _mm512_or_si512(scl, _mm512_slli_epi32(scl, 16));   // (SM 2: both words of a dword)
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+            for (int j = 0; j < 4; ++j) {
+                const __m512i cw = _mm512_srlv_epi16(_mm512_permutexvar_epi16(rep[j], codes), wsh);
+                const __m512i g = _mm512_shuffle_epi8(mag, _mm512_and_si512(cw, k3));
+                __m512i sc;
+                if constexpr (SM == 0) sc = _mm512_permutexvar_epi16(spx[j], scl);
+                else sc = _mm512_permutexvar_epi32(sdx[j], scl2);
+                const __mmask64 m = _cvtu64_mask64(smv[j]);
+                for (int t = 0; t < NT; ++t) {
+                    const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                    const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                    acc[t] = _mm512_add_epi32(acc[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+                }
+            }
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float dx = h2f(dh);
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold(acc[t])), accf[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(accf[t]);
+    }
+}
+
+
+// ---- IQ3_XXS rows with the grid in registers: every iq3xxs_grid byte is one of 8 levels (4, 12, .. 62), so an
+// entry (4 weights) is four 4-bit codes, 16 bits, the grid 8 zmm.  Layout: weight 2m at bits 4m, 2m + 1 at 8 + 4m, so a
+// per-word shift by 4m leaves each byte its weight's code in bits 0-3.  A block: 64 grid indices -> 2 x (4 vpermi2w +
+// blends); the 8 sign words and scales as the IQ2_XXS rows above.  ggml's bits (own_check).
+alignas(64) uint16_t g_code4x[256];
+bool g_iq3xxs_v2 = false;
+bool build_code4x() {
+    static const int lv[8] = {4, 12, 20, 28, 36, 44, 52, 62};
+    for (int i = 0; i < 256; ++i) {
+        unsigned c = 0;
+        for (int wv = 0; wv < 4; ++wv) {
+            const int b = (int) ((iq3xxs_grid[i] >> (8 * wv)) & 255u);
+            int l = -1;
+            for (int j = 0; j < 8; ++j)
+                if (lv[j] == b) l = j;
+            if (l < 0) return false;
+            c |= (unsigned) l << ((wv & 1) ? 8 + 4 * (wv >> 1) : 4 * (wv >> 1));
+        }
+        g_code4x[i] = (uint16_t) c;
+    }
+    return true;
+}
+IQV2_ATTR inline __m512i look4(const __m512i* T, __m512i idx) {   // 256 words of codes by a 16-bit index
+    const __m512i b6 = _mm512_set1_epi16(64), b7 = _mm512_set1_epi16(128);
+    const __m512i a = _mm512_permutex2var_epi16(T[0], idx, T[1]);
+    const __m512i b = _mm512_permutex2var_epi16(T[2], idx, T[3]);
+    const __m512i c = _mm512_permutex2var_epi16(T[4], idx, T[5]);
+    const __m512i d = _mm512_permutex2var_epi16(T[6], idx, T[7]);
+    const __mmask32 m6 = _mm512_test_epi16_mask(idx, b6), m7 = _mm512_test_epi16_mask(idx, b7);
+    return _mm512_mask_blend_epi16(m7, _mm512_mask_blend_epi16(m6, a, b), _mm512_mask_blend_epi16(m6, c, d));
+}
+int g_iq3xxs_sm = 0;
+template <int NT, int SM = 0>
+IQV2_ATTR void rows_iq3xxs_v2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                              int r1) {
+    __m512i T[8];
+    for (int k = 0; k < 8; ++k) T[k] = _mm512_load_si512((const void*) (g_code4x + 32 * k));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mag = _mm512_broadcast_i32x4(_mm_setr_epi8(4, 12, 20, 28, 36, 44, 52, 62, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m512i k7 = _mm512_set1_epi8(7);
+    const __m512i wsh = _mm512_set1_epi32(0x00040000);   // word 0 of a dword: 0, word 1: 4
+    __m512i rep[2], spx[4];   // step j: dword k (both words) <- code 16 (j & 1) + k of codes[j >> 1]
+    for (int h = 0; h < 2; ++h) {
+        alignas(64) uint16_t p[32];
+        for (int k = 0; k < 16; ++k) p[2 * k] = p[2 * k + 1] = (uint16_t) (16 * h + k);
+        rep[h] = _mm512_load_si512((const void*) p);
+    }
+    for (int j = 0; j < 4; ++j) {
+        alignas(64) uint16_t s[32];
+        for (int k = 0; k < 32; ++k) s[k] = (uint16_t) (4 * j + (k < 16 ? 0 : 2));
+        spx[j] = _mm512_load_si512((const void*) s);
+    }
+    __m512i sdx[4];   // (SM 1: step j's dwords 0-7 <- 2 j, 8-15 <- 2 j + 1)
+    for (int j = 0; j < 4; ++j) {
+        alignas(64) int32_t p[16];
+        for (int k = 0; k < 16; ++k) p[k] = 2 * j + (k < 8 ? 0 : 1);
+        sdx[j] = _mm512_load_si512((const void*) p);
+    }
+    const __m512i sgA = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i sgB = _mm512_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    const __m512i sh7 = _mm512_set4_epi32(21, 14, 7, 0);
+    const __m512i k127 = _mm512_set1_epi32(127), k15 = _mm512_set1_epi32(15), one32 = _mm512_set1_epi32(1);
+    const __m512i oddn = _mm512_broadcast_i32x4(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * sizeof(block_iq3_xxs);
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            __m512i codes[2];
+            codes[0] = look4(T, _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) (blk + 2))));
+            codes[1] = look4(T, _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) (blk + 34))));
+            const __m512i sw = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (blk + 2 + QK_K / 4)));
+            __m512i sa = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(sgA, sw), sh7), k127);
+            __m512i sb = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(sgB, sw), sh7), k127);
+            sa = _mm512_or_si512(sa, _mm512_shuffle_epi8(oddn, _mm512_and_si512(_mm512_xor_si512(sa, _mm512_srli_epi32(sa, 4)), k15)));
+            sb = _mm512_or_si512(sb, _mm512_shuffle_epi8(oddn, _mm512_and_si512(_mm512_xor_si512(sb, _mm512_srli_epi32(sb, 4)), k15)));
+            const __m128i xa = _mm512_cvtepi32_epi8(sa), xb = _mm512_cvtepi32_epi8(sb);
+            uint64_t smv[4];
+            smv[0] = (uint64_t) _mm_cvtsi128_si64(xa);
+            smv[1] = (uint64_t) _mm_extract_epi64(xa, 1);
+            smv[2] = (uint64_t) _mm_cvtsi128_si64(xb);
+            smv[3] = (uint64_t) _mm_extract_epi64(xb, 1);
+            const __m512i scl = _mm512_or_si512(_mm512_srli_epi32(sw, 27), one32);   // (word 2 c: chunk c's 2 s + 1)
+            const __m512i scl2 = _mm512_or_si512(scl, _mm512_slli_epi32(scl, 16));
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+            for (int j = 0; j < 4; ++j) {
+                const __m512i cw = _mm512_srlv_epi16(_mm512_permutexvar_epi16(rep[j & 1], codes[j >> 1]), wsh);
+                const __m512i g = _mm512_shuffle_epi8(mag, _mm512_and_si512(cw, k7));
+                const __m512i sc = SM == 1 ? _mm512_permutexvar_epi32(sdx[j], scl2) : _mm512_permutexvar_epi16(spx[j], scl);
+                const __mmask64 m = _cvtu64_mask64(smv[j]);
+                for (int t = 0; t < NT; ++t) {
+                    const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                    const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                    acc[t] = _mm512_add_epi32(acc[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+                }
+            }
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float dx = h2f(dh);
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold(acc[t])), accf[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.25f * hsum_ggml(accf[t]);
+    }
+}
+
+// ---- IQ3_S rows with the grid in registers: 512 entries of four 4-bit level codes (levels 1, 3, .. 15) in 16
+// zmm, a 9-bit index (qs | a qh bit << 8) by 8 vpermi2w + blends; the explicit sign bits are the mask; 2 scales a step
+alignas(64) uint16_t g_code4s[512];
+bool g_iq3s_v2 = false;
+bool build_code4s() {
+    for (int i = 0; i < 512; ++i) {
+        unsigned c = 0;
+        for (int wv = 0; wv < 4; ++wv) {
+            const int b = (int) ((iq3s_grid[i] >> (8 * wv)) & 255u);
+            if (b < 1 || b > 15 || (b & 1) == 0) return false;
+            c |= (unsigned) ((b - 1) / 2) << ((wv & 1) ? 8 + 4 * (wv >> 1) : 4 * (wv >> 1));
+        }
+        g_code4s[i] = (uint16_t) c;
+    }
+    return true;
+}
+IQV2_ATTR inline __m512i look8(const __m512i* T, __m512i idx) {   // 512 words of codes by a 16-bit index
+    __m512i r[8];
+    for (int j = 0; j < 8; ++j) r[j] = _mm512_permutex2var_epi16(T[2 * j], idx, T[2 * j + 1]);
+    const __mmask32 m6 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(64));
+    const __mmask32 m7 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(128));
+    const __mmask32 m8 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(256));
+    const __m512i a = _mm512_mask_blend_epi16(m7, _mm512_mask_blend_epi16(m6, r[0], r[1]), _mm512_mask_blend_epi16(m6, r[2], r[3]));
+    const __m512i b = _mm512_mask_blend_epi16(m7, _mm512_mask_blend_epi16(m6, r[4], r[5]), _mm512_mask_blend_epi16(m6, r[6], r[7]));
+    return _mm512_mask_blend_epi16(m8, a, b);
+}
+template <int NT>
+IQV2_ATTR void rows_iq3s_v2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                            int r1) {
+    __m512i T[16];
+    for (int k = 0; k < 16; ++k) T[k] = _mm512_load_si512((const void*) (g_code4s + 32 * k));
+    const __m512i zero = _mm512_setzero_si512(), hi = _mm512_set1_epi16(256);
+    const __m512i mag = _mm512_broadcast_i32x4(_mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m512i k7 = _mm512_set1_epi8(7);
+    const __m512i wsh = _mm512_set1_epi32(0x00040000);
+    __m512i rep[2];
+    for (int h = 0; h < 2; ++h) {
+        alignas(64) uint16_t p[32];
+        for (int k = 0; k < 16; ++k) p[2 * k] = p[2 * k + 1] = (uint16_t) (16 * h + k);
+        rep[h] = _mm512_load_si512((const void*) p);
+    }
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * sizeof(block_iq3_s);
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            const uint8_t* qh = blk + 2 + QK_K / 4;
+            __m512i codes[2];
+            codes[0] = look8(T, _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) (blk + 2))),
+                                                _mm512_maskz_mov_epi16((__mmask32) u32(qh), hi)));
+            codes[1] = look8(T, _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) (blk + 34))),
+                                                _mm512_maskz_mov_epi16((__mmask32) u32(qh + 4), hi)));
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+            for (int j = 0; j < 4; ++j) {
+                const __m512i cw = _mm512_srlv_epi16(_mm512_permutexvar_epi16(rep[j & 1], codes[j >> 1]), wsh);
+                const __m512i g = _mm512_shuffle_epi8(mag, _mm512_and_si512(cw, k7));
+                uint64_t sm;
+                std::memcpy(&sm, blk + 2 + QK_K / 4 + QK_K / 32 + 8 * j, 8);
+                const int sc8 = blk[2 + QK_K / 4 + QK_K / 32 + QK_K / 8 + j];
+                const int sa = 2 * (sc8 & 0xf) + 1, sb = 2 * (sc8 >> 4) + 1;
+                const __m512i sc = scales4(sa, sa, sb, sb);
+                const __mmask64 m = _cvtu64_mask64(sm);
+                for (int t = 0; t < NT; ++t) {
+                    const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                    const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                    acc[t] = _mm512_add_epi32(acc[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+                }
+            }
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float dx = h2f(dh);
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold(acc[t])), accf[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = hsum_ggml(accf[t]);
+    }
+}
+
+// ---- IQ2_S rows, grid codes by gather
+alignas(64) uint32_t g_c2s_lo[1024], g_c2s_hi[1024];
+bool g_iq2s_v2 = false;
+bool build_code2s() {
+    for (int i = 0; i < 1024; ++i) {
+        unsigned c = 0;
+        for (int wv = 0; wv < 8; ++wv) {
+            const unsigned b = (unsigned) ((iq2s_grid[i] >> (8 * wv)) & 255u);
+            const unsigned l = b == 8 ? 0u : b == 25 ? 1u : b == 43 ? 2u : 3u;
+            if (l == 3u) return false;
+            c |= l << ((wv & 1) ? 8 + (wv & ~1) : wv);   // (as g_code2x: weight 2m at 2m, 2m + 1 at 8 + 2m)
+        }
+        g_c2s_lo[i] = c;
+        g_c2s_hi[i] = c << 16;
+    }
+    return true;
+}
+template <int NT>
+IQV2_ATTR void rows_iq2s_v2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                            int r1) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mag = _mm512_broadcast_i32x4(_mm_setr_epi8(8, 25, 43, 0, 8, 25, 43, 0, 8, 25, 43, 0, 8, 25, 43, 0));
+    const __m512i k3 = _mm512_set1_epi8(3);
+    const __m512i wsh = _mm512_set4_epi32(0x00060004, 0x00020000, 0x00060004, 0x00020000);
+    __m512i rep[4], sdx[4];   // step j: word 4 k + m <- code 8 j + k; dword q <- scale 4 j + q / 4
+    for (int j = 0; j < 4; ++j) {
+        alignas(64) uint16_t p[32];
+        alignas(64) int32_t d[16];
+        for (int k = 0; k < 8; ++k)
+            for (int m = 0; m < 4; ++m) p[4 * k + m] = (uint16_t) (8 * j + k);
+        for (int q = 0; q < 16; ++q) d[q] = 4 * j + q / 4;
+        rep[j] = _mm512_load_si512((const void*) p);
+        sdx[j] = _mm512_load_si512((const void*) d);
+    }
+    const __m512i kff = _mm512_set1_epi32(255), k3d = _mm512_set1_epi32(3), kcd = _mm512_set1_epi32(12);
+    const __m512i one32 = _mm512_set1_epi32(1);
+    const __m512i qsel = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m512i qsh = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
+    const __m128i k0f = _mm_set1_epi8(15);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * sizeof(block_iq2_s);
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            // entry e's index: qs[e] | qh bits 2 e .. 2 e + 1 (of the 8 qh bytes as one word); dword k: entries 2 k, 2 k + 1
+            const __m512i qd = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*) (blk + 2)));
+            uint64_t qh;
+            std::memcpy(&qh, blk + 2 + QK_K / 4, 8);
+            const __m512i t = _mm512_srlv_epi32(_mm512_permutexvar_epi32(qsel, _mm512_castsi128_si512(_mm_cvtsi64_si128((long long) qh))), qsh);
+            const __m512i ie = _mm512_or_si512(_mm512_and_si512(qd, kff), _mm512_slli_epi32(_mm512_and_si512(t, k3d), 8));
+            const __m512i io = _mm512_or_si512(_mm512_srli_epi32(qd, 8), _mm512_slli_epi32(_mm512_and_si512(t, kcd), 6));
+            const __m512i codes = _mm512_or_si512(_mm512_i32gather_epi32(ie, (const void*) g_c2s_lo, 4),
+                                                  _mm512_i32gather_epi32(io, (const void*) g_c2s_hi, 4));
+            // scales: byte c's low nibble the first 16 values of chunk c, its high one the second 16
+            uint64_t s8;
+            std::memcpy(&s8, blk + 2 + QK_K / 4 + QK_K / 32, 8);
+            const __m128i sx = _mm_cvtsi64_si128((long long) s8);
+            const __m512i sd = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(_mm_and_si128(sx, k0f), _mm_and_si128(_mm_srli_epi16(sx, 4), k0f)));
+            const __m512i s1 = _mm512_or_si512(_mm512_slli_epi32(sd, 1), one32);
+            const __m512i scl2 = _mm512_or_si512(s1, _mm512_slli_epi32(s1, 16));
+            const uint8_t* sg = blk + 2 + QK_K / 8;
+            __m512i acc[NT];
+            for (int t2 = 0; t2 < NT; ++t2) acc[t2] = _mm512_setzero_si512();
+            for (int j = 0; j < 4; ++j) {
+                const __m512i cw = _mm512_srlv_epi16(_mm512_permutexvar_epi16(rep[j], codes), wsh);
+                const __m512i g = _mm512_shuffle_epi8(mag, _mm512_and_si512(cw, k3));
+                const __m512i sc = _mm512_permutexvar_epi32(sdx[j], scl2);
+                const __mmask64 m = _load_mask64((__mmask64*) (const_cast<uint8_t*>(sg) + 8 * j));
+                for (int t2 = 0; t2 < NT; ++t2) {
+                    const __m512i yv = _mm512_loadu_si512((const void*) (y[t2][i].qs + 64 * j));
+                    const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                    acc[t2] = _mm512_add_epi32(acc[t2], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+                }
+            }
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float dx = h2f(dh);
+            for (int t2 = 0; t2 < NT; ++t2)
+                accf[t2] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t2][i].d), _mm256_cvtepi32_ps(fold(acc[t2])), accf[t2]);
+        }
+        for (int t2 = 0; t2 < NT; ++t2) out[t2][r - r0] = 0.125f * hsum_ggml(accf[t2]);
+    }
+}
 
 template <int TY, int NT>
 void x512_pass(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
     if constexpr (TY == 29) {
         iqx::rows_iq1m<NT>(w, rb, nb, y, out, r0, r1);
+    } else if (TY == 16 && g_iq2xxs_v2) {
+        if (g_iq2xxs_sm == 2) rows_iq2xxs_v2<NT, 2>(w, rb, nb, y, out, r0, r1);
+        else rows_iq2xxs_v2<NT>(w, rb, nb, y, out, r0, r1);
+    } else if (TY == 18 && g_iq3xxs_v2) {
+        if (g_iq3xxs_sm == 1) rows_iq3xxs_v2<NT, 1>(w, rb, nb, y, out, r0, r1);
+        else rows_iq3xxs_v2<NT>(w, rb, nb, y, out, r0, r1);
+    } else if (TY == 22 && g_iq2s_v2) {
+        rows_iq2s_v2<NT>(w, rb, nb, y, out, r0, r1);
+    } else if constexpr (TY == 21) {
+        rows_iq3s_v2<NT>(w, rb, nb, y, out, r0, r1);
     } else {
         if (isa().pop512) iqx_pop::rows<TY, NT>(w, rb, nb, y, out, r0, r1);
         else iqx::rows<TY, NT>(w, rb, nb, y, out, r0, r1);
@@ -1068,11 +1475,47 @@ int x512_from(int type) {
         m.k[2] = pdep_slow_cpu() ? 0 : mode == 1 ? 1 : f.amd && f.fam == 0x19u ? 2 : 1;
         return m;
     }();
+    static const int k16 = [] {
+        const char* v = std::getenv("DS4_X512_IQ2XXS");
+        const int m = v == nullptr ? 0 : std::atoi(v);
+        if (m == 2 && isa().x512) g_iq2xxs_v2 = g_code2x_ok = build_code2x();
+        if (m == 7 && isa().x512 && (g_code2x_ok = build_code2x())) {
+            g_iq2xxs_v2 = true;
+            g_iq2xxs_sm = 2;
+        }
+        return isa().x512 && m != 0 && (m == 1 || g_code2x_ok) ? 1 : 0;
+    }();
+    if (type == GGML_TYPE_IQ2_XXS) return k16;
+    static const int k18 = [] {
+        const char* v = std::getenv("DS4_X512_IQ3XXS");
+        const int m = v == nullptr ? 0 : std::atoi(v);
+        if ((m != 2 && m != 3) || !isa().x512) return -1;
+        g_iq3xxs_sm = m - 2;
+        g_iq3xxs_v2 = build_code4x();
+        return g_iq3xxs_v2 ? 1 : -1;
+    }();
+    if (type == GGML_TYPE_IQ3_XXS && k18 > 0) return k18;
+    static const int k21 = [] {
+        const char* v = std::getenv("DS4_X512_IQ3S");
+        if (v == nullptr || std::atoi(v) != 2 || !isa().x512) return 0;
+        g_iq3s_v2 = build_code4s();
+        return g_iq3s_v2 ? 1 : 0;
+    }();
+    static const int k22 = [] {
+        const char* v = std::getenv("DS4_X512_IQ2S");
+        const int m = v != nullptr && isa().x512 ? std::max(0, std::atoi(v)) : 0;
+        if (m == 3) return (g_iq2s_v2 = build_code2s()) ? 1 : 0;   // (the gather rows)
+        return m;
+    }();
+    if (type == GGML_TYPE_IQ3_S) return k21;
+    if (type == GGML_TYPE_IQ2_S) return k22;
     return type == GGML_TYPE_IQ2_XS ? from.k[0] : type == GGML_TYPE_IQ3_XXS ? from.k[1] : type == GGML_TYPE_IQ1_M ? from.k[2] : 0;
 }
 // a type of these rows (IQ3_XXS when own() took them)
 bool x512_type(int type) {
-    return type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_M || (type == GGML_TYPE_IQ3_XXS && g_x512_18);
+    return type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_M || (type == GGML_TYPE_IQ3_XXS && g_x512_18) ||
+           (type == GGML_TYPE_IQ2_XXS && g_x512_16) || (type == GGML_TYPE_IQ3_S && g_x512_21) ||
+           (type == GGML_TYPE_IQ2_S && g_x512_22);
 }
 
 template <int TY>
@@ -1144,10 +1587,12 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
               int r1) {
 #if defined(IQ_X86)
     if (type == GGML_TYPE_IQ2_XXS) {
+        if (g_x512_16) return x512_rows<16>(w, rb, n, act, nt, out, r0, r1);
         if (g_iq2v > 0) return kc::iq2v::rows(g_iq2v, w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<16>(w, rb, n, act, nt, out, r0, r1);
     }
     if (type == GGML_TYPE_IQ2_S) {
+        if (g_x512_22) return x512_rows<22>(w, rb, n, act, nt, out, r0, r1);
         if (g_iq2sv > 0) return kc::iq2v::rows(10 + g_iq2sv, w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<22>(w, rb, n, act, nt, out, r0, r1);
     }
@@ -1156,7 +1601,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
         if (g_x512_18) return x512_rows<18>(w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<18>(w, rb, n, act, nt, out, r0, r1);
     }
-    if (type == GGML_TYPE_IQ3_S) return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ3_S) {
+        if (g_x512_21) return x512_rows<21>(w, rb, n, act, nt, out, r0, r1);
+        return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
@@ -1616,6 +2064,9 @@ bool own(int type) {
                 }
             } else {
                 if (k == 0) g_x512_18 = true;
+                if (k == 2) g_x512_16 = true;
+                if (k == 1) g_x512_21 = true;
+                if (k == 3) g_x512_22 = true;
                 good = own_check(type);
             }
             const int from = x512_from(type);
@@ -1625,11 +2076,14 @@ bool own(int type) {
             else
                 std::fprintf(stderr, "ds4: CPU lane %s rows: not the AVX-512 ones (they differ from ggml-cpu's dot in this "
                                      "build)\n", ggml_type_name((ggml_type) type));
-            if (good || k != 0) {
+            if (good || k > 3) {
                 ok[k] = good;
                 return;
             }
             g_x512_18 = false;   // (IQ3_XXS: the rows above, chosen as before)
+            g_x512_16 = false;
+            g_x512_21 = false;
+            g_x512_22 = false;
         }
         const bool no_pdep = k == 4 && iq1_no_pdep();
         bool* gflag = k == 0 ? &g_gather18 : k == 1 ? &g_gather21 : k == 2 ? &g_ct16 : nullptr;   // (the second form)
@@ -1818,7 +2272,117 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86)
+// ---- Q8_K by AVX2: quantize_row_q8_K_ref's steps on 8 lanes - the first value of the largest magnitude (its sign
+// kept), iscale = -127 / it, nearest_int(iscale x) by the same 12582912 trick, MIN(127, v), bsums over 16, d = 1 / iscale;
+// an all-zero block d = 0 and qs zeroed (bsums left as they were, as the reference leaves them).  F: the multiply and
+// the trick's add fused (as a build that contracts the reference's would be) - the one that gives the reference's bytes
+// is chosen by q8k_fast_on.  On x86 ggml-cpu's quantize_row_q8_K is that scalar reference.
+template <bool F>   // (no FMA in its target, and no contraction: gcc would fuse the multiply and the add into one
+// rounding, and a value that rounds to x.5 then goes the other way from the reference's two roundings)
+__attribute__((target("avx2"), optimize("fp-contract=off"))) void q8k_avx2(const float* x, block_q8_K* y, int k) {
+    const __m256 sgn = _mm256_set1_ps(-0.0f), magic = _mm256_set1_ps(12582912.f);
+    const __m256i m23 = _mm256_set1_epi32(0x007fffff), off = _mm256_set1_epi32(0x00400000), c127 = _mm256_set1_epi32(127);
+    const __m256i fix = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int i = 0; i < k / QK_K; ++i, x += QK_K) {
+        __m256 am = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 8) am = _mm256_max_ps(_mm256_andnot_ps(sgn, _mm256_loadu_ps(x + j)), am);
+        __m128 h = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        const float amax = _mm_cvtss_f32(h);
+        if (!(amax > 0.0f)) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            continue;
+        }
+        const __m256 vam = _mm256_set1_ps(amax);
+        int jm = 0;
+        for (int j = 0; j < QK_K; j += 8) {
+            const int mm = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(sgn, _mm256_loadu_ps(x + j)), vam, _CMP_EQ_OQ));
+            if (mm != 0) {
+                jm = j + __builtin_ctz((unsigned) mm);
+                break;
+            }
+        }
+        const float iscale = -127.f / x[jm];
+        const __m256 vs = _mm256_set1_ps(iscale);
+        for (int j = 0; j < QK_K; j += 32) {
+            __m256i q[4];
+            for (int u = 0; u < 4; ++u) {
+                const __m256 xv = _mm256_loadu_ps(x + j + 8 * u);
+                const __m256 v = _mm256_add_ps(_mm256_mul_ps(vs, xv), magic);   // (F: kept for the check's two forms; both plain)
+                q[u] = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(v), m23), off), c127);
+            }
+            for (int g2 = 0; g2 < 2; ++g2) {
+                const __m256i s = _mm256_add_epi32(q[2 * g2], q[2 * g2 + 1]);
+                __m128i t = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+                t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e));
+                t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1));
+                y[i].bsums[j / 16 + g2] = (int16_t) _mm_cvtsi128_si32(t);
+            }
+            const __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+            _mm256_storeu_si256((__m256i*) (y[i].qs + j), _mm256_permutevar8x32_epi32(b, fix));
+        }
+        y[i].d = 1 / iscale;
+    }
+}
+// DS4_Q8K_FAST=1: the AVX2 Q8_K, if one form gives the reference's bytes on a test set (ties, zeros, outliers, both signs)
+int q8k_fast_on() {
+    static const int mode = [] {
+        const char* v = std::getenv("DS4_Q8K_FAST");
+        if (v == nullptr || std::atoi(v) == 0 || !isa().avx2) return 0;
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int K = 2304 + 2816;   // (both test rows end on whole blocks)
+        std::vector<float> xs((size_t) K);
+        std::vector<uint8_t> ref((size_t) K / QK_K * sizeof(block_q8_K)), got(ref.size());
+        kc::NativeFmt n;
+        n.gu_act = GGML_TYPE_Q8_K;
+        n.n_embd = K;
+        for (int form = 1; form <= 2; ++form) {
+            bool same = true;
+            for (int it = 0; it < 400 && same; ++it) {
+                const float sc = std::ldexp(1.0f, (int) (rng() % 40) - 20);
+                for (int j = 0; j < K; ++j) {
+                    float a = nd(rng) * sc;
+                    const unsigned c = rng() % 64;
+                    if (c == 0) a *= 50.0f;                    // outliers
+                    if (c == 1) a = 0.0f;
+                    if (c == 2 && j > 0) a = -xs[(size_t) j - 1];   // ties of magnitude, other sign
+                    if (it % 7 == 0 && (j / QK_K) % 3 == 1) a = 0.0f;   // whole zero blocks
+                    if (it % 5 == 0) a = (float) ((int) (a * 4)) / 4.0f;   // round values (ties of nearest_int)
+                    xs[(size_t) j] = a;
+                }
+                std::memset(ref.data(), 0x5a, ref.size());
+                std::memset(got.data(), 0x5a, got.size());
+                kc::native_quant_act(n, xs.data(), ref.data());
+                if (form == 1) q8k_avx2<false>(xs.data(), (block_q8_K*) got.data(), K);
+                else q8k_avx2<true>(xs.data(), (block_q8_K*) got.data(), K);
+                same = std::memcmp(ref.data(), got.data(), ref.size()) == 0;
+            }
+            if (same) {
+                std::fprintf(stderr, "ds4: CPU lane Q8_K activations: AVX2%s (DS4_Q8K_FAST)\n", form == 2 ? " (fused)" : "");
+                return form;
+            }
+        }
+        std::fprintf(stderr, "ds4: CPU lane Q8_K activations: ggml's (the AVX2 form differs from its bytes)\n");
+        return 0;
+    }();
+    return mode;
+}
+#endif
+
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86)
+    if (act == GGML_TYPE_Q8_K && k % QK_K == 0) {
+        if (const int m = q8k_fast_on()) {
+            if (m == 1) q8k_avx2<false>(x, (block_q8_K*) dst, k);
+            else q8k_avx2<true>(x, (block_q8_K*) dst, k);
+            return;
+        }
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;

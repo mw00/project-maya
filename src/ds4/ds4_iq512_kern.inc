@@ -62,8 +62,8 @@ IQX_ATTR inline __m512i step_scales(__m256i sc, int base) {
 // rows [r0, r1) (out[t][r - r0]) of NT tokens, TY 17 = IQ2_XS, 18 = IQ3_XXS
 template <int TY, int NT>
 IQX_ATTR void rows(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
-    constexpr size_t BB = TY == 17 ? sizeof(block_iq2_xs) : sizeof(block_iq3_xxs);
-    constexpr float K = TY == 17 ? 0.125f : 0.25f;
+    constexpr size_t BB = TY == 17 ? sizeof(block_iq2_xs) : TY == 16 ? sizeof(block_iq2_xxs) : TY == 22 ? sizeof(block_iq2_s) : sizeof(block_iq3_xxs);
+    constexpr float K = TY == 18 ? 0.25f : 0.125f;
     const __m512i zero = _mm512_setzero_si512();
     const __m256i sh7 = _mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21);
     for (int r = r0; r < r1; ++r) {
@@ -96,6 +96,30 @@ IQX_ATTR void rows(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
                         tab4(iq2xs_grid, v[4] & 511u, v[5] & 511u, v[6] & 511u, v[7] & 511u), 1);
                     sm = sign_bytes_w(_mm_loadu_si128((const __m128i*) q));
                     sc = step_scales<1>(scw, 4 * j);   // (words 4 j .. 4 j + 3)
+                } else if constexpr (TY == 22) {   // IQ2_S: 10-bit grid indices, explicit sign bits, 2 scales a chunk
+                    const uint8_t* qs = blk + 2 + 8 * j;
+                    const uint8_t* qh = blk + 2 + QK_K / 4;
+                    const uint8_t* scl = blk + 2 + QK_K / 4 + QK_K / 32;
+                    const unsigned h0 = qh[2 * j], h1 = qh[2 * j + 1];
+                    g = _mm512_inserti64x4(
+                        _mm512_castsi256_si512(tab4(iq2s_grid, qs[0] | ((h0 << 8) & 0x300u), qs[1] | ((h0 << 6) & 0x300u),
+                                                    qs[2] | ((h0 << 4) & 0x300u), qs[3] | ((h0 << 2) & 0x300u))),
+                        tab4(iq2s_grid, qs[4] | ((h1 << 8) & 0x300u), qs[5] | ((h1 << 6) & 0x300u), qs[6] | ((h1 << 4) & 0x300u),
+                             qs[7] | ((h1 << 2) & 0x300u)), 1);
+                    std::memcpy(&sm, blk + 2 + QK_K / 8 + 8 * j, 8);
+                    const unsigned s0 = scl[2 * j], s1 = scl[2 * j + 1];
+                    sc = scales4(2 * (int) (s0 & 15u) + 1, 2 * (int) (s0 >> 4) + 1, 2 * (int) (s1 & 15u) + 1, 2 * (int) (s1 >> 4) + 1);
+                } else if constexpr (TY == 16) {   // IQ2_XXS: per chunk a word of 4 grid bytes, a word of 4 sign indices + scale
+                    const uint8_t* q = blk + 2 + 16 * j;
+                    const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
+                    g = _mm512_inserti64x4(
+                        _mm512_castsi256_si512(tab4(iq2xxs_grid, a0 & 255u, (a0 >> 8) & 255u, (a0 >> 16) & 255u, a0 >> 24)),
+                        tab4(iq2xxs_grid, b0 & 255u, (b0 >> 8) & 255u, (b0 >> 16) & 255u, b0 >> 24), 1);
+                    const __m256i ac =
+                        _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi32((int) a1)), _mm_set1_epi32((int) b1), 1);
+                    sm = sign_bytes(_mm256_and_si256(_mm256_srlv_epi32(ac, sh7), _mm256_set1_epi32(127)));
+                    const int sa = 2 * (int) (a1 >> 28) + 1, sb = 2 * (int) (b1 >> 28) + 1;
+                    sc = scales4(sa, sa, sb, sb);
                 } else {   // 16 grid indices; the two chunks' words of four 7-bit sign indices and a scale
                     const uint8_t* q = blk + 2 + 16 * j;
                     unsigned i1[8], i2[8];
