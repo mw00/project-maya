@@ -267,6 +267,8 @@ struct args {
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
+    std::vector<int>         gpus;            // --gpus: the GPU backend's devices (empty: every one it sees)
+    double                   reserve_gb = -1.0;  // --reserve-gb: VRAM the GPU backend leaves free a device (< 0: its own)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -358,7 +360,10 @@ const char * const USAGE =
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L                 the GPU backend's devices (0,1,...: as its runtime counts them; default every one):\n"
+    "                           the first holds the model, the others compute the routed experts it has no room for\n"
+    "  --reserve-gb G           VRAM the GPU backend leaves free on each device (default 0.5)\n"
+    "  --layer-split V          accepted, unused (no backend splits layers)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -738,9 +743,18 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (f == "--reserve-gb") {
                 char *       end = nullptr;
                 const double g   = std::strtod(v.c_str(), &end);
-                if (v.empty() || end != v.c_str() + v.size() || !(g >= 0.0)) {
-                    return "--reserve-gb needs a number of GB, 0 or more";
+                if (v.empty() || end != v.c_str() + v.size() || !(g >= 0.0) || g > 1024.0) {
+                    return "--reserve-gb needs a number of GB, 0 to 1024";
                 }
+                a.reserve_gb = g;
+            } else if (f == "--gpus") {
+                // the devices as the backend's runtime counts them (the launcher's 0..N-1 of the cards it shows)
+                a.gpus.clear();
+                std::vector<int32_t> ids;
+                if (!q4::parse_id_text(v, ids).empty() || ids.empty() || ids.size() > 16) {
+                    return "--gpus needs a list of device numbers, 0,1,...";
+                }
+                a.gpus.assign(ids.begin(), ids.end());
             }
             a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
@@ -1143,6 +1157,10 @@ int run(int argc, char ** argv) {
             g.kv_type   = a.kv;  // (the backend refuses a KV type it does not build yet)
             g.mtp        = mtp;
             g.repeatable = a.repeatable;  // the canonical paths only
+            g.devices    = a.gpus;        // (the first holds the model; the others help with its routed experts)
+            if (a.reserve_gb >= 0.0) {
+                g.vram_reserve = (uint64_t) (a.reserve_gb * 1073741824.0);
+            }
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1336,9 +1354,16 @@ int run(int argc, char ** argv) {
     if (!a.gpu_only.empty()) {
         std::string s;
         for (const std::string & g : a.gpu_only) {
-            s += (s.empty() ? "" : ", ") + g;
+            if (a.backend == "cpu" || g.rfind("--layer-split", 0) == 0) {
+                s += (s.empty() ? "" : ", ") + g;
+            }
         }
-        say("maya-qwen4moe: " + s + ": unused, the CPU backend places nothing on a GPU");
+        if (!s.empty()) {
+            say("maya-qwen4moe: " + s + ": unused, " +
+                (a.backend == "cpu" ? std::string("the CPU backend places nothing on a GPU")
+                                    : std::string("the GPU backend splits no layers (a second GPU computes routed "
+                                                  "experts instead)")));
+        }
     }
     if (!a.profile.empty()) {
         say("maya-qwen4moe: --profile " + a.profile + ": the CPU backend keeps no expert profile (the setup names the "
