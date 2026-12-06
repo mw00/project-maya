@@ -1058,9 +1058,10 @@ What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | 
   | `p2p` | 5.97 GB | 47.60 GB | 27.9 | 13 s | 20 s | both | 13 of 15 |
   | `helper` | 5.97 GB | 45.4 GB | 26.5 | 7 s | 22 s | both | 13 of 15 (12 in a first start) |
 
-  Each helper was asked first and took the same 2792 and 3068 experts as before the change (13.98 and 15.67 GiB
-  of the 31.32 GiB its card has). The tier of the three modes is the room a prompt needs when it borrows the pool's
-  tail and for disk reads - about 27 slots a MoE layer, empty after the warm - so 29.7 GB of pinned memory is given
+  Each helper was asked first and took the experts it took before the change - 2792 and 3068, 13.98 and 15.67 GiB
+  of the 31.32 GiB its card has (2796 and 14.00 GiB in `helper`'s second start: four more that fitted). The tier of
+  the three modes is the room a prompt needs when it borrows the pool's tail and for disk reads - about 27 slots a
+  MoE layer, empty after the warm - so 29.7 GB of pinned memory is given
   back. The self-check: every sampled copy sent back over the link (84 and 88 experts) equal to the pack's bytes; the
   sums within 1.18e-4 and 9.56e-5 of the lead's own - the same values in `ram`, where the tier's bytes were compared.
 - A 2K prompt (2037 tokens), the engine's chunk line on each lead - wall, and of it a wait on the disk: `ram` 7.9 s
@@ -1075,7 +1076,8 @@ What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | 
   and 23.5 in another, `ram` 28.0 and 28.5, `ssd` 24.4 and 26.8, `helper` 26.7, 26.5 and 24.1. On a generation whose
   wording the prompt fixes (1500 tokens counted) the four gave 34.7, 34.4, 30.2 and 29.9 tokens/s; over the fifteen
   identical prompts of the known-answer set 23.7, 23.6, 22.6, 25.4. A probe does not separate the modes: thirteen of
-  them run from 23.5 to 34.7 tokens/s, against the 25 to 34 of item 28's runs.
+  them run from 23.5 to 34.7 tokens/s, against 25.3 to 26.5 in the record of the goal before (XS with the helpers)
+  and 30.9 to 34.4 in item 12's, with an MI50 beside each B60.
 - The answers: `ssd` and `p2p` lose none of `ram`'s verdicts and word 12 of its 13 passes the same. `helper`, in
   two starts, lost one and then none - the remainder of 2027 divided by 7 in the first: 4 in the three others, 2
   there; right in the second, worded "2027 / 7 = 289 remainder 4" - and worded 9 and 10 of the 13 passes the same.
@@ -1126,9 +1128,10 @@ What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | 
   token" - so every mode reads a prompt a token at a time, at about the decode's pace: 2038 tokens in 125 to 139 s, 8157 in 505 to 522 s. Decode: the table's one request a mode (a story, the first of its start) gave 17.1, 17.0, 17.2 and
   15.1 tokens/s, and the 15.1 did not repeat - a second start of each mode (`a1/probe-table-maya-m.txt`) decoded a
   counting text at 24.7 to 25.6 tokens/s in the three modes and at 20.0 in `ram`, and a story after it at 17.9 to
-  18.2 against 12.5: `ram` is the mode that reads experts from the disk on this model. Beside item 28's 2.0 to 3.7
-  on the two B60s alone, where 33 to 50 % of the routed experts came from the disk, the helpers hold what the
-  pools lack. In `ram`
+  18.2 against 12.5: `ram` is the mode that reads experts from the disk on this model. Beside the 2.0 to 3.7
+  tokens/s of the two B60s alone (the record of the goal before, `maya-m/server-alone.log`: 400 tokens at 3.2, 43
+  at 2.3, 16 at 3.7 and 16 at 2.0; its expert cache hit 50.0 to 66.5 %, so a third to a half of the routes came
+  from the disk), the helpers hold what the pools lack. In `ram`
   the 8K prompt was not run: at that pace it is eight minutes of reads.
 - The self-check: the decode call within 2.44e-4 and 8.65e-08 of the lead's in `ram`, 3.86e-05 and 8.59e-08 in the
   three others, and every copy sent back over the link (19 + 19 in `ram`, 84 + 88 in the others) equal to the
@@ -1159,8 +1162,11 @@ than this machine's.
   through the experts its
   state pushes out of the pools, which go to the helpers and to the tier - and in `ram` each of those on a helper
   cost its copy in the tier as well. The 30 GB are not 30 GB of context.
-- The helper program's prompt products: which product and which of the pack's types carry XS's 1.55 % was not
-  traced (`src/prefill/`: a family chosen by hardware and type).
+- The helper program's prompt products, now named in the code: its prompt call is the MMQ product
+  (`maya::prefill::mmq`: the activation rows rounded to q8_1, the products on int8 tensor cores -
+  `GlmExpertHelper::pf_type_bits` gives a discrete AMD card that one product), and its decode call is another
+  kernel; XS's 1.55 % is that rounding. A more exact prompt product on that card does not exist in the helper
+  program; not made here.
 - A model whose experts the port's prompt path does not cover (Maya-M) gains no prompt speed - its prompts are
   read token by token in every mode - but the memory, and that nothing is read from the disk: the measured gain
   there is a start that holds the whole model and a decode and prompts that wait for no pack.

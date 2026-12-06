@@ -500,8 +500,8 @@ figures are the engine's own lines; the goal's record has the tables (`facts-tab
 | `p2p` | 5.97 GB | 47.6 GB | 27.9 tok/s | 13 s | 20 s | both | 13 of 15 |
 | `helper` | 5.97 GB | 45.4 GB | 26.5 tok/s | 7 s | 22 s | both | 13 of 15 (12 in a first start) |
 
-Each helper was asked first and took the same experts as before (13.98 and 15.67 GiB of the 31.32 GiB its card
-has), so 29.7 GB of pinned memory is given back. The helper's self-check (`MAYA_GLM_HELPER_CHECK=4`, its limit
+Each helper was asked first and took the experts it took before the change (13.98 and 15.67 GiB of the 31.32 GiB
+its card has; 14.00 in `helper`'s second start), so 29.7 GB of pinned memory is given back. The helper's self-check (`MAYA_GLM_HELPER_CHECK=4`, its limit
 `MAYA_GLM_HELPER_CHECK_TOL=1e-2` for this pair of makers' kernels) had every sampled copy sent back over the link
 equal to the pack's bytes; the sums within 1.2e-4 and 9.6e-5 of the lead's own. On a 2K prompt the narrow lead's
 chunk took 7.9 s in `ram`, 13.0 in `ssd` (10.0 of them waited on the disk), 8.5 in `p2p` and 3.2 in `helper` - there
@@ -657,6 +657,8 @@ refuses them together).
   times in the other modes. The integrated helper's prompt call is the same code.
 - In `ssd`, `p2p` and `helper` a swap at a boundary can leave an expert with no copy anywhere but the pack (19 to
   43 swaps a start on XS); in `ram` every expert had its copy in the tier.
+- `ssd` (`helper_prompt`) reads a helper's experts from the pack while a prompt runs: on XS a 2K prompt takes 27 s
+  against 13 in `ram` and `p2p` (10 s of each lead's time waited on the disk), an 8K prompt 29 s against 20.
 - Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
   tensor-core paths other than the prompt's attention (`sycl/README.md`, "Ported so far").
 
