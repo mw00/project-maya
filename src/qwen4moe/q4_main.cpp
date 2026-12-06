@@ -267,9 +267,12 @@ struct args {
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
-    std::vector<int>         gpus_wanted;  // --gpus' ids: the cards this start was given. The GPU backend of this
-                                           // build places everything on one device - the first of them (q4_main's
-                                           // make_backend) - and says so; the layer split over cards is not built yet
+    std::vector<int>         gpus_wanted;  // --gpus' ids: the cards this start was given. Without --layer-split the
+                                           // GPU backend places everything on the first of them and says so; with it
+                                           // stage i runs on the i-th card of the list
+    std::vector<int>         layer_split;  // --layer-split K1,K2,...: the absolute first-layer indices of the later
+                                           // stages (stage 0 starts at 0, the last ends at n_layer with the head)
+    bool                     layer_split_auto = false;  // --layer-split auto: split across --gpus by free VRAM
     double                   vram_gb = 0.0;  // --reserve-gb: VRAM left free on the card, GiB (0: the backend's own)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
@@ -362,7 +365,9 @@ const char * const USAGE =
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend); --layer-split\n"
+    "                           auto|K1,K2,... runs stage i on the i-th card of --gpus over the layers\n"
+    "                           [K(i-1), K(i)), the last stage ending at n_layer with the output head\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -773,6 +778,45 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
                 a.gpus_wanted = ids;
             }
+            if (f == "--layer-split") {
+                // "auto" splits across the opened GPUs by free VRAM; otherwise the absolute first-layer indices of
+                // the later stages ("13,26,39"): stage 0 is [0, K1), stage 1 [K1, K2), the last ends at n_layer and
+                // hosts the head. Ascending, each at least 2 (layer 1 is the PLE layer); the number above n_layer is
+                // checked once the model is known.
+                a.layer_split.clear();
+                a.layer_split_auto = false;
+                if (v == "auto") {
+                    a.layer_split_auto = true;
+                } else {
+                    std::vector<int> ks;
+                    size_t           at = 0;
+                    while (at <= v.size()) {
+                        const size_t      comma = v.find(',', at);
+                        const std::string one =
+                            v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                        if (one.empty() || one.size() > 5 ||
+                            one.find_first_not_of("0123456789") != std::string::npos) {
+                            return "--layer-split needs auto or the layers, like 13,26,39";
+                        }
+                        const int k = std::atoi(one.c_str());
+                        if (k < 2) {
+                            return "--layer-split: a split point must be at least 2 (layer 1 is the PLE layer)";
+                        }
+                        if (!ks.empty() && k <= ks.back()) {
+                            return "--layer-split: the split points must ascend";
+                        }
+                        ks.push_back(k);
+                        if (comma == std::string::npos) {
+                            break;
+                        }
+                        at = comma + 1;
+                    }
+                    if (ks.empty()) {
+                        return "--layer-split needs auto or the layers, like 13,26,39";
+                    }
+                    a.layer_split = ks;
+                }
+            }
             a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
                    f == "--kv-resident" || f == "--dflash") {
@@ -1173,6 +1217,19 @@ int run(int argc, char ** argv) {
     const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL)
         if (a.backend == gpu_name) {
+            if (!a.layer_split.empty()) {
+                for (int k : a.layer_split) {
+                    if (k >= (int) mm.hp().n_layer) {
+                        throw q4::error("--layer-split: split point " + std::to_string(k) +
+                                        " is not below the model's " + std::to_string(mm.hp().n_layer) +
+                                        " trunk layers");
+                    }
+                }
+                if (!a.gpus_wanted.empty() && a.layer_split.size() + 1 > a.gpus_wanted.size()) {
+                    throw q4::error("--layer-split names " + std::to_string(a.layer_split.size() + 1) +
+                                    " stages, --gpus gives " + std::to_string(a.gpus_wanted.size()) + " card(s)");
+                }
+            }
             q4::gpu_backend_options g;
             g.n_ctx         = n_ctx;
             if (a.prefill_chunk_given && a.prefill_chunk > 0) {
@@ -1186,9 +1243,13 @@ int run(int argc, char ** argv) {
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
-            // the card this start computes on: the first id of --gpus (the whole device); the rest of the ids are
-            // not opened at all - nothing is placed on them, and the start's line says so (#1559)
-            if (!a.gpus_wanted.empty()) {
+            if (!a.layer_split.empty() || a.layer_split_auto) {  // one stage a card, in --gpus' order
+                g.devices          = a.gpus_wanted;  // empty: every device of the build, stage i on device i
+                g.layer_split      = a.layer_split;
+                g.layer_split_auto = a.layer_split_auto;
+            } else if (!a.gpus_wanted.empty()) {
+                // the card this start computes on: the first id of --gpus (the whole device); the rest of the ids
+                // are not opened at all - nothing is placed on them, and the start's line says so (#1559)
                 g.devices.assign(1, a.gpus_wanted.front());
             }
             return q4::make_gpu_backend(mm, g);
@@ -1445,10 +1506,24 @@ int run(int argc, char ** argv) {
         if (bi.name == "cpu") {
             say("maya-qwen4moe: " + gave + (a.backend == "cpu" ? ": unused, --backend cpu places nothing on a GPU" :
                                                                ": unused, this build has no GPU backend"));
+        } else if (!a.layer_split.empty()) {
+            std::string ranges;
+            int         lo = 0;
+            for (int k : a.layer_split) {
+                ranges += (ranges.empty() ? "" : " | ") + std::to_string(lo) + "-" + std::to_string(k - 1);
+                lo = k;
+            }
+            ranges += (ranges.empty() ? "" : " | ") + std::to_string(lo) + "-" +
+                      std::to_string((int) hp.n_layer - 1) + " (head)";
+            say(strf("maya-qwen4moe: %s: %zu stages on %zu card(s): layers %s", gave.c_str(),
+                     a.layer_split.size() + 1, a.gpus_wanted.empty() ? a.layer_split.size() + 1 : a.gpus_wanted.size(),
+                     ranges.c_str()));
+        } else if (a.layer_split_auto) {
+            say("maya-qwen4moe: " + gave + ": automatic layer split across the opened GPU(s)");
         } else if (a.gpus_wanted.size() > 1) {
             const std::string card = bi.description.substr(0, bi.description.find(", "));   // (its name and arch)
             say(strf("maya-qwen4moe: %s: the GPU backend of this build places everything on one device, card %d "
-                     "(%s); the other %zu card(s) are not opened - the layer split over cards is not built yet",
+                     "(%s); the other %zu card(s) are not opened - give --layer-split to run stages on them",
                      gave.c_str(), a.gpus_wanted.front(), card.c_str(), a.gpus_wanted.size() - 1));
         } else {
             say("maya-qwen4moe: " + gave + ": the GPU backend places the model on this card (one device)");

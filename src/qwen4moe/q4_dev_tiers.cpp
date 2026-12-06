@@ -308,8 +308,8 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, int dev) :
+    ops_(ops), plan_(plan), dev_(dev), pin_cap_(pin_cap) {
     try {
         build(T_cap, hot, n_threads);
     } catch (...) {
@@ -486,8 +486,14 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         ram_bytes_ += c.second;
     }
     run_copies(jobs, threads_);
-    for (size_t x = 0; x < n_all; ++x) {
-        ++n_[(int) tier_[x]];
+    for (uint32_t il = 0; il < n_planned_; ++il) {  // (a stage's plan holds only its layers)
+        const q4w_layer & L = plan.host.layers[il];
+        if (L.expert_tier.size() != (size_t) n_expert_) {
+            continue;
+        }
+        for (size_t e = 0; e < n_expert_; ++e) {
+            ++n_[(int) tier_[il * n_expert_ + e]];
+        }
     }
     // the plan says what the tiers hold now
     for (uint32_t il = 0; il < n_planned_; ++il) {
@@ -500,7 +506,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             }
         }
     }
-    const q4_launch l{0, q4_queue_compute};
+    const q4_launch l{dev_, q4_queue_compute};
     for (table & tb : tabs_) {
         write_table(l, tb);
     }
@@ -520,7 +526,7 @@ q4_expert_tiers::~q4_expert_tiers() {
 void q4_expert_tiers::release_all() noexcept {
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
-            ops_.release(0, it->first, q4_mem::host_mapped);
+            ops_.release(dev_, it->first, q4_mem::host_mapped);
         } catch (...) {
         }
     }
@@ -533,7 +539,7 @@ void * q4_expert_tiers::pin(uint64_t bytes) {
     if (pin_cap_ != UINT64_MAX && pinned_ + n > pin_cap_) {
         throw error("q4_expert_tiers: " + mib(n) + " more would pass the pin cap of " + mib(pin_cap_));
     }
-    void * p = ops_.alloc(0, (size_t) n, q4_mem::host_mapped);
+    void * p = ops_.alloc(dev_, (size_t) n, q4_mem::host_mapped);
     mapped_.emplace_back(p, n);
     pinned_ += n;
     return p;
@@ -544,7 +550,7 @@ void q4_expert_tiers::unpin(void * p) {
         if (it->first == p) {
             pinned_ -= it->second;
             mapped_.erase(it);
-            ops_.release(0, p, q4_mem::host_mapped);
+            ops_.release(dev_, p, q4_mem::host_mapped);
             return;
         }
     }

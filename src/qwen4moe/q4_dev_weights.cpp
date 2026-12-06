@@ -178,6 +178,17 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     p.m       = &m;
     p.n_dev   = opt.budget.empty() ? 1 : (int) opt.budget.size();
     p.n_layer = hp.n_layer;
+    const int lo = opt.layer_lo;
+    const int hi = opt.layer_hi < 0 ? (int) hp.n_layer : opt.layer_hi;
+    if (lo < 0 || hi < lo || hi > (int) hp.n_layer) {
+        throw error("q4w_make_plan: the layer range [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                    ") is not in the trunk (n_layer " + std::to_string(hp.n_layer) + ")");
+    }
+    p.layer_lo = lo;
+    p.layer_hi = hi;
+    p.first    = opt.first;
+    p.last     = opt.last;
+    p.dev_base = opt.dev_base;
     if (!opt.split.empty() && (int) opt.split.size() != p.n_dev) {
         throw error("q4w_make_plan: " + std::to_string(opt.split.size()) + " split proportions for " +
                     std::to_string(p.n_dev) + " devices");
@@ -193,9 +204,14 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
     builder b{m, p, {}};
 
-    // ---- the layers (q4_ref.cpp, the layer loop of ref_engine::impl's constructor)
+    // ---- the layers (q4_ref.cpp, the layer loop of ref_engine::impl's constructor). A stage plans only its trunk
+    // range (and the MTP block, which only the last stage plans); the views stay global-sized, so the step schedule
+    // indexes V.layers[il] with the global il.
     p.host.layers.resize(p.n_planned);
     for (uint32_t il = 0; il < p.n_planned; ++il) {
+        if (il < hp.n_layer && ((int) il < lo || (int) il >= hi)) {
+            continue;
+        }
         const q4::layer_tensors & t = w.layers[il];
         q4w_layer &               L = p.host.layers[il];
         const int                 l = (int) il;
@@ -289,16 +305,22 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
-    // ---- the globals (q4_ref.cpp:454-463)
-    p.host.tok_embd  = b.mat(w.tok_embd, -1);
-    p.host.output    = b.mat(w.output, -1);
-    p.host.head_norm = b.vec(w.hc_head_norm, -1);
-    p.host.head_down = b.mat(w.hc_head_down, -1);
-    p.host.head_up   = b.mat(w.hc_head_up, -1);
-    if (hp.has_ple()) {
-        p.ple_tab       = b.host_mat(w.ple_tok_embd);
-        p.has_ple_scale = w.ple_tok_embd_scale != nullptr;
-        p.ple_scale     = w.ple_scale;
+    // ---- the globals (q4_ref.cpp:454-463): the token embedding and the PLE table's host view only on the first
+    // stage (the embedding rows come from the host: q4_dev_backend asks for them in the step record); the output
+    // head (and the MTP block, planned above) only on the last
+    if (opt.first) {
+        p.host.tok_embd = b.mat(w.tok_embd, -1);
+        if (hp.has_ple()) {
+            p.ple_tab       = b.host_mat(w.ple_tok_embd);
+            p.has_ple_scale = w.ple_tok_embd_scale != nullptr;
+            p.ple_scale     = w.ple_scale;
+        }
+    }
+    if (opt.last) {
+        p.host.output    = b.mat(w.output, -1);
+        p.host.head_norm = b.vec(w.hc_head_norm, -1);
+        p.host.head_down = b.mat(w.hc_head_down, -1);
+        p.host.head_up   = b.mat(w.hc_head_up, -1);
     }
 
     // ---- the types the device decoders read
@@ -316,6 +338,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     const int n_dev = p.n_dev;
     p.head_dev      = n_dev - 1;
     p.layer_dev.assign(p.n_planned, 0);
+    for (uint32_t il = 0; il < p.n_layer; ++il) {
+        if ((int) il < lo || (int) il >= hi) {
+            p.layer_dev[il] = -1;  // not this stage's: no tensor of it is in the plan
+        }
+    }
     // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; one expert's
     // bytes exactly and as device slots (each expert tensor's slot rounded up to the allocation alignment)
     std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0), eb_exact(p.n_planned, 0),
@@ -382,7 +409,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 ++d;
                 end += total * share[(size_t) d] / total_share;
             }
-            p.layer_dev[il] = d;
+            if (p.layer_dev[il] >= 0) {  // (a stage's plan: its layers only)
+                p.layer_dev[il] = d;
+            }
             cum += (double) (fixed[il] + routed[il]);
         }
     }
@@ -397,9 +426,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     std::vector<uint64_t> need((size_t) n_dev, 0), room((size_t) n_dev, UINT64_MAX);
     need[(size_t) p.head_dev] += head_bytes;
     for (uint32_t il = 0; il < p.n_planned; ++il) {
-        need[(size_t) p.layer_dev[il]] += fixed[il];
+        if (p.layer_dev[il] >= 0) {
+            need[(size_t) p.layer_dev[il]] += fixed[il];
+        }
     }
-    if (w.output_tied && embd != nullptr) {
+    if (w.output_tied && embd != nullptr && opt.last) {
         need[(size_t) p.head_dev] += alloc_bytes(*embd);  // one tensor: the head's matrix and the embedding
     }
     for (int d = 0; d < n_dev; ++d) {
@@ -418,7 +449,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // asked), else on the host (3.3); tied to the output it is the head's matrix
     if (embd != nullptr) {
         if (w.output_tied) {
-            p.embd_dev = p.head_dev;
+            p.embd_dev = opt.last ? p.head_dev : -1;  // (a first stage that is not the last keeps it on the host)
         } else {
             uint64_t routed0 = 0;
             for (uint32_t il = 0; il < p.n_planned; ++il) {
@@ -522,7 +553,10 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             e.bytes = resident * e.expert_bytes;
             e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
             if (e.slots) {
-                // per-expert slots and a table of their pointers
+                // per-expert slots and a table of their pointers. The resident experts share one block when it fits
+                // the device's largest allocation: a device rounds every allocation up (2 MiB on a CUDA card), so a
+                // block, whose bytes are what the plan counted, is what keeps the placement inside its budget.
+                e.block = resident * round_up(e.expert_bytes, k_align) <= max_alloc;
                 p.dev_bytes[(size_t) e.dev] += resident * round_up(e.expert_bytes, k_align) +
                                                round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
                 continue;
@@ -663,18 +697,18 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     if (chunk_bytes == 0) {
         throw error("q4w_upload: the staging chunk must be above zero bytes");
     }
-    if (ops.n_devices() < p.n_dev) {
-        throw error("q4w_upload: the plan has " + std::to_string(p.n_dev) + " devices, the backend " +
-                    std::to_string(ops.n_devices()));
+    if (ops.n_devices() < p.n_dev + p.dev_base) {
+        throw error("q4w_upload: the plan has " + std::to_string(p.n_dev) + " devices from " +
+                    std::to_string(p.dev_base) + ", the backend " + std::to_string(ops.n_devices()));
     }
     auto take = [&](int dev, uint64_t n) {
-        void * ptr = ops.alloc(dev, (size_t) (n == 0 ? 1 : n), q4_mem::device);
-        p.allocs.emplace_back(dev, ptr);
+        void * ptr = ops.alloc(dev + p.dev_base, (size_t) (n == 0 ? 1 : n), q4_mem::device);
+        p.allocs.emplace_back(dev + p.dev_base, ptr);
         return static_cast<uint8_t *>(ptr);
     };
     std::unordered_map<const float *, const float *> vec_dev;
     for (int d = 0; d < p.n_dev; ++d) {
-        stager st(ops, d, chunk_bytes);
+        stager st(ops, d + p.dev_base, chunk_bytes);
         // the vectors: one pool per device
         uint64_t pool = 0;
         for (const q4w_tensor & e : p.tensors) {
@@ -714,10 +748,31 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 continue;
             }
             e.expert_ptrs.assign(n_expert, nullptr);
-            for (size_t x = 0; x < n_expert; ++x) {
-                if (L.expert_tier[x] == q4w_tier::vram) {
-                    e.expert_ptrs[x] = take(d, e.expert_bytes);
-                    st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+            if (e.block) {
+                // the resident experts in one block: the bytes are the plan's, so a driver allocation granule
+                // cannot push the placement past its budget (q4w_make_plan sets block only when it fits max_alloc)
+                size_t resident = 0;
+                for (size_t x = 0; x < n_expert; ++x) {
+                    resident += L.expert_tier[x] == q4w_tier::vram ? 1 : 0;
+                }
+                if (resident > 0) {
+                    const uint64_t slot = round_up(e.expert_bytes, k_align);
+                    uint8_t *      base = take(d, slot * resident);
+                    uint64_t       k    = 0;
+                    for (size_t x = 0; x < n_expert; ++x) {
+                        if (L.expert_tier[x] == q4w_tier::vram) {
+                            e.expert_ptrs[x] = base + k * slot;
+                            st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+                            ++k;
+                        }
+                    }
+                }
+            } else {
+                for (size_t x = 0; x < n_expert; ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram) {
+                        e.expert_ptrs[x] = take(d, e.expert_bytes);
+                        st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+                    }
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);

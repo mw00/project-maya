@@ -287,6 +287,11 @@ namespace q4 {
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
+    // Per-stage layer split: the absolute first-layer indices of the later stages, ascending; stage 0 holds [0, K0),
+    // stage i [K(i-1), K(i)), the last stage [K(N-2), n_layer) and the output head (and the MTP block when mtp).
+    // Empty (and !layer_split_auto): one stage on devices[0], as before. Stage i runs on devices[i].
+    std::vector<int> layer_split;
+    bool             layer_split_auto = false;  // when layer_split is empty, split across all opened devices by VRAM
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;
     uint32_t           n_ubatch     = 512;            // inputs per step at most

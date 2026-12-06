@@ -89,9 +89,10 @@ class q4_expert_tiers {
     // a ring of max(1, min(experts of a layer on the drive, T_cap * k)) slots (when the ring cannot be pinned, the
     // RAM tier's coldest chunks are given back to the drive tier until it can), and the device tables are written.
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
-    // past it fails as a refused pin does; tests).
+    // past it fails as a refused pin does; tests). dev: the device the plan is uploaded on (the plan's own device 0;
+    // a stage of the layer split passes its absolute device).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, int dev = 0);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -138,6 +139,7 @@ class q4_expert_tiers {
 
     q4_dev_ops &                          ops_;
     q4w_plan &                            plan_;
+    int                                   dev_ = 0;  // the device the plan lives on
     uint32_t                              n_expert_ = 0, n_planned_ = 0;
     std::vector<table>                    tabs_;
     std::unordered_map<const void *, size_t> by_table_;

@@ -96,7 +96,8 @@ constexpr uint32_t q4_fast_default = q4fast_head | q4fast_shexp | q4fast_attn | 
 // int8 code and the per-class A/B of MAYA_Q4_GPU_FASTP2=<mask>.
 constexpr uint32_t q4_fast_prec2_default = q4_fast_default;
 
-// What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
+// What one step runs on: the views, layouts and device buffers of this stage's device (one device in step 1; a
+// stage of the layer split runs the trunk layers [il0, il1) of its device, and only its first stage embeds).
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -107,6 +108,11 @@ struct q4_fwd {
     const q4_kv_layout *    kl  = nullptr;
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
+    // the stage: the trunk layers [il0, il1) this device runs (il1 <= 0: every layer); res_in: the residual [T][D]
+    // of the step's inputs is already in the B_RES buffer (a later stage of the layer split), so the step does not
+    // embed them from the record's token rows
+    int32_t                 il0 = 0, il1 = 0;
+    bool                    res_in = false;
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced

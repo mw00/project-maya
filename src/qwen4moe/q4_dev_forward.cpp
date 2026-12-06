@@ -95,6 +95,7 @@ struct runner {
     const q4::hparams & hp;
     dims                d;
     int64_t             T;
+    int32_t             cur_il = -1;  // the layer being run (a missing weight's message)
 
     float * B(int i) const { return f.buf[(size_t) i]; }
 
@@ -104,7 +105,8 @@ struct runner {
         f.fb->set_fast_class(cls);
         f.fb->set_fast((f.fast & cls) != 0);
         if (w.data == nullptr) {
-            throw error("GPU backend: a weight the step needs is not on the device");
+            throw error("GPU backend: a weight the step needs is not on the device" +
+                        (cur_il >= 0 ? " (layer " + std::to_string(cur_il) + ")" : std::string()));
         }
         q4a_mm a{};
         a.w     = w;
@@ -711,18 +713,23 @@ struct runner {
         if (st.flags & q4_step_embd) {
             throw error("GPU backend: embedding rows are not built yet");
         }
-        if (!(st.flags & q4_step_tok_rows)) {
-            throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+        if (!f.res_in) {
+            if (!(st.flags & q4_step_tok_rows)) {
+                throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+            }
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
         }
-        q4a_fb e = fb0(q4fb_embed);
-        e.n      = (int32_t) d.E;
-        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
-        e.y      = B(B_RES);
-        f.fb->fb(f.L, e);
         cell_pos();
+        const int32_t il0 = f.il0;
+        const int32_t il1 = f.il1 > 0 ? f.il1 : (int32_t) hp.n_layer;
         bool pre_normed = false;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        for (int32_t il = il0; il < il1; ++il) {
             const q4w_layer & L = V.layers[il];
+            cur_il = il;
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
                     q4a_fb tp = fb0(q4fb_tap);
@@ -748,7 +755,7 @@ struct runner {
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true);
             moe((int) il, L);
-            bool fuse_next = (il + 1 < hp.n_layer) && !V.layers[il + 1].ple;
+            bool fuse_next = (il + 1 < il1) && !V.layers[(size_t) (il + 1)].ple;
             if (fuse_next) {
                 for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                     if (f.tap_layers[k] == (int32_t) (il + 1)) {
@@ -757,7 +764,7 @@ struct runner {
                 }
             }
             if (fuse_next) {
-                hc_combine_norm(V.layers[il + 1].hc_attn_norm);
+                hc_combine_norm(V.layers[(size_t) (il + 1)].hc_attn_norm);
                 pre_normed = true;
             } else {
                 hc_combine();
@@ -787,6 +794,7 @@ struct runner {
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
             const int64_t r0 = T - st.n_out;
+            cur_il           = (int32_t) hp.n_layer;  // (a missing head weight says so)
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    B(B_CUR), nullptr);
             mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);

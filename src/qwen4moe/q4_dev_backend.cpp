@@ -151,11 +151,31 @@ uint64_t fast_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
 
 class dev_backend final : public q4::backend {
   public:
-    dev_backend(const q4::model & m, const q4::gpu_backend_options & opt, std::unique_ptr<q4_dev_ops> ops) :
-        m_(m), opt_(opt), ops_(std::move(ops)) {
+    // One stage of the layer split: device dev runs the trunk layers [il0, il1), first embeds the step's token rows,
+    // last holds the output head (and the MTP block). A start without a split is one stage over every layer.
+    struct stage_spec {
+        int  dev   = 0;
+        int  il0   = 0;
+        int  il1   = 0;  // 0: n_layer
+        bool first = true;
+        bool last  = true;
+    };
+
+    dev_backend(const q4::model & m, const q4::gpu_backend_options & opt, std::shared_ptr<q4_dev_ops> ops,
+                const stage_spec & sp) :
+        m_(m), opt_(opt), ops_(std::move(ops)), dev_(sp.dev), il0_(sp.il0), il1_(sp.il1), first_(sp.first),
+        last_(sp.last) {
         const q4::hparams & hp = m.hp();
-        if (!ops_ || ops_->n_devices() < 1) {
+        if (!ops_ || ops_->n_devices() <= dev_ || dev_ < 0) {
             throw error("GPU backend: no device");
+        }
+        if (il1_ <= 0) {
+            il1_ = (int) hp.n_layer;
+        }
+        if (il0_ < 0 || il1_ < il0_ || (uint32_t) il1_ > hp.n_layer || (first_ && il0_ != 0) ||
+            (!first_ && il0_ == 0) || (last_ && il1_ != (int) hp.n_layer) || (!last_ && il1_ == (int) hp.n_layer)) {
+            throw error("GPU backend: the stage's layer range [" + std::to_string(il0_) + ", " + std::to_string(il1_) +
+                        ") is not a part of the trunk");
         }
         fb_ = dynamic_cast<q4_dev_fb *>(ops_.get());
         if (fb_ == nullptr) {
@@ -176,7 +196,7 @@ class dev_backend final : public q4::backend {
         if (hp.n_expert == 0) {
             throw error("GPU backend: a model without routed experts is not supported");
         }
-        const q4_dev_info di = ops_->info(0);
+        const q4_dev_info di = ops_->info(dev_);
         // the fast GEMV per weight class (q4fast_*, q4_dev_forward.h): the default set is the classes that pass the
         // end-to-end check against the CPU reference; MAYA_Q4_GPU_FAST=<mask> picks another set (0: none);
         // --repeatable: none
@@ -198,7 +218,7 @@ class dev_backend final : public q4::backend {
             graphs_ = di.graphs && std::atoi(e) != 0;
         }
         fb_->set_fast(false);
-        L_   = q4_launch{0, q4_queue_compute};
+        L_   = q4_launch{dev_, q4_queue_compute};
         Tc_  = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
         if ((di.backend == "cuda" || di.backend == "hip") && opt.n_ubatch == 512) {
             const uint64_t avail = di.mem_free > opt.vram_reserve ? di.mem_free - opt.vram_reserve : 0;
@@ -227,9 +247,9 @@ class dev_backend final : public q4::backend {
             win_cap_ = 0;
         }
 
-        // the MTP block (6.4): the block of the model file only (a separate MTP file drafts with its own embedding
-        // and output, which the plan does not hold yet)
-        mtp_ = opt.mtp;
+        // the MTP block (6.4): hosted on the last stage only, and from the model file only (a separate MTP file
+        // drafts with its own embedding and output, which the plan does not hold yet)
+        mtp_ = opt.mtp && last_;
         if (mtp_ && !m.has_mtp()) {
             throw error("GPU backend: MTP was requested, but " + m.mtp_note());
         }
@@ -237,18 +257,18 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
-        // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave
-        sl_       = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
-        kl_       = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave. A
+        // stage plans the state its own layers hold; its last stage also the last hidden state (and the MTP block).
+        sl_       = q4_plan_state(hp, il0_, il1_, last_, mtp_, kv_type_);
+        kl_       = q4_plan_kv(hp, il0_, il1_, mtp_, kv_type_);
 
         // the layers of a state record (docs/qwen4moe/STATE.md section 2): the trunk's attention layers and its
-        // linear layers in layer order, and the MTP block's one layer. A record is one device's whole state, so the
-        // layers must all be here.
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
-            if (hp.is_recr[il]) {
-                gdn_layers_.push_back((int32_t) il);
+        // linear layers in layer order, and the MTP block's one layer. A record is one stage's part of the state.
+        for (int32_t il = il0_; il < il1_; ++il) {
+            if (hp.is_recr[(size_t) il]) {
+                gdn_layers_.push_back(il);
             } else {
-                attn_layers_.push_back((int32_t) il);
+                attn_layers_.push_back(il);
             }
         }
         if (mtp_) {
@@ -257,13 +277,13 @@ class dev_backend final : public q4::backend {
         for (int32_t il : attn_layers_) {
             if (kl_.k_off[(size_t) il] == q4_none || kl_.v_off[(size_t) il] == q4_none) {
                 throw error("GPU backend: layer " + std::to_string(il) + " is not on this device; a state record "
-                            "holds every layer of the model");
+                            "holds it on the stage that runs it");
             }
         }
         for (int32_t il : gdn_layers_) {
             if (sl_.conv[(size_t) il] == q4_none || sl_.ssm[(size_t) il] == q4_none) {
                 throw error("GPU backend: layer " + std::to_string(il) + " is not on this device; a state record "
-                            "holds every layer of the model");
+                            "holds it on the stage that runs it");
             }
         }
         for (int32_t il : mtp_layers_) {
@@ -272,7 +292,7 @@ class dev_backend final : public q4::backend {
                             " is not an attention layer on this device; a state record cannot hold it");
             }
         }
-        if (sl_.last_h == q4_none) {
+        if (last_ && sl_.last_h == q4_none) {
             throw error("GPU backend: the device does not hold the model's end, so its state cannot be written");
         }
 
@@ -285,8 +305,9 @@ class dev_backend final : public q4::backend {
         const auto align = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
         {
             uint64_t most = 0;
-            for (uint32_t il = 0; il < hp.n_layer_all && il < hp.is_recr.size(); ++il) {
-                if (!hp.is_recr[il] && hp.is_qsa(il)) {
+            const int32_t il_end = mtp_ ? (int32_t) hp.n_layer + 1 : il1_;
+            for (int32_t il = il0_; il < il_end && il < (int32_t) hp.n_layer_all && il < (int32_t) hp.is_recr.size(); ++il) {
+                if (!hp.is_recr[(size_t) il] && hp.is_qsa((uint32_t) il)) {
                     most = align(most + (uint64_t) opt.n_ctx * kraw_row_bytes(), 256);
                 }
             }
@@ -305,7 +326,7 @@ class dev_backend final : public q4::backend {
         const uint64_t kv_bytes = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
         if (di.backend != "emu") {
             try {
-                rec_pin_ = static_cast<uint8_t *>(ops_->alloc(0, (size_t) lay.bytes + 16, q4_mem::host_pinned));
+                rec_pin_ = static_cast<uint8_t *>(ops_->alloc(dev_, (size_t) lay.bytes + 16, q4_mem::host_pinned));
                 std::memset(rec_pin_, 0, (size_t) lay.bytes + 16);
             } catch (...) {
                 rec_pin_ = nullptr;
@@ -353,11 +374,15 @@ class dev_backend final : public q4::backend {
 
         seqs_.resize((size_t) n_s_);
         info_.name          = di.backend;
-        info_.description   = di.name + " (" + di.arch + "), " + opt.kv_type + " KV, weights " +
+        std::string devtxt  = di.name + " (" + di.arch + ")";
+        if (il0_ != 0 || il1_ != (int) hp.n_layer) {
+            devtxt += ", stage layers " + std::to_string(il0_) + "-" + std::to_string(il1_ - 1);
+        }
+        info_.description   = devtxt + ", " + opt.kv_type + " KV, weights " +
                             fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
-        uint64_t n_tier[3] = {0, 0, 0};  // trunk experts per tier
-        for (uint32_t il = 0; il < hp.n_layer && il < plan_.host.layers.size(); ++il) {
-            for (q4w_tier t : plan_.host.layers[il].expert_tier) {
+        uint64_t n_tier[3] = {0, 0, 0};  // trunk experts per tier, of this stage's layers
+        for (int32_t il = il0_; il < il1_ && il < (int32_t) plan_.host.layers.size(); ++il) {
+            for (q4w_tier t : plan_.host.layers[(size_t) il].expert_tier) {
                 ++n_tier[(int) t];
             }
         }
@@ -376,7 +401,7 @@ class dev_backend final : public q4::backend {
         info_.n_seq_max     = n_s_;
         info_.n_threads     = 1;
         info_.kv_type       = opt.kv_type;
-        info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
+        info_.experts_total = (uint64_t) (il1_ - il0_) * hp.n_expert;
         info_.experts_vram  = n_tier[0];
         info_.experts_ram   = n_tier[1];
         info_.embd_input    = false;
@@ -401,21 +426,21 @@ class dev_backend final : public q4::backend {
         drop_graphs();
         if (rec_pin_ != nullptr) {
             try {
-                ops_->release(0, rec_pin_, q4_mem::host_pinned);
+                ops_->release(dev_, rec_pin_, q4_mem::host_pinned);
             } catch (...) {
             }
             rec_pin_ = nullptr;
         }
         for (void * p : allocs_) {
             try {
-                ops_->release(0, p, q4_mem::device);
+                ops_->release(dev_, p, q4_mem::device);
             } catch (...) {
             }
         }
         allocs_.clear();
         for (void * p : taps_dev_) {
             try {
-                ops_->release(0, p, q4_mem::device);
+                ops_->release(dev_, p, q4_mem::device);
             } catch (...) {
             }
         }
@@ -460,6 +485,18 @@ class dev_backend final : public q4::backend {
         c.expert_lookups       = tiers_->lookups();
         return c;
     }
+
+    // --- the layer split's seams (q4_dev_backend.cpp's stage_chain) -----------------------------------------------
+    int device() const { return dev_; }
+    uint64_t weights_vram() const {  // the plan's weight bytes on this stage's device
+        uint64_t n = 0;
+        for (uint64_t x : plan_.dev_bytes) {
+            n += x;
+        }
+        return n;
+    }
+    // the B_RES scratch of the last step: [T][hc_dim] floats, the residual the next stage reads (q4_dev_forward.cpp)
+    float * residual_rows() const { return f_.buf.empty() ? nullptr : f_.buf[0]; }
 
     int32_t seq_new() override {
         for (int32_t s = 0; s < n_s_; ++s) {
@@ -563,6 +600,13 @@ class dev_backend final : public q4::backend {
     }
 
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        return append_stage(seq, in, opt, false);
+    }
+
+    // One stage's append of the layer split (the chain calls it): res_in: the step's residual [T][D] of the inputs
+    // is already in this stage's B_RES buffer (copied from the stage before); false: it embeds the record's rows.
+    q4::append_result append_stage(int32_t seq, const q4::seq_input & in, const q4::append_options & opt,
+                                   bool res_in) {
         check_seq(seq);
         q4::append_result res;
         seq_t &           S    = seqs_[(size_t) seq];
@@ -631,6 +675,7 @@ class dev_backend final : public q4::backend {
         size_t snap_i = 0;
         try {
             int64_t done = 0;
+            f_.res_in    = res_in;
             while (done < in.n) {
                 int64_t T = std::min<int64_t>(cap, in.n - done);
                 if (snap_i < opt.snap_at.size()) {
@@ -652,7 +697,17 @@ class dev_backend final : public q4::backend {
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_step_record(st, rec);
-                run_step(st);
+                try {
+                    run_step(st);
+                } catch (const std::exception & e) {
+                    // a stage of the layer split says which layers it was running (the weights' names are not in
+                    // the step), a single stage keeps the message as it was
+                    if (il0_ != 0 || il1_ != (int) m_.hp().n_layer) {
+                        throw error("GPU backend: stage on device " + std::to_string(dev_) + ", layers [" +
+                                    std::to_string(il0_) + ", " + std::to_string(il1_) + "): " + e.what());
+                    }
+                    throw;
+                }
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     ops_->copy(L_, dst, f_.logits, (size_t) (n_out * V) * sizeof(float));
@@ -887,13 +942,13 @@ class dev_backend final : public q4::backend {
         ops_->sync(L_);
         drop_graphs();  // they write the old tap rows
         for (void * p : taps_dev_) {
-            ops_->release(0, p, q4_mem::device);
+            ops_->release(dev_, p, q4_mem::device);
         }
         taps_dev_.clear();
         f_.tap_rows.clear();
         tap_ids_ = layers;
         for (size_t k = 0; k < layers.size(); ++k) {
-            void * p = ops_->alloc(0, sizeof(float) * (size_t) Tc_ * info_.n_embd, q4_mem::device);
+            void * p = ops_->alloc(dev_, sizeof(float) * (size_t) Tc_ * info_.n_embd, q4_mem::device);
             taps_dev_.push_back(p);
             f_.tap_rows.push_back(static_cast<float *>(p));
         }
@@ -1520,9 +1575,14 @@ class dev_backend final : public q4::backend {
         const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, mtp_);
 
         q4w_options wo;
-        wo.mtp     = mtp_;
-        wo.embd    = 0;
-        wo.backend = di.backend;
+        wo.mtp      = mtp_;
+        wo.embd     = 0;
+        wo.backend  = di.backend;
+        wo.layer_lo = il0_;
+        wo.layer_hi = il1_;
+        wo.first    = first_;
+        wo.last     = last_;
+        wo.dev_base = dev_;
         const q4_mem_knobs knobs = q4_mem_knobs_env();
         const q4_mem_split ms    = q4_mem_plan(m_, wo, di, opt_.vram_reserve + extra, opt_.ram_experts,
                                                dev_need(m_, lay.bytes, kv_bytes), knobs, plan_);
@@ -1531,7 +1591,7 @@ class dev_backend final : public q4::backend {
         } catch (const std::exception & e) {
             throw error(std::string("GPU backend: while placing the weights: ") + e.what());
         }
-        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt_.lane_threads));
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt_.lane_threads, UINT64_MAX, dev_));
         tiers_->profile_out = knobs.profile_out;
         // a step that reads its selection back to the host (the routing profile, the experts on the drive)
         f_.host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
@@ -1569,6 +1629,8 @@ class dev_backend final : public q4::backend {
         f_.n_ctx     = (int32_t) opt_.n_ctx;
         f_.max_pages = max_pg_;
         f_.n_slots   = n_s_;
+        f_.il0       = il0_;
+        f_.il1       = il1_;
         f_.mtp       = mtp_;
         f_.tiers     = tiers_.get();
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes, "the step record"));
@@ -1602,7 +1664,7 @@ class dev_backend final : public q4::backend {
             }
         }
         if (f_.fast != 0) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
-            fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
+            fb_->reserve_fast(dev_, fast_scratch_floats(hp, Tc_, k0));
         }
         ops_->sync(L_);
         return ms;
@@ -1614,7 +1676,7 @@ class dev_backend final : public q4::backend {
     void unplace() {
         for (void * p : allocs_) {
             try {
-                ops_->release(0, p, q4_mem::device);
+                ops_->release(dev_, p, q4_mem::device);
             } catch (...) {
             }
         }
@@ -1643,7 +1705,7 @@ class dev_backend final : public q4::backend {
     void * take(uint64_t bytes, const char * what) {
         void * p = nullptr;
         try {
-            p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+            p = ops_->alloc(dev_, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         } catch (const std::exception & e) {
             // what the start was doing and what changes the number: the message a user can act on
             throw error(std::string("GPU backend: while placing ") + what + " (" + fmt_mib(bytes) + "): " + e.what() +
@@ -1826,9 +1888,12 @@ class dev_backend final : public q4::backend {
 
     const q4::model &                m_;
     q4::gpu_backend_options          opt_;
-    std::unique_ptr<q4_dev_ops>      ops_;
+    std::shared_ptr<q4_dev_ops>      ops_;
     q4_dev_fb *                      fb_ = nullptr;
     q4_launch                        L_;
+    int                              dev_ = 0;            // the absolute device this stage runs on
+    int                              il0_ = 0, il1_ = 0;  // its trunk layers
+    bool                             first_ = true, last_ = true;
     int32_t                          Tc_ = 1, n_s_ = 1, max_pg_ = 1, out_cap_ = 1, win_cap_ = 0;
     int32_t                          win_seq_  = -1;
     int64_t                          win_len0_ = 0, win_len1_ = 0;
@@ -1871,13 +1936,586 @@ class dev_backend final : public q4::backend {
     q4::backend_counters             counters_;
 };
 
+// ---------------------------------------------------------------------------------------------------------------
+// The layer split: the per-stage backends above as one backend (the maintainer's per-stage sessions). Stage i runs
+// its trunk layers on its own device; the stage's B_RES buffer holds the step's residual, which the next stage reads
+// through a device-to-device copy between the stages' steps. Logits (and the MTP block, drafts) only from the last.
+
+namespace {
+
+void chain_put_u64(std::vector<uint8_t> & out, uint64_t v) {
+    uint8_t b[8];
+    std::memcpy(b, &v, 8);
+    out.insert(out.end(), b, b + 8);
+}
+
+bool chain_take_u64(const uint8_t *& p, size_t & left, uint64_t & v) {
+    if (left < 8) {
+        return false;
+    }
+    std::memcpy(&v, p, 8);
+    p += 8;
+    left -= 8;
+    return true;
+}
+
+}  // namespace
+
+class stage_chain final : public q4::backend {
+  public:
+    struct chain_rp {
+        int64_t                        pos   = 0;
+        uint64_t                       bytes = 0;
+        std::vector<q4::restore_point> parts;
+    };
+
+    stage_chain(const q4::model & m, const q4::gpu_backend_options & opt, std::shared_ptr<q4_dev_ops> ops,
+                std::vector<std::unique_ptr<dev_backend>> stages, std::vector<std::pair<int, int>> bounds) :
+        m_(m), opt_(opt), ops_(std::move(ops)), stages_(std::move(stages)), bounds_(std::move(bounds)) {
+        const q4::backend_info & i0 = stages_[0]->info();
+        info_.name       = i0.name;
+        info_.n_vocab    = i0.n_vocab;
+        info_.n_embd     = i0.n_embd;
+        info_.n_ctx      = i0.n_ctx;
+        info_.n_seq_max  = i0.n_seq_max;
+        info_.n_threads  = i0.n_threads;
+        info_.kv_type    = i0.kv_type;
+        info_.embd_input    = false;
+        info_.mtp           = stages_.back()->info().mtp;
+        info_.verify_window = i0.verify_window;
+        uint64_t wv = 0;
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            info_.verify_window = std::min(info_.verify_window, s->info().verify_window);
+            info_.experts_total += s->info().experts_total;
+            info_.experts_vram += s->info().experts_vram;
+            info_.experts_ram += s->info().experts_ram;
+            wv += s->weights_vram();
+        }
+        std::string d = "layer split over " + std::to_string(stages_.size()) + " devices";
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            const q4_dev_info di = ops_->info(stages_[i]->device());
+            d += "; " + di.name + " (" + di.arch + ") layers " + std::to_string(bounds_[i].first) + "-" +
+                 std::to_string(bounds_[i].second - 1);
+            if (i + 1 == stages_.size()) {
+                d += " + head";
+            }
+        }
+        d += ", " + info_.kv_type + " KV, weights " + fmt_mib(wv) + " in VRAM, step 1 kernels";
+        if (info_.mtp) {
+            d += ", MTP block";
+        }
+        info_.description = d;
+    }
+
+    const q4::backend_info & info() const override { return info_; }
+
+    q4::backend_memory memory() const override {
+        q4::backend_memory b;
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            const q4::backend_memory x = s->memory();
+            b.weights += x.weights;
+            b.state_per_seq += x.state_per_seq;
+            b.kv_per_input += x.kv_per_input;
+            b.sequences += x.sequences;
+            b.restore_points += x.restore_points;
+            b.vram_used += x.vram_used;
+            b.ram_used += x.ram_used;
+        }
+        return b;
+    }
+
+    q4::backend_counters counters() const override {
+        q4::backend_counters c = stages_[0]->counters();  // the logical inputs (each stage runs the same ones)
+        c.expert_hits          = 0;
+        c.expert_lookups       = 0;
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            const q4::backend_counters x = s->counters();
+            c.expert_hits += x.expert_hits;
+            c.expert_lookups += x.expert_lookups;
+        }
+        return c;
+    }
+
+    int32_t seq_new() override {
+        std::vector<int32_t> got;
+        try {
+            for (const std::unique_ptr<dev_backend> & s : stages_) {
+                got.push_back(s->seq_new());
+            }
+        } catch (...) {
+            for (size_t i = 0; i < got.size(); ++i) {
+                try {
+                    stages_[i]->seq_free(got[i]);
+                } catch (...) {
+                }
+            }
+            throw;
+        }
+        for (size_t i = 1; i < got.size(); ++i) {
+            if (got[i] != got[0]) {
+                for (size_t k = 0; k < got.size(); ++k) {
+                    try {
+                        stages_[k]->seq_free(got[k]);
+                    } catch (...) {
+                    }
+                }
+                throw error("layer split: the stages handed out different sequence ids");
+            }
+        }
+        return got[0];
+    }
+
+    void seq_free(int32_t seq) override {
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            s->seq_free(seq);
+        }
+    }
+    void seq_clear(int32_t seq) override {
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            s->seq_clear(seq);
+        }
+    }
+    void seq_copy(int32_t src, int32_t dst) override {
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            s->seq_copy(src, dst);
+        }
+    }
+    int64_t seq_len(int32_t seq) const override { return stages_[0]->seq_len(seq); }
+
+    q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        const int64_t len0 = stages_[0]->seq_len(seq);
+        if (in.n < 0 || (in.n > 0 && in.tokens == nullptr && in.embd == nullptr)) {
+            throw error("append: malformed input");
+        }
+        if (in.embd != nullptr) {
+            throw error("append: this backend does not take embedding rows yet");
+        }
+        if (in.pos != nullptr) {
+            throw error("append: token inputs take no positions");
+        }
+        if (len0 + in.n > info_.n_ctx) {
+            throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
+                        std::to_string(info_.n_ctx));
+        }
+        for (int64_t i = 0; i < in.n; ++i) {
+            if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
+            }
+        }
+        int64_t prev = len0;
+        for (int64_t s : opt.snap_at) {
+            if (s <= prev || s > len0 + in.n) {
+                throw error("append: snap_at must ascend inside the call's inputs");
+            }
+            prev = s;
+        }
+        q4::append_result res;
+        if (in.n == 0) {
+            if (opt.logits_out) {
+                opt.logits_out->clear();
+            }
+            return res;
+        }
+        int64_t cap = std::min<int64_t>(std::min<uint32_t>(opt_.n_ubatch, 4096), INT64_MAX);
+        if (opt.chunk > 0) {
+            cap = std::min<int64_t>(cap, opt.chunk);
+        }
+        cap = std::max<int64_t>(cap, 1);
+        const int64_t D = m_.hp().hc_dim();
+        std::vector<float> rows, lastrow;
+        size_t             snap_i = 0;
+        int64_t            done   = 0;
+        try {
+            while (done < in.n) {
+                int64_t T = std::min<int64_t>(cap, in.n - done);
+                bool    snap_here = false;
+                if (snap_i < opt.snap_at.size()) {
+                    const int64_t s = opt.snap_at[snap_i];
+                    if (s < len0 + done + T) {
+                        T = s - (len0 + done);  // end this chunk at the point
+                    }
+                    snap_here = s == len0 + done + T;
+                }
+                const bool final_chunk = done + T == in.n;
+                q4::seq_input one;
+                one.n      = T;
+                one.tokens = in.tokens + done;
+                std::vector<q4::append_result> rs(stages_.size());
+                for (size_t i = 0; i < stages_.size(); ++i) {
+                    q4::append_options ao;
+                    ao.chunk         = T;
+                    ao.logits        = q4::logits_mode::none;  // only the last stage computes logits (its head)
+                    ao.verify_window = opt.verify_window;
+                    if (snap_here) {
+                        ao.snap_at.push_back(len0 + done + T);
+                    }
+                    std::vector<float> tmp;
+                    const bool         is_last = i + 1 == stages_.size();
+                    if (is_last && opt.logits != q4::logits_mode::none &&
+                        (final_chunk || opt.logits == q4::logits_mode::all)) {
+                        ao.logits     = opt.logits;
+                        ao.logits_out = &tmp;
+                    }
+                    rs[i] = stages_[i]->append_stage(seq, one, ao, i > 0);
+                    if (rs[i].n_done != T) {
+                        throw error("layer split: stage " + std::to_string(i) + " appended " +
+                                    std::to_string(rs[i].n_done) + " of " + std::to_string(T) + " inputs");
+                    }
+                    if (is_last && !tmp.empty()) {
+                        if (opt.logits == q4::logits_mode::all) {
+                            rows.insert(rows.end(), tmp.begin(), tmp.end());
+                        } else {
+                            lastrow = std::move(tmp);
+                        }
+                    }
+                    if (!is_last) {  // the residual this stage produced is the next stage's input
+                        float * src = stages_[i]->residual_rows();
+                        float * dst = stages_[i + 1]->residual_rows();
+                        if (src == nullptr || dst == nullptr) {
+                            throw error("layer split: a stage has no residual buffer");
+                        }
+                        ops_->copy_peer(stages_[i + 1]->device(), dst, stages_[i]->device(), src,
+                                        (size_t) (T * D) * sizeof(float));
+                    }
+                }
+                if (snap_here) {
+                    chain_rp e;
+                    e.pos = len0 + done + T;
+                    for (size_t i = 0; i < stages_.size(); ++i) {
+                        if (rs[i].snaps.size() != 1) {
+                            throw error("layer split: stage " + std::to_string(i) + " took no restore point at " +
+                                        std::to_string(e.pos));
+                        }
+                        e.bytes += rs[i].snaps[0].bytes;
+                        e.parts.push_back(rs[i].snaps[0]);
+                    }
+                    const int32_t id = next_rp_++;
+                    rps_.emplace(id, std::move(e));
+                    res.snaps.push_back({id, len0 + done + T, rps_[id].bytes});
+                    ++snap_i;
+                }
+                done += T;
+                res.n_done = done;
+                if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                    break;
+                }
+            }
+        } catch (...) {
+            for (const q4::restore_point & r : res.snaps) {
+                rp_free(r.id);
+            }
+            throw;
+        }
+        if (res.n_done == in.n && opt.logits_out != nullptr) {
+            if (opt.logits == q4::logits_mode::none) {
+                opt.logits_out->clear();
+            } else if (opt.logits == q4::logits_mode::all) {
+                *opt.logits_out = std::move(rows);
+            } else {
+                *opt.logits_out = std::move(lastrow);
+            }
+        }
+        return res;
+    }
+
+    q4::restore_point rp_take(int32_t seq) override {
+        chain_rp e;
+        try {
+            for (const std::unique_ptr<dev_backend> & s : stages_) {
+                const q4::restore_point p = s->rp_take(seq);
+                e.pos                     = p.pos;
+                e.bytes += p.bytes;
+                e.parts.push_back(p);
+            }
+        } catch (...) {
+            for (size_t i = 0; i < e.parts.size(); ++i) {
+                try {
+                    stages_[i]->rp_free(e.parts[i].id);
+                } catch (...) {
+                }
+            }
+            throw;
+        }
+        const int32_t id = next_rp_++;
+        rps_.emplace(id, std::move(e));
+        return q4::restore_point{id, rps_[id].pos, rps_[id].bytes};
+    }
+
+    void rp_free(int32_t rp) override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            return;
+        }
+        for (size_t i = 0; i < it->second.parts.size(); ++i) {
+            stages_[i]->rp_free(it->second.parts[i].id);
+        }
+        rps_.erase(it);
+    }
+
+    void seq_restore(int32_t seq, int32_t rp) override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error("seq_restore: unknown restore point " + std::to_string(rp));
+        }
+        if (it->second.parts.size() != stages_.size()) {
+            throw error("seq_restore: the restore point has " + std::to_string(it->second.parts.size()) +
+                        " parts, the backend " + std::to_string(stages_.size()) + " stages");
+        }
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            stages_[i]->seq_restore(seq, it->second.parts[i].id);
+        }
+    }
+
+    void window_keep(int32_t seq, int64_t len) override {
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            s->window_keep(seq, len);
+        }
+    }
+
+    uint64_t rp_bytes_at(int64_t pos) const override {
+        uint64_t n = 0;
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            n += s->rp_bytes_at(pos);
+        }
+        return n;
+    }
+
+    bool state_io() const override { return true; }
+
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            std::vector<uint8_t> tmp;
+            s->seq_write(seq, tmp);
+            chain_put_u64(out, (uint64_t) tmp.size());
+            out.insert(out.end(), tmp.begin(), tmp.end());
+        }
+    }
+
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        const auto frames = split_frames(data, n, "sequence state");
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            stages_[i]->seq_read(seq, frames[i].first, frames[i].second);
+        }
+    }
+
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error("no restore point " + std::to_string(rp));
+        }
+        if (it->second.parts.size() != stages_.size()) {
+            throw error("rp_write: the restore point has " + std::to_string(it->second.parts.size()) +
+                        " parts, the backend " + std::to_string(stages_.size()) + " stages");
+        }
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            std::vector<uint8_t> tmp;
+            stages_[i]->rp_write(it->second.parts[i].id, tmp);
+            chain_put_u64(out, (uint64_t) tmp.size());
+            out.insert(out.end(), tmp.begin(), tmp.end());
+        }
+    }
+
+    q4::restore_point rp_read(const uint8_t * data, size_t n) override {
+        const auto frames = split_frames(data, n, "restore point");
+        chain_rp   e;
+        try {
+            for (size_t i = 0; i < stages_.size(); ++i) {
+                const q4::restore_point p = stages_[i]->rp_read(frames[i].first, frames[i].second);
+                e.pos                     = p.pos;
+                e.bytes += p.bytes;
+                e.parts.push_back(p);
+            }
+        } catch (...) {
+            for (size_t i = 0; i < e.parts.size(); ++i) {
+                try {
+                    stages_[i]->rp_free(e.parts[i].id);
+                } catch (...) {
+                }
+            }
+            throw;
+        }
+        const int32_t id = next_rp_++;
+        rps_.emplace(id, std::move(e));
+        return q4::restore_point{id, rps_[id].pos, rps_[id].bytes};
+    }
+
+    int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
+        std::vector<float> p;
+        return stages_.back()->draft_p(seq, last, n_max, p_min, out, p);
+    }
+
+    int32_t draft_p(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out,
+                    std::vector<float> & p_out) override {
+        return stages_.back()->draft_p(seq, last, n_max, p_min, out, p_out);
+    }
+
+    bool tap_layers(const std::vector<int32_t> & layers) override {
+        for (int32_t il : layers) {
+            if (il < 0 || (uint32_t) il >= (uint32_t) m_.hp().n_layer) {
+                throw error("tap_layers: layer " + std::to_string(il) + " is not a trunk layer");
+            }
+        }
+        tap_layers_ = layers;
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            std::vector<int32_t> sub;
+            for (int32_t il : layers) {
+                if (il >= bounds_[i].first && il < bounds_[i].second) {
+                    sub.push_back(il);
+                }
+            }
+            stages_[i]->tap_layers(sub);
+        }
+        return true;
+    }
+
+    bool tap_read(int32_t seq, std::vector<float> & out) override {
+        out.clear();
+        if (tap_layers_.empty()) {
+            return false;
+        }
+        for (const std::unique_ptr<dev_backend> & s : stages_) {
+            std::vector<float> tmp;
+            s->tap_read(seq, tmp);
+            out.insert(out.end(), tmp.begin(), tmp.end());
+        }
+        return true;
+    }
+
+  private:
+    // [u64 length][bytes] per stage
+    std::vector<std::pair<const uint8_t *, size_t>> split_frames(const uint8_t * data, size_t n,
+                                                                const char * what) const {
+        if (data == nullptr && n > 0) {
+            throw error(std::string(what) + ": no data");
+        }
+        std::vector<std::pair<const uint8_t *, size_t>> frames;
+        const uint8_t *                                 p    = data;
+        size_t                                          left = n;
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            uint64_t len = 0;
+            if (!chain_take_u64(p, left, len) || len > left) {
+                throw error(std::string(what) + ": stage " + std::to_string(i) + "'s part is truncated");
+            }
+            frames.emplace_back(p, (size_t) len);
+            p += len;
+            left -= (size_t) len;
+        }
+        if (left != 0) {
+            throw error(std::string(what) + ": trailing bytes");
+        }
+        return frames;
+    }
+
+    const q4::model &                            m_;
+    q4::gpu_backend_options                      opt_;
+    std::shared_ptr<q4_dev_ops>                  ops_;
+    std::vector<std::unique_ptr<dev_backend>>    stages_;
+    std::vector<std::pair<int, int>>             bounds_;
+    std::map<int32_t, chain_rp>                  rps_;
+    int32_t                                      next_rp_ = 0;
+    std::vector<int32_t>                         tap_layers_;
+    q4::backend_info                             info_;
+};
+
 }  // namespace
 
 namespace q4 {
 
 std::unique_ptr<backend> make_dev_backend(const model & m, const gpu_backend_options & opt,
                                           std::unique_ptr<q4_dev_ops> ops) {
-    return std::unique_ptr<backend>(new dev_backend(m, opt, std::move(ops)));
+    std::shared_ptr<q4_dev_ops> shared(std::move(ops));
+    const int                   n_layer = (int) m.hp().n_layer;
+    std::vector<int>            split   = opt.layer_split;
+    if (split.empty() && opt.layer_split_auto && shared != nullptr && shared->n_devices() > 1) {
+        const int n_dev = shared->n_devices();
+        if (n_layer >= 2 + (n_dev - 1)) {
+            std::vector<double> w((size_t) n_dev, 1.0);
+            double              wsum = 0.0;
+            for (int d = 0; d < n_dev; ++d) {
+                const q4_dev_info di     = shared->info(d);
+                const uint64_t    avail  = di.mem_free > 0 ? di.mem_free : di.mem_total;
+                const uint64_t    usable = avail > opt.vram_reserve ? avail - opt.vram_reserve : avail;
+                w[(size_t) d]            = usable > 0 ? (double) usable : 1.0;
+                wsum += w[(size_t) d];
+            }
+            // Stage 0 needs at least 2 layers (layer 1 is PLE); every later stage needs at least 1.
+            std::vector<int> counts((size_t) n_dev, 1);
+            counts[0] = 2;
+            int rem   = n_layer - (2 + (n_dev - 1));
+            std::vector<double> frac((size_t) n_dev, 0.0);
+            int                 given = 0;
+            for (int d = 0; d < n_dev; ++d) {
+                const double ideal = wsum > 0.0 ? (double) rem * (w[(size_t) d] / wsum) : (double) rem / (double) n_dev;
+                const int    add   = (int) std::floor(ideal);
+                counts[(size_t) d] += add;
+                frac[(size_t) d] = ideal - (double) add;
+                given += add;
+            }
+            while (given < rem) {
+                int best = 0;
+                for (int d = 1; d < n_dev; ++d) {
+                    if (frac[(size_t) d] > frac[(size_t) best]) {
+                        best = d;
+                    }
+                }
+                counts[(size_t) best] += 1;
+                frac[(size_t) best] = -1.0;
+                ++given;
+            }
+            int acc = 0;
+            for (int d = 0; d + 1 < n_dev; ++d) {
+                acc += counts[(size_t) d];
+                split.push_back(acc);
+            }
+        }
+    }
+    if (split.empty()) {
+        dev_backend::stage_spec sp;
+        sp.dev   = 0;
+        sp.il0   = 0;
+        sp.il1   = n_layer;
+        sp.first = true;
+        sp.last  = true;
+        return std::unique_ptr<backend>(new dev_backend(m, opt, shared, sp));
+    }
+    int prev = 0;
+    for (size_t i = 0; i < split.size(); ++i) {
+        const int k = split[i];
+        if (k < 2) {
+            throw error("layer split: split point " + std::to_string(k) +
+                        " is not at least 2 (layer 1 is the PLE layer)");
+        }
+        if (k <= prev) {
+            throw error("layer split: the split points must ascend (point " + std::to_string(i + 1) + " is " +
+                        std::to_string(k) + ", the one before " + std::to_string(prev) + ")");
+        }
+        if (k >= n_layer) {
+            throw error("layer split: split point " + std::to_string(k) + " is not below the model's " +
+                        std::to_string(n_layer) + " trunk layers");
+        }
+        prev = k;
+    }
+    const int n_stage = (int) split.size() + 1;
+    if (shared == nullptr || shared->n_devices() < n_stage) {
+        throw error("layer split: " + std::to_string(n_stage) + " stages, but the GPU backend opened " +
+                    std::to_string(shared == nullptr ? 0 : shared->n_devices()) + " device(s) (--gpus)");
+    }
+    std::vector<std::unique_ptr<dev_backend>> stages;
+    std::vector<std::pair<int, int>>          bounds;
+    int                                       lo = 0;
+    for (int i = 0; i < n_stage; ++i) {
+        const int hi = i < (int) split.size() ? split[(size_t) i] : n_layer;
+        dev_backend::stage_spec sp;
+        sp.dev   = i;
+        sp.il0   = lo;
+        sp.il1   = hi;
+        sp.first = i == 0;
+        sp.last  = i == n_stage - 1;
+        bounds.emplace_back(lo, hi);
+        stages.emplace_back(new dev_backend(m, opt, shared, sp));
+        lo = hi;
+    }
+    return std::unique_ptr<backend>(new stage_chain(m, opt, shared, std::move(stages), std::move(bounds)));
 }
 
 }  // namespace q4
