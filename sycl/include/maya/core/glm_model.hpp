@@ -639,6 +639,9 @@ public:
     void pen_free();
     std::map<std::string, const uint16_t*> w16_;           // the pack's big BF16 rows, kept BF16 (fast mode)
     bool fast_setup(std::string& err);
+    bool fast_helper_plan(std::string& err);              // MAYA_GLM_HELPER_PROMPT: a discrete linked helper, before the tier is sized
+    bool fast_helper_rules(int device, std::string& err) const;   // what an expert helper needs of this part
+    bool fast_helper_setup_tiered(int& resident, std::string& err);   // its first flow: the link over the pinned tier
     bool fast_setup_finish(std::string& err);
     bool dual_prefill_ready();   // MAYA_GLM_DUAL_PREFILL (glm_prefill.cu)
     int dual_pf_state_ = 0;      // 0 not tried, 1 on, -1 off
@@ -732,6 +735,7 @@ public:
     std::string pack_dir_;
     std::string profile_path_;                             // --expert-profile (empty: the pack's own files)
     std::vector<std::pair<int32_t, int32_t>> profile_;     // its ranked (layer, expert) pairs, read by fast_setup
+    const std::vector<std::vector<int>>& fast_warm_order();   // each layer's experts, the most wanted first (built at each ask)
     bool fast_warm(std::string& err);                      // load-time: stream every expert into the tiers
     bool fast_cpu_lane_setup(std::string& err);            // MAYA_GLM_CPU_LANE: the pool, its calibration, the split
     bool fast_helper_setup(std::string& err);              // MAYA_GLM_EXPERT_HELPER: complementary GPU cache

@@ -2651,6 +2651,25 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     std::atomic<int> rnext{0};
     std::mutex land_mu;
     std::vector<int> land_seq((size_t) std::max(1, KL), -1);
+    // MAYA_GLM_HELPER_PROMPT=p2p: an expert the helper owns and no tier slot holds comes out of its VRAM (the link's
+    // stage: glm_helper_link.hpp kFetch) - true when it did; the pack's bytes otherwise (a fetch that failed too: an
+    // expert the helper gave up meanwhile, a link another call holds)
+    const bool helper_fetch = F->helper_planned && F->helper_prompt == maya::core::hlink::Prompt::P2p;
+    std::atomic<bool> fetch_said{false};   // (the first of a chunk says it)
+    std::mutex fetch_mx;   // (the link's stage is one: the reader threads of MAYA_GLM_DISK_READERS take turns at it)
+    const auto fetch_expert = [&](int il, int e, uint8_t* land) {
+        const int key = il * g.n_expert + e;
+        if (!helper_fetch || !F->helper.owns(key)) return false;
+        uint8_t* dst = land;
+        std::string why;
+        std::lock_guard<std::mutex> turn(fetch_mx);
+        if (F->helper.fetch(&key, 1, &dst, why)) return true;
+        if (!fetch_said.exchange(true))
+            std::fprintf(stderr, "glm prefill: the helper's expert %d of layer %d did not come over the link (%s): such an "
+                                 "expert's bytes are read from the pack\n",
+                         e, il, why.c_str());
+        return false;
+    };
     const auto reader_one = [&] {
         cudaSetDevice(dev_);
         for (;;) {
@@ -2669,7 +2688,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 it = dq.q[(size_t) k];
             }
             uint8_t* land = S->gpin + (size_t) (k % KL) * S->gstride;
-            for (int part = 0; part < 3; ++part) fast_read_part(it.first, it.second, part, land, 0, 1);
+            if (!fetch_expert(it.first, it.second, land))
+                for (int part = 0; part < 3; ++part) fast_read_part(it.first, it.second, part, land, 0, 1);
             std::lock_guard<std::mutex> lk(land_mu);
             land_seq[(size_t) (k % KL)] = k;
             int l = dq.landed.load(std::memory_order_relaxed);
@@ -2710,9 +2730,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 it[b] = dq.q[(size_t) (k + b)];
                 land[b] = S->gpin + (size_t) ((k + b) % KL) * S->gstride;
             }
+            bool over_link[kMaxDiskQd] = {};
+            for (int b = 0; b < nb; ++b) over_link[b] = fetch_expert(it[b].first, it[b].second, land[b]);
             F->workers->run(nb * 3 * kChunks, [&](int job) {
                 const int b = job / (3 * kChunks), part = job % (3 * kChunks);
-                fast_read_part(it[b].first, it[b].second, part / kChunks, land[b], part % kChunks, kChunks);
+                if (!over_link[b])
+                    fast_read_part(it[b].first, it[b].second, part / kChunks, land[b], part % kChunks, kChunks);
             });
             k += nb;
             dq.landed.store(k, std::memory_order_release);
@@ -2735,26 +2758,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     }();
     int pred_layer = -1, pred0 = 0;   // the predicted segment: its layer, first index and experts (ascending)
     std::vector<int> pred_e;
-    // the experts of layer il that are neither resident in its main slots nor held by the RAM tier (ascending)
-    const auto disk_only = [&](int il) {
-        std::vector<int> v;
-        const auto& P = F->lp[(size_t) il];
-        const auto& RC = F->rc[(size_t) F->layer_rc[(size_t) il]];
-        std::vector<char> res((size_t) g.n_expert, 0);
-        std::lock_guard<std::mutex> lk(F->mu);
-        for (int sl = 0; sl < P.n_main; ++sl)
-            if (P.st[(size_t) sl] == FastState::kResident && P.key[(size_t) sl] >= 0) res[(size_t) P.key[(size_t) sl]] = 1;
-        for (int e = 0; e < g.n_expert; ++e) {
-            if (res[(size_t) e]) continue;
-            const int rs = F->ram_of[(size_t) il * g.n_expert + e];
-            if (rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold || RC.st[(size_t) rs] == FastState::kRHelper)) continue;
-            const int vs = F->slot_of[(size_t) il * g.n_expert + e];   // a tail slot this prompt did not borrow
-            if (vs >= 0 && P.st[(size_t) vs] == FastState::kResident) continue;
-            v.push_back(e);
-        }
-        return v;
-    };
-
     // ---- PRESTAGING: layer il's predicted experts -> pbuf on the copy stream, behind what it carries (the layer
     //      before's staged groups) and once the layer before has read pbuf (ev_pfree)
     const auto next_moe = [&](int il) {
@@ -2808,6 +2811,29 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                    F->helper.pf_x3_ok();
         return Ly.moe && !Ly.exl3 && F->helper.pf_pair_ok(Ly.gu_type, Ly.d_type);
     };
+
+    // the experts of layer il that are neither resident in its main slots nor held by the RAM tier (ascending) - nor
+    // computed on a discrete helper for this prompt (link_pf_for): nothing of theirs is read
+    const auto disk_only = [&](int il) {
+        std::vector<int> v;
+        const auto& P = F->lp[(size_t) il];
+        const auto& RC = F->rc[(size_t) F->layer_rc[(size_t) il]];
+        std::vector<char> res((size_t) g.n_expert, 0);
+        std::lock_guard<std::mutex> lk(F->mu);
+        for (int sl = 0; sl < P.n_main; ++sl)
+            if (P.st[(size_t) sl] == FastState::kResident && P.key[(size_t) sl] >= 0) res[(size_t) P.key[(size_t) sl]] = 1;
+        for (int e = 0; e < g.n_expert; ++e) {
+            if (res[(size_t) e]) continue;
+            const int rs = F->ram_of[(size_t) il * g.n_expert + e];
+            if (rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold || RC.st[(size_t) rs] == FastState::kRHelper)) continue;
+            const int vs = F->slot_of[(size_t) il * g.n_expert + e];   // a tail slot this prompt did not borrow
+            if (vs >= 0 && P.st[(size_t) vs] == FastState::kResident) continue;
+            if (!F->helper.integrated() && link_pf_for(il) && F->helper.owns(il * g.n_expert + e)) continue;
+            v.push_back(e);
+        }
+        return v;
+    };
+
     // whether layer il's plan may give experts to the CPU (MAYA_GLM_PREFILL_CPU=0: never)
     static const bool pf_cpu = [] {
         const char* v = getenv("MAYA_GLM_PREFILL_CPU");
@@ -2825,10 +2851,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         return pf_cpu && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
                (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
     };
+    // (an integrated helper computes every expert the tier holds, in place: a read-ahead has nothing to stage.  A
+    // discrete one in "helper" leaves the tier's experts to this GPU, and they keep theirs)
     const auto prestage = [&](int il) {
         S->pre_layer = -1;
         S->pre_e.clear();
-        if (link_pf_for(il)) return;
+        if (link_pf_for(il) && F->helper.integrated()) return;
         if (S->pbuf == nullptr || T < kPreMinT || il >= l1_ || !F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0 ||
             (tail_skip && il == g.n_layers - 1))   // the skipped terminal FFN reads no experts
             return;
@@ -3114,8 +3142,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             err = H.err.empty() ? "glm prefill: the linked helper's prompt experts failed" : H.err;
             return false;
         }
-        add_f32_kernel<<<(unsigned) std::min<int64_t>(4096, (H.n + 255) / 256), 256, 0, s>>>(
-            H.ffn, F->helper.pf_out_dev(H.slot), H.n);
+        const float* hlp_out = F->helper.pf_out_rows(H.slot, (size_t) H.n * sizeof(float), s);
+        if (hlp_out == nullptr) {
+            err = "glm prefill: the linked helper's sum did not come over to this GPU";
+            return false;
+        }
+        add_f32_kernel<<<(unsigned) std::min<int64_t>(4096, (H.n + 255) / 256), 256, 0, s>>>(H.ffn, hlp_out, H.n);
         S->cpu_experts += (uint64_t) H.nh;
         S->cpu_rows += (uint64_t) H.nrows;
         S->ms_cpu += H.ms;
@@ -3790,12 +3822,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             for (size_t i = 0; i < staged.size(); ++i) (give[i] ? calc_set : rest).push_back(staged[i]);
             staged.swap(rest);
         }
-        // THE LINKED HELPER'S SHARE (taken out of staged before its groups; rows assigned after the other part's)
+        // THE LINKED HELPER'S SHARE (taken out of staged before its groups; rows assigned after the other part's): an
+        // integrated helper's - every tier expert, which it reads in place; a discrete one's (MAYA_GLM_HELPER_PROMPT=
+        // helper) - the experts it owns that no tier slot holds: the copy in its VRAM, named by key
         std::vector<Staged> hlp_set;
+        const bool hlp_by_key = link_pf && !F->helper.integrated();
         if (link_pf) {
+            const auto helper_takes = [&](const Staged& x) {
+                if (x.dev) return false;
+                return hlp_by_key ? (x.ram == nullptr && F->helper.owns(il * NE + x.e))
+                                  : (x.ram != nullptr && hlink::in_shared(x.ram, Ly.blob));
+            };
             std::vector<Staged> rest;
-            for (const auto& x : staged)
-                (!x.dev && x.ram != nullptr && hlink::in_shared(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
+            for (const auto& x : staged) (helper_takes(x) ? hlp_set : rest).push_back(x);
             staged.swap(rest);
         }
         if (glmfast::dt_on()) {   // the plan: which lane computes which expert
@@ -3900,7 +3939,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             uint64_t* hk = F->helper.pf_ptrs(slot);
             int32_t* hc = F->helper.pf_cnts(slot);
             for (size_t j = 0; j < hlp_set.size(); ++j) {
-                hk[j] = (uint64_t) (uintptr_t) hlp_set[j].ram;
+                hk[j] = hlp_by_key ? (uint64_t) (il * NE + hlp_set[j].e) : (uint64_t) (uintptr_t) hlp_set[j].ram;
                 hc[j] = S->h_counts[hlp_set[j].e];
             }
             const int nh = (int) hlp_set.size(), dev = dev_;
@@ -3919,7 +3958,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     return;
                 }
                 std::lock_guard<std::mutex> lk(*mx);
-                hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp) &&
+                hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp, hlp_by_key) &&
                           F->helper.pf_wait(hpp->err, &hpp->ms);
             });
         }

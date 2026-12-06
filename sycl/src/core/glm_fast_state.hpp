@@ -904,6 +904,14 @@ struct Glm5Model::FastState {
     std::vector<RamClass> rc;
     std::vector<int> layer_rc;   // layer -> RAM class
     std::vector<int> ram_of;     // key -> slot in its class, -1
+    // MAYA_GLM_HELPER_PROMPT (glm_helper_link.hpp): where a prompt takes an expert a DISCRETE linked helper owns when
+    // no tier slot holds it.  ssd / p2p / helper plan the helper before the RAM tier is sized (fast_helper_plan): then
+    // helper_planned, and helper_n_layer the experts it takes of each layer, after the pool's and before the tier's, in
+    // the warm's order (warm_order, fast_warm_order); the tier holds none of them
+    maya::core::hlink::Prompt helper_prompt = maya::core::hlink::Prompt::Ram;
+    bool helper_planned = false;
+    std::vector<int> helper_n_layer;
+    std::vector<std::vector<int>> warm_order;
     // MAYA_GLM_TIER_DIAG=1 (debug): how each expert last left the tiers (0 never held, 1 dropped from VRAM, 2 evicted
     // from RAM, 3 dropped by the prompt path's lending, 4 evicted from RAM by the lending's park), and the disk reads by
     // that cause
