@@ -38,7 +38,8 @@ void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a) {
     {
         const unsigned gx = (unsigned) (a.Hv / 2);
         auto *         k  = &q4k_gdn_out_t1_entry<q4k_gdn_fast_nt>;
-        Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4k_gdn_fast_nt), 16u * sizeof(float), s, a);
+        Q4_LAUNCH(k, dim3(gx, (unsigned) a.seq.T_cap, 1u), dim3((unsigned) q4k_gdn_fast_nt), 16u * sizeof(float), s,
+                  a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
 }
