@@ -67,6 +67,13 @@ struct q4_launch {
     int queue = 0;  // q4_queue_compute or q4_queue_copy
 };
 
+struct q4_fitq_repack_job {
+    void *  payload = nullptr;
+    int32_t N       = 0;
+    int32_t K       = 0;
+    int32_t code    = -1;
+};
+
 // Every operation of a GPU backend. A device error throws q4::error naming the call, the code and (for a kernel
 // family) the family. Copies, fills, kernels, event records and waits are asynchronous and ordered within their queue;
 // the host learns that they are done through an event (event_done, q4_dev_wait). One thread drives an object.
@@ -155,6 +162,17 @@ class q4_dev_ops {
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
+
+    // Optional load-time FITQ payload repack into warp-tile IMMA order (CUDA sm_80+ fast mode; no-op elsewhere).
+    virtual bool fitq_repack_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void fitq_repack_batch(int dev, const q4_fitq_repack_job * jobs, size_t n_jobs) {
+        (void) dev;
+        (void) jobs;
+        (void) n_jobs;
+    }
 };
 
 // The kernel families of q4_dev_ops with their argument structs, for code that must name every one of them (a test

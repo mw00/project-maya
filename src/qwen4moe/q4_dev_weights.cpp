@@ -17,6 +17,7 @@
 #include <cstring>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -1627,6 +1628,134 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     p.dev.head_up   = mat(p.host.head_up);
     p.dev.head_norm = vec(p.host.head_norm);
     p.uploaded      = true;
+}
+
+void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p) {
+    if (!p.uploaded) {
+        return;
+    }
+    auto slice_ok = [](const q4_fitq_slice & sl) -> bool {
+        return sl.N > 0 && (sl.N % 128) == 0 && sl.K > 0 && (sl.K % 64) == 0 && sl.K <= 8192 && sl.rot_out >= 1 &&
+               sl.rot_out <= 128 && (128 % sl.rot_out) == 0;
+    };
+    for (int d = 0; d < p.n_dev; ++d) {
+        if (!ops.fitq_repack_supported(d)) {
+            continue;
+        }
+        std::vector<q4_fitq_repack_job>    jobs;
+        std::vector<const q4_fitq_desc *>  descs;
+        std::unordered_set<const void *>   seen_pay;
+        auto add_job = [&](uint8_t * span, const q4_fitq_slice & sl) {
+            if (span == nullptr || !slice_ok(sl)) {
+                return;
+            }
+            uint8_t * pay = span + sl.off_payload;
+            if (!seen_pay.insert(pay).second) {
+                return;
+            }
+            q4_fitq_repack_job j;
+            j.payload = pay;
+            j.N       = sl.N;
+            j.K       = sl.K;
+            j.code    = sl.code;
+            jobs.push_back(j);
+        };
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || e.fq == nullptr) {
+                continue;
+            }
+            if (!e.tp_parts.empty()) {
+                for (const q4_tp_part & pt : e.tp_parts) {
+                    if (pt.dev != d || pt.w.data == nullptr || pt.w.fq == nullptr || pt.w.fq->repacked ||
+                        pt.w.fq->n_slices != 1) {
+                        continue;
+                    }
+                    const q4_fitq_slice & sl = pt.w.fq->slices[0];
+                    if (slice_ok(sl)) {
+                        add_job(const_cast<uint8_t *>(pt.w.data), sl);
+                        descs.push_back(pt.w.fq);
+                    }
+                }
+                continue;
+            }
+            if (e.head_split) {
+                continue;
+            }
+            if ((size_t) d >= e.fq_dev.size() || e.fq_dev[(size_t) d] == nullptr) {
+                continue;
+            }
+            const q4_fitq_desc * fd = e.fq_dev[(size_t) d];
+            if (fd->repacked || fd->n_slices <= 0) {
+                continue;
+            }
+            if (!e.experts) {
+                if (e.dev == d && e.dptr != nullptr && fd->n_slices == 1 && slice_ok(fd->slices[0])) {
+                    add_job(e.dptr, fd->slices[0]);
+                    descs.push_back(fd);
+                }
+                continue;
+            }
+            if (e.layer < 0 || (size_t) e.layer >= p.host.layers.size()) {
+                continue;
+            }
+            const q4w_layer & L = p.host.layers[(size_t) e.layer];
+            bool all_vram = !L.expert_tier.empty();
+            for (q4w_tier t : L.expert_tier) {
+                if (t != q4w_tier::vram) {
+                    all_vram = false;
+                    break;
+                }
+            }
+            if (!all_vram) {
+                continue;
+            }
+            bool all_ok = true;
+            for (int32_t x = 0; x < fd->n_slices; ++x) {
+                if (!slice_ok(fd->slices[x])) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (!all_ok) {
+                continue;
+            }
+            for (size_t x = 0; x < L.expert_tier.size() && (int32_t) x < fd->n_slices; ++x) {
+                if (L.expert_dev[x] != d) {
+                    continue;
+                }
+                uint8_t * ptr = nullptr;
+                if (d == e.dev) {
+                    ptr = x < e.expert_ptrs.size() ? e.expert_ptrs[x] : nullptr;
+                } else {
+                    ptr = x < e.ep_ptrs.size() ? e.ep_ptrs[x] : nullptr;
+                }
+                if (ptr != nullptr) {
+                    add_job(ptr, fd->slices[x]);
+                }
+            }
+            descs.push_back(fd);
+        }
+        if (d < p.head_tp && (size_t) d < p.heads_dev.size()) {
+            for (q4w_layer & HL : p.heads_dev[(size_t) d]) {
+                for (q4_wdesc * wp : {&HL.wq, &HL.wk, &HL.wv, &HL.qkvz, &HL.qkv, &HL.z, &HL.ba, &HL.beta, &HL.alpha}) {
+                    if (wp->data == nullptr || wp->fq == nullptr || wp->fq->repacked || wp->fq->n_slices != 1) {
+                        continue;
+                    }
+                    const q4_fitq_slice & sl = wp->fq->slices[0];
+                    if (slice_ok(sl)) {
+                        add_job(const_cast<uint8_t *>(wp->data), sl);
+                        descs.push_back(wp->fq);
+                    }
+                }
+            }
+        }
+        if (!jobs.empty()) {
+            ops.fitq_repack_batch(d, jobs.data(), jobs.size());
+            for (const q4_fitq_desc * fd : descs) {
+                const_cast<q4_fitq_desc *>(fd)->repacked = true;
+            }
+        }
+    }
 }
 
 const uint8_t * q4w_tensor::expert_src(size_t x) const {

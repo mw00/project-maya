@@ -43,6 +43,11 @@ void q4g_exl3_check();
 int  q4g_fitq_slices(const q4a_mm & a, int n_cu);
 void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t * part_floats);
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * part);
+void q4g_fitq_repack_inplace(q4g_stream_t s, void * payload, void * tmp, size_t tmp_bytes, int N, int K, int code);
+bool q4g_fitq_can_imma(const q4a_mm & a);
+int  q4g_fitq_imma_slices(const q4a_mm & a, int n_cu);
+void q4g_fitq_imma_scratch(const q4a_mm & a, int ks, uint64_t * x_floats, uint64_t * z_floats);
+void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, float * z_buf);
 void q4g_fitq_check();
 
 // ================================================================================================================
@@ -688,7 +693,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
-        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_, &att_p_, &gdn_wy_}) {
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &fq_z_, &x3_x_, &x3_p_, &att_p_, &gdn_wy_}) {
             for (size_t d = 0; d < v->size(); ++d) {
                 try {
                     release((int) d, (*v)[d], q4_mem::device);
@@ -699,6 +704,33 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     void set_fast(bool on) override { fast_ = on; }
+
+    bool fitq_repack_supported(int dev) const override {
+        return fast_ && is_sm80(dev);
+    }
+
+    void fitq_repack_batch(int dev, const q4_fitq_repack_job * jobs, size_t n_jobs) override {
+        if (n_jobs == 0 || !fitq_repack_supported(dev)) {
+            return;
+        }
+        const size_t tmp_bytes = 16u << 20;
+        void *       tmp       = alloc(dev, tmp_bytes, q4_mem::device);
+        const q4_launch l{ dev, q4_queue_compute };
+        try {
+            const q4g_stream_t s = st(l);
+            for (size_t i = 0; i < n_jobs; ++i) {
+                q4g_fitq_repack_inplace(s, jobs[i].payload, tmp, tmp_bytes, jobs[i].N, jobs[i].K, jobs[i].code);
+            }
+            sync(l);
+        } catch (...) {
+            try {
+                release(dev, tmp, q4_mem::device);
+            } catch (...) {
+            }
+            throw;
+        }
+        release(dev, tmp, q4_mem::device);
+    }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
         if (a.T <= 0) {
@@ -830,6 +862,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             return;
         }
         if (q4::is_fitq_type(a.w.type)) {  // gpu/q4g_fitq.cu: its own input transform, product and output transform
+            if (fast_ && is_sm80(l.dev) && q4g_fitq_can_imma(a)) {
+                const int ks = q4g_fitq_imma_slices(a, n_cu(l.dev));
+                uint64_t  nx = 0, nz = 0;
+                q4g_fitq_imma_scratch(a, ks, &nx, &nz);
+                float * xb = grow(fq_x_, fq_xn_, l.dev, nx);
+                float * zb = grow_zero(fq_z_, fq_zn_, l.dev, nz);
+                q4g_fitq_imma_mm(s, a, ks, xb, zb);
+                return;
+            }
             const int ks = q4g_fitq_slices(a, n_cu(0));  // (the first device's: another device's share sums alike)
             uint64_t  nx = 0, np = 0;
             q4g_fitq_scratch(a, ks, &nx, &np);
@@ -1004,6 +1045,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return v[(size_t) dev];
     }
+    float * grow_zero(std::vector<float *> & v, std::vector<uint64_t> & n, int dev, uint64_t floats) {
+        if ((size_t) dev >= v.size()) {
+            v.resize((size_t) dev + 1, nullptr);
+            n.resize((size_t) dev + 1, 0);
+        }
+        if (n[(size_t) dev] < floats) {
+            release(dev, v[(size_t) dev], q4_mem::device);
+            v[(size_t) dev] = nullptr;
+            v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
+            n[(size_t) dev] = floats;
+            fill(q4_launch{ dev, q4_queue_compute }, v[(size_t) dev], 0, (size_t) floats * sizeof(float));
+        }
+        return v[(size_t) dev];
+    }
     int n_cu(int dev) {  // the device's compute units, asked once
         if ((size_t) dev >= cu_.size()) {
             cu_.resize((size_t) dev + 1, -1);
@@ -1013,7 +1068,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return cu_[(size_t) dev];
     }
-    bool is_sm80(int dev) {
+    bool is_sm80(int dev) const {
         if ((size_t) dev >= sm80_.size()) {
             sm80_.resize((size_t) dev + 1, -1);
         }
@@ -1031,14 +1086,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return sm80_[(size_t) dev] != 0;
     }
-    std::vector<float *>  fq_x_, fq_p_;
-    std::vector<uint64_t> fq_xn_, fq_pn_;
-    std::vector<float *>  x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
-    std::vector<uint64_t> x3_xn_, x3_pn_;
-    std::vector<float *>  att_p_, gdn_wy_;
-    std::vector<uint64_t> att_pn_, gdn_wyn_;
-    std::vector<int>      cu_;
-    std::vector<int>      sm80_;
+    std::vector<float *>       fq_x_, fq_p_, fq_z_;
+    std::vector<uint64_t>      fq_xn_, fq_pn_, fq_zn_;
+    std::vector<float *>       x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
+    std::vector<uint64_t>      x3_xn_, x3_pn_;
+    std::vector<float *>       att_p_, gdn_wy_;
+    std::vector<uint64_t>      att_pn_, gdn_wyn_;
+    std::vector<int>           cu_;
+    mutable std::vector<int>   sm80_;
     bool                  fast_ = false;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;

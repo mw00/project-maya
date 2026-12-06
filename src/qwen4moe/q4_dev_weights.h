@@ -261,5 +261,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt = {});
 // q4w_release).
 void q4w_upload(q4_dev_ops & ops, q4w_plan & plan, uint64_t chunk_bytes = 64ull << 20);
 
+// Optional load-time in-place FITQ payload repack into sm_80+ warp-tile IMMA order (no-op when unsupported).
+void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & plan);
+
 // Frees the device memory of q4w_upload (the plan's device views are cleared).
 void q4w_release(q4_dev_ops & ops, q4w_plan & plan);

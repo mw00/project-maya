@@ -11,9 +11,10 @@
 //                                                        are done
 //   void q4g_fitq_check();                               at context creation (rule R4)
 
-#include "q4k_fitq.h"
+#include "q4k_fitq_imma.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_in_entry(const q4a_fitq_in a) {
@@ -363,6 +364,391 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
     }
 }
 
+// ================================================================================================================
+// Fast sm_80+ IMMA A8 FITQ launchers (gpu/q4k_fitq_imma.h)
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_repack_packed_entry(const uint32_t * src, uint32_t * dst, int n_slabs, int K, int W) {
+    q4k_fitq_repack_packed<NT>(q4_item(), src, dst, n_slabs, K, W);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_repack_plain8_entry(const uint8_t * src, uint32_t * dst, int n_slabs, int K) {
+    q4k_fitq_repack_plain8<NT>(q4_item(), src, dst, n_slabs, K);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_copy_u4_entry(const uint32_t * src, uint32_t * dst, uint64_t n_u4) {
+    q4k_fitq_copy_u4<NT>(q4_item(), src, dst, n_u4);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_2048_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_2048<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_512_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_512<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_4096_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_4096<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_gen_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_gen<NT>(q4_item(), lds, a);
+}
+
+template <int CODE, int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_mv_entry(const q4a_fitq_imma a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    q4k_fitq_imma_mv<CODE, NT_TILES>(it, lds, a, it.bx(), it.by());
+}
+
+template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gemm_entry(const q4a_fitq_imma a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     tb0 = it.by() * q4kf_imma_tok;
+    const int     nth = a.mm.T - tb0 < q4kf_imma_tok ? a.mm.T - tb0 : q4kf_imma_tok;
+    q4k_fitq_imma_gemm_tile<CODE>(it, lds, a, it.bx(), tb0, nth);
+}
+
+template <int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gmv_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item       it;
+    const int           e = g.mm.tiles[3 * it.bz()];
+    const q4a_fitq_imma r = q4kf_imma_group_item(g, it.bz());
+    switch (g.codes[e]) {
+        case 0: q4k_fitq_imma_mv<0, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 1: q4k_fitq_imma_mv<1, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 2: q4k_fitq_imma_mv<2, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 3: q4k_fitq_imma_mv<3, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 4: q4k_fitq_imma_mv<4, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 5: q4k_fitq_imma_mv<5, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        case 6: q4k_fitq_imma_mv<6, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+        default: q4k_fitq_imma_mv<-1, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
+    }
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gpre_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item       it;
+    const int           e = g.mm.tiles[3 * it.by()];
+    const q4a_fitq_imma r = q4kf_imma_group_item(g, it.by());
+    switch (g.codes[e]) {
+        case 0: q4k_fitq_imma_gpre_code<0>(it, lds, r, it.bx()); break;
+        case 1: q4k_fitq_imma_gpre_code<1>(it, lds, r, it.bx()); break;
+        case 2: q4k_fitq_imma_gpre_code<2>(it, lds, r, it.bx()); break;
+        case 3: q4k_fitq_imma_gpre_code<3>(it, lds, r, it.bx()); break;
+        case 4: q4k_fitq_imma_gpre_code<4>(it, lds, r, it.bx()); break;
+        case 5: q4k_fitq_imma_gpre_code<5>(it, lds, r, it.bx()); break;
+        case 6: q4k_fitq_imma_gpre_code<6>(it, lds, r, it.bx()); break;
+        default: q4k_fitq_imma_gpre_code<-1>(it, lds, r, it.bx()); break;
+    }
+}
+
+using q4k_fitq_imma_fn = void (*)(const q4a_fitq_imma);
+
+template <int NT_TILES> static q4k_fitq_imma_fn q4k_fitq_imma_mv_kernel(int code) {
+    switch (code) {
+        case -1: return &q4k_fitq_imma_mv_entry<-1, NT_TILES>;
+        case 0: return &q4k_fitq_imma_mv_entry<0, NT_TILES>;
+        case 1: return &q4k_fitq_imma_mv_entry<1, NT_TILES>;
+        case 2: return &q4k_fitq_imma_mv_entry<2, NT_TILES>;
+        case 3: return &q4k_fitq_imma_mv_entry<3, NT_TILES>;
+        case 4: return &q4k_fitq_imma_mv_entry<4, NT_TILES>;
+        case 5: return &q4k_fitq_imma_mv_entry<5, NT_TILES>;
+        case 6: return &q4k_fitq_imma_mv_entry<6, NT_TILES>;
+    }
+    throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
+}
+
+static q4k_fitq_imma_fn q4k_fitq_imma_gemm_kernel(int code) {
+    switch (code) {
+        case -1: return &q4k_fitq_imma_gemm_entry<-1>;
+        case 0: return &q4k_fitq_imma_gemm_entry<0>;
+        case 1: return &q4k_fitq_imma_gemm_entry<1>;
+        case 2: return &q4k_fitq_imma_gemm_entry<2>;
+        case 3: return &q4k_fitq_imma_gemm_entry<3>;
+        case 4: return &q4k_fitq_imma_gemm_entry<4>;
+        case 5: return &q4k_fitq_imma_gemm_entry<5>;
+        case 6: return &q4k_fitq_imma_gemm_entry<6>;
+    }
+    throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
+}
+
+static float fitq_centre_host(int code) {
+    static const float c[7] = {32347.0f / 256.0f, 32347.0f / 256.0f, 32347.0f / 256.0f, 5376.0f / 256.0f,
+                               7296.0f / 256.0f,  29312.0f / 256.0f, 28800.0f / 256.0f};
+    return code >= 0 && code < 7 ? c[code] : 128.0f;
+}
+
+static uint64_t fitq_align64(uint64_t n) {
+    return (n + 63u) & ~(uint64_t) 63u;
+}
+
+void q4g_fitq_repack_inplace(q4g_stream_t s, void * payload, void * tmp, size_t tmp_bytes, int N, int K, int code) {
+    if (N <= 0 || K <= 0 || (N % 128) != 0 || (K % 64) != 0) {
+        return;
+    }
+    const int    W          = code >= 0 ? fitq_words(code) : 64;
+    const size_t slab_bytes = code >= 0 ? (size_t) 8u * (size_t) (K / 16) * (size_t) W * 4u
+                                        : (size_t) 128u * (size_t) K;
+    const int    n_slabs    = N / 128;
+    const int    batch      = (int) std::max<size_t>(1u, tmp_bytes / slab_bytes);
+    auto *       kp         = &q4k_fitq_repack_packed_entry<256>;
+    auto *       k8         = &q4k_fitq_repack_plain8_entry<256>;
+    auto *       kc         = &q4k_fitq_copy_u4_entry<256>;
+    auto *       base       = static_cast<uint8_t *>(payload);
+    auto *       tmp_u32    = static_cast<uint32_t *>(tmp);
+    for (int sb = 0; sb < n_slabs; sb += batch) {
+        const int      ns    = std::min(batch, n_slabs - sb);
+        const size_t   bytes = (size_t) ns * slab_bytes;
+        const uint64_t n_u4  = (uint64_t) bytes / 16u;
+        const unsigned grid  = (unsigned) std::min<uint64_t>(4096u, (n_u4 + 255u) / 256u);
+        uint8_t *      p     = base + (size_t) sb * slab_bytes;
+        if (code >= 0) {
+            Q4_LAUNCH(kp, dim3(grid), dim3(256u), 0, s, reinterpret_cast<const uint32_t *>(p), tmp_u32, ns, K, W);
+        } else {
+            Q4_LAUNCH(k8, dim3(grid), dim3(256u), 0, s, reinterpret_cast<const uint8_t *>(p), tmp_u32, ns, K);
+        }
+        Q4G_CHECK(Q4G(GetLastError)());
+        Q4_LAUNCH(kc, dim3(grid), dim3(256u), 0, s, static_cast<const uint32_t *>(tmp_u32),
+                  reinterpret_cast<uint32_t *>(p), n_u4);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
+bool q4g_fitq_can_imma(const q4a_mm & a) {
+    if (!q4::is_fitq_type(a.w.type) || a.w.fq == nullptr || !a.w.fq->repacked || a.T <= 0 || a.w.n_out <= 0 ||
+        (a.w.n_out % 128) != 0) {
+        return false;
+    }
+    const q4_fitq_desc & d = *a.w.fq;
+    if (a.tiles != nullptr) {
+        if (a.w.experts == nullptr || d.codes == nullptr || d.units == nullptr || a.cols == nullptr || a.n_tiles <= 0 ||
+            a.tile_max <= 0 || a.tile_max > 64 || d.n_slices <= 0) {
+            return false;
+        }
+        const q4_fitq_slice & sl = d.slices[0];
+        return sl.K > 0 && (sl.K % 64) == 0 && sl.K <= 8192 && sl.rot_out >= 1 && sl.rot_out <= 128 &&
+               (128 % sl.rot_out) == 0;
+    }
+    if (a.w.data == nullptr || a.w.fq_slice < 0 || a.w.fq_slice >= d.n_slices) {
+        return false;
+    }
+    const q4_fitq_slice & sl = d.slices[a.w.fq_slice];
+    return sl.K == a.w.n_in && sl.K > 0 && (sl.K % 64) == 0 && sl.K <= 8192 && sl.rot_out >= 1 && sl.rot_out <= 128 &&
+           (128 % sl.rot_out) == 0;
+}
+
+int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
+    if (a.tiles != nullptr) {
+        if (a.tile_max > 16) {
+            return 1;
+        }
+        const int rows = a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out;
+        const int nt   = a.ks_tiles > 0 ? a.ks_tiles : a.n_tiles;
+        const int nb   = std::max(1, (rows / 128) * std::max(1, nt));
+        const int kt   = a.w.n_in / 64;
+        const int want = 4 * (n_cu > 0 ? n_cu : 32);
+        int       ks   = (want + nb - 1) / nb;
+        ks             = std::min(ks, kt / 4);
+        return ks < 1 ? 1 : ks;
+    }
+    if (a.T > 16) {
+        return 1;
+    }
+    const int rows = a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out;
+    const int nb   = std::max(1, rows / 128);
+    const int kt   = a.w.n_in / 64;
+    const int want = 4 * (n_cu > 0 ? n_cu : 32);
+    int       ks   = (want + nb - 1) / nb;
+    ks             = std::min(ks, kt / 4);
+    return ks < 1 ? 1 : ks;
+}
+
+void q4g_fitq_imma_scratch(const q4a_mm & a, int ks, uint64_t * x_floats, uint64_t * z_floats) {
+    const uint64_t xq_b    = fitq_align64((uint64_t) a.T * (uint64_t) a.w.n_in);
+    const uint64_t xamax_b = fitq_align64((uint64_t) a.T * 4u);
+    const uint64_t xsum_b  = fitq_align64((uint64_t) a.T * 4u);
+    *x_floats              = (xq_b + xamax_b + xsum_b + 3u) / 4u;
+
+    const uint64_t zero_b = fitq_align64((uint64_t) a.w.n_in);
+    uint64_t       acc_b  = 0u;
+    uint64_t       cnt_b  = 0u;
+    if (ks > 1) {
+        const uint64_t t_pad = (a.tiles != nullptr ? (a.tile_max <= 8 ? 8u : 16u) : (a.T <= 8 ? 8u : 16u));
+        const uint64_t n_grp = a.tiles != nullptr ? (uint64_t) a.n_tiles : 1u;
+        acc_b                = fitq_align64(n_grp * t_pad * (uint64_t) a.w.n_out * 4u);
+        cnt_b                = fitq_align64(n_grp * (uint64_t) (a.w.n_out / 128) * 4u);
+    }
+    *z_floats = (zero_b + acc_b + cnt_b + 3u) / 4u;
+}
+
+static void q4g_fitq_launch_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & h) {
+    if (h.K == 2048 && h.rot == 2048) {
+        auto * k = &q4k_fitq_rot_a8_2048_entry<256>;
+        Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(256u), (size_t) (2048u * 4u + 128u), s, h);
+    } else if (h.K == 512 && h.rot == 512) {
+        auto * k = &q4k_fitq_rot_a8_512_entry<64>;
+        Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(64u), (size_t) (512u * 4u + 64u), s, h);
+    } else if (h.K == 4096 && h.rot == 4096) {
+        auto * k = &q4k_fitq_rot_a8_4096_entry<256>;
+        Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(256u), (size_t) (4096u * 4u + 128u), s, h);
+    } else {
+        auto * k = &q4k_fitq_rot_a8_gen_entry<256>;
+        Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(256u), (size_t) h.K * 4u + 128u, s, h);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, float * z_buf) {
+    const q4_fitq_desc & d = *a.w.fq;
+    auto *               xb = reinterpret_cast<uint8_t *>(x_buf);
+    const uint64_t       xq_b    = fitq_align64((uint64_t) a.T * (uint64_t) a.w.n_in);
+    const uint64_t       xamax_b = fitq_align64((uint64_t) a.T * 4u);
+    int8_t *             xq      = reinterpret_cast<int8_t *>(xb);
+    float *              xamax   = reinterpret_cast<float *>(xb + xq_b);
+    int32_t *            xsum    = reinterpret_cast<int32_t *>(xb + xq_b + xamax_b);
+
+    auto *         zb     = reinterpret_cast<uint8_t *>(z_buf);
+    const uint64_t zero_b = fitq_align64((uint64_t) a.w.n_in);
+    const int8_t * zero_x = reinterpret_cast<const int8_t *>(zb);
+
+    if (a.tiles != nullptr) {
+        const q4_fitq_slice & sl = d.slices[0];
+        q4a_fitq_rot_a8       h;
+        h.x        = a.x;
+        h.ldx      = a.ldx;
+        h.cols     = a.cols;
+        h.perm     = d.in_perm;
+        h.signs    = sl.rot_in > 1 ? d.in_signs : nullptr;
+        h.col_sign = sl.rot_in > 1 && d.n_signs > 1 ? a.col_expert : nullptr;
+        h.xq       = xq;
+        h.xamax    = xamax;
+        h.xsum     = xsum;
+        h.K        = sl.K;
+        h.rot      = sl.rot_in;
+        h.T        = a.T;
+        q4g_fitq_launch_rot_a8(s, h);
+
+        const int             t_pad = a.tile_max <= 8 ? 8 : 16;
+        const uint64_t        acc_b = ks > 1 ? fitq_align64((uint64_t) a.n_tiles * (uint64_t) t_pad *
+                                                            (uint64_t) a.w.n_out * 4u)
+                                             : 0u;
+        q4a_fitq_imma_group   g;
+        g.mm            = a;
+        g.experts       = a.w.experts;
+        g.codes         = d.codes;
+        g.units         = d.units;
+        g.off_s_row     = sl.off_s_row;
+        g.off_out_signs = sl.off_out_signs;
+        g.off_payload   = sl.off_payload;
+        g.inv_rot       = 1.0f / (127.0f * std::sqrt((float) sl.rot_in) * std::sqrt((float) sl.rot_out));
+        g.K             = sl.K;
+        g.rot_out       = sl.rot_out;
+        g.xq            = xq;
+        g.xamax         = xamax;
+        g.xsum          = xsum;
+        g.zero_x        = zero_x;
+        g.ks            = a.tile_max <= 16 ? ks : 1;
+        g.t_pad         = t_pad;
+        g.acc           = g.ks > 1 ? reinterpret_cast<int32_t *>(zb + zero_b) : nullptr;
+        g.cnt           = g.ks > 1 ? reinterpret_cast<uint32_t *>(zb + zero_b + acc_b) : nullptr;
+
+        if (a.tile_max <= 8) {
+            auto * km = &q4k_fitq_imma_gmv_entry<1>;
+            Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) g.ks, (unsigned) a.n_tiles), dim3(128u),
+                      q4kf_imma_mv_lds(1), s, g);
+        } else if (a.tile_max <= 16) {
+            auto * km = &q4k_fitq_imma_gmv_entry<2>;
+            Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) g.ks, (unsigned) a.n_tiles), dim3(128u),
+                      q4kf_imma_mv_lds(2), s, g);
+        } else {
+            auto * kp = &q4k_fitq_imma_gpre_entry;
+            Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), (unsigned) a.n_tiles, 1u), dim3(128u), q4kf_imma_gemm_lds,
+                      s, g);
+        }
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+
+    const q4_fitq_slice & sl   = d.slices[a.w.fq_slice];
+    const int             nsig = d.n_signs > 0 ? d.n_signs : 1;
+    const uint32_t *      signs =
+        sl.rot_in > 1 && d.in_signs != nullptr
+            ? d.in_signs + (uint64_t) (a.w.fq_slice % nsig) * (uint64_t) ((sl.K + 31) / 32)
+            : nullptr;
+
+    q4a_fitq_rot_a8 h;
+    h.x     = a.x;
+    h.ldx   = a.ldx;
+    h.cols  = a.cols;
+    h.perm  = d.in_perm;
+    h.signs = signs;
+    h.xq    = xq;
+    h.xamax = xamax;
+    h.xsum  = xsum;
+    h.K     = sl.K;
+    h.rot   = sl.rot_in;
+    h.T     = a.T;
+    q4g_fitq_launch_rot_a8(s, h);
+
+    const int      t_pad = a.T <= 8 ? 8 : 16;
+    const uint64_t acc_b = (a.T <= 16 && ks > 1) ? fitq_align64((uint64_t) t_pad * (uint64_t) a.w.n_out * 4u) : 0u;
+    q4a_fitq_imma  m;
+    m.mm            = a;
+    m.span          = a.w.data;
+    m.off_s_row     = sl.off_s_row;
+    m.off_out_signs = sl.off_out_signs;
+    m.off_payload   = sl.off_payload;
+    m.g_scale       = (sl.code >= 0 ? sl.unit : 1.0f) /
+                      (127.0f * std::sqrt((float) sl.rot_in) * std::sqrt((float) sl.rot_out));
+    m.centre        = fitq_centre_host(sl.code);
+    m.K             = sl.K;
+    m.rot_out       = sl.rot_out;
+    m.rows_map      = d.rows_map;
+    m.xq            = xq;
+    m.xamax         = xamax;
+    m.xsum          = xsum;
+    m.zero_x        = zero_x;
+    m.ks            = a.T <= 16 ? ks : 1;
+    m.acc           = m.ks > 1 ? reinterpret_cast<int32_t *>(zb + zero_b) : nullptr;
+    m.cnt           = m.ks > 1 ? reinterpret_cast<uint32_t *>(zb + zero_b + acc_b) : nullptr;
+
+    if (a.T <= 8) {
+        auto * km = q4k_fitq_imma_mv_kernel<1>(sl.code);
+        Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) m.ks, 1u), dim3(128u), q4kf_imma_mv_lds(1), s, m);
+    } else if (a.T <= 16) {
+        auto * km = q4k_fitq_imma_mv_kernel<2>(sl.code);
+        Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) m.ks, 1u), dim3(128u), q4kf_imma_mv_lds(2), s, m);
+    } else {
+        auto * kg = q4k_fitq_imma_gemm_kernel(sl.code);
+        Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4kf_imma_tok - 1) / q4kf_imma_tok), 1u),
+                  dim3(128u), q4kf_imma_gemm_lds, s, m);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+static void q4g_fitq_imma_check() {
+    q4g_check_kernel(&q4k_fitq_repack_packed_entry<256>, 256, "q4k_fitq_repack_packed<256>");
+    q4g_check_kernel(&q4k_fitq_repack_plain8_entry<256>, 256, "q4k_fitq_repack_plain8<256>");
+    q4g_check_kernel(&q4k_fitq_copy_u4_entry<256>, 256, "q4k_fitq_copy_u4<256>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_2048_entry<256>, 256, "q4k_fitq_rot_a8_2048<256>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_512_entry<64>, 64, "q4k_fitq_rot_a8_512<64>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_4096_entry<256>, 256, "q4k_fitq_rot_a8_4096<256>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_gen_entry<256>, 256, "q4k_fitq_rot_a8_gen<256>");
+    for (int c = -1; c <= 6; ++c) {
+        q4g_check_kernel(q4k_fitq_imma_mv_kernel<1>(c), 128, "q4k_fitq_imma_mv<CODE, 1>");
+        q4g_check_kernel(q4k_fitq_imma_mv_kernel<2>(c), 128, "q4k_fitq_imma_mv<CODE, 2>");
+        q4g_check_kernel(q4k_fitq_imma_gemm_kernel(c), 128, "q4k_fitq_imma_gemm<CODE>");
+    }
+    q4g_check_kernel(&q4k_fitq_imma_gmv_entry<1>, 128, "q4k_fitq_imma_gmv<1>");
+    q4g_check_kernel(&q4k_fitq_imma_gmv_entry<2>, 128, "q4k_fitq_imma_gmv<2>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre_entry, 128, "q4k_fitq_imma_gpre");
+}
+
 void q4g_fitq_check() {
     q4g_check_kernel(&q4k_fitq_in_entry<q4k_fitq_in_nt>, q4k_fitq_in_nt, "q4k_fitq_in<256>");
     for (int c = -1; c <= 6; ++c) {
@@ -380,4 +766,5 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4k_fitq_gout_entry<q4k_fitq_out_nt>, q4k_fitq_out_nt, "q4k_fitq_gout<128>");
     q4g_check_kernel(&q4k_fitq_gmv_entry<q4k_fitq_mm_nt>, q4k_fitq_mm_nt, "q4k_fitq_gmv<256>");
     q4g_check_kernel(&q4k_fitq_gmv_out_entry<q4k_fitq_out_nt>, q4k_fitq_out_nt, "q4k_fitq_gmv_out<128>");
+    q4g_fitq_imma_check();
 }

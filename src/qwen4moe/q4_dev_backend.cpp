@@ -365,6 +365,9 @@ class dev_backend final : public q4::backend {
         }
         const q4_mem_split ms = q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, need, knobs, plan_);
         q4w_upload(*ops_, plan_);
+        if (fast_mode) {
+            q4w_fitq_repack(*ops_, plan_);
+        }
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt.lane_threads));
         tiers_->profile_out = knobs.profile_out;
 

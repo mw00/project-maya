@@ -95,6 +95,7 @@ struct q4_fitq_desc {
     // records' parts lie at the same offsets: they depend on the shape only)
     const int32_t *       codes     = nullptr;  // device [n_slices]
     const float *         units     = nullptr;  // device [n_slices]
+    bool                  repacked  = false;    // payload repacked into sm_80+ warp-tile IMMA order
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t
