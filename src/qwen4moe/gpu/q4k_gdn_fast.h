@@ -26,10 +26,10 @@ Q4_DEV float q4g_fast_silu(float x) { return x / (1.0f + __expf(-x)); }
 Q4_DEV float q4g_fast_softplus(float x) { return x > 20.0f ? x : __logf(1.0f + __expf(x)); }
 Q4_DEV float q4g_fast_expf(float x) { return __expf(x); }
 #else
-Q4_DEV float q4g_fast_sigmoid(float x) { return q4g_fast_sigmoid(x); }
-Q4_DEV float q4g_fast_silu(float x) { return q4g_fast_silu(x); }
-Q4_DEV float q4g_fast_softplus(float x) { return q4g_fast_softplus(x); }
-Q4_DEV float q4g_fast_expf(float x) { return q4g_fast_expf(x); }
+Q4_DEV float q4g_fast_sigmoid(float x) { return q4x_sigmoid(x); }
+Q4_DEV float q4g_fast_silu(float x) { return q4x_silu(x); }
+Q4_DEV float q4g_fast_softplus(float x) { return q4x_softplus(x); }
+Q4_DEV float q4g_fast_expf(float x) { return q4x_expf(x); }
 #endif
 
 constexpr int q4k_gdn_fast_nt = 256;
