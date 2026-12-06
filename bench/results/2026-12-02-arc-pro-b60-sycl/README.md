@@ -383,10 +383,70 @@ conversation, the tokens counted as the 256 the limit allows (a streamed chunk c
   its rows were not measured); "2 sequence states: the first for 32768 tokens (0.26 GB), 1 more for 32768 (0.43 GB
   in all, with every sequence's snapshot)" on the first card, 0.25 and 0.40 GB on the second.
 
+## On `main` at v1.2.2: the merge of 2026-12-06, an expert kept in RAM, and Maya-M's prompts in batches
+
+`main` as of v1.2.2 (`2d09df1a`) is merged in (dd930f69): none of the 186 sources the port twins changed - the 72
+engine sources `main` changed are Maya's Qwen4 engine's - so no twin moves. On this tree besides, in the branch's
+own commits: the helpers in the Monitor (2026-12-05), the four prompt sources (`helper_prompt`; the ledger's item
+29), an expert that leaves a helper kept in RAM, and IQ3_S in the port's MMQ kernel, which lets Maya-M read its
+prompts in batches (item 30).
+
+**Maya-M beside the helpers, prompts in batches (2026-12-06, through the server, three requests a mode; the engine's
+own lines).** Until that day the port's prompt path did not cover Maya-M's down matrices' type, and every prompt was
+read a token at a time:
+
+| `helper_prompt` | 35 tokens | 2K prompt | 8K prompt | decode, 256 tokens | needles | that morning, token by token: 2K / 8K |
+|---|---|---|---|---|---|---|
+| `ram` | 22 s | 40 s (51 tok/s) | 44 s (185 tok/s) | 13.5 tokens/s | both | 139 s / not run |
+| `ssd` | 27 s | 74 s (28 tok/s) | 75 s (109 tok/s) | 18.5 tokens/s | both | 126 s / 521 s |
+| `p2p` | 10 s | 24 s (85 tok/s) | 33 s (247 tok/s) | 19.1 tokens/s | both | 125 s / 509 s |
+| `helper` | 3 s | 9 s (226 tok/s) | 28 s (291 tok/s) | 18.0 tokens/s | both | 128 s / 505 s |
+
+(The fixed engine's rows, measured in the evening with the tiers in the expert profile's order; as first
+measured that afternoon, with the tiers in identifier order: `ram` 35.6 s, 42 s, 46 s, 10.9 tokens/s; `ssd` 28.0 s,
+74 s, 75 s, 16.0; `p2p` 9.9 s, 24 s, 32 s, 17.6; `helper` 2.3 s, 8 s, 27 s, 17.3.)
+
+A batched prompt on this model is bound by the experts it stages - 31 to 35 GB over the bus on a card for a prompt
+of 2K or 8K tokens alike in `ram`, `ssd` and `p2p`, 3 to 4 GB in `helper` - so its long prompts are 3 to 19 times
+faster than token by token and its short ones are slower in three of the four sources (35 tokens: 3 s token by token).
+Before the fix, the answers, the engine from before against this one on Maya-M's fifteen known-answer patterns (`p2p`; the other read
+token by token): 11 of 15 in two starts, word for word the other's eleven; `count-primes-10-to-30` lost in both ("11"
+against the six primes - on XS too this pattern passes token by token and fails in most batched starts); the other
+passes 12 and fails three of its own (a remainder, a word problem and a fruit count); on the fixed engine a third
+comparison gave the same eleven word for word and the same pattern lost (`a1/patterns-maya-m-fix.log`).
+
+**The landing of this line (on 967baa55, 2026-12-06, `main` at v1.2.4 merged in; the ledger's item 30 has each line).** Maya's Python suites on this tree
+fail exactly the three tests `main`'s own fail (at v1.2.2, and at v1.2.4 on the merged tree). The paired series on two B60s without helpers (`maya.py --bench`,
+three starts a side interleaved, the engine from before this line against this tree's, the fix of the warm order in the
+latter), decode / 2K / 8K tokens a second: before 14.7 / 156 / 381, 15.4 / 161 / 394 and 15.5 / 160 / 387; now
+15.9 / 156 / 387, 17.4 / 157 / 396 and 17.1 / 157 / 385 - above in all three pairs, by 8, 13 and 10 per cent; the
+medians 15.4 / 160 / 387 against 17.1 / 157 / 387. (The afternoon's series, both engines under the defect, is kept in the
+ledger.) The cause is in the request and the ledger: since the previous goal's first commit every start with an expert
+profile warmed its tiers in identifier order; with the two lines back the engine's counters are the day before's,
+counter for counter, and it says at its warm-up which order it filled them in. `main` at v1.2.4 (`5baf9f1a`) was merged in
+after the fix - 41 files of Qwen4's engine, the version and the changelog, none of the port's twinned sources - and the
+gate ran again on that tree, its build giving the same GLM engine byte for byte.
+**The gate on this tree** (22:38 to 23:36 UTC, exit 0): the build of every executable, DeepSeek's engine included, with the same
+GLM engine byte for byte as the fix's tree; the pipeline's selftests, the port's three tests and DeepSeek's three on
+each card, the label `sycl_glm` on each card, the hand-over with both cards named and two 8K prompts with every
+setting on (answered in 15.8 and 15.1 s) all pass. The known-answer patterns against the engine from before this line,
+both engines started in each: 12 of 15 against 12 with the port's settings on the x8 card, 12 against 12 with
+everything on it, 13 against 13 on two B60s - none lost, the answers word for word the same in 11, 11 and 11 of the
+fifteen. The QA of both engines through the server: 21 of 23 for GLM and 21 of 23 for DeepSeek, the two
+that fail being the same two as at the earlier gates (checks of this branch's own that `main`'s changes to the `--backend`
+list and to an empty `messages` list left behind). (The gate on the tree before the second merge, 21:19 to 22:00 UTC,
+had passed everything else and left its three comparisons on the first gate's answer files - it started no engine for
+them, to no line's saying so; the script clears the directories now, and the three were run again into clean ones with
+the same verdict. The ledger has both.)
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the
   first run of a build after a warm-up start. The agent's own process was confined to four CPUs for the rows.
+- The x4 card draws this PC's screen, and a timed run is only as fast as the desktop is idle: with dozens of lines a
+  minute printed into the agent's terminal, a `helper` start's lead on that card took 9.6 s for a 2K prompt against
+  3.2 s, the other lead unchanged and the kernel profile the same (the ledger's item 30). A timed run gets one short
+  line of output a minute.
 - The cards hold 2400 MHz in every sampled decode phase (55 to 63 degrees, 71 to 101 W): a slow row is not a throttled
   one.
 - What differs between a fast and a slow two-card start is not explained: for the same answers the part of a token

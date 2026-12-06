@@ -15,8 +15,8 @@
 //   IQ2_XXS  db * grid[j] * sign:  grid 8 bytes (8, 25 or 43), one sign bit a value
 //   IQ2_S    db0 * grid[j] * sign for the first 16 of a 32, db1 * grid[j] * sign for its last 16: grid as IQ2_XXS's
 //   IQ3_XXS  db * grid[j] * sign:  grid 4 bytes (4, 12, ... 62) a code, two codes an 8-vector
-//   IQ3_S    db * grid[j] * sign:  grid as IQ3_XXS's with odd magnitudes (0, 1, 3, ... 15), a sign bit a weight and a
-//            scale a 32 of its own
+//   IQ3_S    db * grid[j] * sign:  grid 4 bytes a code as IQ3_XXS's, 512 codes (a code's ninth bit in the block's qh),
+//            the odd magnitudes 1 to 15; a sign bit a weight; a scale a 32 of its own
 // With the activations of a 32 as x ~ dx * q and `sum` the sum of their floats (quantize below), a 32 of IQ1_S gives
 //   sum_i x_i * (g_i + delta)  =  dx * (q . g) + delta * sum      the dot exact, as ggml's MMQ uses its summs
 // one of IQ2_XXS or IQ3_XXS gives dx * (q . w), and one of IQ2_S dx * (db0 * (q0 . w0) + db1 * (q1 . w1)) over its

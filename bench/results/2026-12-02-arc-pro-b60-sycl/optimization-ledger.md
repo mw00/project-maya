@@ -1058,6 +1058,9 @@ What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | 
   | `p2p` | 5.97 GB | 47.60 GB | 27.9 | 13 s | 20 s | both | 13 of 15 |
   | `helper` | 5.97 GB | 45.4 GB | 26.5 | 7 s | 22 s | both | 13 of 15 (12 in a first start) |
 
+  (Measured with the tiers warmed in identifier order - the defect that item 30 opens its landing with; item 30's
+  table has these four modes on the fixed engine.)
+
   Each helper was asked first and took the experts it took before the change - 2792 and 3068, 13.98 and 15.67 GiB
   of the 31.32 GiB its card has (2796 and 14.00 GiB in `helper`'s second start: four more that fitted). The tier of
   the three modes is the room a prompt needs when it borrows the pool's tail and for disk reads - about 27 slots a
@@ -1170,3 +1173,230 @@ than this machine's.
 - A model whose experts the port's prompt path does not cover (Maya-M) gains no prompt speed - its prompts are
   read token by token in every mode - but the memory, and that nothing is read from the disk: the measured gain
   there is a start that holds the whole model and a decode and prompts that wait for no pack.
+
+### 30. An expert that leaves a helper is kept in RAM; Maya-M's prompts read in batches; `main` at v1.2.2 merged in (2026-12-06)
+
+Asked on 2026-12-06, after item 29: "allow swapping back to RAM, so that if an expert is needed in the future it will
+not have to be read from disk, and can instead be copied back to RAM from VRAM"; "add batch prompt processing for
+maya-m's expert types"; "merge master and update the PR". Made in the branch `glm-swap-to-ram-and-iq2-xs-prompts` of
+the prefill worktree: the merge first, a commit for each step, and this record. The branch's name carries a wrong
+reading of the engine's line (types 22 and 21), corrected before any code: they are IQ2_S and IQ3_S.
+
+**`main` at v1.2.2 (`2d09df1a`) merged in first (dd930f69).** 108 files; of the 72 under the engine's sources every
+one is Maya's Qwen4 engine's (`src/qwen4moe/`, `cmake/qwen4moe.cmake`), none of the 186 the port twins, so no twin
+moves. By hand: `CHANGELOG.md`, this branch's Unreleased entry above v1.2.2's; `python3 tools/qwen4/parity_inventory.py
+--write` regenerated `docs/qwen4moe/PARITY.md` for the rows `main` added (117 rows, 1739 items), and its `--check` is
+clean. Maya's suites on the merged tree before either step: dashboard 66, glm_link 12, server 184 (the one failure
+the untouched tree's: `ReaderProcess.test_a_crash_says_its_last_words`), telemetry 40, models 74, mixed_gpus 8.
+
+**Step 1 (878c08bd): an expert a swap gives up is kept in the RAM tier when the incoming one has no slot there.** At
+a boundary `fast_helper_adapt` swaps a cold expert of a discrete linked helper for a hot one. Where the incoming
+expert had a tier slot, the outgoing expert's bytes were fetched from the helper into the stage and copied into
+that slot (item 29). Where it had none, the outgoing expert was replaced on the helper and nothing kept a copy.
+Now that swap takes the first free slot of the layer's tier, copies the fetched bytes into it before the stage is
+read into for the incoming expert, and gives it what a holding slot has (key, tick, state, `ram_of`, the device's
+entry); with no free slot it is as it was. The helper's line at the stop counts both kinds.
+
+- **The swap it is written for is rare.** With the known-answer set in a start: `p2p` 14 + 50 swaps and `helper` 18 +
+  30 on XS, and on Maya-M 103 + 85 (`ram`), 457 + 340 (`ssd`), 457 + 340 (`p2p`), 458 + 332 (`helper`): in every
+  lead 0 outgoing experts kept by the new path and 0 left to the pack - each swap was a hand-over. Why:
+  `GlmExpertHelper::swaps` takes as a candidate an expert of the layer that neither the pool nor the helper holds
+  and that was routed at least twice; a tier slot's tick moves when it is used, so an expert that stays hot keeps
+  its slot and the hottest candidates are in the tier at the boundary. The limit of item 29's day stood beside the
+  words "19 to 43 swaps a start" and read as if those swaps left an expert to the pack: none of the 2,684 swaps of
+  the six starts without the switch did, and the limit is gone from the document.
+- **Run on every swap by a switch.** `MAYA_GLM_HELPER_KEEP_TEST=1` (debug, off by default) makes each chosen swap's
+  incoming expert give its tier slot up before the loop, so every swap takes the new path. With it and
+  `MAYA_GLM_TIER_VERIFY=1`, `p2p` on XS with the known-answer set: 21 + 49 swaps, 21 + 49 outgoing experts kept in
+  RAM, 0 left to the pack; the device's tables read back after 1088 and 832 boundaries - stale RAM entries 0,
+  experts in two VRAM slots 0, entry-host splits 0, routes through a stale entry 0; the helper's check 1.18e-4 and
+  9.56e-5; 13 of the 15 known answers (count-words, count-fruits), none lost from item 29's `p2p` run, 11 of the 13
+  word for word its; the 2K prompt in 12.3 s and the 8K prompt in 19.7 s, as without the switch.
+- The first XS run of the day was slow on the narrow card (`helper`: the 2K prompt 9611 ms on CUDA0 against 3247 in
+  item 29's run, 2765 against 2760 on CUDA1; the kernel profile the same to a tenth of a percent; decode 3 to 17
+  tokens/s against 20 to 30). card0, the x4 card, has the screen's display on it, and during that run dozens of
+  lines a minute were printed into the agent's terminal. Back to back with one line a minute, three requests each:
+  the new engine 6409 ms (CUDA0 3545, CUDA1 2756) at 2K, 21520 (11523, 9636) at 8K, 28.0 tokens/s; the saved
+  engine 6109 (3228, 2786), 21544 (11523, 9660), 28.6. The engines are level in `helper`; the figures of the first
+  run are the screen's. Every timed run after it had a line a minute.
+
+**Step 2: the port's MMQ kernel decodes IQ3_S, and Maya-M's prompts read in batches.** Maya-M
+(GLM-5.3-Flash-Maya-M-IQ2_S) has its gate and up matrices in IQ2_S and its down matrices in IQ3_S; `sycl/native/mmq.cpp`
+read IQ1_S, IQ2_XXS, IQ2_S and IQ3_XXS, and with no FP16 fallback on the port one uncovered type kept Maya-M's whole
+prompt on the token path ("glm prefill: CUDA0 has no prompt path (not covered: blk.3 experts (types 22/21)) - token
+by token"). IQ3S is beside the other types now through the interface both product kernels are written against: a
+sub-block of 32 weights as eight codes (four weights each, the ninth bit of a code in the block's `qh`), a sign bit a
+weight, one four-bit scale. `mmq_parity` takes IQ3_S among its 480 products against ggml's own CPU dequantizer and a
+double product: both kernels the same bits, each row 0.53 % from the double product (IQ2_S's figure: the q8
+rounding). `mmq_parity --bench` on a B60, 8 experts of 256 rows: 1762 GMAC/s for the GLM down product of 4096 by
+2048 in IQ3_S (the SIMD product 164), beside 1833 for IQ3_XXS and 1497 for IQ2_S on the gate/up shape in the same
+run.
+
+- **Measured: Maya-M beside the helpers, prompts in batches (2026-12-06, through the server, three requests a mode).**
+  No "has no prompt path" line in any start. The rows are the fixed engine's (the evening, the tiers in the expert
+  profile's order - the landing below tells of the defect); under the table, the first measurement of that afternoon,
+  taken with the tiers in identifier order:
+
+  | `helper_prompt` | 35 tokens | 2K prompt | 8K prompt | decode, 256 tokens | needles | memory after the start | the morning, token by token: 2K / 8K |
+  |---|---|---|---|---|---|---|---|
+  | `ram` | 22 s | 40 s (51 tok/s) | 44 s (185 tok/s) | 13.5 tokens/s | both | 14.2 GB | 139 s / not run |
+  | `ssd` | 27 s | 74 s (28 tok/s) | 75 s (109 tok/s) | 18.5 | both | 39.2 GB | 126 s / 521 s |
+  | `p2p` | 10 s | 24 s (85 tok/s) | 33 s (247 tok/s) | 19.1 | both | 39.1 GB | 125 s / 509 s |
+  | `helper` | 3 s | 9 s (226 tok/s) | 28 s (291 tok/s) | 18.0 | both | 36.6 GB | 128 s / 505 s |
+
+  As first measured: `ram` 35.6 s, 42 s (49 tok/s), 46 s (184 tok/s), 10.9 tokens/s, 17.0 GB; `ssd` 28.0 s,
+  74 s, 75 s, 16.0; `p2p` 9.9 s, 24 s (88 tok/s), 32 s (254 tok/s), 17.6; `helper` 2.3 s, 8 s (251 tok/s),
+  27 s (301 tok/s), 17.3.
+
+- **What bounds a batched prompt on Maya-M: the experts it stages, not its tokens.** A prompt of any length routes
+  nearly every expert. On CUDA0, the 2K prompt: 31.72 GB over the bus in `ram` (17.51 out of the tier - the
+  helper-owned experts, which the token path had the helper compute in place - and 14.21 from the disk), 31.74 in
+  `ssd` (28.58 from the pack) and in `p2p` (the same count: the line's bucket counts the link's stage), 3.15 in
+  `helper` (the helper computes its own experts' rows there). The 8K prompt: 34.45, 34.39, 34.39 and 3.92 GB (the
+  first measurement: 31.73, 31.78, 31.78 and 3.11; 34.51, 34.33, 34.33 and 4.08). So the long prompts are 3 to 19
+  times faster than token by token, and the 35 tokens the token path read in 3 s take 22 s in `ram` (the engine's
+  default), 27 s in `ssd` and 10 s in `p2p`; in `helper` 3 s (36, 28, 10 and 2.3 s before the fix). On XS, whose
+  experts are smaller and fewer outside the pools, the same first prompt of 34 tokens took 9 s in `ram`, 9 in `ssd`,
+  5 in `p2p` and 2 in `helper` (6, 9 and 2 s in a second start of the first, second and fourth) against about 4 token
+  by token.
+  The token path reads a prompt again under `--prefill 0`. A choice by a prompt's length, in the engine, is not made
+  here: it is a decision of Maya's for every build.
+- The `ram` start's one decode read 13.5 tokens/s against 18.0 to 19.1 in the other three (one request in each, the
+  first of its start; before the fix 10.9 against 16.0 to 17.6, and the morning's token path 17.1 and 15.1 to 17.2).
+  The helper's check passes in each start (9.55e-5 and 3.75e-4 in `ram`; 9.72e-5 and 1.16e-5 in the others).
+- The answers on Maya-M (`a1/patterns-maya-m.log` and `a1/patterns-maya-m-2.log` of the goal's record, both before
+  the fix; `sycl/tests/known_patterns.py`, `p2p` on both sides): the engine from before this goal, token by token, passes 12 of the 15 and fails
+  remainder-2027-by-7, change-word-problem and count-fruits; this one, in batches, passes 11 of 15 in two starts, the
+  same eleven word for word the reference's. Lost in both: count-primes-10-to-30, "11" against "11, 13, 17, 19, 23,
+  29". On XS the same pattern passes token by token and fails in most batched starts - one of the three counting
+  patterns the kernel-on path fails - and on Maya-M the same, now that its prompts take that path. On the fixed engine
+  a third comparison (`a1/patterns-maya-m-fix.log`, 20:38 UTC) gave the same: 11 of 15, the reference 12, the eleven
+  word for word, count-primes-10-to-30 lost; the port's slowest answer 25.5 s.
+
+- **Measured again: XS beside the helpers, on the fixed engine** (the evening; three starts of `ram` and `ssd`, five
+  of `p2p`, two of `helper`; `a1/facts-table-xs-fix.txt`, `-fix2.txt`, `-fix3.txt`, `-fix4.txt` and
+  `-interleave.txt`; item 29's table is the day before's, on the engine before the kept expert):
+
+  | `helper_prompt` | tier pinned | memory after the start | decode, 512 tokens | 2K prompt | 8K prompt | needles | known answers |
+  |---|---|---|---|---|---|---|---|
+  | `ram` | 35.63 GB (7038 slots) | 17.7 to 18.0 GB | 20.9, 24.9 and 27.8 tokens/s | 13 s (12 in the first start) | 20 s (22 in a third) | both | 12 of 15 |
+  | `ssd` | 5.97 GB (1176 slots) | 47.7 to 47.9 GB | 23.2 and 27.3 | 27 s | 29 s (30) | both | 12 of 15 |
+  | `p2p` | 5.97 GB | 47.5 to 47.8 GB | 23.8 to 27.4 | 13 s | 20 s | both | 12 of 15 in five starts |
+  | `helper` | 5.97 GB | 45.6 to 45.8 GB | 26.4 and 26.0 | 7 s | 24 s (25) | both | 12 of 15 in two starts |
+
+  The day before's rows (item 29; the same warm order as the fix): `ram` 28.0 tokens/s, 13 s, 20 s, 13 of 15; `ssd`
+  24.4, 27 s, 29 s, 13 of 15; `p2p` 27.9, 13 s, 20 s, 13 of 15; `helper` 26.5, 7 s, 22 s, 13 of 15 (12 in a first
+  start). On the narrow lead a 2K prompt's chunk: 7.8 s in `ram`, 12.9 in `ssd`, 8.0 in `p2p` and 3.3 in `helper`
+  (7.9, 13.0, 8.5 and 3.2). The helpers hold 2794 and 3068 experts, 13.99 and 15.67 GiB (2792 and 3068, 13.98 and
+  15.67). The prompts and the decodes are level with the day before's rows.
+
+  The known answers, counted by a script over every start's `answers.json` (twenty starts with the patterns):
+  `count-words` ("14") and `count-fruits` ("6") fail on this batched path in all twenty. `count-primes-10-to-30`
+  passes or fails by engine: the day before's engine (cc2e4d2aff66) 4 of 4 (`ram`, `ssd`, `p2p`, `helper`); the
+  engine from before this goal (e01513e39479, the identifier order) 4 of 4 this evening; this tree before the fix
+  (the identifier order) 2 of 3 (its `p2p` of the afternoon "11"; `helper` and p2p-keep-test "6"); the fixed engine
+  (af8580f1dd40) 2 of 9, `helper` twice "6" and "5" or "11" in five starts of `p2p` and one each of `ram` and
+  `ssd`. In `helper` the fixed engine loses `remainder-2027-by-7` in both starts ("1"; it passes in the other
+  eighteen): the pattern this model holds weakly in `helper` (item 29: sampled twenty times at temperature 1, 4 came
+  7 and 8 times in the other modes and not once in `helper`).
+
+  The alternating run (`a1/xs-interleave.sh`, 20:49 to 21:19 UTC: D F F D D F F D, `p2p` with the patterns, D =
+  engine-before-g011, F = the fixed engine): D 13 of 15 in four starts (24.1, 27.6, 23.8, 27.7 tokens/s; 13 s at
+  2K; 20, 20, 22, 20 s at 8K), F 12 of 15 in four (23.8, 27.3, 27.1, 27.3; 13 s; 20 s) - two orders of the seventy
+  if the engines were alike. So this line's engine and the engine from before it do not agree on one weakly held
+  answer in `p2p` on XS. The two binaries differ by the merge of main, the two steps and the fix, and which of them
+  moves that token is not told apart here; this tree before the fix failed it in its one start in this mode. A road
+  from the warm order to a decode's numbers is measured: with the order wrong the processor lane took 103 of a
+  token's experts against 66, in 52.7 against 36.7 ms (`a1/bench-abba-new-4.engine.log` against
+  `a1/bench-abba2-new-4.engine.log`), and the host's products are not the GPU kernel's. In the runs with helpers the
+  engine prints no such counter (the bench alone prints `glm stat`).
+
+**The landing (on 967baa55, 2026-12-06 - the fix of the warm order with `main` at v1.2.4 merged in; the gates on eee96e06 and on 83e018f4 before it were superseded).**
+
+- Maya's Python suites on this tree beside `main`'s own at v1.2.2 (a throwaway checkout of 2d09df1a): `serve` 1612
+  tests and `tools` 1800 fail exactly the three `main`'s own fail (1568 and 1777 tests):
+  `serve.test_telemetry.ReaderProcess.test_a_crash_says_its_last_words`,
+  `test_maya_hip.HipSetupTests.test_first_run_without_backend_picks_hip_on_an_amd_only_pc` and
+  `test_setup_hy4.Fit.test_the_step`. Run again on the merged tree beside `main`'s own at v1.2.4 (`a1/pysuites2-status.log`):
+  the same three, the same counts (1612 and 1800 against 1568 and 1777), none on this tree alone. DeepSeek's engine was
+  linked apart for the first gate's tree (16:17 to 16:46,
+  exit 0); the gates since link every executable themselves, DeepSeek's engine included.
+- **A defect of the last goal, found behind the two-card decode and fixed (the line's fourteenth commit).** The
+  first series of this landing decoded at 13.8 to 15.8 tokens/s for both of its engines, under the 15.2 to 17.3 of
+  2026-12-05. The saved engine of that day (G001's `engine-f6b6c4a6/maya`, the first merge's binary) run beside this
+  tree's in a balanced order - new, saved, saved, new - read 15.7 and 15.4 tokens/s against 16.4 and 16.6, the prompts
+  level, the drafts' acceptance alike. The engines' own lines told it: a VRAM hit rate of 71.05 against 81.29 % on the
+  first decode after the warm-up prompt, then 73.3, 75.7, 74.7 against 75.4, 78.2, 74.6 %, and the warm-up prompt
+  staging 3036 experts against 2966 - as many experts in VRAM, not the same ones. The cause: `fast_warm_order()`
+  (glm_fast_path.cu; de9c908b moved the warm's order into it) lost the two lines that put the expert profile's pairs
+  first, and with `--expert-profile` the pack's prior file is not read either. Every start with a profile - the
+  setup's shipped one included - warmed its tiers in identifier order from that commit to the fix, and every table
+  measured in between (item 29's included) was measured so. The fix: the two lines back, and the engine says at its
+  warm-up which order its tiers filled in (`glm fast: CUDA0 the tiers fill in the expert profile's order`);
+  `sycl/tests/cold_starts.py` reads it and fails a start whose engine loaded a profile and filled them in any other
+  order. With the fix, the same balanced order: 16.9 and 17.0 against 16.0 and 17.0 tokens/s, and the counters from
+  token to token those of the engine from before the defect, counter for counter (81.29 % on that first decode, then
+  75.43, 78.19, 74.64 %; the same RAM fetches, promotions and processor-lane experts at each answer). The tables of
+  this item are the fixed engine's; under each stand the rows it replaces - Maya-M's measured with the defect, XS's
+  the day before's, on the engine before the kept expert.
+- **The paired series** (XS on two B60s without helpers, Maya's bench, three starts a side interleaved, each start's
+  engine read from the process that ran it; decode / 2K / 8K, tokens/s): the engine from before this line's two steps
+  (the last goal's gated binary e01513e39479, the defect in it) against the fixed engine (af8580f1dd40), old, new,
+  old, new, old, new - before 14.7 (14.6 to 16.7) / 156 / 381, 15.4 (15.1 to 15.9) / 161 / 394, 15.5 (15.0 to 16.8) /
+  160 / 387; new 15.9 (15.2 to 16.7) / 156 / 387, 17.4 (15.9 to 17.5) / 157 / 396, 17.1 (16.2 to 17.9) / 157 / 385.
+  The fixed engine above in all three pairs (8, 13 and 10 %), the prompts level; the medians 15.4 / 160 / 387 against
+  17.1 / 157 / 387. As first run that afternoon, before the fix and the defect in both engines (eb7ae8e81555 the new
+  one): before 15.6 / 162 / 397, 14.7 / 150 / 365, 13.8 / 148 / 363; new 15.8 / 154 / 385, 13.9 / 145 / 358,
+  13.9 / 148 / 363 - two engines alike under the same defect, in a session that fell from start to start for both. It
+  was that series, both under the 15.2 to 17.3 of 2026-12-05, that sent the search after the cause.
+- **The gate on 83e018f4, superseded by the one on this tree below** (21:19 to 22:00 UTC; exit 0; `a1/gate-status.83e018f4.log`, the first gate's kept as `gate-status.first.log`):
+  the build of every executable, DeepSeek's engine included, exit 0 at 21:48:49 in 10 steps - and the GLM engine after
+  it `af8580f1dd40`, the binary the day's measurements used, byte for byte (DeepSeek's `261fcb7267d8`); the pipeline's
+  selftests 3 of 3; the port's three tests (`copy_lane_test`, `elapsed_ms_test`, `kda_chunk_parity`) and DeepSeek's
+  three on each B60, 3 of 3 each, the three's sixteen lengths right on both; the label `sycl_glm` 15 of 15 on each
+  B60, `mmq_parity` with IQ3_S among them; the hand-over with both cards named; two 8K prompts with every setting on
+  answered with status 200 in 41.5 s and 30.7 s - and once more, after the QA had read the pack again, in 16.8 s and
+  15.2 s (`a1/gate-all-x8-again`; the engine's lines: 543 and 588 tokens/s, level with the first gate's 442 and 589).
+  The slow pair is told by the engine's own lines: the second prompt held the card 14.8 s against 14.6 s at the first
+  gate and waited as long again for its experts - the pack was no longer in the page cache after the evening's Maya-M
+  loads. The first request of a start is another extra that comes and goes: 41 s for a 15-token prompt in two starts
+  of the fixed engine that evening, 26 s of it before the chunk's first kernel (`a1/gate-all-x8/engine.log`,
+  `a1/gate-patterns-only-x8/sycl.server.log`); in six fresh starts with the two engines alternating
+  (`a1/first-request-status.log`) it took 4.5, 4.4 and 4.4 s on the engine from before this line and 3.8, 4.2 and 3.8 s
+  on the fixed one, the warm ones 0.3 to 0.8 s: level, and 100 ms less on the card with the fix (3135 to 3169 against
+  3232 to 3301 ms). The known-answer patterns against the engine from before this line, each as a server under the same settings,
+  run into clean directories after the gate (22:04 to 22:22 UTC; `a1/gate-again-status.log`, `a1/gate-wordwise.py` on
+  `gate-patterns-*`): with the port's settings on the x8 card 12 of 15 against 12, with everything on the x8 card 12
+  of 15 against 12, with everything on two B60s 13 of 15 against 13; none lost in any of the three, the same counting
+  patterns wrong on both engines; the answers word for word the same in 12, 10 and 11 of the fifteen, the others
+  generated programs worded differently with both passing. The gate's own three comparisons had started no engine:
+  `known_patterns.py` found the first gate's answer files in its directories and resumed from them - three
+  comparisons that start two engines each, stamped a second apart; the script clears the directories now, and the
+  first gate's are kept as `gate-patterns-*.first-gate`. The QA of both engines through the server: 21 of 23 for GLM
+  and 21 of 23 for DeepSeek, the two that fail being the same two as at the earlier gates - checks of this branch's own,
+  written before `main` changed the behaviour they expect (`cli-help`: the `--backend` list, which gained `intel`;
+  `adv-empty-messages`: an empty `messages` list, which the server now refuses with 400).
+- **`main` at v1.2.4 merged in after the fix (967baa55, the line's fifteenth commit).** The landing stopped at its guard
+  on main: origin's had moved to 5baf9f1a (v1.2.4) from the 2d09df1a (v1.2.2) the line had merged. Main's v1.2.3 and
+  v1.2.4 - speed for Qwen4-35B-A3B on maya-qwen4moe, 28 commits - are 41 files under `src/qwen4moe`, with `VERSION`,
+  `CHANGELOG.md` and `tools/qwen4/gpu_compile_check.sh`; none of them among the sources the port twins (99 named by its
+  122 twins and 7 more in its migration script), so no twin moves. The changelog's entry was resolved by hand above
+  v1.2.4's and v1.2.3's; Maya's parity inventory is clean on the merged tree without rewriting (117 rows, 1739 items).
+  `ninja -n` on it lists a configure step and twelve links, so the gate was run again on this tree - and its build's GLM
+  engine came out `af8580f1dd40`, the gated engine of 83e018f4 byte for byte (`a1/engine-83e018f4/maya`, `cmp`): the
+  engine every table of this item ran on. DeepSeek's engine links to another hash with each commit (its build id).
+- **The gate on this tree** (22:38 to 23:36 UTC; exit 0; `a1/gate-status.log`): the build of every executable,
+  DeepSeek's engine included, exit 0 at 23:08:16 in 13 steps, 0 errors, and the GLM engine after it `af8580f1dd40` -
+  the binary the day's measurements used, byte for byte (DeepSeek's `d36086cbef6d`); the pipeline's selftests 3 of 3;
+  the port's three tests and DeepSeek's three on each B60, 3 of 3 each, the three's sixteen lengths right on both; the
+  label `sycl_glm` 15 of 15 on each B60 (23:11:21 and 23:12:48); the hand-over with both cards named; two 8K prompts
+  with every setting on, status 200 in 15.8 s and 15.1 s - the first gate's were 20.4 and 15.2 s, and the superseded
+  gate's 41.5 and 30.7 s with the pack out of the page cache. The known-answer patterns against the engine from before
+  this line, each as a server under the same settings, both engines started in each (no side resumed from old files;
+  six minutes a comparison; `a1/gate-wordwise.py` on `gate-patterns-*`): with the port's settings on the x8 card 12 of
+  15 against 12, with everything on the x8 card 12 of 15 against 12, with everything on two B60s 13 of 15 against 13;
+  none lost in any of the three, the same counting patterns wrong on both engines; the answers word for word the same
+  in 11, 11 and 11 of the fifteen, the others generated programs worded differently with both passing. The QA of both
+  engines through the server: 21 of 23 for GLM and 21 of 23 for DeepSeek, the two that fail being the same two as at
+  the earlier gates (`cli-help`, `adv-empty-messages`: checks of this branch's own, whose expectations `main`
+  changed).

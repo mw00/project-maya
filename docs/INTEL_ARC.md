@@ -461,7 +461,7 @@ no more than its part's host tier, and Maya-M was the first model here with more
 38.8 GB) than that tier held. On XS they all fit: the MI50s own 5862 experts in 29.66 GiB of VRAM, each of them a
 second copy of an expert of the host tier. Maya-M on the two B60s alone starts and is slow - 2.0 to 3.7 tokens/s with
 50 to 67 % of the routed experts found in the cards' expert cache, and a prompt of about 1450 tokens read in 224 to
-265 s. The
+265 s token by token, then the only path for it (in batches since 2026-12-06; not measured on the two cards alone). The
 numbers and what a change would cost are in the ledger (`bench/results/2026-12-02-arc-pro-b60-sycl/
 optimization-ledger.md`, item 28). What changed the next day is the next paragraph, and its measured passage.
 
@@ -494,26 +494,41 @@ an expert larger than the link's 64 MiB stage (every insert of a planned helper 
 program built before the change, by name. The prompt exchange needs `MAYA_GLM_LINK_PROMPT` not to be 0.
 
 **Measured: XS with an MI50 beside each B60 (2026-12-06, through the server; a 32K context, two slots).** The
-figures are the engine's own lines; the goal's record has the tables (`facts-table-xs.txt`, `chunk-lines-xs.txt`):
+figures are the engine's own lines - the fixed engine's ("The tiers fill in the expert profile's order" below), three
+starts of `ram` and `ssd`, five of `p2p`, two of `helper`; under the table the day before's rows (the goal's record
+has them all: `facts-table-xs-fix*.txt`, `facts-table-xs-interleave.txt`):
 
 | `helper_prompt` | tier pinned | memory left after the start | decode, 512 tokens | 2K prompt | 8K prompt | needles | known answers |
 |---|---|---|---|---|---|---|---|
-| `ram` | 35.62 GB (7038 slots) | 17.3 GB | 28.0 tok/s | 13 s | 20 s | both | 13 of 15 |
-| `ssd` | 5.97 GB (1176 slots) | 47.5 GB | 24.4 tok/s | 27 s | 29 s | both | 13 of 15 |
-| `p2p` | 5.97 GB | 47.6 GB | 27.9 tok/s | 13 s | 20 s | both | 13 of 15 |
-| `helper` | 5.97 GB | 45.4 GB | 26.5 tok/s | 7 s | 22 s | both | 13 of 15 (12 in a first start) |
+| `ram` | 35.63 GB (7038 slots) | 17.7 to 18.0 GB | 20.9, 24.9 and 27.8 tok/s | 13 s (12 in the first start) | 20 s (22 in a third) | both | 12 of 15 |
+| `ssd` | 5.97 GB (1176 slots) | 47.7 to 47.9 GB | 23.2 and 27.3 tok/s | 27 s | 29 s (30) | both | 12 of 15 |
+| `p2p` | 5.97 GB | 47.5 to 47.8 GB | 23.8 to 27.4 tok/s | 13 s | 20 s | both | 12 of 15 in five starts |
+| `helper` | 5.97 GB | 45.6 to 45.8 GB | 26.4 and 26.0 tok/s | 7 s | 24 s (25) | both | 12 of 15 in two starts |
+
+The day before's rows, on the engine before the kept expert (with the same warm order as the fix): `ram` 28.0
+tokens/s, 13 s, 20 s, 13 of 15; `ssd` 24.4, 27 s, 29 s, 13 of 15; `p2p` 27.9, 13 s, 20 s, 13 of 15; `helper` 26.5,
+7 s, 22 s, 13 of 15 (12 in a first start). The prompts and the decodes are level with those rows. The known answers
+are not, by one pattern. `count-words` ("14") and `count-fruits` ("6") fail on this batched path in every start on
+record; `count-primes-10-to-30` is the third failure in every start of the fixed engine outside `helper` - where the
+remainder of 2027 by 7 is instead ("1", in two starts) - and it passed in the day before's four starts and in four
+starts of four of the engine from before this line on the same evening, the two engines alternating with the fixed
+one (13, 12, 12, 13, 13, 12, 12, 13; the prompts and the decodes level, 23.8 to 27.7 tokens/s on both sides). Its
+first token is weakly held, and which experts the processor lane computes in a decode differs with the warm order
+("The tiers fill in the expert profile's order" below).
 
 Each helper was asked first and took the experts it took before the change (13.98 and 15.67 GiB of the 31.32 GiB
-its card has; 14.00 in `helper`'s second start), so 29.7 GB of pinned memory is given back. The helper's self-check (`MAYA_GLM_HELPER_CHECK=4`, its limit
+its card has; 14.00 in `helper`'s second start; 13.99 on the fixed engine), so 29.7 GB of pinned memory is given back. The helper's self-check (`MAYA_GLM_HELPER_CHECK=4`, its limit
 `MAYA_GLM_HELPER_CHECK_TOL=1e-2` for this pair of makers' kernels) had every sampled copy sent back over the link
 equal to the pack's bytes; the sums within 1.2e-4 and 9.6e-5 of the lead's own. On a 2K prompt the narrow lead's
-chunk took 7.9 s in `ram`, 13.0 in `ssd` (10.0 of them waited on the disk), 8.5 in `p2p` and 3.2 in `helper` - there
+chunk took 7.8 s in `ram`, 12.9 in `ssd`, 8.0 in `p2p` and 3.3 in `helper` on the fixed engine (7.9, 13.0 - 10.0 of
+them waiting on the disk - 8.5 and 3.2 as first measured) - there
 the lead streams a tenth of the bytes, its helper's rows being computed on the MI50. Decode is the same work in the
 four modes and its rate spreads with the start more than with the mode: thirteen probes from 23.5 to 34.7 tokens/s.
 
-`ssd` and `p2p` lose none of `ram`'s verdicts and word 12 of its 13 passes alike. `helper` lost one in a first start
+In the day before's starts `ssd` and `p2p` lose none of `ram`'s verdicts and word 12 of its 13 passes alike; on the fixed
+engine all four modes pass 12 of 15, the three counting patterns failing outside `helper`. `helper` lost one in a first start
 and none in a second - the remainder of 2027 divided by 7, weakly held by this model: 4 in the other modes, 2 in
-that start - and words 9 and 10 of the 13 alike. Sampled twenty times at temperature 1 in that start, 4 came 7 and 8
+that start - and words 9 and 10 of the 13 alike; on the fixed engine it lost it in both of its starts ("1"). Sampled twenty times at temperature 1 in that start, 4 came 7 and 8
 times in the other modes and not once in `helper`. The cause is measured: the helper program's prompt products are less exact than its decode products -
 through the exchange's call the same experts' sums are 1.55 % and 0.47 % from its own decode call's (the decode
 call's 1.2e-4 from the lead's) - and that is the integrated helper's prompt call too. The self-check covers that
@@ -537,9 +552,11 @@ the figures of `p2p` without the switch.
 
 **Measured: Maya-M with the same helpers (2026-12-06, through the server).** It starts in every mode now, `ram`
 included: an expert the helper takes that has no slot in the tier goes to it through the link's stage, which before
-ended the start. Its experts are of types the port's prompt path does not cover ("glm prefill: CUDA0 has no prompt
-path (not covered: blk.3 experts (types 22/21) ...) - token by token"), so every mode reads a prompt a token at a
-time, at about the decode's pace: on this model the setting changes what the start pins, not a prompt's time.
+ended the start. Until the afternoon of that day its experts were of types the port's prompt path did not cover
+("glm prefill: CUDA0 has no prompt path (not covered: blk.3 experts (types 22/21) ...) - token by token"), so every
+mode read a prompt a token at a time, at about the decode's pace: the setting changed what the start pins, not a
+prompt's time. The rows are the token path's, kept as what the batched path is measured against ("Maya-M's prompts
+read in batches" below).
 
 | `helper_prompt` | tier pinned | memory left after the start | decode, 256 tokens | 2K prompt | 8K prompt | needles |
 |---|---|---|---|---|---|---|
@@ -560,6 +577,58 @@ its prompt call is 0.29 % and 0.59 % from the helper's own decode call. The deco
 start (a story, the first); a second start of each mode did not repeat `helper`'s 15.1: a counting text decoded at
 24.7 to 25.6 tokens/s in the three modes and at 20.0 in `ram`, a story after it at 17.9 to 18.2 against 12.5. The
 numbers are the ledger's, item 29.
+
+**Maya-M's prompts read in batches (2026-12-06).** The port's MMQ kernel decodes IQ3_S since that day - the type
+of Maya-M's down matrices; its gate and up matrices are IQ2_S, which it read already - so no mode prints the "has
+no prompt path" line, and every prompt is read in chunks. Measured through the server, three requests a mode (the engine's
+own lines) - first that afternoon, then again in the evening with the tiers in the expert profile's order ("The
+tiers fill in the expert profile's order" below), and these are that engine's; as first measured, with the tiers in
+identifier order: `ram` 35.6 s, 42 s, 46 s, 10.9 tokens/s; `ssd` 28.0 s, 74 s, 75 s, 16.0; `p2p` 9.9 s, 24 s, 32 s,
+17.6; `helper` 2.3 s, 8 s, 27 s, 17.3:
+
+| `helper_prompt` | 35 tokens | 2K prompt | 8K prompt | decode, 256 tokens | needles | memory left after the start |
+|---|---|---|---|---|---|---|
+| `ram` | 22 s | 40 s (51 tok/s) | 44 s (185 tok/s) | 13.5 tok/s | both | 14.2 GB |
+| `ssd` | 27 s | 74 s (28 tok/s) | 75 s (109 tok/s) | 18.5 tok/s | both | 39.2 GB |
+| `p2p` | 10 s | 24 s (85 tok/s) | 33 s (247 tok/s) | 19.1 tok/s | both | 39.1 GB |
+| `helper` | 3 s | 9 s (226 tok/s) | 28 s (291 tok/s) | 18.0 tok/s | both | 36.6 GB |
+
+Against the token path's 125 to 139 s for 2K tokens and 505 to 522 s for 8K: 3 to 19 times faster. **A short prompt
+is slower in three of the four modes.** A batched prompt is bound by the experts it stages, and a prompt of any
+length routes nearly every expert: on one card 31 to 35 GB go over the bus for a 2K or an 8K prompt alike in `ram`,
+`ssd` and `p2p` - in `ram` 17 to 18 GB of helper-owned experts out of the tier and 14 to 16 GB of the experts that
+fit nowhere, from the disk; in `ssd` 29 to 30 GB of a helper's experts from the pack; the same count in `p2p`, where
+the line's bucket counts the link's stage too - and 3 to 4 GB in `helper`, where the helper computes its own
+experts' rows. So the 35 tokens the token path read in 3 s take 22 s in `ram` (the default), 27 s in `ssd` and 10 s
+in `p2p`, and 3 s in `helper` (36 s, 28 s and 10 s, and 2.3 s before the fix). For Maya-M beside the helpers `helper`
+is the setting for every length of prompt; for chat-sized prompts in the other three, `--prefill 0` reads them
+token by token as before, at about 16 tokens/s. The `ram` start's one decode read 13.5 tokens/s against 18.0 to
+19.1 in the other three (one request in each, the first of its start: not told apart from the spread between
+starts). The helper's check passes in each start (9.55e-5 and 3.75e-4 in `ram`; 9.72e-5 and 1.16e-5 in the others).
+On the fifteen known-answer patterns, in `p2p` on both sides, the fixed engine gives what this tree gave before the
+fix in two comparisons: 11 of 15 against the engine from before this line reading token by token, the same eleven word
+for word, `count-primes-10-to-30` lost; the other passes 12 and fails three of its own (a remainder, a word problem
+and a fruit count).
+
+**The tiers fill in the expert profile's order (a defect of 2026-12-06, found and fixed the same evening).** At a
+start the warm-up fills VRAM with the experts a profile ranks first (`--expert-profile`; the setup passes its
+shipped one to every model), the pack's `expert_prior.txt` without one, identifier order without either. When that
+order moved into a function of its own for the helper's planning, the two lines that put the profile's pairs first
+did not come along: for a day every start with a profile warmed its tiers in identifier order - as many experts in
+VRAM as before, but not the most-routed ones - and no line said so. The tables above were first measured that way.
+What gave it away was the decode on two B60s without helpers, four to seven per cent under the engine of the day
+before in Maya's bench (15.7 and 15.4 tokens/s against 16.4 and 16.6, the two engines interleaved in one session):
+the engines' own lines showed 71 against 81 per cent of the routed experts found in VRAM on the first decode after a
+prompt. With the two lines back the same comparison reads 16.9 and 17.0 against 16.0 and 17.0, and the engine's
+counters from token to token - experts found in VRAM, fetched from RAM, promoted, taken by the processor lane - are
+the engine from before the defect's, counter for counter - with the order wrong the processor lane took 103 of a
+token's experts against 66, in 52.7 against 36.7 ms. The host's products are not the GPU kernel's, so a token's numbers
+depend on which experts the warm-up put in VRAM, and an answer the model holds weakly can come out otherwise from one
+order to the next: on XS in `p2p` with the two helpers, on the evening of the fix, the engine from before this line
+passed `count-primes-10-to-30` in four starts of four and the fixed one in none of four, the two alternating
+(`count-words` and `count-fruits` fail on both). Since the fix the engine says at its warm-up which order
+its tiers filled in (`glm fast: CUDA0 the tiers fill in the expert profile's order`), and `sycl/tests/cold_starts.py`
+fails a start whose engine loaded a profile and filled them in any other order.
 
 ## Several conversations at once
 
@@ -663,11 +732,12 @@ refuses them together).
   reference's: on one B60 in six of ten starts, on two B60s in three of six, with the MI50 helpers in every start so far. A prompt
   read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"
   above).
-- Maya-M starts beside the helpers since 2026-12-06, but reads its prompts a token at a time in every mode, at about
-  16 tokens/s (2038 tokens in two minutes, 8157 in eight and a half), because its experts are of types the port's prompt
-  path does not cover; the four prompt sources change what its start pins (40.3 GB of tier in `ram`, 8.6 GB in the
-  others), not a prompt's time - and whether the disk is read: `ram` still reads at a route the experts that fit
-  neither its helpers nor its tier, the three others read none ("The helper planned first" above). On the two B60s
+- Maya-M's short prompts beside the helpers are slower read in batches than token by token in three of the four
+  prompt sources: 35 tokens take 36 s in `ram` (the default), 28 s in `ssd` and 10 s in `p2p`, against 3 s token by
+  token, because a prompt of any length stages nearly every expert's weights; in `helper` 2.3 s. Its long prompts
+  are 3 to 19 times faster in batches (a 2K prompt in 8 to 74 s, an 8K prompt in 27 to 75 s: "Maya-M's prompts read
+  in batches" above). `ram` still reads at a route, and in its prompts, the experts that fit neither its helpers nor
+  its tier; `ssd` reads a helper's experts from the pack in a prompt; `p2p` and `helper` read none. On the two B60s
   alone it decodes at 2.0 to 3.7 tokens/s ("A model too big for the cards together").
 - `helper` (`helper_prompt`) computes a prompt's helper-owned rows with the helper program's prompt products, which
   are not its decode products: on XS, where the MI50's prompt call is up to 1.55 % from its own decode call's, an
