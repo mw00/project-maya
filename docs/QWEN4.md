@@ -269,7 +269,8 @@ and `/health`.
   step 9, D3).
 - **Drafting**: MTP and prompt-lookup drafting work on the CPU and the GPU (the same greedy tokens as without);
   `--drafting auto` drafts on a GPU and measures each choice when the server sends draft ids.
-- **Pictures**: the tower and the mmproj loader are here and tested, but the engine has no `--mmproj` flag yet.
+- **Pictures**: `--mmproj mmproj-BF16.gguf` reads pictures on the CPU and the GPU backends (the tower runs on the
+  CPU; its rows go to whichever backend reads the text); the tower on the GPU and video are not built.
 
 **These may follow the merge** (plan section 6, D3):
 

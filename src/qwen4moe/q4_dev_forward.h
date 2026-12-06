@@ -100,6 +100,8 @@ enum : int32_t {
     q4fb_cols_put,     // y[r][k0 + i] = a[r][i] (ldy; a's rows lda apart, 0: n): tensor parallel's rows, rows T, n
     q4fb_kv_stage,     // KV streaming: words 0 .. n-1 from kv.k_off of the pages pool0 .. n_pools-1 of the slot into
                        // y (u32 words, page k at k * n): one layer's K, V and pooled keys staged in VRAM, T pages
+    q4fb_steer,        // a steering direction w on rows y[T][n]: add (kern 1) y += alpha * w, or project y -= alpha *
+                       // (y . w) * w (the dot summed in order: q4_steer.h steer_row's arithmetic), one thread a row
     q4fb_n_ops
 };
 
@@ -157,6 +159,15 @@ struct q4_fwd {
     std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
     std::vector<q4_fwd_tp> tp;            // tensor parallel: per device (index = device; entry 0 unused)
     std::vector<q4_fwd_htp> htp;          // tensor parallel by heads: per device (empty: the heads not split)
+    // steering this step (q4_backend.h steer_table): [0] the control vector, after every layer's FFN write on every
+    // residual stream; [1] the refusal direction, out of each of a layer's two writes. dir: [n_layer][E] on the
+    // device; scale: per layer (0: not steered); on: this call runs with it
+    struct steer_ref {
+        const float *              dir   = nullptr;
+        const std::vector<float> * scale = nullptr;
+        bool                       add   = false;
+        bool                       on    = false;
+    } steer[2];
     // pinned host memory for the MoE routing's round trip on the first device: the router's rows come back into its
     // first pin_probs bytes, and a layer's tables go out from the rest (a bump area, reset after the router's rows
     // are read: every copy out of it queued before has run by then). Null: pageable copies (synchronous)

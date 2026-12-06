@@ -1210,7 +1210,7 @@
     "flag:--tp-ffn-rows",
     "setting:IK2_TP"
    ],
-   "status": "done: --tp N over the first N of --gpus splits the heads - every attention layer's query and kv heads and every gated DeltaNet layer's key heads with the value heads that read them - each GPU with its heads' projections, K/V pages and recurrent state, the outputs gathered in head order (the same bits as one GPU); the output head splits by rows; KV streaming, state save / load, prefix reuse and restore points work on every GPU's heads. Where the heads cannot split (they do not divide, EXL3 projections) the large dense matrices split by rows instead. The main GPU is the first of --gpus (no --main-gpu flag); --tp-chunk / --tp-ffn-rows / IK2_TP are other engines' own tunings of their splits",
+   "status": "done: --tp N over the first N of --gpus splits the heads - every attention layer's query and kv heads and every gated DeltaNet layer's key heads with the value heads that read them - each GPU with its heads' projections, K/V pages and recurrent state, the outputs gathered in head order (the same bits as one GPU); the output head splits by rows; KV streaming, state save / load, prefix reuse and restore points work on every GPU's heads. EXL3 projections split by heads too (whole 128-row blocks of tiles, their svh). Where the heads cannot split (they do not divide) the large dense matrices split by rows instead. The main GPU is the first of --gpus (no --main-gpu flag); --tp-chunk / --tp-ffn-rows / IK2_TP are other engines' own tunings of their splits",
    "cuda": "head-split layers (q4_fwd_htp, attn_heads / gdn_heads, per-GPU local layouts) and row-split products (q4_tp_split, mm_split)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
@@ -1274,7 +1274,7 @@
     "branch:maya.py:needs_link_calibration",
     "branch:serve/server.py:ds4_one_gpu_switch_note"
    ],
-   "status": "planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in",
+   "status": "planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in. Not buildable on the development PC (NVIDIA only, no ROCm): the GPU library is one vendor's per process (gpu/q4g_ctx.cu), a mixed run needs both in one",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
@@ -1871,12 +1871,23 @@
     "gen:cvec",
     "key:cvec"
    ],
-   "status": "planned: 3A (control vectors, cvec)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: a control vector from llama.cpp's controlvector GGUF (--control-vector FILE, --control-vector-scaled FILE:SCALE, --control-vector-layer-range A B; GEN cvec=0|1; INFO cvec), added or projected on every residual stream after each steered layer's FFN write, on the CPU reference and the GPU backend (q4fb_steer: q4_steer.h's arithmetic in its order, the GPU's rows within the F32 bar of the CPU's); a request without cvec=1 reads exactly as without the file",
+   "cuda": "q4fb_steer (gpu/q4g_backend.cu), applied in the step (q4_dev_forward.cpp steer)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant) and the emulation: a random control vector changes the answer with cvec=1, cvec=0 is the plain run's tokens",
+   "qwen4moe": [
+    "--control-vector",
+    "--control-vector-scaled",
+    "--control-vector-layer-range",
+    "key:cvec",
+    "gen:cvec"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "ablation",
@@ -1893,12 +1904,25 @@
     "branch:serve/models.py:ablate_args",
     "branch:serve/models.py:ablate_choice"
    ],
-   "status": "planned: 3A (Refusal ablation: flags, INFO, GEN ablate; qwen4moe joins ABLATE_FAMILIES)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: refusal ablation (--ablate FILE, --ablate-default on|off, --ablate-layer, --ablate-scale; GEN ablate=0|1; INFO ablate, ablate_default): the direction projected out of each layer's two writes (the attention's, the FFN's) before they join the residual streams, on the CPU reference and the GPU backend (q4fb_steer), the GPU's rows within the F32 bar of the CPU's. The server's ABLATE_FAMILIES entry is the server's",
+   "cuda": "q4fb_steer (gpu/q4g_backend.cu), applied in the step (q4_dev_forward.cpp steer)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "the emulation (the GPU's ablated rows against the CPU reference's) and the CPU reference",
+   "qwen4moe": [
+    "--ablate",
+    "--ablate-default",
+    "--ablate-layer",
+    "--ablate-scale",
+    "key:ablate",
+    "key:ablate_default",
+    "gen:ablate"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "vision",
@@ -1920,19 +1944,22 @@
     "setting:MAYA_VIDEO_MAX_FRAMES",
     "branch:serve/server.py:vision_plan"
    ],
-   "status": "partial: the Qwen3-VL tower and the mmproj reader are built on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp) and oracle-tested against libmtmd (tests/qwen4moe/test_vision.cpp); the engine takes no --vision / --mmproj, INFO sends vision=none and GENI is refused (q4_serve.cpp), and the tower's VRAM (vision_room, --vision-gpu) and video are 3A (Vision), 4.9",
+   "status": "partial: pictures in a chat with --mmproj (INFO vision=qwen4moe and its geometry; GENI with an MMI1 file): the Qwen3-VL tower runs on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp, oracle-tested against libmtmd) and its rows go to the CPU or the GPU backend as embedding inputs with their M-RoPE positions (the GPU's rows within the F32 bar of the CPU's). The tower on the GPU (vision_room, --vision-gpu) and video are not built",
    "qwen4moe": [
+    "--mmproj",
+    "key:vision",
     "code:src/qwen4moe/q4_vision.h:class vision_tower",
     "file:src/qwen4moe/q4_mmproj.cpp"
    ],
    "note": "video goes through the same tower (3A); vision_lend is the row vision-lend",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "embedding-row steps (q4_dev_backend.cpp append, q4_dev_forward.cpp run); the tower: CPU",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "tested_on": "two RTX 5060 Ti (the FITQ quant, mmproj-BF16.gguf): a red and a green picture named right on one GPU and with --tp 2; the emulation",
    "test": [
-    "tests/qwen4moe/test_vision.cpp"
+    "tests/qwen4moe/test_vision.cpp",
+    "tests/qwen4moe/gpu/test_backend.cpp"
    ]
   },
   {

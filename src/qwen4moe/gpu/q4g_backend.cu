@@ -247,6 +247,26 @@ template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_row_entry(const
         const float mag = q4_sqrtf(m);
         const float sg  = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
         a.y[r]          = q4x_sigmoid(sg * mag);
+    } else if (OP == q4fb_steer) {  // row r of y: q4_steer.h steer_row, the same arithmetic in the same order
+        if (r >= a.T) {
+            return;
+        }
+        float *       row = a.y + (int64_t) r * a.n;
+        const float * dir = a.w;
+        if (a.kern != 0) {
+            for (int64_t j = 0; j < a.n; ++j) {
+                row[j] = row[j] + a.alpha * dir[j];
+            }
+            return;
+        }
+        float d = 0.0f;
+        for (int64_t j = 0; j < a.n; ++j) {
+            d = d + row[j] * dir[j];
+        }
+        const float k = a.alpha * d;
+        for (int64_t j = 0; j < a.n; ++j) {
+            row[j] = row[j] - k * dir[j];
+        }
     } else {  // q4fb_ple_conv: channel r of [history | the step's inputs], dilated by dil
         if (r >= a.n) {
             return;
@@ -443,6 +463,10 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
         Q4FB_ELEM(q4fb_qsa_keep, a.n, a.T)
         Q4FB_ELEM(q4fb_qsa_score, a.ldy, a.T)
 #undef Q4FB_ELEM
+        case q4fb_steer:
+            k = &q4fb_row_entry<q4fb_steer>;
+            Q4_LAUNCH(k, dim3(q4fb_cdiv((int64_t) a.T, q4fb_nt)), nt, 0, s, a);
+            break;
         case q4fb_ple_gate:
             k = &q4fb_row_entry<q4fb_ple_gate>;
             Q4_LAUNCH(k, dim3(q4fb_cdiv((int64_t) a.T * a.hc, q4fb_nt)), nt, 0, s, a);

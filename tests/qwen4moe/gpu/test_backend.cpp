@@ -750,6 +750,153 @@ void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     std::printf("  %-28s state written, read, copied and restored: the same bits\n", "tensor parallel (heads)");
 }
 
+// Pictures (embedding rows with M-RoPE positions, then text at the position after them): text, a 3 x 2 grid of rows,
+// text again, on the GPU backend against the CPU reference's rows (the F32 bar), and the next decode row
+void run_pictures(const std::string & name) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab, E = m->hp().n_embd;
+    q4::cpu_backend_options    co;
+    co.n_ctx     = 512;
+    co.n_seq_max = 1;
+    co.n_threads = 4;
+    auto                    cpu = q4::make_cpu_backend(*m, co);
+    q4::gpu_backend_options go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto gpu      = q4::make_gpu_backend(*m, go);
+    CHECK(gpu->info().embd_input, "%s: the GPU backend takes no embedding rows", name.c_str());
+    const std::vector<int32_t> a = tokens(5, (uint32_t) V, 21), b = tokens(4, (uint32_t) V, 22);
+    const int                  nx = 3, ny = 2, np = nx * ny;
+    std::vector<float>         rows((size_t) (np * E));
+    uint32_t                   seed = 5;
+    for (float & v : rows) {
+        seed = seed * 1664525u + 1013904223u;
+        v    = (float) ((seed >> 8) & 0xffff) / 65536.0f - 0.5f;
+    }
+    std::vector<int32_t> ppos;  // (t, y, x, z) a row: the picture at t = 5, y and x its grid
+    for (int y = 0; y < ny; ++y) {
+        for (int x = 0; x < nx; ++x) {
+            ppos.insert(ppos.end(), {5, 5 + y, 5 + x, 0});
+        }
+    }
+    std::vector<int32_t> bpos;  // the text after it continues at 5 + max(nx, ny)
+    for (size_t i = 0; i < b.size(); ++i) {
+        bpos.push_back(5 + std::max(nx, ny) + (int32_t) i);
+    }
+    const auto run = [&](q4::backend & be) {
+        const int32_t      s = be.seq_new();
+        std::vector<float> out, all;
+        q4::append_options o;
+        o.logits     = q4::logits_mode::all;
+        o.logits_out = &out;
+        q4::seq_input in;
+        in.n      = (int64_t) a.size();
+        in.tokens = a.data();
+        be.append(s, in, o);
+        all.insert(all.end(), out.begin(), out.end());
+        q4::seq_input pic;
+        pic.n    = np;
+        pic.embd = rows.data();
+        pic.pos  = ppos.data();
+        be.append(s, pic, o);
+        all.insert(all.end(), out.begin(), out.end());
+        q4::seq_input txt;
+        txt.n      = (int64_t) b.size();
+        txt.tokens = b.data();
+        txt.pos    = bpos.data();
+        be.append(s, txt, o);
+        all.insert(all.end(), out.begin(), out.end());
+        be.seq_free(s);
+        return all;
+    };
+    const std::vector<float> g = run(*gpu), c = run(*cpu);
+    check_n("picture rows (text, rows, text)", compare(g, c, V), 2e-5);
+}
+
+// Steering (q4_backend.h steer_table): a control vector (projected, and added) and a refusal direction, random unit
+// directions with scales on most layers, on the GPU backend against the CPU reference's rows (the same arithmetic,
+// q4_steer.h; the rest within the F32 bar), and the steered rows unlike the plain ones
+void run_steer(const std::string & name, int n_prompt) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const q4::hparams &        hp = m->hp();
+    const int64_t              V  = hp.n_vocab, E = hp.n_embd, nl = hp.n_layer;
+    q4::cpu_backend_options    co;
+    co.n_ctx     = 512;
+    co.n_seq_max = 1;
+    co.n_threads = 4;
+    auto                    cpu = q4::make_cpu_backend(*m, co);
+    q4::gpu_backend_options go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto gpu      = q4::make_gpu_backend(*m, go);
+    CHECK(gpu->steering(q4::steer_kind::control_vector) && gpu->steering(q4::steer_kind::ablation),
+          "%s: the GPU backend does not steer", name.c_str());
+    uint32_t   seed = 7;
+    const auto rnd  = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    };
+    const auto table = [&](q4::steer_kind kind, bool add, float scale) {
+        q4::steer_table t;
+        t.kind   = kind;
+        t.n_embd = (int32_t) E;
+        t.add    = add;
+        t.dir.assign((size_t) (nl * E), 0.0f);
+        t.scale.assign((size_t) nl, 0.0f);
+        for (int64_t l = 0; l < nl; ++l) {
+            double n2 = 0.0;
+            for (int64_t i = 0; i < E; ++i) {
+                t.dir[(size_t) (l * E + i)] = rnd();
+                n2 += (double) t.dir[(size_t) (l * E + i)] * t.dir[(size_t) (l * E + i)];
+            }
+            for (int64_t i = 0; i < E; ++i) {
+                t.dir[(size_t) (l * E + i)] /= (float) std::sqrt(n2);
+            }
+            t.scale[(size_t) l] = l % 3 == 2 ? 0.0f : scale;  // (some layers not steered)
+        }
+        return t;
+    };
+    const std::vector<int32_t> p = tokens(n_prompt, (uint32_t) V, 17);
+    const auto rows = [&](q4::backend & b, bool cvec, bool ablate) {
+        const int32_t s = b.seq_new();
+        q4::seq_input in;
+        in.n      = (int64_t) p.size();
+        in.tokens = p.data();
+        q4::append_options o;
+        o.logits = q4::logits_mode::all;
+        std::vector<float> out;
+        o.logits_out = &out;
+        o.cvec       = cvec;
+        o.ablate     = ablate;
+        b.append(s, in, o);
+        b.seq_free(s);
+        return out;
+    };
+    for (int mode = 0; mode < 2; ++mode) {  // the control vector projected, then added
+        const q4::steer_table cv = table(q4::steer_kind::control_vector, mode == 1, mode == 1 ? 0.5f : 0.8f);
+        const q4::steer_table ab = table(q4::steer_kind::ablation, false, 1.0f);
+        for (q4::backend * b : {cpu.get(), gpu.get()}) {
+            b->set_steer(cv);
+            b->set_steer(ab);
+        }
+        const std::vector<float> plain = rows(*gpu, false, false);
+        const std::vector<float> g     = rows(*gpu, true, true);
+        const std::vector<float> c     = rows(*cpu, true, true);
+        const row_cmp            cc    = compare(g, c, V);
+        check_n(mode == 0 ? "steered rows (project)" : "steered rows (add)", cc, 2e-5);
+        const row_cmp dp = compare(g, plain, V);
+        CHECK(dp.rel > 1e-3, "%s: the steered rows are the plain ones (rel %.3e)", name.c_str(), dp.rel);
+    }
+    gpu->clear_steer(q4::steer_kind::control_vector);
+    gpu->clear_steer(q4::steer_kind::ablation);
+}
+
 // Decode graphs (gpu_backend_options::graphs; ops seg_begin) and copies between devices without peer access (the
 // bounce slots, MAYA_Q4_GPU_NO_PEER=1): one device with graphs, and two devices with both, against one device eager -
 // prompt rows and n_dec greedy decode rows bit for bit (from the third decode step on a segment's graph replays)
@@ -818,6 +965,16 @@ int main(int argc, char ** argv) {
         run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 2);
     } catch (const std::exception & e) {
         CHECK(false, "expert parallel: %s", e.what());
+    }
+    try {
+        run_pictures(names[0]);
+    } catch (const std::exception & e) {
+        CHECK(false, "pictures: %s", e.what());
+    }
+    try {
+        run_steer(names[0], 8);
+    } catch (const std::exception & e) {
+        CHECK(false, "steering: %s", e.what());
     }
     try {
         run_graphs(names[0], 6, 5);

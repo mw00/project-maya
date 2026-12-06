@@ -584,7 +584,7 @@ class dev_backend final : public q4::backend {
         info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
         info_.experts_vram  = n_tier[0];
         info_.experts_ram   = n_tier[1];
-        info_.embd_input    = false;
+        info_.embd_input    = true;  // (pictures: the tower's rows, read like host-decoded token rows)
         info_.mtp           = mtp_;
         info_.kv_streaming  = kv_win_ > 0;
         info_.gpus          = ops_->n_devices();
@@ -635,6 +635,14 @@ class dev_backend final : public q4::backend {
             try {
                 ops_->release(0, p, q4_mem::device);
             } catch (...) {
+            }
+        }
+        for (void * p : steer_dev_) {
+            if (p != nullptr) {
+                try {
+                    ops_->release(0, p, q4_mem::device);
+                } catch (...) {
+                }
             }
         }
         for (void * p : {static_cast<void *>(pin_), static_cast<void *>(pin_logits_)}) {
@@ -752,6 +760,47 @@ class dev_backend final : public q4::backend {
     // --- state as bytes (docs/qwen4moe/STATE.md) --------------------------------------------------------------
     bool state_io() const override { return true; }
 
+    // --- steering (q4_backend.h steer_table): the direction rows on the device, applied in the step (q4fb_steer) ---
+    bool steering(q4::steer_kind) const override { return true; }
+
+    void set_steer(const q4::steer_table & t) override {
+        const q4::hparams & hp = m_.hp();
+        if (t.n_embd != (int32_t) hp.n_embd) {
+            throw error("steering: a direction of " + std::to_string(t.n_embd) + " values; the model's hidden size is " +
+                        std::to_string(hp.n_embd));
+        }
+        if (t.scale.size() > hp.n_layer_all || t.dir.size() < t.scale.size() * (size_t) t.n_embd) {
+            throw error("steering: the table's layers or directions do not fit the model");
+        }
+        const int k = (int) t.kind;
+        ops_->sync(L_);
+        if (steer_dev_[k] != nullptr) {
+            ops_->release(0, steer_dev_[k], q4_mem::device);
+            steer_dev_[k] = nullptr;
+        }
+        const size_t n = t.scale.size() * (size_t) t.n_embd;
+        steer_dev_[k]  = n > 0 ? ops_->alloc(0, n * sizeof(float), q4_mem::device) : nullptr;
+        if (n > 0) {
+            ops_->copy(L_, steer_dev_[k], t.dir.data(), n * sizeof(float));
+        }
+        steer_scale_[k]    = t.scale;
+        f_.steer[k].dir    = static_cast<const float *>(steer_dev_[k]);
+        f_.steer[k].scale  = &steer_scale_[k];
+        f_.steer[k].add    = t.add;
+        f_.steer[k].on     = false;
+    }
+
+    void clear_steer(q4::steer_kind kind) override {
+        const int k = (int) kind;
+        ops_->sync(L_);
+        if (steer_dev_[k] != nullptr) {
+            ops_->release(0, steer_dev_[k], q4_mem::device);
+            steer_dev_[k] = nullptr;
+        }
+        steer_scale_[k].clear();
+        f_.steer[k] = q4_fwd::steer_ref{};
+    }
+
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         check_seq(seq);
         const int64_t n = seqs_[(size_t) seq].cells.size();
@@ -797,17 +846,18 @@ class dev_backend final : public q4::backend {
         if (in.n < 0 || (in.n > 0 && in.tokens == nullptr && in.embd == nullptr)) {
             throw error("append: malformed input");
         }
-        if (in.embd != nullptr) {
-            throw error("append: this backend does not take embedding rows yet");
+        if (in.embd != nullptr && in.pos == nullptr) {  // (pictures: rows with their M-RoPE positions, q4_backend.h)
+            throw error("append: embedding rows need their positions");
         }
-        if (in.pos != nullptr) {
-            throw error("append: token inputs take no positions");
-        }
+        // this call's steering (append_options::cvec / ablate; a direction must be loaded)
+        f_.steer[0].on = opt.cvec && f_.steer[0].dir != nullptr;
+        f_.steer[1].on = opt.ablate && f_.steer[1].dir != nullptr;
+
         if (len0 + in.n > info_.n_ctx) {
             throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
                         std::to_string(info_.n_ctx));
         }
-        for (int64_t i = 0; i < in.n; ++i) {
+        for (int64_t i = 0; i < in.n && in.tokens != nullptr; ++i) {
             if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
                 throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
             }
@@ -857,7 +907,9 @@ class dev_backend final : public q4::backend {
                 }
                 q4_step_input si;
                 si.T      = T;
-                si.tokens = in.tokens + done;
+                si.tokens = in.tokens != nullptr ? in.tokens + done : nullptr;
+                si.embd   = in.embd != nullptr ? in.embd + done * (int64_t) m_.hp().n_embd : nullptr;
+                si.pos    = in.pos != nullptr ? in.pos + done * (in.embd != nullptr ? 4 : 1) : nullptr;
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
@@ -1945,6 +1997,8 @@ class dev_backend final : public q4::backend {
     int64_t                          adapt_seen_ = 0;  // inputs since the hot cache's last adapt
     bool                             graphs_     = false;  // decode graphs (graph_step)
     uint8_t *                        pin_        = nullptr;  // q4_fwd::pin (released with the backend)
+    void *                           steer_dev_[2] = {nullptr, nullptr};  // set_steer's direction rows
+    std::vector<float>               steer_scale_[2];
     float *                          pin_logits_ = nullptr;  // read_logits' pinned rows
     bool                             pin_logits_tried_ = false;
 };

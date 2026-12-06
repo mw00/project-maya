@@ -346,8 +346,9 @@ bool q4w_heads_ok(const q4::model & m, int n, std::string * why) {
         if (t == nullptr) {
             return true;
         }
-        if (q4::is_exl3_type(t->type) || q4::is_exl3_ring_type(t->type)) {
-            return no("tensor " + t->name + " is EXL3 (its tiles are not cut by rows yet)");
+        if (q4::is_exl3_ring_type(t->type) ||
+            (q4::is_exl3_type(t->type) && (rows % 128 != 0 || t->ne[1] % 128 != 0))) {
+            return no("tensor " + t->name + " is EXL3 and a GPU's rows of it are not whole blocks of 128");
         }
         if (t->fq != nullptr && (t->fq->out_block != 128 || rows % 128 != 0)) {
             return no("tensor " + t->name + " is FITQ and a GPU's rows of it are not whole blocks of 128");
@@ -1114,7 +1115,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             by_data[e.t->data] = &e;
         }
     }
-    p.heads_dev.assign((size_t) p.head_tp, std::vector<q4w_layer>(p.n_planned));
+    p.heads_dev.assign(p.head_tp > 1 ? (size_t) p.head_tp : 0, std::vector<q4w_layer>(p.n_planned));
     auto head_parts = [&](int d, stager & st) {
         const q4::hparams & hp = p.m->hp();
         const int           n  = p.head_tp;
@@ -1139,6 +1140,39 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             out.tp      = nullptr;
             out.n_out   = (int32_t) rows.size();
             out.ks_rows = h.n_out;  // (the K-split of the whole matrix: q4a_mm.h)
+            if (q4::is_exl3_type(h.type)) {  // EXL3: the rows' 16 x 16 tiles of every input tile, their svh, all suh
+                const int      K  = q4::exl3_bits(h.type);
+                const uint64_t tb = q4::exl3_tile_bytes(K);
+                const int64_t  kt = h.n_in / 16, nt = h.n_out / 16;
+                std::vector<int64_t> tn;  // the output tiles, in the part's order
+                for (size_t i = 0; i < rows.size(); i += 128) {
+                    if (rows[i] % 128 != 0 || i + 128 > rows.size() || rows[i + 127] != rows[i] + 127) {
+                        throw error("tensor " + e.t->name + ": a head's rows are not whole blocks of 128 (EXL3)");
+                    }
+                    for (int64_t j = 0; j < 8; ++j) {
+                        tn.push_back(rows[i] / 16 + j);
+                    }
+                }
+                std::vector<uint8_t> b((size_t) ((uint64_t) kt * tn.size() * tb));
+                for (int64_t ki = 0; ki < kt; ++ki) {
+                    for (size_t j = 0; j < tn.size(); ++j) {
+                        std::memcpy(b.data() + ((uint64_t) ki * tn.size() + j) * tb,
+                                    h.data + ((uint64_t) ki * (uint64_t) nt + (uint64_t) tn[j]) * tb, (size_t) tb);
+                    }
+                }
+                later(std::move(b), [&out](uint8_t * q) { out.data = q; });
+                std::vector<uint16_t> sv(rows.size());
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    sv[i] = h.svh[rows[i]];
+                }
+                const uint8_t * svb = reinterpret_cast<const uint8_t *>(sv.data());
+                later(std::vector<uint8_t>(svb, svb + 2 * sv.size()),
+                      [&out](uint8_t * q) { out.svh = reinterpret_cast<const uint16_t *>(q); });
+                const uint8_t * sub = reinterpret_cast<const uint8_t *>(h.suh);
+                later(std::vector<uint8_t>(sub, sub + 2 * (uint64_t) h.n_in),
+                      [&out](uint8_t * q) { out.suh = reinterpret_cast<const uint16_t *>(q); });
+                return;
+            }
             if (e.fq == nullptr) {  // a GGUF matrix: its rows as stored, gathered
                 const uint64_t       rb = h.row_bytes;
                 std::vector<uint8_t> b((size_t) (rb * rows.size()));
@@ -1458,7 +1492,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.fq_dev.resize((size_t) p.n_dev, nullptr);
             e.fq_dev[(size_t) d] = &p.fq_descs.back();
         }
-        if (d < p.head_tp) {
+        if (p.head_tp > 1 && d < p.head_tp) {  // (tensor parallel by heads only: else no device holds parts)
             head_parts(d, st);
         }
         st.finish();

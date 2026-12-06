@@ -191,8 +191,8 @@ two RTX 5060 Ti with the FITQ quant; "same tokens" means greedy tokens equal to 
 | Feature (the table's row) | main's maya-qwen4moe | this branch |
 | --- | --- | --- |
 | Runs with no GPU at all | yes | yes (FITQ too: the CPU product, section 3) |
-| Several GPUs | one card; `--gpus` ignored | `--gpus 0,1` (expert parallel) and `--tp N`; same tokens; INFO `gpus` |
-| Tensor parallel | no | `--tp N`: the heads split, each GPU its heads' K/V and state (section 5); same bits |
+| Several GPUs | one card; `--gpus` ignored | `--gpus 0,1` (expert parallel) and `--tp N`, for GGUF, EXL3 and FITQ; same tokens; INFO `gpus` |
+| Tensor parallel | no | `--tp N`: the heads split, each GPU its heads' K/V and state (section 5), EXL3 too (whole 128-row blocks of tiles); same bits |
 | Expert parallel | no | `--gpus 0,1`: each GPU computes the routed experts it holds, prompt and decode; same bits |
 | Experts over VRAM / RAM / SSD | yes, fixed at the start | yes, from the expert profile (`--profile`), the learned one written back |
 | Busy experts moved into VRAM while running | no | the hot cache (`--adapt-every`, on by default): +33 % decode on one GPU, same tokens |
@@ -202,12 +202,12 @@ two RTX 5060 Ti with the FITQ quant; "same tokens" means greedy tokens equal to 
 | MTP drafting | yes; `--drafting auto` off on a GPU (the backend named "cpu") | yes; auto drafts on a GPU (the real name) |
 | Prompt-lookup drafting | yes | yes |
 | Trained drafter | no, by design | no (the owner's decision stands) |
-| Pictures | CPU only | CPU only (not in this goal; no image section on the quant's card) |
+| Pictures | CPU only | on the GPU backend too: `--mmproj`, the tower's rows read as embedding inputs with their M-RoPE positions (a red and a green picture named right with FITQ on one GPU and with `--tp 2`); the tower itself runs on the CPU |
 | Several chats at once | yes | yes, on the GPU too (`--parallel 2`: same tokens) |
 | Saved conversations, restore points | yes | yes, the heads split included (state records byte for byte one GPU's) |
-| Control vectors, refusal ablation | CPU only | CPU only (not in this goal) |
+| Control vectors, refusal ablation | CPU only | on the GPU too (`q4fb_steer`, the CPU's arithmetic; rows within the F32 bar of the CPU's) |
 | Per-PC calibration | drafting only | drafting, and the learned expert profile beside the store |
-| Mixed AMD + NVIDIA | no | no |
+| Mixed AMD + NVIDIA | no | no: not buildable on this PC (NVIDIA only, no ROCm); the GPU library is one vendor's a process |
 | Tool calls, thinking, the three APIs | yes | yes |
 | Setup and picker | GGUF quants | GGUF, EXL3 4.0 bpw and FITQ 4.0 bpw (section 1) |
 
@@ -239,7 +239,8 @@ Speed, RTX 5060 Ti 16 GB cards (PCIe 3.0 x8, no peer access), greedy (`--ids`, `
 | unsloth UD-Q4_K_XL GGUF, `--gpus 0,1` | 20.6 s | 20.5 tokens/s | |
 | unsloth UD-Q4_K_XL GGUF, `--gpus 0,1 --tp 2` | 17.4 s | 21.6 tokens/s | |
 
-(The GGUF on one card still needs `MAYA_Q4_GPU_VRAM_MIB=13000`: without it the memory plan runs out of device memory
-at the start; on two cards and with the FITQ quant it does not.) A decode step is bound by the host's round trips -
+(The GGUF on one card starts without a VRAM cap now: 6,128 of its experts in VRAM, the same tokens as two cards; the
+upload had been giving every run without the heads split an unused copy of the trunk's head parts, 0.7 to 1 GB the plan
+did not count.) A decode step is bound by the host's round trips -
 the routing at every MoE layer, and the copies between the two GPUs without peer access - not by launches: GPU 0 is
 busy about three quarters of a decode step, and decode graphs do not change that (section 5).

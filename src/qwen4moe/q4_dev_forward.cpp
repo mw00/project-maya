@@ -914,9 +914,30 @@ struct runner {
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
         std::vector<float> probs((size_t) (T * ne));
-        if (f.pin != nullptr && probs.size() * sizeof(float) <= f.pin_probs) {  // (pinned: async, then a sync)
+        // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
+        // host waits for the rows alone and routes while the device works
+        const bool sh_pin = f.pin != nullptr && probs.size() * sizeof(float) <= f.pin_probs;
+        int        ev_rl  = -1;
+        if (sh_pin) {
             f.ops->copy(f.L, f.pin, B(B_RL), probs.size() * sizeof(float));
-            f.ops->sync(f.L);
+            ev_rl = f.ops->event_record(f.L);
+        }
+        const bool sh = L.down_sh.data != nullptr;
+        if (sh) {
+            const int64_t nsh = L.up_sh.n_out;
+            if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
+                throw error("GPU backend: a shared expert without its gate or gate projection is not built");
+            }
+            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+        }
+        if (sh_pin) {
+            q4_dev_wait(*f.ops, ev_rl);
+            f.ops->event_free(ev_rl);
             std::memcpy(probs.data(), f.pin, probs.size() * sizeof(float));
         } else {
             f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
@@ -1097,21 +1118,6 @@ struct runner {
                    f.dev_i32 + b);
             }
         }
-        // the shared expert (it reads the layer's input only): before the further devices' results are waited for,
-        // so this device works meanwhile
-        const bool sh = L.down_sh.data != nullptr;
-        if (sh) {
-            const int64_t nsh = L.up_sh.n_out;
-            if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
-                throw error("GPU backend: a shared expert without its gate or gate projection is not built");
-            }
-            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
-            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-            mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
-            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
-        }
         for (size_t k = 0; k < f.ep.size(); ++k) {  // the further devices' results into their slot rows
             if (ep_n[k] == 0) {
                 continue;
@@ -1138,12 +1144,29 @@ struct runner {
         f.fb->fb(f.L, c);
     }
 
+    // steering k (q4_fwd::steer) of layer il on rows y[n_rows][n]: nothing when this call runs without it or the
+    // layer has no direction (q4_steer.h steer_rows)
+    void steer(int k, int il, float * y, int64_t n_rows, int64_t n) {
+        const q4_fwd::steer_ref & s = f.steer[k];
+        if (!s.on || s.dir == nullptr || s.scale == nullptr || (size_t) il >= s.scale->size() ||
+            (*s.scale)[(size_t) il] == 0.0f) {
+            return;
+        }
+        q4a_fb a = fb0(q4fb_steer);
+        a.T      = (int32_t) n_rows;
+        a.n      = (int32_t) n;
+        a.y      = y;
+        a.w      = s.dir + (int64_t) il * n;
+        a.alpha  = (*s.scale)[(size_t) il];
+        a.kern   = s.add ? 1 : 0;
+        f.fb->fb(f.L, a);
+    }
+
     void run() {
         const q4w_views & V = f.plan->dev;
-        if (st.flags & q4_step_embd) {
-            throw error("GPU backend: embedding rows are not built yet");
-        }
-        if (!(st.flags & q4_step_tok_rows)) {
+        // the input rows come in the record: host-decoded token rows, or embedding rows (a picture's, with their
+        // positions); the trunk reads both alike
+        if (!(st.flags & (q4_step_tok_rows | q4_step_embd))) {
             throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
         }
         q4a_fb e = fb0(q4fb_embed);
@@ -1173,11 +1196,14 @@ struct runner {
             } else {
                 attn((int) il, L);
             }
+            steer(1, (int) il, B(B_BLK), T, d.E);  // the refusal direction out of the attention's write
             hc_combine();
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
             moe((int) il, L);
+            steer(1, (int) il, B(B_BLK), T, d.E);  // ... and out of the FFN's
             hc_combine();
+            steer(0, (int) il, B(B_RES), T * d.hc, d.E);  // the control vector on every residual stream
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
