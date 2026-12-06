@@ -1180,6 +1180,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                      src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
       target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
       target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
+      # (local, 2026-12-01) a TP2 decode window's all-reduce latency: host / ar2 / peer transports, and exactness
+      add_executable(ds4_ar_decode_latency EXCLUDE_FROM_ALL tests/ds4_ar_decode_latency.cu
+                     src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
+      target_include_directories(ds4_ar_decode_latency PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+      target_link_libraries(ds4_ar_decode_latency PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
