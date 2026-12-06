@@ -19,7 +19,7 @@
 #define Q4_MOEF_AMPERE_TYPES(X)
 #endif
 
-inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere) {
+inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere = false) {
 #if !defined(Q4_GPU_CUDA)
     (void) ampere;
 #endif
