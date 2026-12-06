@@ -1432,6 +1432,7 @@ other types, MiniMax's kernels and AMD (HIP) are unchanged.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_IQ_PERSIST` | on (CUDA, compute capability 8.0 and up) | `0`: the full grids for IQ1_S / IQ1_M / IQ2_S as before (a block a tile, each loading the codebook); the same answers; `1` turns them on for older cards too (a V100 runs about 2% slower with them). `DS4_IQ_RP=4` or `DS4_IQ_AHEAD=1` also keep the full grids for the IQ1 types' token kernels |
+| `MAYA_IQ_DN_PAIR` | off | `1`: `down_kernel`'s PAIR form (4 rows a warp, 8 lanes a row, each lane keeping `kb = lane, lane + 16, ..` and `kb = lane + 8, lane + 24, ..` in two sums added before `lanes_sum<4>` - the same bits as `RW=2`, no extra VRAM) for token-window `IQ3_XXS` (`NE=2..8`) and `IQ3_S` (`NE=8`) routed experts where `n_ff / 32 >= 16` does not divide 16 evenly (e.g. DeepSeek-V4.1-Flash's `n_ff=2304`, 72 sub-blocks; models whose sub-blocks divide 16 evenly such as Hy4's 48 keep `RW=2`) |
 
 ## DeepSeek: IQ4_NL experts
 
