@@ -5445,7 +5445,9 @@ void win_submit(cudaStream_t s) {
         const char* v = std::getenv("DS4_WIN_SUBMIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (on) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    // (a stream being captured (DS4_GRAPH) cannot be queried: the graph's launch queries it once instead)
+    if (on && cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
         (void) cudaStreamQuery(s);
         (void) cudaGetLastError();
     }

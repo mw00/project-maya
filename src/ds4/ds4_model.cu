@@ -72,6 +72,17 @@
 #include <deque>
 #include <atomic>
 #include <chrono>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <ctime>
+#endif
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -90,6 +101,17 @@
 #include <tuple>
 #include <thread>
 #include <unordered_map>
+#include <cuda_runtime.h>
+
+// cudaSetDevice only when the calling thread's device differs: under WDDM / MCDM, setting the current device can cost
+// a call into the Windows kernel (a driver escape, win32u!NtGdiDdDDIEscape) even when the device is already current -
+// on 2x RTX PRO 6000 under MCDM ~60% of the host time of recording a decode step - while cudaGetDevice stays in user
+// mode
+static inline cudaError_t ds4_set_device(int dev) {
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur == dev) return cudaSuccess;
+    return cudaSetDevice(dev);
+}
 
 #if defined(_MSC_VER)
 #define strtok_r strtok_s
@@ -1216,7 +1238,7 @@ struct Model::Impl {
     // clears), then its streams are idle
     bool halt_end(int di, std::string& err) {
         Chunk& c = *chunks[(size_t) di];
-        cudaSetDevice(devs[(size_t) di].id);
+        ds4_set_device(devs[(size_t) di].id);
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
         if (c.flow)
             for (size_t i = c.base; i < c.n_read; ++i)
@@ -1307,7 +1329,7 @@ struct Model::Impl {
     std::atomic<bool> flow_fail_armed{true};   // (DS4_FLOW_HELPER_FAIL: once a load)
     // (an IoQueue thread's copy of a pool's part to pinned staging: the helper is integrated, its memory the host's)
     static bool helper_copy(int dev, void* dst, const void* src, size_t n) {
-        return cudaSetDevice(dev) == cudaSuccess && cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        return ds4_set_device(dev) == cudaSuccess && cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
@@ -2228,14 +2250,14 @@ struct Model::Impl {
         const bool had = cudaGetDevice(&cur) == cudaSuccess;
         bool bad = false;
         for (const Dev& d : devs) {
-            cudaError_t e = cudaSetDevice(d.id);
+            cudaError_t e = ds4_set_device(d.id);
             if (e == cudaSuccess) e = cudaStreamQuery(d.st);
             if (e != cudaSuccess && e != cudaErrorNotReady) {
                 std::fprintf(stderr, "ds4: CUDA%d: %s - the device's state is unknown\n", d.id, cudaGetErrorString(e));
                 bad = true;
             }
         }
-        if (had) cudaSetDevice(cur);
+        if (had) ds4_set_device(cur);
         return bad;
     }
     std::vector<uint8_t*> rf_stage, rf_half;   // (rf_half: DS4_TP_BORROW's member parts, one a thread)
@@ -2353,9 +2375,9 @@ struct Model::Impl {
             prof_failed = true;
             return;
         }
-        cudaError_t ce = cudaSetDevice(d.id);
+        cudaError_t ce = ds4_set_device(d.id);
         if (ce != cudaSuccess) {
-            std::fprintf(stderr, "ds4: profiling disabled: cudaSetDevice(%d): %s\n", d.id, cudaGetErrorString(ce));
+            std::fprintf(stderr, "ds4: profiling disabled: ds4_set_device(%d): %s\n", d.id, cudaGetErrorString(ce));
             prof_failed = true;
             return;
         }
@@ -2397,7 +2419,7 @@ struct Model::Impl {
         cudaGetDevice(&prof_cur_dev);
         struct DevBack {
             int d;
-            ~DevBack() { cudaSetDevice(d); }
+            ~DevBack() { ds4_set_device(d); }
         } prof_dev_back{prof_cur_dev};
         const bool chunk_sample = chunk;
         bool sample_ok = !prof_failed;
@@ -2422,9 +2444,9 @@ struct Model::Impl {
                     break;
                 }
                 if (current_dev != m.dev) {
-                    const cudaError_t ce = cudaSetDevice(m.dev);
+                    const cudaError_t ce = ds4_set_device(m.dev);
                     if (ce != cudaSuccess) {
-                        std::fprintf(stderr, "ds4: profiling disabled: cudaSetDevice(%d): %s\n", m.dev,
+                        std::fprintf(stderr, "ds4: profiling disabled: ds4_set_device(%d): %s\n", m.dev,
                                      cudaGetErrorString(ce));
                         sample_ok = false;
                         break;
@@ -2474,7 +2496,7 @@ struct Model::Impl {
         for (const ProfMark& m : prof_marks) {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (current_dev != m.dev) {
-                if (cudaSetDevice(m.dev) != cudaSuccess) {
+                if (ds4_set_device(m.dev) != cudaSuccess) {
                     retry.push_back(m);
                     continue;
                 }
@@ -2503,7 +2525,7 @@ struct Model::Impl {
     }
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
         std::vector<float> v((size_t) T * g.hc * g.dim);
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaMemcpyAsync(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
         std::lock_guard<std::mutex> lk(dump_mu);
@@ -2529,7 +2551,7 @@ struct Model::Impl {
         for (auto& w : workers) w->stop();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
-                cudaSetDevice(devs[i].id);
+                ds4_set_device(devs[i].id);
                 cublasDestroy(chunks[i]->blas);
             }
         quit.store(true);
@@ -2552,12 +2574,12 @@ struct Model::Impl {
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
             cudaGetDevice(&cur);
-            if (cudaSetDevice(helper_id) == cudaSuccess) {
+            if (ds4_set_device(helper_id) == cudaSuccess) {
                 if (hr_fill_ev) cudaEventDestroy(hr_fill_ev);
                 if (hr_tab_ev) cudaEventDestroy(hr_tab_ev);
                 cudaStreamDestroy(hr_st);
             }
-            cudaSetDevice(cur);
+            ds4_set_device(cur);
             hr_st = nullptr;
         }
         {
@@ -2582,12 +2604,12 @@ struct Model::Impl {
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
         for (size_t di = 0; di < prof_pool.size(); ++di) {
-            if (cudaSetDevice((int) di) != cudaSuccess) continue;
+            if (ds4_set_device((int) di) != cudaSuccess) continue;
             for (cudaEvent_t e : prof_pool[di]) (void) cudaEventDestroy(e);
         }
         for (const ProfMark& m : prof_marks) {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
-            if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
+            if (ds4_set_device(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
         }
         {
             std::lock_guard<std::mutex> lk(rc_mu);
@@ -2595,7 +2617,7 @@ struct Model::Impl {
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
@@ -2621,7 +2643,7 @@ struct Model::Impl {
     bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr,
                 DeviceInit init = DeviceInit::zero) {
         void* v = nullptr;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         const size_t b = align256(n * sizeof(T));
         if (const cudaError_t me = cudaMalloc(&v, b); me != cudaSuccess) {
             // (the size in MiB read "0 MiB" for any buffer under 1 MiB, which hid that the GPU was simply full: the
@@ -2874,12 +2896,12 @@ struct Model::Impl {
             } else {
                 for (int id : b.members) {
                     if (id == b.home) continue;
-                    cudaSetDevice(id);
+                    ds4_set_device(id);
                     const cudaError_t pe = cudaDeviceEnablePeerAccess(b.home, 0);
                     if (pe != cudaSuccess) (void) cudaGetLastError();   // (AlreadyEnabled: not left for a later check)
                     if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) ok = false;
                 }
-                cudaSetDevice(b.home);
+                ds4_set_device(b.home);
                 if (ok && (cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
                     (void) cudaGetLastError();
                     if (v != nullptr) cudaFree(v);
@@ -2890,7 +2912,7 @@ struct Model::Impl {
                 kept += b.bytes;
                 continue;
             }
-            cudaSetDevice(b.home);
+            ds4_set_device(b.home);
             cudaDeviceSynchronize();
             for (Dev& d : devs)
                 if (d.id == b.home && !use_vmm) d.allocs.push_back(v);   // (freed with the GPU's others)
@@ -2905,7 +2927,7 @@ struct Model::Impl {
             cudaFreeHost(old);
             moved += b.bytes;
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (unused > 0)
             std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of prompt all-reduce rows left host-mapped and unused (the peer "
                                  "prompt all-reduce replaces them)\n", unused / 1e6);
@@ -2935,7 +2957,7 @@ struct Model::Impl {
             err = "read failed";
             return false;
         }
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         CK(cudaMemcpy(dst, tmp.data(), t.bytes, cudaMemcpyHostToDevice));
         return true;
     }
@@ -3057,7 +3079,7 @@ struct Model::Impl {
         }
         uint8_t* dp = nullptr;
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
         m.fmt = req ? gg::kFmtGG : q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
@@ -3192,7 +3214,7 @@ struct Model::Impl {
             if (!dalloc(d, dt, t1.size() / 4, err, acct) || !dalloc(d, ds, u1.size() / 2, err, acct) ||
                 !dalloc(d, dv, v1.size() / 2, err, acct))
                 return false;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             CK(cudaMemcpy(dt, t1.data(), t1.size(), cudaMemcpyHostToDevice));
             CK(cudaMemcpy(ds, u1.data(), u1.size(), cudaMemcpyHostToDevice));
             CK(cudaMemcpy(dv, v1.data(), v1.size(), cudaMemcpyHostToDevice));
@@ -3252,7 +3274,7 @@ struct Model::Impl {
             return false;
         }
         if (!dalloc(d, p, n, err, acct)) return false;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         CK(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice));
         return true;
     }
@@ -3286,7 +3308,7 @@ struct Model::Impl {
         }
         uint16_t* p = nullptr;
         if (!dalloc(d, p, want, err, acct)) return false;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         CK(cudaMemcpy(p, raw.data(), t->bytes, cudaMemcpyHostToDevice));
         g.h = p;
         return true;
@@ -3310,7 +3332,7 @@ struct Model::Impl {
                 h[i] = maya::kernels::f16_from_f32(v);
             }
             if (!dalloc(d, p, n, err, acct)) return false;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             CK(cudaMemcpy(p, h.data(), n * 2, cudaMemcpyHostToDevice));
             return true;
         }
@@ -3339,7 +3361,7 @@ struct Model::Impl {
         std::vector<uint8_t> q((size_t) vn * markov_q8_row_bytes(R));
         markov_q8_rows(rows.data(), fmt, (size_t) vn, R, q.data());
         if (!dalloc(d, p, q.size(), err, acct)) return false;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         CK(cudaMemcpy(p, q.data(), q.size(), cudaMemcpyHostToDevice));
         return true;
     }
@@ -3827,7 +3849,7 @@ struct Model::Impl {
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
-            CK(cudaSetDevice(d.id));
+            CK(ds4_set_device(d.id));
             // the layers' streams at the device's greatest priority: the expert cache's and the prompt path's other
             // streams (the least, the default) never hold a multiprocessor a layer's kernel could take.
             // DS4_STREAM_PRIO=0: the default priority; =1: the greatest on every device. Unset: the greatest except on
@@ -3883,7 +3905,7 @@ struct Model::Impl {
             }
             for (Dev& d : devs) {
                 if (!dalloc(d, d.abl_r, abl_dir.size(), err)) return false;
-                CK(cudaSetDevice(d.id));
+                CK(ds4_set_device(d.id));
                 CK(cudaMemcpy(d.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
             abl_on.assign((size_t) std::max(1, o.seqs), o.ablate_default ? 1 : 0);
@@ -4089,7 +4111,7 @@ struct Model::Impl {
         if (helper_id >= 0 && !helper_open(err)) return false;
         if (helper_shared) {
             for (Dev& d : devs) if (d.id == helper_id) {
-                CK(cudaSetDevice(d.id));
+                CK(ds4_set_device(d.id));
                 CK(mem_info(&d.free0, &d.total));   // early chunk/split estimates must see the reserved helper pool too
             }
         }
@@ -4707,17 +4729,17 @@ struct Model::Impl {
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(d.freqs_comp, freqs_comp.data(), freqs_comp.size() * 4, cudaMemcpyHostToDevice));
             for (Src& s : srcs) {
                 if (s.h_ckv == nullptr) {   // (its events belong to the source layer's device: it records them)
                     if (!halloc(s.h_ckv, (size_t) kWin * ckv_rb(), err) || !halloc(s.h_ik, (size_t) kWin * ik_rb(), err))
                         return false;
-                    CK(cudaSetDevice(devs[(size_t) L[(size_t) s.layer].dev].id));
+                    CK(ds4_set_device(devs[(size_t) L[(size_t) s.layer].dev].id));
                     CK(cudaEventCreateWithFlags(&s.ev_ckv, cudaEventDisableTiming));
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
-                    CK(cudaSetDevice(d.id));
+                    CK(ds4_set_device(d.id));
                 }
                 if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
                     return false;
@@ -4837,7 +4859,7 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di) {   // (each block device: its seeding's event, recorded once)
                 if (!block_dev((int) di)) continue;
                 Dev& d = devs[di];
-                CK(cudaSetDevice(d.id));
+                CK(ds4_set_device(d.id));
                 CK(cudaEventCreateWithFlags(&d.ev_seed, cudaEventDisableTiming));
                 CK(cudaEventRecord(d.ev_seed, d.st));
             }
@@ -5058,7 +5080,7 @@ struct Model::Impl {
         if (file_experts) {
             double room = 0, all = 0;   // the VRAM place_experts will find for experts; every expert's bytes
             for (Dev& d : devs) {
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 room += std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
@@ -5206,7 +5228,7 @@ struct Model::Impl {
                             for (const os::Core& c : core_threads[(size_t) gn]) reader_cpus.push_back(c.cpus[0]);
                     cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
                     if (!fl) continue;
-                    cudaSetDevice(devs[di].id);
+                    ds4_set_device(devs[di].id);
                     cp->flow = true;
                     cp->dev = (int) di;
                     cp->io = std::make_unique<IoQueue>(n_readers);
@@ -5359,7 +5381,7 @@ struct Model::Impl {
             idle_ev.assign(devs.size(), nullptr);
             idle_win.reset(new std::atomic<unsigned>[devs.size()]);
             for (size_t di = 0; di < devs.size(); ++di) {
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 CK(cudaEventCreateWithFlags(&idle_ev[di], cudaEventDisableTiming));
                 idle_win[di].store(0u);
             }
@@ -5373,7 +5395,7 @@ struct Model::Impl {
             for (SwapBufs& B : sw_bufs) {
                 if (!halloc(B.a, maxb, err) || !halloc(B.b, maxb, err) || !halloc(B.h, maxb, err)) return false;
                 for (Dev& d : devs) {
-                    cudaSetDevice(d.id);
+                    ds4_set_device(d.id);
                     cudaStream_t cs = nullptr;
                     CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
                     B.st.push_back(cs);
@@ -5382,7 +5404,7 @@ struct Model::Impl {
             for (SwapBufs& B : sw_bufs) cache_ths.emplace_back([this, &B] { cache_loop(B); });
         }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             CK(cudaStreamSynchronize(d.st));
         }
         if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
@@ -5510,7 +5532,7 @@ struct Model::Impl {
     void blas_warm_dev(size_t di) {
         Chunk& c = *chunks[di];
         if (c.q == nullptr || c.o == nullptr || c.o16 == nullptr || c.oa == nullptr || c.w16 == nullptr) return;
-        if (cudaSetDevice(devs[di].id) != cudaSuccess) {
+        if (ds4_set_device(devs[di].id) != cudaSuccess) {
             (void) cudaGetLastError();
             return;
         }
@@ -5726,7 +5748,7 @@ struct Model::Impl {
             if (alloc_chunks(aerr)) return;
             for (size_t di = 0; di < devs.size(); ++di) {   // (what the try made, given back)
                 Dev& d = devs[di];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 cudaDeviceSynchronize();
                 (void) cudaGetLastError();
                 if (di < chunks.size() && chunks[di] != nullptr) {
@@ -5784,7 +5806,7 @@ struct Model::Impl {
         const cudaStream_t s = 0;   // (the legacy stream)
         cudaEvent_t e0 = nullptr, e1 = nullptr;
         double best = 0;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         if (cudaHostAlloc(&h, nb, cudaHostAllocPortable) == cudaSuccess && cudaMalloc(&v, nb) == cudaSuccess &&
             cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
             std::memset(h, 0, nb);
@@ -5855,7 +5877,7 @@ struct Model::Impl {
         }
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             const size_t s0 = d.scratch;   // (this device's chunk buffers: d.prompt, not d.scratch)
             chunks[di] = std::make_unique<Chunk>();
             Chunk& c = *chunks[di];
@@ -6043,7 +6065,7 @@ struct Model::Impl {
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) FF = std::max(FF, member(l0, m).ffn);
         static const int R = std::getenv("DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("DS4_FAT_PIECE"))) : 1024;
-        if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
+        if (ds4_set_device(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_gu, (size_t) R * 2 * FF * 4) != cudaSuccess) {
             cudaGetLastError();
@@ -6351,7 +6373,7 @@ struct Model::Impl {
             int cur = 0;
             const bool got = cudaGetDevice(&cur) == cudaSuccess;
             const bool copied = helper_copy(helper_id, si, pool, l.blob);
-            if (!got || cudaSetDevice(cur) != cudaSuccess || !copied) return false;
+            if (!got || ds4_set_device(cur) != cudaSuccess || !copied) return false;
             if (l.nm > 1) {
                 thread_local std::vector<uint8_t> half;
                 half.resize(unit(member(l, mi)));
@@ -7229,7 +7251,7 @@ struct Model::Impl {
     }
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         size_t* acct = &d.weights;
         for (Layer& l0 : L)
           for (int mi = 0; mi < l0.nm; ++mi) {
@@ -7535,7 +7557,11 @@ struct Model::Impl {
     // the drafter's seeding read h_taps on every block device: a stream about to write the taps waits for each
     bool wait_seed(cudaStream_t s, std::string& err) {
         for (Dev& e : devs)
-            if (e.ev_seed != nullptr) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
+            if (e.ev_seed != nullptr) {   // (recorded outside a DS4_GRAPH capture: waited on as an external event there)
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                CK(cudaStreamIsCapturing(s, &cs));
+                CK(cudaStreamWaitEvent(s, e.ev_seed, cs == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : 0));
+            }
         return true;
     }
     // MAYA_DS4_DRAFT_DEV=m, or m0,m1,.. a block (or DS4_DRAFT_DEV): the member of the
@@ -7832,7 +7858,7 @@ struct Model::Impl {
             if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow || chunks[di]->tp_lend) continue;
             Dev& d = devs[di];
             Chunk& c = *chunks[di];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
             const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
@@ -7857,7 +7883,7 @@ struct Model::Impl {
                     continue;
                 any = true;
                 Dev& d = devs[(size_t) m];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 const double room_e =
@@ -7870,7 +7896,7 @@ struct Model::Impl {
                     continue;
                 Dev& d = devs[(size_t) m];
                 Chunk& c = *chunks[(size_t) m];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 c.borrow = c.tp_lend = false;
                 const size_t need = lay_chunk(c, chunk, nullptr, 2);
                 uint8_t* rows = nullptr;
@@ -7929,7 +7955,7 @@ struct Model::Impl {
             std::vector<double> own;   // (each member's own room, this snapshot: its dense, scratch and head already in)
             for (int m : groups[gi].mem) {
                 Dev& dm = devs[(size_t) m];
-                cudaSetDevice(dm.id);
+                ds4_set_device(dm.id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 // what left the GPU since the start and is not this engine's (its weights, caches, scratch, and the
@@ -8287,7 +8313,7 @@ struct Model::Impl {
             }
             for (size_t i = 0; i < mems.size(); ++i) {
                 Dev& d = devs[(size_t) mems[i]];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 const size_t cap = (size_t) k * step[i];
                 uint8_t* t = nullptr;
                 if (!dalloc(d, t, cap, err)) return false;
@@ -8330,7 +8356,7 @@ struct Model::Impl {
             l.host.assign((size_t) l.n_exp, nullptr);
             if (l.n_cls > 1) {   // every expert in VRAM, slot e = expert e, class c's experts in its own arena
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 l.n_slots = l.n_vram = l.n_main = l.pv_n = l.n_exp;
                 l.spare_vram = -1;
                 l.maddr.assign((size_t) l.n_exp, nullptr);
@@ -8444,7 +8470,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm && l.n_main > 0; ++m) {
                 Layer& x = member(l, m);
                 Dev& d = devs[(size_t) x.dev];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 void* v = nullptr;
                 if (!arena_alloc(d, v, (size_t) l.n_main * unit(x),
                                  "layer " + std::to_string(l.il) + "'s " + std::to_string(l.n_main) + " experts", err))
@@ -8552,7 +8578,7 @@ struct Model::Impl {
                         Layer& x = member(l, m);
                         // (sat: a slot past the main arena lies in the extension - a GGUF's layers have one)
                         l.rc_pin[(size_t) i * l.nm + m] = (unsigned long long) sat(l, x, l.rc_base + i, unit(x));
-                        CK(cudaSetDevice(devs[(size_t) x.dev].id));
+                        CK(ds4_set_device(devs[(size_t) x.dev].id));
                         CK(cudaEventCreateWithFlags(&l.rc_ev[(size_t) i * l.nm + m], cudaEventDisableTiming));
                     }
                 l.rc_pin[(size_t) l.rc_n * l.nm] = 0ull;
@@ -8564,7 +8590,7 @@ struct Model::Impl {
                     if (l.slot[(size_t) e] >= 0)
                         tab[(size_t) e] = (unsigned long long) sat(l, x, l.slot[(size_t) e], unit(x));
                 if (x.vram_tab == nullptr) continue;   // (a part server: a layer it does not run)
-                cudaSetDevice(devs[(size_t) x.dev].id);
+                ds4_set_device(devs[(size_t) x.dev].id);
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
             }
         }
@@ -8626,11 +8652,11 @@ struct Model::Impl {
                     const int e = jobs[i].e;
                     bool ok = stage != nullptr && stage2 != nullptr && read_mx(l, e, stage);
                     if (jobs[i].help)
-                        ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
+                        ok = ok && ds4_set_device(helper_id) == cudaSuccess &&
                              cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
-                        cudaSetDevice(devs[(size_t) x.dev].id);
+                        ds4_set_device(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
                         ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
                                         unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
@@ -9335,7 +9361,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             size_t fr = 0, tot = 0;
-            if (cudaSetDevice(d.id) != cudaSuccess || mem_info(&fr, &tot) != cudaSuccess) {
+            if (ds4_set_device(d.id) != cudaSuccess || mem_info(&fr, &tot) != cudaSuccess) {
                 (void) cudaGetLastError();
                 continue;
             }
@@ -9360,7 +9386,7 @@ struct Model::Impl {
                 pcie::cal_put(f, late_key(di), std::to_string(want >> 20),
                               [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
     }
     std::string lane_file() const {   // the PCIe lane's times file ("": none)
         const char* cf = std::getenv("DS4_LANE_CAL");
@@ -9626,13 +9652,13 @@ struct Model::Impl {
         for (const Dev& d : devs) {
             size_t fr = 0, tot = 0;
             long long m = -1;
-            if (cudaSetDevice(d.id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess)
+            if (ds4_set_device(d.id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess)
                 m = (long long) (fr >> 20);
             else
                 (void) cudaGetLastError();
             v.push_back(m);
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         return v;
     }
     // the log's numbers: "CUDA0 1412 -> 0, CUDA1 ..." (MiB free before -> after the pin; ? a failed read)
@@ -9902,7 +9928,7 @@ struct Model::Impl {
                     }
                     if (helper_owned(l, e)) {
                         repack(l, e, region.data(), stage);
-                        cudaSetDevice(helper_id);
+                        ds4_set_device(helper_id);
                         cur_dev = helper_id;
                         if (cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
                             std::lock_guard<std::mutex> lk(emu);
@@ -9943,7 +9969,7 @@ struct Model::Impl {
                             const Layer& x = member(l, m);
                             const Dev& d = devs[(size_t) x.dev];
                             if (cur_dev != d.id) {
-                                cudaSetDevice(d.id);
+                                ds4_set_device(d.id);
                                 cur_dev = d.id;
                             }
                             if (l.nm > 1) blob_to_half(l, stage, m, stage2);
@@ -10009,7 +10035,7 @@ struct Model::Impl {
                 a = a2;
             }
             size_t fr = 0, tot = 0;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             // (#794: a failed read printed "0 MiB free" - the driver's reason instead; a good read prints as before)
             const cudaError_t fe = mem_info(&fr, &tot);
             if (fe != cudaSuccess) (void) cudaGetLastError();
@@ -10483,13 +10509,13 @@ struct Model::Impl {
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st);
                 if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
                 if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
             }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             cudaStreamSynchronize(d.st);
         }
     }
@@ -10511,7 +10537,7 @@ struct Model::Impl {
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             c.win[i].resize((size_t) g.win * win_rb());
             cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
             if (l.c_kv) {
@@ -10523,7 +10549,7 @@ struct Model::Impl {
             }
         }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             cudaStreamSynchronize(d.st);
         }
     }
@@ -10621,7 +10647,7 @@ struct Model::Impl {
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
                 if (l.c_kv) {
                     cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
@@ -10630,7 +10656,7 @@ struct Model::Impl {
                 }
             }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             cudaStreamSynchronize(d.st);
         }
         pos = c.pos;
@@ -10717,13 +10743,13 @@ struct Model::Impl {
             }
         }
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             cudaStreamSynchronize(d.st);
         }
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             const uint64_t wb = (uint64_t) g.win * win_rb();
             put(&wb, 8);
             if (cudaMemcpy(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -10755,7 +10781,7 @@ struct Model::Impl {
                 return 0;
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
-            cudaSetDevice(devs[(size_t) di].id);
+            ds4_set_device(devs[(size_t) di].id);
             if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
                 (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
@@ -10870,13 +10896,13 @@ struct Model::Impl {
             }
         }
         for (Dev& d : devs) {   // (their work ends before the state is written over)
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             cudaStreamSynchronize(d.st);
         }
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             uint64_t wb = 0, cn = 0;
             if (!room(8)) {
                 err = "the slot is cut short";
@@ -10940,7 +10966,7 @@ struct Model::Impl {
             }
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -11136,7 +11162,7 @@ struct Model::Impl {
         const bool resident = rv != nullptr && std::atoi(rv) != 0;
         vis_mode = o.vision_only ? kVisFree : chunk > 0 && !resident ? kVisChunk : kVisResident;
         if (vis_mode == kVisResident && !dalloc(d, vis_res, vt.room_bytes(), err, &vis_acct)) return false;
-        CK(cudaSetDevice(d.id));
+        CK(ds4_set_device(d.id));
         CK(mem_info(&d.free0, &d.total));   // (the split sees what the tower left)
         if (o.verbose)
             std::fprintf(stderr, "ds4: vision tower (%d blocks) for CUDA%d: its weights %.0f MiB in pinned RAM, a picture's "
@@ -11160,7 +11186,7 @@ struct Model::Impl {
         }
         Dev& d = devs[0];
         const size_t need = vt.room_bytes();
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         src = kVisNone;
         Chunk* c = chunks.empty() ? nullptr : chunks[0].get();
         // (DS4_VISION_ROOM=tail or =free, tests: that lender even where the prompt buffers would lend the room - the
@@ -11201,7 +11227,7 @@ struct Model::Impl {
     // failed - lend_broken, sticky), so the request fails before its prompt, as after a run of chunks
     bool give_vis_room(uint8_t* p, int src) {
         Dev& d = devs[0];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         if (src == kVisChunk) {   // (zeroed again: the prompt buffers as the tower found them, where it wrote)
             cudaMemsetAsync(p, 0, vt.room_bytes(), d.st);
             cudaStreamSynchronize(d.st);
@@ -11235,7 +11261,7 @@ struct Model::Impl {
             l.pv_n = l.n_main + keep;
         }
         lent = true;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaStreamSynchronize(d.st);
         p = d.tail + b0;
         return true;
@@ -12396,13 +12422,13 @@ struct Model::Impl {
                 auto drain = [&] {
                     for (int m = 0; m < l.nm; ++m) {
                         const Layer& x = member(l, m);
-                        checked(cudaSetDevice(devs[(size_t) x.dev].id));
+                        checked(ds4_set_device(devs[(size_t) x.dev].id));
                         checked(cudaStreamSynchronize(B.st[(size_t) x.dev]));
                     }
                 };
                 for (int m = 0; m < l.nm; ++m) {
                     const Layer& x = member(l, m);
-                    checked(cudaSetDevice(devs[(size_t) x.dev].id));
+                    checked(ds4_set_device(devs[(size_t) x.dev].id));
                     const size_t offset = (size_t) m * l.hblob;
                     cudaStream_t cs = B.st[(size_t) x.dev];
                     if (!off_turn(x.dev, cs)) {
@@ -12428,7 +12454,7 @@ struct Model::Impl {
                 parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
                 if (l.nm == 1) {
                     const Dev& d = devs[(size_t) l.dev];
-                    cudaSetDevice(d.id);
+                    ds4_set_device(d.id);
                     cudaStream_t cs = B.st[(size_t) l.dev];
                     if (!off_turn(l.dev, cs)) return;
                     cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), B.a, l.blob, cudaMemcpyHostToDevice, cs);
@@ -12439,7 +12465,7 @@ struct Model::Impl {
                 } else {   // a group: each member's part in, each member's part out
                     for (int m = 0; m < l.nm; ++m) {
                         const Layer& x = member(l, m);
-                        cudaSetDevice(devs[(size_t) x.dev].id);
+                        ds4_set_device(devs[(size_t) x.dev].id);
                         cudaStream_t cs = B.st[(size_t) x.dev];
                         blob_to_half(l, B.a, m, B.h);
                         if (!off_turn(x.dev, cs)) return;
@@ -12471,7 +12497,7 @@ struct Model::Impl {
                         else
                             for (int m = 0; m < l.nm; ++m) {   // (the members' parts, put together again)
                                 std::vector<uint8_t> h(member(l, m).hblob);
-                                cudaSetDevice(devs[(size_t) member(l, m).dev].id);
+                                ds4_set_device(devs[(size_t) member(l, m).dev].id);
                                 cudaMemcpy(h.data(), sat(l, member(l, m), l.spare_vram, member(l, m).hblob), member(l, m).hblob,
                                            cudaMemcpyDeviceToHost);
                                 half_to_blob(l, h.data(), m, dev.data());
@@ -12555,7 +12581,7 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m) {
                     Layer& x = member(l, m);
                     const int di = x.dev;
-                    cudaSetDevice(devs[(size_t) di].id);
+                    ds4_set_device(devs[(size_t) di].id);
                     cudaStreamWaitEvent(rc_cs[(size_t) di], rc_go[(size_t) di], 0);   // (after the tick's tables)
                     copy_after_idle(di, rc_cs[(size_t) di]);
                     if (injected) {
@@ -12582,7 +12608,7 @@ struct Model::Impl {
                 Layer& l = L[(size_t) j.layer];
                 bool done = true;
                 for (int m = 0; m < l.nm && done; ++m) {
-                    cudaSetDevice(devs[(size_t) member(l, m).dev].id);
+                    ds4_set_device(devs[(size_t) member(l, m).dev].id);
                     done = cudaEventQuery(l.rc_ev[(size_t) j.slot * l.nm + m]) == cudaSuccess;
                 }
                 if (done) {
@@ -12651,7 +12677,7 @@ struct Model::Impl {
             if (!tab_bufs()) return;
             rc_cs.assign(devs.size(), nullptr);
             for (size_t di = 0; di < devs.size(); ++di) {
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 cudaStreamCreateWithFlags(&rc_cs[di], cudaStreamNonBlocking);
             }
             int off = 0;
@@ -12704,7 +12730,7 @@ struct Model::Impl {
                 if (check_swaps) {   // DS4_CHECK_SWAPS: the landed slot against the model file, byte for byte
                     std::vector<uint8_t> want(l.blob), dev(l.blob);
                     bool ok = read_mx_file(l, e, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ds4_set_device(devs[(size_t) l.dev].id);
                     cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
                     for (int r = 0; r < 3; ++r)
                         ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
@@ -12727,7 +12753,7 @@ struct Model::Impl {
                 if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // (a GGUF's: its blob, as a landing's)
                     std::vector<uint8_t> want(l.blob), dev(l.blob);
                     bool ok = read_mx_file(l, e, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ds4_set_device(devs[(size_t) l.dev].id);
                     cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
                     for (int r = 0; r < 3; ++r)
                         ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
@@ -12739,12 +12765,12 @@ struct Model::Impl {
                     pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
                     repack(l, e, reg.data(), want.data());
                     if (nm == 1) {
-                        cudaSetDevice(devs[(size_t) l.dev].id);
+                        ds4_set_device(devs[(size_t) l.dev].id);
                         cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
                     } else
                         for (int m = 0; m < nm; ++m) {
                             std::vector<uint8_t> h(member(l, m).hblob);
-                            cudaSetDevice(devs[(size_t) member(l, m).dev].id);
+                            ds4_set_device(devs[(size_t) member(l, m).dev].id);
                             cudaMemcpy(h.data(), (const void*) l.rc_pin[(size_t) i * nm + m],
                                        member(l, m).hblob, cudaMemcpyDeviceToHost);
                             half_to_blob(l, h.data(), m, dev.data());
@@ -12814,7 +12840,7 @@ struct Model::Impl {
         tab_next.assign(devs.size(), 0);
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
-            cudaSetDevice(devs[di].id);
+            ds4_set_device(devs[di].id);
             cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
             for (int k = 0; k < kTabIn; ++k)
                 if (cudaEventCreateWithFlags(&tab_ev[di * kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
@@ -12837,7 +12863,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             const std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
-            cudaSetDevice(devs[di].id);
+            ds4_set_device(devs[di].id);
             // (every pair, kRcUpd a launch: MAYA_MIXED_HELPER's lead writes each change into its decode table too, so a
             //  tick can hold more pairs than one launch takes - the rest were dropped, the tables left stale)
             for (size_t done = 0; done < u.size() / 2; done += (size_t) kRcUpd) {
@@ -12920,7 +12946,7 @@ struct Model::Impl {
                        : store_blob(l, sw.in, sw_a) || read_mx_file(l, sw.in, sw_a);
         }, [&](int m) {
             const Layer& x = member(l, m);
-            if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
+            if (ds4_set_device(devs[(size_t) x.dev].id) != cudaSuccess) return false;
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
             return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
@@ -12932,7 +12958,7 @@ struct Model::Impl {
             bool got = ok;
             for (int m = 0; m < l.nm && got; ++m) {
                 const Layer& x = member(l, m);
-                got = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
+                got = ds4_set_device(devs[(size_t) x.dev].id) == cudaSuccess;
                 cudaStream_t cs = copy_st[(size_t) x.dev];
                 got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)),
                                       unit(x), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
@@ -12948,7 +12974,7 @@ struct Model::Impl {
             bool got = true;
             for (int m = 0; m < l.nm && got; ++m) {
                 const Layer& x = member(l, m);
-                got = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
+                got = ds4_set_device(devs[(size_t) x.dev].id) == cudaSuccess;
                 cudaStream_t cs = copy_st[(size_t) x.dev];
                 got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)), unit(x),
                                       cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
@@ -12963,7 +12989,7 @@ struct Model::Impl {
             std::vector<uint8_t> dev(l.blob), h(l.blob), file(l.blob);   // (h: the widest member's part fits)
             for (int m = 0; m < l.nm && ok; ++m) {
                 const Layer& x = member(l, m);
-                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
+                ok = ds4_set_device(devs[(size_t) x.dev].id) == cudaSuccess;
                 if (ok) ok = cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), sat(l, x, l.spare_vram, unit(x)), unit(x),
                                         cudaMemcpyDeviceToHost) == cudaSuccess;
                 if (ok && l.nm > 1) half_to_blob(l, h.data(), m, dev.data());
@@ -13561,7 +13587,7 @@ struct Model::Impl {
         const Layer& xm = member(l, m);
         Dev& d = devs[(size_t) xm.dev];
         const int D = g.dim, FF = xm.ffn;
-        if (cudaSetDevice(d.id) != cudaSuccess) {   // (before anything is made or enqueued: an ordinary failure)
+        if (ds4_set_device(d.id) != cudaSuccess) {   // (before anything is made or enqueued: an ordinary failure)
             (void) cudaGetLastError();
             err = "TP check: CUDA" + std::to_string(d.id) + " (layer " + std::to_string(l.il) + " member " +
                   std::to_string(m) + "): cudaSetDevice failed";
@@ -13664,7 +13690,7 @@ struct Model::Impl {
             err = "TP check: flow copies (layer " + std::to_string(l.il) + " member " + std::to_string(m) + "): " + why;
             return false;
         };
-        if (cudaSetDevice(d.id) != cudaSuccess) {   // (before anything is made or enqueued)
+        if (ds4_set_device(d.id) != cudaSuccess) {   // (before anything is made or enqueued)
             (void) cudaGetLastError();
             return fail("cudaSetDevice failed");
         }
@@ -13760,7 +13786,7 @@ struct Model::Impl {
                   std::to_string(e) + "): " + why;
             return false;
         };
-        if (cudaSetDevice(d.id) != cudaSuccess) {   // (before anything is made or enqueued)
+        if (ds4_set_device(d.id) != cudaSuccess) {   // (before anything is made or enqueued)
             (void) cudaGetLastError();
             return fail("cudaSetDevice failed");
         }
@@ -13888,7 +13914,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: CUDA%d HC msn check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
-            if (cudaSetDevice(d.id) != cudaSuccess) {
+            if (ds4_set_device(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return fail_at("cudaSetDevice failed");
             }
@@ -14036,7 +14062,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: CUDA%d HC fuse check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
-            if (cudaSetDevice(d.id) != cudaSuccess) {
+            if (ds4_set_device(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return fail_at("cudaSetDevice failed");
             }
@@ -14319,7 +14345,7 @@ struct Model::Impl {
                         if (member(l0, mm).dev == (int) di) ls.push_back(&member(l0, mm));
             if (ls.empty()) continue;
             if (ls.size() > 2) ls = {ls.front(), ls.back()};
-            if (cudaSetDevice(d.id) != cudaSuccess) {
+            if (ds4_set_device(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(d.id) + ": cudaSetDevice failed";
                 return false;
@@ -14433,7 +14459,7 @@ struct Model::Impl {
         };
         if (decode_trim & 4)
             for (Dev& d : devs) {
-                if (cudaSetDevice(d.id) != cudaSuccess) {
+                if (ds4_set_device(d.id) != cudaSuccess) {
                     (void) cudaGetLastError();
                     err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(d.id) + ": cudaSetDevice failed";
                     return false;
@@ -14484,9 +14510,9 @@ struct Model::Impl {
                 for (float& v : hin) v = rnd();
                 float *src = nullptr, *dst = nullptr, *back = nullptr;
                 cudaEvent_t ea = nullptr, eb = nullptr;
-                bool ok = cudaSetDevice(a.id) == cudaSuccess && cudaMalloc((void**) &src, r0 + r1) == cudaSuccess &&
+                bool ok = ds4_set_device(a.id) == cudaSuccess && cudaMalloc((void**) &src, r0 + r1) == cudaSuccess &&
                           cudaEventCreateWithFlags(&ea, cudaEventDisableTiming) == cudaSuccess &&
-                          cudaSetDevice(b.id) == cudaSuccess && cudaMalloc((void**) &dst, r0 + r1) == cudaSuccess &&
+                          ds4_set_device(b.id) == cudaSuccess && cudaMalloc((void**) &dst, r0 + r1) == cudaSuccess &&
                           cudaMallocHost((void**) &back, r0 + r1) == cudaSuccess &&
                           cudaEventCreateWithFlags(&eb, cudaEventDisableTiming) == cudaSuccess;
                 const unsigned sq = ++d_xseq;
@@ -14504,11 +14530,11 @@ struct Model::Impl {
                     gx.dst[1] = (uint8_t*) dst + r0;
                     px.bytes[0] = gx.bytes[0] = r0;
                     px.bytes[1] = gx.bytes[1] = r1;
-                    cudaSetDevice(a.id);
+                    ds4_set_device(a.id);
                     ok = cudaMemcpyAsync(src, hin.data(), r0 + r1, cudaMemcpyHostToDevice, a.st) == cudaSuccess;
                     if (ok) xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
                     ok = ok && cudaGetLastError() == cudaSuccess && cudaEventRecord(ea, a.st) == cudaSuccess;
-                    cudaSetDevice(b.id);
+                    ds4_set_device(b.id);
                     if (ok) xfer_get(gx, a.dhand_flag, sq, b.st);
                     ok = ok && cudaGetLastError() == cudaSuccess &&
                          cudaMemcpyAsync(back, dst, r0 + r1, cudaMemcpyDeviceToHost, b.st) == cudaSuccess;
@@ -14516,7 +14542,7 @@ struct Model::Impl {
                 }
                 const auto t0 = std::chrono::steady_clock::now();
                 for (Dev* e : {&a, &b}) {   // (each device's end: its event, else its stream)
-                    cudaSetDevice(e->id);
+                    ds4_set_device(e->id);
                     cudaEvent_t ev = e == &a ? ea : eb;
                     cudaError_t q;
                     while ((q = recorded ? cudaEventQuery(ev) : cudaStreamQuery(e->st)) == cudaErrorNotReady &&
@@ -14532,10 +14558,10 @@ struct Model::Impl {
                     why = "a launch refused or a CUDA error";
                 } else if (std::memcmp(back, hin.data(), r0 + r1) != 0)
                     why = "the rows differ";
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 if (src != nullptr) cudaFree(src);
                 if (ea != nullptr) cudaEventDestroy(ea);
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 if (dst != nullptr) cudaFree(dst);
                 if (back != nullptr) cudaFreeHost(back);
                 if (eb != nullptr) cudaEventDestroy(eb);
@@ -14600,7 +14626,7 @@ struct Model::Impl {
                 };
                 const int n = l.n_exp;
                 const size_t nw = (size_t) n * D;
-                CK(cudaSetDevice(devs[(size_t) l.dev].id));
+                CK(ds4_set_device(devs[(size_t) l.dev].id));
                 std::vector<uint16_t> hw(nw);
                 std::vector<float> fw(nw), hx((size_t) kRows * D), y16((size_t) kRows * 1024), y32(y16.size());
                 CK(cudaMemcpy(hw.data(), l.gate_w.h, nw * 2, cudaMemcpyDeviceToHost));
@@ -14736,7 +14762,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: CUDA%d route fuse check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
-            if (cudaSetDevice(d.id) != cudaSuccess) {
+            if (ds4_set_device(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return fail_at("cudaSetDevice failed");
             }
@@ -15273,7 +15299,7 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         const uint64_t avail0 = ram_avail();
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = ds4_set_device(helper_id) == cudaSuccess;
         size_t fr = 0, tot = 0;
         cudaDeviceProp pr{};
         ok = ok && mem_info(&fr, &tot) == cudaSuccess && cudaGetDeviceProperties(&pr, helper_id) == cudaSuccess;
@@ -15310,7 +15336,7 @@ struct Model::Impl {
             helper_flags = (unsigned*) m;
             helper_res = (float*) ((uint8_t*) m + 4096);
         } else ok = false;
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (!ok) {
             err = "DS4_HELPER: CUDA" + std::to_string(helper_id) + " (" + std::to_string(fr >> 20) +
                   " MiB free): its stream, scratch or flags";
@@ -15324,9 +15350,9 @@ struct Model::Impl {
         if (helper_shared) {
             // Allocate the full requested budget before layer/expert placement. Every later mem_info sees it,
             // including the drafter's independent pool; no optimistic free0 reservation can be counted twice.
-            cudaSetDevice(helper_id);
+            ds4_set_device(helper_id);
             const bool allocated = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_cap) == cudaSuccess;
-            cudaSetDevice(cur);
+            ds4_set_device(cur);
             if (!allocated) { err = "DS4_HELPER_SHARED: cannot reserve its requested expert pool"; return false; }
             helper_allocs.push_back(helper_pool);
         }
@@ -15391,7 +15417,7 @@ struct Model::Impl {
         if (helper_shared) helper_used = helper_cap;
         int cur = 0;
         cudaGetDevice(&cur);
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = ds4_set_device(helper_id) == cudaSuccess;
         if (ok && helper_used > 0 && helper_pool == nullptr) {   // shared pool was reserved before placement
             ok = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
             if (ok) helper_allocs.push_back(helper_pool);
@@ -15437,7 +15463,7 @@ struct Model::Impl {
                 hr_host += t.size() * 8;
             }
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (!ok) {
             err = "DS4_HELPER: its " + std::to_string(helper_used >> 20) + " MiB pool or the layers' tables on CUDA" +
                   std::to_string(helper_id);
@@ -15494,7 +15520,7 @@ struct Model::Impl {
         }
         int cur = 0;
         cudaGetDevice(&cur);
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = ds4_set_device(helper_id) == cudaSuccess;
         for (int il : ls) {
             const Layer& l = L[(size_t) il];
             ok = ok && cudaMemcpyAsync(l.helper_tab, l.hr_mirror, (size_t) l.n_exp * 8, cudaMemcpyHostToDevice,
@@ -15515,7 +15541,7 @@ struct Model::Impl {
                              helper_id);
         }
         hr_tab_rec.store(true, std::memory_order_release);
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
     }
     // (DS4_HELPER_RECENT, once its pool is in) the fills' stream and events on the helper, the pinned stage (the
     // largest blob of a layer with recent slots), the fill thread
@@ -15527,12 +15553,12 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         void* m = nullptr;
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess &&
+        bool ok = ds4_set_device(helper_id) == cudaSuccess &&
                   cudaStreamCreateWithFlags(&hr_st, cudaStreamNonBlocking) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_fill_ev, cudaEventDisableTiming) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_tab_ev, cudaEventDisableTiming) == cudaSuccess &&
                   cudaHostAlloc(&m, maxb, cudaHostAllocPortable) == cudaSuccess;
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (!ok) {
             err = "DS4_HELPER_RECENT: its stream, events or " + std::to_string(maxb >> 20) +
                   " MiB pinned stage on CUDA" + std::to_string(helper_id);
@@ -15566,7 +15592,7 @@ struct Model::Impl {
                 // (the copy once submitted reads the stage until it ends: its end is waited for by its event - or, if
                 //  the event could not be recorded, by the stream itself - bounded; any end but a clean one stops the
                 //  fills and keeps the stage and the pool)
-                const bool submitted = cudaSetDevice(helper_id) == cudaSuccess &&
+                const bool submitted = ds4_set_device(helper_id) == cudaSuccess &&
                                        cudaMemcpyAsync(l.hr_base + (size_t) f.slot * align256(l.blob), hr_stage, l.blob,
                                                        cudaMemcpyHostToDevice, hr_st) == cudaSuccess;
                 const bool recorded = submitted && cudaEventRecord(hr_fill_ev, hr_st) == cudaSuccess;
@@ -15590,7 +15616,7 @@ struct Model::Impl {
                     }
                 } else
                     (void) cudaGetLastError();   // (nothing submitted: the stage is free again)
-                cudaSetDevice(cur);
+                ds4_set_device(cur);
             }
             std::lock_guard<std::mutex> lk(hr_mu);
             hr_done.push_back(f);
@@ -15640,9 +15666,9 @@ struct Model::Impl {
         if (free_mirrors) {   // (not yet done: wait a tick; an error - the device, the copy, the event - helper_dead)
             int cur = 0;
             cudaGetDevice(&cur);
-            cudaError_t q = cudaSetDevice(helper_id);
+            cudaError_t q = ds4_set_device(helper_id);
             if (q == cudaSuccess) q = cudaEventQuery(hr_tab_ev);
-            cudaSetDevice(cur);
+            ds4_set_device(cur);
             free_mirrors = q == cudaSuccess;
             if (!free_mirrors && q != cudaErrorNotReady) {
                 (void) cudaGetLastError();
@@ -15791,7 +15817,7 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         const int e0 = gg::launch_errors(), ex0 = x3::launch_errors();
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = ds4_set_device(helper_id) == cudaSuccess;
         if (ok) {
             const size_t D = (size_t) g.dim;
             helper_take(reqs + slot, sq, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w, helper_x,
@@ -15856,7 +15882,7 @@ struct Model::Impl {
             if (ok) signal_seq(helper_flags + kRing + slot, sq, helper_st);
             ok = ok && cudaGetLastError() == cudaSuccess;
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (ok) return;
         st.helper_dead = 1;
         if (!helper_dead.exchange(true))
@@ -16266,12 +16292,12 @@ struct Model::Impl {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         int cur = 0;
         cudaGetDevice(&cur);
-        cudaSetDevice(helper_id);
+        ds4_set_device(helper_id);
         const double t0 = now_ms();
         cudaError_t q;
         while ((q = cudaStreamQuery(helper_st)) == cudaErrorNotReady && now_ms() - t0 < kHelperIdleMs)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
         if (q != cudaSuccess && q != cudaErrorNotReady) (void) cudaGetLastError();
         return q == cudaSuccess;
     }
@@ -16759,7 +16785,7 @@ struct Model::Impl {
                     exp_b += (double) l.blob * l.n_exp;
                 }
             if (stride == 0) continue;
-            CK(cudaSetDevice(d.id));
+            CK(ds4_set_device(d.id));
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
             const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
@@ -16792,7 +16818,7 @@ struct Model::Impl {
         LaneDev& D = ln_dev[(size_t) di];
         Dev& d = devs[(size_t) di];
         if (D.vram == nullptr) return;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         auto it = std::find(d.allocs.begin(), d.allocs.end(), (void*) D.vram);
         if (it != d.allocs.end()) d.allocs.erase(it);
         cudaFree(D.vram);
@@ -17317,7 +17343,7 @@ struct Model::Impl {
         int slot[kPicks], se[kPicks];
         for (int q = 0; q < n; ++q) slot[q] = q, se[q] = ex[q];
         lane_publish(ln_cal_pull, seq, D, (1u << n) - 1u, &l, se);
-        cudaSetDevice(devs[(size_t) di].id);
+        ds4_set_device(devs[(size_t) di].id);
         pcie::stream_fetch(ln_cal_pull, seq, D.cflag, D.vram, D.stride, lane_mats(l), !D.direct, plan, plan2,
                            std::max(n, 1), D.blocks, D.cs);
         lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
@@ -17345,7 +17371,7 @@ struct Model::Impl {
     double lane_gpu_ms(const Layer& l, int di, const LaneGpu& b, int n) {
         Dev& d = devs[(size_t) di];
         const LaneDev& D = ln_dev[(size_t) di];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         unsigned long long pl[kPicks] = {};
         for (int i = 0; i < n; ++i) pl[i] = (unsigned long long) D.slot_ptr(i);
         if (cudaMemcpy(b.plan, pl, sizeof pl, cudaMemcpyHostToDevice) != cudaSuccess) return -1.0;
@@ -17439,7 +17465,7 @@ struct Model::Impl {
         int cur = 0;   // (the calling thread's device, given back at the end: the timing visits each GPU)
         if (cudaGetDevice(&cur) != cudaSuccess) cudaGetLastError();
         lane_setup_gpus();
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
     }
     // per GPU: its classes timed on it, alone (a GPU whose timing cannot run, or whose pinned slots it cannot address,
     // keeps the CPU lane alone: no slots, nothing streams)
@@ -17490,7 +17516,7 @@ struct Model::Impl {
             LaneDev& D = ln_dev[di];
             if (D.vram == nullptr) continue;
             void* hd = nullptr;
-            cudaSetDevice(devs[di].id);
+            ds4_set_device(devs[di].id);
             if (cudaHostGetDevicePointer(&hd, ln_host, 0) != cudaSuccess || hd == nullptr) {
                 cudaGetLastError();
                 std::fprintf(stderr, "ds4: PCIe lane: CUDA%d cannot address the pinned slots - its CPU lane alone\n",
@@ -17698,7 +17724,7 @@ struct Model::Impl {
                 ++n_bad;
                 continue;
             }
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             unsigned long long pl[kPicks] = {};
             pl[0] = (unsigned long long) ln_dev[(size_t) C.dev].slot_ptr(0);
             std::vector<float> w(kPicks, 0.0f);
@@ -17849,7 +17875,7 @@ struct Model::Impl {
         const int nt = (int) g.d_targets.size(), D = g.dim, HD = g.hd;
         if (dump_d != nullptr) {   // DS4_DSPARK_DUMP: 'S', the first position, the rows, then the taps
             for (Dev& e : devs) {
-                cudaSetDevice(e.id);
+                ds4_set_device(e.id);
                 CK(cudaStreamSynchronize(e.st));
             }
             const int64_t hdr[4] = {'S', p0, n, (int64_t) nt * D};
@@ -17863,7 +17889,7 @@ struct Model::Impl {
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             if (!projected[(size_t) l.dev]) {
                 if (d.d_proj_norm == nullptr) {
                     err = "CUDA" + std::to_string(d.id) + " holds DSpark block " + std::to_string(i) + " but not main_proj";
@@ -17950,7 +17976,7 @@ struct Model::Impl {
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
         Dev& d = devs[(size_t) d_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, T, d.h, D, H, d.st);
@@ -17991,9 +18017,9 @@ struct Model::Impl {
                 gx.dst[0] = b.h;
                 gx.src[1] = a.dhand + nh;
                 gx.dst[1] = b.pre;
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 xfer_get(gx, a.dhand_flag, sq, b.st);
                 handed[(size_t) cur] = 1;
                 cur = l.dev;
@@ -18002,11 +18028,11 @@ struct Model::Impl {
                 Dev& a = devs[(size_t) cur];   //  as a layer split's groups hand theirs: h, then pre)
                 Dev& b = devs[(size_t) l.dev];
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
                 CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
@@ -18014,19 +18040,19 @@ struct Model::Impl {
             }
             Dev& db = devs[(size_t) cur];
             if (dump_d != nullptr) {   // (stream order: the ring the block reads - as BF16 rows - the stream it leaves)
-                cudaSetDevice(db.id);
+                ds4_set_device(db.id);
                 ring_to_ext(l.win, db.ext, g.win, g.win, g.hd, db.st);
                 CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, db.ext, rs * 2, cudaMemcpyDeviceToHost, db.st));
             }
             if (!layer(l, 0, p0, T, dp, err)) return false;
             if (dump_d != nullptr) {
-                cudaSetDevice(db.id);
+                ds4_set_device(db.id);
                 CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, db.h, hs * 4, cudaMemcpyDeviceToHost, db.st));
             }
         }
         pp_mark(6);
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
-        cudaSetDevice(dl.id);
+        ds4_set_device(dl.id);
         hc_pre_norm(dl.h, dl.pre, nullptr, D, H, T, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
         Dev& hd = devs[(size_t) head_dev];
         // (through the host to the head's device, and to the head group's other members - the last block's device can
@@ -18057,7 +18083,7 @@ struct Model::Impl {
             }
         }
         if (cur != head_dev) {
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
             if (xh) get_x(hd, hd.x);
             else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
@@ -18073,7 +18099,7 @@ struct Model::Impl {
         const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && (conf_min > 0.0f || cum_min > 0.0f);
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
-            cudaSetDevice(e.id);
+            ds4_set_device(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
@@ -18151,14 +18177,14 @@ struct Model::Impl {
             const unsigned seq = ++mk_seq;
             for (int m = 0; m < nm; ++m) {
                 Dev& e = devs[(size_t) hg[(size_t) m]];
-                cudaSetDevice(e.id);
+                ds4_set_device(e.id);
                 CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
                 CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
             }
             for (int i = 0; i < T; ++i)
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
-                    cudaSetDevice(e.id);
+                    ds4_set_device(e.id);
                     float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
                     if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
                     else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
@@ -18166,7 +18192,7 @@ struct Model::Impl {
                     markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
                                 e.st);
                 }
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
         } else {
             CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
             picks(0, T);
@@ -18187,7 +18213,7 @@ struct Model::Impl {
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
             for (Dev& e : devs)   // (every block device's dump copies)
                 if (block_dev((int) (&e - &devs[0]))) {
-                    cudaSetDevice(e.id);
+                    ds4_set_device(e.id);
                     CK(cudaStreamSynchronize(e.st));
                 }
             const int64_t hdr[4] = {'D', p0, y, T};
@@ -18200,7 +18226,7 @@ struct Model::Impl {
                 std::fwrite(h_dump + (size_t) i * hs, 4, hs, dump_d);
             }
             std::fflush(dump_d);
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
         }
         for (int i = 0; i < made; ++i) {
             out.push_back(tok[i + 1]);
@@ -18263,7 +18289,7 @@ struct Model::Impl {
                 dp.rpos[r] = sqs[(size_t) sv[c]].pos + t;
             }
         Dev& d = devs[(size_t) d_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
@@ -18297,9 +18323,9 @@ struct Model::Impl {
                 gx.dst[0] = b.h;
                 gx.src[1] = a.dhand + nh;
                 gx.dst[1] = b.pre;
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 xfer_get(gx, a.dhand_flag, sq, b.st);
                 handed[(size_t) cur] = 1;
                 cur = l.dev;
@@ -18307,11 +18333,11 @@ struct Model::Impl {
             if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card, through pinned host memory)
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
                 CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
@@ -18320,7 +18346,7 @@ struct Model::Impl {
             if (!layer(l, 0, 0, NR, dp, err)) return false;
         }
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
-        cudaSetDevice(dl.id);
+        ds4_set_device(dl.id);
         hc_pre_norm(dl.h, dl.pre, nullptr, D, H, NR, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
         Dev& hd = devs[(size_t) head_dev];
         const size_t nx = (size_t) NR * D * 4;
@@ -18349,7 +18375,7 @@ struct Model::Impl {
             }
         }
         if (cur != head_dev) {
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
             if (xh) get_x(hd, hd.x);
             else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
@@ -18361,7 +18387,7 @@ struct Model::Impl {
         const bool mk = mk_split;
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
-            cudaSetDevice(e.id);
+            ds4_set_device(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
@@ -18383,7 +18409,7 @@ struct Model::Impl {
             for (int c = 0; c < n; ++c) {
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
-                    cudaSetDevice(e.id);
+                    ds4_set_device(e.id);
                     CK(cudaMemcpyAsync(e.mk_ints + (size_t) c * W, h_idx + (size_t) c * W, 4, cudaMemcpyHostToDevice, e.st));
                     CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice,
                                        e.st));
@@ -18392,7 +18418,7 @@ struct Model::Impl {
                     const int r = c * T + i;
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
-                        cudaSetDevice(e.id);
+                        ds4_set_device(e.id);
                         float* row = m == 0 ? hd.logits + (size_t) r * V : e.logits_part + (size_t) r * e.mk_vn;
                         if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
                         else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
@@ -18402,7 +18428,7 @@ struct Model::Impl {
                     }
                 }
             }
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
         } else {
             CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
@@ -18449,7 +18475,7 @@ struct Model::Impl {
                 return nullptr;
             }
         }
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         h = std::min(pen_n, kPenCap);
         for (int t = 0; t < T; ++t) {
             int32_t* row = h_pen + (size_t) t * (size_t) h;
@@ -18467,12 +18493,24 @@ struct Model::Impl {
         return d_pen;
     }
 
+    // a 4-byte pinned landing slot per thread for token reads: a pageable destination costs ~290 us per copy+sync
+    // under MCDM (~10 us pinned)
+    static int* tok_pinned() {
+        thread_local int* p = nullptr;
+        if (p == nullptr && cudaHostAlloc((void**) &p, 64, cudaHostAllocPortable) != cudaSuccess) {
+            std::fprintf(stderr, "ds4 sample: pinned token slot: %s\n", cudaGetErrorString(cudaGetLastError()));
+            p = nullptr;
+        }
+        return p;
+    }
     // the token sample_tokens left in d.tok; -1 on a CUDA error, printed here (the callers reject a -1)
     int tok_back(Dev& d) {
-        int t = -1;
-        cudaError_t e = cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
+        int* p = tok_pinned();
+        if (p == nullptr) return -1;
+        *p = -1;
+        cudaError_t e = cudaMemcpyAsync(p, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
         if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
-        if (e == cudaSuccess) return t;
+        if (e == cudaSuccess) return *p;
         std::fprintf(stderr, "ds4 sample: %s\n", cudaGetErrorString(e));
         return -1;
     }
@@ -18484,7 +18522,7 @@ struct Model::Impl {
         lp_rows.clear();
         if (T < 1 || T > kWin) return;
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         if (d_lp_ids == nullptr) {   // (allocated in this order: d_lp_ids last)
             std::string e;
             if (!((h_lp != nullptr || halloc(h_lp, kWin, e)) && (h_lp_ids != nullptr || halloc(h_lp_ids, kWin, e)) &&
@@ -18546,7 +18584,7 @@ struct Model::Impl {
                 return;
             }
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         BiasRow r;
         if (bias_rows.size() >= 4) {   // (the oldest row again: its last pick is done before it is written)
             r = bias_rows.front();
@@ -18575,7 +18613,7 @@ struct Model::Impl {
     int sample_row(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
                    const float* bias, int64_t hist_end) {
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         maya::kernels::SamplerParams sp;
         sp.temperature = temperature;
         sp.greedy = temperature <= 0.0f;
@@ -18613,7 +18651,7 @@ struct Model::Impl {
         if (!ok) return false;
         pp_mark(2);
         Dev& hd = devs[(size_t) head_dev];
-        cudaSetDevice(hd.id);
+        ds4_set_device(hd.id);
         int m = 0;
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, toks[0 .. p0 + 1 + t))
         if (temperature <= 0.0f) {
@@ -18698,7 +18736,7 @@ struct Model::Impl {
                 Layer& l = member(L[(size_t) il], m);
                 RingBatch& b = rb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
-                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ds4_set_device(devs[(size_t) l.dev].id);
                     ring_restore(l.win, l.ring_bak, p0, g.win, keep, T, g.hd, devs[(size_t) l.dev].st);
                     continue;
                 }
@@ -18707,7 +18745,7 @@ struct Model::Impl {
             }
         for (size_t di = 0; di < devs.size(); ++di)
             if (rb[di].n > 0) {
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 ring_restore_batch(rb[di], p0, g.win, keep, T, g.hd, devs[di].st);
             }
         // the compressors' state: the same, one launch a device (two copies and a launch a layer and member were
@@ -18720,7 +18758,7 @@ struct Model::Impl {
                 if (l.c_snap == nullptr || away(l.il)) continue;   // (the pool: another PC's layer - its compressor is not here)
                 CompBatch& b = cb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more than a batch takes: this one alone)
-                    cudaSetDevice(d.id);
+                    ds4_set_device(d.id);
                     const size_t ns = (size_t) l.ratio * g.hd * 4;
                     cudaMemcpyAsync(l.c_kv, l.c_snap, ns, cudaMemcpyDeviceToDevice, d.st);
                     cudaMemcpyAsync(l.c_score, l.c_snap + (size_t) l.ratio * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
@@ -18737,7 +18775,7 @@ struct Model::Impl {
             }
         for (size_t di = 0; di < devs.size(); ++di)
             if (cb[di].n > 0) {
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 comp_restore_batch(cb[di], p0, keep, g.hd, devs[di].st);
             }
         pos = p0 + keep;
@@ -18931,7 +18969,7 @@ struct Model::Impl {
 #endif
             auto release = [&] {
                 for (int m = 0; m < 2; ++m) {
-                    cudaSetDevice(devs[(size_t) G.mem[m]].id);
+                    ds4_set_device(devs[(size_t) G.mem[m]].id);
                     if (use_vmm) {
 #if !defined(MAYA_USE_HIP)
                         vmm::release(vrecv[(size_t) m]);
@@ -18951,7 +18989,7 @@ struct Model::Impl {
             for (int m = 0; m < 2 && ok; ++m) {
                 Dev& d = devs[(size_t) G.mem[m]];
                 const int peer = devs[(size_t) G.mem[1-m]].id;
-                if (cudaSetDevice(d.id) != cudaSuccess) { ok = false; break; }
+                if (ds4_set_device(d.id) != cudaSuccess) { ok = false; break; }
                 int capable = 0;
                 ok = hipDeviceCanAccessPeer(&capable, d.id, peer) == hipSuccess && capable;
                 if (!ok) { why = "no peer access"; break; }
@@ -18996,7 +19034,7 @@ struct Model::Impl {
                     if (!ok) { why = "MAYA_DS4_PEER_VMM: " + vw; break; }
                     a[m].recv = (float*) vrecv[(size_t) m].ptr;
                     a[m].flags = (unsigned*) vflags[(size_t) m].ptr;
-                    cudaSetDevice(d.id);
+                    ds4_set_device(d.id);
 #endif
                 } else {
                     ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
@@ -19045,7 +19083,7 @@ struct Model::Impl {
                              result.ms[2], selected, result.elapsed_ms, int(result.complete));
                 if (!result.quiescent) {
                     // Never start inference or release buffers that a probe may still be reading.
-                    cudaSetDevice(original_device);
+                    ds4_set_device(original_device);
                     err = "startup transport probe did not drain; reload required";
                     return false;
                 }
@@ -19090,14 +19128,14 @@ struct Model::Impl {
                          (2 * a[0].stride * sizeof(float)) >> 20,
                          use_vmm ? " - MAYA_DS4_PEER_VMM: granted per allocation, no context-wide peer access" : "");
         }
-        cudaSetDevice(original_device);
+        ds4_set_device(original_device);
         return true;
     }
     bool check_peer_ar(std::string& err) {
         for (Group& G : groups) if (G.peer_arb_on) {
             for (int m = 0; m < 2; ++m) {
                 Dev& d = devs[(size_t) G.mem[m]];
-                cudaSetDevice(d.id);
+                ds4_set_device(d.id);
                 unsigned error = 0;
                 const auto sync_status = cudaStreamSynchronize(d.st);
                 const auto copy_status = hipMemcpy(&error, G.peer_arb[m].error, sizeof(error), hipMemcpyDeviceToHost);
@@ -19163,7 +19201,7 @@ struct Model::Impl {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaStream_t s = d.st;
         prof_mark(d, 0, true);
         const int nm = L0.nm;
@@ -19870,7 +19908,7 @@ struct Model::Impl {
     bool run_dev_layers(int di, const Run& run, std::string& err, double stream_start) {
         Dev& d = devs[(size_t) di];
         Chunk& c = *chunks[(size_t) di];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
@@ -19995,7 +20033,7 @@ struct Model::Impl {
         c.at_k.store(-1, std::memory_order_relaxed);
         c.at_il.store(-1, std::memory_order_relaxed);
         c.at.store("starting a run of chunks", std::memory_order_relaxed);
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
@@ -20412,7 +20450,7 @@ struct Model::Impl {
         if (di < 0) return;
         Chunk& c = *chunks[(size_t) di];
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         const double t0 = now_ms();
         // the DMA: staging -> the ring (once to warm up, once timed)
         const size_t nb = std::min({(size_t) 256 << 20, (size_t) c.S * c.stage_stride, (size_t) c.ring_n * c.ring_stride});
@@ -20750,7 +20788,7 @@ struct Model::Impl {
         for (size_t di = 0; di < chunks.size(); ++di) {
             Chunk& c = *chunks[di];
             if (!c.lm) continue;
-            cudaSetDevice(devs[di].id);
+            ds4_set_device(devs[di].id);
             cudaStreamSynchronize(devs[di].st);   // (nothing of the run's still reads or writes them: the device's
             cudaStreamSynchronize(c.cs);          // copies done, every read the run issued done - a failed run's too)
             for (size_t i = c.base; i < c.n_read; ++i)
@@ -20823,7 +20861,7 @@ struct Model::Impl {
             void clear_error() { cudaGetLastError(); }
             bool drain(int i) {
                 const Dev& d = p.devs[(size_t) i];
-                return cudaSetDevice(d.id) == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess;
+                return ds4_set_device(d.id) == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess;
             }
             void drop_copies() {
                 for (Layer& l : p.L) l.lent_copy.clear();
@@ -20839,7 +20877,7 @@ struct Model::Impl {
         int cur = -1;
         const bool had = cudaGetDevice(&cur) == cudaSuccess;
         const bool ok = lent_recover(rt, (int) devs.size());
-        if (had) cudaSetDevice(cur);
+        if (had) ds4_set_device(cur);
         if (ok)
             std::fprintf(stderr, "ds4: DS4_LENT_RAM_GB: a copy into the lent experts' RAM failed - the copies are off "
                                  "until a restart; the prompt path reads the lent experts from the files, as without "
@@ -20940,7 +20978,7 @@ struct Model::Impl {
                     for (int m = 0; m < l.nm; ++m) {
                         const Layer& x = member(l, m);
                         LentCheck k{l.il, e, sl, m, std::vector<uint8_t>(unit(x))};
-                        cudaSetDevice(devs[(size_t) x.dev].id);
+                        ds4_set_device(devs[(size_t) x.dev].id);
                         cudaMemcpy(k.bytes.data(), sat(l, x, sl, unit(x)), k.bytes.size(), cudaMemcpyDeviceToHost);
                         x3_check.push_back(std::move(k));
                     }
@@ -20957,7 +20995,7 @@ struct Model::Impl {
             const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
             // (DS4_LENT_RAM_GB: the experts about to be overwritten, each once: into RAM before the clear below)
             // (#884: a failed copy leaves nothing overwritten - the copies go off and the lend reads the files)
-            if (lc_arena != nullptr && !c.tp_lend && !c.x3_lend && (cudaSetDevice(d.id) != cudaSuccess || !lent_take((int) di, b0)) &&
+            if (lc_arena != nullptr && !c.tp_lend && !c.x3_lend && (ds4_set_device(d.id) != cudaSuccess || !lent_take((int) di, b0)) &&
                 !lent_drop()) {
                 lend_broken = true;
                 err = std::string("the prompt path's room on CUDA") + std::to_string(d.id) + ": " + kLendBroken;
@@ -20976,7 +21014,7 @@ struct Model::Impl {
                 void clear_error() { cudaGetLastError(); }
                 bool clear() {
                     ++tries;
-                    e = cudaSetDevice(d.id);
+                    e = ds4_set_device(d.id);
                     if (e == cudaSuccess)   // (DS4_TEST_LEND_FAULT=clear: the first clear fails, a test aid)
                         e = lend_fault("clear") ? cudaErrorMemoryAllocation
                                                 : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
@@ -21070,7 +21108,7 @@ struct Model::Impl {
             const Layer& x = member(l, m);
             const int sl = l.slot[(size_t) e];
             const unsigned long long v = sl >= 0 ? (unsigned long long) sat(l, x, sl, unit(x)) : 0ull;
-            ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+            ok = ds4_set_device(devs[(size_t) x.dev].id) == cudaSuccess &&
                  cudaMemcpy(x.vram_tab + e, &v, 8, cudaMemcpyHostToDevice) == cudaSuccess;
             if (ok && rh_follows(x, e)) ok = cudaMemcpy(x.rh_tab + e, &v, 8, cudaMemcpyHostToDevice) == cudaSuccess;
         }
@@ -21090,7 +21128,7 @@ struct Model::Impl {
         for (const Layer& l : L)
             if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
         for (size_t di = 0; di < devs.size(); ++di) {   // (the run's work done: nothing writes the buffers now)
-            cudaError_t e = cudaSetDevice(devs[di].id);
+            cudaError_t e = ds4_set_device(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
             if (e == cudaSuccess && di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr)
                 e = cudaStreamSynchronize(chunks[di]->cs);
@@ -21158,7 +21196,7 @@ struct Model::Impl {
         std::atomic<bool> broken{false};   // (a runtime failure: the expert tables can no longer be vouched for)
         std::string why;
         for (size_t di = 0; di < devs.size() && !broken; ++di) {
-            cudaError_t e = cudaSetDevice(devs[di].id);
+            cudaError_t e = ds4_set_device(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
             if (e == cudaSuccess && di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr)
                 e = cudaStreamSynchronize(chunks[di]->cs);
@@ -21208,7 +21246,7 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm && !broken; ++m) {
                     const Layer& x = member(l, m);
                     const Dev& dv = devs[(size_t) x.dev];
-                    if (cudaSetDevice(dv.id) != cudaSuccess ||
+                    if (ds4_set_device(dv.id) != cudaSuccess ||
                         !stream_expert(l, m, e, sat(l, x, l.slot[(size_t) e], unit(x)), dv.st, e2)) {
                         broken = true;
                         why = e2.empty() ? "a copy into its slot failed" : e2;
@@ -21216,7 +21254,7 @@ struct Model::Impl {
                 }
             }
             for (const Dev& dv : devs)
-                if (cudaSetDevice(dv.id) != cudaSuccess || cudaStreamSynchronize(dv.st) != cudaSuccess) broken = true;
+                if (ds4_set_device(dv.id) != cudaSuccess || cudaStreamSynchronize(dv.st) != cudaSuccess) broken = true;
             if (broken) {
                 lend_broken = true;
                 std::fprintf(stderr, "ds4: the prompt path's room: the expert cache's slots were not copied back (%s) - "
@@ -21230,7 +21268,7 @@ struct Model::Impl {
                 const Layer& l = L[(size_t) k.layer];
                 const Layer& x = member(l, k.m);
                 std::vector<uint8_t> now(k.bytes.size());
-                cudaSetDevice(devs[(size_t) x.dev].id);
+                ds4_set_device(devs[(size_t) x.dev].id);
                 cudaMemcpy(now.data(), sat(l, x, k.slot, unit(x)), now.size(), cudaMemcpyDeviceToHost);
                 const bool moved = l.slot[(size_t) k.e] != k.slot;
                 if (moved || now != k.bytes) {
@@ -21267,7 +21305,7 @@ struct Model::Impl {
                     if (!read_mx_file(l, j.e, file.data()) || std::memcmp(file.data(), src, l.blob) != 0)
                         std::fprintf(stderr, "ds4 DS4_CHECK_LEND: MISMATCH: RAM copy of layer %d expert %d\n", l.il, j.e);
                 }
-                if (cudaSetDevice(dv.id) != cudaSuccess ||
+                if (ds4_set_device(dv.id) != cudaSuccess ||
                     cudaMemcpyAsync(sat(l, l, l.slot[(size_t) j.e], l.blob), src, l.blob, cudaMemcpyHostToDevice,
                                     dv.st) != cudaSuccess) {
                     broken = true;
@@ -21278,7 +21316,7 @@ struct Model::Impl {
                 lc_bytes += l.blob;
             }
             for (size_t di = 0; di < devs.size(); ++di)
-                if (used[di] && (cudaSetDevice(devs[di].id) != cudaSuccess || cudaStreamSynchronize(devs[di].st) != cudaSuccess))
+                if (used[di] && (ds4_set_device(devs[di].id) != cudaSuccess || cudaStreamSynchronize(devs[di].st) != cudaSuccess))
                     broken = true;
             if (broken) {
                 lend_broken = true;
@@ -21368,7 +21406,7 @@ struct Model::Impl {
                         for (int m = 0; m < l.nm && ok; ++m) {
                             const Layer& x = member(l, m);
                             blob_to_half(l, stage, m, half);
-                            ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                            ok = ds4_set_device(devs[(size_t) x.dev].id) == cudaSuccess &&
                                  cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), half, unit(x),
                                             cudaMemcpyHostToDevice) == cudaSuccess;
                             if (!ok) broken = true;   // (a runtime failure, not the file's: the slot's bytes unknown)
@@ -21392,7 +21430,7 @@ struct Model::Impl {
                         continue;
                     }
                     const bool read = l.blob <= rf_bytes && read_mx_file(l, e, stage, cached);
-                    const bool put = read && cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
+                    const bool put = read && ds4_set_device(devs[(size_t) l.dev].id) == cudaSuccess &&
                                      cudaMemcpy(sat(l, l, l.slot[(size_t) e], l.blob), stage, l.blob,
                                                 cudaMemcpyHostToDevice) == cudaSuccess;
                     if (read && !put) broken = true;   // (a runtime failure, not the file's)
@@ -21433,7 +21471,7 @@ struct Model::Impl {
             const unsigned long long zero = 0;
             for (int m = 0; m < l.nm; ++m) {   // (a group's: every member's table - DS4_TP_BORROW)
                 const Layer& x = member(l, m);
-                if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
+                if (ds4_set_device(devs[(size_t) x.dev].id) != cudaSuccess ||
                     cudaMemcpy(x.vram_tab + e, &zero, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
                     (rh_follows(x, e) && cudaMemcpy(x.rh_tab + e, &zero, 8, cudaMemcpyHostToDevice) != cudaSuccess))
                     broken = true;   // (the device's table may still name the slot)
@@ -21933,7 +21971,7 @@ struct Model::Impl {
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
         const double tl = now_ms();
         {   // each chunk's end on the head device, for the progress reports
-            cudaSetDevice(devs[(size_t) head_dev].id);
+            ds4_set_device(devs[(size_t) head_dev].id);
             while (chunk_done.size() < run.T.size()) {
                 cudaEvent_t e = nullptr;
                 CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -22201,23 +22239,23 @@ struct Model::Impl {
         if (prompt_f16_check())   // (DS4_PROMPT_F16_CHECK: FP16's range, on every device)
             for (Dev& dv : devs) {
                 if (!prompt_f16(dv)) continue;
-                cudaSetDevice(dv.id);
+                ds4_set_device(dv.id);
                 CK(cudaStreamSynchronize(dv.st));
                 const unsigned long long bad = widen_bad_take();
                 std::fprintf(stderr, "ds4: CUDA%d: FP16-out GEMM outputs not finite in this run: %llu\n", dv.id, bad);
             }
 #endif
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
-                cudaSetDevice(dv.id);
+                ds4_set_device(dv.id);
                 CK(cudaStreamSynchronize(dv.st));
             }
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             prof_collect(true);
             std::fprintf(stderr,
                          "ds4 prompt GPU time, %d tokens: attention %.0f ms, routing + shared expert %.0f ms, experts %.0f ms "
@@ -22339,7 +22377,7 @@ struct Model::Impl {
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
-            cudaSetDevice(dv.id);
+            ds4_set_device(dv.id);
             const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
             ckp.win[i].resize((size_t) g.win * win_rb());
             CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
@@ -22354,7 +22392,7 @@ struct Model::Impl {
             }
         }
         for (Dev& dv : devs) {
-            cudaSetDevice(dv.id);
+            ds4_set_device(dv.id);
             CK(cudaStreamSynchronize(dv.st));
         }
         return true;
@@ -22431,7 +22469,7 @@ struct Model::Impl {
         Group& G = groups[(size_t) d.grp];
         float* out = mi == 0 ? d.logits : d.logits_part;
         const size_t ld = mi == 0 ? (size_t) V : (size_t) vn;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         // (an EXL3 head: as many activations at a time as its split-K partials fit the scratch - 8 for a shared head, 4
         // for a whole one, each pass reading the whole share; a GGUF's: head_cols_gguf, 8 - each pass reads its whole
         // share of the vocabulary's rows, so up to 8 rows (the drafter's block) take one pass instead of two and 16
@@ -22476,7 +22514,7 @@ struct Model::Impl {
     // the head's rows (the last n_logits of the window) on head group member di (its h / pre: the group's)
     bool head_rows_dev(int di, int T, std::string& err) {
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         const int D = g.dim, H = g.hc;
         if (n_logits <= 0) return true;
         pp_mark(12);
@@ -22492,7 +22530,7 @@ struct Model::Impl {
         if (g.n_mtp == 0 || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (!wait_seed(d.st, err)) return false;
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
@@ -22566,7 +22604,7 @@ struct Model::Impl {
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
         eg_stats();
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
@@ -22584,7 +22622,7 @@ struct Model::Impl {
         int cur = L[0].dev;
         {
             Dev& d = devs[(size_t) cur];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
             embed(d.emb_rows, T, d.h, D, H, d.st);
             init_pre(d.pre, T, d.st);
@@ -22596,7 +22634,7 @@ struct Model::Impl {
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
-                cudaSetDevice(a.id);
+                ds4_set_device(a.id);
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
                 uint8_t* bb = a.bounce;
@@ -22605,7 +22643,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
                 CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
+                ds4_set_device(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
                 CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
@@ -22618,7 +22656,7 @@ struct Model::Impl {
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);
-                cudaSetDevice(dd.id);
+                ds4_set_device(dd.id);
                 CK(cudaMemcpyAsync(hv.data(), dd.h, hv.size() * 4, cudaMemcpyDeviceToHost, dd.st));
                 CK(cudaStreamSynchronize(dd.st));
                 for (int t = 0; t < T; ++t)
@@ -22637,15 +22675,21 @@ struct Model::Impl {
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
     bool forward_par(int64_t p0, int T, std::string& err) {
+        if (dgraph.size() != devs.size()) dgraph.assign(devs.size(), DevGraph{});
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
         std::vector<std::string> errs(devs.size());
+        const auto t_fwd0 = std::chrono::steady_clock::now();
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
                 if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
         for (auto& w : workers) w->wait();
+        if (graph_time_on()) {
+            const double us = us_since(t_fwd0);
+            for (DevGraph& dg : dgraph) dg.t_fwd_us += us;
+        }
         for (const std::string& e : errs)
             if (!e.empty()) {
                 err = e;
@@ -22671,9 +22715,321 @@ struct Model::Impl {
         return x;
     }
 
-    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // MAYA_DS4_GRAPH=1 (--parallel's multi steps): a device's whole part of a step - its layers' launches, its
+    // hand-offs, the head - recorded by stream capture on its stream and sent as one graph (the executable graph kept
+    // and updated in place while the step's launches keep their shape, made again where they do not), instead of
+    // ~2,500 launches a step each paying the driver's submit (WDDM: ~9 us each).  The same kernels with the same
+    // arguments in the same order, so the same answers.  Not while DS4_PROF marks a step or DS4_DUMP_L dumps a layer
+    struct DevGraph {
+        std::map<size_t, cudaGraphExec_t> ex;   // (by the graph's node count: a step's shape - the conversations, rows,
+                                                //  copies - repeats, and an exec of another shape cannot be updated)
+        bool capturing = false;
+        std::vector<unsigned> idle_defer;   // (idle_win's stores: after the graph's launch, which records idle_ev)
+        // DS4_GRAPH_CHUNK=K (default 6; 0: one graph a step): the step captured and launched K layers at a time, so
+        // the GPU runs the first layers while the host still records the rest (seg: this step's segment; layers: the layers recorded into it so far)
+        int seg = 0, seg_layers = 0;
+        bool chunk_off = false, restart = false;
+        double seg_host_us = 0;   // (this step's update / instantiate / launch time, taken out of the body's)
+        long long launches = 0, updates = 0, builds = 0, fails = 0;
+        // DS4_GRAPH_TIME=1: per-step host and GPU times, averaged over 256 steps
+        cudaEvent_t t_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        int t_cur = 0;
+        bool t_pending[2] = {false, false};
+        long long t_n = 0, t_gpu_n = 0, t_inst_n = 0;
+        double t_body_us = 0, t_upd_us = 0, t_inst_us = 0, t_launch_us = 0, t_gpu_ms = 0, t_fwd_us = 0;
+        double t_ucpu_us = 0, t_kcpu_us = 0, t_nodes = 0;
+        double t_interval_us = 0;   // (from one step's start to the next one's)
+        long long t_interval_n = 0;
+        std::chrono::steady_clock::time_point t_last{};
+    };
+    // a step began on this device: the time since the one before (gaps over 1 s - idle - not counted)
+    static void gtime_step(DevGraph& dg) {
+        const auto now = std::chrono::steady_clock::now();
+        if (dg.t_last.time_since_epoch().count() != 0) {
+            const double us = std::chrono::duration<double, std::micro>(now - dg.t_last).count();
+            if (us < 1e6) {
+                dg.t_interval_us += us;
+                ++dg.t_interval_n;
+            }
+        }
+        dg.t_last = now;
+    }
+    // this thread's user and kernel CPU time in us (Windows: GetThreadTimes, ~15.6 ms ticks, unbiased over 256 steps)
+    static void thread_cpu_us(double& user, double& kern) {
+#ifdef _WIN32
+        FILETIME c{}, e{}, k{}, u{};
+        GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+        const auto ticks = [](const FILETIME& f) { return ((unsigned long long) f.dwHighDateTime << 32) | f.dwLowDateTime; };
+        user = (double) ticks(u) / 10.0;
+        kern = (double) ticks(k) / 10.0;
+#else
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        user = (double) ts.tv_sec * 1e6 + (double) ts.tv_nsec / 1e3;
+        kern = 0;
+#endif
+    }
+    struct CpuSpan {
+        double u0 = 0, k0 = 0;
+        CpuSpan() { thread_cpu_us(u0, k0); }
+        void add_to(double& user, double& kern) const {
+            double u1 = 0, k1 = 0;
+            thread_cpu_us(u1, k1);
+            user += u1 - u0;
+            kern += k1 - k0;
+        }
+    };
+    static bool graph_time_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_GRAPH_TIME");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static double us_since(std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // the previous step's GPU span, if its end event is done; then this step's start event
+    void gtime_begin(DevGraph& dg, cudaStream_t s) {
+        for (int k = 0; k < 2; ++k)
+            if (dg.t_pending[k] && cudaEventQuery(dg.t_ev[k][1]) == cudaSuccess) {
+                float ms = 0;
+                if (cudaEventElapsedTime(&ms, dg.t_ev[k][0], dg.t_ev[k][1]) == cudaSuccess) {
+                    dg.t_gpu_ms += ms;
+                    ++dg.t_gpu_n;
+                }
+                dg.t_pending[k] = false;
+            }
+        (void) cudaGetLastError();
+        dg.t_cur = dg.t_pending[0] ? 1 : 0;
+        if (dg.t_pending[dg.t_cur]) return;
+        for (int j = 0; j < 2; ++j)
+            if (dg.t_ev[dg.t_cur][j] == nullptr) cudaEventCreate(&dg.t_ev[dg.t_cur][j]);
+        cudaEventRecord(dg.t_ev[dg.t_cur][0], s);
+    }
+    void gtime_end(DevGraph& dg, cudaStream_t s, int dev_id, bool graph) {
+        if (!dg.t_pending[dg.t_cur] && dg.t_ev[dg.t_cur][1] != nullptr) {
+            cudaEventRecord(dg.t_ev[dg.t_cur][1], s);
+            dg.t_pending[dg.t_cur] = true;
+        }
+        if ((++dg.t_n & 255) == 0) {
+            const double n = 256.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_GRAPH_TIME: CUDA%d %s per step: host body %.0f us, update %.0f us, launch %.0f us, "
+                         "instantiate %.0f us x%lld, gpu %.2f ms (%lld), forward_par wall %.2f ms; body cpu user %.0f us "
+                         "kernel %.0f us, %.0f nodes; step interval %.2f ms\n",
+                         dev_id, graph ? "graph" : "launches", dg.t_body_us / n, dg.t_upd_us / n, dg.t_launch_us / n,
+                         dg.t_inst_n ? dg.t_inst_us / (double) dg.t_inst_n : 0.0, dg.t_inst_n,
+                         dg.t_gpu_n ? dg.t_gpu_ms / (double) dg.t_gpu_n : 0.0, dg.t_gpu_n, dg.t_fwd_us / n / 1000.0,
+                         dg.t_ucpu_us / n, dg.t_kcpu_us / n, dg.t_nodes / n,
+                         dg.t_interval_n ? dg.t_interval_us / (double) dg.t_interval_n / 1000.0 : 0.0);
+            dg.t_body_us = dg.t_upd_us = dg.t_inst_us = dg.t_launch_us = dg.t_gpu_ms = dg.t_fwd_us = 0;
+            dg.t_ucpu_us = dg.t_kcpu_us = dg.t_nodes = 0;
+            dg.t_interval_us = 0;
+            dg.t_interval_n = 0;
+            dg.t_gpu_n = dg.t_inst_n = 0;
+        }
+    }
+    std::vector<DevGraph> dgraph;
+    bool graph_on() const {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_GRAPH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool idle_mark(int di, unsigned win, cudaStream_t s, std::string& err) {
+        DevGraph* dg = dgraph.empty() ? nullptr : &dgraph[(size_t) di];
+        if (dg != nullptr && dg->capturing) {
+            CK(cudaEventRecordWithFlags(idle_ev[(size_t) di], s, cudaEventRecordExternal));
+            dg->idle_defer.push_back(win);
+            return true;
+        }
+        CK(cudaEventRecord(idle_ev[(size_t) di], s));
+        idle_win[(size_t) di].store(win, std::memory_order_release);
+        return true;
+    }
+    static int graph_chunk() {
+        static const int k = [] {
+            const char* v = ds4_env("DS4_GRAPH_CHUNK");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 6;   // (6 layers: the best of 1-16 on 2 x PRO 6000, MCDM)
+        }();
+        return k;
+    }
+    // the segment captured so far on device di: ended, made executable (updated in place where its shape - segment and
+    // node count - was seen before), launched and submitted; then (more) a new capture for the rest of the step.
+    // false: err set; dg.restart: nothing launched yet this step, the caller runs the step again as launches
+    bool seg_flush(int di, bool more, bool body_ok, std::string& err) {
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        DevGraph& dg = dgraph[(size_t) di];
+        const bool gt = graph_time_on();
+        dg.capturing = false;
+        cudaGraph_t gr = nullptr;
+        cudaError_t ce = cudaStreamEndCapture(d.st, &gr);
+        if (!body_ok || ce != cudaSuccess || gr == nullptr) {
+            if (gr != nullptr) cudaGraphDestroy(gr);
+            (void) cudaGetLastError();
+            ++dg.fails;
+            if (dg.seg == 0) {
+                std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d capture failed (%s%s%s): the step as launches\n", d.id,
+                             cudaGetErrorString(ce), body_ok ? "" : "; ", body_ok ? "" : err.c_str());
+                err.clear();
+                dg.restart = true;
+                return false;
+            }
+            dg.chunk_off = true;
+            if (body_ok)
+                err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " segment " + std::to_string(dg.seg) +
+                      " capture: " + cudaGetErrorString(ce) + " (chunked capture now off on this GPU)";
+            std::fprintf(stderr, "ds4: %s\n", err.c_str());
+            return false;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        size_t nn = 0;
+        cudaGraphGetNodes(gr, nullptr, &nn);
+        if (gt) dg.t_nodes += (double) nn;
+        cudaGraphExec_t& ex = dg.ex[((size_t) dg.seg << 32) | nn];
+        bool fresh = ex == nullptr;
+        if (!fresh) {
+            cudaGraphExecUpdateResultInfo info{};
+            if (cudaGraphExecUpdate(ex, gr, &info) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaGraphExecDestroy(ex);
+                ex = nullptr;
+                fresh = true;
+            } else ++dg.updates;
+        }
+        if (gt && !fresh) dg.t_upd_us += us_since(t0);
+        if (fresh) {
+            const auto ti = std::chrono::steady_clock::now();
+            ce = cudaGraphInstantiate(&ex, gr, 0);
+            if (ce != cudaSuccess) {
+                cudaGraphDestroy(gr);
+                ex = nullptr;
+                ++dg.fails;
+                (void) cudaGetLastError();
+                if (dg.seg == 0) {
+                    std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d instantiate: %s: the step as launches\n", d.id,
+                                 cudaGetErrorString(ce));
+                    dg.restart = true;
+                    return false;
+                }
+                dg.chunk_off = true;
+                err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " segment " + std::to_string(dg.seg) +
+                      " instantiate: " + cudaGetErrorString(ce) + " (chunked capture now off on this GPU)";
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                return false;
+            }
+            ++dg.builds;
+            if (gt) {
+                dg.t_inst_us += us_since(ti);
+                ++dg.t_inst_n;
+            }
+        }
+        cudaGraphDestroy(gr);
+        if (gt && dg.seg == 0) gtime_begin(dg, d.st);
+        const auto tl = std::chrono::steady_clock::now();
+        ce = cudaGraphLaunch(ex, d.st);
+        if (ce != cudaSuccess) {
+            err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " launch: " + cudaGetErrorString(ce);
+            return false;
+        }
+        win_submit(d.st);   // (the peers spin on its flags: on Windows the graph must not sit in the queue)
+        if (gt) dg.t_launch_us += us_since(tl);
+        for (unsigned w : dg.idle_defer) idle_win[(size_t) di].store(w, std::memory_order_release);
+        dg.idle_defer.clear();
+        dg.seg_host_us += us_since(t0);
+        ++dg.seg;
+        dg.seg_layers = 0;
+        if (!more) return true;
+        ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {   // (the rest of the step as launches)
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d begin capture (segment %d): %s: the rest as launches\n", d.id,
+                         dg.seg, cudaGetErrorString(ce));
+            return true;
+        }
+        dg.capturing = true;
+        return true;
+    }
+    // a layer recorded into device di's step: past DS4_GRAPH_CHUNK of them, the segment goes to the GPU now
+    bool graph_cut(int di, std::string& err) {
+        if (dgraph.empty()) return true;
+        DevGraph& dg = dgraph[(size_t) di];
+        const int k = graph_chunk();
+        if (!dg.capturing || k <= 0 || dg.chunk_off || ++dg.seg_layers < k) return true;
+        return seg_flush(di, true, true, err);
+    }
+    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr) {
+            if (!graph_time_on() || wp.nrow == 0 || dgraph.empty()) return run_dev_body(di, p0, T, wp, err);
+            Dev& td = devs[(size_t) di];
+            ds4_set_device(td.id);
+            DevGraph& tg = dgraph[(size_t) di];
+            gtime_step(tg);
+            gtime_begin(tg, td.st);
+            const CpuSpan cs;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = run_dev_body(di, p0, T, wp, err);
+            tg.t_body_us += us_since(t0);
+            cs.add_to(tg.t_ucpu_us, tg.t_kcpu_us);
+            gtime_end(tg, td.st, td.id, false);
+            return ok;
+        }
+        const bool gt = graph_time_on();
+        Dev& d = devs[(size_t) di];
+        ds4_set_device(d.id);
+        DevGraph& dg = dgraph[(size_t) di];
+        if (dg.fails >= 3) return run_dev_body(di, p0, T, wp, err);   // (capture keeps failing: launches as before)
+        dg.idle_defer.clear();
+        if (gt) gtime_step(dg);
+        dg.seg = 0;
+        dg.seg_layers = 0;
+        dg.restart = false;
+        dg.seg_host_us = 0;
+        const auto ar_seq0 = d.ar_seq;   // (a failed capture: the step again as launches, with the same sequence numbers)
+        const auto head_seq0 = d.head_seq;
+        const CpuSpan cs;
+        auto t0 = std::chrono::steady_clock::now();
+        cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            ++dg.fails;
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d begin capture: %s\n", d.id, cudaGetErrorString(ce));
+            return run_dev_body(di, p0, T, wp, err);
+        }
+        dg.capturing = true;
+        bool ok = run_dev_body(di, p0, T, wp, err);
+        if (ok && dg.capturing) ok = seg_flush(di, false, true, err);
+        else if (!ok && dg.capturing) {   // (the body failed while capturing: as before for the first segment)
+            std::string e2 = err;
+            (void) seg_flush(di, false, false, e2);
+            if (!dg.restart) return false;
+        }
+        if (!ok && dg.restart) {
+            dg.capturing = false;
+            dg.restart = false;
+            d.ar_seq = ar_seq0;
+            d.head_seq = head_seq0;
+            dg.idle_defer.clear();
+            err.clear();
+            return run_dev_body(di, p0, T, wp, err);
+        }
+        if (!ok) return false;
+        if (gt) {
+            dg.t_body_us += us_since(t0) - dg.seg_host_us;
+            cs.add_to(dg.t_ucpu_us, dg.t_kcpu_us);
+            gtime_end(dg, d.st, d.id, true);
+        }
+        if ((++dg.launches & 255) == 0)
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d %lld steps as graphs (%d segments), %lld updated in place, %lld built, %zu shapes, %lld fell back%s\n",
+                         d.id, dg.launches, dg.seg, dg.updates, dg.builds, dg.ex.size(), dg.fails, dg.chunk_off ? ", chunking off" : "");
+        return true;
+    }
+    bool run_dev_body(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+#ifdef _WIN32
+#endif
+        Dev& d = devs[(size_t) di];
+        ds4_set_device(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         bool started = false;
@@ -22738,14 +23094,13 @@ struct Model::Impl {
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
-                CK(cudaEventRecord(idle_ev[(size_t) di], s));
-                idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+                if (!idle_mark(di, wp.win, s, err)) return false;
             }
+            if (il + 1 < g.nl && !graph_cut(di, err)) return false;
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
-            CK(cudaEventRecord(idle_ev[(size_t) di], s));
-            idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+            if (!idle_mark(di, wp.win, s, err)) return false;
         }
         return true;
     }
@@ -22763,11 +23118,11 @@ struct Model::Impl {
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
             Dev& o2 = devs[od];
-            cudaSetDevice(o2.id);
+            ds4_set_device(o2.id);
             CK(cudaStreamWaitEvent(o2.st, ev, 0));
             CK(cudaMemcpyAsync(copies[od] + at, stage, bytes, cudaMemcpyHostToDevice, o2.st));
         }
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         return true;
     }
 
@@ -23274,7 +23629,7 @@ struct Model::Impl {
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         cudaStream_t s = d.st;
         const int nm = L0.nm;
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
@@ -23864,7 +24219,7 @@ struct Model::Impl {
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
         if (part_link()) return part_sample(temperature, top_p, top_k, min_p, seed, counter);
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         maya::kernels::SamplerParams sp;
         sp.temperature = temperature;
         sp.greedy = temperature <= 0.0f;
@@ -23992,7 +24347,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             a.bounce[di] = d.bounce;
             a.ev_out[di] = d.ev_out;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             if (d.bounce != nullptr && !halloc(b.bounce[di], bounce_bytes(), err)) return false;
             if (d.ev_out != nullptr) CK(cudaEventCreateWithFlags(&b.ev_out[di], cudaEventDisableTiming));
         }
@@ -24011,7 +24366,7 @@ struct Model::Impl {
             a.ev_ik[j] = s.ev_ik;
             if (s.h_ckv != nullptr && !halloc(b.h_ckv[j], (size_t) kWin * ckv_rb(), err)) return false;
             if (s.h_ik != nullptr && !halloc(b.h_ik[j], (size_t) kWin * ik_rb(), err)) return false;
-            CK(cudaSetDevice(devs[(size_t) L[(size_t) s.layer].dev].id));   // (the source layer's GPU records them)
+            CK(ds4_set_device(devs[(size_t) L[(size_t) s.layer].dev].id));   // (the source layer's GPU records them)
             if (s.ev_ckv != nullptr) CK(cudaEventCreateWithFlags(&b.ev_ckv[j], cudaEventDisableTiming));
             if (s.ev_ik != nullptr) CK(cudaEventCreateWithFlags(&b.ev_ik[j], cudaEventDisableTiming));
         }
@@ -24019,7 +24374,7 @@ struct Model::Impl {
         if (!halloc(b.h_emb, (size_t) kWin * g.dim, err) ||
             !halloc(b.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
-        cudaSetDevice(hd.id);
+        ds4_set_device(hd.id);
         if (!dalloc(hd, b.logits, (size_t) kWin * g.vocab, err) || !dalloc(hd, pipe_tok, 1, err) ||
             !halloc(pipe_tok_h, 1, err))
             return false;
@@ -24124,7 +24479,7 @@ struct Model::Impl {
         eg_stats();
         if (ok) {
             Dev& hd = devs[(size_t) head_dev];
-            cudaSetDevice(hd.id);
+            ds4_set_device(hd.id);
             const cudaError_t e = cudaEventRecord(p.ev_head, hd.st);
             if (e != cudaSuccess) {
                 err = std::string("the pipelined step's head: ") + cudaGetErrorString(e);
@@ -24182,7 +24537,7 @@ struct Model::Impl {
         const PipeSlot& p = pslot[s];
         if (p.live || row < 0 || row >= (int) p.seqs.size() || pipe_st == nullptr) return -1;
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         maya::kernels::SamplerParams sp;
         sp.temperature = temperature;
         sp.greedy = temperature <= 0.0f;
@@ -24307,7 +24662,7 @@ struct Model::Impl {
         eg_stats();
         if (ok) {
             Dev& d = devs[(size_t) head_dev];
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             const double th = now_ms();
             const cudaError_t se = cudaStreamSynchronize(d.st);
             st.head_ms += now_ms() - th;
@@ -24363,7 +24718,7 @@ struct Model::Impl {
         seq_park();
         SeqState& q = sqs[(size_t) r.seq];
         Dev& hd = devs[(size_t) head_dev];
-        cudaSetDevice(hd.id);
+        ds4_set_device(hd.id);
         const float* lg = hd.logits + (size_t) r.r0 * V;
         int m = 0;
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, q.toks[0 .. p0 + 1 + t))
@@ -24412,8 +24767,14 @@ struct Model::Impl {
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
                 maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
-                CK(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
+                int* tp = tok_pinned();
+                if (tp == nullptr) {
+                    err = "ds4 sample: pinned token slot failed";
+                    return false;
+                }
+                CK(cudaMemcpyAsync(tp, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
+                next = *tp;
             }
         }
         if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the run is undone)
@@ -24456,7 +24817,7 @@ struct Model::Impl {
                     uint8_t* bak = l.ring_bak + (size_t) r.r0 * win_rb();
                     RingBatch& b = rb[(size_t) l.dev];
                     if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
-                        cudaSetDevice(d.id);
+                        ds4_set_device(d.id);
                         ring_restore(q.win[k], bak, r.p0, g.win, keep, r.n, g.hd, d.st);
                     } else {
                         b.ring[b.n] = q.win[k];
@@ -24468,7 +24829,7 @@ struct Model::Impl {
                     float* rows = l.c_rows + (size_t) r.r0 * g.hd;
                     CompBatch& c = cb[(size_t) l.dev];
                     if (c.n == kMaxRingBatch) {
-                        cudaSetDevice(d.id);
+                        ds4_set_device(d.id);
                         const size_t ns = (size_t) R * g.hd * 4;
                         cudaMemcpyAsync(q.c_kv[k], sn, ns, cudaMemcpyDeviceToDevice, d.st);
                         cudaMemcpyAsync(q.c_score[k], sn + (size_t) R * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
@@ -24484,7 +24845,7 @@ struct Model::Impl {
                     c.ratio[c.n++] = R;
                 }
             for (size_t di = 0; di < devs.size(); ++di) {
-                cudaSetDevice(devs[di].id);
+                ds4_set_device(devs[di].id);
                 if (rb[di].n > 0) ring_restore_batch(rb[di], r.p0, g.win, keep, r.n, g.hd, devs[di].st);
                 if (cb[di].n > 0) comp_restore_batch(cb[di], r.p0, keep, g.hd, devs[di].st);
             }
@@ -24497,7 +24858,7 @@ struct Model::Impl {
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
         if (row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         maya::kernels::SamplerParams sp;
         sp.temperature = temperature;
         sp.greedy = temperature <= 0.0f;
@@ -24522,7 +24883,7 @@ struct Model::Impl {
             return true;
         }
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        ds4_set_device(d.id);
         out.resize((size_t) std::max(1, n_logits) * g.vocab);
         // (on d.st: the legacy stream is not ordered after the non-blocking d.st's head)
         return cudaMemcpyAsync(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
@@ -24584,13 +24945,13 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         for (const Dev& d : devs) {
             if (d.rcnt == nullptr) continue;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             if (cudaMemcpyAsync(h.data(), d.rcnt, n * sizeof(unsigned), cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
                 cudaStreamSynchronize(d.st) != cudaSuccess)
                 continue;
             for (size_t i = 0; i < n; ++i) v[i] += h[i];
         }
-        cudaSetDevice(cur);
+        ds4_set_device(cur);
     }
 
     std::vector<std::string> info_lines() const {
@@ -24621,7 +24982,7 @@ struct Model::Impl {
         // GPU at --tp 9 counted with them
         for (const Dev& d : devs) {
             size_t fr = 0, tot = 0;
-            cudaSetDevice(d.id);
+            ds4_set_device(d.id);
             mem_info(&fr, &tot);
             int a = -1, z = -1;
             long long slots = 0;
@@ -24667,7 +25028,7 @@ struct Model::Impl {
             int previous = 0;
             cudaGetDevice(&previous);
             size_t fr = 0, tot = 0;
-            if (cudaSetDevice(helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
+            if (ds4_set_device(helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
                 char pci[32] = "-";
                 if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) != cudaSuccess)
                     std::snprintf(pci, sizeof pci, "-");
@@ -24677,7 +25038,7 @@ struct Model::Impl {
                               helper_id, pci, tot, fr, helper_bytes, (long long) o.max_context);
                 v.push_back(b);
             }
-            cudaSetDevice(previous);
+            ds4_set_device(previous);
         }
         if (commit_kept > 0) {   // (Windows, an integrated GPU: the commit kept experts off the GPU - the server says so)
             std::snprintf(b, sizeof b,
@@ -24787,7 +25148,7 @@ int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb
         err = "no CUDA device";
         return -1;
     }
-    cudaSetDevice(0);
+    ds4_set_device(0);
     cudaFree(nullptr);   // (the context first: its own memory is not the front's to plan with)
     size_t fr = 0, tot = 0;
     if (mem_info(&fr, &tot) != cudaSuccess) {
