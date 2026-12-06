@@ -33,7 +33,7 @@ Q4A_HD uint64_t q4k_attn_fast_lds(int32_t grp) {
            2u * q4k_al16(32u * sizeof(void *)) + q4k_al16(6u * (uint64_t) grp * 4u);
 }
 
-template <int NT>
+template <int NT, int GRP_C = 0, uint32_t KT_C = 0xffffffffu>
 Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
     static_assert(NT == 256, "q4k_attn_fast: NT is 256");
     const q4_step & st = *a.seq.step;
@@ -48,18 +48,18 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     if (s >= ns) {
         return;
     }
-    const int      g        = it.by();
-    const int      grp      = a.nh / a.kv.nkv;
-    const int      tid      = it.tid();
-    const int      g16      = q4_group16(it);
-    const int      l16      = q4_lane16(it);
-    const int      n_chunks = (n_kept + q4k_attn_fast_chunk - 1) / q4k_attn_fast_chunk;
-    const int      kp       = a.kp;
-    const int      n_sel    = kp > 0 ? a.n_sel[t] : 0;
-    const int32_t * pools   = kp > 0 ? a.pools + (int64_t) t * a.ld_pools : nullptr;
-    const int      n_tail   = kp > 0 ? (rank + 1) % kp : 0;
-    const uint32_t kt       = a.kv.kv_type;
-    const float    ninf     = q4k_ninf();
+    const int       g        = it.by();
+    const int       grp      = GRP_C > 0 ? GRP_C : (a.nh / a.kv.nkv);
+    const int       tid      = it.tid();
+    const int       g16      = q4_group16(it);
+    const int       l16      = q4_lane16(it);
+    const int       n_chunks = (n_kept + q4k_attn_fast_chunk - 1) / q4k_attn_fast_chunk;
+    const int       kp       = a.kp;
+    const int       n_sel    = kp > 0 ? a.n_sel[t] : 0;
+    const int32_t * pools    = kp > 0 ? a.pools + (int64_t) t * a.ld_pools : nullptr;
+    const int       n_tail   = kp > 0 ? (rank + 1) % kp : 0;
+    const uint32_t  kt       = KT_C != 0xffffffffu ? KT_C : a.kv.kv_type;
+    const float     ninf     = q4k_ninf();
 
     unsigned char *  p  = lds;
     float *          qs = q4_lds_take<float>(p, (size_t) grp * 256u);
@@ -72,12 +72,20 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     float *ms = hv, *ls = hv + grp, *mc = hv + 2 * grp, *fa = hv + 4 * grp, *fb = hv + 5 * grp;
 
     const float * qsrc = a.q + ((int64_t) t * a.nh + (int64_t) g * grp) * 256;
-    float         ov[8];
-    Q4_UNROLL
-    for (int h = 0; h < 8; ++h) {
-        ov[h] = 0.0f;
-        if (h < grp) {
+    float         o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float         o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float         ov_gen[8];
+    if constexpr (GRP_C == 8) {
+        Q4_UNROLL
+        for (int h = 0; h < 8; ++h) {
             qs[h * 256 + tid] = qsrc[h * 256 + tid];
+        }
+    } else {
+        for (int h = 0; h < 8; ++h) {
+            ov_gen[h] = 0.0f;
+            if (h < grp) {
+                qs[h * 256 + tid] = qsrc[h * 256 + tid];
+            }
         }
     }
     if (tid < grp) {
@@ -113,8 +121,16 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
         for (int jj0 = 0; jj0 < nc; jj0 += 8) {
             Q4_UNROLL
             for (int k = 0; k < 8; ++k) {
-                const int jj      = jj0 + k;
-                ks[k * 256 + tid] = (jj < nc && cl[jj] >= 0) ? q4k_kv_get(kt, kr[jj], tid) : 0.0f;
+                const int jj = jj0 + k;
+                float     kv = 0.0f;
+                if (jj < nc && cl[jj] >= 0) {
+                    if constexpr (KT_C != 0xffffffffu) {
+                        kv = q4k_kv_val<KT_C>(kr[jj], tid);
+                    } else {
+                        kv = q4k_kv_get(kt, kr[jj], tid);
+                    }
+                }
+                ks[k * 256 + tid] = kv;
             }
             q4_sync(it);
             for (int u = g16; u < grp * 8; u += 16) {
@@ -124,7 +140,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                 const bool on  = jj < nc && cl[jj] >= 0;
                 float      acc = 0.0f;
                 if (on) {
-                    const float * qp = qs + h * 256 + l16 * 16;
+                    const float * qp  = qs + h * 256 + l16 * 16;
                     const float * kp_ = ks + k * 256 + l16 * 16;
                     Q4_UNROLL
                     for (int m = 0; m < 4; ++m) {
@@ -188,29 +204,72 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
         }
         q4_sync(it);
 
-        // P.V: thread tid decodes vr[jj][tid] ONCE and accumulates all grp heads in registers
-        float pv[8];
-        Q4_UNROLL
-        for (int h = 0; h < 8; ++h) {
-            pv[h] = 0.0f;
-        }
-        for (int jj = 0; jj < nc; ++jj) {
-            if (cl[jj] >= 0) {
-                const float vv = q4k_kv_get(kt, vr[jj], tid);
-                for (int h = 0; h < grp; ++h) {
-                    pv[h] = q4_fma(xs[h * 32 + jj], vv, pv[h]);
+        // P.V: decode vr[jj][tid] ONCE and accumulate all grp heads in scalar registers (0 spills, bit-exact!)
+        if constexpr (GRP_C == 8) {
+            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            float p4 = 0.0f, p5 = 0.0f, p6 = 0.0f, p7 = 0.0f;
+            for (int jj = 0; jj < nc; ++jj) {
+                if (cl[jj] >= 0) {
+                    float vv;
+                    if constexpr (KT_C != 0xffffffffu) {
+                        vv = q4k_kv_val<KT_C>(vr[jj], tid);
+                    } else {
+                        vv = q4k_kv_get(kt, vr[jj], tid);
+                    }
+                    p0 = q4_fma(xs[0 * 32 + jj], vv, p0);
+                    p1 = q4_fma(xs[1 * 32 + jj], vv, p1);
+                    p2 = q4_fma(xs[2 * 32 + jj], vv, p2);
+                    p3 = q4_fma(xs[3 * 32 + jj], vv, p3);
+                    p4 = q4_fma(xs[4 * 32 + jj], vv, p4);
+                    p5 = q4_fma(xs[5 * 32 + jj], vv, p5);
+                    p6 = q4_fma(xs[6 * 32 + jj], vv, p6);
+                    p7 = q4_fma(xs[7 * 32 + jj], vv, p7);
                 }
             }
-        }
-        for (int h = 0; h < grp; ++h) {
-            ov[h] = have ? q4_fma(pv[h], fb[h], ov[h] * fa[h]) : pv[h];
+            if (have) {
+                o0 = q4_fma(p0, fb[0], o0 * fa[0]); o1 = q4_fma(p1, fb[1], o1 * fa[1]);
+                o2 = q4_fma(p2, fb[2], o2 * fa[2]); o3 = q4_fma(p3, fb[3], o3 * fa[3]);
+                o4 = q4_fma(p4, fb[4], o4 * fa[4]); o5 = q4_fma(p5, fb[5], o5 * fa[5]);
+                o6 = q4_fma(p6, fb[6], o6 * fa[6]); o7 = q4_fma(p7, fb[7], o7 * fa[7]);
+            } else {
+                o0 = p0; o1 = p1; o2 = p2; o3 = p3;
+                o4 = p4; o5 = p5; o6 = p6; o7 = p7;
+            }
+        } else {
+            float pv[8];
+            for (int h = 0; h < 8; ++h) {
+                pv[h] = 0.0f;
+            }
+            for (int jj = 0; jj < nc; ++jj) {
+                if (cl[jj] >= 0) {
+                    const float vv = q4k_kv_get(kt, vr[jj], tid);
+                    for (int h = 0; h < grp; ++h) {
+                        pv[h] = q4_fma(xs[h * 32 + jj], vv, pv[h]);
+                    }
+                }
+            }
+            for (int h = 0; h < grp; ++h) {
+                ov_gen[h] = have ? q4_fma(pv[h], fb[h], ov_gen[h] * fa[h]) : pv[h];
+            }
         }
         have = true;
         q4_sync(it);
     }
 
-    for (int h = 0; h < grp; ++h) {
-        a.part[(((int64_t) t * a.nh + (int64_t) (g * grp + h)) * q4a_attn_slots + s) * (256 + 2) + tid] = ov[h];
+    if constexpr (GRP_C == 8) {
+        const int64_t b0 = ((int64_t) t * a.nh + (int64_t) (g * 8)) * q4a_attn_slots;
+        a.part[(b0 + 0 * q4a_attn_slots + s) * (256 + 2) + tid] = o0;
+        a.part[(b0 + 1 * q4a_attn_slots + s) * (256 + 2) + tid] = o1;
+        a.part[(b0 + 2 * q4a_attn_slots + s) * (256 + 2) + tid] = o2;
+        a.part[(b0 + 3 * q4a_attn_slots + s) * (256 + 2) + tid] = o3;
+        a.part[(b0 + 4 * q4a_attn_slots + s) * (256 + 2) + tid] = o4;
+        a.part[(b0 + 5 * q4a_attn_slots + s) * (256 + 2) + tid] = o5;
+        a.part[(b0 + 6 * q4a_attn_slots + s) * (256 + 2) + tid] = o6;
+        a.part[(b0 + 7 * q4a_attn_slots + s) * (256 + 2) + tid] = o7;
+    } else {
+        for (int h = 0; h < grp; ++h) {
+            a.part[(((int64_t) t * a.nh + (int64_t) (g * grp + h)) * q4a_attn_slots + s) * (256 + 2) + tid] = ov_gen[h];
+        }
     }
     if (tid < grp) {
         float * pp = a.part + (((int64_t) t * a.nh + (int64_t) (g * grp + tid)) * q4a_attn_slots + s) * (256 + 2);
