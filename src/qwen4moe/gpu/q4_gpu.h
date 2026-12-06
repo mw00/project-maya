@@ -148,7 +148,7 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 //   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
 // A launch with more than NT threads fails; the launchers launch exactly NT.
 #if !defined(Q4_GPU_SYCL)
-#    define Q4_LAUNCH_BOUNDS(NT) __launch_bounds__(NT)
+#    define Q4_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
 #endif
 
 #if !defined(Q4_GPU_SYCL)

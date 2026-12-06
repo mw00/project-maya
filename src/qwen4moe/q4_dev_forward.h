@@ -24,6 +24,7 @@
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
+class q4_lane_async;    // q4_dev_lane.h
 namespace q4 {
 class thread_pool;
 }
@@ -123,6 +124,7 @@ struct q4a_fb {
     const float * a = nullptr;  int32_t lda = 0;
     const float * b = nullptr;  int32_t ldb = 0;
     const float * c = nullptr;  int32_t ldc = 0;
+    const float * d = nullptr;            // optional additive [T][E] partial sum (moe_combine CPU-lane fast path)
     const float * w = nullptr;            // norm weight (qsa_pool), routing weights (moe_combine), conv taps (ple_conv)
     float *       y = nullptr;  int32_t ldy = 0;
     float         alpha = 1.0f, eps = 0.0f;
@@ -250,6 +252,39 @@ class q4_dev_fb {
         (void) id_base;
         (void) out;
     }
+    // Pre-rotate + int8-quantize [T][K] activations into a dedicated buffer (captured inside static per-layer graphs).
+    virtual bool fitq_rot_a8_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void fitq_rot_a8(const q4_launch & l, const q4_wdesc & w, const float * x, int32_t ldx, int32_t T,
+                             float * xq_buf) {
+        (void) l;
+        (void) w;
+        (void) x;
+        (void) ldx;
+        (void) T;
+        (void) xq_buf;
+    }
+    // Lightweight in-graph GPU->host completion flag write (allows host routing to overlap with trailing graph ops).
+    virtual bool host_signal_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void host_signal(const q4_launch & l, uint32_t * flag_dev, uint32_t val) {
+        (void) l;
+        (void) flag_dev;
+        (void) val;
+    }
+};
+
+// Per-layer static CUDA graph handles for hybrid CPU+GPU decode (T <= 8): captures every static non-MoE layer prefix
+// independently of head/argmax flags, plus the final head+MTP tail graph, while keeping routed MoE dynamic.
+struct q4_layer_graphs {
+    std::vector<int> * pre         = nullptr;  // [n_layer] static prefix graphs (shared across n_out/argmax_only)
+    int *              tail        = nullptr;  // final layer hc_combine + last_h + head + lm_head + argmax + mtp_block
+    bool               capture_pre = false;
+    bool               capture_tail = false;
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
@@ -352,16 +387,36 @@ struct q4_fwd {
     // GPU-planned all-VRAM MoE selections counter (moe_fast_gpu / moe_sym; null when unused)
     uint64_t *           gpu_vram_picks = nullptr;
     // Hybrid CPU compute lane on GPU (computes non-VRAM experts on host concurrently with GPU VRAM experts)
-    bool                 cpu_lane       = false;
-    bool                 cpu_lane_force = false;  // explicit --cpu-lane on (allows deterministic FITQ/EXL3 under repeatable)
-    int32_t              cpu_lane_max_t = 8;
-    q4::thread_pool *    lane_pool      = nullptr;
-    float *              lane_h_cur     = nullptr;  // pinned host [cpu_lane_max_t][E]
-    float *              lane_h_out     = nullptr;  // pinned host [cpu_lane_max_t * k0][E]
-    int32_t *            lane_h_idx     = nullptr;  // pinned host [cpu_lane_max_t * k0]
-    float *              lane_d_out     = nullptr;  // device [cpu_lane_max_t * k0][E]
-    int32_t *            lane_d_idx     = nullptr;  // device [cpu_lane_max_t * k0]
-    uint64_t *           cpu_lane_picks = nullptr;
+    bool                 cpu_lane         = false;
+    bool                 cpu_lane_force   = false;  // explicit --cpu-lane on (allows deterministic FITQ/EXL3 under repeatable)
+    bool                 cpu_lane_prefill = false;  // allow hybrid FITQ CPU lane up to T_cap during prefill
+    int32_t              cpu_lane_max_t   = 8;
+    q4::thread_pool *    lane_pool        = nullptr;
+    q4::thread_pool *    prefill_pool     = nullptr;  // wider core-pinned pool used for T > 8 prefill
+    q4_lane_async *      lane_async       = nullptr;  // persistent async driver overlapping CPU lane with GPU MoE
+    float *              lane_h_cur       = nullptr;  // pinned host [T_cap][E] (or [cpu_lane_max_t][E])
+    float *              lane_h_y         = nullptr;  // pinned host [T_cap][E] weighted CPU expert partial sum
+    float *              lane_h_out       = nullptr;  // pinned host [cpu_lane_max_t * k0][E]
+    int32_t *            lane_h_idx       = nullptr;  // pinned host [cpu_lane_max_t * k0]
+    float *              lane_d_out       = nullptr;  // device [cpu_lane_max_t * k0][E]
+    int32_t *            lane_d_idx       = nullptr;  // device [cpu_lane_max_t * k0]
+    uint64_t *           cpu_lane_picks   = nullptr;
+    // Prefill DMA-staging buffer in VRAM for hot RAM experts (eliminates slow zero-copy PCIe reads & CPU stragglers)
+    uint8_t *            stage_buf        = nullptr;  // device [stage_bytes]
+    size_t               stage_bytes      = 0;
+    const uint8_t **     stage_d_gu       = nullptr;  // device [ne] expert pointer table for staged gate_up
+    const uint8_t **     stage_d_dn       = nullptr;  // device [ne] expert pointer table for staged down
+    const uint8_t **     stage_h_gu       = nullptr;  // pinned host [ne]
+    const uint8_t **     stage_h_dn       = nullptr;  // pinned host [ne]
+    int                  stage_free_ev    = -1;       // compute-stream event when stage_buf is safe to overwrite
+    // Per-layer static CUDA graphs & coalesced H2D routing pack for hybrid CPU+GPU decode (T <= 8)
+    q4_layer_graphs *    layer_graphs     = nullptr;
+    uint8_t *            moe_pack_d       = nullptr;  // device [moe_pack_bytes]
+    uint8_t *            moe_pack_h       = nullptr;  // pinned host [moe_pack_bytes]
+    size_t               moe_pack_bytes   = 0;
+    float *              moe_xq_cur       = nullptr;  // device pre-rotated [<=8][E] FITQ A8 activations for gate_up
+    uint32_t *           pre_flag_h       = nullptr;  // zero-copy pinned host flag signaled inside g_pre[il]
+    uint32_t *           pre_flag_d       = nullptr;  // device-accessible pointer to pre_flag_h
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
@@ -384,7 +439,8 @@ void q4_dev_forward_batch_step(q4_fwd & f, const q4_step & st, const q4_batch_it
 // One draft step of the MTP block (q4_ref.cpp mtp_step): the record's single input (its token row) with the hc-wide
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to
 // f.logits. The record's cells are the trunk's plus the drafts so far. Needs f.mtp.
-void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only = false);
+void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only = false,
+                     int32_t draft_vocab = 0);
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);

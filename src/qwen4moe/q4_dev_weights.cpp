@@ -197,6 +197,21 @@ struct builder {
         q4_fitq_desc d;
         d.slices   = p.fq_slices.back().data();
         d.n_slices = (int32_t) p.fq_slices.back().size();
+        if (d.n_slices > 0) {
+            int32_t uc = d.slices[0].code;
+            uint8_t cm = 0u;
+            for (int32_t i = 0; i < d.n_slices; ++i) {
+                const int32_t c = d.slices[i].code;
+                if (c != uc) {
+                    uc = -2;
+                }
+                if (c >= -1 && c <= 6) {
+                    cm |= (uint8_t) (1u << (c + 1));
+                }
+            }
+            d.uniform_code = uc;
+            d.code_mask    = cm;
+        }
         if (fs.mats[0].in_signs != nullptr) {
             bool shared = true;
             for (const q4::fitq_mat & r : fs.mats) {

@@ -243,7 +243,7 @@ struct args {
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
-    float                spec_min_p  = 0.2f;   // --spec-min-p: the MTP draft's confidence floor
+    float                spec_min_p  = 0.1f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
     bool                 sampler_test = false;
@@ -345,7 +345,7 @@ const char * const USAGE =
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
     "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
     "                           is no record, else the backend's default (the CPU backend: off)\n"
-    "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.2; GEN spec_min_p= per request)\n"
+    "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.1; GEN spec_min_p= per request)\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
     "  --sampler-test           check speculative sampling against the plain draw (no model) and exit\n"

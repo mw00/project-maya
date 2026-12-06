@@ -229,15 +229,47 @@ Q4_DEV void q4k_gemv_dense_at(const q4_item & it, unsigned char * lds, const q4a
     }
 
     float * red = reinterpret_cast<float *>(lds);
-    Q4_UNROLL
-    for (int t = 0; t < TC; ++t) {
-        acc[t] = q4kf_row_sum<NT, RPB>(it, acc[t], red);
-    }
-    if (live && lane < a.T) {
+    if constexpr (TPR <= Q4_WARP) {
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
-            if (lane == t) {
-                q4k_mm_store<TYPE>(a, r, t, acc[t]);
+            float v = acc[t];
+            Q4_UNROLL
+            for (int o = TPR / 2; o > 0; o >>= 1) {
+                v = v + q4_shfl_xor(it, v, o);
+            }
+            acc[t] = v;
+        }
+        if (live && lane < a.T) {
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (lane == t) {
+                    q4k_mm_store<TYPE>(a, r, t, acc[t]);
+                }
+            }
+        }
+    } else {
+        constexpr int NW_ROW = TPR / Q4_WARP;
+        const int     r_warp = lane / Q4_WARP;
+        const int     wlane  = q4_lane(it);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            const float v = q4_warp_sum_fast(it, acc[t]);
+            if (wlane == 0) {
+                red[(rloc * TC + t) * NW_ROW + r_warp] = v;
+            }
+        }
+        q4_sync(it);
+        if (live && lane < a.T) {
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (lane == t) {
+                    float s = 0.0f;
+                    Q4_UNROLL
+                    for (int w = 0; w < NW_ROW; ++w) {
+                        s = s + red[(rloc * TC + t) * NW_ROW + w];
+                    }
+                    q4k_mm_store<TYPE>(a, r, t, s);
+                }
             }
         }
     }

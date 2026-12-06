@@ -51,6 +51,7 @@ void q4g_fitq_repack_inplace(q4g_stream_t s, void * payload, void * tmp, size_t 
 bool q4g_fitq_can_imma(const q4a_mm & a);
 int  q4g_fitq_imma_slices(const q4a_mm & a, int n_cu);
 void q4g_fitq_imma_scratch(const q4a_mm & a, int ks, uint64_t * x_floats, uint64_t * z_floats);
+void q4g_fitq_imma_rot_a8(q4g_stream_t s, const q4_wdesc & w, const float * x, int32_t ldx, int32_t T, float * x_buf);
 void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, float * z_buf);
 void q4g_fitq_imma_moe_dyn_scratch(const q4a_mm & a, int x_rows, int max_tiles, int ks, uint64_t * x_floats,
                                    uint64_t * z_floats);
@@ -188,17 +189,31 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         }
         a.y[(int64_t) r * a.ldy + a.k0 + i] = v;
     } else if (OP == q4fb_kv_stage) {  // r: page pool0 + r; i: a word of the layer's region
-        const int32_t    k   = a.pool0 + r;
-        const int32_t    p   = a.kv.page_tab[(int64_t) a.slot * a.kv.max_pages + k];
-        const uint32_t * src = reinterpret_cast<const uint32_t *>(q4a_page_base(a.kv, p) + a.kv.k_off);
+        const int32_t    slot = a.step != nullptr ? a.step->slot : a.slot;
+        const int32_t    k    = a.pool0 + r;
+        const int32_t    p    = a.kv.page_tab[(int64_t) slot * a.kv.max_pages + k];
+        const uint32_t * src  = reinterpret_cast<const uint32_t *>(q4a_page_base(a.kv, p) + a.kv.k_off);
         reinterpret_cast<uint32_t *>(a.y)[(int64_t) k * E + i] = src[i];
     } else if (OP == q4fb_rows_scatter) {
         a.y[(int64_t) a.idx[r] * E + i] = a.a[(int64_t) r * E + i];
     } else if (OP == q4fb_moe_combine) {
         const int64_t s0 = (int64_t) r * a.k0;
-        float         o  = a.a[s0 * E + i] * a.w[s0];
-        for (int64_t j = 1; j < a.k_il; ++j) {
-            o = o + a.a[(s0 + j) * E + i] * a.w[s0 + j];
+        float         o  = 0.0f;
+        if (a.kern != 0) {
+            for (int64_t j = 0; j < a.k_il; ++j) {
+                const float wj = a.w[s0 + j];
+                if (wj != 0.0f) {
+                    o = o + a.a[(s0 + j) * E + i] * wj;
+                }
+            }
+            if (a.d != nullptr) {
+                o = o + a.d[(int64_t) r * E + i];
+            }
+        } else {
+            o = a.a[s0 * E + i] * a.w[s0];
+            for (int64_t j = 1; j < a.k_il; ++j) {
+                o = o + a.a[(s0 + j) * E + i] * a.w[s0 + j];
+            }
         }
         if (a.b != nullptr) {
             o = o + a.b[(int64_t) r * E + i] * a.c[r];
@@ -568,13 +583,24 @@ unsigned q4fb_cdiv(int64_t n, int64_t d) {
 template <int NT, int RPB, uint32_t TYPE>
 void q4fb_gemv_dense_rpb(q4g_stream_t s, const q4a_mm & a) {
     void (*k)(const q4a_mm) = nullptr;
-    switch (q4_gemv_tc(a.T)) {
-        case 1: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 1>; break;
-        case 2: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 2>; break;
-        case 4: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 4>; break;
-        default: k = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 8>; break;
+    int tc                  = 1;
+    if (a.T <= 1) {
+        tc = 1;
+        k  = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 1>;
+    } else if (a.T == 2) {
+        tc = 2;
+        k  = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 2>;
+    } else if (a.T == 3) {
+        tc = 3;
+        k  = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 3>;
+    } else if (a.T == 4) {
+        tc = 4;
+        k  = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 4>;
+    } else {
+        tc = 8;
+        k  = &q4fb_gemv_dense_entry<NT, RPB, TYPE, 8>;
     }
-    const size_t lb = (size_t) RPB * (size_t) (NT / 16) * sizeof(float);
+    const size_t lb = (size_t) RPB * (size_t) tc * (size_t) (NT / 16) * sizeof(float);
     Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, RPB)), dim3((unsigned) NT), lb, s, a);
 }
 
@@ -594,17 +620,29 @@ void q4fb_gemv_dense_t(q4g_stream_t s, const q4a_mm & a) {
 template <int NT, int RPB, uint32_t TYPE>
 void q4fb_gemv_dense_multi_rpb(q4g_stream_t s, q4a_mm_multi m) {
     void (*k)(const q4a_mm_multi) = nullptr;
-    switch (q4_gemv_tc(m.mm[0].T)) {
-        case 1: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 1>; break;
-        case 2: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 2>; break;
-        case 4: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 4>; break;
-        default: k = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 8>; break;
+    const int T                   = m.mm[0].T;
+    int       tc                  = 1;
+    if (T <= 1) {
+        tc = 1;
+        k  = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 1>;
+    } else if (T == 2) {
+        tc = 2;
+        k  = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 2>;
+    } else if (T == 3) {
+        tc = 3;
+        k  = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 3>;
+    } else if (T == 4) {
+        tc = 4;
+        k  = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 4>;
+    } else {
+        tc = 8;
+        k  = &q4fb_gemv_dense_multi_entry<NT, RPB, TYPE, 8>;
     }
     m.block0[0] = 0;
     for (int i = 0; i < m.n; ++i) {
         m.block0[i + 1] = m.block0[i] + (m.mm[i].w.n_out + RPB - 1) / RPB;
     }
-    const size_t lb = (size_t) RPB * (size_t) (NT / 16) * sizeof(float);
+    const size_t lb = (size_t) RPB * (size_t) tc * (size_t) (NT / 16) * sizeof(float);
     Q4_LAUNCH(k, dim3((unsigned) m.block0[m.n]), dim3((unsigned) NT), lb, s, m);
 }
 
@@ -756,6 +794,58 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_topk10_merge_entry(const q4a_top * pa
     q4k_topk10_merge<256>(q4_item(), lds, part, out);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_ple_gate_fast_entry(const q4a_fb a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it  = q4_item();
+    const int     r   = it.bx();
+    const int     tid = it.tid();
+    const int     w   = q4_warp_id(it);
+    const int     ln  = q4_lane(it);
+    const float * pa  = a.a + (int64_t) r * a.n;
+    const float * pb  = a.b + (int64_t) r * a.n;
+    float         sum = 0.0f;
+    if ((a.n & 3) == 0) {
+        const int n4 = a.n >> 2;
+        for (int i = tid; i < n4; i += 256) {
+            const q4_f4 va = q4_ld_f4(pa + 4 * i);
+            const q4_f4 vb = q4_ld_f4(pb + 4 * i);
+            sum += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+        }
+    } else {
+        for (int i = tid; i < a.n; i += 256) {
+            sum += pa[i] * pb[i];
+        }
+    }
+    sum = q4_warp_sum_fast(it, sum);
+    float * sm = reinterpret_cast<float *>(lds);
+    if (tid < Q4_RED_FLOATS(256)) {
+        sm[tid] = 0.0f;
+    }
+    q4_sync(it);
+    if (ln == 0) {
+        sm[w] = sum;
+    }
+    q4_sync(it);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < Q4_RED_FLOATS(256); ++i) {
+            tot += sm[i];
+        }
+        const float s   = tot * a.alpha;
+        const float m   = q4_fabsf(s) > 1e-6f ? q4_fabsf(s) : 1e-6f;
+        const float mag = q4_sqrtf(m);
+        const float sg  = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+        a.y[r]          = q4x_sigmoid(sg * mag);
+    }
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(32) q4fb_signal_entry(volatile uint32_t * flag, uint32_t val) {
+    if (q4_item().tid() == 0) {
+        __threadfence_system();
+        *flag = val;
+    }
+}
+
 __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_argmax_part_entry(const float * logits, int32_t n_rows, int32_t ld,
                                                              int32_t n, int32_t id_base, q4a_argmax * out_part) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -787,6 +877,8 @@ void q4fb_check() {
     Q4FB_CK(q4fb_qsa_score)
 #undef Q4FB_CK
     q4g_check_kernel(&q4fb_row_entry<q4fb_ple_gate>, q4fb_nt, "q4fb_row<ple_gate>");
+    q4g_check_kernel(&q4fb_ple_gate_fast_entry, 256, "q4fb_ple_gate_fast");
+    q4g_check_kernel(&q4fb_signal_entry, 32, "q4fb_signal");
     q4g_check_kernel(&q4fb_row_entry<q4fb_ple_conv>, q4fb_nt, "q4fb_row<ple_conv>");
     q4g_check_kernel(&q4fb_pool_entry, q4fb_nt, "q4fb_pool");
     q4g_check_kernel(&q4fb_attn_entry, q4fb_ant, "q4fb_attn");
@@ -804,8 +896,8 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_gemv_dense_multi_entry<128, 1, q4::T_##TY, TC>, 128, "q4fb_gemv_dmulti<128,1>"); \
     q4g_check_kernel(&q4fb_gemv_dense_multi_entry<64, 2, q4::T_##TY, TC>, 64, "q4fb_gemv_dmulti<64>"); \
     q4g_check_kernel(&q4fb_gemv_dense_multi_entry<128, 4, q4::T_##TY, TC>, 128, "q4fb_gemv_dmulti<128>");
-    Q4FB_CK_DENSE(BF16, 1) Q4FB_CK_DENSE(BF16, 2) Q4FB_CK_DENSE(BF16, 4) Q4FB_CK_DENSE(BF16, 8)
-    Q4FB_CK_DENSE(F32, 1)  Q4FB_CK_DENSE(F32, 2)  Q4FB_CK_DENSE(F32, 4)  Q4FB_CK_DENSE(F32, 8)
+    Q4FB_CK_DENSE(BF16, 1) Q4FB_CK_DENSE(BF16, 2) Q4FB_CK_DENSE(BF16, 3) Q4FB_CK_DENSE(BF16, 4) Q4FB_CK_DENSE(BF16, 8)
+    Q4FB_CK_DENSE(F32, 1)  Q4FB_CK_DENSE(F32, 2)  Q4FB_CK_DENSE(F32, 3)  Q4FB_CK_DENSE(F32, 4)  Q4FB_CK_DENSE(F32, 8)
 #undef Q4FB_CK_DENSE
     q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, false>, 128, "q4fb_gemm_bf16_tc<BF16,64>");
     q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, true>, 128, "q4fb_gemm_bf16_tc<BF16,64,X16>");
@@ -1243,6 +1335,36 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         return fast_ && is_sm80(dev);
     }
 
+    bool fitq_rot_a8_supported(int dev) const override {
+        return fast_ && is_sm80(dev);
+    }
+
+    void fitq_rot_a8(const q4_launch & l, const q4_wdesc & w, const float * x, int32_t ldx, int32_t T,
+                     float * xq_buf) override {
+        if (!fitq_rot_a8_supported(l.dev) || xq_buf == nullptr || T <= 0) {
+            return;
+        }
+        q4g_fitq_imma_rot_a8(st(l), w, x, ldx, T, xq_buf);
+    }
+
+    bool host_signal_supported(int dev) const override {
+        (void) dev;
+#if defined(Q4_GPU_CUDA)
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void host_signal(const q4_launch & l, uint32_t * flag_dev, uint32_t val) override {
+        if (flag_dev == nullptr) {
+            return;
+        }
+        auto * k = &q4fb_signal_entry;
+        Q4_LAUNCH(k, dim3(1u), dim3(1u), 0, st(l), reinterpret_cast<volatile uint32_t *>(flag_dev), val);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
     void fitq_repack_batch(int dev, const q4_fitq_repack_job * jobs, size_t n_jobs) override {
         if (n_jobs == 0 || !fitq_repack_supported(dev)) {
             return;
@@ -1282,6 +1404,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             auto * k = &q4fb_hc_combine_fast_entry;
             Q4_LAUNCH(k, dim3(q4fb_cdiv(a.n >> 2, 256), (unsigned) ((int64_t) a.T * a.hc), 1u), dim3(256u), 0, s, a.a,
                       a.b, a.y, a.n, a.hc);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        if (fast_ && a.op == q4fb_ple_gate && a.T * a.hc > 0) {
+            auto * k = &q4fb_ple_gate_fast_entry;
+            Q4_LAUNCH(k, dim3((unsigned) (a.T * a.hc)), dim3(256u), 64u, s, a);
             Q4G_CHECK(Q4G(GetLastError)());
             return;
         }
@@ -1638,9 +1766,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             n.resize((size_t) dev + 1, 0);
         }
         if (n[(size_t) dev] < floats) {
-            const uint64_t cap = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
-                                     ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
-                                     : floats;
+            const uint64_t floor_f = (v[(size_t) dev] == nullptr && floats > 0u) ? (2ull << 20) : floats;
+            const uint64_t cap     = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
+                                         ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
+                                         : std::max<uint64_t>(floats, floor_f);
             release(dev, v[(size_t) dev], q4_mem::device);
             v[(size_t) dev] = nullptr;
             v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) cap * sizeof(float), q4_mem::device));
@@ -1655,9 +1784,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             n.resize((size_t) dev + 1, 0);
         }
         if (n[(size_t) dev] < floats) {
-            const uint64_t cap = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
-                                     ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
-                                     : floats;
+            const uint64_t floor_f = (v[(size_t) dev] == nullptr && floats > 0u) ? (2ull << 20) : floats;
+            const uint64_t cap     = (v[(size_t) dev] != nullptr && floats <= (32ull << 20))
+                                         ? std::max<uint64_t>(floats, n[(size_t) dev] * 2u)
+                                         : std::max<uint64_t>(floats, floor_f);
             release(dev, v[(size_t) dev], q4_mem::device);
             v[(size_t) dev] = nullptr;
             v[(size_t) dev] = static_cast<float *>(alloc(dev, (size_t) cap * sizeof(float), q4_mem::device));

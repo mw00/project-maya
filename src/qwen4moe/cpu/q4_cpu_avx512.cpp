@@ -805,8 +805,9 @@ static void z_fitq_imma_slab_tn(const uint32_t * slab, int K, const int8_t * xq,
             }
             for (int kt = 0; kt < kt_tot; ++kt) {
                 const uint32_t * wt = slab + (size_t) kt * (size_t) WCH * 128u;
-                if (kt + 1 < kt_tot) {
-                    const uint32_t * wn = wt + (size_t) WCH * 128u + (size_t) l0 * 4u;
+                const int        kp = (kt == 0 && kt_tot > 1) ? 1 : (kt + 2);
+                if (kp < kt_tot) {
+                    const uint32_t * wn = slab + (size_t) kp * (size_t) WCH * 128u + (size_t) l0 * 4u;
                     for (int c = 0; c < WCH; ++c) {
                         _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u), _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u + 16), _MM_HINT_T0);
@@ -851,8 +852,9 @@ static void z_fitq_imma_slab_tn(const uint32_t * slab, int K, const int8_t * xq,
             }
             for (int kt = 0; kt < kt_tot; ++kt) {
                 const uint32_t * wt = slab + (size_t) kt * (size_t) WCH * 128u;
-                if (kt + 1 < kt_tot) {
-                    const uint32_t * wn = wt + (size_t) WCH * 128u + (size_t) l0 * 4u;
+                const int        kp = (kt == 0 && kt_tot > 1) ? 1 : (kt + 2);
+                if (kp < kt_tot) {
+                    const uint32_t * wn = slab + (size_t) kp * (size_t) WCH * 128u + (size_t) l0 * 4u;
                     for (int c = 0; c < WCH; ++c) {
                         _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u), _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u + 16), _MM_HINT_T0);
@@ -899,26 +901,153 @@ static void z_fitq_imma_slab_tn(const uint32_t * slab, int K, const int8_t * xq,
     }
 }
 
+template <int CODE, int R>
+static K_INL void z_fitq_decode_kt(const __m512i * Wv, uint8_t (*Wdec)[32][4][64], int kk) {
+    const __m512i q0     = z_fitq_sreg_c<CODE, 4 * R + 0>(Wv);
+    const __m512i q1     = z_fitq_sreg_c<CODE, 4 * R + 1>(Wv);
+    const __m512i q2     = z_fitq_sreg_c<CODE, 4 * R + 2>(Wv);
+    const __m512i q3     = z_fitq_sreg_c<CODE, 4 * R + 3>(Wv);
+    const __m512i u0     = _mm512_unpacklo_epi32(q0, q1);
+    const __m512i u1     = _mm512_unpackhi_epi32(q0, q1);
+    const __m512i u2     = _mm512_unpacklo_epi32(q2, q3);
+    const __m512i u3     = _mm512_unpackhi_epi32(q2, q3);
+    const __m512i row_g0 = _mm512_unpacklo_epi64(u0, u2);
+    const __m512i row_g1 = _mm512_unpackhi_epi64(u0, u2);
+    const __m512i row_g2 = _mm512_unpacklo_epi64(u1, u3);
+    const __m512i row_g3 = _mm512_unpackhi_epi64(u1, u3);
+    _mm512_store_si512(Wdec[R][kk][0], row_g0);
+    _mm512_store_si512(Wdec[R][kk][1], row_g1);
+    _mm512_store_si512(Wdec[R][kk][2], row_g2);
+    _mm512_store_si512(Wdec[R][kk][3], row_g3);
+    if constexpr (R + 1 < 16) {
+        z_fitq_decode_kt<CODE, R + 1>(Wv, Wdec, kk);
+    }
+}
+
+template <int TN>
+static K_INL void z_fitq_gemm_4xN(const uint8_t (*wR)[4][64], int kb_n, const int8_t * x_base, int K,
+                                  const __m512i ones16, int32_t * acc_base, int R, bool add_to_dst) {
+    __m512i a0[TN], a1[TN], a2[TN], a3[TN];
+    for (int ti = 0; ti < TN; ++ti) {
+        a0[ti] = _mm512_setzero_si512();
+        a1[ti] = _mm512_setzero_si512();
+        a2[ti] = _mm512_setzero_si512();
+        a3[ti] = _mm512_setzero_si512();
+    }
+    for (int kk = 0; kk < kb_n; ++kk) {
+        const __m512i w0 = _mm512_load_si512(wR[kk][0]);
+        const __m512i w1 = _mm512_load_si512(wR[kk][1]);
+        const __m512i w2 = _mm512_load_si512(wR[kk][2]);
+        const __m512i w3 = _mm512_load_si512(wR[kk][3]);
+        for (int ti = 0; ti < TN; ++ti) {
+            const __m512i x = _mm512_loadu_si512(x_base + (size_t) ti * (size_t) K + (size_t) kk * 64u);
+            a0[ti]          = _mm512_add_epi32(a0[ti], _mm512_madd_epi16(_mm512_maddubs_epi16(w0, x), ones16));
+            a1[ti]          = _mm512_add_epi32(a1[ti], _mm512_madd_epi16(_mm512_maddubs_epi16(w1, x), ones16));
+            a2[ti]          = _mm512_add_epi32(a2[ti], _mm512_madd_epi16(_mm512_maddubs_epi16(w2, x), ones16));
+            a3[ti]          = _mm512_add_epi32(a3[ti], _mm512_madd_epi16(_mm512_maddubs_epi16(w3, x), ones16));
+        }
+    }
+    alignas(16) int32_t tmp4[4];
+    for (int ti = 0; ti < TN; ++ti) {
+        _mm_store_si128(reinterpret_cast<__m128i *>(tmp4),
+                        z_fitq_sum_lanes4(z_fitq_pack4_i32(a0[ti], a1[ti], a2[ti], a3[ti])));
+        int32_t * dst = acc_base + (size_t) ti * 128u;
+        if (add_to_dst) {
+            dst[0 + R]  += tmp4[0];
+            dst[16 + R] += tmp4[1];
+            dst[32 + R] += tmp4[2];
+            dst[48 + R] += tmp4[3];
+        } else {
+            dst[0 + R]  = tmp4[0];
+            dst[16 + R] = tmp4[1];
+            dst[32 + R] = tmp4[2];
+            dst[48 + R] = tmp4[3];
+        }
+    }
+}
+
+template <int CODE>
+static void z_fitq_imma_slab_many(const uint32_t * slab, int K, const int8_t * xq, int T, int32_t * acc_out,
+                                  int row_half) {
+    constexpr int W      = z_fitq_code<CODE>::W;
+    constexpr int WCH    = W / 4;
+    constexpr int KB_MAX = 32;
+    const int     kt_tot = K / 64;
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    const int     h0     = (row_half == 1) ? 1 : 0;
+    const int     h1     = (row_half == 0) ? 1 : 2;
+    // Decoded uint8 weight panel for 64 rows x up to 2048 K-bytes (128 KiB, fits in private L2; each R is 8 KiB in L1d).
+    alignas(64) uint8_t Wdec[16][KB_MAX][4][64];
+
+    for (int half = h0; half < h1; ++half) {
+        const int l0 = half * 16;
+        for (int kb0 = 0; kb0 < kt_tot; kb0 += KB_MAX) {
+            const int kb_n = (kt_tot - kb0) > KB_MAX ? KB_MAX : (kt_tot - kb0);
+            for (int kk = 0; kk < kb_n; ++kk) {
+                const int        kt = kb0 + kk;
+                const uint32_t * wt = slab + (size_t) kt * (size_t) WCH * 128u;
+                if (kk + 1 < kb_n) {
+                    const uint32_t * wn = wt + (size_t) WCH * 128u + (size_t) l0 * 4u;
+                    for (int c = 0; c < WCH; ++c) {
+                        _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u + 16), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u + 32), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char *>(wn + (size_t) c * 128u + 48), _MM_HINT_T0);
+                    }
+                }
+                alignas(64) __m512i Wv[W];
+                for (int c = 0; c < WCH; ++c) {
+                    const uint32_t * p   = wt + (size_t) c * 128u + (size_t) l0 * 4u;
+                    const __m512i    v0  = _mm512_loadu_si512(p + 0);
+                    const __m512i    v1  = _mm512_loadu_si512(p + 16);
+                    const __m512i    v2  = _mm512_loadu_si512(p + 32);
+                    const __m512i    v3  = _mm512_loadu_si512(p + 48);
+                    const __m512i    t0v = _mm512_unpacklo_epi32(v0, v1);
+                    const __m512i    t1v = _mm512_unpackhi_epi32(v0, v1);
+                    const __m512i    t2v = _mm512_unpacklo_epi32(v2, v3);
+                    const __m512i    t3v = _mm512_unpackhi_epi32(v2, v3);
+                    Wv[4 * c + 0]        = _mm512_unpacklo_epi64(t0v, t2v);
+                    Wv[4 * c + 1]        = _mm512_unpackhi_epi64(t0v, t2v);
+                    Wv[4 * c + 2]        = _mm512_unpacklo_epi64(t1v, t3v);
+                    Wv[4 * c + 3]        = _mm512_unpackhi_epi64(t1v, t3v);
+                }
+                z_fitq_decode_kt<CODE, 0>(Wv, Wdec, kk);
+            }
+            const bool add_to_dst = (kb0 > 0);
+            for (int R = 0; R < 16; ++R) {
+                const uint8_t (*wR)[4][64] = Wdec[R];
+                int t0                     = 0;
+                for (; t0 + 4 <= T; t0 += 4) {
+                    z_fitq_gemm_4xN<4>(wR, kb_n, xq + (size_t) t0 * (size_t) K + (size_t) kb0 * 64u, K, ones16,
+                                       acc_out + (size_t) t0 * 128u + (size_t) half * 64u, R, add_to_dst);
+                }
+                const int rem = T - t0;
+                if (rem == 3) {
+                    z_fitq_gemm_4xN<3>(wR, kb_n, xq + (size_t) t0 * (size_t) K + (size_t) kb0 * 64u, K, ones16,
+                                       acc_out + (size_t) t0 * 128u + (size_t) half * 64u, R, add_to_dst);
+                } else if (rem == 2) {
+                    z_fitq_gemm_4xN<2>(wR, kb_n, xq + (size_t) t0 * (size_t) K + (size_t) kb0 * 64u, K, ones16,
+                                       acc_out + (size_t) t0 * 128u + (size_t) half * 64u, R, add_to_dst);
+                } else if (rem == 1) {
+                    z_fitq_gemm_4xN<1>(wR, kb_n, xq + (size_t) t0 * (size_t) K + (size_t) kb0 * 64u, K, ones16,
+                                       acc_out + (size_t) t0 * 128u + (size_t) half * 64u, R, add_to_dst);
+                }
+            }
+        }
+    }
+}
+
 template <int CODE>
 static void z_fitq_imma_slab_code(const uint32_t * slab, int K, const int8_t * xq, int T, int32_t * acc_out,
                                   int row_half) {
-    for (int t0 = 0; t0 < T;) {
-        const int rem = T - t0;
-        const int8_t * x0 = xq + (size_t) t0 * (size_t) K;
-        int32_t *      a0 = acc_out + (size_t) t0 * 128u;
-        if (rem >= 4) {
-            z_fitq_imma_slab_tn<CODE, 4>(slab, K, x0, a0, row_half);
-            t0 += 4;
-        } else if (rem == 3) {
-            z_fitq_imma_slab_tn<CODE, 3>(slab, K, x0, a0, row_half);
-            t0 += 3;
-        } else if (rem == 2) {
-            z_fitq_imma_slab_tn<CODE, 2>(slab, K, x0, a0, row_half);
-            t0 += 2;
-        } else {
-            z_fitq_imma_slab_tn<CODE, 1>(slab, K, x0, a0, row_half);
-            t0 += 1;
-        }
+    if (T >= 3) {
+        z_fitq_imma_slab_many<CODE>(slab, K, xq, T, acc_out, row_half);
+        return;
+    }
+    if (T == 2) {
+        z_fitq_imma_slab_tn<CODE, 2>(slab, K, xq, acc_out, row_half);
+    } else if (T == 1) {
+        z_fitq_imma_slab_tn<CODE, 1>(slab, K, xq, acc_out, row_half);
     }
 }
 

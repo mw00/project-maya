@@ -80,7 +80,7 @@ struct draft_params {
     bool    lookup       = false;  // the prompt lookup drafts (GEN suffix_draft)
     int32_t window       = 8;      // GEN spec: inputs a round checks, 1..16 (1: no drafts)
     int32_t n_min        = 0;      // GEN spec_n_min: drafts offered whatever their confidence, 0..15
-    float   min_p        = 0.2f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
+    float   min_p        = 0.1f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
     int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust

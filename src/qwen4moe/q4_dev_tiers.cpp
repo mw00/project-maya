@@ -249,7 +249,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint64_t w_all   = total;
 
     // the KV pages: in VRAM below a 64K context; from 64K up in RAM when VRAM is short of every expert
-    const uint64_t room_kv = sub0(s.usable, need.fixed + need.kv);
+    const uint64_t room_kv = sub0(s.usable, need.fixed + need.kraw + need.kv);
     if (k.kv_ram >= 0) {
         s.kv_ram = k.kv_ram == 1 && need.kv > 0;
     } else {
@@ -264,8 +264,11 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
         need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2) {
         s.kv_ram = true;  // the pages fit, the experts do not: the window in VRAM, the rest of the room to experts
     }
-    s.kv_stream              = s.kv_ram && k.kv_stream != 0 && need.kv_window > 0 && need.kv_window < need.kv;
-    const uint64_t dev_other = need.fixed + (s.kv_ram ? (s.kv_stream ? need.kv_window : 0) : need.kv);
+    s.kv_stream = s.kv_ram && k.kv_stream != 0 && need.kv_window > 0 && need.kv_window < need.kv;
+    s.kraw_host = s.kv_stream && need.kraw > 0 &&
+                  need.kv + need.kraw <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2;
+    const uint64_t dev_other =
+        need.fixed + (s.kraw_host ? 0 : need.kraw) + (s.kv_ram ? (s.kv_stream ? need.kv_window : 0) : need.kv);
     if (s.usable < dev_other + w_fixed) {
         if (!di.integrated) {
             throw error("GPU backend: the device has " + mib(s.usable) + " for this backend; the state, scratch" +
@@ -325,7 +328,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     if (k.experts_ram_pct >= 0) {
         want = std::min(want, o / 100 * (uint64_t) k.experts_ram_pct + (o % 100) * k.experts_ram_pct / 100);
     }
-    uint64_t ram = sub0(s.pin_budget, s.kv_ram ? need.kv : 0);
+    uint64_t ram = sub0(s.pin_budget, (s.kv_ram ? need.kv : 0) + (s.kraw_host ? need.kraw : 0));
     ram          = sub0(ram, ram / 16);  // the rest of the process's pinned memory
     if (std::min(ram, want) < o) {
         s.ring = ring_bound(m.hp(), q, need.t_cap);
@@ -701,11 +704,12 @@ void q4_expert_tiers::sync_tiers_to_plan() {
     }
 }
 
-int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
+int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps, int max_layer, bool cpu_lane_hint) {
     const size_t n_all = (size_t) n_planned_ * n_expert_;
     if (max_swaps <= 0 || tabs_.empty() || n_all == 0) {
         return 0;
     }
+    const uint32_t il_lim = (max_layer > 0 && (uint32_t) max_layer < n_planned_) ? (uint32_t) max_layer : n_planned_;
     if (heat_.size() != n_all) {
         heat_.assign(n_all, 0.0f);
         counts_seen_.assign(n_all, 0);
@@ -725,7 +729,27 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
     float       gain_min = 1.0f;
     int         swap_cap = max_swaps;
     if (!has_file && n_expert_ >= 32 && dtot >= 256) {
-        if (win_hit >= 0.94) {
+        if (cpu_lane_hint) {
+            // Hybrid AVX-512 CPU lane overlaps RAM experts with GPU VRAM experts: ramp swaps aggressively during cold
+            // warmup so VRAM hit rate reaches 94%+ within the first ~300 tokens, then throttle to <= 4-8 swaps so
+            // steady-state async adapt() finishes hidden inside MTP draft_step() with zero wait_adapt() GPU stall.
+            if (win_hit >= 0.95) {
+                gain_min = 5.0f;
+                swap_cap = std::min(max_swaps, 2);
+            } else if (win_hit >= 0.93) {
+                gain_min = 3.5f;
+                swap_cap = std::min(max_swaps, 4);
+            } else if (win_hit >= 0.90) {
+                gain_min = 2.0f;
+                swap_cap = std::min(max_swaps, 8);
+            } else if (win_hit >= 0.85) {
+                gain_min = 1.5f;
+                swap_cap = std::min(max_swaps, 14);
+            } else {
+                gain_min = 1.0f;
+                swap_cap = std::min(max_swaps, 24);
+            }
+        } else if (win_hit >= 0.94) {
             gain_min = 5.0f;
             swap_cap = std::min(max_swaps, 4);
         } else if (win_hit >= 0.90) {
@@ -749,59 +773,103 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
         uint32_t il, up, down;  // up: the expert that moves up, down: the one that gives its place
         bool     vram;          // RAM -> VRAM (else drive -> RAM)
     };
-    std::vector<swap_t> cand;
+    std::vector<swap_t>   cand;
     std::vector<uint32_t> lo, hi;
-    for (uint32_t il = 0; il < n_planned_; ++il) {
-        if (layer_tabs_[il].empty()) {
+    std::vector<uint64_t> hi_cap(n_expert_, 0);
+    std::vector<uint8_t>  hi_used;
+    const size_t          n_tab_max = tabs_.size();
+    std::vector<uint64_t> req_sz(n_tab_max, 0);
+    for (uint32_t il = 0; il < il_lim; ++il) {
+        const auto & ltabs = layer_tabs_[il];
+        if (ltabs.empty()) {
             continue;
         }
         const float * h = heat_.data() + (size_t) il * n_expert_;
         for (int pass = 0; pass < 2; ++pass) {  // RAM -> VRAM, drive -> RAM
+            if (pass == 1 && !has_file) {
+                continue;
+            }
             const q4w_tier from = pass == 0 ? q4w_tier::ram : q4w_tier::file;
             const q4w_tier to   = pass == 0 ? q4w_tier::vram : q4w_tier::ram;
             lo.clear();
             hi.clear();
+            float hi_min = 1e30f;
             for (uint32_t e = 0; e < n_expert_; ++e) {
                 const q4w_tier t = tier_[(size_t) il * n_expert_ + e];
                 if (t == from) {
                     lo.push_back(e);
                 } else if (t == to) {
                     hi.push_back(e);
+                    if (h[e] < hi_min) {
+                        hi_min = h[e];
+                    }
                 }
+            }
+            if (lo.empty() || hi.empty()) {
+                continue;
+            }
+            // Prune low-tier experts that cannot possibly beat even the coldest upper-tier expert by gain_min
+            size_t lo_keep = 0;
+            for (size_t i = 0; i < lo.size(); ++i) {
+                if (h[lo[i]] - hi_min > gain_min) {
+                    lo[lo_keep++] = lo[i];
+                }
+            }
+            lo.resize(lo_keep);
+            if (lo.empty()) {
+                continue;
             }
             std::sort(lo.begin(), lo.end(),
                       [h](uint32_t a, uint32_t b) { return h[a] > h[b] || (h[a] == h[b] && a < b); });
-            auto slot_cap = [&](uint32_t e) {
-                uint64_t sum = 0;
-                for (size_t ti : layer_tabs_[il]) {
-                    sum += tabs_[ti].cap[e];
+            const float lo_max = h[lo[0]];
+            size_t      hi_keep = 0;
+            for (size_t j = 0; j < hi.size(); ++j) {
+                if (lo_max - h[hi[j]] > gain_min) {
+                    const uint32_t e   = hi[j];
+                    uint64_t       sum = 0;
+                    for (size_t ti : ltabs) {
+                        sum += tabs_[ti].cap[e];
+                    }
+                    hi_cap[e]     = sum;
+                    hi[hi_keep++] = e;
                 }
-                return sum;
-            };
-            std::sort(hi.begin(), hi.end(), [h, &slot_cap](uint32_t a, uint32_t b) {
+            }
+            hi.resize(hi_keep);
+            if (hi.empty()) {
+                continue;
+            }
+            std::sort(hi.begin(), hi.end(), [h, &hi_cap](uint32_t a, uint32_t b) {
                 if (h[a] != h[b]) {
                     return h[a] < h[b];
                 }
-                const uint64_t ca = slot_cap(a), cb = slot_cap(b);
-                if (ca != cb) {
-                    return ca < cb;
+                if (hi_cap[a] != hi_cap[b]) {
+                    return hi_cap[a] < hi_cap[b];
                 }
                 return a < b;
             });
-            std::vector<uint8_t> hi_used(hi.size(), 0);
+            hi_used.assign(hi.size(), 0);
+            size_t first_j = 0;
             for (size_t i = 0; i < lo.size(); ++i) {
+                while (first_j < hi.size() && hi_used[first_j]) {
+                    ++first_j;
+                }
+                if (first_j >= hi.size() || h[lo[i]] - h[hi[first_j]] <= gain_min) {
+                    break;
+                }
+                for (size_t k = 0; k < ltabs.size(); ++k) {
+                    req_sz[k] = tabs_[ltabs[k]].t->expert_size(lo[i]);
+                }
                 size_t best_j = hi.size();
-                for (size_t j = 0; j < hi.size(); ++j) {
+                for (size_t j = first_j; j < hi.size(); ++j) {
                     if (hi_used[j]) {
                         continue;
                     }
-                    const float gain = h[lo[i]] - h[hi[j]];
-                    if (gain <= gain_min) {
+                    if (h[lo[i]] - h[hi[j]] <= gain_min) {
                         break;
                     }
                     bool fits = true;
-                    for (size_t ti : layer_tabs_[il]) {
-                        if (tabs_[ti].t->expert_size(lo[i]) > tabs_[ti].cap[hi[j]]) {
+                    for (size_t k = 0; k < ltabs.size(); ++k) {
+                        if (req_sz[k] > tabs_[ltabs[k]].cap[hi[j]]) {
                             fits = false;
                             break;
                         }

@@ -237,8 +237,7 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
     if (T <= 0) {
         return;
     }
-    float * kq  = q4_lds_take<float>(lds, 4 * S);        // [2][k | q], token t in half t & 1
-    float * red = q4_lds_take<float>(lds, 2 * RW * 16);  // [2][row][lane]: the lane sums of d and of o
+    float * kq = q4_lds_take<float>(lds, 4 * S);  // [2][k | q], token t in half t & 1
 
     const int g   = q4_group16(it);
     const int r0  = it.bx() * RW;
@@ -253,13 +252,19 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
 
     float * M = q4a_gdn_ssm(a, a.seq.step->slot) + (size_t) row * S + (size_t) l * R;
     float   m[R];
-    Q4_UNROLL
-    for (int e = 0; e < R; ++e) {
-        m[e] = M[e];
+    if constexpr (R % 4 == 0) {
+        Q4_UNROLL
+        for (int e = 0; e < R; e += 4) {
+            const q4_f4 v = q4_ld_f4(M + e);
+            m[e + 0] = v.x; m[e + 1] = v.y; m[e + 2] = v.z; m[e + 3] = v.w;
+        }
+    } else {
+        Q4_UNROLL
+        for (int e = 0; e < R; ++e) {
+            m[e] = M[e];
+        }
     }
     const float scale = 1.0f / q4_sqrtf((float) S);
-    float *     rd    = red + g * 16;            // this row's lane sums of d
-    float *     ro    = red + RW * 16 + g * 16;  // ... and of o
 
     // value e of the staged [k | q] of token t
     const auto kq_at = [&](int t, int e) {
@@ -307,9 +312,7 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             m[e] = m[e] * eg;
             acc  = q4x_fma(m[e], kk[e], acc);
         }
-        rd[l] = acc;
-        q4_sync(it);  // the lane sums of d; the o sums of token t - 1 were read before it
-        const float d     = q4k_gdn_sum16(rd);
+        const float d     = q4_sum16(it, acc);
         const float delta = (vj - d) * bt;
         acc               = 0.0f;
         Q4_UNROLL
@@ -317,32 +320,46 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             m[e] = m[e] + kk[e] * delta;
             acc  = q4x_fma(m[e], qq[e], acc);
         }
-        ro[l] = acc;
+        const float o = q4_sum16(it, acc);
+        if (l == 0) {
+            a.o[(size_t) t * (size_t) vd + (size_t) (h * S + j)] = o * scale;
+        }
+        if (a.snap_base != nullptr && t + 1 < T) {
+            float * ms = reinterpret_cast<float *>(a.snap_base + (uint64_t) t * a.snap_stride + a.ssm_off) +
+                         (size_t) row * S + (size_t) l * R;
+            if constexpr (R % 4 == 0) {
+                Q4_UNROLL
+                for (int e = 0; e < R; e += 4) {
+                    q4_st_f4(ms + e, q4_f4{ m[e + 0], m[e + 1], m[e + 2], m[e + 3] });
+                }
+            } else {
+                Q4_UNROLL
+                for (int e = 0; e < R; ++e) {
+                    ms[e] = m[e];
+                }
+            }
+        }
         if (t + 1 < T) {
             Q4_UNROLL
             for (int p = 0; p < PF; ++p) {
                 const int e = it.tid() + p * NT;
                 if (e < 2 * S) {
-                    nxt[e] = pf[p];  // the other half: its last reads (token t - 1) were before the barrier above
+                    nxt[e] = pf[p];  // the other half: last read in token t - 1 before the previous iteration's sync
                 }
             }
-        }
-        q4_sync(it);  // the lane sums of o and the next token's k and q; the d sums were read before it
-        if (l == 0) {
-            a.o[(size_t) t * (size_t) vd + (size_t) (h * S + j)] = q4k_gdn_sum16(ro) * scale;
-        }
-        if (a.snap_base != nullptr && t + 1 < T) {
-            float * ms = reinterpret_cast<float *>(a.snap_base + (uint64_t) t * a.snap_stride + a.ssm_off) +
-                         (size_t) row * S + (size_t) l * R;
-            Q4_UNROLL
-            for (int e = 0; e < R; ++e) {
-                ms[e] = m[e];
-            }
+            q4_sync(it);
         }
     }
-    Q4_UNROLL
-    for (int e = 0; e < R; ++e) {
-        M[e] = m[e];
+    if constexpr (R % 4 == 0) {
+        Q4_UNROLL
+        for (int e = 0; e < R; e += 4) {
+            q4_st_f4(M + e, q4_f4{ m[e + 0], m[e + 1], m[e + 2], m[e + 3] });
+        }
+    } else {
+        Q4_UNROLL
+        for (int e = 0; e < R; ++e) {
+            M[e] = m[e];
+        }
     }
 }
 

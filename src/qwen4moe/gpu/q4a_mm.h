@@ -93,9 +93,11 @@ struct q4_fitq_desc {
     const int32_t *       in_perm   = nullptr;  // device: stored input i reads view input in_perm[i] (null: in order)
     // a routed-expert tensor (n_slices > 1) on a device: each slice's code and unit, for the grouped product (its
     // records' parts lie at the same offsets: they depend on the shape only)
-    const int32_t *       codes     = nullptr;  // device [n_slices]
-    const float *         units     = nullptr;  // device [n_slices]
-    bool                  repacked  = false;    // payload repacked into sm_80+ warp-tile IMMA order
+    const int32_t *       codes        = nullptr;  // device [n_slices]
+    const float *         units        = nullptr;  // device [n_slices]
+    bool                  repacked     = false;    // payload repacked into sm_80+ warp-tile IMMA order
+    int32_t               uniform_code = -2;       // -1..6 if all slices share one code, else -2 (mixed)
+    uint8_t               code_mask    = 0u;       // bit (code + 1) set for each code in [-1..6] present in slices
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t
@@ -122,8 +124,12 @@ struct q4a_mm {
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
     const int32_t * col_expert = nullptr;  // grouped FITQ product: the expert of each column position (with tiles)
-    int32_t       tile_max = 0;         // grouped FITQ product: the most columns a tile has (<= 8: the GEMV form)
-    int32_t       ks_tiles = 0;         // grouped: the step's tiles over every device, for the K-split (0: n_tiles)
+    int32_t       tile_max  = 0;        // grouped FITQ product: the most columns a tile has (<= 8: the GEMV form)
+    int32_t       ks_tiles  = 0;        // grouped: the step's tiles over every device, for the K-split (0: n_tiles)
+    const float * pre_xq    = nullptr;  // optional pre-rotated FITQ A8 [pre_xq_T][K] (+xamax+xsum) buffer
+    int32_t       pre_xq_T  = 0;        // rows stored in pre_xq (fitq_align64 layout)
+    int32_t       tok_div   = 0;        // when > 0 with cols != nullptr: activation row = cols[slot] / tok_div
+    bool          swiglu_in = false;    // when true on FITQ K=512: fused silu(x[0..K-1])*x[K..2K-1] inside rot_a8_512
 };
 
 // Several canonical GEMVs that read the same columns, in one launch (q4_dev_ops::mm_multi): products i's work-groups

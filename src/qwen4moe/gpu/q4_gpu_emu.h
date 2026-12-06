@@ -453,6 +453,10 @@ inline void __threadfence_block() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+inline void __threadfence_system() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // shuffles and ballots (the HIP spelling, which is what q4_gpu.h calls in the emulation)
 

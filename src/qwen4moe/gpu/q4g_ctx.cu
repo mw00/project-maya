@@ -21,6 +21,12 @@
 #include <string>
 #include <utility>
 
+#if defined(__linux__) && defined(Q4_GPU_CUDA)
+#    include <sys/mman.h>
+#    include <sys/syscall.h>
+#    include <unistd.h>
+#endif
+
 namespace {
 
 [[noreturn]] void ctx_fail(const char * call, q4g_error_t e) {
@@ -75,6 +81,52 @@ bool read_u64(const std::string & path, uint64_t & v) {
 }
 #endif
 
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+// NUMA-interleaved host-pinned/mapped allocation for large pools (>= 16 MiB) on multi-socket systems so CPU AVX-512
+// lanes read RAM-tier weights across all memory channels instead of saturating a single socket.
+void * q4g_numa_alloc_host(size_t n, bool mapped) {
+    if (n < (16ull << 20)) {
+        return nullptr;
+    }
+    const auto nodes = q4::os::numa_nodes();
+    if (nodes.size() < 2) {
+        return nullptr;
+    }
+    uint64_t nodemask = 0u;
+    int      n_bits   = 0;
+    for (const q4::os::numa_node & nd : nodes) {
+        if (nd.id >= 0 && nd.id < (int) (sizeof(nodemask) * 8)) {
+            nodemask |= ((uint64_t) 1u << nd.id);
+            ++n_bits;
+        }
+    }
+    if (n_bits < 2) {
+        return nullptr;
+    }
+    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    (void) madvise(p, n, MADV_NOHUGEPAGE);
+    constexpr int k_mpol_interleave = 3;
+    if (syscall(SYS_mbind, p, n, k_mpol_interleave, &nodemask, (size_t) (sizeof(nodemask) * 8), (size_t) 0u) != 0) {
+        munmap(p, n);
+        return nullptr;
+    }
+    volatile char * vp = static_cast<volatile char *>(p);
+    for (size_t off = 0; off < n; off += 4096u) {
+        vp[off] = 0;
+    }
+    const unsigned int flags = Q4G(HostRegisterPortable) | (mapped ? Q4G(HostRegisterMapped) : 0u);
+    if (Q4G(HostRegister)(p, n, flags) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
+        munmap(p, n);
+        return nullptr;
+    }
+    return p;
+}
+#endif
+
 }  // namespace
 
 struct q4g_ops_base::impl {
@@ -95,9 +147,10 @@ struct q4g_ops_base::impl {
         bool             live = false;
     };
     struct alloc_entry {
-        uintptr_t end  = 0;  // one past the last byte
-        q4_mem    kind = q4_mem::device;
-        int       dev  = 0;
+        uintptr_t end       = 0;  // one past the last byte
+        q4_mem    kind      = q4_mem::device;
+        int       dev       = 0;
+        bool      numa_mmap = false;
     };
 
     std::vector<dev_ctx>             devs;
@@ -490,17 +543,32 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     impl::seg_guard sg(*p_, false);
     p_->check_dev(dev);
     p_->use(dev);
-    const size_t n = bytes ? bytes : 1;
-    void *       p = nullptr;
-    q4g_error_t  e = Q4G(Success);
+    const size_t n         = bytes ? bytes : 1;
+    void *       p         = nullptr;
+    q4g_error_t  e         = Q4G(Success);
+    bool         numa_mmap = false;
     switch (kind) {
         case q4_mem::device:
             e = Q4G(Malloc)(&p, n);
             break;
         case q4_mem::host_pinned:
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+            p = q4g_numa_alloc_host(n, false);
+            if (p != nullptr) {
+                numa_mmap = true;
+                break;
+            }
+#endif
             e = q4g_malloc_host(&p, n);
             break;
         case q4_mem::host_mapped:
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+            p = q4g_numa_alloc_host(n, true);
+            if (p != nullptr) {
+                numa_mmap = true;
+                break;
+            }
+#endif
             e = q4g_malloc_host_mapped(&p, n);
             break;
     }
@@ -525,9 +593,10 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
                         " MiB free)");
     }
     impl::alloc_entry a;
-    a.end  = reinterpret_cast<uintptr_t>(p) + n;
-    a.kind = kind;
-    a.dev  = dev;
+    a.end       = reinterpret_cast<uintptr_t>(p) + n;
+    a.kind      = kind;
+    a.dev       = dev;
+    a.numa_mmap = numa_mmap;
     p_->allocs[reinterpret_cast<uintptr_t>(p)] = a;
     return p;
 }
@@ -539,9 +608,24 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     impl::seg_guard sg(*p_, false);
     p_->check_dev(dev);
     p_->use(dev);
-    p_->allocs.erase(reinterpret_cast<uintptr_t>(p));
+    bool   numa_mmap = false;
+    size_t mmap_len  = 0;
+    auto   it        = p_->allocs.find(reinterpret_cast<uintptr_t>(p));
+    if (it != p_->allocs.end()) {
+        numa_mmap = it->second.numa_mmap;
+        mmap_len  = (size_t) (it->second.end - it->first);
+        p_->allocs.erase(it);
+    }
     if (kind == q4_mem::device) {
         Q4G_CTX(Q4G(Free)(p));
+    } else if (numa_mmap) {
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+        const q4g_error_t e = Q4G(HostUnregister)(p);
+        munmap(p, mmap_len);
+        Q4G_CTX(e);
+#else
+        (void) mmap_len;
+#endif
     } else {
         Q4G_CTX(q4g_free_host(p));
     }

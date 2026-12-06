@@ -17,17 +17,33 @@
 #include "q4_fitq.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
+#include "q4_os.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#    include <immintrin.h>
+#    define Q4_LANE_PAUSE() _mm_pause()
+#else
+#    define Q4_LANE_PAUSE() ((void) 0)
+#endif
 
 namespace {
 
@@ -562,6 +578,7 @@ void run_fitq_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t
 struct fitq_imma_scratch {
     std::vector<float>        rot_tmp;
     std::vector<float>        act_row;
+    std::vector<uint8_t>      tok_used;
     std::vector<int8_t>       xq127_tok, xq63_tok;
     std::vector<float>        xamax_tok;
     std::vector<int32_t>      xsum127_tok, xsum63_tok;
@@ -569,13 +586,16 @@ struct fitq_imma_scratch {
     std::vector<float>        xamax_gu, xamax_dn;
     std::vector<int32_t>      xsum_gu, xsum_dn;
     std::vector<int32_t>      acc_gu;
-    std::vector<float>        gu_out;
+    std::vector<float>        gu_out, dn_out;
+    std::vector<int32_t>      tok_first, tok_at, tok_pos;
+    std::vector<float>        tok_w;
     std::vector<q4::fitq_mat> m_gu, m_up, m_dn;
     std::vector<int32_t>      job_qmax_gu, job_qmax_up, job_qmax_dn;
     struct slab_work {
         size_t  job;
         int     half;  // -1: full 128 rows, 0/1: 64-row half-slab
         int32_t ob, sb;
+        int32_t t0, tn;
     };
     std::vector<slab_work>    sw_gu, sw_dn;
 };
@@ -689,7 +709,8 @@ void fitq_imma_finish_slab(const q4::fitq_mat & m, int32_t sb, int32_t ob, int32
 }
 
 void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t n_jobs, const float * x_cur,
-                        int32_t T_step, int32_t k0, float * out, q4::thread_pool * pool) {
+                        int32_t T_step, int32_t k0, float * out, q4::thread_pool * pool, const float * slot_wts,
+                        float * y_accum) {
     const q4::hparams &       hp     = m.hp();
     const q4::layer_tensors & lw     = m.w().layers[(size_t) il];
     const int64_t             E      = (int64_t) hp.n_embd;
@@ -704,7 +725,9 @@ void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, s
     q4::cpu::fitq_swiglu_rot_quant_fn swg_fn = ln.k.fitq_swiglu_rot_quant;
     q4::cpu::fitq_imma_finish_fn    fin_fn   = ln.k.fitq_imma_finish;
     if (slab_fn == nullptr || !merged) {
-        run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        if (out != nullptr) {
+            run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        }
         return;
     }
 
@@ -749,24 +772,54 @@ void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, s
             shared_signs = false;
         }
         const int32_t n_sl_gu  = (int32_t) (sd_g.view_rows() / 128);
-        const bool    split_gu = (n_jobs * (size_t) n_sl_gu) < 32u;
-        for (int32_t ob = 0; ob < n_sl_gu; ++ob) {
-            const int32_t sb = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
-            if (split_gu) {
-                sc.sw_gu.push_back({j, 0, ob, sb});
-                sc.sw_gu.push_back({j, 1, ob, sb});
-            } else {
-                sc.sw_gu.push_back({j, -1, ob, sb});
+        const bool    split_gu = (n_jobs * (size_t) n_sl_gu) < 24u && jb.n_slots <= 16;
+        const int32_t bt_step  = T_step > 8 ? 32 : 16;
+        for (int32_t bt = 0; bt < jb.n_slots; bt += bt_step) {
+            const int32_t btn = std::min<int32_t>(bt_step, jb.n_slots - bt);
+            for (int32_t ob = 0; ob < n_sl_gu; ++ob) {
+                const int32_t sb = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
+                if (split_gu) {
+                    sc.sw_gu.push_back({j, 0, ob, sb, bt, btn});
+                    sc.sw_gu.push_back({j, 1, ob, sb, bt, btn});
+                } else {
+                    sc.sw_gu.push_back({j, -1, ob, sb, bt, btn});
+                }
             }
         }
         const int32_t n_sl_dn = (int32_t) (sd_dn.view_rows() / 128);
-        for (int32_t ob = 0; ob < n_sl_dn; ++ob) {
-            const int32_t sb = sd_dn.rows_map.empty() ? ob : (int32_t) sd_dn.rows_map[(size_t) ob];
-            sc.sw_dn.push_back({j, -1, ob, sb});
+        for (int32_t bt = 0; bt < jb.n_slots; bt += bt_step) {
+            const int32_t btn = std::min<int32_t>(bt_step, jb.n_slots - bt);
+            for (int32_t ob = 0; ob < n_sl_dn; ++ob) {
+                const int32_t sb = sd_dn.rows_map.empty() ? ob : (int32_t) sd_dn.rows_map[(size_t) ob];
+                sc.sw_dn.push_back({j, -1, ob, sb, bt, btn});
+            }
         }
+    }
+    if (T_step > 8) {
+        std::sort(sc.sw_gu.begin(), sc.sw_gu.end(), [](const fitq_imma_scratch::slab_work & a, const fitq_imma_scratch::slab_work & b) {
+            return a.tn > b.tn;
+        });
+        std::sort(sc.sw_dn.begin(), sc.sw_dn.end(), [](const fitq_imma_scratch::slab_work & a, const fitq_imma_scratch::slab_work & b) {
+            return a.tn > b.tn;
+        });
     }
     (void) sd_u;
 
+    auto par_run = [&](int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk = 1) {
+        if (pool != nullptr && pool->size() > 1 && n > 1) {
+            pool->parallel_for(n, fn, min_chunk);
+        } else {
+            fn(0, n);
+        }
+    };
+
+    const size_t pre_slots = (T_step > 8) ? std::max<size_t>((size_t) total_slots, 2048u) : (size_t) total_slots;
+    if (sc.xq_gu.capacity() < pre_slots * (size_t) E) {
+        sc.xq_gu.reserve(pre_slots * (size_t) E);
+        sc.gu_out.reserve(pre_slots * (size_t) (2 * n_ff));
+        sc.xq_dn.reserve(pre_slots * (size_t) n_ff);
+        sc.dn_out.reserve(pre_slots * (size_t) E);
+    }
     sc.rot_tmp.resize((size_t) std::max(E, n_ff));
     sc.xq_gu.resize((size_t) total_slots * (size_t) E);
     sc.xamax_gu.resize((size_t) total_slots);
@@ -785,77 +838,97 @@ void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, s
             sc.xsum63_tok.resize((size_t) T_step);
         }
         // Track which token indices [0..T_step-1] are actually referenced by CPU jobs
-        uint64_t tok_mask = 0u;
+        sc.tok_used.assign((size_t) T_step, 0u);
         for (size_t j = 0; j < n_jobs; ++j) {
             for (int32_t q = 0; q < jobs[j].n_slots; ++q) {
                 const int32_t tok = jobs[j].slots[q] / k0;
-                if (tok >= 0 && tok < 64) {
-                    tok_mask |= (1ull << tok);
+                if (tok >= 0 && tok < T_step) {
+                    sc.tok_used[(size_t) tok] = 1u;
                 }
             }
         }
         const int32_t * ip_g = sd_g.in_perm.empty() ? nullptr : sd_g.in_perm.data();
-        for (int32_t t = 0; t < T_step; ++t) {
-            if (T_step <= 64 && ((tok_mask >> t) & 1ull) == 0u) {
-                continue;
+        auto do_rot_tok = [&](int64_t a, int64_t b) {
+            float              rot_stack[4096];
+            std::vector<float> rot_big;
+            float *            rtmp = (E <= 4096) ? rot_stack : (rot_big.resize((size_t) E), rot_big.data());
+            for (int64_t t = a; t < b; ++t) {
+                if (sc.tok_used[(size_t) t] == 0u) {
+                    continue;
+                }
+                int32_t  s127 = 0, s63 = 0;
+                int8_t * q127 = need_127 ? (sc.xq127_tok.data() + (size_t) t * (size_t) E) : nullptr;
+                int8_t * q63  = need_63 ? (sc.xq63_tok.data() + (size_t) t * (size_t) E) : nullptr;
+                if (rot_fn != nullptr) {
+                    rot_fn(x_cur + (size_t) t * (size_t) E, sg0, ip_g, E, rot_in0, rtmp, q127, &s127, q63, &s63,
+                           &sc.xamax_tok[(size_t) t]);
+                } else {
+                    fitq_rot_quant_row(sd_g, sg0, E, rot_in0, x_cur + (size_t) t * (size_t) E, rtmp, q127, s127, q63,
+                                       s63, sc.xamax_tok[(size_t) t]);
+                }
+                if (need_127) sc.xsum127_tok[(size_t) t] = s127;
+                if (need_63)  sc.xsum63_tok[(size_t) t]  = s63;
             }
-            int32_t  s127 = 0, s63 = 0;
-            int8_t * q127 = need_127 ? (sc.xq127_tok.data() + (size_t) t * (size_t) E) : nullptr;
-            int8_t * q63  = need_63 ? (sc.xq63_tok.data() + (size_t) t * (size_t) E) : nullptr;
-            if (rot_fn != nullptr) {
-                rot_fn(x_cur + (size_t) t * (size_t) E, sg0, ip_g, E, rot_in0, sc.rot_tmp.data(), q127, &s127, q63,
-                       &s63, &sc.xamax_tok[(size_t) t]);
-            } else {
-                fitq_rot_quant_row(sd_g, sg0, E, rot_in0, x_cur + (size_t) t * (size_t) E, sc.rot_tmp.data(), q127,
-                                   s127, q63, s63, sc.xamax_tok[(size_t) t]);
-            }
-            if (need_127) sc.xsum127_tok[(size_t) t] = s127;
-            if (need_63)  sc.xsum63_tok[(size_t) t]  = s63;
+        };
+        if (T_step > 8 && pool != nullptr && pool->size() > 1) {
+            par_run(T_step, do_rot_tok, 4);
+        } else {
+            do_rot_tok(0, T_step);
         }
-        for (size_t j = 0; j < n_jobs; ++j) {
-            const q4_lane_job & jb   = jobs[j];
-            const bool          q127 = sc.job_qmax_gu[j] == 127;
-            const int8_t *      srcq = q127 ? sc.xq127_tok.data() : sc.xq63_tok.data();
-            const int32_t *     srcs = q127 ? sc.xsum127_tok.data() : sc.xsum63_tok.data();
-            for (int32_t q = 0; q < jb.n_slots; ++q) {
-                const int32_t tok = jb.slots[q] / k0;
-                const int32_t dst = jb.out_pos + q;
-                std::memcpy(sc.xq_gu.data() + (size_t) dst * (size_t) E, srcq + (size_t) tok * (size_t) E, (size_t) E);
-                sc.xamax_gu[(size_t) dst] = sc.xamax_tok[(size_t) tok];
-                sc.xsum_gu[(size_t) dst]  = srcs[(size_t) tok];
+        auto do_gather_jobs = [&](int64_t a, int64_t b) {
+            for (int64_t j = a; j < b; ++j) {
+                const q4_lane_job & jb   = jobs[j];
+                const bool          q127 = sc.job_qmax_gu[(size_t) j] == 127;
+                const int8_t *      srcq = q127 ? sc.xq127_tok.data() : sc.xq63_tok.data();
+                const int32_t *     srcs = q127 ? sc.xsum127_tok.data() : sc.xsum63_tok.data();
+                for (int32_t q = 0; q < jb.n_slots; ++q) {
+                    const int32_t tok = jb.slots[q] / k0;
+                    const int32_t dst = jb.out_pos + q;
+                    std::memcpy(sc.xq_gu.data() + (size_t) dst * (size_t) E, srcq + (size_t) tok * (size_t) E,
+                                (size_t) E);
+                    sc.xamax_gu[(size_t) dst] = sc.xamax_tok[(size_t) tok];
+                    sc.xsum_gu[(size_t) dst]  = srcs[(size_t) tok];
+                }
             }
+        };
+        if (total_slots > 32 && n_jobs > 1 && pool != nullptr && pool->size() > 1) {
+            par_run((int64_t) n_jobs, do_gather_jobs, 1);
+        } else {
+            do_gather_jobs(0, (int64_t) n_jobs);
         }
     } else {
         const int32_t * ip_g = sd_g.in_perm.empty() ? nullptr : sd_g.in_perm.data();
-        for (size_t j = 0; j < n_jobs; ++j) {
-            const q4_lane_job & jb   = jobs[j];
-            const bool          q127 = sc.job_qmax_gu[j] == 127;
-            for (int32_t q = 0; q < jb.n_slots; ++q) {
-                const int32_t tok = jb.slots[q] / k0;
-                const int32_t dst = jb.out_pos + q;
-                int32_t       s127 = 0, s63 = 0;
-                int8_t *      dst_q = sc.xq_gu.data() + (size_t) dst * (size_t) E;
-                if (rot_fn != nullptr) {
-                    rot_fn(x_cur + (size_t) tok * (size_t) E, sc.m_gu[j].in_signs, ip_g, E, sc.m_gu[j].rot_in,
-                           sc.rot_tmp.data(), q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q, &s63,
-                           &sc.xamax_gu[(size_t) dst]);
-                } else {
-                    fitq_rot_quant_row(sd_g, sc.m_gu[j].in_signs, E, sc.m_gu[j].rot_in,
-                                       x_cur + (size_t) tok * (size_t) E, sc.rot_tmp.data(), q127 ? dst_q : nullptr,
-                                       s127, q127 ? nullptr : dst_q, s63, sc.xamax_gu[(size_t) dst]);
+        auto do_rot_jobs = [&](int64_t a, int64_t b) {
+            float              rot_stack[4096];
+            std::vector<float> rot_big;
+            float *            rtmp = (E <= 4096) ? rot_stack : (rot_big.resize((size_t) E), rot_big.data());
+            for (int64_t j = a; j < b; ++j) {
+                const q4_lane_job & jb   = jobs[j];
+                const bool          q127 = sc.job_qmax_gu[(size_t) j] == 127;
+                for (int32_t q = 0; q < jb.n_slots; ++q) {
+                    const int32_t tok   = jb.slots[q] / k0;
+                    const int32_t dst   = jb.out_pos + q;
+                    int32_t       s127  = 0, s63 = 0;
+                    int8_t *      dst_q = sc.xq_gu.data() + (size_t) dst * (size_t) E;
+                    if (rot_fn != nullptr) {
+                        rot_fn(x_cur + (size_t) tok * (size_t) E, sc.m_gu[(size_t) j].in_signs, ip_g, E,
+                               sc.m_gu[(size_t) j].rot_in, rtmp, q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q,
+                               &s63, &sc.xamax_gu[(size_t) dst]);
+                    } else {
+                        fitq_rot_quant_row(sd_g, sc.m_gu[(size_t) j].in_signs, E, sc.m_gu[(size_t) j].rot_in,
+                                           x_cur + (size_t) tok * (size_t) E, rtmp, q127 ? dst_q : nullptr, s127,
+                                           q127 ? nullptr : dst_q, s63, sc.xamax_gu[(size_t) dst]);
+                    }
+                    sc.xsum_gu[(size_t) dst] = q127 ? s127 : s63;
                 }
-                sc.xsum_gu[(size_t) dst] = q127 ? s127 : s63;
             }
+        };
+        if (total_slots > 8 && n_jobs > 1 && pool != nullptr && pool->size() > 1) {
+            par_run((int64_t) n_jobs, do_rot_jobs, 1);
+        } else {
+            do_rot_jobs(0, (int64_t) n_jobs);
         }
     }
-
-    auto par_run = [&](int64_t n, const std::function<void(int64_t, int64_t)> & fn) {
-        if (pool != nullptr && pool->size() > 1 && n > 1) {
-            pool->parallel_for(n, fn, 1);
-        } else {
-            fn(0, n);
-        }
-    };
 
     // Pass 1: gate_up slabs (or 64-row half-slabs when n_jobs is small so all cores stay busy)
     const int32_t n_sl_gu0 = (int32_t) (sd_g.view_rows() / 128);
@@ -864,104 +937,214 @@ void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, s
         sc.acc_gu.resize((size_t) total_slots * (size_t) (2 * n_ff));
     }
     par_run((int64_t) sc.sw_gu.size(), [&](int64_t a, int64_t b) {
-        int32_t acc_buf[8 * 128];
-        std::vector<int32_t> acc_big;
+        int32_t acc_buf[32 * 128];
         for (int64_t k = a; k < b; ++k) {
-            const auto &         w   = sc.sw_gu[(size_t) k];
-            const q4_lane_job &  jb  = jobs[w.job];
-            const q4::fitq_mat & mt  = sc.m_gu[w.job];
-            const int32_t        T_s = jb.n_slots;
-            const int            W       = fitq_words_of(mt.code);
-            const uint32_t *     payload = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
+            const auto &         w        = sc.sw_gu[(size_t) k];
+            const q4_lane_job &  jb       = jobs[w.job];
+            const q4::fitq_mat & mt       = sc.m_gu[w.job];
+            const int32_t        T_s      = w.tn;
+            const int32_t        pos0     = jb.out_pos + w.t0;
+            const int            W        = fitq_words_of(mt.code);
+            const uint32_t *     payload  = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
             const size_t         slab_u32 = (size_t) (E / 64) * (size_t) (W / 4) * 128u;
-            const uint32_t *     slab_p  = payload + (size_t) w.sb * slab_u32;
+            const uint32_t *     slab_p   = payload + (size_t) w.sb * slab_u32;
             if (w.half >= 0) {
                 int32_t * acc = sc.acc_gu.data() + ((size_t) jb.out_pos * (size_t) n_sl_gu0 + (size_t) w.ob * (size_t) T_s) * 128u;
-                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) jb.out_pos * (size_t) E, T_s, acc, w.half);
+                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) pos0 * (size_t) E, T_s, acc, w.half);
             } else {
-                int32_t * acc = acc_buf;
-                if (T_s > 8) {
-                    acc_big.resize((size_t) T_s * 128u);
-                    acc = acc_big.data();
-                }
-                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) jb.out_pos * (size_t) E, T_s, acc, -1);
-                fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc, sc.xamax_gu.data() + jb.out_pos,
-                                      sc.xsum_gu.data() + jb.out_pos, (float) sc.job_qmax_gu[w.job],
-                                      sc.gu_out.data() + (size_t) jb.out_pos * (size_t) (2 * n_ff), 2 * n_ff, fin_fn);
+                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) pos0 * (size_t) E, T_s, acc_buf, -1);
+                fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc_buf, sc.xamax_gu.data() + pos0,
+                                      sc.xsum_gu.data() + pos0, (float) sc.job_qmax_gu[w.job],
+                                      sc.gu_out.data() + (size_t) pos0 * (size_t) (2 * n_ff), 2 * n_ff, fin_fn);
             }
         }
     });
-    if (split_gu) {
-        for (size_t j = 0; j < n_jobs; ++j) {
-            const q4_lane_job &  jb  = jobs[j];
-            const q4::fitq_mat & mt  = sc.m_gu[j];
-            const int32_t        T_s = jb.n_slots;
-            for (int32_t ob = 0; ob < n_sl_gu0; ++ob) {
-                const int32_t sb  = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
-                const int32_t * acc = sc.acc_gu.data() + ((size_t) jb.out_pos * (size_t) n_sl_gu0 + (size_t) ob * (size_t) T_s) * 128u;
-                fitq_imma_finish_slab(mt, sb, ob, T_s, acc, sc.xamax_gu.data() + jb.out_pos,
-                                      sc.xsum_gu.data() + jb.out_pos, (float) sc.job_qmax_gu[j],
-                                      sc.gu_out.data() + (size_t) jb.out_pos * (size_t) (2 * n_ff), 2 * n_ff, fin_fn);
-            }
-        }
-    }
-
-    // Bridge: SwiGLU + rotate/quantize inputs for down projection (small: total_slots * n_ff floats)
+    // Bridge: (fused finish_slab when split_gu) + SwiGLU + rotate/quantize inputs for down projection (parallelized
+    // across all slots when total_slots >= 2 so small T<=8 decode batches never stall on single-threaded finish/bridge)
     sc.xq_dn.resize((size_t) total_slots * (size_t) n_ff);
     sc.xamax_dn.resize((size_t) total_slots);
     sc.xsum_dn.resize((size_t) total_slots);
     const int32_t * ip_dn = sd_dn.in_perm.empty() ? nullptr : sd_dn.in_perm.data();
-    if (swg_fn == nullptr) {
-        sc.act_row.resize((size_t) n_ff);
-    }
-    for (size_t j = 0; j < n_jobs; ++j) {
-        const q4_lane_job & jb   = jobs[j];
-        const bool          q127 = sc.job_qmax_dn[j] == 127;
-        for (int32_t q = 0; q < jb.n_slots; ++q) {
-            const int32_t pos   = jb.out_pos + q;
-            const float * g     = sc.gu_out.data() + (size_t) pos * (size_t) (2 * n_ff);
-            const float * u     = g + n_ff;
-            int32_t       s127  = 0, s63 = 0;
-            int8_t *      dst_q = sc.xq_dn.data() + (size_t) pos * (size_t) n_ff;
-            if (swg_fn != nullptr) {
-                swg_fn(g, u, sc.m_dn[j].in_signs, ip_dn, n_ff, sc.m_dn[j].rot_in, sc.rot_tmp.data(),
-                       q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q, &s63, &sc.xamax_dn[(size_t) pos]);
-            } else {
-                for (int64_t i = 0; i < n_ff; ++i) {
-                    sc.act_row[(size_t) i] = q4x_silu(g[i]) * u[i];
+    if (split_gu) {
+        auto do_fin_bridge = [&](int64_t a, int64_t b) {
+            float              gu_stack[4096];
+            float              rot_stack[4096];
+            float              act_stack[4096];
+            std::vector<float> gu_big, rot_big, act_big;
+            float * gu_buf = (2 * n_ff <= 4096) ? gu_stack : (gu_big.resize((size_t) (2 * n_ff)), gu_big.data());
+            float * rtmp   = (n_ff <= 4096) ? rot_stack : (rot_big.resize((size_t) n_ff), rot_big.data());
+            float * atmp =
+                swg_fn != nullptr ? nullptr : ((n_ff <= 4096) ? act_stack : (act_big.resize((size_t) n_ff), act_big.data()));
+            for (int64_t s = a; s < b; ++s) {
+                // Find job j owning slot s (n_jobs <= 3 when split_gu is true -> linear scan is 1-3 iterations)
+                size_t j = 0;
+                while (j + 1 < n_jobs && (int32_t) s >= jobs[j].out_pos + jobs[j].n_slots) {
+                    ++j;
                 }
-                fitq_rot_quant_row(sd_dn, sc.m_dn[j].in_signs, n_ff, sc.m_dn[j].rot_in, sc.act_row.data(),
-                                   sc.rot_tmp.data(), q127 ? dst_q : nullptr, s127, q127 ? nullptr : dst_q, s63,
-                                   sc.xamax_dn[(size_t) pos]);
+                const q4_lane_job &  jb   = jobs[j];
+                const q4::fitq_mat & mt   = sc.m_gu[j];
+                const int32_t        q    = (int32_t) s - jb.out_pos;
+                const int32_t        T_s  = jb.n_slots;
+                const int32_t        pos  = (int32_t) s;
+                const float          qmg  = (float) sc.job_qmax_gu[j];
+                for (int32_t ob = 0; ob < n_sl_gu0; ++ob) {
+                    const int32_t   sb  = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
+                    const int32_t * acc = sc.acc_gu.data() +
+                                          (((size_t) jb.out_pos * (size_t) n_sl_gu0 + (size_t) ob * (size_t) T_s + (size_t) q) *
+                                           128u);
+                    fitq_imma_finish_slab(mt, sb, ob, 1, acc, sc.xamax_gu.data() + pos, sc.xsum_gu.data() + pos, qmg,
+                                          gu_buf, 2 * n_ff, fin_fn);
+                }
+                const float * g     = gu_buf;
+                const float * u     = gu_buf + n_ff;
+                const bool    q127  = sc.job_qmax_dn[j] == 127;
+                int32_t       s127  = 0, s63 = 0;
+                int8_t *      dst_q = sc.xq_dn.data() + (size_t) pos * (size_t) n_ff;
+                if (swg_fn != nullptr) {
+                    swg_fn(g, u, sc.m_dn[j].in_signs, ip_dn, n_ff, sc.m_dn[j].rot_in, rtmp, q127 ? dst_q : nullptr,
+                           &s127, q127 ? nullptr : dst_q, &s63, &sc.xamax_dn[(size_t) pos]);
+                } else {
+                    for (int64_t i = 0; i < n_ff; ++i) {
+                        atmp[i] = q4x_silu(g[i]) * u[i];
+                    }
+                    fitq_rot_quant_row(sd_dn, sc.m_dn[j].in_signs, n_ff, sc.m_dn[j].rot_in, atmp, rtmp,
+                                       q127 ? dst_q : nullptr, s127, q127 ? nullptr : dst_q, s63,
+                                       sc.xamax_dn[(size_t) pos]);
+                }
+                sc.xsum_dn[(size_t) pos] = q127 ? s127 : s63;
             }
-            sc.xsum_dn[(size_t) pos] = q127 ? s127 : s63;
+        };
+        if (total_slots > 8 && pool != nullptr && pool->size() > 1) {
+            par_run((int64_t) total_slots, do_fin_bridge, 1);
+        } else {
+            do_fin_bridge(0, (int64_t) total_slots);
+        }
+    } else {
+        auto do_bridge = [&](int64_t a, int64_t b) {
+            float              rot_stack[4096];
+            float              act_stack[4096];
+            std::vector<float> rot_big, act_big;
+            float *            rtmp = (n_ff <= 4096) ? rot_stack : (rot_big.resize((size_t) n_ff), rot_big.data());
+            float *            atmp =
+                swg_fn != nullptr ? nullptr : ((n_ff <= 4096) ? act_stack : (act_big.resize((size_t) n_ff), act_big.data()));
+            for (int64_t j = a; j < b; ++j) {
+                const q4_lane_job & jb   = jobs[j];
+                const bool          q127 = sc.job_qmax_dn[(size_t) j] == 127;
+                for (int32_t q = 0; q < jb.n_slots; ++q) {
+                    const int32_t pos   = jb.out_pos + q;
+                    const float * g     = sc.gu_out.data() + (size_t) pos * (size_t) (2 * n_ff);
+                    const float * u     = g + n_ff;
+                    int32_t       s127  = 0, s63 = 0;
+                    int8_t *      dst_q = sc.xq_dn.data() + (size_t) pos * (size_t) n_ff;
+                    if (swg_fn != nullptr) {
+                        swg_fn(g, u, sc.m_dn[(size_t) j].in_signs, ip_dn, n_ff, sc.m_dn[(size_t) j].rot_in, rtmp,
+                               q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q, &s63, &sc.xamax_dn[(size_t) pos]);
+                    } else {
+                        for (int64_t i = 0; i < n_ff; ++i) {
+                            atmp[i] = q4x_silu(g[i]) * u[i];
+                        }
+                        fitq_rot_quant_row(sd_dn, sc.m_dn[(size_t) j].in_signs, n_ff, sc.m_dn[(size_t) j].rot_in, atmp,
+                                           rtmp, q127 ? dst_q : nullptr, s127, q127 ? nullptr : dst_q, s63,
+                                           sc.xamax_dn[(size_t) pos]);
+                    }
+                    sc.xsum_dn[(size_t) pos] = q127 ? s127 : s63;
+                }
+            }
+        };
+        if (total_slots > 8 && n_jobs >= 2 && pool != nullptr && pool->size() > 1) {
+            par_run((int64_t) n_jobs, do_bridge, 1);
+        } else {
+            do_bridge(0, (int64_t) n_jobs);
         }
     }
 
-    // Pass 2: down slabs -> fused output Hadamard + sign -> out[slot][E]
+    float * dn_out_ptr = out;
+    if (dn_out_ptr == nullptr) {
+        sc.dn_out.resize((size_t) total_slots * (size_t) E);
+        dn_out_ptr = sc.dn_out.data();
+    }
+
+    // Pass 2: down slabs -> fused output Hadamard + sign -> dn_out_ptr[slot][E]
     par_run((int64_t) sc.sw_dn.size(), [&](int64_t a, int64_t b) {
-        int32_t acc_buf[8 * 128];
-        std::vector<int32_t> acc_big;
+        int32_t acc_buf[32 * 128];
         for (int64_t k = a; k < b; ++k) {
-            const auto &        w   = sc.sw_dn[(size_t) k];
-            const q4_lane_job & jb  = jobs[w.job];
-            const q4::fitq_mat & mt = sc.m_dn[w.job];
-            const int32_t       T_s = jb.n_slots;
-            int32_t *           acc = acc_buf;
-            if (T_s > 8) {
-                acc_big.resize((size_t) T_s * 128u);
-                acc = acc_big.data();
-            }
-            const int        W        = fitq_words_of(mt.code);
-            const uint32_t * payload  = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
-            const size_t     slab_u32 = (size_t) (n_ff / 64) * (size_t) (W / 4) * 128u;
-            const uint32_t * slab_p   = payload + (size_t) w.sb * slab_u32;
-            slab_fn(slab_p, mt.code, (int) n_ff, sc.xq_dn.data() + (size_t) jb.out_pos * (size_t) n_ff, T_s, acc, -1);
-            fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc, sc.xamax_dn.data() + jb.out_pos,
-                                  sc.xsum_dn.data() + jb.out_pos, (float) sc.job_qmax_dn[w.job],
-                                  out + (size_t) jb.out_pos * (size_t) E, E, fin_fn);
+            const auto &        w        = sc.sw_dn[(size_t) k];
+            const q4_lane_job & jb       = jobs[w.job];
+            const q4::fitq_mat & mt      = sc.m_dn[w.job];
+            const int32_t       T_s      = w.tn;
+            const int32_t       pos0     = jb.out_pos + w.t0;
+            const int           W        = fitq_words_of(mt.code);
+            const uint32_t *    payload  = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
+            const size_t        slab_u32 = (size_t) (n_ff / 64) * (size_t) (W / 4) * 128u;
+            const uint32_t *    slab_p   = payload + (size_t) w.sb * slab_u32;
+            slab_fn(slab_p, mt.code, (int) n_ff, sc.xq_dn.data() + (size_t) pos0 * (size_t) n_ff, T_s, acc_buf, -1);
+            fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc_buf, sc.xamax_dn.data() + pos0,
+                                  sc.xsum_dn.data() + pos0, (float) sc.job_qmax_dn[w.job],
+                                  dn_out_ptr + (size_t) pos0 * (size_t) E, E, fin_fn);
         }
     });
+
+    // Optional weighted accumulation into y_accum[T_step][E] (eliminates per-slot scatter & reduces PCIe H2D to T rows)
+    if (y_accum != nullptr && slot_wts != nullptr && T_step > 0) {
+        sc.tok_first.assign((size_t) T_step + 1u, 0);
+        for (size_t j = 0; j < n_jobs; ++j) {
+            for (int32_t q = 0; q < jobs[j].n_slots; ++q) {
+                const int32_t tok = jobs[j].slots[q] / k0;
+                if (tok >= 0 && tok < T_step) {
+                    ++sc.tok_first[(size_t) tok + 1u];
+                }
+            }
+        }
+        for (int32_t t = 0; t < T_step; ++t) {
+            sc.tok_first[(size_t) t + 1u] += sc.tok_first[(size_t) t];
+        }
+        const int32_t n_acc = sc.tok_first[(size_t) T_step];
+        sc.tok_at.assign(sc.tok_first.begin(), sc.tok_first.end() - 1);
+        sc.tok_pos.resize((size_t) n_acc);
+        sc.tok_w.resize((size_t) n_acc);
+        for (size_t j = 0; j < n_jobs; ++j) {
+            const q4_lane_job & jb = jobs[j];
+            for (int32_t q = 0; q < jb.n_slots; ++q) {
+                const int32_t s   = jb.slots[q];
+                const int32_t tok = s / k0;
+                if (tok >= 0 && tok < T_step) {
+                    const int32_t idx         = sc.tok_at[(size_t) tok]++;
+                    sc.tok_pos[(size_t) idx]  = jb.out_pos + q;
+                    sc.tok_w[(size_t) idx]    = slot_wts[s];
+                }
+            }
+        }
+        auto do_accum = [&](int64_t a, int64_t b) {
+            for (int64_t t = a; t < b; ++t) {
+                float *       yt = y_accum + (size_t) t * (size_t) E;
+                const int32_t i0 = sc.tok_first[(size_t) t];
+                const int32_t i1 = sc.tok_first[(size_t) t + 1u];
+                if (i0 == i1) {
+                    std::memset(yt, 0, (size_t) E * sizeof(float));
+                    continue;
+                }
+                {
+                    const float * src = dn_out_ptr + (size_t) sc.tok_pos[(size_t) i0] * (size_t) E;
+                    const float   w0  = sc.tok_w[(size_t) i0];
+                    for (int64_t c = 0; c < E; ++c) {
+                        yt[c] = src[c] * w0;
+                    }
+                }
+                for (int32_t idx = i0 + 1; idx < i1; ++idx) {
+                    const float * src = dn_out_ptr + (size_t) sc.tok_pos[(size_t) idx] * (size_t) E;
+                    const float   wj  = sc.tok_w[(size_t) idx];
+                    for (int64_t c = 0; c < E; ++c) {
+                        yt[c] += src[c] * wj;
+                    }
+                }
+            }
+        };
+        if (T_step > 8 && pool != nullptr && pool->size() > 1) {
+            par_run(T_step, do_accum, 4);
+        } else {
+            do_accum(0, T_step);
+        }
+    }
 }
 
 void run_exl3_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t n_jobs, const float * x_cur,
@@ -1190,21 +1373,142 @@ bool q4_lane_layer_supported(const q4::model & m, int il, bool allow_approx) {
 
 void q4_lane_run_jobs(const q4::model & m, int il, const q4w_layer & L_host, const q4_lane_job * jobs, size_t n_jobs,
                       const float * x_cur, int32_t T, int32_t k0, float * out, q4::thread_pool * pool, bool fast,
-                      bool fitq_imma) {
-    if (n_jobs == 0 || T <= 0 || jobs == nullptr || x_cur == nullptr || out == nullptr) {
+                      bool fitq_imma, const float * slot_wts, float * y_accum) {
+    if (n_jobs == 0 || T <= 0 || jobs == nullptr || x_cur == nullptr || (out == nullptr && y_accum == nullptr)) {
         return;
     }
     const q4::layer_tensors & lw = m.w().layers[(size_t) il];
     const uint32_t            dt = lw.ffn_down_exps->type;
     if (q4::is_fitq_type(dt)) {
         if (fitq_imma) {
-            run_fitq_imma_jobs(m, il, jobs, n_jobs, x_cur, T, k0, out, pool);
-        } else {
+            run_fitq_imma_jobs(m, il, jobs, n_jobs, x_cur, T, k0, out, pool, slot_wts, y_accum);
+        } else if (out != nullptr) {
             run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
         }
     } else if (q4::is_exl3_type(dt)) {
-        run_exl3_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
-    } else {
+        if (out != nullptr) {
+            run_exl3_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        }
+    } else if (out != nullptr) {
         run_gguf_jobs(m, il, L_host, jobs, n_jobs, x_cur, T, k0, out, pool, fast);
+    }
+}
+
+struct q4_lane_async::impl {
+    std::thread                      worker;
+    std::mutex                       mtx;
+    std::condition_variable          cv_start;
+    std::condition_variable          cv_done;
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<uint64_t> done_gen{0};
+    alignas(64) std::atomic<bool>     worker_sleeping{false};
+    alignas(64) std::atomic<bool>     caller_sleeping{false};
+    std::atomic<bool>                 stop{false};
+    q4_lane_task                      task{};
+    std::exception_ptr                err;
+
+    void loop(int pin_cpu) {
+        if (pin_cpu >= 0) {
+            std::string why;
+            q4::os::set_thread_affinity(q4::os::cpu_list{pin_cpu}, &why);
+        }
+        uint64_t seen = 0;
+        for (;;) {
+            uint64_t g = gen.load(std::memory_order_acquire);
+            if (g == seen && !stop.load(std::memory_order_relaxed)) {
+                for (int sp = 0; sp < 32768; ++sp) {
+                    Q4_LANE_PAUSE();
+                    g = gen.load(std::memory_order_acquire);
+                    if (g != seen || stop.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                }
+            }
+            if (g == seen && !stop.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mtx);
+                worker_sleeping.store(true, std::memory_order_seq_cst);
+                cv_start.wait(lk, [&] {
+                    return stop.load(std::memory_order_seq_cst) ||
+                           gen.load(std::memory_order_seq_cst) != seen;
+                });
+                worker_sleeping.store(false, std::memory_order_relaxed);
+                g = gen.load(std::memory_order_acquire);
+            }
+            if (stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            seen = g;
+            err  = nullptr;
+            try {
+                q4_lane_run_jobs(*task.m, task.il, *task.L_host, task.jobs, task.n_jobs, task.x_cur, task.T, task.k0,
+                                 task.out, task.pool, task.fast, task.fitq_imma, task.slot_wts, task.y_accum);
+            } catch (...) {
+                err = std::current_exception();
+            }
+            done_gen.store(seen, std::memory_order_seq_cst);
+            if (caller_sleeping.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lk(mtx);
+                cv_done.notify_one();
+            }
+        }
+    }
+};
+
+q4_lane_async::q4_lane_async(int pin_cpu) : p_(new impl) {
+    p_->worker = std::thread([this, pin_cpu] { p_->loop(pin_cpu); });
+}
+
+q4_lane_async::~q4_lane_async() {
+    if (!p_) {
+        return;
+    }
+    p_->stop.store(true, std::memory_order_seq_cst);
+    {
+        std::lock_guard<std::mutex> lk(p_->mtx);
+    }
+    p_->cv_start.notify_all();
+    if (p_->worker.joinable()) {
+        p_->worker.join();
+    }
+}
+
+void q4_lane_async::start(const q4_lane_task & task) {
+    p_->task            = task;
+    p_->err             = nullptr;
+    const uint64_t next = p_->gen.load(std::memory_order_relaxed) + 1u;
+    p_->gen.store(next, std::memory_order_seq_cst);
+    if (p_->worker_sleeping.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lk(p_->mtx);
+        p_->cv_start.notify_one();
+    }
+}
+
+void q4_lane_async::wait() {
+    const uint64_t target = p_->gen.load(std::memory_order_relaxed);
+    if (p_->done_gen.load(std::memory_order_acquire) != target) {
+        for (int sp = 0; sp < 32768; ++sp) {
+            if (p_->done_gen.load(std::memory_order_acquire) == target) {
+                break;
+            }
+            Q4_LANE_PAUSE();
+        }
+    }
+    if (p_->done_gen.load(std::memory_order_acquire) != target) {
+        std::unique_lock<std::mutex> lk(p_->mtx);
+        p_->caller_sleeping.store(true, std::memory_order_seq_cst);
+        p_->cv_done.wait(lk, [&] { return p_->done_gen.load(std::memory_order_seq_cst) == target; });
+        p_->caller_sleeping.store(false, std::memory_order_relaxed);
+    }
+    if (p_->err) {
+        std::exception_ptr e = p_->err;
+        p_->err              = nullptr;
+        std::rethrow_exception(e);
+    }
+}
+
+void q4_lane_async::wait_nothrow() noexcept {
+    try {
+        wait();
+    } catch (...) {
     }
 }

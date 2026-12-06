@@ -63,6 +63,8 @@ struct q4_mem_need {
     // KV streaming: the VRAM window's pages (every sequence's newest pages; 0: no streaming). When the KV pages go to
     // RAM (kv_ram) with a window, the window stays in VRAM and the plan counts it there
     uint64_t kv_window = 0;
+    // QSA raw indexer keys: live in VRAM unless KV streaming moves them to zero-copy pinned host RAM
+    uint64_t kraw      = 0;
 };
 
 // Device bytes the backend may take: discrete: free - reserve; integrated: min(free, MemAvailable - max(8 GiB, 8 %
@@ -80,6 +82,7 @@ struct q4_mem_split {
     uint64_t                 ring        = 0;  // of it, kept for the drive tier's ring (before the RAM tier)
     bool                     kv_ram      = false;
     bool                     kv_stream   = false;  // with kv_ram: a window of every sequence's newest pages in VRAM
+    bool                     kraw_host   = false;  // with kv_stream: QSA raw indexer keys in zero-copy pinned RAM
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
     std::vector<std::string> notes;            // INFO lines
 };
@@ -130,7 +133,7 @@ class q4_expert_tiers {
     //   - a drive-tier expert hotter than a RAM-tier one takes its pinned place (after l is drained, read from the
     //     mapped file), the other goes back to the drive.
     // The kernels read the same bytes from another address: the results do not change. Returns the swaps made.
-    int adapt(const q4_launch & l, int max_swaps);
+    int adapt(const q4_launch & l, int max_swaps, int max_layer = -1, bool cpu_lane_hint = false);
     uint64_t promotions() const { return promotions_; }  // experts moved up a tier by adapt, in all
 
     // The device address of expert e of an expert table (q4_wdesc::experts of the device views); throws for a table

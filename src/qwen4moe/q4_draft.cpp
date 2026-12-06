@@ -747,14 +747,23 @@ const spec_decoder::plan & spec_decoder::prepare() {
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
             if (!lk_first && dp_.mtp) {
                 flush_carry();  // the head reads the sequence's last hidden state
-                int32_t mtp_cap = n;
+                int32_t       mtp_cap = n;
+                const int32_t cut_max = s_.be->seq_cut_max();
+                if (cut_max >= 3 && carry_.empty()) {
+                    // Never exceed the backend's zero-replay spec_cut depth with MTP: a rejection past cut_max
+                    // forces rp_take + seq_restore + a full-trunk flush_carry() replay.
+                    mtp_cap = std::min<int32_t>(mtp_cap, cut_max - 1);
+                }
                 const int32_t p0 = std::max<int32_t>(2, dp_.n_min);
-                for (int32_t p = p0; p < n && p < SPEC_MAX; ++p) {
-                    if (mtp_pos_off_[p] >= 6 &&
-                        (double) mtp_pos_acc_[p] / (double) mtp_pos_off_[p] < 0.20) {
+                for (int32_t p = p0; p < mtp_cap && p < SPEC_MAX; ++p) {
+                    if (mtp_pos_off_[p] >= 4 &&
+                        (double) mtp_pos_acc_[p] / (double) mtp_pos_off_[p] < 0.35) {
                         mtp_cap = p;
                         if ((st_.rounds[(int) draft_source::mtp] & 31u) == 31u) {
                             mtp_cap = std::min<int32_t>(n, p + 1);
+                            if (cut_max >= 3 && carry_.empty()) {
+                                mtp_cap = std::min<int32_t>(mtp_cap, cut_max - 1);
+                            }
                         }
                         break;
                     }

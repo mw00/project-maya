@@ -98,8 +98,9 @@ struct q4a_fitq_rot_a8 {
     int32_t *        xsum     = nullptr;  // [T]
     int32_t          K        = 0;
     int32_t          rot      = 1;
-    int32_t          T        = 0;
-    const int32_t *  d_n_rows = nullptr;  // optional device [1]: skip row >= d_n_rows[0]
+    int32_t          T         = 0;
+    const int32_t *  d_n_rows  = nullptr;  // optional device [1]: skip row >= d_n_rows[0]
+    bool             swiglu_in = false;    // when true on K=512: fused silu(x[0..511])*x[512..1023]
 };
 
 Q4_DEV uint32_t q4kf_pack_i8x4(uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
@@ -127,7 +128,20 @@ Q4_DEV void q4k_fitq_rot_a8_2048(const q4_item & it, unsigned char * lds, const 
     const float * xr   = a.x + (int64_t) ct * a.ldx;
     const int     base = tid * 8;
     float         x[8];
-    if (a.perm == nullptr) {
+    if (a.swiglu_in && a.perm == nullptr) {
+        const q4_f4 g0 = q4_ld_f4(xr + base);
+        const q4_f4 g1 = q4_ld_f4(xr + base + 4);
+        const q4_f4 u0 = q4_ld_f4(xr + 512 + base);
+        const q4_f4 u1 = q4_ld_f4(xr + 512 + base + 4);
+        x[0] = g0.x * q4_sigmoid_fast(g0.x) * u0.x;
+        x[1] = g0.y * q4_sigmoid_fast(g0.y) * u0.y;
+        x[2] = g0.z * q4_sigmoid_fast(g0.z) * u0.z;
+        x[3] = g0.w * q4_sigmoid_fast(g0.w) * u0.w;
+        x[4] = g1.x * q4_sigmoid_fast(g1.x) * u1.x;
+        x[5] = g1.y * q4_sigmoid_fast(g1.y) * u1.y;
+        x[6] = g1.z * q4_sigmoid_fast(g1.z) * u1.z;
+        x[7] = g1.w * q4_sigmoid_fast(g1.w) * u1.w;
+    } else if (a.perm == nullptr) {
         const q4_f4 f0 = q4_ld_f4(xr + base);
         const q4_f4 f1 = q4_ld_f4(xr + base + 4);
         x[0] = f0.x; x[1] = f0.y; x[2] = f0.z; x[3] = f0.w;
@@ -251,7 +265,20 @@ Q4_DEV void q4k_fitq_rot_a8_512(const q4_item & it, unsigned char * lds, const q
     const float * xr   = a.x + (int64_t) ct * a.ldx;
     const int     base = tid * 8;
     float         x[8];
-    if (a.perm == nullptr) {
+    if (a.swiglu_in && a.perm == nullptr) {
+        const q4_f4 g0 = q4_ld_f4(xr + base);
+        const q4_f4 g1 = q4_ld_f4(xr + base + 4);
+        const q4_f4 u0 = q4_ld_f4(xr + 512 + base);
+        const q4_f4 u1 = q4_ld_f4(xr + 512 + base + 4);
+        x[0] = g0.x * q4_sigmoid_fast(g0.x) * u0.x;
+        x[1] = g0.y * q4_sigmoid_fast(g0.y) * u0.y;
+        x[2] = g0.z * q4_sigmoid_fast(g0.z) * u0.z;
+        x[3] = g0.w * q4_sigmoid_fast(g0.w) * u0.w;
+        x[4] = g1.x * q4_sigmoid_fast(g1.x) * u1.x;
+        x[5] = g1.y * q4_sigmoid_fast(g1.y) * u1.y;
+        x[6] = g1.z * q4_sigmoid_fast(g1.z) * u1.z;
+        x[7] = g1.w * q4_sigmoid_fast(g1.w) * u1.w;
+    } else if (a.perm == nullptr) {
         const q4_f4 f0 = q4_ld_f4(xr + base);
         const q4_f4 f1 = q4_ld_f4(xr + base + 4);
         x[0] = f0.x; x[1] = f0.y; x[2] = f0.z; x[3] = f0.w;
@@ -763,6 +790,7 @@ struct q4a_fitq_imma {
     const int32_t *  xsum          = nullptr;  // [T]
     const int8_t *   zero_x        = nullptr;  // [K] zeroed buffer for padded token slots
     const int32_t *  tok_in        = nullptr;  // optional [T]: activation row index into xq/xamax/xsum (else identity)
+    int32_t          tok_div       = 0;        // when > 0 with mm.cols != nullptr: activation row = mm.cols[slot] / tok_div
     int32_t          ks            = 1;
     int32_t *        acc           = nullptr;  // ks > 1: [T_pad][N] zero-initialized, self-zeroed
     uint32_t *       cnt           = nullptr;  // ks > 1: [N / 128] zero-initialized, self-zeroed
@@ -784,6 +812,7 @@ struct q4a_fitq_imma_group {
     const int32_t *        xsum          = nullptr;
     const int8_t *         zero_x        = nullptr;
     const int32_t *        tok_in        = nullptr;  // optional [n_local]: unique-token xq index for gate_up
+    int32_t                tok_div       = 0;        // when > 0 with mm.cols != nullptr: row = mm.cols[slot] / tok_div
     const int32_t *        d_meta        = nullptr;  // optional device [2]: {n_local, n_tiles}
     bool                   dense_out     = false;    // true: store contiguously to y + c0 * ldy (ignore cols)
     int32_t                ks            = 1;
@@ -818,15 +847,23 @@ Q4_DEV q4a_fitq_imma q4kf_imma_group_item(const q4a_fitq_imma_group & g, int z) 
     r.rot_out       = g.rot_out;
     r.rows_map      = nullptr;
     if (g.tok_in != nullptr) {
-        r.xq     = g.xq;
-        r.xamax  = g.xamax;
-        r.xsum   = g.xsum;
-        r.tok_in = g.tok_in + c0;
+        r.xq      = g.xq;
+        r.xamax   = g.xamax;
+        r.xsum    = g.xsum;
+        r.tok_in  = g.tok_in + c0;
+        r.tok_div = 0;
+    } else if (g.tok_div > 0) {
+        r.xq      = g.xq;
+        r.xamax   = g.xamax;
+        r.xsum    = g.xsum;
+        r.tok_in  = nullptr;
+        r.tok_div = g.tok_div;
     } else {
-        r.xq     = g.xq + (int64_t) c0 * g.K;
-        r.xamax  = g.xamax + c0;
-        r.xsum   = g.xsum + c0;
-        r.tok_in = nullptr;
+        r.xq      = g.xq + (int64_t) c0 * g.K;
+        r.xamax   = g.xamax + c0;
+        r.xsum    = g.xsum + c0;
+        r.tok_in  = nullptr;
+        r.tok_div = 0;
     }
     r.zero_x        = g.zero_x;
     r.ks            = g.ks;
@@ -859,7 +896,10 @@ Q4_DEV void q4kf_imma_warp(const q4a_fitq_imma & a, int nt, int sb, int kt0, int
     Q4_UNROLL
     for (int n = 0; n < NT_TILES; ++n) {
         const int slot = 8 * n + g;
-        const int xr   = slot < nt ? (a.tok_in != nullptr ? a.tok_in[slot] : slot) : 0;
+        const int xr   = slot < nt
+                             ? (a.tok_in != nullptr ? a.tok_in[slot]
+                                                    : (a.tok_div > 0 ? (a.mm.cols[slot] / a.tok_div) : slot))
+                             : 0;
         xp[n]          = slot < nt ? (a.xq + (int64_t) xr * a.K + 16 * t) : (a.zero_x + 16 * t);
     }
     const uint32_t * wbase = reinterpret_cast<const uint32_t *>(a.span + a.off_payload) +
@@ -890,7 +930,37 @@ Q4_DEV void q4kf_imma_warp(const q4a_fitq_imma & a, int nt, int sb, int kt0, int
             }
         }
     };
-    if constexpr (W <= 32 && NT_TILES == 1) {
+    if constexpr (CODE < 0) {
+        // Streaming 2-stage pipeline for plain8 (W = 64): holds 16 regs of weights instead of 64, lifting occupancy
+        // from 3 -> 5-6 CTAs/SM on out_proj / o_proj / lm_head with zero stack spill and identical MMA sequence.
+        for (int kt = kt0; kt < kt1; kt += kstep) {
+            const uint32_t * p = wbase + (uint64_t) kt * (uint64_t) WCH * 32u * 4u;
+            q4_u4            bq[NT_TILES];
+            Q4_UNROLL
+            for (int n = 0; n < NT_TILES; ++n) {
+                bq[n] = q4_ldg_u4(xp[n] + kt * 64);
+            }
+            q4_u4 u0[2], u1[2];
+            u0[0] = q4_ldg_stream_u4(p + (uint64_t) 0u * 32u * 4u);
+            u1[0] = q4_ldg_stream_u4(p + (uint64_t) 1u * 32u * 4u);
+            Q4_UNROLL
+            for (int j = 0; j < 8; ++j) {
+                const int cur = j & 1;
+                const int nxt = cur ^ 1;
+                if (j + 1 < 8) {
+                    u0[nxt] = q4_ldg_stream_u4(p + (uint64_t) (2 * (j + 1)) * 32u * 4u);
+                    u1[nxt] = q4_ldg_stream_u4(p + (uint64_t) (2 * (j + 1) + 1) * 32u * 4u);
+                }
+                const uint32_t av0[4] = { u0[cur].x, u1[cur].x, u0[cur].y, u1[cur].y };
+                const uint32_t av1[4] = { u0[cur].z, u1[cur].z, u0[cur].w, u1[cur].w };
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j][n], av1, bq[n].z, bq[n].w);
+                }
+            }
+        }
+    } else if constexpr (W <= 20 && NT_TILES == 1) {
         uint32_t wd[2][W];
         q4_u4    bq[2][NT_TILES];
         if (kt0 < kt1) {
@@ -983,7 +1053,8 @@ Q4_DEV void q4k_fitq_imma_mv(const q4_item & it, unsigned char * lds, const q4a_
             vsum.w += p.w;
         }
         if (direct) {
-            const int   xr = a.tok_in != nullptr ? a.tok_in[n] : n;
+            const int   xr = a.tok_in != nullptr ? a.tok_in[n]
+                                                 : (a.tok_div > 0 ? (a.mm.cols[n] / a.tok_div) : n);
             const float cx = a.centre * (float) a.xsum[xr];
             const float mg = a.xamax[xr] * a.g_scale;
             q4kf_epi_store(it, a.mm, ob, n, lane, a.rot_out, sv0, sv1, sbits, cx, mg, vsum);
@@ -1010,7 +1081,8 @@ Q4_DEV void q4k_fitq_imma_mv(const q4_item & it, unsigned char * lds, const q4a_
                 int *       pa   = a.acc + (int64_t) n * a.mm.w.n_out + ob * 128 + 4 * lane;
                 const q4_i4 vsum = q4_ld_cg_i4(pa);
                 q4_st_cg_i4(pa, q4_i4{ 0, 0, 0, 0 });
-                const int   xr = a.tok_in != nullptr ? a.tok_in[n] : n;
+                const int   xr = a.tok_in != nullptr ? a.tok_in[n]
+                                                     : (a.tok_div > 0 ? (a.mm.cols[n] / a.tok_div) : n);
                 const float cx = a.centre * (float) a.xsum[xr];
                 const float mg = a.xamax[xr] * a.g_scale;
                 q4kf_epi_store(it, a.mm, ob, n, lane, a.rot_out, sv0, sv1, sbits, cx, mg, vsum);

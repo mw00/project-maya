@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <numeric>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -260,7 +261,8 @@ struct runner {
 
     void mm_grouped(const q4_wdesc & w, const float * x, int64_t ldx, int64_t n_cols, float * y, int64_t ldy,
                     const int32_t * cols, const int32_t * tiles, int32_t n_tiles, const int32_t * col_expert,
-                    int32_t tile_max, const q4_launch * on = nullptr) {
+                    int32_t tile_max, const q4_launch * on = nullptr, const float * pre_xq = nullptr,
+                    int32_t pre_xq_T = 0, int32_t tok_div = 0, bool swiglu_in = false) {
         q4a_mm a{};
         a.w          = w;
         a.x          = x;
@@ -274,6 +276,10 @@ struct runner {
         a.col_expert = col_expert;
         a.tile_max   = tile_max;
         a.ks_tiles   = step_tiles;
+        a.pre_xq     = pre_xq;
+        a.pre_xq_T   = pre_xq_T;
+        a.tok_div    = tok_div;
+        a.swiglu_in  = swiglu_in;
         f.ops->mm(on != nullptr ? *on : f.L, a);
     }
 
@@ -577,8 +583,12 @@ struct runner {
     void ple(const q4w_layer & L) {
         const uint8_t * rec = f.L.dev == 1 ? f.htp[1].rec : f.rec;
         const float *   emb = reinterpret_cast<const float *>(rec + st.off_ple);
-        mm(L.ple_key, emb, d.E, T, B(B_PKEY), d.D);
-        mm(L.ple_value, emb, d.E, T, B(B_PVAL), d.E);
+        if (T <= 8) {
+            mm_fused(emb, d.E, T, {mm_job{&L.ple_key, B(B_PKEY), d.D}, mm_job{&L.ple_value, B(B_PVAL), d.E}});
+        } else {
+            mm(L.ple_key, emb, d.E, T, B(B_PKEY), d.D);
+            mm(L.ple_value, emb, d.E, T, B(B_PVAL), d.E);
+        }
         norm(B(B_PKEY), d.E, B(B_PKEYN), d.E, T * d.hc, d.E, L.ple_norm_key, groups_of(L.ple_norm_key));
         norm(B(B_RES), d.E, B(B_PQ), d.E, T * d.hc, d.E, L.ple_norm_query, groups_of(L.ple_norm_query));
         q4a_fb g = fb0(q4fb_ple_gate);
@@ -1007,6 +1017,9 @@ struct runner {
         }
         if (L.ba.data != nullptr) {
             mm(L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
+        } else if (T <= 8) {
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L.beta, B(B_BA), ldb}, mm_job{&L.alpha, B(B_BA) + d.Hv, ldb}});
         } else {
             mm(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
             mm(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
@@ -1239,8 +1252,17 @@ struct runner {
                             (uint64_t) npg * kv_region(il) <= f.kv_stage_bytes;
         bool          staged = false;
         q4a_kv        kvs    = kv;
+        const bool use_htp_attn = !f.htp.empty() && il < (int) hp.n_layer;
+        const bool fuse_attn_kv = L.qsa && !use_htp_attn && T <= 8;
+        if (fuse_attn_kv) {
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L.idx_k, B(B_KRAW), d.idim}, mm_job{&L.idx_q, B(B_QI), d.ih * d.idim},
+                      mm_job{&L.wk, B(B_K), nkv}, mm_job{&L.wv, B(B_V), nkv}});
+        }
         if (L.qsa) {
-            mm(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            if (!fuse_attn_kv) {
+                mm(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            }
             const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
             if (st.n_pools > st.pool0 || (f.fast && T <= 8 && d.kp >= 1)) {
                 q4a_fb p  = fb0(q4fb_qsa_pool);
@@ -1266,7 +1288,9 @@ struct runner {
             k.st      = pst;
             k.ka      = kraw_at(il);
             f.fb->fb(f.L, k);
-            mm(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            if (!fuse_attn_kv) {
+                mm(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            }
             norm(B(B_QI), d.idim, B(B_QI), d.idim, T * d.ih, d.idim, L.idx_q_norm, 1, rope, (int32_t) d.ih);
             const int64_t n_pool = kpool_pad((uint32_t) st.n_pools);
             n_top                = (int32_t) std::min<int64_t>(n_pool, hp.indexer_top_k / d.kp);
@@ -1330,8 +1354,14 @@ struct runner {
         }
         mm(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq);
         norm(B(B_QF), 2 * hd, B(B_Q), hd, T * nh, hd, L.q_norm, 1, rope, (int32_t) nh);
-        mm(L.wk, B(B_CUR), d.E, T, B(B_K), nkv);
-        mm(L.wv, B(B_CUR), d.E, T, B(B_V), nkv);
+        if (!fuse_attn_kv) {
+            if (T <= 8) {
+                mm_fused(B(B_CUR), d.E, T, {mm_job{&L.wk, B(B_K), nkv}, mm_job{&L.wv, B(B_V), nkv}});
+            } else {
+                mm(L.wk, B(B_CUR), d.E, T, B(B_K), nkv);
+                mm(L.wv, B(B_CUR), d.E, T, B(B_V), nkv);
+            }
+        }
         norm(B(B_K), hd, B(B_K), hd, T * nkvh, hd, L.k_norm, 1, rope, (int32_t) nkvh);
         q4a_fb w = fb0(q4fb_kv_write);
         w.n      = (int32_t) nkv;
@@ -1750,7 +1780,10 @@ struct runner {
     }
 
     // ---- MoE (q4_ref.cpp ffn_layer): the router's logits are read back, the routing runs on the host
-    void moe(int il, const q4w_layer & L) {
+    // When pre_ev_rl >= 0 (or -2 for zero-copy host signal), a per-layer static CUDA graph already ran router +
+    // shared-up + B_RL/B_CUR D2H (+ sh_* / pre_xq).
+    void moe(int il, const q4w_layer & L, int pre_ev_rl = -1, bool pre_xq_ready = false) {
+        const bool    from_pre_graph = (pre_ev_rl >= 0 || pre_ev_rl == -2);
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         const bool    sh  = L.down_sh.data != nullptr;
@@ -1758,10 +1791,16 @@ struct runner {
         if (sh && (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr)) {
             throw error("GPU backend: a shared expert without its gate or gate projection is not built");
         }
+        const bool lane_fast     = f.fast && !(st.flags & q4_step_repeatable);
+        const bool fitq_repacked = (L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked) &&
+                                   (L.down_exps.fq != nullptr && L.down_exps.fq->repacked);
+        const bool cpu_t_ok =
+            (T <= f.cpu_lane_max_t) ||
+            (f.cpu_lane_prefill && fitq_repacked && lane_fast && f.lane_h_y != nullptr && T <= f.T_cap);
         const bool cpu_take_layer =
             f.cpu_lane && f.tiers != nullptr && (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
-            T <= f.cpu_lane_max_t && il < (int) hp.n_layer && f.lane_d_out != nullptr && f.lane_d_idx != nullptr;
-        if (!cpu_take_layer && f.fast && f.moe_gpu && (size_t) il < f.moe_mask.size() &&
+            cpu_t_ok && il < (int) hp.n_layer && f.lane_d_out != nullptr && f.lane_d_idx != nullptr;
+        if (!from_pre_graph && !cpu_take_layer && f.fast && f.moe_gpu && (size_t) il < f.moe_mask.size() &&
             f.moe_mask[(size_t) il] != nullptr &&
             L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked && L.gate_up_exps.experts != nullptr &&
             L.down_exps.fq != nullptr && L.down_exps.fq->repacked && L.down_exps.experts != nullptr &&
@@ -1784,61 +1823,84 @@ struct runner {
                 return;
             }
         }
-        // a small step: the router and the shared expert's three products of the layer's input in one launch (they
-        // fuse); a prompt's step: the router alone, the shared expert's products after it while the host routes
-        const bool fuse_sh = T <= 8;
-        if (fuse_sh) {
-            mm_fused(B(B_CUR), d.E, T,
-                     {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
-                      mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
-                      mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
-        } else {
-            mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
-        }
+        const size_t n_rl    = (size_t) (T * ne);
+        const bool   try_cpu = f.cpu_lane && f.tiers != nullptr &&
+                             (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
+                             cpu_t_ok && f.lane_d_out != nullptr && f.lane_d_idx != nullptr &&
+                             q4_lane_layer_supported(*f.m, il, lane_fast || f.cpu_lane_force);
+        const bool   sh_pin  = f.pin != nullptr && n_rl * sizeof(float) <= f.pin_probs;
+        const q4_launch Lc{f.L.dev, q4_queue_copy};
+        int          ev_cur  = -1;
+        int          ev_rl   = pre_ev_rl;
         struct moe_host_scratch {
-            std::vector<float>       probs, selp, wts, h_cur_tmp;
+            std::vector<float>       probs, selp, wts, wts_gpu, h_cur_tmp;
             std::vector<int32_t>     sel, o, cols, first, at, cpu_idx, tiles, cexp;
             std::vector<char>        elsewhere;
             std::vector<int64_t>     ep_n;
             std::vector<q4_lane_job> cpu_jobs;
         };
         static thread_local moe_host_scratch ms;
-        const size_t n_rl = (size_t) (T * ne);
-        // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
-        // host waits for the rows alone and routes while the device works. When the hybrid CPU compute lane is enabled
-        // for this layer, B_CUR is copied back in the same round-trip (zero extra synchronization).
-        const bool lane_fast = f.fast && !(st.flags & q4_step_repeatable);
-        const bool fitq_repacked = (L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked) &&
-                                   (L.down_exps.fq != nullptr && L.down_exps.fq->repacked);
-        const bool try_cpu   = f.cpu_lane && f.tiers != nullptr &&
-                             (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
-                             T <= f.cpu_lane_max_t && f.lane_d_out != nullptr && f.lane_d_idx != nullptr &&
-                             q4_lane_layer_supported(*f.m, il, lane_fast || f.cpu_lane_force);
-        const bool sh_pin = f.pin != nullptr && n_rl * sizeof(float) <= f.pin_probs;
-        int        ev_rl  = -1;
-        if (sh_pin) {
-            f.ops->copy(f.L, f.pin, B(B_RL), n_rl * sizeof(float));
-            if (try_cpu && f.lane_h_cur != nullptr) {
-                f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+        if (!from_pre_graph) {
+            // During prefill (T > 8), start B_CUR D2H on the copy queue BEFORE router + shared expert so it overlaps
+            // completely with router + B_RL D2H + shared expert compute on f.L.
+            if (T > 8 && sh_pin && try_cpu && f.lane_h_cur != nullptr) {
+                const int ev_src = f.ops->event_record(f.L);
+                f.ops->event_wait(Lc, ev_src);
+                f.ops->event_free(ev_src);
+                f.ops->copy(Lc, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                ev_cur = f.ops->event_record(Lc);
             }
-            ev_rl = f.ops->event_record(f.L);
-        }
-        if (sh) {
-            if (!fuse_sh) {
-                mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-                mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
-                mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            // a small step: the router and the shared expert's three products of the layer's input in one launch (they
+            // fuse); a prompt's step: the router alone, the shared expert's products after it while the host routes
+            const bool fuse_sh = T <= 8;
+            if (fuse_sh) {
+                mm_fused(B(B_CUR), d.E, T,
+                         {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
+                          mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
+                          mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+            } else {
+                mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
             }
-            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+            // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
+            // host waits for the rows alone and routes while the device works. When the hybrid CPU compute lane is
+            // enabled for T <= 8, B_CUR is copied back in the same round-trip (zero extra synchronization).
+            if (sh_pin) {
+                f.ops->copy(f.L, f.pin, B(B_RL), n_rl * sizeof(float));
+                if (try_cpu && f.lane_h_cur != nullptr && ev_cur < 0) {
+                    f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                }
+                ev_rl = f.ops->event_record(f.L);
+            }
+            if (sh) {
+                if (!fuse_sh) {
+                    mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+                    mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+                    mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+                }
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+                elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+            }
         }
         const float * h_cur_ptr = nullptr;
         const bool    fast_topk = lane_fast && hp.n_expert_groups <= 1 && k0 <= 32;
         const float * rl_in     = nullptr;
         if (sh_pin) {
-            q4_dev_wait(*f.ops, ev_rl);
-            f.ops->event_free(ev_rl);
+            if (pre_ev_rl == -2) {
+                uint32_t spins = 0;
+                while (__atomic_load_n(f.pre_flag_h, __ATOMIC_ACQUIRE) == 0u) {
+                    if (++spins < 200000u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#endif
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            } else {
+                q4_dev_wait(*f.ops, ev_rl);
+                f.ops->event_free(ev_rl);
+            }
             if (fast_topk) {
                 rl_in = reinterpret_cast<const float *>(f.pin);
             } else {
@@ -1978,26 +2040,62 @@ struct runner {
         if (f.tiers != nullptr) {  // routing counts; the drive tier's experts into the ring
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
         }
-        // slots t*k0 + j grouped by expert
-        auto & cols  = ms.cols;
-        auto & first = ms.first;
-        cols.resize((size_t) (T * k0));
-        first.assign((size_t) ne + 1, 0);
-        for (int64_t s = 0; s < T * k0; ++s) {
-            ++first[(size_t) sel[(size_t) s] + 1];
-        }
-        for (int64_t e = 0; e < ne; ++e) {
-            first[(size_t) e + 1] += first[(size_t) e];
-        }
-        {
+        // slots t*k0 + j grouped by expert (compact active-expert fast path for decode T <= 8 avoids O(ne) passes)
+        const int64_t n_slots   = T * k0;
+        const bool    compact_e = (T <= 8 && f.ep.empty() && n_slots <= 64 && ne <= 1024 && f.tiers != nullptr);
+        auto &        cols      = ms.cols;
+        auto &        first     = ms.first;
+        cols.resize((size_t) n_slots);
+        int32_t act_e[64];
+        int32_t act_b[64];
+        int32_t act_n[64];
+        int8_t  act_ew[64];
+        int32_t n_act = 0;
+        if (compact_e) {
+            static thread_local int32_t cnt_e[1024] = {};
+            for (int64_t s = 0; s < n_slots; ++s) {
+                const int32_t e = sel[(size_t) s];
+                if (cnt_e[e]++ == 0) {
+                    act_e[n_act++] = e;
+                }
+            }
+            std::sort(act_e, act_e + n_act);
+            int32_t act_at[64];
+            int32_t off = 0;
+            for (int32_t i = 0; i < n_act; ++i) {
+                const int32_t e = act_e[i];
+                act_b[i]        = off;
+                act_n[i]        = cnt_e[e];
+                act_at[i]       = off;
+                act_ew[i]       = 0;
+                off += act_n[i];
+                cnt_e[e] = i;
+            }
+            for (int64_t s = 0; s < n_slots; ++s) {
+                cols[(size_t) act_at[cnt_e[sel[(size_t) s]]]++] = (int32_t) s;
+            }
+            for (int32_t i = 0; i < n_act; ++i) {
+                cnt_e[act_e[i]] = 0;
+            }
+        } else {
+            first.assign((size_t) ne + 1, 0);
+            for (int64_t s = 0; s < n_slots; ++s) {
+                ++first[(size_t) sel[(size_t) s] + 1];
+            }
+            for (int64_t e = 0; e < ne; ++e) {
+                first[(size_t) e + 1] += first[(size_t) e];
+            }
             auto & at = ms.at;
             at.assign(first.begin(), first.end() - 1);
-            for (int64_t s = 0; s < T * k0; ++s) {
+            for (int64_t s = 0; s < n_slots; ++s) {
                 cols[(size_t) at[(size_t) sel[(size_t) s]]++] = (int32_t) s;
             }
         }
-        put_dev(f.dev_i32, cols.data(), cols.size() * sizeof(int32_t));
-        put_dev(f.dev_f32, wts.data(), wts.size() * sizeof(float));
+        const bool can_pack_h2d = T <= 8 && f.ep.empty() && f.moe_pack_d != nullptr && f.moe_pack_h != nullptr &&
+                                  f.moe_pack_bytes >= 4096u;
+        if (!can_pack_h2d) {
+            put_dev(f.dev_i32, cols.data(), cols.size() * sizeof(int32_t));
+        }
         // the routed columns' rows, gathered once the step's host copies are queued (a decode graph's segment then
         // runs from here to the next layer's routing without a cut: ops seg_begin)
         bool       gathered = false;
@@ -2014,12 +2112,18 @@ struct runner {
             f.fb->fb(f.L, g);
         };
         const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
-        {  // the step's tile width and tiles (step_tw), from every device's columns and experts
+        if (compact_e) {
+            step_tw    = fitq_tile_cols(n_slots, n_act);
+            step_tiles = 0;
+            for (int32_t i = 0; i < n_act; ++i) {
+                step_tiles += (int32_t) ((act_n[i] + step_tw - 1) / step_tw);
+            }
+        } else {  // the step's tile width and tiles (step_tw), from every device's columns and experts
             int64_t x_tot = 0;
             for (int64_t e = 0; e < ne; ++e) {
                 x_tot += first[(size_t) e + 1] > first[(size_t) e] ? 1 : 0;
             }
-            step_tw    = fitq_tile_cols(T * k0, x_tot);
+            step_tw    = fitq_tile_cols(n_slots, x_tot);
             step_tiles = 0;
             for (int64_t e = 0; e < ne; ++e) {
                 step_tiles += (int32_t) ((first[(size_t) e + 1] - first[(size_t) e] + step_tw - 1) / step_tw);
@@ -2029,139 +2133,500 @@ struct runner {
         // the others); their results come back after this device's products
         auto & elsewhere = ms.elsewhere;
         auto & ep_n      = ms.ep_n;
-        elsewhere.assign((size_t) ne, 0);
-        ep_n.assign(f.ep.size(), 0);
-        for (size_t k = 0; k < f.ep.size(); ++k) {
-            ep_n[k] = ep_launch(f.ep[k], il, first, cols, elsewhere, nff);
+        if (!compact_e) {
+            elsewhere.assign((size_t) ne, 0);
+            ep_n.assign(f.ep.size(), 0);
+            for (size_t k = 0; k < f.ep.size(); ++k) {
+                ep_n[k] = ep_launch(f.ep[k], il, first, cols, elsewhere, nff);
+            }
+        } else {
+            ep_n.clear();
         }
-        // hybrid CPU compute lane: partition RAM/drive-tier experts for concurrent host execution while GPU runs VRAM experts
+        // hybrid CPU compute lane + prefill VRAM DMA-staging for hot RAM experts:
+        // During prefill (T > 8), high-token RAM experts are DMA-copied once into f.stage_buf on q4_queue_copy at peak
+        // PCIe DMA bandwidth (~6.8 GB/s, overlapped with GPU VRAM experts), then run at 448 GB/s HBM Tensor Core speed,
+        // while lower-token RAM experts run concurrently on the 40-core AVX-512 CPU pool.
         auto & cpu_jobs = ms.cpu_jobs;
         auto & cpu_idx  = ms.cpu_idx;
         cpu_jobs.clear();
         cpu_idx.clear();
+        struct staged_exp {
+            int64_t         e;
+            int64_t         n;
+            const uint8_t * h_gu;
+            const uint8_t * h_dn;
+            size_t          gu_raw, dn_raw;
+            size_t          off_gu, off_dn;
+        };
+        std::vector<staged_exp> staged;
+        const bool can_stage =
+            T > 8 && fitq_repacked && lane_fast && merged && f.stage_buf != nullptr && f.stage_bytes > 0 &&
+            f.stage_d_gu != nullptr && f.stage_d_dn != nullptr && f.stage_h_gu != nullptr && f.stage_h_dn != nullptr &&
+            L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr && L.gate_up_exps.experts != nullptr &&
+            L.down_exps.experts != nullptr && f.dev_grp != nullptr && f.tiers != nullptr;
         if (try_cpu && h_cur_ptr != nullptr) {
-            for (int64_t e = 0; e < ne; ++e) {
-                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-                if (n == 0 || elsewhere[(size_t) e]) {
-                    continue;
+            if (can_stage) {
+                struct ram_cand {
+                    int64_t e, b, n;
+                    size_t  gu_raw, dn_raw, gu_al, dn_al;
+                    double  c_est;
+                    bool    stage;
+                };
+                std::vector<ram_cand> cands;
+                cands.reserve((size_t) ne);
+                int64_t vram_n_exp = 0;
+                double  cpu_tot    = 0.0;
+                auto    align256   = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+                for (int64_t e = 0; e < ne; ++e) {
+                    const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                    if (n == 0 || elsewhere[(size_t) e]) {
+                        continue;
+                    }
+                    const q4w_tier tr = f.tiers->expert_tier(il, e);
+                    if (tr == q4w_tier::vram) {
+                        ++vram_n_exp;
+                        continue;
+                    }
+                    if (tr != q4w_tier::ram && tr != q4w_tier::file) {
+                        continue;
+                    }
+                    size_t gu_raw = 0, dn_raw = 0;
+                    if (tr == q4w_tier::ram && e < L.gate_up_exps.fq->n_slices && e < L.down_exps.fq->n_slices) {
+                        gu_raw = (size_t) L.gate_up_exps.fq->slices[e].span_bytes;
+                        dn_raw = (size_t) L.down_exps.fq->slices[e].span_bytes;
+                    }
+                    const double c_est = 0.025 + 0.0048 * (double) n;
+                    cands.push_back({e, b, n, gu_raw, dn_raw, align256(gu_raw), align256(dn_raw), c_est, false});
+                    cpu_tot += c_est;
                 }
-                const q4w_tier tr = f.tiers->expert_tier(il, e);
-                if (tr != q4w_tier::ram && tr != q4w_tier::file) {
-                    continue;
+                std::sort(cands.begin(), cands.end(), [](const ram_cand & a, const ram_cand & b) {
+                    return a.n > b.n || (a.n == b.n && a.e < b.e);
+                });
+                const double vram_ms      = 0.004 * (double) vram_n_exp;
+                double       dma_ms       = 0.0;
+                int64_t      staged_slots = 0;
+                size_t       used_b       = 0;
+                for (ram_cand & c : cands) {
+                    if (c.gu_raw == 0 || c.dn_raw == 0 || c.n < 20) {
+                        continue;
+                    }
+                    if (used_b + c.gu_al + c.dn_al > f.stage_bytes) {
+                        continue;
+                    }
+                    const double next_dma = dma_ms + (double) (c.gu_raw + c.dn_raw) / 6.5e6;
+                    const double next_gpu = std::max(vram_ms, next_dma) + 0.12 + 0.0003 * (double) (staged_slots + c.n);
+                    if (next_gpu < cpu_tot) {
+                        c.stage = true;
+                        dma_ms  = next_dma;
+                        staged_slots += c.n;
+                        used_b += c.gu_al + c.dn_al;
+                        cpu_tot -= c.c_est;
+                    }
                 }
-                q4_lane_job jb{};
-                jb.expert  = (int32_t) e;
-                jb.slots   = cols.data() + b;
-                jb.n_slots = (int32_t) n;
-                jb.out_pos = (int32_t) cpu_idx.size();
-                if (merged) {
-                    jb.gate_up = f.tiers->expert(L.gate_up_exps.experts, e);
-                } else {
-                    jb.gate = f.tiers->expert(L.gate_exps.experts, e);
-                    jb.up   = f.tiers->expert(L.up_exps.experts, e);
+                size_t off_gu = 0;
+                for (const ram_cand & c : cands) {
+                    if (c.stage) {
+                        staged.push_back({c.e, c.n, f.tiers->expert(L.gate_up_exps.experts, c.e),
+                                          f.tiers->expert(L.down_exps.experts, c.e), c.gu_raw, c.dn_raw, off_gu, 0});
+                        off_gu += c.gu_al;
+                        elsewhere[(size_t) c.e] = 3;
+                    }
                 }
-                jb.down = f.tiers->expert(L.down_exps.experts, e);
-                cpu_jobs.push_back(jb);
-                cpu_idx.insert(cpu_idx.end(), cols.begin() + b, cols.begin() + b + n);
-                elsewhere[(size_t) e] = 2;
+                size_t off_dn = off_gu;
+                for (staged_exp & se : staged) {
+                    se.off_dn = off_dn;
+                    off_dn += align256(se.dn_raw);
+                }
+                for (const ram_cand & c : cands) {
+                    if (c.stage) {
+                        continue;
+                    }
+                    q4_lane_job jb{};
+                    jb.expert  = (int32_t) c.e;
+                    jb.slots   = cols.data() + c.b;
+                    jb.n_slots = (int32_t) c.n;
+                    jb.out_pos = (int32_t) cpu_idx.size();
+                    jb.gate_up = f.tiers->expert(L.gate_up_exps.experts, c.e);
+                    jb.down    = f.tiers->expert(L.down_exps.experts, c.e);
+                    cpu_jobs.push_back(jb);
+                    cpu_idx.insert(cpu_idx.end(), cols.begin() + c.b, cols.begin() + c.b + c.n);
+                    elsewhere[(size_t) c.e] = 2;
+                }
+            } else if (compact_e) {
+                for (int32_t i = 0; i < n_act; ++i) {
+                    const int64_t e = act_e[i], b = act_b[i], n = act_n[i];
+                    const q4w_tier tr = f.tiers->expert_tier(il, e);
+                    if (tr != q4w_tier::ram && tr != q4w_tier::file) {
+                        continue;
+                    }
+                    q4_lane_job jb{};
+                    jb.expert  = (int32_t) e;
+                    jb.slots   = cols.data() + b;
+                    jb.n_slots = (int32_t) n;
+                    jb.out_pos = (int32_t) cpu_idx.size();
+                    if (merged) {
+                        jb.gate_up = f.tiers->expert(L.gate_up_exps.experts, e);
+                    } else {
+                        jb.gate = f.tiers->expert(L.gate_exps.experts, e);
+                        jb.up   = f.tiers->expert(L.up_exps.experts, e);
+                    }
+                    jb.down = f.tiers->expert(L.down_exps.experts, e);
+                    cpu_jobs.push_back(jb);
+                    cpu_idx.insert(cpu_idx.end(), cols.begin() + b, cols.begin() + b + n);
+                    act_ew[i] = 2;
+                }
+            } else {
+                for (int64_t e = 0; e < ne; ++e) {
+                    const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                    if (n == 0 || elsewhere[(size_t) e]) {
+                        continue;
+                    }
+                    const q4w_tier tr = f.tiers->expert_tier(il, e);
+                    if (tr != q4w_tier::ram && tr != q4w_tier::file) {
+                        continue;
+                    }
+                    q4_lane_job jb{};
+                    jb.expert  = (int32_t) e;
+                    jb.slots   = cols.data() + b;
+                    jb.n_slots = (int32_t) n;
+                    jb.out_pos = (int32_t) cpu_idx.size();
+                    if (merged) {
+                        jb.gate_up = f.tiers->expert(L.gate_up_exps.experts, e);
+                    } else {
+                        jb.gate = f.tiers->expert(L.gate_exps.experts, e);
+                        jb.up   = f.tiers->expert(L.up_exps.experts, e);
+                    }
+                    jb.down = f.tiers->expert(L.down_exps.experts, e);
+                    cpu_jobs.push_back(jb);
+                    cpu_idx.insert(cpu_idx.end(), cols.begin() + b, cols.begin() + b + n);
+                    elsewhere[(size_t) e] = 2;
+                }
             }
         }
-        bool any_dev0 = false;
-        for (int64_t e = 0; e < ne; ++e) {
-            if (first[(size_t) e + 1] > first[(size_t) e] && !elsewhere[(size_t) e]) {
-                any_dev0 = true;
-                break;
+        // Kick off async DMA H2D of staged hot RAM experts on q4_queue_copy right away so transfers overlap with
+        // put_dev + gather + VRAM expert GEMMs on f.L.
+        int ev_stage_gu = -1, ev_stage_dn = -1;
+        if (!staged.empty()) {
+            if (f.stage_free_ev >= 0) {
+                f.ops->event_wait(Lc, f.stage_free_ev);
+                f.ops->event_free(f.stage_free_ev);
+                f.stage_free_ev = -1;
+            }
+            for (const staged_exp & se : staged) {
+                f.stage_h_gu[(size_t) se.e] = f.stage_buf + se.off_gu;
+                f.stage_h_dn[(size_t) se.e] = f.stage_buf + se.off_dn;
+                f.ops->copy(Lc, f.stage_buf + se.off_gu, se.h_gu, se.gu_raw);
+            }
+            f.ops->copy(Lc, f.stage_d_gu, f.stage_h_gu, (size_t) ne * sizeof(const uint8_t *));
+            ev_stage_gu = f.ops->event_record(Lc);
+            for (const staged_exp & se : staged) {
+                f.ops->copy(Lc, f.stage_buf + se.off_dn, se.h_dn, se.dn_raw);
+            }
+            f.ops->copy(Lc, f.stage_d_dn, f.stage_h_dn, (size_t) ne * sizeof(const uint8_t *));
+            ev_stage_dn = f.ops->event_record(Lc);
+        }
+        const bool use_cpu_accum =
+            !cpu_jobs.empty() && fitq_repacked && lane_fast && f.lane_h_y != nullptr && (T <= f.T_cap);
+        struct lane_async_guard {
+            q4_lane_async * runner = nullptr;
+            void            arm(q4_lane_async * r) { runner = r; }
+            void            disarm() { runner = nullptr; }
+            ~lane_async_guard() {
+                if (runner != nullptr) {
+                    runner->wait_nothrow();
+                }
+            }
+        } lane_guard;
+        const bool run_cpu_async =
+            !cpu_jobs.empty() && f.lane_async != nullptr && ev_cur < 0 &&
+            (use_cpu_accum || f.lane_h_out != nullptr);
+        if (run_cpu_async) {
+            q4_lane_task lt{};
+            lt.m         = f.m;
+            lt.il        = il;
+            lt.L_host    = &f.plan->host.layers[(size_t) il];
+            lt.jobs      = cpu_jobs.data();
+            lt.n_jobs    = cpu_jobs.size();
+            lt.x_cur     = h_cur_ptr;
+            lt.T         = (int32_t) T;
+            lt.k0        = (int32_t) k0;
+            lt.out       = use_cpu_accum ? nullptr : f.lane_h_out;
+            lt.pool      = (T > 8 && f.prefill_pool != nullptr) ? f.prefill_pool : f.lane_pool;
+            lt.fast      = lane_fast;
+            lt.fitq_imma = use_cpu_accum ? true : fitq_repacked;
+            lt.slot_wts  = use_cpu_accum ? wts.data() : nullptr;
+            lt.y_accum   = use_cpu_accum ? f.lane_h_y : nullptr;
+            f.lane_async->start(lt);
+            lane_guard.arm(f.lane_async);
+        }
+        const float * wts_src = wts.data();
+        if (use_cpu_accum) {
+            ms.wts_gpu = wts;
+            for (int32_t s : cpu_idx) {
+                ms.wts_gpu[(size_t) s] = 0.0f;
+            }
+            wts_src = ms.wts_gpu.data();
+        }
+        bool any_dev0 = !staged.empty();
+        if (compact_e) {
+            for (int32_t i = 0; i < n_act && !any_dev0; ++i) {
+                if (!act_ew[i]) {
+                    any_dev0 = true;
+                }
+            }
+        } else {
+            for (int64_t e = 0; e < ne && !any_dev0; ++e) {
+                if (first[(size_t) e + 1] > first[(size_t) e] && !elsewhere[(size_t) e]) {
+                    any_dev0 = true;
+                }
             }
         }
         // FITQ experts at a prompt's size: one grouped launch a projection (tiles of <= 64 columns a expert)
         const bool grouped = any_dev0 && merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
                              L.gate_up_exps.experts != nullptr && L.down_exps.experts != nullptr &&
                              f.dev_grp != nullptr;
+        int32_t * d_cols  = f.dev_i32;
+        float *   d_wts   = f.dev_f32;
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
-        int32_t   n_tiles = 0;
+        int32_t   n_tiles = 0, n_tiles_st = 0;
         int64_t   tw      = 64;
+        const bool pre_xq_ok = pre_xq_ready && grouped && fitq_repacked && lane_fast && T <= 8 &&
+                               L.gate_up_exps.fq->n_signs <= 1 && f.moe_xq_cur != nullptr && n_tiles_st == 0;
+        const bool fuse_swiglu = grouped && fitq_repacked && lane_fast && nff == 512 &&
+                                 L.down_exps.fq->n_slices > 0 && L.down_exps.fq->slices[0].K == 512 &&
+                                 L.down_exps.fq->slices[0].rot_in == 512 && L.down_exps.fq->in_perm == nullptr &&
+                                 f.fb->fitq_rot_a8_supported(f.L.dev);
         if (grouped) {
             tw = step_tw;  // (the step's: every device tiles its experts' columns alike)
             auto & tiles = ms.tiles;
             auto & cexp  = ms.cexp;
             tiles.clear();
-            cexp.resize((size_t) (T * k0));
-            for (int64_t e = 0; e < ne; ++e) {
-                for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += tw) {
-                    tiles.push_back((int32_t) e);
-                    tiles.push_back((int32_t) b);
-                    tiles.push_back((int32_t) std::min<int64_t>(tw, first[(size_t) e + 1] - b));
+            cexp.resize((size_t) n_slots);
+            if (compact_e) {
+                for (int32_t i = 0; i < n_act; ++i) {
+                    const int32_t e = act_e[i], b0 = act_b[i], b1 = b0 + act_n[i];
+                    if (act_ew[i] == 0) {
+                        for (int32_t b = b0; b < b1; b += (int32_t) tw) {
+                            tiles.push_back(e);
+                            tiles.push_back(b);
+                            tiles.push_back(std::min<int32_t>((int32_t) tw, b1 - b));
+                        }
+                    }
+                    for (int32_t s = b0; s < b1; ++s) {
+                        cexp[(size_t) s] = e;
+                    }
                 }
-                for (int64_t s = first[(size_t) e]; s < first[(size_t) e + 1]; ++s) {
-                    cexp[(size_t) s] = (int32_t) e;
+            } else {
+                for (int64_t e = 0; e < ne; ++e) {
+                    for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && elsewhere[(size_t) e] == 0; b += tw) {
+                        tiles.push_back((int32_t) e);
+                        tiles.push_back((int32_t) b);
+                        tiles.push_back((int32_t) std::min<int64_t>(tw, first[(size_t) e + 1] - b));
+                    }
+                    for (int64_t s = first[(size_t) e]; s < first[(size_t) e + 1]; ++s) {
+                        cexp[(size_t) s] = (int32_t) e;
+                    }
                 }
             }
             n_tiles = (int32_t) (tiles.size() / 3);
-            g_tiles = f.dev_grp;
-            g_cexp  = f.dev_grp + 3 * (T * k0 + ne);
-            put_dev(g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
-            put_dev(g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
-            gather();
-            if (n_tiles > 0) {  // (none: every routed expert is on a further device)
-                mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles,
-                           g_cexp, (int32_t) tw);
+            if (!staged.empty()) {
+                for (const staged_exp & se : staged) {
+                    const int64_t e = se.e;
+                    for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1]; b += tw) {
+                        tiles.push_back((int32_t) e);
+                        tiles.push_back((int32_t) b);
+                        tiles.push_back((int32_t) std::min<int64_t>(tw, first[(size_t) e + 1] - b));
+                    }
+                }
+                n_tiles_st = (int32_t) (tiles.size() / 3) - n_tiles;
             }
+            const size_t b_cols  = cols.size() * sizeof(int32_t);
+            const size_t b_wts   = wts.size() * sizeof(float);
+            const size_t b_tiles = tiles.size() * sizeof(int32_t);
+            const size_t b_cexp  = cexp.size() * sizeof(int32_t);
+            auto         al64    = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+            const size_t off_wts   = al64(b_cols);
+            const size_t off_tiles = off_wts + al64(b_wts);
+            const size_t off_cexp  = off_tiles + al64(b_tiles);
+            const size_t tot_pack  = off_cexp + b_cexp;
+            if (can_pack_h2d && tot_pack <= f.moe_pack_bytes) {
+                std::memcpy(f.moe_pack_h, cols.data(), b_cols);
+                std::memcpy(f.moe_pack_h + off_wts, wts_src, b_wts);
+                if (b_tiles > 0) std::memcpy(f.moe_pack_h + off_tiles, tiles.data(), b_tiles);
+                std::memcpy(f.moe_pack_h + off_cexp, cexp.data(), b_cexp);
+                f.ops->copy(f.L, f.moe_pack_d, f.moe_pack_h, tot_pack);
+                d_cols  = reinterpret_cast<int32_t *>(f.moe_pack_d);
+                d_wts   = reinterpret_cast<float *>(f.moe_pack_d + off_wts);
+                g_tiles = reinterpret_cast<int32_t *>(f.moe_pack_d + off_tiles);
+                g_cexp  = reinterpret_cast<int32_t *>(f.moe_pack_d + off_cexp);
+            } else {
+                if (can_pack_h2d) {
+                    put_dev(f.dev_i32, cols.data(), b_cols);
+                }
+                put_dev(f.dev_f32, wts_src, b_wts);
+                g_tiles = f.dev_grp;
+                g_cexp  = f.dev_grp + 3 * (T * k0 + ne);
+                put_dev(g_tiles, tiles.data(), b_tiles);
+                put_dev(g_cexp, cexp.data(), b_cexp);
+            }
+            if (!pre_xq_ok) {
+                gather();
+            }
+            if (n_tiles > 0) {  // VRAM-resident experts run while staged hot RAM experts finish DMA
+                if (pre_xq_ok) {
+                    mm_grouped(L.gate_up_exps, B(B_CUR), d.E, T * k0, B(B_GU), 2 * nff, d_cols, g_tiles, n_tiles,
+                               g_cexp, (int32_t) tw, nullptr, f.moe_xq_cur, (int32_t) T, (int32_t) k0, false);
+                } else {
+                    mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, d_cols, g_tiles, n_tiles,
+                               g_cexp, (int32_t) tw);
+                }
+            }
+            if (n_tiles_st > 0) {
+                f.ops->event_wait(f.L, ev_stage_gu);
+                f.ops->event_free(ev_stage_gu);
+                ev_stage_gu       = -1;
+                q4_wdesc w_st_gu  = L.gate_up_exps;
+                w_st_gu.experts   = f.stage_d_gu;
+                mm_grouped(w_st_gu, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, d_cols, g_tiles + 3 * n_tiles,
+                           n_tiles_st, g_cexp, (int32_t) tw);
+            }
+        } else {
+            if (can_pack_h2d) {
+                put_dev(f.dev_i32, cols.data(), cols.size() * sizeof(int32_t));
+            }
+            put_dev(f.dev_f32, wts_src, wts.size() * sizeof(float));
         }
         if (any_dev0) {
-            gather();
-            for (int64_t e = 0; e < ne && !grouped; ++e) {
-                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-                if (n == 0 || elsewhere[(size_t) e]) {
-                    continue;
-                }
-                const int32_t * c = f.dev_i32 + b;
-                if (merged) {
-                    mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+            if (!pre_xq_ok) {
+                gather();
+            }
+            if (any_dev0 && !grouped) {
+                if (compact_e) {
+                    for (int32_t i = 0; i < n_act; ++i) {
+                        if (act_ew[i]) continue;
+                        const int64_t   e = act_e[i], b = act_b[i], n = act_n[i];
+                        const int32_t * c = d_cols + b;
+                        if (merged) {
+                            mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                        } else {
+                            mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                            mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                        }
+                    }
                 } else {
-                    mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
-                    mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                    for (int64_t e = 0; e < ne; ++e) {
+                        const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                        if (n == 0 || elsewhere[(size_t) e]) {
+                            continue;
+                        }
+                        const int32_t * c = d_cols + b;
+                        if (merged) {
+                            mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                        } else {
+                            mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                            mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                        }
+                    }
                 }
             }
-            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
-            if (grouped && n_tiles > 0) {
-                mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp,
-                           (int32_t) tw);
+            if (!fuse_swiglu) {
+                elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
             }
-            for (int64_t e = 0; e < ne && !grouped; ++e) {
-                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-                if (n > 0 && !elsewhere[(size_t) e]) {
-                    mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
-                       f.dev_i32 + b);
+            const float * dn_in  = fuse_swiglu ? B(B_GU) : B(B_ACT);
+            const int64_t dn_ldx = fuse_swiglu ? (2 * nff) : nff;
+            if (grouped && n_tiles > 0) {
+                mm_grouped(L.down_exps, dn_in, dn_ldx, T * k0, B(B_DOWN), d.E, d_cols, g_tiles, n_tiles, g_cexp,
+                           (int32_t) tw, nullptr, nullptr, 0, 0, fuse_swiglu);
+            }
+            if (grouped && n_tiles_st > 0) {
+                f.ops->event_wait(f.L, ev_stage_dn);
+                f.ops->event_free(ev_stage_dn);
+                ev_stage_dn      = -1;
+                q4_wdesc w_st_dn = L.down_exps;
+                w_st_dn.experts  = f.stage_d_dn;
+                mm_grouped(w_st_dn, dn_in, dn_ldx, T * k0, B(B_DOWN), d.E, d_cols, g_tiles + 3 * n_tiles, n_tiles_st,
+                           g_cexp, (int32_t) tw, nullptr, nullptr, 0, 0, fuse_swiglu);
+                f.stage_free_ev = f.ops->event_record(f.L);
+            }
+            if (!grouped) {
+                if (compact_e) {
+                    for (int32_t i = 0; i < n_act; ++i) {
+                        if (!act_ew[i]) {
+                            mm(expert_view(f, L.down_exps, act_e[i]), B(B_ACT), nff, act_n[i], B(B_DOWN), d.E, 0, 1.0f, 0,
+                               nullptr, 0, d_cols + act_b[i]);
+                        }
+                    }
+                } else {
+                    for (int64_t e = 0; e < ne; ++e) {
+                        const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                        if (n > 0 && !elsewhere[(size_t) e]) {
+                            mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
+                               d_cols + b);
+                        }
+                    }
                 }
             }
         }
-        // Concurrently executed on host while GPU runs its VRAM experts above; scatter outputs into B_DOWN
+        if (ev_stage_gu >= 0) {
+            f.ops->event_free(ev_stage_gu);
+        }
+        if (ev_stage_dn >= 0) {
+            f.ops->event_free(ev_stage_dn);
+        }
+        // Concurrently executed on host while GPU runs its VRAM + staged experts above; scatter or fused-add into B_BLK
+        if (ev_cur >= 0) {
+            if (!cpu_jobs.empty()) {
+                q4_dev_wait(*f.ops, ev_cur);
+            }
+            f.ops->event_free(ev_cur);
+            ev_cur = -1;
+        }
         if (!cpu_jobs.empty()) {
-            std::vector<float> h_out_tmp;
-            float *            h_out_ptr = f.lane_h_out;
-            if (h_out_ptr == nullptr) {
-                h_out_tmp.resize(cpu_idx.size() * (size_t) d.E);
-                h_out_ptr = h_out_tmp.data();
+            if (run_cpu_async) {
+                lane_guard.disarm();
+                f.lane_async->wait();
             }
-            q4_lane_run_jobs(*f.m, il, f.plan->host.layers[(size_t) il], cpu_jobs.data(), cpu_jobs.size(), h_cur_ptr,
-                             (int32_t) T, (int32_t) k0, h_out_ptr, f.lane_pool, lane_fast, fitq_repacked);
-            if (f.cpu_lane_picks != nullptr) {
-                *f.cpu_lane_picks += (uint64_t) cpu_idx.size();
-            }
-            if (f.lane_h_idx != nullptr) {
-                std::memcpy(f.lane_h_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
-                f.ops->copy(f.L, f.lane_d_idx, f.lane_h_idx, cpu_idx.size() * sizeof(int32_t));
+            q4::thread_pool * run_pool = (T > 8 && f.prefill_pool != nullptr) ? f.prefill_pool : f.lane_pool;
+            if (use_cpu_accum) {
+                if (!run_cpu_async) {
+                    q4_lane_run_jobs(*f.m, il, f.plan->host.layers[(size_t) il], cpu_jobs.data(), cpu_jobs.size(),
+                                     h_cur_ptr, (int32_t) T, (int32_t) k0, nullptr, run_pool, lane_fast, true,
+                                     wts.data(), f.lane_h_y);
+                }
+                if (f.cpu_lane_picks != nullptr) {
+                    *f.cpu_lane_picks += (uint64_t) cpu_idx.size();
+                }
+                f.ops->copy(f.L, B(B_XS), f.lane_h_y, (size_t) (T * d.E) * sizeof(float));
             } else {
-                f.ops->copy(f.L, f.lane_d_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
+                std::vector<float> h_out_tmp;
+                float *            h_out_ptr = f.lane_h_out;
+                if (h_out_ptr == nullptr) {
+                    h_out_tmp.resize(cpu_idx.size() * (size_t) d.E);
+                    h_out_ptr = h_out_tmp.data();
+                }
+                if (!run_cpu_async) {
+                    q4_lane_run_jobs(*f.m, il, f.plan->host.layers[(size_t) il], cpu_jobs.data(), cpu_jobs.size(),
+                                     h_cur_ptr, (int32_t) T, (int32_t) k0, h_out_ptr, run_pool, lane_fast,
+                                     fitq_repacked);
+                }
+                if (f.cpu_lane_picks != nullptr) {
+                    *f.cpu_lane_picks += (uint64_t) cpu_idx.size();
+                }
+                if (f.lane_h_idx != nullptr) {
+                    std::memcpy(f.lane_h_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
+                    f.ops->copy(f.L, f.lane_d_idx, f.lane_h_idx, cpu_idx.size() * sizeof(int32_t));
+                } else {
+                    f.ops->copy(f.L, f.lane_d_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
+                }
+                f.ops->copy(f.L, f.lane_d_out, h_out_ptr, cpu_idx.size() * (size_t) d.E * sizeof(float));
+                q4a_fb sc = fb0(q4fb_rows_scatter);
+                sc.T      = (int32_t) cpu_idx.size();
+                sc.n      = (int32_t) d.E;
+                sc.idx    = f.lane_d_idx;
+                sc.a      = f.lane_d_out;
+                sc.y      = B(B_DOWN);
+                f.fb->fb(f.L, sc);
             }
-            f.ops->copy(f.L, f.lane_d_out, h_out_ptr, cpu_idx.size() * (size_t) d.E * sizeof(float));
-            q4a_fb sc = fb0(q4fb_rows_scatter);
-            sc.T      = (int32_t) cpu_idx.size();
-            sc.n      = (int32_t) d.E;
-            sc.idx    = f.lane_d_idx;
-            sc.a      = f.lane_d_out;
-            sc.y      = B(B_DOWN);
-            f.fb->fb(f.L, sc);
         }
         for (size_t k = 0; k < f.ep.size(); ++k) {  // the further devices' results into their slot rows
             if (ep_n[k] == 0) {
@@ -2182,10 +2647,14 @@ struct runner {
         c.k0     = (int32_t) k0;
         c.k_il   = (int32_t) k_il;
         c.a      = B(B_DOWN);
-        c.w      = f.dev_f32;
+        c.w      = d_wts;
         c.b      = sh ? B(B_SH) : nullptr;
         c.c      = sh ? B(B_SG) : nullptr;
-        c.y      = B(B_BLK);
+        if (use_cpu_accum) {
+            c.kern = 1;
+            c.d    = B(B_XS);
+        }
+        c.y = B(B_BLK);
         f.fb->fb(f.L, c);
     }
 
@@ -3028,6 +3497,130 @@ struct runner {
             run_sym_tp2();
             return;
         }
+        // Per-layer static CUDA graphs for hybrid CPU+GPU decode (T <= 8): collapses ~1,000+ eager static launches per
+        // step (embed, PLE, HC, GDN/Attn, router+shared-up, head, lm_head, MTP Layer 40) into 41 graph launches while
+        // keeping dynamic routed MoE and concurrent CPU execution outside capture.
+        if (batch == nullptr && f.layer_graphs != nullptr && f.layer_graphs->pre != nullptr &&
+            f.layer_graphs->tail != nullptr && T <= 8 && f.fast && f.cpu_lane && !f.steer[0].on && !f.steer[1].on &&
+            f.tap_layers.empty()) {
+            q4_layer_graphs & lg       = *f.layer_graphs;
+            auto &            pre_vec  = *lg.pre;
+            const bool        cap_pre  = lg.capture_pre;
+            const bool        cap_tail = lg.capture_tail;
+            if (cap_pre) {
+                pre_vec.assign(hp.n_layer, -1);
+            }
+            const size_t n_rl    = (size_t) (T * d.ne);
+            const bool   use_sig = f.pre_flag_h != nullptr && f.pre_flag_d != nullptr &&
+                                   f.fb->host_signal_supported(f.L.dev) && f.pin != nullptr &&
+                                   n_rl * sizeof(float) <= f.pin_probs;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const q4w_layer & L   = V.layers[il];
+                const bool        sh  = L.down_sh.data != nullptr;
+                const int64_t     nsh = sh ? L.up_sh.n_out : 0;
+                const bool want_pre_xq = f.moe_xq_cur != nullptr && f.fb->fitq_rot_a8_supported(f.L.dev) &&
+                                         L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked &&
+                                         L.gate_up_exps.fq->n_signs <= 1 && L.gate_up_exps.fq->n_slices > 0 &&
+                                         L.gate_up_exps.fq->slices[0].K == d.E;
+                if (cap_pre) {
+                    f.ops->graph_begin(f.L);
+                    if (il == 0) {
+                        q4a_fb e = fb0(q4fb_embed);
+                        e.n      = (int32_t) d.E;
+                        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+                        e.y      = B(B_RES);
+                        f.fb->fb(f.L, e);
+                    } else {
+                        hc_combine();
+                    }
+                    if (L.ple) {
+                        ple(L);
+                    }
+                    hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
+                           L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+                    if (L.recr) {
+                        gdn((int) il, L);
+                    } else {
+                        attn((int) il, L);
+                    }
+                    hc_combine();
+                    hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+                           L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+                    mm_fused(B(B_CUR), d.E, T,
+                             {mm_job{&L.gate_inp, B(B_RL), d.ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
+                              mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
+                              mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+                    f.ops->copy(f.L, f.pin, B(B_RL), n_rl * sizeof(float));
+                    f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                    if (use_sig) {
+                        // Signal host immediately once B_RL and B_CUR have landed in host RAM, so host top-k routing,
+                        // CPU lane start, and moe_pack upload overlap completely with shared-expert + rot_a8 inside g_pre.
+                        f.fb->host_signal(f.L, f.pre_flag_d, 1u);
+                        if (sh) {
+                            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+                            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                        }
+                    }
+                    if (want_pre_xq) {
+                        f.fb->fitq_rot_a8(f.L, L.gate_up_exps, B(B_CUR), (int32_t) d.E, (int32_t) T, f.moe_xq_cur);
+                    }
+                    pre_vec[il] = f.ops->graph_end(f.L);
+                }
+                if (use_sig) {
+                    __atomic_store_n(f.pre_flag_h, 0u, __ATOMIC_RELEASE);
+                    f.ops->graph_launch(f.L, pre_vec[il]);
+                    moe((int) il, L, -2, want_pre_xq);
+                } else {
+                    f.ops->graph_launch(f.L, pre_vec[il]);
+                    const int ev_rl = f.ops->event_record(f.L);
+                    if (sh) {
+                        elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                        mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+                        elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                    }
+                    moe((int) il, L, ev_rl, want_pre_xq);
+                }
+            }
+            if (cap_tail) {
+                f.ops->graph_begin(f.L);
+                hc_combine();
+                uint8_t * last_h = f.sl->last_h != q4_none
+                                       ? f.state + (uint64_t) st.slot * f.sl->slot_bytes + f.sl->last_h
+                                       : nullptr;
+                if (f.mtp) {
+                    if (last_h == nullptr) {
+                        throw error("GPU backend: the MTP block needs the slot's last_h");
+                    }
+                    f.ops->copy(f.L, B(B_HIN), last_h, (size_t) d.D * sizeof(float));
+                    if (T > 1) {
+                        f.ops->copy(f.L, B(B_HIN) + d.D, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+                    }
+                }
+                if (last_h != nullptr) {
+                    if (f.spec_snap_on && f.spec_snap_last_h != nullptr && T > 1 && T <= f.spec_snap_max) {
+                        f.ops->copy(f.L, f.spec_snap_last_h, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+                    }
+                    f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
+                }
+                if (st.n_out > 0) {
+                    const int64_t r0 = T - st.n_out;
+                    hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{},
+                           0, B(B_CUR), nullptr);
+                    mm(V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                        f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
+                                          f.argmax_out[0]);
+                    }
+                }
+                if (f.mtp) {
+                    mtp_block(B(B_HIN), nullptr);
+                }
+                *lg.tail = f.ops->graph_end(f.L);
+            }
+            f.ops->graph_launch(f.L, *lg.tail);
+            return;
+        }
         q4a_fb e = fb0(q4fb_embed);
         e.n      = (int32_t) d.E;
         e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
@@ -3115,7 +3708,7 @@ struct runner {
     // ---- the MTP block (q4_ref.cpp mtp_ubatch): input t's token row (the record's; the block of the model file
     // drafts with the trunk's embedding) with the hc-wide h_in[t]; the attention layer n_layer with its own experts.
     // h_out: the residual of the single input (a draft step) is copied there and the MTP head's logits row written.
-    void mtp_block(const float * h_in, float * h_out, bool top_only = false) {
+    void mtp_block(const float * h_in, float * h_out, bool top_only = false, int32_t draft_vocab = 0) {
         const uint32_t il = hp.n_layer;
         if (f.plan->dev.layers.size() <= il) {
             throw error("GPU backend: the MTP block is not on the device");
@@ -3181,6 +3774,12 @@ struct runner {
                     mm_on(f.L, P0.w, B(B_CUR), d.E, 1, f.logits, P0.rows);
                     f.fb->topk10_row(f.L, f.logits, P0.rows, 0, f.draft_top[0]);
                     f.fb->tp_mb_recv(1, tx1);
+                } else if (draft_vocab > 0 && draft_vocab < (int32_t) hp.n_vocab && (draft_vocab % 128) == 0 &&
+                           W.tp == nullptr && W.fq != nullptr && W.fq->repacked && W.fq->rows_map == nullptr) {
+                    q4_wdesc Wsub = W;
+                    Wsub.n_out    = draft_vocab;
+                    mm(Wsub, B(B_CUR), d.E, 1, f.logits, draft_vocab);
+                    f.fb->topk10_row(f.L, f.logits, draft_vocab, 0, f.draft_top[0]);
                 } else {
                     mm(W, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
                     f.fb->topk10_row(f.L, f.logits, (int32_t) hp.n_vocab, 0, f.draft_top[0]);
@@ -3283,7 +3882,8 @@ float * q4_dev_mtp_h(q4_fwd & f, int which) {
     return f.buf[(size_t) B_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
 }
 
-void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only) {
+void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only,
+                     int32_t draft_vocab) {
     if (f.fb == nullptr || !f.mtp || (int) f.buf.size() != B_N) {
         throw q4::error("GPU backend: the MTP block is not set up");
     }
@@ -3291,7 +3891,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
-    r.mtp_block(h_in, h_out, top_only);
+    r.mtp_block(h_in, h_out, top_only, draft_vocab);
 }
 
 void q4_dev_ops::mm_multi(const q4_launch & l, const q4a_mm * a, int n) {
