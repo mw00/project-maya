@@ -126,6 +126,7 @@ struct q4_fwd {
     std::vector<float>      abl_scale;              // host [n_layer]: a launch argument (0: the layer is not projected)
     bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
                                                // profile, the experts on the drive): such a step is never captured
+    bool                    group_mapped_experts = false;
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
