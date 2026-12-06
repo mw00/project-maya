@@ -1,5 +1,5 @@
 // sycl/native/mmq.cpp - the port's answer to include/maya/prefill/moe_mmq.hpp and moe_mmq_strata.hpp: the batched prompt
-// path's expert products, for the types the packs' experts have (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS).
+// path's expert products, for the types the packs' experts have (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S).
 //
 // A CUDA or HIP build compiles llama.cpp's MMQ kernels (ggml-cuda's mmq.cuh, around the matrix instructions of those
 // GPUs) into maya_mmq. None of that is translated here. This is a kernel of the port's, on the model of Strata's own
@@ -15,6 +15,8 @@
 //   IQ2_XXS  db * grid[j] * sign:  grid 8 bytes (8, 25 or 43), one sign bit a value
 //   IQ2_S    db0 * grid[j] * sign for the first 16 of a 32, db1 * grid[j] * sign for its last 16: grid as IQ2_XXS's
 //   IQ3_XXS  db * grid[j] * sign:  grid 4 bytes (4, 12, ... 62) a code, two codes an 8-vector
+//   IQ3_S    db * grid[j] * sign:  grid as IQ3_XXS's with odd magnitudes (0, 1, 3, ... 15), a sign bit a weight and a
+//            scale a 32 of its own
 // With the activations of a 32 as x ~ dx * q and `sum` the sum of their floats (quantize below), a 32 of IQ1_S gives
 //   sum_i x_i * (g_i + delta)  =  dx * (q . g) + delta * sum      the dot exact, as ggml's MMQ uses its summs
 // one of IQ2_XXS or IQ3_XXS gives dx * (q . w), and one of IQ2_S dx * (db0 * (q0 . w0) + db1 * (q1 . w1)) over its
@@ -66,6 +68,7 @@ struct Q8Block {
 static_assert(sizeof(Q8Block) == 144);
 static_assert(sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66);
 static_assert(sizeof(block_iq3_xxs) == 98 && sizeof(block_iq2_s) == 82);
+static_assert(sizeof(block_iq3_s) == 110);
 
 constexpr int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
@@ -298,6 +301,31 @@ struct IQ2S : Scaled<2> {
         const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(blk);
         words16(three(d * (0.5f + (float)((b->scales[s] >> (4 * (l / 2))) & 0xf)) * 0.25f),
                 iq2s_grid[b->qs[4 * s + l] | ((b->qh[s] << (8 - 2 * l)) & 0x300)], b->qs[QK_K / 8 + 4 * s + l], y);
+    }
+};
+
+struct IQ3S : Scaled<1> {
+    static constexpr int BYTES = sizeof(block_iq3_s);
+    static Sub sub(const uint8_t* blk, float d, int s) {
+        const block_iq3_s* b = reinterpret_cast<const block_iq3_s*>(blk);
+        const int j = s / 2, half = s % 2;  // a scale byte and 8 sign bytes serve two sub-blocks
+        const uint8_t* qs = b->qs + 16 * j + 8 * half;  // the sub-block's 8 codes; a code is 4 values, two of them an 8-vector
+        const uint8_t h = b->qh[2 * j + half];  // the codes' ninth bits, code k's in bit k
+        const uint8_t* signs = b->signs + 8 * j + 4 * half;  // a sign bit a weight of the sub-block
+        const uint32_t sg = (uint32_t)signs[0] | ((uint32_t)signs[1] << 8) | ((uint32_t)signs[2] << 16) |
+                           ((uint32_t)signs[3] << 24);
+        Sub r;
+        r.db[0] = d * (1.0f + 2.0f * (float)((b->scales[j] >> (4 * half)) & 0xf));
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* g0 = reinterpret_cast<const uint8_t*>(
+                iq3s_grid + (qs[2 * l] | (uint32_t)((h >> (2 * l)) & 1) << 8));
+            const uint8_t* g1 = reinterpret_cast<const uint8_t*>(
+                iq3s_grid + (qs[2 * l + 1] | (uint32_t)((h >> (2 * l + 1)) & 1) << 8));
+            r.w[l] = with_signs(I16x8((int16_t)g0[0], (int16_t)g0[1], (int16_t)g0[2], (int16_t)g0[3], (int16_t)g1[0],
+                                      (int16_t)g1[1], (int16_t)g1[2], (int16_t)g1[3]),
+                                (uint8_t)(sg >> (8 * l)));
+        }
+        return r;
     }
 };
 
@@ -664,6 +692,7 @@ void by_type(int t, F&& f) {
         case GGML_TYPE_IQ2_XXS: f(IQ2XXS{}); return;
         case GGML_TYPE_IQ2_S: f(IQ2S{}); return;
         case GGML_TYPE_IQ3_XXS: f(IQ3XXS{}); return;
+        case GGML_TYPE_IQ3_S: f(IQ3S{}); return;
         default: break;
     }
     std::fprintf(stderr, "prefill mmq: type %d is not covered\n", t);
@@ -671,7 +700,8 @@ void by_type(int t, F&& f) {
 }
 
 bool supported(int t) {
-    return t == GGML_TYPE_IQ1_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS;
+    return t == GGML_TYPE_IQ1_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS ||
+           t == GGML_TYPE_IQ3_S;
 }
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {

@@ -47,7 +47,7 @@ using maya::prefill::mmq::supported;
 
 constexpr int kQ8Block = 144;
 constexpr int kQk = 256;
-const ggml_type kTypes[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS};
+const ggml_type kTypes[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
 constexpr int kTypeCount = (int)(sizeof(kTypes) / sizeof(kTypes[0]));
 
 const char* type_name(ggml_type type) {
@@ -56,6 +56,7 @@ const char* type_name(ggml_type type) {
         case GGML_TYPE_IQ2_XXS: return "IQ2_XXS";
         case GGML_TYPE_IQ2_S: return "IQ2_S";
         case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
+        case GGML_TYPE_IQ3_S: return "IQ3_S";
         default: return "?";
     }
 }
@@ -542,6 +543,7 @@ void bench(Context& ctx, sycl::queue& q) {
                             {GGML_TYPE_IQ2_XXS, 5120, 2304, 8, 256, "DeepSeek down 5120x2304"},
                             {GGML_TYPE_IQ2_S, 4096, 4096, 8, 256, "GLM gate/up 4096x4096, IQ2_S"},  // two scales a 32
                             {GGML_TYPE_IQ3_XXS, 4096, 4096, 8, 256, "GLM gate/up 4096x4096, IQ3_XXS"},
+                            {GGML_TYPE_IQ3_S, 4096, 2048, 8, 256, "GLM down 4096x2048, IQ3_S"},
                             {GGML_TYPE_IQ1_S, 4096, 4096, 1, 32, "GLM gate/up 4096x4096, one pass"}};  // the last: 256 sub-groups, nothing behind them
     for (const Shape& s : shapes) {
         const int experts = s.experts, rows_e = s.rows_e, rows = experts * rows_e;

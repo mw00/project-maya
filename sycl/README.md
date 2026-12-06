@@ -92,8 +92,8 @@ the people who run the engine on this port: what runs, how it is built and start
   card-to-card copy.
 - `native/` - what is written for this backend by hand: what a CUDA or HIP build takes from a library this port does
   not have. `mmq.cpp` is the twin of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`, `moe_mmq_strata.hpp`) that
-  a CUDA or HIP build compiles into `maya_mmq` from a patched copy of ggml's sources: for the packs' four weight types
-  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S) the activations quantized to q8_1 as ggml-cuda's MMQ does, the expert products on the
+  a CUDA or HIP build compiles into `maya_mmq` from a patched copy of ggml's sources: for the packs' five weight types
+  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S) the activations quantized to q8_1 as ggml-cuda's MMQ does, the expert products on the
   card's matrix units (a SIMD product beside them gives the same bits), and the helpers the prompt path calls: the gate
   and up products gathered, SwiGLU, the gather of the rows, an index vector. `tests/mmq_parity.dp.cpp` (`mmq_parity`,
   the label `sycl_glm`) holds all of it against the host and the two products against each other; `--bench` times them.
@@ -644,6 +644,23 @@ the tables are plain `const` arrays that device code can index.
   DeepSeek's two, 1,853 for the GLM gate/up product in IQ3_XXS and 1,398 in IQ2_S (two scales a sub-block: two
   products). Half of the product's time is the decode of the weight bytes, five small loads a work-item a step: the
   first item of the tuning to come. `MAYA_SYCL_MMQ_SIMD=1` keeps the SIMD product.
+- IQ3_S (2026-12-06): the down matrices of Maya-M (GLM-5.3-Flash-Maya-M-IQ2_S), whose gate and up
+  matrices are IQ2_S. The fifth type through the same interface: a sub-block of 32 weights as eight codes (four
+  weights each, the ninth bit of a code in the block's `qh`), a sign bit a weight and one four-bit scale. Until
+  then one uncovered type kept Maya-M's whole prompt on the token path ("glm prefill: CUDA0 has no prompt path
+  (not covered: blk.3 experts (types 22/21)) - token by token"), at about sixteen tokens a second in every prompt
+  source. `mmq_parity`: 480 products, both kernels the same bits, IQ3_S's rows 0.53 % from the double product
+  (IQ2_S's figure: the q8 rounding). `mmq_parity --bench`, the same run: 1,762 GMAC/s for the GLM down product
+  of 4096 by 2048 in IQ3_S (the SIMD product 164), beside 1,833 for IQ3_XXS and 1,497 for IQ2_S on the gate/up
+  shape. Measured through the server on Maya-M with an MI50 beside each B60: a 2K prompt in 8 s in `helper`, 24
+  in `p2p`, 42 in `ram` and 74 in `ssd` against 125 to 139 token by token; an 8K prompt in 27, 32, 46 and 75 s
+  against 505 to 522. A short prompt pays for the staging of its experts' weights and not for its tokens: 35
+  tokens took 36 s in `ram`, 28 in `ssd` and 10 in `p2p` against 3 s token by token, and 2.3 s in `helper`, where
+  the helper computes its own experts' rows. On the fifteen known-answer patterns (`sycl/tests/known_patterns.py`,
+  `p2p` on both sides: the engine from before, reading token by token, against this one) the eleven patterns both
+  pass are answered word for word the same; one the other passes is lost, count-primes-10-to-30 ("11" against the
+  six primes - one of the three counting patterns this tree's engines fail in some starts on XS), and the other
+  fails a remainder, a word problem and a fruit count of its own.
 - The prompt's attention (2026-12-03): `native/prompt_attn.cpp`, the twin's plain F32 kernel's sums for glm_batch's
   `mla_attn` on the card's matrix units, behind that kernel's door (`MAYA_SYCL_ATTN_XMX=1`, off by default): a
   work-group is 32 heads of a token (1024 work-items), the cells in steps of 32, the scores made transposed by sixteen
