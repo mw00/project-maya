@@ -39,6 +39,7 @@
 #include "q4k_gemm_tc.h"
 #include "q4k_pf_tc.h"
 #include "q4k_hc.h"
+#include "q4k_head.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
 #include "q4k_moefast.h"
@@ -290,6 +291,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
             q4g_hc_check();
             q4g_hcfast_check();
+            q4g_head_check();
             q4g_ple_check();
             q4g_moe_check();
             q4g_pf_check();
@@ -823,9 +825,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void name(const q4_launch &, const arg &) override { not_built(#name, pkg); }
     Q4G_NOT_BUILT(qsa_topk, q4a_qsa, "G8 (qsa_score runs the top-k)")
     Q4G_NOT_BUILT(attn_merge, q4a_attn, "G8 (attn runs the merge)")
-    Q4G_NOT_BUILT(embed, q4a_head, "G11")
-    Q4G_NOT_BUILT(mtp_in, q4a_head, "G11")
-    Q4G_NOT_BUILT(draft_pick, q4a_head, "G11")
+    void embed(const q4_launch & l, const q4a_head & a) override { q4g_embed(st(l), a); }
+    void mtp_in(const q4_launch & l, const q4a_head & a) override { q4g_mtp_in(st(l), a); }
+    void draft_pick(const q4_launch & l, const q4a_head & a) override { q4g_draft_pick(st(l), a); }
 #undef Q4G_NOT_BUILT
 
   private:

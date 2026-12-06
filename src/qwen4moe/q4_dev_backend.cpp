@@ -20,6 +20,7 @@
 // written there loads here. Every length, the geometry and the MTP flag are checked before anything changes, and a
 // record of another K/V type has another size and is refused.
 
+#include "gpu/q4a_head.h"
 #include "q4_dev_forward.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
@@ -644,7 +645,7 @@ class dev_backend final : public q4::backend {
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                copy_step_rec(st, rec);
+                upload_step_record(st, rec);
                 run_step(st);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -938,27 +939,25 @@ class dev_backend final : public q4::backend {
         }
         upload_pages(false);
         const uint64_t pool_off = sl_.pool.size() > m_.hp().n_layer ? sl_.pool[m_.hp().n_layer] : q4_none;
-        std::vector<uint8_t> pool_save;
-        if (pool_off != q4_none) {
-            pool_save.resize((size_t) ((uint64_t) m_.hp().kpool *
-                                       q4_kv_row_bytes(kv_type_, (int32_t) m_.hp().indexer_head_size)));
-            ops_->copy(L_, pool_save.data(), slot_ptr(seq) + pool_off, pool_save.size());
+        const size_t   pool_bytes =
+            pool_off != q4_none ? (size_t) ((uint64_t) m_.hp().kpool *
+                                            q4_kv_row_bytes(kv_type_, (int32_t) m_.hp().indexer_head_size))
+                                : 0;
+        if (pool_bytes > 0) {
+            ops_->copy(L_, mtp_pool_save_, slot_ptr(seq) + pool_off, pool_bytes);
         }
         const auto put_back = [&]() {
-            if (pool_off != q4_none) {
-                ops_->copy(L_, slot_ptr(seq) + pool_off, pool_save.data(), pool_save.size());
+            if (pool_bytes > 0) {
+                ops_->copy(L_, slot_ptr(seq) + pool_off, mtp_pool_save_, pool_bytes);
             }
             S.cells.truncate(len);
             pages_->truncate(seq, len);
             upload_pages(false);
-            ops_->sync(L_);
         };
         try {
-            float *              h[2] = {q4_dev_mtp_h(f_, 0), q4_dev_mtp_h(f_, 1)};
-            const uint64_t       D    = m_.hp().hc_dim();
-            std::vector<float>   lg((size_t) V);
-            std::vector<int32_t> ord((size_t) V);
-            ops_->copy(L_, h[0], slot_ptr(seq) + sl_.last_h, (size_t) D * sizeof(float));
+            float *        h0 = q4_dev_mtp_h(f_, 0);
+            const uint64_t D  = m_.hp().hc_dim();
+            ops_->copy(L_, h0, slot_ptr(seq) + sl_.last_h, (size_t) D * sizeof(float));
             int32_t tok = last;
             for (int32_t i = 0; i < n_max; ++i) {
                 q4_step_input si;
@@ -969,26 +968,34 @@ class dev_backend final : public q4::backend {
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                copy_step_rec(st, rec);
-                q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]);
-                ops_->copy(L_, lg.data(), f_.logits, (size_t) V * sizeof(float));
-                const int64_t k = std::min<int64_t>(10, V);
-                std::iota(ord.begin(), ord.end(), 0);
-                std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int32_t a, int32_t b) {
-                    return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
-                });
-                const float mx  = lg[(size_t) ord[0]];
-                float       sum = 0.0f;
-                for (int64_t j = 0; j < k; ++j) {
-                    sum += std::exp(lg[(size_t) ord[(size_t) j]] - mx);
-                }
-                const float p_top = 1.0f / sum;
-                if (p_top < p_min) {
+                upload_step_record(st, rec);
+                run_mtp_step(st, i & 1);
+                ops_->fill(L_, draft_buf_, 0, sizeof(int32_t));
+                q4a_head ha{};
+                ha.logits  = f_.logits;
+                ha.n_vocab = (int32_t) V;
+                ha.k       = Q4A_DRAFT_K;
+                ha.p_min   = p_min;
+                ha.i       = 0;
+                ha.n_max   = 1;
+                ha.stop    = reinterpret_cast<int32_t *>(draft_buf_);
+                ha.tokens  = reinterpret_cast<int32_t *>(draft_buf_ + 16);
+                ha.p_top   = reinterpret_cast<float *>(draft_buf_ + 32);
+                ha.scratch = reinterpret_cast<q4a_top *>(draft_buf_ + 128);
+                ops_->draft_pick(L_, ha);
+                uint8_t res_h[48];
+                ops_->copy(L_, res_h, draft_buf_, sizeof(res_h));
+                int32_t stop_v = 0, pick_tok = 0;
+                float   pick_p = 0.0f;
+                std::memcpy(&stop_v, res_h, 4);
+                std::memcpy(&pick_tok, res_h + 16, 4);
+                std::memcpy(&pick_p, res_h + 32, 4);
+                if (stop_v != 0 || pick_p < p_min) {
                     break;
                 }
-                out.push_back(ord[0]);
-                p_out.push_back(p_top);
-                tok = ord[0];
+                out.push_back(pick_tok);
+                p_out.push_back(pick_p);
+                tok = pick_tok;
             }
         } catch (...) {
             try {
@@ -1580,6 +1587,14 @@ class dev_backend final : public q4::backend {
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float), "the step's scratch")));
         }
+        if (mtp_) {
+            draft_buf_ = static_cast<uint8_t *>(
+                take(128 + 64 * (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top), "the MTP draft pick scratch"));
+            if (sl_.pool.size() > hp.n_layer && sl_.pool[hp.n_layer] != q4_none) {
+                const uint64_t pb = (uint64_t) hp.kpool * q4_kv_row_bytes(kv_type_, (int32_t) hp.indexer_head_size);
+                mtp_pool_save_    = static_cast<uint8_t *>(take(pb, "the MTP pool save"));
+            }
+        }
         if (f_.fast != 0) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
             fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
         }
@@ -1614,7 +1629,9 @@ class dev_backend final : public q4::backend {
         }
         plan_ = q4w_plan();
         kraw_off_.clear();
-        kraw_slot_ = 0;
+        kraw_slot_     = 0;
+        draft_buf_     = nullptr;
+        mtp_pool_save_ = nullptr;
     }
 
     void * take(uint64_t bytes, const char * what) {
@@ -1692,6 +1709,31 @@ class dev_backend final : public q4::backend {
         ops_->graph_launch(L_, it->second);
     }
 
+    void run_mtp_step(const q4_step & st, int parity) {
+        float * h[2] = {q4_dev_mtp_h(f_, 0), q4_dev_mtp_h(f_, 1)};
+        if (!graphs_ || f_.host_sel) {
+            q4_dev_mtp_step(f_, st, h[parity], h[parity ^ 1]);
+            return;
+        }
+        const uint64_t key = (uint64_t) (uint32_t) st.slot | ((uint64_t) (uint32_t) parity << 32) |
+                             ((uint64_t) (uint32_t) st.flags << 40);
+        auto it = mtp_graphs_.find(key);
+        if (it == mtp_graphs_.end()) {
+            ops_->graph_begin(L_);
+            try {
+                q4_dev_mtp_step(f_, st, h[parity], h[parity ^ 1]);
+            } catch (...) {
+                try {
+                    ops_->graph_free(ops_->graph_end(L_));
+                } catch (...) {
+                }
+                throw;
+            }
+            it = mtp_graphs_.emplace(key, ops_->graph_end(L_)).first;
+        }
+        ops_->graph_launch(L_, it->second);
+    }
+
     void drop_graphs() noexcept {
         for (const auto & g : graphs_map_) {
             try {
@@ -1700,6 +1742,13 @@ class dev_backend final : public q4::backend {
             }
         }
         graphs_map_.clear();
+        for (const auto & g : mtp_graphs_) {
+            try {
+                ops_->graph_free(g.second);
+            } catch (...) {
+            }
+        }
+        mtp_graphs_.clear();
     }
 
     static uint8_t * align16(uint8_t * p) { return (uint8_t *) (((uintptr_t) p + 15) & ~(uintptr_t) 15); }
@@ -1727,6 +1776,39 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    void upload_step_record(const q4_step & st, const uint8_t * rec) {
+        const q4_step_layout & lay = builder_->layout();
+        if (st.T <= 0 || st.T * 2 >= lay.dims.T_cap) {
+            ops_->copy(L_, f_.rec, rec, lay.bytes);
+            return;
+        }
+        ops_->copy(L_, f_.rec, rec, q4_step_header_bytes);
+        ops_->copy(L_, f_.rec + st.off_tok, rec + st.off_tok, (size_t) st.T * sizeof(int32_t));
+        ops_->copy(L_, f_.rec + st.off_pin, rec + st.off_pin, (size_t) st.T * 4 * sizeof(int32_t));
+        if (lay.dims.n_rot > 0) {
+            ops_->copy(L_, f_.rec + st.off_rope, rec + st.off_rope,
+                       (size_t) st.T * (size_t) lay.dims.n_rot * sizeof(float));
+            if (st.n_pools > st.pool0) {
+                ops_->copy(L_, f_.rec + st.off_rope_pool, rec + st.off_rope_pool,
+                           (size_t) (st.n_pools - st.pool0) * (size_t) lay.dims.n_rot * sizeof(float));
+            }
+        }
+        if (lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
+            ops_->copy(L_, f_.rec + st.off_embd, rec + st.off_embd,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (lay.dims.ple) {
+            ops_->copy(L_, f_.rec + st.off_ple, rec + st.off_ple,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (st.n_out > 0) {
+            ops_->copy(L_, f_.rec + st.off_out, rec + st.off_out, (size_t) st.n_out * sizeof(int32_t));
+        }
+        if (lay.dims.mtp && (st.flags & q4_step_mtp) != 0) {
+            ops_->copy(L_, f_.rec + st.off_mtp_h, rec + st.off_mtp_h, (size_t) lay.dims.hc_dim * sizeof(float));
+        }
+    }
+
     void upload_pages(bool force) {
         if (!force && pages_->version() == pages_ver_) {
             return;
@@ -1748,6 +1830,9 @@ class dev_backend final : public q4::backend {
     bool                             mtp_     = false;
     bool                             graphs_  = false;  // decode steps as captured graphs (run_step)
     std::map<uint64_t, int>          graphs_map_;        // step shape -> graph handle
+    std::map<uint64_t, int>          mtp_graphs_;        // (slot, parity, flags) -> MTP graph handle
+    uint8_t *                        draft_buf_     = nullptr;
+    uint8_t *                        mtp_pool_save_ = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     q4_state_layout                  sl_;
