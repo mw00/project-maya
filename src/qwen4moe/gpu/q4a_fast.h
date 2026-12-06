@@ -44,3 +44,69 @@ struct q4a_fitq_moe_dyn {
     int32_t         max_tiles = 0;        // upper bound on local tiles (gated by d_meta[1])
     int32_t         est_tiles = 0;        // expected local tiles for split-K heuristic
 };
+
+// Zero-copy mapped pinned host 2-GPU mailbox (4-slot ring per direction, per-block ready flags + tail ACK)
+constexpr uint32_t q4_tp_mb_slots       = 4u;
+constexpr uint32_t q4_tp_mb_max_blocks  = 16u;
+constexpr uint32_t q4_tp_mb_flag_stride = 32u;  // 128 B cache line per flag
+
+enum q4_tp_recv_mode : uint32_t {
+    q4_tp_recv_copy    = 0u,  // copy 1..3 packed buffers into dst[0..2]
+    q4_tp_recv_add_f32 = 1u,  // add peer float32 buffer in-place into float * dst[0]
+    q4_tp_recv_rows    = 2u,  // scatter rows of n_runs contiguous run_bytes chunks into dst[0]
+};
+
+inline uint64_t q4_tp_mb_align16(uint64_t n) {
+    return (n + 15u) & ~uint64_t(15u);
+}
+
+inline uint32_t q4_tp_mb_blocks(uint64_t total_bytes) {
+    if (total_bytes <= 32768u) {
+        return 1u;
+    }
+    const uint64_t b = (total_bytes + 32767u) / 32768u;
+    return b > q4_tp_mb_max_blocks ? q4_tp_mb_max_blocks : (uint32_t) b;
+}
+
+struct q4a_tp_send {
+    const uint8_t *  src[3]     = { nullptr, nullptr, nullptr };
+    uint64_t         len[3]     = { 0u, 0u, 0u };
+    uint64_t         off[3]     = { 0u, 0u, 0u };
+    uint8_t *        slots      = nullptr;  // [4 * slot_bytes] mapped pinned host (sender device ptr)
+    uint32_t *       data_flags = nullptr;  // [4 * 16 * 32] mapped pinned host
+    const uint32_t * ack_flag   = nullptr;  // [1] mapped pinned host (receiver consumed seq)
+    uint32_t *       state      = nullptr;  // [4] device-local: {seq, tail_cnt, poison, pad}
+    const uint32_t * ctrl       = nullptr;  // [64] mapped pinned host: ctrl[0] = abort
+    uint64_t         slot_bytes = 0u;
+    uint64_t         timeout_ns = 15000000000ull;
+};
+
+struct q4a_tp_recv {
+    uint8_t *        dst[3]     = { nullptr, nullptr, nullptr };
+    uint64_t         len[3]     = { 0u, 0u, 0u };
+    uint64_t         off[3]     = { 0u, 0u, 0u };
+    const uint8_t *  slots      = nullptr;  // [4 * slot_bytes] mapped pinned host (receiver device ptr)
+    const uint32_t * data_flags = nullptr;  // [4 * 16 * 32] mapped pinned host
+    uint32_t *       ack_flag   = nullptr;  // [1] mapped pinned host (written by last block)
+    uint32_t *       state      = nullptr;  // [4] device-local: {seq, tail_cnt, poison, pad}
+    const uint32_t * ctrl       = nullptr;  // [64] mapped pinned host
+    uint64_t         slot_bytes = 0u;
+    uint64_t         timeout_ns = 15000000000ull;
+    uint32_t         mode       = q4_tp_recv_copy;
+    uint32_t         n_runs     = 1u;   // q4_tp_recv_rows: runs per token row (1 for attn/lm_head, 2 for GDN)
+    uint64_t         run_bytes  = 0u;   // bytes per run
+    uint64_t         run_stride = 0u;   // byte offset between consecutive runs within an output row
+    uint64_t         out_pitch  = 0u;   // byte stride between output token rows
+};
+
+// High-level descriptors passed from q4_dev_forward.cpp to q4_dev_fb (channel = 0 for 0->1, 1 for 1->0)
+struct q4a_tp_xfer {
+    const void * src[3]     = { nullptr, nullptr, nullptr };
+    void *       dst[3]     = { nullptr, nullptr, nullptr };
+    uint64_t     len[3]     = { 0u, 0u, 0u };
+    uint32_t     mode       = q4_tp_recv_copy;
+    uint32_t     n_runs     = 1u;
+    uint64_t     run_bytes  = 0u;
+    uint64_t     run_stride = 0u;
+    uint64_t     out_pitch  = 0u;
+};

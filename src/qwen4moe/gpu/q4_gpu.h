@@ -978,6 +978,47 @@ Q4_DEV uint32_t q4_ld_relaxed_gpu_u32(const uint32_t * p) {
 Q4_DEV void q4_st_release_gpu_u32(uint32_t * p, uint32_t v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
+
+Q4_DEV q4_u4 q4_ld_relaxed_sys_u4(const void * p) {
+    q4_u4 v;
+    asm volatile("ld.relaxed.sys.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_sys_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_sys_u8(const uint8_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV void q4_st_relaxed_sys_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV void q4_fence_acq_rel_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+Q4_DEV uint32_t q4_atom_cas_gpu_u32(uint32_t * p, uint32_t cmp, uint32_t v) {
+    uint32_t old;
+    asm volatile("atom.relaxed.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(cmp), "r"(v) : "memory");
+    return old;
+}
+
+Q4_DEV uint64_t q4_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
 #endif
 
 // whole-warp (32-lane on NVIDIA/RDNA, 64 on gfx9, 16/32 on SYCL) float sum for fast paths
@@ -1092,13 +1133,13 @@ inline q4g_error_t q4g_free_host(void * p) {
 // hipHostMalloc with hipHostMallocMapped)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif

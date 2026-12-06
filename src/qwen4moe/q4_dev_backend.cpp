@@ -554,6 +554,16 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
+        // 2-GPU zero-copy mapped pinned host TP mailbox (eliminates copy_peer host bounce & enables concurrent graphs)
+        if (fast_mode && ops_->n_devices() == 2) {
+            const uint64_t need_slot =
+                std::max<uint64_t>(5u << 20, (uint64_t) Tc_ * (uint64_t) hp.n_embd * 4u +
+                                                 (uint64_t) Tc_ * (uint64_t) k0 * 8u + 65536u);
+            if (fb_->tp_mb_init(need_slot)) {
+                f_.tp_mb      = true;
+                f_.tp_mb_slot = (need_slot + 63u) & ~uint64_t(63u);
+            }
+        }
         // tensor parallel by heads: each device's local state, pages, page table, record and step buffers
         if (htp_n_ > 1 && plan_.head_tp == htp_n_) {
             const uint64_t np = hp.kpool > 0 ? (uint64_t) (opt.n_ctx / hp.kpool + 1) : 1;

@@ -22,10 +22,12 @@
 #include "q4k_elem.h"
 #include "q4k_gdn.h"
 #include "q4k_moe_fast.h"
+#include "q4k_tp_mailbox.h"
 #include "q4k_gemv.h"
 #include "q4k_norm.h"
 #include "q4k_selftest.h"
 
+#include <cstring>
 #include <string>
 
 // G9's launchers (gpu/q4g_gdn.cu; no header declares them)
@@ -652,6 +654,16 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_vec_add_entry(float * dst, const floa
     q4k_vec_add_f4<256>(q4_item(), dst, src, n);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_tp_send_entry(const q4a_tp_send a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tp_send<256>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_tp_recv_entry(const q4a_tp_recv a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tp_recv<256>(q4_item(), lds, a);
+}
+
 void q4fb_check() {
 #define Q4FB_CK(OP) q4g_check_kernel(&q4fb_elem_entry<OP>, q4fb_nt, "q4fb_elem<" #OP ">");
     Q4FB_CK(q4fb_embed)
@@ -698,6 +710,8 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_swiglu_dyn_entry, 256, "q4fb_swiglu_dyn");
     q4g_check_kernel(&q4fb_moe_accum_entry, 256, "q4fb_moe_accum");
     q4g_check_kernel(&q4fb_vec_add_entry, 256, "q4fb_vec_add");
+    q4g_check_kernel(&q4fb_tp_send_entry, 256, "q4fb_tp_send");
+    q4g_check_kernel(&q4fb_tp_recv_entry, 256, "q4fb_tp_recv");
 }
 
 // ================================================================================================================
@@ -719,6 +733,29 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
     }
     ~q4g_ops() override {
+        if (mb_host_ != nullptr) {
+            auto * ctrl = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(mb_host_) + mb_off_ctrl_);
+            ctrl[0]     = 1u;
+            for (int d = 0; d < 2; ++d) {
+                try {
+                    sync(q4_launch{ d, q4_queue_compute });
+                } catch (...) {
+                }
+            }
+            for (int d = 0; d < 2; ++d) {
+                try {
+                    release(d, mb_st_s_[d], q4_mem::device);
+                    release(d, mb_st_r_[d], q4_mem::device);
+                } catch (...) {
+                }
+            }
+            try {
+                release(0, mb_host_, q4_mem::host_mapped);
+            } catch (...) {
+            }
+            mb_host_ = nullptr;
+            mb_on_   = false;
+        }
         for (size_t d = 0; d < q8_.size(); ++d) {
             try {
                 release((int) d, q8_[d], q4_mem::device);
@@ -798,6 +835,113 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         auto * k = &q4fb_vec_add_entry;
         Q4_LAUNCH(k, dim3(grid), dim3(256u), 0, st(l), dst, src, n);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    bool tp_mb_init(uint64_t slot_bytes) override {
+        if (!fast_ || n_devices() != 2 || !is_sm80(0) || !is_sm80(1)) {
+            return false;
+        }
+        const uint64_t sb = (slot_bytes + 63u) & ~uint64_t(63u);
+        if (mb_on_) {
+            return sb <= mb_slot_;
+        }
+        const uint64_t fbytes = (uint64_t) q4_tp_mb_slots * (uint64_t) q4_tp_mb_max_blocks *
+                                (uint64_t) q4_tp_mb_flag_stride * 4u;
+        mb_off_slots_[0] = 0u;
+        mb_off_slots_[1] = (uint64_t) q4_tp_mb_slots * sb;
+        mb_off_flags_[0] = 2u * (uint64_t) q4_tp_mb_slots * sb;
+        mb_off_flags_[1] = mb_off_flags_[0] + fbytes;
+        mb_off_ack_[0]   = mb_off_flags_[1] + fbytes;
+        mb_off_ack_[1]   = mb_off_ack_[0] + 128u;
+        mb_off_ctrl_     = mb_off_ack_[1] + 128u;
+        const uint64_t total = mb_off_ctrl_ + 256u;
+        try {
+            mb_host_ = alloc(0, (size_t) total, q4_mem::host_mapped);
+            std::memset(mb_host_, 0, (size_t) total);
+            for (int d = 0; d < 2; ++d) {
+                const q4_launch ld{ d, q4_queue_compute };
+                (void) stream(ld);
+                mb_dev_[d]  = static_cast<uint8_t *>(device_ptr(mb_host_));
+                mb_st_s_[d] = static_cast<uint32_t *>(alloc(d, 16u, q4_mem::device));
+                mb_st_r_[d] = static_cast<uint32_t *>(alloc(d, 16u, q4_mem::device));
+                fill(ld, mb_st_s_[d], 0, 16u);
+                fill(ld, mb_st_r_[d], 0, 16u);
+                sync(ld);
+            }
+            mb_slot_ = sb;
+            mb_on_   = true;
+            return true;
+        } catch (const std::exception &) {
+            for (int d = 0; d < 2; ++d) {
+                if (mb_st_s_[d] != nullptr) {
+                    try { release(d, mb_st_s_[d], q4_mem::device); } catch (...) {}
+                    mb_st_s_[d] = nullptr;
+                }
+                if (mb_st_r_[d] != nullptr) {
+                    try { release(d, mb_st_r_[d], q4_mem::device); } catch (...) {}
+                    mb_st_r_[d] = nullptr;
+                }
+            }
+            if (mb_host_ != nullptr) {
+                try { release(0, mb_host_, q4_mem::host_mapped); } catch (...) {}
+                mb_host_ = nullptr;
+            }
+            mb_on_ = false;
+            return false;
+        }
+    }
+
+    void tp_mb_send(int ch, const q4a_tp_xfer & x) override {
+        const int      sdev = ch == 0 ? 0 : 1;
+        q4a_tp_send    a{};
+        for (int i = 0; i < 3; ++i) {
+            a.src[i] = static_cast<const uint8_t *>(x.src[i]);
+            a.len[i] = x.len[i];
+        }
+        a.off[0]          = 0u;
+        a.off[1]          = q4_tp_mb_align16(a.len[0]);
+        a.off[2]          = a.off[1] + q4_tp_mb_align16(a.len[1]);
+        const uint64_t tot = a.off[2] + a.len[2];
+        uint8_t *      b   = mb_dev_[sdev];
+        a.slots            = b + mb_off_slots_[ch];
+        a.data_flags       = reinterpret_cast<uint32_t *>(b + mb_off_flags_[ch]);
+        a.ack_flag         = reinterpret_cast<const uint32_t *>(b + mb_off_ack_[ch]);
+        a.state            = mb_st_s_[sdev];
+        a.ctrl             = reinterpret_cast<const uint32_t *>(b + mb_off_ctrl_);
+        a.slot_bytes       = mb_slot_;
+        auto * k           = &q4fb_tp_send_entry;
+        Q4_LAUNCH(k, dim3(q4_tp_mb_blocks(tot)), dim3(256u), q4kf_tp_mb_lds,
+                  st(q4_launch{ sdev, q4_queue_compute }), a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void tp_mb_recv(int ch, const q4a_tp_xfer & x) override {
+        const int      rdev = ch == 0 ? 1 : 0;
+        q4a_tp_recv    a{};
+        for (int i = 0; i < 3; ++i) {
+            a.dst[i] = static_cast<uint8_t *>(x.dst[i]);
+            a.len[i] = x.len[i];
+        }
+        a.off[0]          = 0u;
+        a.off[1]          = q4_tp_mb_align16(a.len[0]);
+        a.off[2]          = a.off[1] + q4_tp_mb_align16(a.len[1]);
+        const uint64_t tot = a.off[2] + a.len[2];
+        uint8_t *      b   = mb_dev_[rdev];
+        a.slots            = b + mb_off_slots_[ch];
+        a.data_flags       = reinterpret_cast<const uint32_t *>(b + mb_off_flags_[ch]);
+        a.ack_flag         = reinterpret_cast<uint32_t *>(b + mb_off_ack_[ch]);
+        a.state            = mb_st_r_[rdev];
+        a.ctrl             = reinterpret_cast<const uint32_t *>(b + mb_off_ctrl_);
+        a.slot_bytes       = mb_slot_;
+        a.mode             = x.mode;
+        a.n_runs           = x.n_runs;
+        a.run_bytes        = x.run_bytes;
+        a.run_stride       = x.run_stride;
+        a.out_pitch        = x.out_pitch;
+        auto * k           = &q4fb_tp_recv_entry;
+        Q4_LAUNCH(k, dim3(q4_tp_mb_blocks(tot)), dim3(256u), q4kf_tp_mb_lds,
+                  st(q4_launch{ rdev, q4_queue_compute }), a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
 
@@ -1191,6 +1335,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     std::vector<int>           cu_;
     mutable std::vector<int>   sm80_;
     bool                  fast_ = false;
+    bool                  mb_on_ = false;
+    uint64_t              mb_slot_ = 0u;
+    void *                mb_host_ = nullptr;
+    uint8_t *             mb_dev_[2]   = { nullptr, nullptr };
+    uint32_t *            mb_st_s_[2]  = { nullptr, nullptr };
+    uint32_t *            mb_st_r_[2]  = { nullptr, nullptr };
+    uint64_t              mb_off_slots_[2] = { 0u, 0u };
+    uint64_t              mb_off_flags_[2] = { 0u, 0u };
+    uint64_t              mb_off_ack_[2]   = { 0u, 0u };
+    uint64_t              mb_off_ctrl_     = 0u;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
 };

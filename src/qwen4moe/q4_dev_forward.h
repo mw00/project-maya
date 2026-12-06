@@ -175,6 +175,18 @@ class q4_dev_fb {
         (void) src;
         (void) n;
     }
+    virtual bool tp_mb_init(uint64_t slot_bytes) {
+        (void) slot_bytes;
+        return false;
+    }
+    virtual void tp_mb_send(int ch, const q4a_tp_xfer & x) {
+        (void) ch;
+        (void) x;
+    }
+    virtual void tp_mb_recv(int ch, const q4a_tp_xfer & x) {
+        (void) ch;
+        (void) x;
+    }
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
@@ -191,6 +203,8 @@ struct q4_fwd {
     bool                    mtp = false;
     bool                    fast = false;  // non-repeatable fast GPU paths (default on unless --repeatable)
     bool                    moe_gpu = false;  // on-device MoE routing + tile planner (all experts in VRAM)
+    bool                    tp_mb = false;    // 2-GPU zero-copy mapped pinned host TP mailbox
+    uint64_t                tp_mb_slot = 0;   // bytes per mailbox slot
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // GPU-planned MoE scratch on device 0 (allocated when moe_gpu is true)
     std::vector<const uint8_t *> moe_mask;  // [n_planned] per-layer device-0 expert residency mask ([ne] bytes)

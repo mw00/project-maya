@@ -192,6 +192,32 @@ struct runner {
         }
         const q4_tp_split & S  = *w.tp;
         const size_t        nx = (size_t) ((Tn - 1) * ldx + w.n_in) * sizeof(float);
+        if (f.tp_mb && S.n_parts == 2 && S.parts[0].dev == 0 && S.parts[1].dev == 1 &&
+            (uint64_t) nx <= f.tp_mb_slot &&
+            (uint64_t) Tn * (uint64_t) S.parts[1].rows * sizeof(float) <= f.tp_mb_slot) {
+            const q4_tp_part & P = S.parts[1];
+            const q4_fwd_tp &  X = f.tp.at((size_t) P.dev);
+            q4a_tp_xfer tx0{};
+            tx0.src[0] = x;
+            tx0.dst[0] = X.x;
+            tx0.len[0] = (uint64_t) nx;
+            f.fb->tp_mb_send(0, tx0);
+            f.fb->tp_mb_recv(0, tx0);
+            mm_on(q4_launch{P.dev, q4_queue_compute}, P.w, X.x, ldx, Tn, X.y, P.rows, epi, alpha);
+            q4a_tp_xfer tx1{};
+            tx1.src[0]     = X.y;
+            tx1.dst[0]     = y + P.row0;
+            tx1.len[0]     = (uint64_t) Tn * (uint64_t) P.rows * sizeof(float);
+            tx1.mode       = q4_tp_recv_rows;
+            tx1.n_runs     = 1u;
+            tx1.run_bytes  = (uint64_t) P.rows * sizeof(float);
+            tx1.run_stride = 0u;
+            tx1.out_pitch  = (uint64_t) ldy * sizeof(float);
+            f.fb->tp_mb_send(1, tx1);
+            mm_on(f.L, S.parts[0].w, x, ldx, Tn, y, ldy, epi, alpha);
+            f.fb->tp_mb_recv(1, tx1);
+            return;
+        }
         for (int32_t q = 1; q < S.n_parts; ++q) {
             const q4_tp_part & P = S.parts[q];
             const q4_fwd_tp &  X = f.tp.at((size_t) P.dev);
@@ -521,10 +547,25 @@ struct runner {
         const int     n   = (int) f.htp.size();
         const int64_t S   = hp.ssm_d_state, Hk = hp.ssm_n_group, Hv = hp.ssm_dt_rank, Hkl = Hk / n, Hvl = Hv / n;
         const int64_t cdl = (2 * Hkl + Hvl) * S, vdl = Hvl * S, ldq = cdl + vdl, ldb = 2 * Hvl;
+        const bool    use_mb = f.tp_mb && n == 2 && f.htp[0].dev == 0 && f.htp[1].dev == 1 &&
+                            (uint64_t) (T * d.E) * sizeof(float) <= f.tp_mb_slot &&
+                            (uint64_t) (T * vdl) * sizeof(float) <= f.tp_mb_slot;
+        q4a_tp_xfer mb_back{};
         for (int k = n - 1; k >= 0; --k) {  // the further devices first: they work while the first does its heads
             q4_fwd_htp &      X  = f.htp[(size_t) k];
             const q4w_layer & V  = (*X.views)[(size_t) il];
-            const float *     in = heads_input(X, k);
+            const float *     in = nullptr;
+            if (use_mb && k == 1) {
+                q4a_tp_xfer tx0{};
+                tx0.src[0] = B(B_CUR);
+                tx0.dst[0] = X.in;
+                tx0.len[0] = (uint64_t) (T * d.E) * sizeof(float);
+                f.fb->tp_mb_send(0, tx0);
+                f.fb->tp_mb_recv(0, tx0);
+                in = X.in;
+            } else {
+                in = heads_input(X, k);
+            }
             {
                 on_device od(*this, X.dev);
                 if (V.qkvz.data != nullptr) {
@@ -584,8 +625,23 @@ struct runner {
                 }
                 f.ops->gdn_out(f.L, ga);
             }
+            if (use_mb && k == 1) {
+                mb_back.src[0]     = X.y;
+                mb_back.dst[0]     = B(B_Y) + Hkl * S;
+                mb_back.len[0]     = (uint64_t) (T * vdl) * sizeof(float);
+                mb_back.mode       = q4_tp_recv_rows;
+                mb_back.n_runs     = (uint32_t) (Hv / Hk);
+                mb_back.run_bytes  = (uint64_t) (Hkl * S) * sizeof(float);
+                mb_back.run_stride = (uint64_t) (Hk * S) * sizeof(float);
+                mb_back.out_pitch  = (uint64_t) d.vd * sizeof(float);
+                f.fb->tp_mb_send(1, mb_back);
+            }
         }
         for (int k = 0; k < n; ++k) {  // (after every device's work is queued: the first device's own runs meanwhile)
+            if (use_mb && k == 1) {
+                f.fb->tp_mb_recv(1, mb_back);
+                continue;
+            }
             std::vector<int64_t> y0;   // value heads [m Hk + k Hkl, ..) for each m < Hv / Hk
             for (int64_t m = 0; m < Hv / Hk; ++m) {
                 y0.push_back((m * Hk + k * Hkl) * S);
@@ -601,14 +657,37 @@ struct runner {
         const int64_t hd   = d.hd, nh = hp.n_head[(size_t) il] / n, nkvh = hp.n_head_kv[(size_t) il] / n;
         const int64_t nq   = nh * hd, nkv = nkvh * hd, nq_all = nq * n;
         const q4_kv_layout & kl = *f.htp_kl;
+        const uint64_t b_in = (uint64_t) (T * d.E) * sizeof(float);
+        const uint64_t b_pk = picked != nullptr ? (uint64_t) (T * n_top) * sizeof(int32_t) : 0u;
+        const bool     use_mb = f.tp_mb && n == 2 && f.htp[0].dev == 0 && f.htp[1].dev == 1 &&
+                            q4_tp_mb_align16(b_in) + b_pk <= f.tp_mb_slot &&
+                            (uint64_t) (T * nq) * sizeof(float) <= f.tp_mb_slot;
+        q4a_tp_xfer mb_back{};
         for (int k = n - 1; k >= 0; --k) {
             q4_fwd_htp &      X  = f.htp[(size_t) k];
             const q4w_layer & V  = (*X.views)[(size_t) il];
-            const float *     in = heads_input(X, k);
+            const float *     in = nullptr;
             const int32_t *   pk = picked;
-            if (k > 0 && picked != nullptr) {
-                f.ops->copy_peer(X.dev, X.picked, f.L.dev, picked, (size_t) (T * n_top) * sizeof(int32_t));
-                pk = X.picked;
+            if (use_mb && k == 1) {
+                q4a_tp_xfer tx0{};
+                tx0.src[0] = B(B_CUR);
+                tx0.dst[0] = X.in;
+                tx0.len[0] = b_in;
+                if (picked != nullptr) {
+                    tx0.src[1] = picked;
+                    tx0.dst[1] = X.picked;
+                    tx0.len[1] = b_pk;
+                    pk         = X.picked;
+                }
+                f.fb->tp_mb_send(0, tx0);
+                f.fb->tp_mb_recv(0, tx0);
+                in = X.in;
+            } else {
+                in = heads_input(X, k);
+                if (k > 0 && picked != nullptr) {
+                    f.ops->copy_peer(X.dev, X.picked, f.L.dev, picked, (size_t) (T * n_top) * sizeof(int32_t));
+                    pk = X.picked;
+                }
             }
             const float * rope = reinterpret_cast<const float *>(X.rec + st.off_rope);
             q4a_kv        kv{};
@@ -663,8 +742,23 @@ struct runner {
                 a.kv      = kvs;
                 f.fb->fb(f.L, a);
             }
+            if (use_mb && k == 1) {
+                mb_back.src[0]     = X.att;
+                mb_back.dst[0]     = B(B_ATT) + nq;
+                mb_back.len[0]     = (uint64_t) (T * nq) * sizeof(float);
+                mb_back.mode       = q4_tp_recv_rows;
+                mb_back.n_runs     = 1u;
+                mb_back.run_bytes  = (uint64_t) nq * sizeof(float);
+                mb_back.run_stride = 0u;
+                mb_back.out_pitch  = (uint64_t) nq_all * sizeof(float);
+                f.fb->tp_mb_send(1, mb_back);
+            }
         }
         for (int k = 0; k < n; ++k) {
+            if (use_mb && k == 1) {
+                f.fb->tp_mb_recv(1, mb_back);
+                continue;
+            }
             heads_gather(f.htp[(size_t) k], k, f.htp[(size_t) k].att, nq, B(B_ATT), nq_all, {k * nq}, nq);
         }
     }
@@ -1018,12 +1112,32 @@ struct runner {
         const int64_t cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
 
         // 3. Launch remote EP devices FIRST so they execute in full overlap with device 0
+        const uint64_t b_cur   = (uint64_t) T * (uint64_t) d.E * sizeof(float);
+        const uint64_t b_slots = (uint64_t) n_slots * sizeof(int32_t);
+        const bool     use_mb  = f.tp_mb && f.ep.size() == 1 && f.ep[0].dev == 1 && f.L.dev == 0 &&
+                            q4_tp_mb_align16(b_cur) + q4_tp_mb_align16(b_slots) + b_slots <= f.tp_mb_slot;
+        q4a_tp_xfer mb_back{};
         for (q4_fwd_ep & X : f.ep) {
             const q4w_layer & EL = X.views->layers[(size_t) il];
             const q4_launch   LX{X.dev, q4_queue_compute};
-            f.ops->copy_peer(X.dev, X.x, f.L.dev, B(B_CUR), (size_t) T * (size_t) d.E * sizeof(float));
-            f.ops->copy_peer(X.dev, X.sel, f.L.dev, f.dev_i32, (size_t) n_slots * sizeof(int32_t));
-            f.ops->copy_peer(X.dev, X.wts, f.L.dev, f.dev_f32, (size_t) n_slots * sizeof(float));
+            if (use_mb) {
+                q4a_tp_xfer tx0{};
+                tx0.src[0] = B(B_CUR);
+                tx0.dst[0] = X.x;
+                tx0.len[0] = b_cur;
+                tx0.src[1] = f.dev_i32;
+                tx0.dst[1] = X.sel;
+                tx0.len[1] = b_slots;
+                tx0.src[2] = f.dev_f32;
+                tx0.dst[2] = X.wts;
+                tx0.len[2] = b_slots;
+                f.fb->tp_mb_send(0, tx0);
+                f.fb->tp_mb_recv(0, tx0);
+            } else {
+                f.ops->copy_peer(X.dev, X.x, f.L.dev, B(B_CUR), (size_t) b_cur);
+                f.ops->copy_peer(X.dev, X.sel, f.L.dev, f.dev_i32, (size_t) b_slots);
+                f.ops->copy_peer(X.dev, X.wts, f.L.dev, f.dev_f32, (size_t) b_slots);
+            }
 
             int32_t * g_tiles = X.grp;
             int32_t * g_cexp  = X.grp + cexp_off;
@@ -1092,6 +1206,14 @@ struct runner {
             ac.k0       = (int32_t) k0;
             ac.k_il     = (int32_t) k_il;
             f.fb->moe_accum_local(LX, ac);
+
+            if (use_mb) {
+                mb_back.src[0] = X.y_loc;
+                mb_back.dst[0] = B(B_BLK);
+                mb_back.len[0] = b_cur;
+                mb_back.mode   = q4_tp_recv_add_f32;
+                f.fb->tp_mb_send(1, mb_back);
+            }
         }
 
         // 4. Device 0: shared expert + local routed experts in parallel with remote GPUs
@@ -1171,9 +1293,13 @@ struct runner {
         f.fb->moe_accum_local(f.L, ac0);
 
         // 5. Gather remote [T][E] partial sums and accumulate into B(B_BLK)
-        for (q4_fwd_ep & X : f.ep) {
-            f.ops->copy_peer(f.L.dev, X.y0, X.dev, X.y_loc, (size_t) T * (size_t) d.E * sizeof(float));
-            f.fb->vec_add(f.L, B(B_BLK), X.y0, (uint64_t) T * (uint64_t) d.E);
+        if (use_mb) {
+            f.fb->tp_mb_recv(1, mb_back);
+        } else {
+            for (q4_fwd_ep & X : f.ep) {
+                f.ops->copy_peer(f.L.dev, X.y0, X.dev, X.y_loc, (size_t) T * (size_t) d.E * sizeof(float));
+                f.fb->vec_add(f.L, B(B_BLK), X.y0, (uint64_t) T * (uint64_t) d.E);
+            }
         }
     }
 
