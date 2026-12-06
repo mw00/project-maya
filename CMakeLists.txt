@@ -743,6 +743,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_cpu_prepare_rows_test.cpp")
   target_link_libraries(ds4_cpu_prepare_stub_test PRIVATE maya_warnings)
   add_test(NAME ds4_cpu_prepare_stub_test COMMAND ds4_cpu_prepare_stub_test)
 endif()
+# DeepSeek down_kernel PAIR (MAYA_IQ_DN_PAIR) dispatch policy and bit-exact reduction tree check (CPU only).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_iq_dn_pair_test.cpp")
+  add_executable(ds4_iq_dn_pair_test EXCLUDE_FROM_ALL tests/ds4_iq_dn_pair_test.cpp)
+  target_include_directories(ds4_iq_dn_pair_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ds4")
+  target_link_libraries(ds4_iq_dn_pair_test PRIVATE maya_warnings)
+  add_test(NAME ds4_iq_dn_pair_test COMMAND ds4_iq_dn_pair_test)
+endif()
 # MAYA_HIPBLASLT_TUNING's table list: ':' on Linux, ';' on Windows with drive letters kept (host code only, so a
 # build without HIP builds it by name)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hipblaslt_table_list_test.cpp")
