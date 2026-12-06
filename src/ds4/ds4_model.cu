@@ -698,6 +698,7 @@ struct Dev {
     float* d_proj_norm = nullptr;
     cudaEvent_t ev_seed = nullptr;
     float* abl_r = nullptr;   // abliteration: the direction (unit, [dim]) every write of this device loses (or null)
+    float* abl_q = nullptr;   // rank-2 abliteration subspace: [2][dim] orthonormal rows q0, q1 (or null)
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
     // MoE's grouping scratch
@@ -1148,6 +1149,8 @@ struct Model::Impl {
     // abliteration (ds4_ablate.hpp): the direction on the host, its scale, the start-up line describing it
     std::vector<float> abl_dir;
     float abl_scale = 0.0f;
+    bool abl_r2 = false;
+    std::vector<float> abl_r2_scales;   // [g.nl * 2]: [il*2+0]=attn wo_b, [il*2+1]=shared ffn w2
     std::string abl_what;
     // ... per conversation whether its passes project it out (set_ablate; [0] alone without --parallel), and the
     // conversation seq_point pointed the layers at last (a pass of one conversation goes by its setting)
@@ -2666,7 +2669,7 @@ struct Model::Impl {
     // their own - a run of rows of one setting at a time; the kernel is a block a row, so a row comes out the same
     // whatever else the launch holds, and a row left out is not touched
     void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s) const {
-        if (d.abl_r == nullptr || abl_on.empty()) return;
+        if (abl_r2 || d.abl_r == nullptr || abl_on.empty()) return;
         if (wp.nrow <= 0 || wp.nrow != T) {
             if (!abl_on[(size_t) abl_seq()]) return;
             if (maya::ablcap::on()) return maya::ablcap::put(y, T, g.dim, s);   // (a fitting run: read out)
@@ -2678,6 +2681,27 @@ struct Model::Impl {
             int u = t + 1;
             while (u < T && abl_row(wp.rseq[u]) == on) ++u;
             if (on) project_out(y + (size_t) t * g.dim, d.abl_r, abl_scale, g.dim, u - t, s);
+            t = u;
+        }
+    }
+    // rank-2 per-layer orthogonal subspace ablation: site 0 = attn wo_b output, site 1 = shared-expert w2 output
+    // (routed experts and MTP drafter layers il >= g.nl are untouched)
+    void ablate_sub(const Dev& d, float* y, int T, const WinPlan& wp, int il, int site, cudaStream_t s) const {
+        if (!abl_r2 || d.abl_q == nullptr || abl_on.empty() || il < 0 || il >= g.nl) return;
+        const float sc = abl_r2_scales[(size_t) il * 2 + (size_t) site];
+        if (!(sc > 0.0f)) return;
+        const float* q0 = d.abl_q;
+        const float* q1 = d.abl_q + g.dim;
+        if (wp.nrow <= 0 || wp.nrow != T) {
+            if (!abl_on[(size_t) abl_seq()]) return;
+            project_out_rank2(y, q0, q1, sc, g.dim, T, s);
+            return;
+        }
+        for (int t = 0; t < T;) {
+            const bool on = abl_row(wp.rseq[t]);
+            int u = t + 1;
+            while (u < T && abl_row(wp.rseq[u]) == on) ++u;
+            if (on) project_out_rank2(y + (size_t) t * g.dim, q0, q1, sc, g.dim, u - t, s);
             t = u;
         }
     }
@@ -3872,19 +3896,32 @@ struct Model::Impl {
             CK(mem_info(&d.free0, &d.total));
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
-        // abliteration: the direction read once, a copy on every device (projected out at each hc_post: ablate())
+        // abliteration: rank-2 per-layer subspace or rank-1 direction, copied to every device
         if (!o.ablate.empty() && !o.vision_only) {
-            abl_scale = o.ablate_scale;
-            if (!ablate::load_direction(o.ablate, o.ablate_layer, g.nl, abl_scale, abl_dir, abl_what, err)) return false;
-            if ((int) abl_dir.size() != g.dim) {
-                err = o.ablate + ": direction of " + std::to_string(abl_dir.size()) + " values, the model's dim is " +
-                      std::to_string(g.dim);
-                return false;
-            }
-            for (Dev& d : devs) {
-                if (!dalloc(d, d.abl_r, abl_dir.size(), err)) return false;
-                CK(cudaSetDevice(d.id));
-                CK(cudaMemcpy(d.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ablate::Subspace sub;
+            bool is_sub = false;
+            if (!ablate::load_subspace(o.ablate, g.nl, g.dim, o.ablate_scale, sub, is_sub, abl_what, err)) return false;
+            if (is_sub) {
+                abl_r2 = true;
+                abl_r2_scales = std::move(sub.scales);
+                for (Dev& d : devs) {
+                    if (!dalloc(d, d.abl_q, sub.q.size(), err)) return false;
+                    CK(cudaSetDevice(d.id));
+                    CK(cudaMemcpy(d.abl_q, sub.q.data(), sub.q.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
+            } else {
+                abl_scale = o.ablate_scale;
+                if (!ablate::load_direction(o.ablate, o.ablate_layer, g.nl, abl_scale, abl_dir, abl_what, err)) return false;
+                if ((int) abl_dir.size() != g.dim) {
+                    err = o.ablate + ": direction of " + std::to_string(abl_dir.size()) + " values, the model's dim is " +
+                          std::to_string(g.dim);
+                    return false;
+                }
+                for (Dev& d : devs) {
+                    if (!dalloc(d, d.abl_r, abl_dir.size(), err)) return false;
+                    CK(cudaSetDevice(d.id));
+                    CK(cudaMemcpy(d.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
             }
             abl_on.assign((size_t) std::max(1, o.seqs), o.ablate_default ? 1 : 0);
         }
@@ -19453,6 +19490,7 @@ struct Model::Impl {
         } else if (nm > 1)
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
+        ablate_sub(d, c.acc, T, wp, l.il, 0, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1, true);
         kick(s);   // (the attention submitted while the host queues the routing)
@@ -19484,6 +19522,7 @@ struct Model::Impl {
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        ablate_sub(d, c.acc, T, wp, l.il, 1, s);
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
@@ -23421,7 +23460,7 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (ar_post && !hs && ((d.abl_r == nullptr && d.abl_q == nullptr) || abl_on.empty())) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -23435,6 +23474,7 @@ struct Model::Impl {
         }
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
+        ablate_sub(d, d.ao, T, wp, l.il, 0, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
@@ -23551,6 +23591,7 @@ struct Model::Impl {
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
             }
             if (!shared_down(d, l, T, FF, err)) return false;
+            ablate_sub(d, d.sh_out, T, wp, l.il, 1, s);
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
@@ -23743,6 +23784,7 @@ struct Model::Impl {
             if (!mv_n(d, js, 2, err, ffn_q8)) return false;
         }
         if (!shared_down(d, l, T, g.ff, err)) return false;
+        ablate_sub(d, d.sh_out, T, wp, l.il, 1, s);
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;

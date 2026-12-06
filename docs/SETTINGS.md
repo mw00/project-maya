@@ -1662,6 +1662,8 @@ conversation is not kept as a slot or a shared start.
 | Models page: Refusal ablation | off | the default for requests that leave `ablate` out (no restart) |
 | `--ablate-default on\|off` (engine) | on (the startup flag as before) | off: loaded, projected only for requests with `ablate=1` |
 
+**Rank-2 subspace files (`general.type = "ablate_subspace"`, `abliterate.rank = 2`):** `--ablate FILE` also accepts a rank-2 orthonormal subspace GGUF (`subspace.q` F32 `[dim, 2]` and per-layer `subspace.scales` F32 `[2, n_layer]` for attention and shared-expert writes), projected out in a single kernel pass (`project_out_rank2_kernel`); routed experts and DSpark stay untouched.
+
 **Direction files.** A model's repo can ship `<Model>-refusal-direction.gguf` in its `refusal-directions/` folder: a control vector
 GGUF (`general.architecture` `controlvector`, one F32 tensor `direction.1` of the model's hidden size) with
 `maya.ablate.scale` (its strength; `--ablate-scale` overrides it), `maya.ablate.fit_layer` (the layer it was taken
