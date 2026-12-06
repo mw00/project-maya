@@ -282,6 +282,7 @@ struct runner {
             case q4fb_qsa_pool:
             case q4fb_qsa_keep:
             case q4fb_qsa_score:
+            case q4fb_qsa_topk:
             case q4fb_ple_conv:
                 a.n0   = st.n0;
                 a.slot = st.slot;
@@ -783,27 +784,38 @@ struct runner {
                 s.kv      = kvs;
                 s.kv.hd   = (int32_t) d.idim;
                 f.fb->fb(f.L, s);
-                f.h_f.resize((size_t) (T * n_pool));
-                f.ops->copy(f.L, f.h_f.data(), B(B_SCORE), (size_t) (T * n_pool) * sizeof(float));
-                f.h_i.assign((size_t) (T * n_top), -1);
-                std::vector<int32_t> ord((size_t) n_pool);
-                for (int64_t t = 0; t < T; ++t) {
-                    const float * row = f.h_f.data() + t * n_pool;
-                    std::iota(ord.begin(), ord.end(), 0);  // ggml_top_k: a partial sort of the indices
-                    std::partial_sort(ord.begin(), ord.begin() + n_top, ord.end(),
-                                      [row](int32_t a, int32_t b) { return row[a] > row[b]; });
-                    std::vector<int32_t> pk;
-                    for (int32_t j = 0; j < n_top; ++j) {
-                        const int32_t pl = ord[(size_t) j];
-                        if (pl >= 0 && pl < st.n_pools && row[pl] > -INFINITY) {
-                            pk.push_back(pl);
-                        }
-                    }
-                    std::sort(pk.begin(), pk.end());
-                    std::copy(pk.begin(), pk.end(), f.h_i.begin() + t * n_top);
-                }
                 int32_t * dpick = f.dev_i32 + (int64_t) f.T_cap * d.k0;
-                f.ops->copy(f.L, dpick, f.h_i.data(), f.h_i.size() * sizeof(int32_t));
+                if (f.fast) {
+                    q4a_fb tk  = fb0(q4fb_qsa_topk);
+                    tk.a       = B(B_SCORE);
+                    tk.lda     = (int32_t) n_pool;
+                    tk.out_i32 = dpick;
+                    tk.n_top   = n_top;
+                    tk.kp      = (int32_t) d.kp;
+                    tk.n_pools = st.n_pools;
+                    f.fb->fb(f.L, tk);
+                } else {
+                    f.h_f.resize((size_t) (T * n_pool));
+                    f.ops->copy(f.L, f.h_f.data(), B(B_SCORE), (size_t) (T * n_pool) * sizeof(float));
+                    f.h_i.assign((size_t) (T * n_top), -1);
+                    std::vector<int32_t> ord((size_t) n_pool);
+                    for (int64_t t = 0; t < T; ++t) {
+                        const float * row = f.h_f.data() + t * n_pool;
+                        std::iota(ord.begin(), ord.end(), 0);  // ggml_top_k: a partial sort of the indices
+                        std::partial_sort(ord.begin(), ord.begin() + n_top, ord.end(),
+                                          [row](int32_t a, int32_t b) { return row[a] > row[b]; });
+                        std::vector<int32_t> pk;
+                        for (int32_t j = 0; j < n_top; ++j) {
+                            const int32_t pl = ord[(size_t) j];
+                            if (pl >= 0 && pl < st.n_pools && row[pl] > -INFINITY) {
+                                pk.push_back(pl);
+                            }
+                        }
+                        std::sort(pk.begin(), pk.end());
+                        std::copy(pk.begin(), pk.end(), f.h_i.begin() + t * n_top);
+                    }
+                    f.ops->copy(f.L, dpick, f.h_i.data(), f.h_i.size() * sizeof(int32_t));
+                }
                 picked = dpick;
             }
         }

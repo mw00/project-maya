@@ -86,6 +86,7 @@ enum : int32_t {
                        // every step cell into the whole-cell rows (ka, when its base is not null)
     q4fb_qsa_score,    // y[t][p] = sum_h max(q[t][h] . kpool[p], 0) * alpha for p < visible(t), -inf up to ldy
                        // a = qn [T][ih*idim]; n = ih (heads), kv.hd = idim
+    q4fb_qsa_topk,     // out_i32[t][0..n_top): top n_top visible pools ascending (-1 padded) from a[T][lda] scores
     q4fb_attn,         // attention of T queries (a = q [T][nh*hd]) over the kept cells, times sigmoid(b) (the gate,
                        // ldb), into y [T][nh*hd]; idx: picked pools [T][n_top] (-1: none; nullptr: every visible cell)
     q4fb_moe_gather,   // y[s][:] = a[s / k0][:]                        rows T*k0, n = E
@@ -117,6 +118,7 @@ struct q4a_fb {
     int32_t       k0 = 0, k_il = 0;       // moe: experts per token, experts summed
     int32_t       kp = 0, n_pools = 0, pool0 = 0, n_top = 0;  // qsa
     const int32_t * idx = nullptr;        // attn: picked pools [T][n_top]
+    int32_t *       out_i32 = nullptr;    // qsa_topk: output picked pools [T][n_top]
     const float * rope = nullptr;  int32_t n_rot = 0;  // qsa_pool: the pool rows [n_pools - pool0][n_rot]
     int32_t       nh = 0, nkv = 0;        // attn: query heads, kv heads (hd: kv.hd)
     int32_t       kern = 0, dil = 0, hist = 0;  // ple_conv
@@ -145,6 +147,7 @@ struct q4_fwd {
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
+    bool                    fast = false;  // non-repeatable fast GPU paths (default on unless --repeatable)
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device

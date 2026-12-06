@@ -139,7 +139,9 @@ class dev_backend final : public q4::backend {
         if (m.file().is_fitq() && di.backend == "sycl") {  // (FITQ's kernels are CUDA / HIP's: gpu/q4k_fitq.h)
             throw error("GPU backend: a FITQ model runs on the CUDA or HIP backend or the CPU, not on SYCL yet");
         }
-        fb_->set_fast(!opt.repeatable && std::getenv("MAYA_Q4_GPU_FAST") != nullptr);
+        const char * exact_env = std::getenv("MAYA_Q4_GPU_EXACT");
+        const bool   fast_mode = !opt.repeatable && !(exact_env != nullptr && *exact_env == '1');
+        fb_->set_fast(fast_mode);
         L_   = q4_launch{0, q4_queue_compute};
         Tc_  = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
         n_s_ = opt.n_seq_max;
@@ -399,6 +401,7 @@ class dev_backend final : public q4::backend {
         f_.max_pages = max_pg_;
         f_.n_slots   = n_s_;
         f_.mtp       = mtp_;
+        f_.fast      = fast_mode;
         f_.tiers     = tiers_.get();
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes));
         f_.state     = static_cast<uint8_t *>(take(b_state));

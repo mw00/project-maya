@@ -663,6 +663,332 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 #endif
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// fast-path vector loads, bit-packing and NVIDIA Ampere+ (sm_80+) MMA / async-copy / system-scope helpers.
+// Canonical paths never rely on these; every helper compiles on CUDA sm_70..120, HIP, SYCL and the CPU emulation.
+
+struct q4_u4 {
+    uint32_t x, y, z, w;
+};
+
+struct q4_f4 {
+    float x, y, z, w;
+};
+
+struct q4_i4 {
+    int32_t x, y, z, w;
+};
+
+Q4_DEV q4_u4 q4_ld_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = *reinterpret_cast<const uint4 *>(p);
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const uint4 v = *reinterpret_cast<const uint4 *>(p);
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    q4_u4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV q4_u4 q4_ldg_stream_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    q4_u4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+#elif defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = __ldg(reinterpret_cast<const uint4 *>(p));
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    return q4_ld_u4(p);
+#endif
+}
+
+Q4_DEV q4_u4 q4_ldg_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = __ldg(reinterpret_cast<const uint4 *>(p));
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    return q4_ld_u4(p);
+#endif
+}
+
+Q4_DEV void q4_st_u4(void * p, q4_u4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4 *>(p) = make_uint4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<uint4 *>(p) = make_uint4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV q4_f4 q4_ld_f4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const float4 v = *reinterpret_cast<const float4 *>(p);
+    return q4_f4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const float4 v = *reinterpret_cast<const float4 *>(p);
+    return q4_f4{ v.x, v.y, v.z, v.w };
+#else
+    q4_f4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV void q4_st_f4(void * p, q4_f4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<float4 *>(p) = make_float4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<float4 *>(p) = make_float4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV q4_i4 q4_ld_i4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const int4 v = *reinterpret_cast<const int4 *>(p);
+    return q4_i4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const int4 v = *reinterpret_cast<const int4 *>(p);
+    return q4_i4{ v.x, v.y, v.z, v.w };
+#else
+    q4_i4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV void q4_st_i4(void * p, q4_i4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<int4 *>(p) = make_int4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<int4 *>(p) = make_int4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV uint32_t q4_funnelshift_l(uint32_t lo, uint32_t hi, int s) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __funnelshift_l(lo, hi, (unsigned) s);
+#else
+    const int k = s & 31;
+    return k == 0 ? hi : ((hi << k) | (lo >> (32 - k)));
+#endif
+}
+
+Q4_DEV uint32_t q4_byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __byte_perm(a, b, sel);
+#else
+    const uint64_t ab = (uint64_t) a | ((uint64_t) b << 32);
+    uint32_t       r  = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t idx = (sel >> (4 * i)) & 7u;
+        r |= (uint32_t) ((ab >> (8 * idx)) & 0xffu) << (8 * i);
+    }
+    return r;
+#endif
+}
+
+// Fast FP32 -> F16 / BF16 without NaN canonicalisation overhead (for fast paths only)
+Q4_DEV uint16_t q4_f32_to_f16_fast(float f) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __half_as_ushort(__float2half_rn(f));
+#else
+    return q4_f32_to_f16(f);
+#endif
+}
+
+Q4_DEV uint32_t q4_pack_f16x2_fast(float a, float b) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint16_t lo = __half_as_ushort(__float2half_rn(a));
+    const uint16_t hi = __half_as_ushort(__float2half_rn(b));
+    return (uint32_t) lo | ((uint32_t) hi << 16);
+#else
+    return (uint32_t) q4_f32_to_f16(a) | ((uint32_t) q4_f32_to_f16(b) << 16);
+#endif
+}
+
+Q4_DEV uint32_t q4_pack_bf16x2_fast(float a, float b) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (uint32_t) q4_f32_to_bf16(a) | ((uint32_t) q4_f32_to_bf16(b) << 16);
+#endif
+}
+
+Q4_DEV float q4_f16_lo(uint32_t w) {
+    return q4_f16_to_f32((uint16_t) (w & 0xffffu));
+}
+
+Q4_DEV float q4_f16_hi(uint32_t w) {
+    return q4_f16_to_f32((uint16_t) (w >> 16));
+}
+
+Q4_DEV float q4_bf16_lo(uint32_t w) {
+    return q4_as_f32(w << 16);
+}
+
+Q4_DEV float q4_bf16_hi(uint32_t w) {
+    return q4_as_f32(w & 0xffff0000u);
+}
+
+Q4_DEV float q4_expf_fast(float x) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __expf(x);
+#else
+    return q4_expf(x);
+#endif
+}
+
+Q4_DEV float q4_rsqrtf_fast(float x) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return rsqrtf(x);
+#else
+    return 1.0f / q4_sqrtf(x);
+#endif
+}
+
+Q4_DEV float q4_sigmoid_fast(float x) {
+    return 1.0f / (1.0f + q4_expf_fast(-x));
+}
+
+// Hardware float -> int8 round-to-nearest-even via 12582912.0f magic bias (|x| <= 127)
+Q4_DEV uint32_t q4_f2i8_bias(float v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __float_as_uint(__fadd_rn(v, 12582912.0f));
+#else
+    return q4_as_u32(v + 12582912.0f);
+#endif
+}
+
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#    define Q4_CUDA_MMA_SM80 1
+
+Q4_DEV void q4_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    q4_mma_f16_m16n8k16(d, a, b[0], b[1]);
+}
+
+Q4_DEV void q4_mma_bf16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_bf16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    q4_mma_bf16_m16n8k16(d, a, b[0], b[1]);
+}
+
+Q4_DEV void q4_ldmatrix4(uint32_t (&r)[4], const void * p) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+Q4_DEV void q4_ldmatrix4_trans(uint32_t (&r)[4], const void * p) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+Q4_DEV void q4_mma_u8s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_cp_async16(void * sdst, const void * gsrc, int bytes) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(sdst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(gsrc), "r"(bytes) : "memory");
+}
+
+Q4_DEV void q4_cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+Q4_DEV void q4_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+}
+
+Q4_DEV void q4_cp_async_wait1() {
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+}
+
+Q4_DEV void q4_red_add_i32(int * p, int v) {
+    asm volatile("red.global.add.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV q4_i4 q4_ld_cg_i4(const int * p) {
+    q4_i4 r;
+    asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p)
+                 : "memory");
+    return r;
+}
+
+Q4_DEV void q4_st_cg_i4(int * p, q4_i4 v) {
+    asm volatile("st.global.cg.v4.s32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+Q4_DEV unsigned q4_arrive_acq_rel_u32(unsigned * p, unsigned v) {
+    unsigned old;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
+Q4_DEV void q4_st_release_sys_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV uint32_t q4_ld_acquire_sys_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_gpu_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV void q4_st_release_gpu_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+#endif
+
+// whole-warp (32-lane on NVIDIA/RDNA, 64 on gfx9, 16/32 on SYCL) float sum for fast paths
+Q4_DEV float q4_warp_sum_fast(const q4_item & it, float v) {
+    Q4_UNROLL
+    for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
+        v = v + q4_shfl_xor(it, v, o);
+    }
+    return v;
+}
+
 // integer atomics (counters, work queues); never on floats that reach a result
 Q4_DEV int q4_atomic_add(int * p, int v) {
 #if defined(Q4_GPU_SYCL)

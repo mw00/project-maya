@@ -15,6 +15,7 @@
 #include "../q4_exact.h"
 #include "q4a_selftest.h"
 #include "q4g_ctx.h"
+#include "q4k_attn_fast.h"
 #include "q4k_decode.h"
 #include "q4k_gemm.h"
 #include "q4k_elem.h"
@@ -431,6 +432,31 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_ant) q4fb_attn_entry(const q4a_fb a) {
     }
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_qsa_score_fast_entry(const q4a_fb a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_qsa_score_fast<256>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(512) q4fb_qsa_topk_fast_entry(const q4a_fb a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_qsa_topk_fast<512>(q4_item(), lds, a);
+}
+
+template <int DPT> __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_attn_split_fast_entry(const q4a_attn_fast fa) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_split_fast<256, DPT>(q4_item(), lds, fa);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(128) q4fb_attn_tc_entry(const q4a_attn_fast fa) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_tc<128>(q4_item(), lds, fa);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_attn_merge_fast_entry(const q4a_attn_fast fa) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_merge_fast<256>(q4_item(), lds, fa);
+}
+
 unsigned q4fb_cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
 }
@@ -522,6 +548,12 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_row_entry<q4fb_ple_conv>, q4fb_nt, "q4fb_row<ple_conv>");
     q4g_check_kernel(&q4fb_pool_entry, q4fb_nt, "q4fb_pool");
     q4g_check_kernel(&q4fb_attn_entry, q4fb_ant, "q4fb_attn");
+    q4g_check_kernel(&q4fb_qsa_score_fast_entry, 256, "q4fb_qsa_score_fast");
+    q4g_check_kernel(&q4fb_qsa_topk_fast_entry, 512, "q4fb_qsa_topk_fast");
+    q4g_check_kernel(&q4fb_attn_split_fast_entry<1>, 256, "q4fb_attn_split_fast<1>");
+    q4g_check_kernel(&q4fb_attn_split_fast_entry<2>, 256, "q4fb_attn_split_fast<2>");
+    q4g_check_kernel(&q4fb_attn_tc_entry, 128, "q4fb_attn_tc");
+    q4g_check_kernel(&q4fb_attn_merge_fast_entry, 256, "q4fb_attn_merge_fast");
 }
 
 // ================================================================================================================
@@ -549,7 +581,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             } catch (...) {
             }
         }
-        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_}) {
+        for (std::vector<float *> * v : {&fq_x_, &fq_p_, &x3_x_, &x3_p_, &att_p_}) {
             for (size_t d = 0; d < v->size(); ++d) {
                 try {
                     release((int) d, (*v)[d], q4_mem::device);
@@ -561,12 +593,111 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
 
     void set_fast(bool on) override { fast_ = on; }
 
-    void fb(const q4_launch & l, const q4a_fb & a) override { q4fb_launch(st(l), a); }
+    void fb(const q4_launch & l, const q4a_fb & a) override {
+        if (a.T <= 0) {
+            return;
+        }
+        const q4g_stream_t s = st(l);
+        if (a.op == q4fb_qsa_topk) {
+            auto * k = &q4fb_qsa_topk_fast_entry;
+            Q4_LAUNCH(k, dim3((unsigned) a.T), dim3(512u), q4kf_topk_lds, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        if (fast_ && a.op == q4fb_qsa_score && (size_t) a.n * (size_t) a.kv.hd * sizeof(float) <= 16384u) {
+            auto *       k  = &q4fb_qsa_score_fast_entry;
+            const size_t lb = (size_t) a.n * (size_t) a.kv.hd * sizeof(float);
+            Q4_LAUNCH(k, dim3(q4fb_cdiv(a.ldy, 16), (unsigned) a.T, 1u), dim3(256u), lb, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        if (fast_ && a.op == q4fb_attn && a.kv.hd <= 512 && a.nkv > 0 && (a.nh % a.nkv) == 0) {
+            const int grp      = a.nh / a.nkv;
+            const int max_keep = a.idx != nullptr ? (a.n_top * a.kp + a.kp) : (a.n0 + a.T);
+            const int ncu      = n_cu(l.dev);
+            const bool use_tc  = is_sm80(l.dev) && a.kv.hd == 256 && a.kv.kv_type == q4a_kv_f16 && grp <= 16;
+            q4a_attn_fast fa{};
+            fa.fb = a;
+            if (use_tc) {
+                const int bq     = (a.idx == nullptr && grp <= 8 && a.T >= 2) ? 2 : 1;
+                const int tb_cnt = (a.T + bq - 1) / bq;
+                const int base   = tb_cnt * a.nkv;
+                int       ns     = 1;
+                if (base < ncu && max_keep > 64) {
+                    const int target = (2 * ncu + base - 1) / base;
+                    const int cap_k  = (max_keep + 63) / 64;
+                    ns               = target < cap_k ? target : cap_k;
+                    if (ns > 64) {
+                        ns = 64;
+                    }
+                    if (ns < 1) {
+                        ns = 1;
+                    }
+                }
+                fa.ns   = ns;
+                fa.n_hg = 1;
+                fa.bq   = bq;
+                if (ns > 1) {
+                    const uint64_t o_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
+                    const uint64_t m_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
+                    float *        buf = grow(att_p_, att_pn_, l.dev, o_n + m_n);
+                    fa.part_o          = buf;
+                    fa.part_ml         = buf + o_n;
+                }
+                auto * k = &q4fb_attn_tc_entry;
+                Q4_LAUNCH(k, dim3((unsigned) ns, (unsigned) base, 1u), dim3(128u), q4kf_tc_lds, s, fa);
+                if (ns > 1) {
+                    auto * m = &q4fb_attn_merge_fast_entry;
+                    Q4_LAUNCH(m, dim3((unsigned) (a.T * a.nh)), dim3(256u), 320u, s, fa);
+                }
+            } else {
+                const int n_hg = (grp + 7) / 8;
+                const int base = a.T * a.nkv * n_hg;
+                int       ns   = 1;
+                if (base < ncu && max_keep > 32) {
+                    const int target = (2 * ncu + base - 1) / base;
+                    const int cap_k  = (max_keep + 31) / 32;
+                    ns               = target < cap_k ? target : cap_k;
+                    if (ns > 64) {
+                        ns = 64;
+                    }
+                    if (ns < 1) {
+                        ns = 1;
+                    }
+                }
+                fa.ns   = ns;
+                fa.n_hg = n_hg;
+                fa.bq   = 1;
+                if (ns > 1) {
+                    const uint64_t o_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * (uint64_t) a.kv.hd;
+                    const uint64_t m_n = (uint64_t) a.T * (uint64_t) a.nh * (uint64_t) ns * 2u;
+                    float *        buf = grow(att_p_, att_pn_, l.dev, o_n + m_n);
+                    fa.part_o          = buf;
+                    fa.part_ml         = buf + o_n;
+                }
+                const size_t lb = (size_t) 8 * (size_t) a.kv.hd * 4u + 1280u;
+                if (a.kv.hd <= 256) {
+                    auto * k = &q4fb_attn_split_fast_entry<1>;
+                    Q4_LAUNCH(k, dim3((unsigned) ns, (unsigned) base, 1u), dim3(256u), lb, s, fa);
+                } else {
+                    auto * k = &q4fb_attn_split_fast_entry<2>;
+                    Q4_LAUNCH(k, dim3((unsigned) ns, (unsigned) base, 1u), dim3(256u), lb, s, fa);
+                }
+                if (ns > 1) {
+                    auto * m = &q4fb_attn_merge_fast_entry;
+                    Q4_LAUNCH(m, dim3((unsigned) (a.T * a.nh)), dim3(256u), 320u, s, fa);
+                }
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        q4fb_launch(s, a);
+    }
 
     // products of one input in one launch: canonical GEMVs (T <= 8, no gather) of one weight type with a decoder,
-    // the fast path off - each work-group the single product's (q4a_mm_multi); anything else one by one
+    // the fast path off (or a weight type without a q8 fast path) - each work-group the single product's
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
-        bool fuse = n > 1 && !fast_;
+        bool fuse = n > 1 && (!fast_ || !q4g_gemv_q8_supported(a[0].w.type));
         for (int i = 0; i < n && fuse; ++i) {
             fuse = a[i].T >= 1 && a[i].T <= 8 && a[i].cols == nullptr && a[i].tiles == nullptr &&
                    a[i].w.type == a[0].w.type && a[i].T == a[0].T && !q4::is_fitq_type(a[i].w.type) &&
@@ -730,11 +861,32 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         }
         return cu_[(size_t) dev];
     }
+    bool is_sm80(int dev) {
+        if ((size_t) dev >= sm80_.size()) {
+            sm80_.resize((size_t) dev + 1, -1);
+        }
+        if (sm80_[(size_t) dev] < 0) {
+            const std::string & ar = info(dev).arch;
+            int                 ok = 0;
+            if (ar.size() > 3 && ar[0] == 's' && ar[1] == 'm' && ar[2] == '_') {
+                try {
+                    ok = std::stoi(ar.substr(3)) >= 80 ? 1 : 0;
+                } catch (...) {
+                    ok = 0;
+                }
+            }
+            sm80_[(size_t) dev] = ok;
+        }
+        return sm80_[(size_t) dev] != 0;
+    }
     std::vector<float *>  fq_x_, fq_p_;
     std::vector<uint64_t> fq_xn_, fq_pn_;
     std::vector<float *>  x3_x_, x3_p_;   // EXL3: the input transform's 8 columns, the split products' partial sums
     std::vector<uint64_t> x3_xn_, x3_pn_;
+    std::vector<float *>  att_p_;
+    std::vector<uint64_t> att_pn_;
     std::vector<int>      cu_;
+    std::vector<int>      sm80_;
     bool                  fast_ = false;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
