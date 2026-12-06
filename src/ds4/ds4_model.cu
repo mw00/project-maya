@@ -2341,44 +2341,57 @@ struct Model::Impl {
     //  rows a window the counter, the six segments read per window and per row)
     void prof_mark(const Dev& d, int stage, bool chunk = false) {
         if (!(chunk ? prof_chunk : prof_window)) return;
-        std::lock_guard<std::mutex> lk(prof_mu);
-        if (prof_failed) return;
-        if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
-            const double now = now_ms();
-            if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
-            hprof_last = now;
-        }
-        if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
-            std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
-            prof_failed = true;
-            return;
+        cudaEvent_t e = nullptr;
+        bool create = false;
+        {   // (the lock holds the bookkeeping and the event pool alone - the CUDA calls below it run without it:
+            //  cudaEventRecord can block for the stream's launch queue to drain, and a tensor-parallel pair's drain
+            //  needs the other worker's submissions; held across the record, one worker spinning on a full queue
+            //  kept its mate off the marks that must flank its GPU's half of the pair's collectives - both workers,
+            //  then the whole engine, wedged (L1/L3 of dualcard_0304, a window in 50-100K))
+            std::lock_guard<std::mutex> lk(prof_mu);
+            if (prof_failed) return;
+            if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
+                const double now = now_ms();
+                if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
+                hprof_last = now;
+            }
+            if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
+                std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
+                prof_failed = true;
+                return;
+            }
+            auto& pool = prof_pool[(size_t) d.id];
+            if (pool.empty()) {
+                create = true;
+            } else {
+                e = pool.back();
+                pool.pop_back();
+            }
         }
         cudaError_t ce = cudaSetDevice(d.id);
         if (ce != cudaSuccess) {
             std::fprintf(stderr, "ds4: profiling disabled: cudaSetDevice(%d): %s\n", d.id, cudaGetErrorString(ce));
+        } else if (create) {
+            ce = cudaEventCreate(&e);
+            if (ce != cudaSuccess)
+                std::fprintf(stderr, "ds4: profiling disabled: cudaEventCreate on CUDA%d: %s\n", d.id,
+                             cudaGetErrorString(ce));
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(e, d.st);
+            if (ce != cudaSuccess)
+                std::fprintf(stderr, "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n", d.id,
+                             cudaGetErrorString(ce));
+        }
+        if (ce != cudaSuccess) {
+            if (e != nullptr) (void) cudaEventDestroy(e);
+            std::lock_guard<std::mutex> lk(prof_mu);
             prof_failed = true;
             return;
         }
-        auto& pool = prof_pool[(size_t) d.id];
-        cudaEvent_t e = nullptr;
-        if (pool.empty()) {
-            ce = cudaEventCreate(&e);
-            if (ce != cudaSuccess) {
-                std::fprintf(stderr, "ds4: profiling disabled: cudaEventCreate on CUDA%d: %s\n", d.id,
-                             cudaGetErrorString(ce));
-                prof_failed = true;
-                return;
-            }
-        } else {
-            e = pool.back();
-            pool.pop_back();
-        }
-        ce = cudaEventRecord(e, d.st);
-        if (ce != cudaSuccess) {
-            std::fprintf(stderr, "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n", d.id,
-                         cudaGetErrorString(ce));
-            (void) cudaEventDestroy(e);
-            prof_failed = true;
+        std::lock_guard<std::mutex> lk(prof_mu);
+        if (prof_failed) {   // (a mate's mark failed while this one recorded: its event back to the pool, uncounted)
+            prof_pool[(size_t) d.id].push_back(e);
             return;
         }
         prof_marks.push_back({d.id, e, stage, chunk});
@@ -3823,7 +3836,15 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
-        if (prof_on) prof_pool.resize((size_t) ndev);
+        if (prof_on) {
+            prof_pool.resize((size_t) ndev);
+            // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
+            // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
+            // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
+            std::fprintf(stderr,
+                         "ds4: DS4_PROF on: a diagnostic build - its per-stage event records cost a measured 21-24%% "
+                         "of decode throughput on a tensor-parallel pair. Keep it off to benchmark or serve.\n");
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
