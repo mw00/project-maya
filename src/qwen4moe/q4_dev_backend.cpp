@@ -278,6 +278,12 @@ class dev_backend final : public q4::backend {
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes));
         f_.state     = static_cast<uint8_t *>(take(b_state));
         ops_->fill(L_, f_.state, 0, (size_t) b_state);
+        if (rp_on_dev()) {  // a sequence's newest restore point on the device (rp_take)
+            for (int32_t s = 0; s < n_s_; ++s) {
+                rp_dev_.push_back(static_cast<uint8_t *>(take(sl_.slot_bytes)));
+            }
+            rp_dev_id_.assign((size_t) n_s_, -1);
+        }
         if (kl_.page_bytes > 0) {
             f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
         }
@@ -562,7 +568,7 @@ class dev_backend final : public q4::backend {
                 si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
+                put_rec(rec, T);
                 q4_dev_forward_step(f_, st);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -610,12 +616,27 @@ class dev_backend final : public q4::backend {
         if (len <= 0) {
             throw error("rp_take: the sequence is empty");
         }
-        rp_t r;
-        r.pos = len;
-        r.state.resize((size_t) sl_.slot_bytes);
-        ops_->copy(L_, r.state.data(), slot_ptr(seq), (size_t) sl_.slot_bytes);
+        rp_t          r;
         const int32_t id = next_rp_++;
-        rps_[id]         = std::move(r);
+        r.pos            = len;
+        if (!rp_dev_.empty()) {
+            // the sequence's device buffer: a point that still holds it moves to the host first (the drafting rounds
+            // take a point and free it each round, so it is mostly free; a conversation's points are kept long)
+            const int32_t old = rp_dev_id_[(size_t) seq];
+            if (old >= 0) {
+                rp_t & o = rps_.at(old);
+                o.state.resize((size_t) sl_.slot_bytes);
+                ops_->copy(L_, o.state.data(), rp_dev_[(size_t) seq], (size_t) sl_.slot_bytes);
+                o.dev = -1;
+            }
+            ops_->copy(L_, rp_dev_[(size_t) seq], slot_ptr(seq), (size_t) sl_.slot_bytes);
+            r.dev                       = seq;
+            rp_dev_id_[(size_t) seq]    = id;
+        } else {
+            r.state.resize((size_t) sl_.slot_bytes);
+            ops_->copy(L_, r.state.data(), slot_ptr(seq), (size_t) sl_.slot_bytes);
+        }
+        rps_[id] = std::move(r);
         q4::restore_point p;
         p.id    = id;
         p.pos   = len;
@@ -623,7 +644,13 @@ class dev_backend final : public q4::backend {
         return p;
     }
 
-    void rp_free(int32_t rp) override { rps_.erase(rp); }
+    void rp_free(int32_t rp) override {
+        const auto it = rps_.find(rp);
+        if (it != rps_.end() && it->second.dev >= 0) {
+            rp_dev_id_[(size_t) it->second.dev] = -1;
+        }
+        rps_.erase(rp);
+    }
 
     void seq_restore(int32_t seq, int32_t rp) override {
         check_seq(seq);
@@ -635,7 +662,9 @@ class dev_backend final : public q4::backend {
         if (S.cells.size() < it->second.pos) {
             throw error("seq_restore: the sequence holds fewer inputs than the restore point");
         }
-        if (it->second.pool) {
+        if (it->second.dev >= 0) {  // (device to device)
+            ops_->copy(L_, slot_ptr(seq), rp_dev_[(size_t) it->second.dev], (size_t) sl_.slot_bytes);
+        } else if (it->second.pool) {
             ops_->copy(L_, slot_ptr(seq), it->second.state.data(), (size_t) sl_.slot_bytes);
         } else {
             // A point read from a file holds no unfinished pool (STATE.md section 3 has none): put the point's state
@@ -675,7 +704,13 @@ class dev_backend final : public q4::backend {
         if (it == rps_.end()) {
             throw error("no restore point " + std::to_string(rp));
         }
-        const rp_t & r = it->second;
+        rp_t host;
+        if (it->second.dev >= 0) {
+            host.pos   = it->second.pos;
+            host.state.resize((size_t) sl_.slot_bytes);
+            ops_->copy(L_, host.state.data(), rp_dev_[(size_t) it->second.dev], (size_t) sl_.slot_bytes);
+        }
+        const rp_t & r = it->second.dev >= 0 ? host : it->second;
         st_writer    w{out};
         w.u32(k_fixed_magic);
         w.u32(k_fixed_version);
@@ -826,7 +861,7 @@ class dev_backend final : public q4::backend {
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
+                put_rec(rec, 1);
                 q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]);
                 ops_->copy(L_, lg.data(), f_.logits, (size_t) V * sizeof(float));
                 const int64_t k = std::min<int64_t>(10, V);
@@ -868,6 +903,7 @@ class dev_backend final : public q4::backend {
     struct rp_t {
         int64_t              pos  = 0;
         bool                 pool = true;  // the block is the point's own (a point read from a file has no pool)
+        int32_t              dev  = -1;    // >= 0: the state is in rp_dev_[dev] (state empty)
         std::vector<uint8_t> state;
     };
 
@@ -881,7 +917,8 @@ class dev_backend final : public q4::backend {
         n.n_ctx = opt_.n_ctx;
         n.kv    = kv_bytes;
         n.t_cap = Tc_;
-        n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
+        n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ * (rp_on_dev() ? 2 : 1) +
+                  4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
                   4 * T * (k0 + np) + 4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
         for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
             n.fixed += 4 * x + 256;
@@ -1489,6 +1526,26 @@ class dev_backend final : public q4::backend {
                        std::to_string(f_.helpers.size()) + " helper GPU" + (f_.helpers.size() > 1 ? "s" : "");
     }
 
+    // Restore points on the device when the MTP block drafts: a drafting round takes one before its verify step and
+    // restores it on a rejected draft, a device-to-device copy of the slot (tens of MB) instead of two trips over
+    // PCIe. MAYA_Q4_RP_HOST=1 keeps them on the host.
+    bool rp_on_dev() const { return mtp_ && std::getenv("MAYA_Q4_RP_HOST") == nullptr; }
+
+    // the step record to the device: the header, the token, position and rotary areas, the T rows of the embedding
+    // and PLE areas a step of T inputs reads (they are sized for T_cap), the output rows and the MTP state
+    void put_rec(const uint8_t * rec, int64_t T) {
+        const q4_step_layout & lay = builder_->layout();
+        const uint64_t         n   = (uint64_t) T * (uint64_t) m_.hp().n_embd * 4;
+        ops_->copy(L_, f_.rec, rec, lay.off_embd);
+        if (lay.dims.embd) {
+            ops_->copy(L_, f_.rec + lay.off_embd, rec + lay.off_embd, (size_t) n);
+        }
+        if (lay.dims.ple) {
+            ops_->copy(L_, f_.rec + lay.off_ple, rec + lay.off_ple, (size_t) n);
+        }
+        ops_->copy(L_, f_.rec + lay.off_out, rec + lay.off_out, lay.bytes - lay.off_out);
+    }
+
     void * take(uint64_t bytes) {
         void * p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         allocs_.push_back(p);
@@ -1545,6 +1602,8 @@ class dev_backend final : public q4::backend {
     q4_fwd                           f_;
     std::vector<void *>              allocs_;
     std::vector<std::pair<int, void *>> helper_allocs_;  // (device, memory) of the helper devices
+    std::vector<uint8_t *>              rp_dev_;         // per sequence: a device copy of the slot (rp_take)
+    std::vector<int32_t>                rp_dev_id_;      // the point holding it, -1: free
     std::string                         helper_note_;
     uint64_t                         alloc_bytes_ = 0;
     std::vector<seq_t>               seqs_;
