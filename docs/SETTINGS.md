@@ -1693,8 +1693,12 @@ fit (up to 512 tokens: the fitting sets' prompts are well below that).
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their
-type: Maya's quants use 256-value blocks, n_ff 2304 = 9 blocks, so `--tp 2` (or 4 or 8) falls back to 1 with
-"tensor parallel 2 -> 1". `MAYA_DS4_TP_GGUF_UNEVEN=1` lets a member take whole blocks as even as they go, 5 + 4 for
+type: Maya's quants use 256-value blocks, n_ff 2304 = 9 blocks, so `--tp 2` (or 4 or 8) splits them no way. A `--tp`
+you asked for and the pack's shapes do not split in is an error that names the widths that fit and the settings that
+widen what does; the engine's own default width (no `--tp` given) still falls back to the widest that fits, the log
+saying `tensor parallel 2 -> 1`, and `MAYA_DS4_TP_FALLBACK=1` takes that fall-back for an asked-for width as well -
+the layer split when nothing fits, each GPU its own layers. `MAYA_DS4_TP_GGUF_UNEVEN=1` lets a member take whole
+blocks as even as they go, 5 + 4 for
 two GPUs, with the odd block going round the members layer by layer, as EXL3's split128 does. Each member loads,
 streams and swaps its own range, the shared expert is split at the same range, and each member's exact expert bytes
 are fitted to its own VRAM (a slot fewer at a time when the mean overshoots). A member's prompt copies carry only its
@@ -1727,6 +1731,7 @@ split change does.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_TP_GGUF_UNEVEN` | off | `1`: a GGUF's experts split in whole blocks, as even as they go, so its group can form; with `MAYA_DS4_HELPER`, the helper takes the group's layers too (on its lead). On PCIe without NVLink, compare prompt speed with Maya's automatic layer split before enabling ([#888](https://github.com/mw00/project-maya/issues/888)) |
+| `MAYA_DS4_TP_FALLBACK` | off | `1`: a `--tp` asked for that the pack's shapes do not split in (a GGUF's expert blocks, the heads) falls back to the widest width that fits, with a log line - the layer split when nothing fits. Without it an asked-for width is an error naming the widths that fit and the settings that widen what does; the engine's own default width (no `--tp` given) falls back either way |
 | `MAYA_DS4_TP_CHECK` | off | `1`: each member's parts checked against the whole expert at load |
 | `DS4_TP_SHARES` | from the members' rooms (GGUF packs) | the parts by hand instead, in whole blocks: `w0,w1,..` a member's share of each layer's FFN, `:` between patterns that go round the layers, `/` between groups (`4,5`: the lead 4 of 9 blocks); `off`: the split as before (even, or `MAYA_DS4_TP_GGUF_UNEVEN`'s) |
 | `MAYA_DS4_FLOW_DOWN_SHARE` | off | `1` (with `DS4_FLOW_TP=1`): a group's members read each streamed expert's down from the files once, through the page cache (dropped once every member read it), where each member read it from the disk itself - the same bytes |

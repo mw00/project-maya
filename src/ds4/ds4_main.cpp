@@ -3940,7 +3940,10 @@ int main(int argc, char** argv) {
             dspark_set = true;
         } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
-        else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
+        else if (a == "--tp") {
+            o.tp = std::max(1, std::atoi(val("--tp").c_str()));
+            o.tp_given = true;   // (asked for: a width the pack's shapes do not split in is an error, not a quiet fall-back)
+        }
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";

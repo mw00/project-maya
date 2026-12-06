@@ -4107,6 +4107,21 @@ struct Model::Impl {
             }
             tp_uneven = std::strcmp(v, "1") == 0;
         }
+        // MAYA_DS4_TP_FALLBACK=1 (or DS4_TP_FALLBACK): a width --tp asked for and the pack's shapes do not split in
+        // falls back to the widest that does, with the log line below - the layer split at the bottom of it, as it
+        // always did.  Without it that width is an error instead: a group asked for and quietly not formed leaves the
+        // user running a layout they did not choose (the engine's own default width still falls back, the automatic
+        // layout it always was)
+        bool tp_fallback = false;
+        const char* tpf = std::getenv("MAYA_DS4_TP_FALLBACK");
+        if (tpf == nullptr) tpf = std::getenv("DS4_TP_FALLBACK");
+        if (const char* v = tpf) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_TP_FALLBACK=") + v + ": 1 or 0";
+                return false;
+            }
+            tp_fallback = std::strcmp(v, "1") == 0;
+        }
         if (pk.gguf && tp > 1) {
             int blk = 32;
             for (const auto& kv : pk.t) {
@@ -4132,12 +4147,55 @@ struct Model::Impl {
                 const char* e = std::getenv("DS4_TP_UNEVEN_HEADS");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+            // why the width as asked for does not fit, if it does not: the experts' blocks (or, with UNEVEN, whole
+            // blocks fewer than members) and the heads - the reason a width below it is taken instead
+            std::string tp_why;
+            if (uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0))
+                tp_why = uneven ? "n_ff " + std::to_string(g.ff) + " has " + std::to_string(g.ff / blk) + " whole " +
+                                      std::to_string(blk) + "-value blocks, fewer than members"
+                                : "the experts' " + std::to_string(blk) + "-value blocks split n_ff " +
+                                      std::to_string(g.ff) + " no other way";
+            if (!uneven_heads && (g.heads % tp != 0 || g.o_groups % tp != 0))
+                tp_why += (tp_why.empty() ? "" : "; ") + std::string("the heads (") + std::to_string(g.heads) +
+                          ") or output groups (" + std::to_string(g.o_groups) + ") do not split in " +
+                          std::to_string(tp);
             while (tp > 1 && ((uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0)) ||
                               (!uneven_heads && (g.heads % tp != 0 || g.o_groups % tp != 0))))
                 --tp;
+            // (--tp asked for this width and the shapes do not split in it: an error, not a quiet change of shape - a
+            // reader who missed the one log line below ran a layout they did not ask for, the layer split when nothing
+            // fit.  One GPU picked keeps the fall-back: no group of 2 forms there whatever the shapes, the layout is
+            // the one GPU's either way.  The engine's own default width, and MAYA_DS4_TP_FALLBACK=1, still take the
+            // widest that fits, as before)
+            if (!tp_why.empty() && o.tp_given && !tp_fallback && devs.size() > 1) {
+                std::string ways;   // the smaller widths the shapes do take, and the settings that widen what they do
+                for (int w = 2; w <= o.tp; ++w)
+                    if ((uneven ? g.ff / blk >= w : (g.ff % w == 0 && (g.ff / w) % blk == 0 && (g.ff / w) % 128 == 0)) &&
+                        (uneven_heads || (g.heads % w == 0 && g.o_groups % w == 0)))
+                        ways += (ways.empty() ? "" : ", ") + std::to_string(w);
+                const bool ff_fits = uneven ? g.ff / blk >= o.tp
+                                            : (g.ff % o.tp == 0 && (g.ff / o.tp) % blk == 0 && (g.ff / o.tp) % 128 == 0);
+                const bool heads_fit = uneven_heads || (g.heads % o.tp == 0 && g.o_groups % o.tp == 0);
+                const bool uneven_takes = !tp_uneven && g.ff % blk == 0 && g.ff / blk >= o.tp;   // (whole blocks, tp of them at least)
+                err = "--tp " + std::to_string(o.tp) + ":";
+                if (o.tp > (int) devs.size())
+                    err += " " + std::to_string(devs.size()) + " GPUs picked make no group of " + std::to_string(o.tp) + ";";
+                err += " " + tp_why + " (";
+                if (!ways.empty()) err += "a width that fits: 1, " + ways + "; ";
+                if (uneven_takes && heads_fit)
+                    err += "MAYA_DS4_TP_GGUF_UNEVEN=1: whole blocks, as even as they go; ";
+                if (!uneven_heads && !heads_fit && ff_fits)
+                    err += "DS4_TP_UNEVEN_HEADS=1: the heads over the members that take them; ";
+                if (uneven_takes && !heads_fit && !uneven_heads && !ff_fits)
+                    err += "MAYA_DS4_TP_GGUF_UNEVEN=1 with DS4_TP_UNEVEN_HEADS=1; ";
+                err += "MAYA_DS4_TP_FALLBACK=1: the widest that fits - here " + std::to_string(tp) +
+                      (tp > 1 ? "" : ", each GPU its own layers") + ")";
+                return false;
+            }
             if (tp != o.tp)
-                std::fprintf(stderr, "ds4: tensor parallel %d -> %d: the experts' %d-value blocks split n_ff %d no other way "
-                                     "(each GPU its own layers)\n", o.tp, tp, blk, g.ff);
+                std::fprintf(stderr, "ds4: tensor parallel %d -> %d: %s (%s)%s\n", o.tp, tp, tp_why.c_str(),
+                             tp > 1 ? "the widest that fits" : "each GPU its own layers",
+                             tp_fallback ? " (DS4_TP_FALLBACK)" : "");
             if (uneven && tp > 1) {
                 tp_blk = blk;
                 int f0 = 0, fa = 0, fb = 0;
@@ -4180,6 +4238,20 @@ struct Model::Impl {
                 devs[(size_t) groups[gi].mem[m]].grp = (int) gi;
                 devs[(size_t) groups[gi].mem[m]].mi = (int) m;
             }
+        // a run that stops short - a GPU unlike the next in its memory, or GPUs left over the groups do not take -
+        // leaves its devices alone, as the comment above says they may: said out loud where the width was asked for,
+        // a shape asked for and quietly not formed being the same trap as the experts' blocks above (the engine's own
+        // default width takes the runs as they come, the automatic layout it always was)
+        if (o.tp_given && tp > 1) {
+            std::string lone;
+            for (const Group& G : groups)
+                if ((int) G.mem.size() < tp)
+                    for (int m : G.mem)
+                        lone += (lone.empty() ? "CUDA" : ", CUDA") + std::to_string(devs[(size_t) m].id);
+            if (!lone.empty())
+                std::fprintf(stderr, "ds4: tensor parallel %d: %s outside a group - the GPUs picked make no whole "
+                                     "groups of %d (their layers alone)\n", tp, lone.c_str(), tp);
+        }
         // whether the CPU lane's experts are read in place (--mmap-experts; auto: the pack's expert bytes beyond what the
         // GPUs can take - their free memory less the other weights and the prompt path's buffers - do not fit the RAM
         // this process can get beside kRamMargin), decided here because it sets the prompt chunk's default: in place
