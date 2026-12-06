@@ -3406,6 +3406,19 @@ class EngineEndTests(unittest.TestCase):
         self.assertNotIn("out of RAM", n)
         self.assertIn("out of RAM", self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
 
+    def test_a_crash_is_not_read_as_ram(self):
+        # #1533: Windows' access violation (0xC0000005, as Popen gives it or as a signed int) and Linux' SIGSEGV
+        tail = "[maya] reading the prompt: 12,288 tokens, 40 s so far\n"
+        for rc in (3221225477, -1073741819):
+            n = self.note(tail, returncode=rc)
+            self.assertIn("crashed with an access violation (0xC0000005)", n)
+            self.assertIn("Its last log line: [maya] reading the prompt: 12,288 tokens, 40 s so far", n)
+            self.assertNotIn("out of RAM", n)
+        n = self.note("", returncode=-11)
+        self.assertIn("crashed with a segmentation fault (SIGSEGV)", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("out of RAM", self.note(tail, returncode=-9))   # (Linux' out-of-memory killer)
+
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
         import queue
