@@ -325,6 +325,42 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
     return d5 * (sumi * ds8f.x - (16 * 2 / QI5_0) * ds8f.y);
 }
 
+// Q8_0: 32 values as one block (fp16 d, 32 int8).  One call covers the whole block (iqs 0), four dp4a.
+// ggml's own vec_dot_q8_0_q8_1 sums the same terms; the scale order is d_w * d_x * sumi.
+__device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q8_0* bq = (const block_q8_0*) vbq + kbx;
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)   // 32 int8 = 8 words (ggml's own dot walks them 2 a call with VDR 2)
+        // the weights' qs starts right after the half d (byte offset 2): a 4-byte load there is MISALIGNED on
+        // CUDA.  get_int_b2 assembles the int from two 2-byte loads (ggml's own q8_0 dot does the same);
+        // the activation's qs follows a half2 and is 4-byte aligned, so get_int_b4 is fine for it.
+        sumi = ggml_cuda_dp4a(get_int_b2(bq->qs, i), get_int_b4(bq8_1->qs, i), sumi);
+    return __half2float(bq->d) * __half2float(__low2half(bq8_1->ds)) * (float) sumi;
+}
+
+// F16 / BF16: 32 contiguous values per call (one "block" of 64 bytes, iqs 0).  The activation's q8_1
+// scale (d_x) is all the scaling there is - the weights carry no per-block scale.
+__device__ __forceinline__ float vec_dot_f16_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                  const int& kbx, const int& iqs) {
+    const __half* w = (const __half*) vbq + (size_t) kbx * 32;
+    const int8_t* q = (const int8_t*) bq8_1->qs;
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s = fmaf(__half2float(w[i]), (float) q[i], s);
+    return s * __half2float(__low2half(bq8_1->ds));
+}
+__device__ __forceinline__ float vec_dot_bf16_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const uint16_t* w = (const uint16_t*) vbq + (size_t) kbx * 32;
+    const int8_t* q = (const int8_t*) bq8_1->qs;
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s = fmaf(__uint_as_float((uint32_t) w[i] << 16), (float) q[i], s);
+    return s * __half2float(__low2half(bq8_1->ds));
+}
+
 // IQ4_XS: 256 values as 8 sub-blocks of 32 (6-bit scale each); one call covers one sub-block (iqs = 4 * sub-block),
 // and `bq8_1` is the super-block's first q8_1 block, so the call's activation is bq8_1[iqs / 4].  Strata's Qwen IQ3_S
 // file keeps one layer's routed gate/up experts in this format.
@@ -413,6 +449,12 @@ template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<6> { static constexpr int qk = 32, ipb = 2, step = 2;    // Q5_0: QI5_0 4 / VDR 2
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<8> { static constexpr int qk = 32, ipb = 1, step = 1;    // Q8_0: one call per block
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<1> { static constexpr int qk = 32, ipb = 1, step = 1;    // F16: 32 values a block
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_f16_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<30> { static constexpr int qk = 32, ipb = 1, step = 1;   // BF16: 32 values a block
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_bf16_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
@@ -590,7 +632,8 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
     switch (ty) {
         MAYA_GU_HALF(10) MAYA_GU_HALF(11) MAYA_GU_HALF(12) MAYA_GU_HALF(13) MAYA_GU_HALF(14)
         MAYA_GU_HALF(16) MAYA_GU_HALF(17) MAYA_GU_HALF(18) MAYA_GU_HALF(19) MAYA_GU_HALF(20)
-        MAYA_GU_HALF(21) MAYA_GU_HALF(22) MAYA_GU_HALF(23) MAYA_GU_HALF(29)
+        MAYA_GU_HALF(21) MAYA_GU_HALF(22) MAYA_GU_HALF(23) MAYA_GU_HALF(29) MAYA_GU_HALF(8) MAYA_GU_HALF(1) \
+        MAYA_GU_HALF(30)
         default: return false;
     }
 #undef MAYA_GU_HALF
@@ -912,6 +955,22 @@ __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// Q8_0 (llama.cpp's dequantize_q8_0): the same thread mapping as Q5_0/IQ4_NL.  Q8_0 was outside `is_iq`
+// (that set drives the expert kernels); the mapping is added for the NATIVE TOKEN EMBEDDING of Unsloth's
+// UD-Q8 files, whose token_embd.weight is Q8_0.
+template<typename dst_t>
+__device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
+    const int64_t il = tid / 8, ib = tid % 8;
+    dst_t* y = yy + 32 * ib + 4 * il;
+    const int8_t* qs = x[ib].qs;
+    const float d = (float) x[ib].d;
+    for (int j = 0; j < 4; ++j) {
+        y[j + 0] = cvt<dst_t>(d * (float) qs[4 * il + j]);
+        y[j + 16] = cvt<dst_t>(d * (float) qs[4 * il + j + 16]);
+    }
+}
+
 // Q5_0 (llama.cpp's dequantize_q5_0): 8 blocks of 32 per "superblock" of 256, laid out like dq_iq4_nl
 template<typename dst_t>
 __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -931,10 +990,28 @@ __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// plain 16-bit weights (F16 = 1, BF16 = 30): 256 contiguous values per "superblock", 8 a thread.
+__device__ __forceinline__ float bf16_to_float(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+template<typename dst_t>
+__device__ __forceinline__ void dq_f16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const __half* x = (const __half*) vx + ibs * QK_K;
+    dst_t* y = yy + 8 * tid;
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(__half2float(x[8 * tid + j]));
+}
+template<typename dst_t>
+__device__ __forceinline__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const uint16_t* x = (const uint16_t*) vx + ibs * QK_K;
+    dst_t* y = yy + 8 * tid;
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(bf16_to_float(x[8 * tid + j]));
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
+        case 1: dq_f16(vx, ibs, y, tid); break;
+        case 30: dq_bf16(vx, ibs, y, tid); break;
         case 6: dq_q5_0(vx, ibs, y, tid); break;
+        case 8: dq_q8_0(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
@@ -983,6 +1060,8 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
+        case 1: return (size_t) n * 2;      // F16
+        case 30: return (size_t) n * 2;     // BF16
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
@@ -1037,7 +1116,11 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     // (+ Q5_0: a routed down matrix of unsloth's Qwen3.8 UD-IQ2_XS; iq_supported() stays the i-quant set)
-    if (n % 256 != 0 || !(is_iq(t) || t == 6)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    // (+ F16/BF16: a full-precision model's experts; the prefill fallback and the native head dequant them)
+    if (n % 256 != 0 || !(is_iq(t) || t == 6 || t == 8 || t == 1 || t == 30)) {
+        std::fprintf(stderr, "iq_dequant_f16: bad arguments\n");
+        std::exit(1);
+    }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }
@@ -1055,14 +1138,20 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+    if (n_embd % 256 != 0 || (!is_iq(t) && t != 8 && t != 1 && t != 30)) {
+        std::fprintf(stderr, "iq_embed_rows: bad arguments\n");
+        std::exit(1);
+    }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || (!is_iq(t) && t != 8 && t != 1 && t != 30)) {
+        std::fprintf(stderr, "iq_dequant_f32: bad arguments\n");
+        std::exit(1);
+    }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }
@@ -1123,7 +1212,8 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            float swiglu_limit) {
     // glm-dsa B3.5: a type with no kernel below (the two switches' cases) is refused before any launch and reported by
     // the caller; it stopped the process (std::exit) when the K-quants were missing
-    const auto has_kernel = [](int t) { return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42; };
+    const auto has_kernel = [](int t) { return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42 || t == 8 ||
+                                        t == 1 || t == 30; };
     if (!has_kernel(L.gu_type) || !(has_kernel(L.d_type) || L.d_type == 6)) {   // (down: Maya v1.1.55 Q5_0 too)
         std::fprintf(stderr, "native_expert_grouped: no kernel for gate/up type %d, down type %d\n", L.gu_type, L.d_type);
         return false;
@@ -1163,6 +1253,9 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 13: native_gu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 14: native_gu_kernel<14><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 20: native_gu_kernel<20><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 8: native_gu_kernel<8><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 1: native_gu_kernel<1><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 30: native_gu_kernel<30><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); return false;
     }
     check("native_expert_grouped/gu");
@@ -1187,6 +1280,9 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 21: native_down_kernel<21><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 22: native_down_kernel<22><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 29: native_down_kernel<29><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 8: native_down_kernel<8><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 1: native_down_kernel<1><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 30: native_down_kernel<30><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");

@@ -28,12 +28,15 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "maya/core/qwen_variant.hpp"
+
 namespace maya::kernels::cpu {
 
-// ---- geometry, all of it fixed by the artifact (tools/verify_q2_0_geometry.py: 202/202 tensors at QK=64) ----
-inline constexpr int H = 2560;      // n_embd
-inline constexpr int FF = 640;      // expert intermediate width
-inline constexpr int NE = 512;      // routed experts per layer
+// ---- geometry, all of it fixed by the artifact (tools/verify_q2_0_geometry.py: 202/202 tensors at QK=64
+// for the canonical model; the Qwen4-35B-A3B variant's own pack is 40 x 256 blobs of 884,736 B) ----
+inline constexpr int H = qwen_geom::expert_h;      // n_embd
+inline constexpr int FF = qwen_geom::expert_ff;    // expert intermediate width
+inline constexpr int NE = (int) qwen_geom::n_expert;   // routed experts per layer
 inline constexpr int QK = 64;       // QK2_0: weights per fp16 scale
 inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scale
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes
@@ -172,6 +175,14 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
 /// The same two for CPUs without AVX-512 (src/kernels/cpu/q2_avx2.cpp, compiled for AVX2 only).
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1);
+/// The pool's split-row phases on a CPU without AVX-512: the same Strata-blob arithmetic as the AVX-512
+/// kernels, reading the codes and the fp16 scales from their separate planes.
+void s2_gu_rows_avx2(const uint8_t* blob, const ActQ& a, float* ff, int r0, int r1);
+void s2_down_rows_avx2(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1);
+void s2_gu_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a, int nt, float* const* ff, int r0, int r1);
+void s2_down_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a2, int nt, float* const* out, int r0, int r1);
+/// One whole expert (gate/up, SwiGLU, down) - the pool's mode 0.
+void s2_expert_avx2_q(const uint8_t* blob, const ActQ& a, float* out);
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a);
 
 void s2_expert_scalar(const uint8_t* blob, const float* x, float* out, bool quant_acts);

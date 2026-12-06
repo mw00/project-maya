@@ -38,6 +38,15 @@ bool in_mtp_block(const maya::TensorInfo& tensor, int trunk) {
     if (trunk == INT_MAX || name.rfind("blk.", 0) != 0) return false;
     return std::atoi(name.c_str() + 4) >= trunk;
 }
+// a layer split's stage uploads only the matrices of the layers it runs: every stage used to carry the whole
+// model's dense set (~1.4 GiB a stage), and a 5060 stage cannot spare that from its expert cache
+int layer_of(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return -1;
+    char* end = nullptr;
+    const long n = std::strtol(name.c_str() + 4, &end, 10);
+    if (end == name.c_str() + 4 || end == nullptr || *end != '.') return -1;
+    return (int) n;
+}
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -73,7 +82,7 @@ NativeDense::~NativeDense() {
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-                       bool include_ple_key) {
+                       bool include_ple_key, int64_t layer_begin, int64_t layer_end) {
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
@@ -144,6 +153,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const int trunk = trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || in_mtp_block(tensor, trunk)) continue;
+                // a layer split's stage: only the layers it runs (a global tensor, layer -1, always stays)
+                const int tensor_layer = layer_of(tensor.name);
+                if (tensor_layer >= 0 &&
+                    (tensor_layer < layer_begin || (layer_end >= 0 && tensor_layer >= layer_end))) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
@@ -154,7 +167,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (!maya::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                // The canonical ref may be a FLOAT one: a pack built from a UD quant whose dense matrices
+                // are BF16 holds these as kind BF16/F16/F32 (skipped at load, replaced by this native copy).
+                // What matters here is its declared shape, not its stored form.
+                if (tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
@@ -174,7 +190,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        // Nothing to serve natively is a VALID start: a pack may ship every dense tensor in its canonical
+        // form (the Qwen4-35B UD quants keep dense BF16, which native MMVQ has no dequantizer for).  The
+        // caller's layer code then reads the canonical copies; returning an error here refused that model.
+        if (pending.empty()) return true;
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, maya::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);

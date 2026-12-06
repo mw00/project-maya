@@ -3,6 +3,7 @@
 // See include/maya/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "maya/kernels/ngram.hpp"
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/kernels/bf16_bits.hpp"
 #include "maya/kernels/f16_bits.hpp"
 #include "maya/ngram/ple_reader.hpp"
 
@@ -10,6 +11,12 @@
 #include <cstring>
 #include <vector>
 #include <stdexcept>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #if defined(_WIN32)
 // `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
@@ -107,11 +114,32 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
     }
 }
 
+/// One Q8_0 row (a block is `{fp16 d; int8 qs[32]}`, value = d*qs[j]) -> PLE_HEAD_DIM floats.  Unsloth's UD
+/// quants store the table this way; the values are 8-bit, so the decode is exact to the stored product.
+static void bf16_dequant_row(const uint8_t* row, float* out) {
+    const uint16_t* s = (const uint16_t*) row;
+    for (int j = 0; j < PLE_HEAD_DIM; ++j) out[j] = f32_from_bf16(s[j]);
+}
+
+static void q8_0_dequant_row(const uint8_t* row, float* out) {
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const float d = f32_from_f16(dbits);
+        const int8_t* qs = (const int8_t*) (blk + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) qs[j];
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
+    uint64_t row_bytes = PLE_ROW_BYTES;   // 90/72 IQ4_NL, 136/170 Q8_0
+    bool q8_0 = false;                    // the mmap path decodes Q8_0; the streaming reader is IQ4_NL-only
+    bool bf16 = false;                    // a BF16 table (the published Qwen4 BF16 GGUF)
     mutable uint64_t bytes_read = 0;
     // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
@@ -150,10 +178,27 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    if (std::strcmp(t->type_name(), "IQ4_NL") != 0) {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL";
+    const bool q8 = std::strcmp(t->type_name(), "Q8_0") == 0;
+    const bool bf16 = std::strcmp(t->type_name(), "BF16") == 0;
+    if (!q8 && !bf16 && std::strcmp(t->type_name(), "IQ4_NL") != 0) {
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q8_0 or BF16";
         close();
         return false;
+    }
+    impl_->q8_0 = q8;
+    impl_->bf16 = bf16;
+    impl_->row_bytes = q8 ? (uint64_t) PLE_ROW_BYTES_Q8_0
+                           : bf16 ? (uint64_t) PLE_ROW_BYTES_BF16 : (uint64_t) PLE_ROW_BYTES;
+
+    // The unbuffered streaming reader's row stride is compiled at 90 B (the canonical IQ4_NL table).  A Q8_0
+    // table, or a 128-wide IQ4_NL one (72 B), is read from the mapping instead.  The page cache holds it: on a
+    // 247 GB box the whole 21.8 GB Q8_0 table is resident after the first pass.
+    PleIoOptions io_eff = io;
+    if (io_eff.mode == PleIo::Direct && (q8 || bf16 || PLE_ROW_BYTES != 90)) {
+        std::fprintf(stderr, "ple: the table is %s rows; reading it with the mmap path (the streaming reader is "
+                             "90-byte IQ4_NL)\n",
+                     bf16 ? "BF16" : q8 ? "Q8_0" : "IQ4_NL 128-wide");
+        io_eff.mode = PleIo::Mmap;
     }
     impl_->n_rows = t->shape[1];
     impl_->data = impl_->file->tensor_data(*t);
@@ -166,22 +211,23 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // assumed.  A wrong data offset would leave a different remainder.
     // A shard may hold other tensors too (Swift 1.5's shard 1 holds layers 0-12 and the table): the table must
     // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
-    const uint64_t need = impl_->n_rows * (uint64_t) PLE_ROW_BYTES;
+    const uint64_t need = impl_->n_rows * impl_->row_bytes;
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
     if (alone ? need != have : t->offset + need > have) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
-                      "PLE table size mismatch: %llu rows x %d B = %llu at offset %llu, but the file holds %llu from "
+                      "PLE table size mismatch: %llu rows x %llu B = %llu at offset %llu, but the file holds %llu from "
                       "data_start %llu",
-                      (unsigned long long) impl_->n_rows, PLE_ROW_BYTES, (unsigned long long) need,
+                      (unsigned long long) impl_->n_rows, (unsigned long long) impl_->row_bytes,
+                      (unsigned long long) need,
                       (unsigned long long) t->offset, (unsigned long long) have,
                       (unsigned long long) impl_->file->data_start());
         err = buf;
         close();
         return false;
     }
-    if (io.mode == PleIo::Direct) {
+    if (io_eff.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
@@ -189,13 +235,45 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread)) {
+        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io_eff.max_inflight, io_eff.cache_rows, err,
+                                io_eff.io_thread)) {
             close();
             return false;
         }
         impl_->n_rows = n_rows;
     }
-    impl_->mode = io.mode;
+    impl_->mode = io_eff.mode;
+    if (io_eff.pin) {
+        // Lock the table's pages in RAM alongside the pinned expert arena: the mmap path otherwise leaves the
+        // table evictable in the OS page cache, so a memory-pressure spike can push it back to the SSD.
+        if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) {
+            std::fprintf(stderr, "ple: --ple-pin needs the mmap path; the table stays in the page cache\n");
+        } else {
+            const uint64_t bytes = impl_->n_rows * impl_->row_bytes;
+#if defined(_WIN32)
+            if (VirtualLock((void*) impl_->data, (SIZE_T) bytes) != 0) {
+                std::fprintf(stderr, "ple: pinned the n-gram table in RAM (%.1f GiB)\n",
+                             (double) bytes / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "ple: VirtualLock failed for the n-gram table; it stays in the page cache\n");
+            }
+#else
+            // mlock wants a page-aligned start; the tensor begins at an arbitrary offset inside the mapping.
+            const long ps = sysconf(_SC_PAGESIZE);
+            const uintptr_t page = ps > 0 ? (uintptr_t) ps : 4096u;
+            const uintptr_t start = (uintptr_t) impl_->data;
+            const uintptr_t aligned = start & ~(page - 1);
+            const uint64_t len = bytes + (uint64_t) (start - aligned);
+            if (::mlock((const void*) aligned, (size_t) len) == 0) {
+                std::fprintf(stderr, "ple: pinned the n-gram table in RAM (%.1f GiB)\n",
+                             (double) bytes / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "ple: mlock failed for the n-gram table (%s); raise ulimit -l; it stays in "
+                                     "the page cache\n", std::strerror(errno));
+            }
+#endif
+        }
+    }
     return true;
 }
 
@@ -207,6 +285,9 @@ void PleTable::close() {
     impl_->file = nullptr;
     impl_->data = nullptr;
     impl_->n_rows = 0;
+    impl_->row_bytes = PLE_ROW_BYTES;
+    impl_->q8_0 = false;
+    impl_->bf16 = false;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -231,8 +312,10 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    iq4nl_dequant_row(impl_->data + (size_t) row * PLE_ROW_BYTES, out160);
-    impl_->bytes_read += PLE_ROW_BYTES;
+    if (impl_->q8_0) q8_0_dequant_row(impl_->data + (size_t) row * impl_->row_bytes, out160);
+    else if (impl_->bf16) bf16_dequant_row(impl_->data + (size_t) row * impl_->row_bytes, out160);
+    else iq4nl_dequant_row(impl_->data + (size_t) row * impl_->row_bytes, out160);
+    impl_->bytes_read += impl_->row_bytes;
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
@@ -249,8 +332,8 @@ bool PleTable::issue(const uint32_t* rows16) {
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * PLE_ROW_BYTES);
-            ranges[n].NumberOfBytes = PLE_ROW_BYTES;
+            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->row_bytes);
+            ranges[n].NumberOfBytes = impl_->row_bytes;
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
@@ -336,8 +419,8 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
             if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * PLE_ROW_BYTES);
-            ranges[n].NumberOfBytes = PLE_ROW_BYTES;
+            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->row_bytes);
+            ranges[n].NumberOfBytes = impl_->row_bytes;
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);

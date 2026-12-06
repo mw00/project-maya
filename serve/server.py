@@ -2695,7 +2695,9 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    if (len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling")
+            and cfg.get("layer_split") != "off"):   # "off": the engine puts the extra GPUs to work itself (the qwen4
+                                                    # variant's remote expert tiers), so no split is added
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
@@ -5402,6 +5404,11 @@ class Service:
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
+        # marker degeneration: a model stuck emitting its own end-of-thinking/end-of-turn markers with junk
+        # between (measured on a stopped Qwen4 turn: </think> over 14,180 tokens, no exact repetition for the
+        # loop guard to see).  Counted over the whole turn; past the cap the turn ends with the loop note.
+        marker_junk = 0
+        MARKER_JUNK_CAP = 16
         said = []                                   # this engine call's text for the user (stops_short)
         reason_said = []                            # its reasoning's text (a call the model wrote in it, salvaged below)
         join = None                                 # after a keep: the paragraph break before the continuation (#921)
@@ -5678,6 +5685,22 @@ class Service:
                             if think_budget > 0 and n > (soft if soft else think_budget) and parser.quoted_think_end \
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
+                        if t == self.think_end_id and not end_think:
+                            # the thinking is closed and the model keeps emitting the close tag (measured: a
+                            # stopped Qwen4 turn ran 14,180 tokens of </think> with junk between, which the loop
+                            # guard cannot see - it needs an exact repeated block)
+                            marker_junk += 1
+                        if marker_junk > MARKER_JUNK_CAP:
+                            print(f"[maya] thinking: {marker_junk} end markers with no answer text - stopping "
+                                  f"the turn", flush=True)
+                            finish = "stop"
+                            for ev in parser.release():
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
+                            if not answered:
+                                said_note = True
+                                yield "event", Event("content", LOOP_STOP_NOTE)
+                            break
                         text, stopped = detok.push(t), False
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
@@ -5695,6 +5718,7 @@ class Service:
                             # as the server's (the thinking continues; the answer's own markers still end the turn, the
                             # answer's)
                             if t not in self.eos_ids:
+                                marker_junk += 1       # (a skipped stop marker: bounded like the close tags)
                                 continue
                             if think_resume is None or think_restarts >= THINK_RESTARTS:
                                 finish = "stop"
