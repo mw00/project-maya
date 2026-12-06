@@ -679,13 +679,14 @@ export function qwen4moeDraftOptions(choices, now) {
 }
 function qwen4moeFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
+  const per = Math.max(1, Number(d.parallel) || 1);
   // (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache; F16 stays the option)
   const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "f16" ? "f16" : "q8";
   const mtp = m.choices.draft.includes("mtp");
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
+      contextRow(m, d, ch, cpu ? {host: kb.cpu * per} : {vram: kb[kv] * per}, cpu ? ["parallel"] : ["kv", "parallel"]),
       html`<${Row} label="Fit" hint=${fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
@@ -695,7 +696,9 @@ function qwen4moeFields(m, d, s, ch, gpus) {
           (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Images" hint="Coming soon: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine yet)."/>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: Qwen4-35B-A3B answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Several chats answered together in one batched pass (up to 8), each with its own cache: higher total throughput across concurrent requests, same answers as one at a time.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}

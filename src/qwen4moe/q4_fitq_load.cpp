@@ -439,8 +439,9 @@ private:
         } else if (si != nullptr && si->kind != json::null_v) {
             throw error("FITQ: tensor " + name + " names a sign vector without rotating its inputs");
         }
-        m.span       = first;
-        m.span_bytes = (uint64_t) (last - first);
+        m.span        = first;
+        m.span_bytes  = (uint64_t) (last - first);
+        m.span_offset = store_->map != nullptr ? (uint64_t) (first - store_->map->data()) : UINT64_MAX;
         return m;
     }
 

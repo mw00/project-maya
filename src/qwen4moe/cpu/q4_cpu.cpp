@@ -774,6 +774,21 @@ void scalar_tile(uint32_t type, const uint8_t * w, size_t rb, int64_t nr, const 
 // ===============================================================================================================
 // the generic table
 
+void fitq_tile16_generic(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16) {
+    for (int64_t t = 0; t < T; ++t) {
+        const float * xt = x + t * xs;
+        float *       at = acc16 + t * 16;
+        for (int r = 0; r < 16; ++r) {
+            const uint8_t * qr = q256 + r * 16;
+            float           a  = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                a += (float) qr[i] * xt[i];
+            }
+            at[r] += a;
+        }
+    }
+}
+
 void fill_generic(kernel_table & t) {
     t = kernel_table{};
     t.type[wt::F32]  = {fdot<0>, fgemm<0>};
@@ -798,6 +813,7 @@ void fill_generic(kernel_table & t) {
 
     t.quant[(int) act_format::q8_32]  = quant_q8_32_generic;
     t.quant[(int) act_format::q8_256] = quant_q8_256_generic;
+    t.fitq_tile16                     = fitq_tile16_generic;
 }
 
 const uint32_t k_lane_types[] = {wt::F32,    wt::F16,    wt::BF16,    wt::Q8_0,   wt::Q5_1,    wt::IQ4_NL,
@@ -817,6 +833,9 @@ void overlay(lane & L, const kernel_table & isa_t) {
         if (isa_t.quant[f] != nullptr) {
             L.k.quant[f] = isa_t.quant[f];
         }
+    }
+    if (isa_t.fitq_tile16 != nullptr) {
+        L.k.fitq_tile16 = isa_t.fitq_tile16;
     }
 }
 

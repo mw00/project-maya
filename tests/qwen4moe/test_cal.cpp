@@ -5,13 +5,17 @@
 //   test_cal    every check
 
 #include "q4_cal.h"
+#include "q4_fake_backend.h"
+#include "q4_gpu_cal.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -264,6 +268,114 @@ void test_lines() {
     CHECK(q4::cal_lines(d + "/nothere.txt").empty());
 }
 
+// Fake GPU backend exposing runtime CPU-lane toggling with controllable latency to test calibrate_gpu_lane().
+class lane_cal_fake final : public q4::backend {
+  public:
+    q4test::fake_backend inner;
+    q4::backend_info     info_;
+    int                  delay_off_us   = 800;
+    int                  delay_on_us    = 200;
+    int                  set_calls      = 0;
+
+    lane_cal_fake() {
+        info_               = inner.info();
+        info_.name          = "cuda";
+        info_.gpus          = 1;
+        info_.tp            = 1;
+        info_.experts_total = 1024;
+        info_.experts_vram  = 600;
+        info_.experts_ram   = 424;
+        info_.n_threads     = 1;
+    }
+
+    const q4::backend_info & info() const override { return info_; }
+    q4::backend_memory       memory() const override { return inner.memory(); }
+    q4::backend_counters     counters() const override { return inner.counters(); }
+    int32_t                  seq_new() override { return inner.seq_new(); }
+    void                     seq_free(int32_t s) override { inner.seq_free(s); }
+    void                     seq_clear(int32_t s) override { inner.seq_clear(s); }
+    void                     seq_copy(int32_t a, int32_t b) override { inner.seq_copy(a, b); }
+    int64_t                  seq_len(int32_t s) const override { return inner.seq_len(s); }
+    q4::restore_point        rp_take(int32_t s) override { return inner.rp_take(s); }
+    void                     rp_free(int32_t r) override { inner.rp_free(r); }
+    void                     seq_restore(int32_t s, int32_t r) override { inner.seq_restore(s, r); }
+    bool                     cpu_lane_tunable() const override { return true; }
+
+    void set_cpu_lane(bool on, int threads = 0) override {
+        ++set_calls;
+        info_.cpu_lane  = on;
+        info_.n_threads = on ? (threads > 0 ? threads : 4) : 1;
+    }
+
+    q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        if (in.n == 1) {
+            const int us = info_.cpu_lane ? delay_on_us : delay_off_us;
+            if (us > 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(us));
+            }
+        }
+        return inner.append(seq, in, opt);
+    }
+};
+
+void test_gpu_cal() {
+    CHECK(q4::cal_gpu_desc({}).empty());
+    CHECK(q4::cal_gpu_desc({"RTX 5060 Ti 16GiB sm_120"}) == "RTX 5060 Ti 16GiB sm_120");
+    CHECK(q4::cal_gpu_desc({"RTX 5060 Ti 16GiB sm_120", "RTX 5060 Ti 16GiB sm_120"}) == "RTX 5060 Ti 16GiB sm_120 x2");
+    CHECK(q4::cal_gpu_desc({"RTX 3090 24GiB sm_86", "RTX 5060 Ti 16GiB sm_120"}) ==
+          "RTX 3090 24GiB sm_86+RTX 5060 Ti 16GiB sm_120");
+    CHECK(q4::cal_gpu_driver("").empty());
+    CHECK(q4::cal_gpu_driver("cpu").empty());
+    CHECK(!q4::cal_gpu_driver("cuda").empty());
+
+    const std::string d   = tmp_dir();
+    const std::string cal = d + "/nested/sub/cal.txt";  // verifies cal_put creates parent dirs
+    lane_cal_fake     be;
+    q4::gpu_lane_cal_request rq;
+    rq.cal_file          = cal;
+    rq.model_key         = "q4-test.gguf:4096";
+    rq.backend_name      = "cuda";
+    rq.engine            = "v1";
+    rq.host_gpu          = "RTX 5060 Ti 16GiB sm_120";
+    rq.host_driver       = "620.70.06";
+    rq.forced_threads    = 8;
+    rq.bench_tokens      = 6;
+    rq.per_cand_budget_s = 1.0;
+
+    std::ostringstream log;
+    const q4::gpu_lane_cal_result r1 = q4::calibrate_gpu_lane(be, rq, log);
+    CHECK(r1.applied && r1.measured && !r1.from_cache);
+    CHECK(r1.enabled && r1.threads == 8 && be.info().cpu_lane && be.info().n_threads == 8);
+    CHECK(be.inner.restore_points_held() == 0);
+    CHECK(std::filesystem::exists(std::filesystem::path(cal)));
+
+    // Second call hits cache without re-measuring (even with allow_measure = false)
+    be.set_cpu_lane(false, 0);
+    rq.allow_measure = false;
+    log.str("");
+    const q4::gpu_lane_cal_result r2 = q4::calibrate_gpu_lane(be, rq, log);
+    CHECK(r2.applied && !r2.measured && r2.from_cache && r2.enabled && r2.threads == 8);
+    CHECK(be.info().cpu_lane && be.info().n_threads == 8);
+
+    // Driver change invalidates cached record
+    q4::gpu_lane_cal_result probe;
+    CHECK(!q4::gpu_lane_cal_read(cal, rq.model_key, "cuda", "v1", rq.host_gpu, "621.00.00", be.info(), probe));
+    // Large VRAM residency shift invalidates cached record
+    q4::backend_info shifted = be.info();
+    shifted.experts_vram     = 200;
+    CHECK(!q4::gpu_lane_cal_read(cal, rq.model_key, "cuda", "v1", rq.host_gpu, rq.host_driver, shifted, probe));
+
+    // Remeasure when off is faster than on -> flips to disabled and updates cal store
+    be.delay_off_us  = 150;
+    be.delay_on_us   = 900;
+    rq.allow_measure = true;
+    rq.remeasure     = true;
+    const q4::gpu_lane_cal_result r3 = q4::calibrate_gpu_lane(be, rq, log);
+    CHECK(r3.applied && r3.measured && !r3.enabled && !be.info().cpu_lane);
+    CHECK(q4::gpu_lane_cal_read(cal, rq.model_key, "cuda", "v1", rq.host_gpu, rq.host_driver, be.info(), probe) &&
+          !probe.enabled);
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +387,7 @@ int main() {
     test_replace_and_keep();
     test_atomic();
     test_lines();
+    test_gpu_cal();
     std::error_code ec;
     std::filesystem::remove_all(std::filesystem::path(run_dir()), ec);
     std::printf("cal: %d checks, %d failed\n", g_checks, g_fail);

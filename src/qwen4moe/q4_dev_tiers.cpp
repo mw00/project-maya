@@ -5,10 +5,14 @@
 
 #include "q4_dev_tiers.h"
 
+#include "q4_threads.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
@@ -333,17 +337,164 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, int direct_io)
+    : ops_(ops), plan_(plan), pin_cap_(pin_cap), direct_io_mode_(direct_io) {
     try {
-        build(T_cap, hot, n_threads);
+        build(T_cap, hot, n_threads, direct_io);
     } catch (...) {
         release_all();  // no destructor runs for a constructor that throws
         throw;
     }
 }
 
-void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads) {
+void q4_expert_tiers::open_direct_files(bool open_for_ram) {
+    int mode = direct_io_mode_;
+    if (const char * ev = std::getenv("MAYA_Q4_DIRECT_IO")) {
+        const std::string sv(ev);
+        if (sv == "0" || sv == "off" || sv == "false") {
+            mode = 0;
+        } else if (sv == "1" || sv == "on" || sv == "true") {
+            mode = 1;
+        } else if (sv == "auto") {
+            mode = -1;
+        }
+    }
+    if (mode == 0 || plan_.m == nullptr) {
+        return;
+    }
+    if (mode < 0 && ring_slots_ == 0 && !open_for_ram) {
+        return;
+    }
+    const q4::gguf_model_file & mf = plan_.m->file();
+    if (mf.n_parts() == 0 || mf.is_exl3()) {
+        return;
+    }
+    dfiles_.resize(mf.n_parts());
+    q4::os::direct_options dop;
+    dop.direct = true;
+    dop.hint   = q4::os::access_hint::random;
+    size_t n_direct = 0;
+    for (size_t p = 0; p < mf.n_parts(); ++p) {
+        const std::string & path = mf.part_path(p);
+        if (path.empty()) {
+            continue;
+        }
+        try {
+            dfiles_[p].reset(new q4::os::direct_file(path, dop));
+            if (dfiles_[p]->direct()) {
+                ++n_direct;
+            } else if (direct_note_.empty() && !dfiles_[p]->fallback_reason().empty()) {
+                direct_note_ = dfiles_[p]->fallback_reason();
+            }
+        } catch (const std::exception & ex) {
+            if (direct_note_.empty()) {
+                direct_note_ = ex.what();
+            }
+            dfiles_[p].reset();
+        }
+    }
+    direct_active_ = n_direct > 0;
+    if (!direct_active_) {
+        // Keep handles closed when O_DIRECT was refused (mmap memcpy stays zero-copy against page cache).
+        dfiles_.clear();
+        return;
+    }
+    const int n_io = std::max(1, std::min(8, threads_));
+    if (n_io > 1) {
+        io_pool_.reset(new q4::thread_pool(n_io, q4::numa::mode::off));
+    }
+    io_bounce_.resize((size_t) n_io);
+}
+
+q4_expert_tiers::read_job q4_expert_tiers::make_read_job(uint8_t * dst, const table & tb, size_t e) const {
+    read_job j;
+    j.dst = dst;
+    j.src = tb.t->expert_src(e);
+    j.n   = tb.t->expert_size(e);
+    // Experts from a separate external MTP file live in model::mtp_file(), not model::file()'s parts.
+    if (tb.layer >= (int) plan_.n_layer && plan_.m != nullptr && plan_.m->mtp_file() != nullptr) {
+        return j;
+    }
+    uint32_t part = 0;
+    uint64_t foff = UINT64_MAX;
+    uint64_t fsz  = 0;
+    if (direct_active_ && tb.t->expert_file_loc(e, part, foff, fsz) && fsz == j.n && part < dfiles_.size() &&
+        dfiles_[part] && dfiles_[part]->direct()) {
+        j.part     = part;
+        j.file_off = foff;
+    }
+    return j;
+}
+
+void q4_expert_tiers::run_reads(const std::vector<read_job> & jobs) {
+    if (jobs.empty()) {
+        return;
+    }
+    bool any_direct = false;
+    for (const read_job & j : jobs) {
+        if (j.file_off != UINT64_MAX) {
+            any_direct = true;
+            break;
+        }
+    }
+    if (!any_direct) {
+        std::vector<copy_job> cj;
+        cj.reserve(jobs.size());
+        for (const read_job & j : jobs) {
+            cj.push_back({j.dst, j.src, j.n});
+        }
+        run_copies(cj, threads_);
+        return;
+    }
+    std::atomic<uint64_t> n_dir{0}, b_dir{0};
+    auto exec_one = [&](size_t wslot, const read_job & j) {
+        if (j.file_off == UINT64_MAX || j.part >= dfiles_.size() || !dfiles_[j.part]) {
+            std::memcpy(j.dst, j.src, (size_t) j.n);
+            return;
+        }
+        q4::os::direct_file & df    = *dfiles_[j.part];
+        const size_t          align = std::max<size_t>(4096u, df.alignment());
+        uint64_t              woff  = 0;
+        size_t                wlen  = 0;
+        q4::os::direct_file::window(j.file_off, (size_t) j.n, align, woff, wlen);
+        // Clamp window read length to the file size if the last sector extends past EOF; direct_file::read handles
+        // aligned tail reads safely against EOF while reading straight into our page-aligned host_buffer.
+        q4::os::host_buffer & buf = io_bounce_[wslot];
+        if (buf.size() < wlen) {
+            q4::os::host_alloc_options ha;
+            ha.check_commit = false;
+            buf             = q4::os::host_buffer(wlen, ha);
+        }
+        const size_t got = df.read(buf.data(), wlen, woff);
+        const size_t lead = (size_t) (j.file_off - woff);
+        if (got < lead + (size_t) j.n) {
+            throw error("q4_expert_tiers: short Direct I/O read from " + df.path());
+        }
+        std::memcpy(j.dst, static_cast<const uint8_t *>(buf.data()) + lead, (size_t) j.n);
+        n_dir.fetch_add(1, std::memory_order_relaxed);
+        b_dir.fetch_add(j.n, std::memory_order_relaxed);
+    };
+    const size_t n_workers = io_pool_ ? (size_t) io_pool_->size() : 1u;
+    if (n_workers <= 1 || jobs.size() <= 1) {
+        for (const read_job & j : jobs) {
+            exec_one(0, j);
+        }
+    } else {
+        const size_t nw = std::min(n_workers, jobs.size());
+        io_pool_->parallel_for((int64_t) nw, [&](int64_t a, int64_t b) {
+            for (int64_t w = a; w < b; ++w) {
+                for (size_t i = (size_t) w; i < jobs.size(); i += nw) {
+                    exec_one((size_t) w, jobs[i]);
+                }
+            }
+        }, 1);
+    }
+    direct_reads_ += n_dir.load(std::memory_order_relaxed);
+    direct_bytes_ += b_dir.load(std::memory_order_relaxed);
+}
+
+void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads, int direct_io) {
+    direct_io_mode_        = direct_io;
     q4w_plan &          plan = plan_;
     const q4::hparams & hp   = plan.m->hp();
     n_expert_              = hp.n_expert;
@@ -500,21 +651,25 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         break;
     }
 
-    // the RAM tier's copies from the mapped file, and its table entries
-    std::vector<copy_job> jobs;
+    // Open Direct I/O handles when drive-tier exists (auto) or explicitly requested (direct_io=on)
+    open_direct_files(!placed.empty() && direct_io_mode_ == 1);
+
+    // the RAM tier's copies from the model file (Direct I/O when requested, else mapped file), and its table entries
+    std::vector<read_job> jobs;
+    jobs.reserve(placed.size() * 2);
     for (const placed_t & p : placed) {
         const uint32_t il = p.x / n_expert_, e = p.x % n_expert_;
         uint8_t *      at = chunks[p.chunk].first + p.off;
         for (size_t ti : layer_tabs_[il]) {
             table & tb = tabs_[ti];
-            jobs.push_back({at + tb.off, tb.t->expert_src(e), tb.t->expert_size(e)});
+            jobs.push_back(make_read_job(at + tb.off, tb, e));
             tb.addr[e] = at + tb.off;
         }
     }
     for (const auto & c : chunks) {
         ram_bytes_ += c.second;
     }
-    run_copies(jobs, threads_);
+    run_reads(jobs);
     for (size_t x = 0; x < n_all; ++x) {
         ++n_[(int) tier_[x]];
     }
@@ -598,7 +753,7 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
     std::stable_sort(cand.begin(), cand.end(), [](const swap_t & a, const swap_t & b) { return a.gain > b.gain; });
     std::vector<uint8_t>  dirty(tabs_.size(), 0), touched(n_all, 0);
     bool                  drained = false;
-    std::vector<copy_job> jobs;
+    std::vector<read_job> jobs;
     int                   made = 0;
     for (const swap_t & s : cand) {
         const size_t xu = (size_t) s.il * n_expert_ + s.up, xd = (size_t) s.il * n_expert_ + s.down;
@@ -659,7 +814,7 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
             for (size_t ti : layer_tabs_[s.il]) {
                 table &   tb = tabs_[ti];
                 uint8_t * p  = const_cast<uint8_t *>(tb.addr[s.down]);
-                jobs.push_back({p, tb.t->expert_src(s.up), tb.t->expert_size(s.up)});
+                jobs.push_back(make_read_job(p, tb, s.up));
                 tb.addr[s.up]   = p;
                 tb.addr[s.down] = nullptr;
                 tb.cap[s.up]    = tb.cap[s.down];
@@ -673,7 +828,7 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
         ++promotions_;
         ++made;
     }
-    run_copies(jobs, threads_);
+    run_reads(jobs);
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {
             write_table(l, tabs_[ti]);
@@ -789,7 +944,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
     file_reads_ += (uint64_t) miss.size();
     ops_.sync(l);  // the work queued before may still read the slots about to be reused
     std::vector<uint8_t>  dirty(tabs_.size(), 0);
-    std::vector<copy_job> jobs;
+    std::vector<read_job> jobs;
     for (int32_t e : miss) {
         int32_t  best = -1;
         uint64_t when = UINT64_MAX;
@@ -818,7 +973,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         uint8_t * slot = slot_[(size_t) best];
         for (size_t ti : layer_tabs_[(size_t) il]) {
             table & tb = tabs_[ti];
-            jobs.push_back({slot + tb.off, tb.t->expert_src(e), tb.t->expert_size(e)});
+            jobs.push_back(make_read_job(slot + tb.off, tb, (size_t) e));
             tb.addr[(size_t) e] = slot + tb.off;
             dirty[ti]           = 1;
         }
@@ -826,7 +981,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         slot_used_[(size_t) best]  = calls_;
         where_[x0 + (size_t) e]    = best;
     }
-    run_copies(jobs, threads_);
+    run_reads(jobs);
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {
             write_table(l, tabs_[ti]);

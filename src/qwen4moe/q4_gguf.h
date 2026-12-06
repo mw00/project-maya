@@ -101,6 +101,7 @@ struct gguf_tensor {
     int64_t         ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
     uint32_t        type   = 0;             // ggml type id
     uint64_t        offset = 0;             // offset in its part's data section
+    uint64_t        file_offset = UINT64_MAX;  // absolute byte offset in part_path(part), or UINT64_MAX if synthesized
     uint32_t        part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t * data   = nullptr;       // mapped bytes
     uint64_t        nbytes = 0;

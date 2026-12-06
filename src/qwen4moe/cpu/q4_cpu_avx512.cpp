@@ -578,6 +578,19 @@ void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t 
     }
 }
 
+static void fitq_tile16_avx512(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16) {
+    for (int64_t t = 0; t < T; ++t) {
+        const float * xt = x + t * xs;
+        float *       at = acc16 + t * 16;
+        const __m512  xv = _mm512_loadu_ps(xt);
+        for (int r = 0; r < 16; ++r) {
+            const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q256 + r * 16));
+            const __m512  w = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b));
+            at[r] += _mm512_reduce_add_ps(_mm512_mul_ps(w, xv));
+        }
+    }
+}
+
 }  // namespace
 
 #endif  // Q4_CPU_AVX512_KERNELS
@@ -597,6 +610,7 @@ void register_avx512(kernel_table & t, const cpu_features & f, char * extras, si
     t.type[wt::IQ2_XXS] = {zmv256<z_iq2_xxs>, zgemm256<z_iq2_xxs>};
     t.type[wt::IQ2_XS]  = {zmv256<z_iq2_xs>, zgemm256<z_iq2_xs>};
     t.type[wt::IQ1_S]   = {zmv256<z_iq1_s>, zgemm256<z_iq1_s>};
+    t.fitq_tile16       = fitq_tile16_avx512;
 #if defined(Q4_CPU_CC_AVX512VNNI)
     if (f.avx512vnni) {
         t.type[wt::Q8_0]   = {zdot32v_q8_0, zgemm32v_q8_0};

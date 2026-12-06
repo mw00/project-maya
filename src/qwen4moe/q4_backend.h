@@ -104,6 +104,8 @@ struct backend_info {
     bool        tp_heads      = false;  // by heads (else by the large matrices' rows)
     bool        graphs        = false;  // decode graphs
     bool        hot_cache     = false;  // experts move up a tier as the routing shows them hot
+    bool        cpu_lane      = false;  // hybrid CPU compute lane for non-VRAM experts
+    bool        direct_io     = false;  // Direct I/O (O_DIRECT / NO_BUFFERING) SSD reads for drive-tier experts
     std::vector<backend_vram> vram;     // per-GPU memory breakdown (empty on CPU backend)
 };
 
@@ -308,6 +310,15 @@ class backend {
         (void) p_min;
         out.clear();
         return 0;
+    }
+
+    // --- runtime tuning hooks (optional; used by GPU auto-calibration without reloading weights) -----------------
+    // True when a GPU backend has non-VRAM experts that can be toggled between GPU zero-copy and CPU compute lane.
+    virtual bool cpu_lane_tunable() const { return false; }
+    // Switches the hybrid CPU compute lane on or off in place (threads > 0 resizes its pool; 0 keeps current).
+    virtual void set_cpu_lane(bool on, int threads = 0) {
+        (void) on;
+        (void) threads;
     }
 
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------

@@ -953,13 +953,23 @@ void test_choice() {
     rq.model_key = "c:3";
     rq.requests  = {{14, 24, 34, 44, 54, 64}, {15, 25, 35}};
     rq.max_new   = 40;
-    const q4::backend_factory make = [](bool) {
+    int make_calls = 0;
+    const q4::backend_factory make = [&](bool) {
+        ++make_calls;
         std::unique_ptr<draft_fake> f(new draft_fake());
         f->ngram = true;
         return std::unique_ptr<q4::backend>(std::move(f));
     };
-    const q4::drafting_choice d = q4::choose_drafting(rq, make, log);
+    std::unique_ptr<q4::backend> reused;
+    bool                         reused_mtp = false;
+    const q4::drafting_choice    d = q4::choose_drafting(rq, make, log, &reused, &reused_mtp);
     CHECKF(log.str().find("measured this PC once in") != std::string::npos, "%s", log.str().c_str());
+    CHECKF(make_calls == 2, "expected 2 backend loads (no-mtp + mtp), got %d", make_calls);
+    if (d.mtp) {
+        CHECK(reused != nullptr && reused_mtp);
+    } else {
+        CHECK(reused == nullptr);
+    }
     q4::drafting_choice back;
     CHECK(q4::cal_read(cal, "c:3", "cpu", "v1", back, nullptr) && back.mtp == d.mtp && back.lookup == d.lookup);
     std::printf("choice: %s\n", d.why.c_str());

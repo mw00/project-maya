@@ -257,8 +257,16 @@ class Writing(Base):
     def test_what_it_does_not_have_yet(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
-        with self.assertRaisesRegex(ValueError, "one request at a time"):
-            M.apply(cfg, {"parallel": 2})
+        # --parallel supports 1..8 concurrent batched requests; out-of-range values are refused
+        out = M.apply(cfg, {"parallel": 4})
+        self.assertEqual(M.flag(out["args"], "--parallel"), "4")
+        self.assertEqual(M.settings_of(out)["parallel"], 4)
+        out8 = M.apply(cfg, {"parallel": 8})
+        self.assertEqual(M.flag(out8["args"], "--parallel"), "8")
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"parallel": 9})
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"parallel": 0})
         with self.assertRaisesRegex(ValueError, "text only"):
             M.apply(cfg, {"images": True})
         M.apply(cfg, {"parallel": 1, "images": False})                     # (what it is: fine)

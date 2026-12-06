@@ -123,6 +123,9 @@ using gemm_fn = void (*)(const void * w, size_t rb, int64_t nr, const act_row * 
 // block; q8_256: one per 16 values). Must give exactly the bytes the generic quantizer gives (see act_format).
 using quant_fn = void (*)(const float * x, int64_t n, int8_t * q, float * d, int16_t * s);
 
+// One 16x16 unsigned-byte FITQ weight tile accumulated into acc[t * 16 + r] += sum_{i<16} q[r*16 + i] * x[t*xs + i].
+using fitq_tile16_fn = void (*)(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16);
+
 struct type_kernels {
     vec_dot_fn dot;
     gemm_fn    gemm;  // optional; without it the dispatcher calls dot for each (row, token)
@@ -132,8 +135,9 @@ struct type_kernels {
 // replaces a type's {dot, gemm} pair only when the ISA file set its dot (a gemm alone is ignored, so a type never
 // mixes one lane's dot with another lane's gemm). quant[] entries replace the generic quantizers.
 struct kernel_table {
-    type_kernels type[wt::COUNT];
-    quant_fn     quant[k_act_formats];
+    type_kernels   type[wt::COUNT];
+    quant_fn       quant[k_act_formats];
+    fitq_tile16_fn fitq_tile16;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -503,6 +503,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // ---- the globals (q4_ref.cpp:454-463)
     p.host.tok_embd  = b.mat(w.tok_embd, -1);
     p.host.output    = b.mat(w.output, -1);
+    if (opt.mtp && w.mtp_output != nullptr) {
+        p.host.mtp_output = (w.mtp_output == w.output) ? p.host.output : b.mat(w.mtp_output, (int) hp.n_layer);
+    }
     p.host.head_norm = b.vec(w.hc_head_norm, -1);
     p.host.head_down = b.mat(w.hc_head_down, -1);
     p.host.head_up   = b.mat(w.hc_head_up, -1);
@@ -589,6 +592,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
         mark(p.host.output);
+        if (p.host.mtp_output.data != nullptr && p.host.mtp_output.data != p.host.output.data) {
+            mark(p.host.mtp_output);
+        }
     }
     // a split tensor's bytes on part q's device (its share of the rows, and room for the packing)
     auto part_bytes = [](const q4w_tensor & e, uint64_t n, size_t q) {
@@ -1846,9 +1852,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             p.dev_ep[(size_t) d].layers.push_back(L);
         }
     }
-    p.dev.tok_embd  = mat(p.host.tok_embd);
-    p.dev.output    = mat(p.host.output);
-    p.dev.head_down = mat(p.host.head_down);
+    p.dev.tok_embd   = mat(p.host.tok_embd);
+    p.dev.output     = mat(p.host.output);
+    p.dev.mtp_output = (p.host.mtp_output.data == p.host.output.data) ? p.dev.output : mat(p.host.mtp_output);
+    p.dev.head_down  = mat(p.host.head_down);
     p.dev.head_up   = mat(p.host.head_up);
     p.dev.head_norm = vec(p.host.head_norm);
     // symmetric TP2 views on device 1 (trunk HC, wo/ssm_out, PLE, router, head mixer)
@@ -2045,6 +2052,29 @@ const uint8_t * q4w_tensor::expert_src(size_t x) const {
 }
 
 uint64_t q4w_tensor::expert_size(size_t x) const { return fq != nullptr ? fq->mats.at(x).span_bytes : expert_bytes; }
+
+bool q4w_tensor::expert_file_loc(size_t x, uint32_t & part, uint64_t & file_off, uint64_t & bytes) const {
+    if (t == nullptr) {
+        return false;
+    }
+    if (fq != nullptr) {
+        const q4::fitq_mat & m = fq->mats.at(x);
+        if (m.span_offset == UINT64_MAX) {
+            return false;
+        }
+        part     = t->part;
+        file_off = m.span_offset;
+        bytes    = m.span_bytes;
+        return true;
+    }
+    if (t->file_offset == UINT64_MAX) {
+        return false;
+    }
+    part     = t->part;
+    file_off = t->file_offset + (uint64_t) x * expert_bytes;
+    bytes    = expert_bytes;
+    return true;
+}
 
 void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     for (auto it = p.allocs.rbegin(); it != p.allocs.rend(); ++it) {

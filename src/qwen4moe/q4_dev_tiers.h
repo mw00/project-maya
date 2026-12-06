@@ -29,10 +29,15 @@
 #include "q4_os.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace q4 {
+class thread_pool;
+}
 
 struct q4_mem_knobs {
     uint64_t    vram_cap         = 0;   // device bytes at most (0: no cap)
@@ -99,9 +104,10 @@ class q4_expert_tiers {
     // a ring of max(1, min(experts of a layer on the drive, T_cap * k)) slots (when the ring cannot be pinned, the
     // RAM tier's coldest chunks are given back to the drive tier until it can), and the device tables are written.
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
-    // past it fails as a refused pin does; tests).
+    // past it fails as a refused pin does; tests). direct_io: -1 auto (O_DIRECT / NO_BUFFERING when drive-tier exists),
+    // 0 off (mapped memory memcpy only), 1 on (also use direct I/O when loading RAM-tier experts).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, int direct_io = -1);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -127,6 +133,14 @@ class q4_expert_tiers {
     // these tiers do not hold or an expert with no address.
     const uint8_t * expert(const void * table, int64_t e) const;
 
+    // Current residency tier of expert e in planned layer il (reflects live adapt() promotions).
+    q4w_tier expert_tier(int il, int64_t e) const {
+        if (il < 0 || (uint32_t) il >= n_planned_ || e < 0 || (uint64_t) e >= n_expert_) {
+            return q4w_tier::vram;
+        }
+        return tier_[(size_t) il * n_expert_ + (size_t) e];
+    }
+
     // pinned mapped host memory the device reads in place (the KV pages in RAM); freed with the tiers
     void * map_alloc(uint64_t bytes);
 
@@ -143,7 +157,11 @@ class q4_expert_tiers {
     uint64_t vram_hits() const { return routed_[0]; }    // routed selections served from VRAM
     uint64_t ram_fetches() const { return routed_[1]; }  // routed selections served from pinned RAM
     uint64_t file_picks() const { return routed_[2]; }   // routed selections whose home is the model file
-    uint64_t file_reads() const { return file_reads_; }  // actual mapped-file reads (drive ring misses)
+    uint64_t file_reads() const { return file_reads_; }  // actual mapped-file / Direct I/O reads (drive ring misses)
+    bool     direct_io_active() const { return direct_active_; }
+    uint64_t direct_reads() const { return direct_reads_; }
+    uint64_t direct_bytes() const { return direct_bytes_; }
+    const std::string & direct_io_note() const { return direct_note_; }
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
 
@@ -159,8 +177,18 @@ class q4_expert_tiers {
         // experts are records of their own sizes; a RAM place or a ring slot holds any expert of the tensor)
         std::vector<uint64_t>        cap;
     };
+    struct read_job {
+        uint8_t *       dst      = nullptr;
+        const uint8_t * src      = nullptr;
+        uint64_t        n        = 0;
+        uint32_t        part     = 0;
+        uint64_t        file_off = UINT64_MAX;
+    };
     void   write_table(const q4_launch & l, table & t);
-    void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
+    void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads, int direct_io);
+    void   open_direct_files(bool open_for_ram);
+    void   run_reads(const std::vector<read_job> & jobs);
+    read_job make_read_job(uint8_t * dst, const table & tb, size_t e) const;
     void * pin(uint64_t bytes);  // pinned mapped host memory, within pin_cap_
     void   unpin(void * p);
     void   release_all() noexcept;
@@ -188,6 +216,13 @@ class q4_expert_tiers {
     uint64_t                              routed_[3] = {0, 0, 0};  // routed selections in prepare(): [vram, ram, file]
     uint64_t                              file_reads_ = 0;         // actual file reads into the drive ring
     int                                   threads_ = 1;
+    int                                   direct_io_mode_ = -1;
+    bool                                  direct_active_  = false;
+    std::string                           direct_note_;
+    std::vector<std::unique_ptr<q4::os::direct_file>> dfiles_;
+    std::unique_ptr<q4::thread_pool>      io_pool_;
+    std::vector<q4::os::host_buffer>      io_bounce_;  // per-worker page-aligned O_DIRECT bounce buffers
+    uint64_t                              direct_reads_ = 0, direct_bytes_ = 0;
     std::vector<uint64_t>                 counts_;
     // the hot cache (adapt)
     std::vector<uint64_t>                 counts_seen_;  // counts_ at the last adapt

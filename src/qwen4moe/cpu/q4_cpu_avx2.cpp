@@ -56,6 +56,28 @@ namespace cpu {
 
 namespace {
 #include "q4_cpu_x86_avx2.inc"
+
+static void fitq_tile16_avx2(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16) {
+    for (int64_t t = 0; t < T; ++t) {
+        const float * xt = x + t * xs;
+        float *       at = acc16 + t * 16;
+        const __m256  x0 = _mm256_loadu_ps(xt);
+        const __m256  x1 = _mm256_loadu_ps(xt + 8);
+        for (int r = 0; r < 16; ++r) {
+            const uint8_t * qr = q256 + r * 16;
+            const __m128i   b  = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qr));
+            const __m256    w0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+            const __m256    w1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b, 8)));
+            const __m256    s  = _mm256_add_ps(_mm256_mul_ps(w0, x0), _mm256_mul_ps(w1, x1));
+            const __m128    lo = _mm256_castps256_ps128(s);
+            const __m128    hi = _mm256_extractf128_ps(s, 1);
+            __m128          p  = _mm_add_ps(lo, hi);
+            p                  = _mm_add_ps(p, _mm_movehl_ps(p, p));
+            p                  = _mm_add_ss(p, _mm_shuffle_ps(p, p, 1));
+            at[r] += _mm_cvtss_f32(p);
+        }
+    }
+}
 }  // namespace
 
 #endif  // Q4_CPU_AVX2_KERNELS
@@ -84,6 +106,7 @@ void register_avx2(kernel_table & t, const cpu_features & f, char * extras, size
     t.type[wt::IQ2_S]   = {dot256<t_iq2_s>, gemm256<t_iq2_s>};
     t.type[wt::IQ1_S]   = {dot256<t_iq1_s>, gemm256<t_iq1_s>};
     t.type[wt::IQ1_M]   = {dot256<t_iq1_m>, gemm256<t_iq1_m>};
+    t.fitq_tile16       = fitq_tile16_avx2;
 #endif
 }
 

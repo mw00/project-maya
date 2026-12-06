@@ -331,7 +331,10 @@ struct gpu_backend_options {
     bool               graphs       = false;
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
-    int                lane_threads = 0;              // CPU lane threads (0: hardware threads - 1)
+    int                lane_threads = 0;              // CPU lane threads (0: physical cores - 2)
+    int                cpu_lane     = -1;             // hybrid CPU compute lane on GPU: -1 auto, 0 off, 1 on
+    int                cpu_lane_max_t = 8;            // max step T using CPU lane for non-VRAM experts
+    int                direct_io    = -1;             // Direct I/O SSD reads: -1 auto, 0 off, 1 on
     int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     // KV streaming: the KV pages in pinned RAM (read in place by the GPU) but every sequence's newest kv_resident
     // cells in VRAM, older pages moving out as it grows. -1 auto (when the plan puts the KV pages in RAM: a long

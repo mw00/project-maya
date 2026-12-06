@@ -214,6 +214,14 @@ struct q4_step_input {
     int32_t         flags  = 0;        // q4_step_mtp, q4_step_repeatable; the builder sets embd and tok_rows
 };
 
+// One sequence's metadata within a multi-request batched decode step (T = B independent sequences, 1 token each).
+struct q4_batch_item {
+    int32_t slot    = 0;
+    int32_t n0      = 0;  // sequence length before this token
+    int32_t n_pools = 0;  // (n0 + 1) / kpool
+    int32_t pool0   = 0;  // n0 / kpool
+};
+
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
@@ -253,6 +261,13 @@ class q4_step_builder {
     // builder made without MTP (or without room for one input), a token outside the vocabulary, a position that does
     // not come after the memory's last cell, a slot out of range or a misaligned record.
     q4_step build_draft(q4_cells & mtp_cells, int32_t tok, int32_t pos, int32_t slot, int32_t flags, uint8_t * rec);
+
+    // Packs B independent single-token decode inputs (one per sequence slot) into a single T = B step record for
+    // batched decode: appends each token's cell to seq_cells[b], computes per-sequence RoPE, PLE, and token embedding
+    // rows, fills out_items[0..B-1], and writes any newly completed pool RoPE rows to pool_rope_out[b * n_rot].
+    q4_step build_batch(q4_cells * const * seq_cells, const int32_t * tokens, const int32_t * slots, int32_t B,
+                        int32_t flags, uint8_t * rec, q4_batch_item * out_items, float * pool_rope_out,
+                        bool * any_pool_out = nullptr);
 
     // Fetches into the cache the PLE rows of each candidate token as the next input of `cells` (the decode-path
     // prefetch of 4.10: the top candidates, before sampling). Nothing without PLE or without a cache.

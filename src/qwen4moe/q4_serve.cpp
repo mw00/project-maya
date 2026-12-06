@@ -981,7 +981,8 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
         if (bi.tp > 1) {
             l += strf(" tp=%d tp_heads=%d", bi.tp, bi.tp_heads ? 1 : 0);
         }
-        l += strf(" graphs=%d hot_cache=%d", bi.graphs ? 1 : 0, bi.hot_cache ? 1 : 0);
+        l += strf(" graphs=%d hot_cache=%d cpu_lane=%d direct_io=%d", bi.graphs ? 1 : 0, bi.hot_cache ? 1 : 0,
+                  bi.cpu_lane ? 1 : 0, bi.direct_io ? 1 : 0);
     }
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
     l += " path=" + token_safe(opt.path);

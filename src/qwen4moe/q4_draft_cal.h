@@ -62,6 +62,7 @@ struct drafting_request {
     int64_t     max_new   = 48;     // tokens a measured request writes at most
     std::vector<std::vector<int32_t>> requests;  // the draft-ids file's
     int64_t     n_ctx = 0;       // requests that do not fit are left out
+    bool        strict_match = true;  // abort drafting on any greedy mismatch (CPU / --repeatable)
 };
 
 // Makes a backend with or without the MTP block running (a measurement compares both; one that drafts with the
@@ -69,8 +70,10 @@ struct drafting_request {
 using backend_factory = std::function<std::unique_ptr<backend>(bool mtp)>;
 
 // Decides. `log` gets the lines above and warnings (`maya-qwen4moe: WARNING - ...`). Never throws for a bad cal-file
-// or a failed measurement: the choice then falls back and `why` says so.
-drafting_choice choose_drafting(const drafting_request & rq, const backend_factory & make, std::ostream & log);
+// or a failed measurement: the choice then falls back and `why` says so. When `reuse_out` is given and the last
+// measured backend matches the chosen `mtp` setting, it is moved there so the caller avoids reloading weights.
+drafting_choice choose_drafting(const drafting_request & rq, const backend_factory & make, std::ostream & log,
+                                std::unique_ptr<backend> * reuse_out = nullptr, bool * reuse_mtp_out = nullptr);
 
 // The cal-file's record for a model, backend and engine version, if it has one for this PC. `gpu` and `driver` are
 // the backend's (q4_cal.h's host key); empty on the CPU path.

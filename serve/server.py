@@ -2802,6 +2802,60 @@ def ik2_draft_ids(cfg: dict) -> Path | None:
         return None
 
 
+QWEN4MOE_DRAFT_PROMPTS = (
+    "Explain the difference between a mutex and a read-write lock in two short paragraphs.",
+    "Write a small Python function that merges overlapping integer intervals and returns them sorted.",
+    "Return a compact JSON object listing three HTTP status codes (200, 404, 503) with a short label for each.",
+)
+
+
+def qwen4moe_cal_file(cfg: dict) -> Path:
+    """Default per-model calibration store path in data/ when a qwen4moe config omits --cal-file."""
+    args = cfg.get("args") or []
+    src = models.flag(args, "--model") or models.flag(args, "--gguf") or models.flag(args, "-m") or cfg.get("model_name") or "default"
+    tag = hashlib.md5(str(src).encode("utf-8")).hexdigest()[:10]
+    return ROOT / "data" / f"qwen4moe-calibration-{tag}.txt"
+
+
+def qwen4moe_draft_ids(cfg: dict) -> Path | None:
+    """Render and cache representative Qwen4 prompts into token ID lines for maya-qwen4moe --drafting auto."""
+    tdir = Path(cfg.get("tokenizer") or "")
+    vocab, tpl = tdir / "vocab.json", tdir / "chat_template.jinja"
+    if not cfg.get("tokenizer") or not vocab.is_file() or not tpl.is_file():
+        return None
+    try:
+        tag = hashlib.md5(vocab.read_bytes() + tpl.read_bytes() + repr(QWEN4MOE_DRAFT_PROMPTS).encode()).hexdigest()[:10]
+    except OSError:
+        return None
+    path = ROOT / "data" / f"qwen4moe-draft-ids-{tag}.txt"
+    if path.is_file():
+        return path
+    try:
+        from serve.frontend import ChatTemplate
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
+        tok = load_qwen4_tokenizer(tdir)
+        if tok is None:
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer.from_dir(tdir)
+        chat = ChatTemplate(tpl)
+        lines = []
+        for q in QWEN4MOE_DRAFT_PROMPTS:
+            text = chat.render([{"role": "user", "content": q}], enable_thinking=False)
+            ids = tok.encode(text, parse_special=True)
+            if ids:
+                lines.append(",".join(map(str, ids)))
+        if not lines:
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("# maya-qwen4moe: calibration prompts in the model chat template (one comma-separated line each)\n"
+                       + "\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+    except Exception:  # noqa: BLE001 - fall back to engine default if tokenizer cannot render
+        return None
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -2865,6 +2919,17 @@ def child_env(cfg: dict) -> dict:
             ids = ik2_draft_ids(cfg)
             if ids is not None:
                 env["IK2_DRAFT_IDS"] = str(ids)
+    # Qwen4 MoE (maya-qwen4moe): auto-calibration store and chat-templated calibration prompts for --drafting auto
+    if models.family(cfg) == "qwen4moe":
+        q4_args = cfg.get("args") or []
+        if "--ignore-cal" not in q4_args:
+            if "--cal-file" not in q4_args:
+                env.setdefault("MAYA_Q4_CAL_FILE", str(qwen4moe_cal_file(cfg)))
+            if models.flag(q4_args, "--drafting", "auto") == "auto" and "MAYA_Q4_DRAFT_IDS" not in env \
+                    and "--draft-ids" not in q4_args:
+                ids = qwen4moe_draft_ids(cfg)
+                if ids is not None:
+                    env["MAYA_Q4_DRAFT_IDS"] = str(ids)
     dirs =[d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"

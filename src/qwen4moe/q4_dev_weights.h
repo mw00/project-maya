@@ -110,7 +110,7 @@ struct q4w_layer {
 // Every descriptor of the model: once over the mapped file (host pointers), once over the devices.
 struct q4w_views {
     std::vector<q4w_layer> layers;  // the planned layers, in order
-    q4_wdesc               tok_embd, output, head_down, head_up;
+    q4_wdesc               tok_embd, output, mtp_output, head_down, head_up;
     q4w_vec                head_norm;
 };
 
@@ -151,6 +151,8 @@ struct q4w_tensor {
     // expert x's bytes in the mapped file (a FITQ tensor: its record's span)
     const uint8_t * expert_src(size_t x) const;
     uint64_t        expert_size(size_t x) const;
+    // exact file location (part index, absolute byte offset, byte length) for Direct I/O reads; false if not file-backed
+    bool            expert_file_loc(size_t x, uint32_t & part, uint64_t & file_off, uint64_t & bytes) const;
 };
 
 struct q4w_options {

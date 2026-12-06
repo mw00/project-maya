@@ -52,8 +52,9 @@ struct fitq_mat {
     const uint16_t * s_row     = nullptr; // FP16 [N]
     const uint32_t * out_signs = nullptr; // [ceil(N / 32)] when rot_out > 1
     const uint32_t * in_signs  = nullptr; // [ceil(K / 32)] when rot_in > 1 (shared by an input group)
-    const uint8_t *  span      = nullptr; // the record's parts in the file: from its first part's start ..
-    uint64_t         span_bytes = 0;      // .. to its last part's end (what the expert tiers place)
+    const uint8_t *  span        = nullptr;     // the record's parts in the file: from its first part's start ..
+    uint64_t         span_bytes  = 0;           // .. to its last part's end (what the expert tiers place)
+    uint64_t         span_offset = UINT64_MAX;  // absolute byte offset of span in the .fitq file (Direct I/O)
 };
 
 // One shard of a lookup table: R rows of d values.

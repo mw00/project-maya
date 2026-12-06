@@ -642,7 +642,8 @@ parsed_file parse_file(const std::string & path) {
         if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
             throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
         }
-        ti.data = mf.data() + data_off + ti.offset;
+        ti.data        = mf.data() + data_off + ti.offset;
+        ti.file_offset = data_off + ti.offset;
     }
     return pf;
 }

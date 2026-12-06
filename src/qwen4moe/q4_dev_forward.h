@@ -24,6 +24,9 @@
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
+namespace q4 {
+class thread_pool;
+}
 
 // Tensor parallel by heads (q4w_plan::head_tp): one device's part of the trunk's attention and gated DeltaNet layers -
 // its heads' projections (the plan's heads_dev[dev]), its heads' state and K/V in the local layouts (q4_fwd::htp_sl,
@@ -34,6 +37,7 @@ struct q4_fwd_htp {
     int                            dev         = 0;
     const std::vector<q4w_layer> * views       = nullptr;  // [n_planned]: this device's heads of each trunk layer
     uint8_t *                      rec         = nullptr;  // the step record (entry 0: q4_fwd::rec)
+    q4_step *                      batch_steps = nullptr;  // [n_slots] per-slot T=1 step headers (batched decode)
     uint8_t *                      state       = nullptr;  // [n_slots][htp_sl->slot_bytes]
     uint8_t *                      pages       = nullptr;  // [pages][htp_kl->page_bytes] (streaming: n_dev_pages)
     uint8_t *                      pages_host  = nullptr;  // KV streaming: page n_dev_pages + i at + i * page_bytes
@@ -309,6 +313,11 @@ struct q4_fwd {
     float *                spec_snap_last_h      = nullptr;  // [K][hc_dim] (dev 0)
     // MTP GPU draft_pick output buffers ([20] on dev 0, [10] on dev 1)
     q4a_top *              draft_top[2]          = { nullptr, nullptr };
+    // Separate-file external MTP drafter: device copy of mtp_tok_embd rows [T_cap][E] when distinct from trunk tok_embd
+    float *                mtp_embd              = nullptr;
+    // Multi-request batched decode: pre-populated per-slot T=1 headers [n_slots] and per-item pool RoPE [n_slots][n_rot]
+    q4_step *              batch_steps           = nullptr;
+    float *                batch_pool_rope       = nullptr;
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
@@ -317,6 +326,17 @@ struct q4_fwd {
     std::vector<int32_t> h_i;
     // GPU-planned all-VRAM MoE selections counter (moe_fast_gpu / moe_sym; null when unused)
     uint64_t *           gpu_vram_picks = nullptr;
+    // Hybrid CPU compute lane on GPU (computes non-VRAM experts on host concurrently with GPU VRAM experts)
+    bool                 cpu_lane       = false;
+    bool                 cpu_lane_force = false;  // explicit --cpu-lane on (allows deterministic FITQ/EXL3 under repeatable)
+    int32_t              cpu_lane_max_t = 8;
+    q4::thread_pool *    lane_pool      = nullptr;
+    float *              lane_h_cur     = nullptr;  // pinned host [cpu_lane_max_t][E]
+    float *              lane_h_out     = nullptr;  // pinned host [cpu_lane_max_t * k0][E]
+    int32_t *            lane_h_idx     = nullptr;  // pinned host [cpu_lane_max_t * k0]
+    float *              lane_d_out     = nullptr;  // device [cpu_lane_max_t * k0][E]
+    int32_t *            lane_d_idx     = nullptr;  // device [cpu_lane_max_t * k0]
+    uint64_t *           cpu_lane_picks = nullptr;
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
@@ -329,6 +349,11 @@ std::vector<uint64_t> q4_dev_forward_sym_bufs(const q4::model & m, int32_t T_cap
 // i paired with the trunk's residual of input i - 1, the first with the slot's last_h before the step). The host
 // header st must be the record's. Throws q4::error.
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
+
+// Multi-request batched decode step: runs T = n_items independent sequences (1 token each) sharing all weight
+// projections, hyper-connections, router, MoE (VRAM/EP/CPU-lane), norms, and output head while updating each
+// sequence's own GDN/PLE/KV/QSA/last_h slot independently. Writes n_items rows of logits to f.logits.
+void q4_dev_forward_batch_step(q4_fwd & f, const q4_step & st, const q4_batch_item * items, int32_t n_items);
 
 // One draft step of the MTP block (q4_ref.cpp mtp_step): the record's single input (its token row) with the hc-wide
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to

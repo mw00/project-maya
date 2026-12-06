@@ -15,6 +15,7 @@
 #include "gpu/q4a_mm.h"
 #include "gpu/q4a_moe.h"
 #include "gpu/q4a_norm.h"
+#include "q4_dev_lane.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 
@@ -103,12 +104,14 @@ q4_wdesc expert_view(const q4_fwd & f, const q4_wdesc & w, int64_t e) {
 }
 
 struct runner {
-    q4_fwd &            f;
-    const q4_step &     st;
-    const q4::hparams & hp;
-    dims                d;
-    int64_t             T;
-    float * const *     cur_buf = nullptr;
+    q4_fwd &              f;
+    const q4_step &       st;
+    const q4::hparams &   hp;
+    dims                  d;
+    int64_t               T;
+    float * const *       cur_buf = nullptr;
+    const q4_batch_item * batch   = nullptr;
+    int32_t               n_batch = 0;
 
     float * B(int i) const { return (cur_buf != nullptr ? cur_buf : f.buf.data())[(size_t) i]; }
 
@@ -347,6 +350,17 @@ struct runner {
         return a;
     }
 
+    q4a_fb fb_item(int32_t op, int32_t b) const {
+        q4a_fb a = fb0(op);
+        a.T       = 1;
+        a.n0      = batch[b].n0;
+        a.slot    = batch[b].slot;
+        a.n_pools = batch[b].n_pools;
+        a.pool0   = batch[b].pool0;
+        a.step    = nullptr;
+        return a;
+    }
+
     q4a_state state_at(uint64_t off) const {
         q4a_state s{};
         s.base       = f.state;
@@ -386,13 +400,13 @@ struct runner {
 
     // KV streaming in a prompt step: pages lo .. hi-1 of the step's slot, layer il's region, into the VRAM stage;
     // returns the view of the stage (page k at k * region bytes)
-    q4a_kv kv_staged(int il, const q4a_kv & kv, int32_t lo, int32_t hi) {
-        return kv_staged(kv_region(il), kv, lo, hi, f.kv_stage, f.stage_tab);
+    q4a_kv kv_staged(int il, const q4a_kv & kv, int32_t lo, int32_t hi, int32_t slot_override = -1) {
+        return kv_staged(kv_region(il), kv, lo, hi, f.kv_stage, f.stage_tab, slot_override);
     }
     // the region rb (bytes from k_off) of pages [lo, hi) of the step's sequence into stage (on f.L's device); the view
     // of the stage with the page table stage_tab
     q4a_kv kv_staged(uint64_t rb, const q4a_kv & kv, int32_t lo, int32_t hi, uint8_t * stage,
-                     const int32_t * stage_tab) {
+                     const int32_t * stage_tab, int32_t slot_override = -1) {
         if (hi > lo) {
             q4a_fb g  = fb0(q4fb_kv_stage);
             g.T       = hi - lo;
@@ -401,6 +415,10 @@ struct runner {
             g.n_pools = hi;
             g.kv      = kv;
             g.y       = reinterpret_cast<float *>(stage);
+            if (slot_override >= 0) {
+                g.slot = slot_override;
+                g.step = nullptr;
+            }
             f.fb->fb(f.L, g);
         }
         q4a_kv s      = kv;
@@ -577,6 +595,23 @@ struct runner {
         gd.y      = B(B_PGATED);
         f.fb->fb(f.L, gd);
         norm(B(B_PGATED), d.E, B(B_PNORM), d.E, T * d.hc, d.E, L.ple_norm_conv, groups_of(L.ple_norm_conv));
+        if (batch != nullptr) {
+            for (int32_t b = 0; b < n_batch; ++b) {
+                q4a_fb c = fb_item(q4fb_ple_conv, b);
+                c.n      = (int32_t) d.D;
+                c.a      = B(B_PNORM) + (int64_t) b * d.D;
+                c.c      = B(B_PGATED) + (int64_t) b * d.D;
+                c.y      = B(B_RES) + (int64_t) b * d.D;
+                c.w      = L.ple_conv1d.data;
+                c.kern   = (int32_t) hp.ple_conv_kernel;
+                c.dil    = (int32_t) hp.ple_ngram_size;
+                c.hist   = (int32_t) hp.ple_hist();
+                c.st     = f.L.dev == 1 ? q4a_state{f.htp[1].state, f.htp_sl->slot_bytes, f.htp_sl->ple_hist}
+                                        : state_at(f.sl->ple_hist);
+                f.fb->fb(f.L, c);
+            }
+            return;
+        }
         q4a_fb c = fb0(q4fb_ple_conv);
         c.n      = (int32_t) d.D;
         c.a      = B(B_PNORM);
@@ -739,21 +774,44 @@ struct runner {
                 ga.ld_y          = (int32_t) vdl;
                 ga.wy            = nullptr;
                 ga.wy_floats     = 0;
-                if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && (size_t) k < f.spec_snap_htp.size() &&
-                    f.spec_snap_htp[(size_t) k] != nullptr) {
-                    ga.snap_base   = f.spec_snap_htp[(size_t) k];
-                    ga.snap_stride = f.htp_sl->slot_bytes;
-                }
-                f.ops->gdn_conv(f.L, ga);
-                f.ops->gdn_prep(f.L, ga);
-                if (f.fast && T >= 32 && ga.S <= 128) {
-                    q4a_gdn gw     = ga;
-                    gw.seq.T_cap   = (int32_t) T;
-                    f.ops->gdn_wy(f.L, gw);
+                if (batch != nullptr) {
+                    for (int32_t b = 0; b < n_batch; ++b) {
+                        q4a_gdn gb     = ga;
+                        gb.seq.step    = X.batch_steps + batch[b].slot;
+                        gb.seq.T_cap   = 1;
+                        gb.qkv         = X.qkvz + (int64_t) b * ldq;
+                        gb.z           = X.qkvz + (int64_t) b * ldq + cdl;
+                        gb.b           = X.ba + (int64_t) b * ldb;
+                        gb.al          = X.ba + (int64_t) b * ldb + Hvl;
+                        gb.x           = X.gx + (int64_t) b * cdl;
+                        gb.beta        = X.beta + (int64_t) b * Hvl;
+                        gb.g           = X.g + (int64_t) b * Hvl;
+                        gb.o           = X.o + (int64_t) b * vdl;
+                        gb.y           = X.y + (int64_t) b * vdl;
+                        gb.snap_base   = nullptr;
+                        gb.snap_stride = 0u;
+                        f.ops->gdn_conv(f.L, gb);
+                        f.ops->gdn_prep(f.L, gb);
+                        f.ops->gdn_scan(f.L, gb);
+                        f.ops->gdn_out(f.L, gb);
+                    }
                 } else {
-                    f.ops->gdn_scan(f.L, ga);
+                    if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && (size_t) k < f.spec_snap_htp.size() &&
+                        f.spec_snap_htp[(size_t) k] != nullptr) {
+                        ga.snap_base   = f.spec_snap_htp[(size_t) k];
+                        ga.snap_stride = f.htp_sl->slot_bytes;
+                    }
+                    f.ops->gdn_conv(f.L, ga);
+                    f.ops->gdn_prep(f.L, ga);
+                    if (f.fast && T >= 32 && ga.S <= 128) {
+                        q4a_gdn gw     = ga;
+                        gw.seq.T_cap   = (int32_t) T;
+                        f.ops->gdn_wy(f.L, gw);
+                    } else {
+                        f.ops->gdn_scan(f.L, ga);
+                    }
+                    f.ops->gdn_out(f.L, ga);
                 }
-                f.ops->gdn_out(f.L, ga);
             }
             if (use_mb && k == 1) {
                 mb_back.src[0]     = X.y;
@@ -783,13 +841,16 @@ struct runner {
 
     // ---- tensor parallel by heads, an attention layer: each device its query heads and the kv heads they read, its
     // K/V in its local pages; the QSA indexer ran on the first device (picked: its pools, host copy in f.h_i)
-    void attn_heads(int il, const int32_t * picked, int32_t n_top) {
+    void attn_heads(int il, const int32_t * picked, int32_t n_top, const int32_t * n_top_per_b = nullptr,
+                    int32_t batch_top_stride = 0) {
         const int     n    = (int) f.htp.size();
         const int64_t hd   = d.hd, nh = hp.n_head[(size_t) il] / n, nkvh = hp.n_head_kv[(size_t) il] / n;
         const int64_t nq   = nh * hd, nkv = nkvh * hd, nq_all = nq * n;
         const q4_kv_layout & kl = *f.htp_kl;
         const uint64_t b_in = (uint64_t) (T * d.E) * sizeof(float);
-        const uint64_t b_pk = picked != nullptr ? (uint64_t) (T * n_top) * sizeof(int32_t) : 0u;
+        const int64_t  pk_elems =
+            (batch != nullptr && n_top_per_b != nullptr) ? ((int64_t) n_batch * batch_top_stride) : (T * n_top);
+        const uint64_t b_pk = picked != nullptr && pk_elems > 0 ? (uint64_t) pk_elems * sizeof(int32_t) : 0u;
         const bool     use_mb = f.tp_mb && n == 2 && f.htp[0].dev == 0 && f.htp[1].dev == 1 &&
                             q4_tp_mb_align16(b_in) + b_pk <= f.tp_mb_slot &&
                             (uint64_t) (T * nq) * sizeof(float) <= f.tp_mb_slot;
@@ -805,7 +866,7 @@ struct runner {
                 tx0.dst[0] = X.in;
                 tx0.len[0] = b_in;
                 tx0.bf16_0 = (b_in & 31u) == 0u ? 1u : 0u;
-                if (picked != nullptr) {
+                if (picked != nullptr && b_pk > 0) {
                     tx0.src[1] = picked;
                     tx0.dst[1] = X.picked;
                     tx0.len[1] = b_pk;
@@ -816,8 +877,8 @@ struct runner {
                 in = X.in;
             } else {
                 in = heads_input(X, k);
-                if (k > 0 && picked != nullptr) {
-                    f.ops->copy_peer(X.dev, X.picked, f.L.dev, picked, (size_t) (T * n_top) * sizeof(int32_t));
+                if (k > 0 && picked != nullptr && b_pk > 0) {
+                    f.ops->copy_peer(X.dev, X.picked, f.L.dev, picked, (size_t) b_pk);
                     pk = X.picked;
                 }
             }
@@ -844,35 +905,70 @@ struct runner {
                 mm(V.wk, in, d.E, T, X.k, nkv);
                 mm(V.wv, in, d.E, T, X.v, nkv);
                 norm(X.k, hd, X.k, hd, T * nkvh, hd, V.k_norm, 1, rope, (int32_t) nkvh);
-                q4a_fb w = fb0(q4fb_kv_write);
-                w.n      = (int32_t) nkv;
-                w.a      = X.k;
-                w.b      = X.v;
-                w.kv     = kv;
-                f.fb->fb(f.L, w);
-                // KV streaming: the layer's region of the sequence's pages staged here (as attn() does on its device)
-                const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
-                const uint64_t rb  = kv_region(kl, il);
-                q4a_kv         kvs = kv;
-                if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
-                    kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
+                if (batch != nullptr) {
+                    const uint64_t rb = kv_region(kl, il);
+                    for (int32_t b = 0; b < n_batch; ++b) {
+                        const q4_batch_item & bi = batch[b];
+                        q4a_fb                w  = fb_item(q4fb_kv_write, b);
+                        w.n                      = (int32_t) nkv;
+                        w.a                      = X.k + (int64_t) b * nkv;
+                        w.b                      = X.v + (int64_t) b * nkv;
+                        w.kv                     = kv;
+                        f.fb->fb(f.L, w);
+                        const int32_t npg = (int32_t) ((bi.n0 + 1 + kl.page_cells - 1) / kl.page_cells);
+                        q4a_kv        kvs = kv;
+                        if (X.kv_stage != nullptr && (uint64_t) npg * rb <= (64ull << 20)) {
+                            kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab, bi.slot);
+                        }
+                        const int32_t nt = n_top_per_b != nullptr ? n_top_per_b[b] : 0;
+                        q4a_fb        a  = fb_item(q4fb_attn, b);
+                        a.a              = X.q + (int64_t) b * nq;
+                        a.lda            = (int32_t) hd;
+                        a.b              = X.qf + (int64_t) b * 2 * nq + hd;
+                        a.ldb            = (int32_t) (2 * hd);
+                        a.y              = X.att + (int64_t) b * nq;
+                        a.ldy            = (int32_t) hd;
+                        a.idx            = (nt > 0 && pk != nullptr) ? (pk + (int64_t) b * batch_top_stride) : nullptr;
+                        a.n_top          = nt;
+                        a.kp             = (int32_t) d.kp;
+                        a.n_pools        = bi.n_pools;
+                        a.nh             = (int32_t) nh;
+                        a.nkv            = (int32_t) nkvh;
+                        a.alpha          = 1.0f / std::sqrt((float) hd);
+                        a.kv             = kvs;
+                        f.fb->fb(f.L, a);
+                    }
+                } else {
+                    q4a_fb w = fb0(q4fb_kv_write);
+                    w.n      = (int32_t) nkv;
+                    w.a      = X.k;
+                    w.b      = X.v;
+                    w.kv     = kv;
+                    f.fb->fb(f.L, w);
+                    // KV streaming: the layer's region of the sequence's pages staged here (as attn() does on its device)
+                    const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
+                    const uint64_t rb  = kv_region(kl, il);
+                    q4a_kv         kvs = kv;
+                    if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
+                        kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
+                    }
+                    q4a_fb a  = fb0(q4fb_attn);
+                    a.a       = X.q;
+                    a.lda     = (int32_t) hd;
+                    a.b       = X.qf + hd;
+                    a.ldb     = (int32_t) (2 * hd);
+                    a.y       = X.att;
+                    a.ldy     = (int32_t) hd;
+                    a.idx     = pk;
+                    a.n_top   = n_top;
+                    a.kp      = (int32_t) d.kp;
+                    a.n_pools = st.n_pools;
+                    a.nh      = (int32_t) nh;
+                    a.nkv     = (int32_t) nkvh;
+                    a.alpha   = 1.0f / std::sqrt((float) hd);
+                    a.kv      = kvs;
+                    f.fb->fb(f.L, a);
                 }
-                q4a_fb a  = fb0(q4fb_attn);
-                a.a       = X.q;
-                a.lda     = (int32_t) hd;
-                a.b       = X.qf + hd;
-                a.ldb     = (int32_t) (2 * hd);
-                a.y       = X.att;
-                a.ldy     = (int32_t) hd;
-                a.idx     = pk;
-                a.n_top   = n_top;
-                a.kp      = (int32_t) d.kp;
-                a.n_pools = st.n_pools;
-                a.nh      = (int32_t) nh;
-                a.nkv     = (int32_t) nkvh;
-                a.alpha   = 1.0f / std::sqrt((float) hd);
-                a.kv      = kvs;
-                f.fb->fb(f.L, a);
             }
             if (use_mb && k == 1) {
                 mb_back.src[0]     = X.att;
@@ -947,20 +1043,43 @@ struct runner {
         g.ld_y      = (int32_t) d.vd;
         g.wy        = nullptr;
         g.wy_floats = 0;
-        if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && f.spec_snap_main != nullptr) {
-            g.snap_base   = f.spec_snap_main;
-            g.snap_stride = f.sl->slot_bytes;
-        }
-        f.ops->gdn_conv(f.L, g);
-        f.ops->gdn_prep(f.L, g);
-        if (f.fast && T >= 32 && g.S <= 128) {
-            q4a_gdn gw   = g;
-            gw.seq.T_cap = (int32_t) T;
-            f.ops->gdn_wy(f.L, gw);
+        if (batch != nullptr) {
+            for (int32_t b = 0; b < n_batch; ++b) {
+                q4a_gdn gb     = g;
+                gb.seq.step    = f.batch_steps + batch[b].slot;
+                gb.seq.T_cap   = 1;
+                gb.qkv         = B(B_QKVZ) + (int64_t) b * ldq;
+                gb.z           = B(B_QKVZ) + (int64_t) b * ldq + d.cd;
+                gb.b           = B(B_BA) + (int64_t) b * ldb;
+                gb.al          = B(B_BA) + (int64_t) b * ldb + d.Hv;
+                gb.x           = B(B_X) + (int64_t) b * d.cd;
+                gb.beta        = B(B_BETA) + (int64_t) b * d.Hv;
+                gb.g           = B(B_G) + (int64_t) b * d.Hv;
+                gb.o           = B(B_O) + (int64_t) b * d.vd;
+                gb.y           = B(B_Y) + (int64_t) b * d.vd;
+                gb.snap_base   = nullptr;
+                gb.snap_stride = 0u;
+                f.ops->gdn_conv(f.L, gb);
+                f.ops->gdn_prep(f.L, gb);
+                f.ops->gdn_scan(f.L, gb);
+                f.ops->gdn_out(f.L, gb);
+            }
         } else {
-            f.ops->gdn_scan(f.L, g);
+            if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && f.spec_snap_main != nullptr) {
+                g.snap_base   = f.spec_snap_main;
+                g.snap_stride = f.sl->slot_bytes;
+            }
+            f.ops->gdn_conv(f.L, g);
+            f.ops->gdn_prep(f.L, g);
+            if (f.fast && T >= 32 && g.S <= 128) {
+                q4a_gdn gw   = g;
+                gw.seq.T_cap = (int32_t) T;
+                f.ops->gdn_wy(f.L, gw);
+            } else {
+                f.ops->gdn_scan(f.L, g);
+            }
+            f.ops->gdn_out(f.L, g);
         }
-        f.ops->gdn_out(f.L, g);
         mm(L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
     }
 
@@ -970,6 +1089,145 @@ struct runner {
         const int64_t nq = nh * hd, nkv = nkvh * hd;
         const float * rope = reinterpret_cast<const float *>(f.rec + st.off_rope);
         const q4a_kv  kv   = kv_of(il);
+
+        // Multi-request batched decode: share all projections (idx_k/idx_q/wq/wk/wv/wo) across all B sequences,
+        // executing only the per-slot stateful KV/QSA/attention ops per sequence b.
+        if (batch != nullptr) {
+            const bool    use_htp  = !f.htp.empty() && il < (int) hp.n_layer;
+            const int32_t max_top  = (L.qsa && d.kp > 0) ? (int32_t) (hp.indexer_top_k / d.kp) : 0;
+            int32_t *     dpick_b0 = f.dev_i32 + (int64_t) f.T_cap * d.k0;
+            std::vector<int32_t> n_top_b((size_t) n_batch, 0);
+            bool                 any_top = false;
+            if (L.qsa) {
+                mm(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+                mm(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+                norm(B(B_QI), d.idim, B(B_QI), d.idim, T * d.ih, d.idim, L.idx_q_norm, 1, rope, (int32_t) d.ih);
+            }
+            if (!use_htp) {
+                mm(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq);
+                norm(B(B_QF), 2 * hd, B(B_Q), hd, T * nh, hd, L.q_norm, 1, rope, (int32_t) nh);
+                mm(L.wk, B(B_CUR), d.E, T, B(B_K), nkv);
+                mm(L.wv, B(B_CUR), d.E, T, B(B_V), nkv);
+                norm(B(B_K), hd, B(B_K), hd, T * nkvh, hd, L.k_norm, 1, rope, (int32_t) nkvh);
+            }
+            const q4a_state pst = L.qsa ? state_at(f.sl->pool[(size_t) il]) : q4a_state{};
+            for (int32_t b = 0; b < n_batch; ++b) {
+                const q4_batch_item & bi     = batch[b];
+                const int32_t         npg    = (int32_t) ((bi.n0 + 1 + f.kl->page_cells - 1) / f.kl->page_cells);
+                const bool            stage  = f.kv_stage != nullptr && (uint64_t) npg * kv_region(il) <= (64ull << 20);
+                bool                  staged = false;
+                q4a_kv                kvs    = kv;
+                const int32_t *       picked = nullptr;
+                int32_t               n_top  = 0;
+                if (L.qsa) {
+                    if (bi.n_pools > bi.pool0) {
+                        q4a_fb p  = fb_item(q4fb_qsa_pool, b);
+                        p.n       = (int32_t) d.idim;
+                        p.a       = B(B_KRAW) + (int64_t) b * d.idim;
+                        p.w       = L.idx_k_norm.data;
+                        p.eps     = hp.f_norm_rms_eps;
+                        p.rope    = f.batch_pool_rope + (int64_t) b * hp.n_rot;
+                        p.n_rot   = (int32_t) hp.n_rot;
+                        p.kp      = (int32_t) d.kp;
+                        p.kv      = kv;
+                        p.st      = pst;
+                        f.fb->fb(f.L, p);
+                    }
+                    q4a_fb k  = fb_item(q4fb_qsa_keep, b);
+                    k.n       = (int32_t) d.idim;
+                    k.a       = B(B_KRAW) + (int64_t) b * d.idim;
+                    k.kp      = (int32_t) d.kp;
+                    k.kv      = kv;
+                    k.st      = pst;
+                    k.ka      = kraw_at(il);
+                    f.fb->fb(f.L, k);
+                    const int64_t n_pool = kpool_pad((uint32_t) bi.n_pools);
+                    n_top                = (int32_t) std::min<int64_t>(n_pool, hp.indexer_top_k / d.kp);
+                    if (n_top >= bi.n_pools) {
+                        n_top = 0;
+                    } else {
+                        q4a_fb s  = fb_item(q4fb_qsa_score, b);
+                        s.n       = (int32_t) d.ih;
+                        s.a       = B(B_QI) + (int64_t) b * d.ih * d.idim;
+                        s.y       = B(B_SCORE);
+                        s.ldy     = (int32_t) n_pool;
+                        s.kp      = (int32_t) d.kp;
+                        s.alpha   = 1.0f / std::sqrt((float) d.idim);
+                        if (stage) {
+                            kvs    = kv_staged(il, kv, 0, npg, bi.slot);
+                            staged = true;
+                        }
+                        s.kv    = kvs;
+                        s.kv.hd = (int32_t) d.idim;
+                        f.fb->fb(f.L, s);
+                        int32_t * dpick = use_htp ? (dpick_b0 + (int64_t) b * max_top) : dpick_b0;
+                        if (f.fast) {
+                            q4a_fb tk  = fb_item(q4fb_qsa_topk, b);
+                            tk.a       = B(B_SCORE);
+                            tk.lda     = (int32_t) n_pool;
+                            tk.out_i32 = dpick;
+                            tk.n_top   = n_top;
+                            tk.kp      = (int32_t) d.kp;
+                            f.fb->fb(f.L, tk);
+                        } else {
+                            f.h_f.resize((size_t) n_pool);
+                            f.ops->copy(f.L, f.h_f.data(), B(B_SCORE), (size_t) n_pool * sizeof(float));
+                            f.h_i.assign((size_t) n_top, -1);
+                            std::vector<int32_t> ord((size_t) n_pool);
+                            std::iota(ord.begin(), ord.end(), 0);
+                            const float * row = f.h_f.data();
+                            std::partial_sort(ord.begin(), ord.begin() + n_top, ord.end(),
+                                              [row](int32_t a, int32_t c) { return row[a] > row[c]; });
+                            std::vector<int32_t> pk;
+                            for (int32_t j = 0; j < n_top; ++j) {
+                                const int32_t pl = ord[(size_t) j];
+                                if (pl >= 0 && pl < bi.n_pools && row[pl] > -INFINITY) {
+                                    pk.push_back(pl);
+                                }
+                            }
+                            std::sort(pk.begin(), pk.end());
+                            std::copy(pk.begin(), pk.end(), f.h_i.begin());
+                            f.ops->copy(f.L, dpick, f.h_i.data(), f.h_i.size() * sizeof(int32_t));
+                        }
+                        picked           = dpick;
+                        n_top_b[(size_t) b] = n_top;
+                        any_top          = true;
+                    }
+                }
+                if (!use_htp) {
+                    q4a_fb w = fb_item(q4fb_kv_write, b);
+                    w.n      = (int32_t) nkv;
+                    w.a      = B(B_K) + (int64_t) b * nkv;
+                    w.b      = B(B_V) + (int64_t) b * nkv;
+                    w.kv     = kv;
+                    f.fb->fb(f.L, w);
+                    if (stage) {
+                        kvs = kv_staged(il, kv, staged ? (int32_t) (bi.n0 / f.kl->page_cells) : 0, npg, bi.slot);
+                    }
+                    q4a_fb a  = fb_item(q4fb_attn, b);
+                    a.a       = B(B_Q) + (int64_t) b * nq;
+                    a.lda     = (int32_t) hd;
+                    a.b       = B(B_QF) + (int64_t) b * 2 * nq + hd;
+                    a.ldb     = (int32_t) (2 * hd);
+                    a.y       = B(B_ATT) + (int64_t) b * nq;
+                    a.ldy     = (int32_t) hd;
+                    a.idx     = picked;
+                    a.n_top   = n_top;
+                    a.kp      = (int32_t) d.kp;
+                    a.nh      = (int32_t) nh;
+                    a.nkv     = (int32_t) nkvh;
+                    a.alpha   = 1.0f / std::sqrt((float) hd);
+                    a.kv      = kvs;
+                    f.fb->fb(f.L, a);
+                }
+            }
+            if (use_htp) {
+                attn_heads(il, any_top ? dpick_b0 : nullptr, 0, n_top_b.data(), max_top);
+            }
+            mm(L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
+            return;
+        }
+
         const int32_t * picked = nullptr;
         int32_t         n_top  = 0;
         // KV streaming in a prompt step: the layer's region of every page staged in VRAM once (score, attention)
@@ -1531,11 +1789,19 @@ struct runner {
         }
         std::vector<float> probs((size_t) (T * ne));
         // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
-        // host waits for the rows alone and routes while the device works
+        // host waits for the rows alone and routes while the device works. When the hybrid CPU compute lane is enabled
+        // for this layer, B_CUR is copied back in the same round-trip (zero extra synchronization).
+        const bool lane_fast = f.fast && !(st.flags & q4_step_repeatable);
+        const bool try_cpu   = f.cpu_lane && f.tiers != nullptr && (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
+                             T <= f.cpu_lane_max_t && f.lane_d_out != nullptr && f.lane_d_idx != nullptr &&
+                             q4_lane_layer_supported(*f.m, il, lane_fast || f.cpu_lane_force);
         const bool sh_pin = f.pin != nullptr && probs.size() * sizeof(float) <= f.pin_probs;
         int        ev_rl  = -1;
         if (sh_pin) {
             f.ops->copy(f.L, f.pin, B(B_RL), probs.size() * sizeof(float));
+            if (try_cpu && f.lane_h_cur != nullptr) {
+                f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+            }
             ev_rl = f.ops->event_record(f.L);
         }
         if (sh) {
@@ -1548,12 +1814,28 @@ struct runner {
             mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
             elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
         }
+        std::vector<float> h_cur_tmp;
+        const float *      h_cur_ptr = nullptr;
         if (sh_pin) {
             q4_dev_wait(*f.ops, ev_rl);
             f.ops->event_free(ev_rl);
             std::memcpy(probs.data(), f.pin, probs.size() * sizeof(float));
+            if (try_cpu) {
+                if (f.lane_h_cur != nullptr) {
+                    h_cur_ptr = f.lane_h_cur;
+                } else {
+                    h_cur_tmp.resize((size_t) (T * d.E));
+                    f.ops->copy(f.L, h_cur_tmp.data(), B(B_CUR), h_cur_tmp.size() * sizeof(float));
+                    h_cur_ptr = h_cur_tmp.data();
+                }
+            }
         } else {
             f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
+            if (try_cpu) {
+                h_cur_tmp.resize((size_t) (T * d.E));
+                f.ops->copy(f.L, h_cur_tmp.data(), B(B_CUR), h_cur_tmp.size() * sizeof(float));
+                h_cur_ptr = h_cur_tmp.data();
+            }
         }
         pin_at = 0;  // (every copy out of the pinned area queued before has run: the router's rows are back)
         for (int64_t t = 0; t < T; ++t) {  // softmax (the reference's softmax_inplace at scale 1)
@@ -1674,8 +1956,45 @@ struct runner {
         for (size_t k = 0; k < f.ep.size(); ++k) {
             ep_n[k] = ep_launch(f.ep[k], il, first, cols, elsewhere, nff);
         }
+        // hybrid CPU compute lane: partition RAM/drive-tier experts for concurrent host execution while GPU runs VRAM experts
+        std::vector<q4_lane_job> cpu_jobs;
+        std::vector<int32_t>     cpu_idx;
+        if (try_cpu && h_cur_ptr != nullptr) {
+            for (int64_t e = 0; e < ne; ++e) {
+                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                if (n == 0 || elsewhere[(size_t) e]) {
+                    continue;
+                }
+                const q4w_tier tr = f.tiers->expert_tier(il, e);
+                if (tr != q4w_tier::ram && tr != q4w_tier::file) {
+                    continue;
+                }
+                q4_lane_job jb{};
+                jb.expert  = (int32_t) e;
+                jb.slots   = cols.data() + b;
+                jb.n_slots = (int32_t) n;
+                jb.out_pos = (int32_t) cpu_idx.size();
+                if (merged) {
+                    jb.gate_up = f.tiers->expert(L.gate_up_exps.experts, e);
+                } else {
+                    jb.gate = f.tiers->expert(L.gate_exps.experts, e);
+                    jb.up   = f.tiers->expert(L.up_exps.experts, e);
+                }
+                jb.down = f.tiers->expert(L.down_exps.experts, e);
+                cpu_jobs.push_back(jb);
+                cpu_idx.insert(cpu_idx.end(), cols.begin() + b, cols.begin() + b + n);
+                elsewhere[(size_t) e] = 2;
+            }
+        }
+        bool any_dev0 = false;
+        for (int64_t e = 0; e < ne; ++e) {
+            if (first[(size_t) e + 1] > first[(size_t) e] && !elsewhere[(size_t) e]) {
+                any_dev0 = true;
+                break;
+            }
+        }
         // FITQ experts at a prompt's size: one grouped launch a projection (tiles of <= 64 columns a expert)
-        const bool grouped = merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
+        const bool grouped = any_dev0 && merged && L.gate_up_exps.fq != nullptr && L.down_exps.fq != nullptr &&
                              L.gate_up_exps.experts != nullptr && L.down_exps.experts != nullptr &&
                              f.dev_grp != nullptr;
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
@@ -1705,31 +2024,61 @@ struct runner {
                            g_cexp, (int32_t) tw);
             }
         }
-        gather();
-        for (int64_t e = 0; e < ne && !grouped; ++e) {
-            const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-            if (n == 0 || elsewhere[(size_t) e]) {
-                continue;
+        if (any_dev0) {
+            gather();
+            for (int64_t e = 0; e < ne && !grouped; ++e) {
+                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                if (n == 0 || elsewhere[(size_t) e]) {
+                    continue;
+                }
+                const int32_t * c = f.dev_i32 + b;
+                if (merged) {
+                    mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                } else {
+                    mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                    mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                }
             }
-            const int32_t * c = f.dev_i32 + b;
-            if (merged) {
-                mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
+            if (grouped && n_tiles > 0) {
+                mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp,
+                           (int32_t) tw);
+            }
+            for (int64_t e = 0; e < ne && !grouped; ++e) {
+                const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
+                if (n > 0 && !elsewhere[(size_t) e]) {
+                    mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
+                       f.dev_i32 + b);
+                }
+            }
+        }
+        // Concurrently executed on host while GPU runs its VRAM experts above; scatter outputs into B_DOWN
+        if (!cpu_jobs.empty()) {
+            std::vector<float> h_out_tmp;
+            float *            h_out_ptr = f.lane_h_out;
+            if (h_out_ptr == nullptr) {
+                h_out_tmp.resize(cpu_idx.size() * (size_t) d.E);
+                h_out_ptr = h_out_tmp.data();
+            }
+            q4_lane_run_jobs(*f.m, il, f.plan->host.layers[(size_t) il], cpu_jobs.data(), cpu_jobs.size(), h_cur_ptr,
+                             (int32_t) T, (int32_t) k0, h_out_ptr, f.lane_pool, lane_fast);
+            if (f.cpu_lane_picks != nullptr) {
+                *f.cpu_lane_picks += (uint64_t) cpu_idx.size();
+            }
+            if (f.lane_h_idx != nullptr) {
+                std::memcpy(f.lane_h_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
+                f.ops->copy(f.L, f.lane_d_idx, f.lane_h_idx, cpu_idx.size() * sizeof(int32_t));
             } else {
-                mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
-                mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                f.ops->copy(f.L, f.lane_d_idx, cpu_idx.data(), cpu_idx.size() * sizeof(int32_t));
             }
-        }
-        elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
-        if (grouped && n_tiles > 0) {
-            mm_grouped(L.down_exps, B(B_ACT), nff, T * k0, B(B_DOWN), d.E, f.dev_i32, g_tiles, n_tiles, g_cexp,
-                       (int32_t) tw);
-        }
-        for (int64_t e = 0; e < ne && !grouped; ++e) {
-            const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
-            if (n > 0 && !elsewhere[(size_t) e]) {
-                mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
-                   f.dev_i32 + b);
-            }
+            f.ops->copy(f.L, f.lane_d_out, h_out_ptr, cpu_idx.size() * (size_t) d.E * sizeof(float));
+            q4a_fb sc = fb0(q4fb_rows_scatter);
+            sc.T      = (int32_t) cpu_idx.size();
+            sc.n      = (int32_t) d.E;
+            sc.idx    = f.lane_d_idx;
+            sc.a      = f.lane_d_out;
+            sc.y      = B(B_DOWN);
+            f.fb->fb(f.L, sc);
         }
         for (size_t k = 0; k < f.ep.size(); ++k) {  // the further devices' results into their slot rows
             if (ep_n[k] == 0) {
@@ -2565,7 +2914,7 @@ struct runner {
         if (!(st.flags & (q4_step_tok_rows | q4_step_embd))) {
             throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
         }
-        if (can_run_sym_tp2()) {
+        if (batch == nullptr && can_run_sym_tp2()) {
             run_sym_tp2();
             return;
         }
@@ -2607,22 +2956,36 @@ struct runner {
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
-        uint8_t * last_h = f.sl->last_h != q4_none ? f.state + (uint64_t) st.slot * f.sl->slot_bytes + f.sl->last_h
-                                                   : nullptr;
-        if (f.mtp) {
-            if (last_h == nullptr) {
+        if (batch != nullptr) {
+            if (f.sl->last_h != q4_none) {
+                for (int32_t b = 0; b < n_batch; ++b) {
+                    uint8_t * lh = f.state + (uint64_t) batch[b].slot * f.sl->slot_bytes + f.sl->last_h;
+                    if (f.mtp) {
+                        f.ops->copy(f.L, B(B_HIN) + (int64_t) b * d.D, lh, (size_t) d.D * sizeof(float));
+                    }
+                    f.ops->copy(f.L, lh, B(B_RES) + (int64_t) b * d.D, (size_t) d.D * sizeof(float));
+                }
+            } else if (f.mtp) {
                 throw error("GPU backend: the MTP block needs the slot's last_h");
             }
-            f.ops->copy(f.L, B(B_HIN), last_h, (size_t) d.D * sizeof(float));
-            if (T > 1) {
-                f.ops->copy(f.L, B(B_HIN) + d.D, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+        } else {
+            uint8_t * last_h = f.sl->last_h != q4_none ? f.state + (uint64_t) st.slot * f.sl->slot_bytes + f.sl->last_h
+                                                       : nullptr;
+            if (f.mtp) {
+                if (last_h == nullptr) {
+                    throw error("GPU backend: the MTP block needs the slot's last_h");
+                }
+                f.ops->copy(f.L, B(B_HIN), last_h, (size_t) d.D * sizeof(float));
+                if (T > 1) {
+                    f.ops->copy(f.L, B(B_HIN) + d.D, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+                }
             }
-        }
-        if (last_h != nullptr) {
-            if (f.spec_snap_on && f.spec_snap_last_h != nullptr && T > 1 && T <= f.spec_snap_max) {
-                f.ops->copy(f.L, f.spec_snap_last_h, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+            if (last_h != nullptr) {
+                if (f.spec_snap_on && f.spec_snap_last_h != nullptr && T > 1 && T <= f.spec_snap_max) {
+                    f.ops->copy(f.L, f.spec_snap_last_h, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+                }
+                f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
             }
-            f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
             const int64_t r0 = T - st.n_out;
@@ -2647,7 +3010,9 @@ struct runner {
         if (L.recr || L.ple) {
             throw error("GPU backend: an MTP block with a recurrent or PLE layer is not built");
         }
-        const float * e = reinterpret_cast<const float *>(f.rec + st.off_embd);
+        const float * e = (h_out == nullptr && f.mtp_embd != nullptr)
+                              ? f.mtp_embd
+                              : reinterpret_cast<const float *>(f.rec + st.off_embd);
         norm(h_in, d.E, B(B_XN), d.E, T * d.hc, d.E, L.hnorm, groups_of(L.hnorm));  // hnorm over each stream
         norm(e, d.E, B(B_CUR), d.E, T, d.E, L.enorm, 1);                           // enorm over the embedding
         q4a_fb c = fb0(q4fb_mtp_cat);
@@ -2677,7 +3042,7 @@ struct runner {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
-            const q4_wdesc & W = f.plan->dev.output;
+            const q4_wdesc & W = f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
             if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(0)) {
                 if (W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 && W.tp->parts[1].dev == 1 &&
                     f.tp_mb && f.draft_top[1] != nullptr && f.fb->topk10_supported(1) &&
@@ -2826,6 +3191,25 @@ void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
         throw q4::error("GPU backend: the device library has no fallback kernels");
     }
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
+    if ((int) f.buf.size() != B_N) {
+        throw q4::error("GPU backend: the forward's scratch is not allocated");
+    }
+    r.run();
+}
+
+void q4_dev_forward_batch_step(q4_fwd & f, const q4_step & st, const q4_batch_item * items, int32_t n_items) {
+    if (f.fb == nullptr) {
+        throw q4::error("GPU backend: the device library has no fallback kernels");
+    }
+    if (items == nullptr || n_items <= 0 || st.T != n_items) {
+        throw q4::error("GPU backend: invalid batch step arguments");
+    }
+    if (f.batch_steps == nullptr) {
+        throw q4::error("GPU backend: batch step headers are not allocated");
+    }
+    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), n_items};
+    r.batch   = items;
+    r.n_batch = n_items;
     if ((int) f.buf.size() != B_N) {
         throw q4::error("GPU backend: the forward's scratch is not allocated");
     }

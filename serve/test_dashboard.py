@@ -1397,7 +1397,8 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(model["Drafting"][0], "--drafting auto")
         self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
         self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
-        self.assertTrue(model["Answers at once"][1].startswith("Coming soon"))
+        self.assertEqual(model["Answers at once"][0], "--parallel")
+        self.assertIn("up to 8", model["Answers at once"][1])
         self.assertIsNone(model["Images"][0])                               # (no switch, no flag: nothing to set yet)
         self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
         self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
@@ -1421,17 +1422,17 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
             self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (--gpus: the GPUs row)
-        for word in ("--parallel", "--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Stepper", "Tensor"):
+        for word in ("--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Tensor"):
             self.assertNotIn(word, body)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "draft", "parallel", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
         self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
         self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
