@@ -1474,6 +1474,7 @@ the CPU lane takes.
 | `DS4_X512_IQ2XXS` | off (0) | `1`: IQ2_XXS on the AVX-512 rows; `2`: on the register-grid rows; `7`: the register-grid rows with each step's scales taken by one `vpermd` (about 2% a token over `2`) |
 | `DS4_X512_IQ3XXS` | off (0) | `2`: IQ3_XXS on the register-grid rows; `3`: the same with the scales by one `vpermd` (the down step alone 3-5% faster, a whole token unchanged) |
 | `DS4_X512_IQ3S` | off (0) | `2`: IQ3_S on the register-grid rows |
+| `DS4_Q8K_FAST` | off (0) | `1`: the CPU lane rounds its activations to Q8_K with AVX2 (about 21.6 -> 5.2 us a call on the Xeon above, 4-7% a token there), used only when the AVX2 form gives ggml's reference bytes on a test set at start (ties, zeros, outliers, both signs) |
 | `DS4_X512_IQ2S` | off (0) | `1` / `2`: IQ2_S on the AVX-512 rows from one / two tokens a call; `3`: the grid codes by gather (an outer layer's expert 17% faster, a token 2.4% at three CPU experts a layer, level at one) |
 
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch

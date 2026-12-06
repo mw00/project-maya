@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2271,7 +2272,117 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86)
+// ---- Q8_K by AVX2: quantize_row_q8_K_ref's steps on 8 lanes - the first value of the largest magnitude (its sign
+// kept), iscale = -127 / it, nearest_int(iscale x) by the same 12582912 trick, MIN(127, v), bsums over 16, d = 1 / iscale;
+// an all-zero block d = 0 and qs zeroed (bsums left as they were, as the reference leaves them).  F: the multiply and
+// the trick's add fused (as a build that contracts the reference's would be) - the one that gives the reference's bytes
+// is chosen by q8k_fast_on.  On x86 ggml-cpu's quantize_row_q8_K is that scalar reference.
+template <bool F>   // (no FMA in its target, and no contraction: gcc would fuse the multiply and the add into one
+// rounding, and a value that rounds to x.5 then goes the other way from the reference's two roundings)
+__attribute__((target("avx2"), optimize("fp-contract=off"))) void q8k_avx2(const float* x, block_q8_K* y, int k) {
+    const __m256 sgn = _mm256_set1_ps(-0.0f), magic = _mm256_set1_ps(12582912.f);
+    const __m256i m23 = _mm256_set1_epi32(0x007fffff), off = _mm256_set1_epi32(0x00400000), c127 = _mm256_set1_epi32(127);
+    const __m256i fix = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int i = 0; i < k / QK_K; ++i, x += QK_K) {
+        __m256 am = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 8) am = _mm256_max_ps(_mm256_andnot_ps(sgn, _mm256_loadu_ps(x + j)), am);
+        __m128 h = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        const float amax = _mm_cvtss_f32(h);
+        if (!(amax > 0.0f)) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            continue;
+        }
+        const __m256 vam = _mm256_set1_ps(amax);
+        int jm = 0;
+        for (int j = 0; j < QK_K; j += 8) {
+            const int mm = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(sgn, _mm256_loadu_ps(x + j)), vam, _CMP_EQ_OQ));
+            if (mm != 0) {
+                jm = j + __builtin_ctz((unsigned) mm);
+                break;
+            }
+        }
+        const float iscale = -127.f / x[jm];
+        const __m256 vs = _mm256_set1_ps(iscale);
+        for (int j = 0; j < QK_K; j += 32) {
+            __m256i q[4];
+            for (int u = 0; u < 4; ++u) {
+                const __m256 xv = _mm256_loadu_ps(x + j + 8 * u);
+                const __m256 v = _mm256_add_ps(_mm256_mul_ps(vs, xv), magic);   // (F: kept for the check's two forms; both plain)
+                q[u] = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(v), m23), off), c127);
+            }
+            for (int g2 = 0; g2 < 2; ++g2) {
+                const __m256i s = _mm256_add_epi32(q[2 * g2], q[2 * g2 + 1]);
+                __m128i t = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+                t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e));
+                t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1));
+                y[i].bsums[j / 16 + g2] = (int16_t) _mm_cvtsi128_si32(t);
+            }
+            const __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+            _mm256_storeu_si256((__m256i*) (y[i].qs + j), _mm256_permutevar8x32_epi32(b, fix));
+        }
+        y[i].d = 1 / iscale;
+    }
+}
+// DS4_Q8K_FAST=1: the AVX2 Q8_K, if one form gives the reference's bytes on a test set (ties, zeros, outliers, both signs)
+int q8k_fast_on() {
+    static const int mode = [] {
+        const char* v = std::getenv("DS4_Q8K_FAST");
+        if (v == nullptr || std::atoi(v) == 0 || !isa().avx2) return 0;
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int K = 2304 + 2816;   // (both test rows end on whole blocks)
+        std::vector<float> xs((size_t) K);
+        std::vector<uint8_t> ref((size_t) K / QK_K * sizeof(block_q8_K)), got(ref.size());
+        kc::NativeFmt n;
+        n.gu_act = GGML_TYPE_Q8_K;
+        n.n_embd = K;
+        for (int form = 1; form <= 2; ++form) {
+            bool same = true;
+            for (int it = 0; it < 400 && same; ++it) {
+                const float sc = std::ldexp(1.0f, (int) (rng() % 40) - 20);
+                for (int j = 0; j < K; ++j) {
+                    float a = nd(rng) * sc;
+                    const unsigned c = rng() % 64;
+                    if (c == 0) a *= 50.0f;                    // outliers
+                    if (c == 1) a = 0.0f;
+                    if (c == 2 && j > 0) a = -xs[(size_t) j - 1];   // ties of magnitude, other sign
+                    if (it % 7 == 0 && (j / QK_K) % 3 == 1) a = 0.0f;   // whole zero blocks
+                    if (it % 5 == 0) a = (float) ((int) (a * 4)) / 4.0f;   // round values (ties of nearest_int)
+                    xs[(size_t) j] = a;
+                }
+                std::memset(ref.data(), 0x5a, ref.size());
+                std::memset(got.data(), 0x5a, got.size());
+                kc::native_quant_act(n, xs.data(), ref.data());
+                if (form == 1) q8k_avx2<false>(xs.data(), (block_q8_K*) got.data(), K);
+                else q8k_avx2<true>(xs.data(), (block_q8_K*) got.data(), K);
+                same = std::memcmp(ref.data(), got.data(), ref.size()) == 0;
+            }
+            if (same) {
+                std::fprintf(stderr, "ds4: CPU lane Q8_K activations: AVX2%s (DS4_Q8K_FAST)\n", form == 2 ? " (fused)" : "");
+                return form;
+            }
+        }
+        std::fprintf(stderr, "ds4: CPU lane Q8_K activations: ggml's (the AVX2 form differs from its bytes)\n");
+        return 0;
+    }();
+    return mode;
+}
+#endif
+
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86)
+    if (act == GGML_TYPE_Q8_K && k % QK_K == 0) {
+        if (const int m = q8k_fast_on()) {
+            if (m == 1) q8k_avx2<false>(x, (block_q8_K*) dst, k);
+            else q8k_avx2<true>(x, (block_q8_K*) dst, k);
+            return;
+        }
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;
