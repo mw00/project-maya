@@ -76,7 +76,7 @@ struct q4_fwd_ep {
     // GPU-planned MoE fast path (on dev): per-layer expert masks, routed sel/wts, dynamic planner scratch, [T_cap][E] partial sum
     std::vector<const uint8_t *> dev_mask;
     int32_t * sel = nullptr, * tok_in = nullptr, * slot_pos = nullptr, * meta = nullptr;
-    float *   wts = nullptr, * y_loc = nullptr;
+    float *   wts = nullptr, * y_loc = nullptr, * sh = nullptr;
 };
 
 // The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T is the host's (no graphs yet).
@@ -200,6 +200,22 @@ class q4_dev_fb {
     virtual void tp_mb_recv(int ch, const q4a_tp_xfer & x) {
         (void) ch;
         (void) x;
+    }
+    virtual bool hc_fast_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void norm_bf16(const q4_launch & l, const q4a_norm & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void mm_x_bf16(const q4_launch & l, const q4a_mm & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void hc_up_mix(const q4_launch & l, const q4a_hc_up_mix & a) {
+        (void) l;
+        (void) a;
     }
 };
 

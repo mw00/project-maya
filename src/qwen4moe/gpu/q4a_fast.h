@@ -113,3 +113,17 @@ struct q4a_tp_xfer {
     uint64_t     run_stride = 0u;
     uint64_t     out_pitch  = 0u;
 };
+
+// Fused HC up-projection + sigmoid-gated stream mix (replaces hc_up GEMM/GEMV + hc_mix kernel).
+struct q4a_hc_up_mix {
+    q4_wdesc      up;
+    const float * lo      = nullptr;  // [T][n_lo] FP32
+    const void *  xn      = nullptr;  // [T][hc * E] FP32 (xn_bf16 == 0) or uint16_t BF16 (xn_bf16 == 1)
+    float *       y       = nullptr;  // [T][E] FP32
+    int32_t       T       = 0;
+    int32_t       E       = 0;
+    int32_t       hc      = 4;
+    int32_t       n_lo    = 0;
+    float         alpha   = 0.25f;
+    uint32_t      xn_bf16 = 0u;
+};

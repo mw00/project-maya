@@ -424,7 +424,70 @@ struct runner {
     // the stream mixer (q4_ref.cpp hc_mix): grouped norm, low-rank down (+ inject), up, sigmoid-gated stream mean
     void hc_mix(const float * res, int64_t Tn, const q4w_vec & nw, const q4_wdesc & down, const q4_wdesc & up,
                 const q4_wdesc & inj, const q4_wdesc & di, int32_t di_lo, float * mixed, float * inject) {
-        const float inv_hc = 1.0f / (float) d.hc;
+        const float inv_hc   = 1.0f / (float) d.hc;
+        const bool  inj_here = inj.data != nullptr && inject != nullptr;
+        const bool  hc_fast  = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+        // Prompt fast path (T > 8): write BF16 B_XN (halves norm/down/inj/mix bandwidth and enables cp.async16 X),
+        // then fuse hc_up + hc_mix to eliminate writing/reading B_GATE [T][hc * E].
+        if (hc_fast && Tn > 8 && di.data == nullptr && d.hc == 4 && (d.E & 7) == 0 && down.data != nullptr &&
+            down.tp == nullptr && down.type == q4::T_BF16 && down.n_out > 0 && down.n_out <= 256 &&
+            (down.n_out & 7) == 0 && up.data != nullptr && up.tp == nullptr && up.type == q4::T_BF16 &&
+            (!inj_here || (inj.tp == nullptr && inj.type == q4::T_BF16 && inj.n_out <= 4))) {
+            const int64_t n_lo = down.n_out;
+            if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
+                throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
+            }
+            q4a_norm na{};
+            na.x        = res;
+            na.ldx      = (int32_t) d.E;
+            na.y        = B(B_XN);
+            na.ldy      = (int32_t) d.E;
+            na.rows     = (int32_t) (Tn * d.hc);
+            na.n        = (int32_t) d.E;
+            na.eps      = hp.f_norm_rms_eps;
+            na.w        = nw.data;
+            na.w_groups = groups_of(nw);
+            f.fb->norm_bf16(f.L, na);
+
+            q4a_mm da{};
+            da.w     = down;
+            da.x     = B(B_XN);
+            da.ldx   = (int32_t) d.D;
+            da.y     = B(B_LO);
+            da.ldy   = (int32_t) n_lo;
+            da.T     = (int32_t) Tn;
+            da.epi   = q4_epi_scale_silu_lo;
+            da.alpha = inv_hc;
+            da.n_lo  = (int32_t) n_lo;
+            f.fb->mm_x_bf16(f.L, da);
+
+            if (inj_here) {
+                q4a_mm ia{};
+                ia.w     = inj;
+                ia.x     = B(B_XN);
+                ia.ldx   = (int32_t) d.D;
+                ia.y     = inject;
+                ia.ldy   = (int32_t) d.hc;
+                ia.T     = (int32_t) Tn;
+                ia.epi   = q4_epi_scale;
+                ia.alpha = inv_hc;
+                f.fb->mm_x_bf16(f.L, ia);
+            }
+
+            q4a_hc_up_mix um{};
+            um.up      = up;
+            um.lo      = B(B_LO);
+            um.xn      = B(B_XN);
+            um.y       = mixed;
+            um.T       = (int32_t) Tn;
+            um.E       = (int32_t) d.E;
+            um.hc      = (int32_t) d.hc;
+            um.n_lo    = (int32_t) n_lo;
+            um.alpha   = inv_hc;
+            um.xn_bf16 = 1u;
+            f.fb->hc_up_mix(f.L, um);
+            return;
+        }
         norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
         int64_t n_lo = 0;
         if (di.data != nullptr) {
@@ -432,13 +495,29 @@ struct runner {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc);
         } else {  // (with the inject: one launch for the two, both of the normed streams)
             n_lo = down.n_out;
-            const bool inj_here = inj.data != nullptr && inject != nullptr;
             mm_fused(B(B_XN), d.D, Tn,
                      {mm_job{&down, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo},
                       mm_job{inj_here ? &inj : &k_none_, inject, d.hc, q4_epi_scale, inv_hc, 0}});
         }
         if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
             throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
+        }
+        if (hc_fast && up.data != nullptr && up.tp == nullptr &&
+            ((Tn <= 8 && (up.type == q4::T_BF16 || up.type == q4::T_F32)) ||
+             (Tn > 8 && up.type == q4::T_BF16 && n_lo <= 256 && (n_lo & 7) == 0))) {
+            q4a_hc_up_mix um{};
+            um.up      = up;
+            um.lo      = B(B_LO);
+            um.xn      = B(B_XN);
+            um.y       = mixed;
+            um.T       = (int32_t) Tn;
+            um.E       = (int32_t) d.E;
+            um.hc      = (int32_t) d.hc;
+            um.n_lo    = (int32_t) n_lo;
+            um.alpha   = inv_hc;
+            um.xn_bf16 = 0u;
+            f.fb->hc_up_mix(f.L, um);
+            return;
         }
         mm(up, B(B_LO), n_lo, Tn, B(B_GATE), d.D);
         q4a_fb a = fb0(q4fb_hc_mix);
@@ -1103,7 +1182,31 @@ struct runner {
             }
         }
 
+        const int32_t  tw        = T <= 8 ? 8 : (T <= 16 ? 16 : 64);
+        const int32_t  n_slots   = (int32_t) (T * k0);
+        const int32_t  max_tiles = std::min<int32_t>(n_slots, (n_slots + tw - 1) / tw + (int32_t) ne);
+        const int32_t  n_devs    = 1 + (int32_t) f.ep.size();
+        const int32_t  est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + n_devs - 1) / n_devs);
+        const int64_t  cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
+        const bool     sh_tp     = sh && (L.gate_sh.tp != nullptr || L.up_sh.tp != nullptr || L.down_sh.tp != nullptr);
+        const uint64_t b_cur     = (uint64_t) T * (uint64_t) d.E * sizeof(float);
+        const uint64_t b_slots   = (uint64_t) n_slots * sizeof(int32_t);
+        const bool     sh_ep_w   = sh && T <= 8 && !sh_tp && f.tp_mb && f.ep.size() == 1 && f.ep[0].dev == 1 &&
+                               f.L.dev == 0 && L.down_sh_lo.data != nullptr && f.ep[0].sh != nullptr &&
+                               f.ep[0].views != nullptr && (size_t) il < f.ep[0].views->layers.size() &&
+                               f.ep[0].views->layers[(size_t) il].down_sh.data != nullptr &&
+                               f.ep[0].views->layers[(size_t) il].gate_sh.data != nullptr &&
+                               f.ep[0].views->layers[(size_t) il].up_sh.data != nullptr && (nsh / 2) <= k0 * nff;
+        const uint64_t b_wts_ep  = (uint64_t) (n_slots + T) * sizeof(float);
+        const bool     sh_split  = sh_ep_w &&
+                               q4_tp_mb_align16(b_cur) + q4_tp_mb_align16(b_slots) + b_wts_ep <= f.tp_mb_slot;
+        const uint64_t b_wts     = sh_split ? b_wts_ep : b_slots;
+        const bool     use_mb    = f.tp_mb && f.ep.size() == 1 && f.ep[0].dev == 1 && f.L.dev == 0 &&
+                               q4_tp_mb_align16(b_cur) + q4_tp_mb_align16(b_slots) + b_wts <= f.tp_mb_slot;
+        const int64_t  nsh_half  = nsh / 2;
+
         // 2. On-device router: softmax, group mask, top-k0, TwoSum weight norm, sigmoid(sg_logit)
+        // When sh_split is active (T <= 8), write sg right after wts in f.dev_f32 so tx0 carries it at zero extra cost.
         q4a_router ra{};
         ra.logits       = B(B_RL);
         ra.ld           = (int32_t) ne;
@@ -1115,21 +1218,13 @@ struct runner {
         ra.n_group_used = (int32_t) hp.n_group_used;
         ra.sel          = f.dev_i32;
         ra.wts          = f.dev_f32;
-        ra.sg           = sh ? B(B_SG) : nullptr;
+        ra.sg           = sh ? (sh_split ? (f.dev_f32 + n_slots) : B(B_SG)) : nullptr;
         ra.counts       = nullptr;
         ra.k_il         = (int32_t) k_il;
         f.fb->moe_router(f.L, ra);
 
-        const int32_t tw        = T <= 8 ? 8 : (T <= 16 ? 16 : 64);
-        const int32_t n_slots   = (int32_t) (T * k0);
-        const int32_t max_tiles = std::min<int32_t>(n_slots, (n_slots + tw - 1) / tw + (int32_t) ne);
-        const int32_t n_devs    = 1 + (int32_t) f.ep.size();
-        const int32_t est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + n_devs - 1) / n_devs);
-        const int64_t cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
-
         // If shared expert weights are TP-split across GPUs (MAYA_Q4_TP_SPLIT=both), run shared expert BEFORE
         // starting the EP mailbox exchange so GPU 0 and GPU 1 mailbox channels never interleave out of order.
-        const bool sh_tp = sh && (L.gate_sh.tp != nullptr || L.up_sh.tp != nullptr || L.down_sh.tp != nullptr);
         if (sh_tp) {
             mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
             mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
@@ -1138,10 +1233,6 @@ struct runner {
         }
 
         // 3. Launch remote EP devices FIRST so they execute in full overlap with device 0
-        const uint64_t b_cur   = (uint64_t) T * (uint64_t) d.E * sizeof(float);
-        const uint64_t b_slots = (uint64_t) n_slots * sizeof(int32_t);
-        const bool     use_mb  = f.tp_mb && f.ep.size() == 1 && f.ep[0].dev == 1 && f.L.dev == 0 &&
-                            q4_tp_mb_align16(b_cur) + q4_tp_mb_align16(b_slots) + b_slots <= f.tp_mb_slot;
         q4a_tp_xfer mb_back{};
         for (q4_fwd_ep & X : f.ep) {
             const q4w_layer & EL = X.views->layers[(size_t) il];
@@ -1157,13 +1248,21 @@ struct runner {
                 tx0.len[1] = b_slots;
                 tx0.src[2] = f.dev_f32;
                 tx0.dst[2] = X.wts;
-                tx0.len[2] = b_slots;
+                tx0.len[2] = b_wts;
                 f.fb->tp_mb_send(0, tx0);
                 f.fb->tp_mb_recv(0, tx0);
             } else {
                 f.ops->copy_peer(X.dev, X.x, f.L.dev, B(B_CUR), (size_t) b_cur);
                 f.ops->copy_peer(X.dev, X.sel, f.L.dev, f.dev_i32, (size_t) b_slots);
                 f.ops->copy_peer(X.dev, X.wts, f.L.dev, f.dev_f32, (size_t) b_slots);
+            }
+
+            if (sh_split) {
+                on_device od(*this, X.dev);
+                mm_fused(X.x, d.E, T,
+                         {mm_job{&EL.gate_sh, X.gu, 2 * nsh_half}, mm_job{&EL.up_sh, X.gu + nsh_half, 2 * nsh_half}});
+                elem(q4_elem_swiglu, X.gu, 2 * nsh_half, X.gu + nsh_half, 2 * nsh_half, X.act, nsh_half, T, nsh_half);
+                mm(EL.down_sh, X.act, nsh_half, T, X.sh, d.E);
             }
 
             int32_t * g_tiles = X.grp;
@@ -1225,8 +1324,8 @@ struct runner {
             ac.down     = X.y;
             ac.slot_pos = X.slot_pos;
             ac.wts      = X.wts;
-            ac.sh       = nullptr;
-            ac.sg       = nullptr;
+            ac.sh       = sh_split ? X.sh : nullptr;
+            ac.sg       = sh_split ? (X.wts + n_slots) : nullptr;
             ac.y        = X.y_loc;
             ac.T        = (int32_t) T;
             ac.E        = (int32_t) d.E;
@@ -1244,12 +1343,24 @@ struct runner {
             }
         }
 
-        // 4. Device 0: shared expert + local routed experts in parallel with remote GPUs
+        // 4. Device 0: shared expert (half on T<=8 when sh_split, full on prompt T>8 hidden behind GPU 1 recv) + routed
         if (sh && !sh_tp) {
-            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
-            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            if (sh_split) {
+                q4_wdesc g0 = L.gate_sh;
+                q4_wdesc u0 = L.up_sh;
+                g0.n_out    = (int32_t) nsh_half;
+                u0.n_out    = (int32_t) nsh_half;
+                mm_fused(B(B_CUR), d.E, T,
+                         {mm_job{&g0, B(B_SHGU), 2 * nsh_half}, mm_job{&u0, B(B_SHGU) + nsh_half, 2 * nsh_half}});
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
+                     T, nsh_half);
+                mm(L.down_sh_lo, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
+            } else {
+                mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+                mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            }
         }
 
         int32_t * g_tiles0 = f.dev_grp;
@@ -1312,7 +1423,7 @@ struct runner {
         ac0.slot_pos = f.moe_slot_pos;
         ac0.wts      = f.dev_f32;
         ac0.sh       = sh ? B(B_SH) : nullptr;
-        ac0.sg       = sh ? B(B_SG) : nullptr;
+        ac0.sg       = sh ? (sh_split ? (f.dev_f32 + n_slots) : B(B_SG)) : nullptr;
         ac0.y        = B(B_BLK);
         ac0.T        = (int32_t) T;
         ac0.E        = (int32_t) d.E;

@@ -268,10 +268,16 @@ class dev_backend final : public q4::backend {
         const uint64_t b_pages = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
         const uint64_t b_i32   = sizeof(int32_t) * (uint64_t) (Tc_ * (k0 + np));
-        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
+        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * (k0 + 1));
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
         const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_);
         rec_h_.assign(lay.bytes + 16, 0);
+        try {
+            pin_rec_ = static_cast<uint8_t *>(ops_->alloc(0, lay.bytes, q4_mem::host_pinned));
+            std::memset(pin_rec_, 0, lay.bytes);
+        } catch (const std::exception &) {
+            pin_rec_ = nullptr;
+        }
         const uint64_t b_pages_loc = htp_n_ > 1 ? htp_kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
         const uint64_t kv_bytes    = b_pages + b_pages_loc;  // (the first device's own pages and its heads' pages)
 
@@ -324,7 +330,8 @@ class dev_backend final : public q4::backend {
                                                     64 * ((uint64_t) hp.n_vocab / (uint64_t) opt.tp + 128))
                                              : 0;
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
-                                      16 * (ep_rows + hp.n_expert) + (4u << 10) + tp_bytes;
+                                      16 * (ep_rows + hp.n_expert) + 8 * (uint64_t) Tc_ * (uint64_t) hp.n_embd +
+                                      4 * (uint64_t) Tc_ + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
         need.fixed += 2 * (uint64_t) n_s_ * (sl_.slot_bytes + (htp_n_ > 1 ? htp_sl_.slot_bytes : 0) + 512);  // (rpd)
         need.fixed += htp_bytes + (htp_n_ > 1 ? 4 * (uint64_t) Tc_ * std::max(htp_buf_, htp_gbuf_) *
@@ -544,11 +551,12 @@ class dev_backend final : public q4::backend {
                             }
                         }
                         X.sel      = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
-                        X.wts      = static_cast<float *>(ep_take(X.dev, 4 * ep_rows));
+                        X.wts      = static_cast<float *>(ep_take(X.dev, 4 * (ep_rows + (uint64_t) Tc_)));
                         X.tok_in   = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
                         X.slot_pos = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
                         X.meta     = static_cast<int32_t *>(ep_take(X.dev, 16));
                         X.y_loc    = static_cast<float *>(ep_take(X.dev, 4 * (uint64_t) Tc_ * hp.n_embd));
+                        X.sh       = static_cast<float *>(ep_take(X.dev, 4 * (uint64_t) Tc_ * hp.n_embd));
                     }
                     f_.moe_gpu = true;
                 }
@@ -784,7 +792,7 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
-        for (void * p : {static_cast<void *>(pin_), static_cast<void *>(pin_logits_)}) {
+        for (void * p : {static_cast<void *>(pin_), static_cast<void *>(pin_logits_), static_cast<void *>(pin_rec_)}) {
             if (p != nullptr) {
                 try {
                     ops_->release(0, p, q4_mem::host_pinned);
@@ -1031,7 +1039,8 @@ class dev_backend final : public q4::backend {
         }
         size_t snap_i = 0;
         try {
-            int64_t done = 0;
+            int64_t done   = 0;
+            bool    synced = false;
             while (done < in.n) {
                 int64_t T = std::min<int64_t>(cap, in.n - done);
                 if (snap_i < opt.snap_at.size()) {
@@ -1052,19 +1061,22 @@ class dev_backend final : public q4::backend {
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = align16(rec_h_.data());
+                uint8_t *     rec = (T <= 8 && done == 0 && pin_rec_ != nullptr) ? pin_rec_ : align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_record(rec);
                 graph_step(st, 0, [&] { q4_dev_forward_step(f_, st); });
+                synced = false;
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     read_logits(dst, (size_t) (n_out * V));
+                    synced = true;
                 }
                 for (size_t k = 0; k < tap_ids_.size(); ++k) {
                     std::vector<float> & tr  = taps_[seq][k];
                     const size_t         old = tr.size();
                     tr.resize(old + (size_t) (T * info_.n_embd));
                     ops_->copy(L_, tr.data() + old, f_.tap_rows[k], (size_t) (T * info_.n_embd) * sizeof(float));
+                    synced = false;
                 }
                 done += T;
                 counters_.inputs += (uint64_t) T;
@@ -1072,12 +1084,15 @@ class dev_backend final : public q4::backend {
                 if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
                     ++snap_i;
+                    synced = false;
                 }
                 if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
                     break;
                 }
             }
-            ops_->sync(L_);
+            if (!synced) {
+                ops_->sync(L_);
+            }
         } catch (...) {
             for (const q4::restore_point & r : res.snaps) {
                 rp_free(r.id);
@@ -1407,7 +1422,7 @@ class dev_backend final : public q4::backend {
                 si.n_out      = 1;
                 si.slot       = seq;
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = align16(rec_h_.data());
+                uint8_t *     rec = pin_rec_ != nullptr ? pin_rec_ : align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_record(rec);
                 graph_step(st, 1 + (i & 1), [&] { q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]); });
@@ -1477,7 +1492,7 @@ class dev_backend final : public q4::backend {
         n.kv    = kv_bytes;
         n.t_cap = Tc_;
         n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
-                  4 * T * (k0 + np) + 4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
+                  4 * T * (k0 + np) + 4 * T * (k0 + 1) + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
         for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
             n.fixed += 4 * x + 256;
         }
@@ -2369,6 +2384,7 @@ class dev_backend final : public q4::backend {
     uint8_t *                        pin_        = nullptr;  // q4_fwd::pin (released with the backend)
     void *                           steer_dev_[2] = {nullptr, nullptr};  // set_steer's direction rows
     std::vector<float>               steer_scale_[2];
+    uint8_t *                        pin_rec_    = nullptr;  // pinned step record for async T<=8 upload
     float *                          pin_logits_ = nullptr;  // read_logits' pinned rows
     bool                             pin_logits_tried_ = false;
 };

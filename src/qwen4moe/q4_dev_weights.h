@@ -98,7 +98,7 @@ struct q4w_layer {
     int32_t               n_expert = 0;
     std::vector<q4w_tier> expert_tier;   // [n_expert]
     std::vector<int8_t>   expert_dev;    // [n_expert]: the device of a VRAM expert (expert parallel: any), else -1
-    q4_wdesc              shexp_gate_inp, gate_sh, up_sh, down_sh;
+    q4_wdesc              shexp_gate_inp, gate_sh, up_sh, down_sh, down_sh_lo;
 
     // MTP block
     q4_wdesc eh_proj;
@@ -132,7 +132,9 @@ struct q4w_tensor {
     std::vector<uint8_t *>  ep_ptrs;             // expert parallel: the slots of experts on other devices
     std::vector<void *>     ep_dtable;           // and each device's table ([n_dev]; nullptr: none there)
     bool                    x3_side = false;     // an EXL3 matrix's suh / svh (raw F16): expert parallel copies it
-    std::vector<uint8_t *>  ep_copy;             //   to every further device ([n_dev]; q4w_upload)
+    uint8_t                 ep_sh   = 0;         // 1: gate/up row-half on EP dev 1; 2: down col-half on dev 0 + dev 1
+    uint8_t *               sh_lo_dptr = nullptr; // dev 0 contiguous left col-half of down_sh (ep_sh == 2)
+    std::vector<uint8_t *>  ep_copy;             //   to further devices ([n_dev]; q4w_upload)
     // tensor parallel: the row parts (the plan sets dev, row0, rows; q4w_upload the parts' views); empty: not split
     std::vector<q4_tp_part> tp_parts;
     const q4_tp_split *     tp_split = nullptr;  // (q4w_upload) the device views' split, over tp_parts

@@ -501,15 +501,26 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4fb_gemv_dense_multi_entry(const q4a_mm_mu
     q4k_gemv_dense_multi_fast<NT, RPB, TYPE, TC>(q4_item(), lds, m);
 }
 
-template <uint32_t TYPE, int BM = 64>
+template <uint32_t TYPE, int BM = 64, bool X_BF16 = false>
 __global__ void Q4_LAUNCH_BOUNDS(128) q4fb_gemm_bf16_tc_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_gemm_bf16_tc<128, TYPE, BM>(q4_item(), lds, a);
+    q4k_gemm_bf16_tc<128, TYPE, BM, X_BF16>(q4_item(), lds, a);
 }
 
-template <uint32_t TYPE, int MAX_R>
+template <uint32_t TYPE, int MAX_R, bool X_BF16 = false>
 __global__ void Q4_LAUNCH_BOUNDS(128) q4fb_gemm_small_n_entry(const q4a_mm a) {
-    q4k_gemm_dense_small_n<128, TYPE, MAX_R>(q4_item(), a);
+    q4k_gemm_dense_small_n<128, TYPE, MAX_R, X_BF16>(q4_item(), a);
+}
+
+template <uint32_t TYPE>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4fb_hc_up_mix_mv_entry(const q4a_hc_up_mix a) {
+    q4k_hc_up_mix_mv<128, TYPE>(q4_item(), a);
+}
+
+template <bool X_BF16>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4fb_hc_up_mix_tc_entry(const q4a_hc_up_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_tc<128, X_BF16>(q4_item(), lds, a);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_hc_mix_fast_entry(const float * xn, const float * gate, float * y, float alpha, int32_t E, int32_t hc) {
@@ -530,10 +541,10 @@ __global__ void Q4_LAUNCH_BOUNDS(128) q4fb_gdn_wy_state_tc_entry(const q4a_gdn a
     q4k_gdn_wy_state_tc<128>(q4_item(), lds, a);
 }
 
-template <int NT, int RPB>
+template <int NT, int RPB, bool OUT_BF16 = false>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4fb_norm_fast_entry(const q4a_norm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_norm_fast<NT, RPB>(q4_item(), lds, a);
+    q4k_norm_fast<NT, RPB, OUT_BF16>(q4_item(), lds, a);
 }
 
 unsigned q4fb_cdiv(int64_t n, int64_t d) {
@@ -754,19 +765,26 @@ void q4fb_check() {
     Q4FB_CK_DENSE(BF16, 1) Q4FB_CK_DENSE(BF16, 2) Q4FB_CK_DENSE(BF16, 4) Q4FB_CK_DENSE(BF16, 8)
     Q4FB_CK_DENSE(F32, 1)  Q4FB_CK_DENSE(F32, 2)  Q4FB_CK_DENSE(F32, 4)  Q4FB_CK_DENSE(F32, 8)
 #undef Q4FB_CK_DENSE
-    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64>, 128, "q4fb_gemm_bf16_tc<BF16,64>");
-    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 32>, 128, "q4fb_gemm_bf16_tc<BF16,32>");
-    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_F32, 64>, 128, "q4fb_gemm_bf16_tc<F32,64>");
-    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_BF16, 4>, 128, "q4fb_gemm_small_n<BF16,4>");
-    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_BF16, 16>, 128, "q4fb_gemm_small_n<BF16,16>");
-    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_F32, 4>, 128, "q4fb_gemm_small_n<F32,4>");
-    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_F32, 16>, 128, "q4fb_gemm_small_n<F32,16>");
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, false>, 128, "q4fb_gemm_bf16_tc<BF16,64>");
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, true>, 128, "q4fb_gemm_bf16_tc<BF16,64,X16>");
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_BF16, 32, false>, 128, "q4fb_gemm_bf16_tc<BF16,32>");
+    q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_F32, 64, false>, 128, "q4fb_gemm_bf16_tc<F32,64>");
+    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_BF16, 4, false>, 128, "q4fb_gemm_small_n<BF16,4>");
+    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_BF16, 4, true>, 128, "q4fb_gemm_small_n<BF16,4,X16>");
+    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_BF16, 16, false>, 128, "q4fb_gemm_small_n<BF16,16>");
+    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_F32, 4, false>, 128, "q4fb_gemm_small_n<F32,4>");
+    q4g_check_kernel(&q4fb_gemm_small_n_entry<q4::T_F32, 16, false>, 128, "q4fb_gemm_small_n<F32,16>");
+    q4g_check_kernel(&q4fb_hc_up_mix_mv_entry<q4::T_BF16>, 128, "q4fb_hc_up_mix_mv<BF16>");
+    q4g_check_kernel(&q4fb_hc_up_mix_mv_entry<q4::T_F32>, 128, "q4fb_hc_up_mix_mv<F32>");
+    q4g_check_kernel(&q4fb_hc_up_mix_tc_entry<false>, 128, "q4fb_hc_up_mix_tc<F32>");
+    q4g_check_kernel(&q4fb_hc_up_mix_tc_entry<true>, 128, "q4fb_hc_up_mix_tc<BF16>");
     q4g_check_kernel(&q4fb_hc_mix_fast_entry, 256, "q4fb_hc_mix_fast");
     q4g_check_kernel(&q4fb_hc_combine_fast_entry, 256, "q4fb_hc_combine_fast");
     q4g_check_kernel(&q4fb_gdn_wy_mat_tc_entry, 128, "q4fb_gdn_wy_mat_tc");
     q4g_check_kernel(&q4fb_gdn_wy_state_tc_entry, 128, "q4fb_gdn_wy_state_tc");
-    q4g_check_kernel(&q4fb_norm_fast_entry<256, 1>, 256, "q4fb_norm_fast<256,1>");
-    q4g_check_kernel(&q4fb_norm_fast_entry<256, 8>, 256, "q4fb_norm_fast<256,8>");
+    q4g_check_kernel(&q4fb_norm_fast_entry<256, 1, false>, 256, "q4fb_norm_fast<256,1>");
+    q4g_check_kernel(&q4fb_norm_fast_entry<256, 8, false>, 256, "q4fb_norm_fast<256,8>");
+    q4g_check_kernel(&q4fb_norm_fast_entry<256, 8, true>, 256, "q4fb_norm_fast<256,8,BF16>");
     q4g_check_kernel(&q4fb_moe_router_entry, 256, "q4fb_moe_router");
     q4g_check_kernel(&q4fb_moe_plan_entry, 256, "q4fb_moe_plan");
     q4g_check_kernel(&q4fb_swiglu_dyn_entry, 256, "q4fb_swiglu_dyn");
@@ -1011,6 +1029,62 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         Q4G_CHECK(Q4G(GetLastError)());
     }
 
+    bool hc_fast_supported(int dev) const override {
+        return fast_ && is_sm80(dev);
+    }
+
+    void norm_bf16(const q4_launch & l, const q4a_norm & a) override {
+        if (a.rows <= 0) {
+            return;
+        }
+        q4a_check_norm(a);
+        auto * k = &q4fb_norm_fast_entry<256, 8, true>;
+        Q4_LAUNCH(k, dim3(q4fb_cdiv(a.rows, 8)), dim3(256u), 512u, st(l), a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void mm_x_bf16(const q4_launch & l, const q4a_mm & a) override {
+        if (a.T <= 0) {
+            return;
+        }
+        const q4g_stream_t s = st(l);
+        if (a.w.n_out <= 4) {
+            q4a_check_gemm(a, "gemm_small_n_x16");
+            auto * k = &q4fb_gemm_small_n_entry<q4::T_BF16, 4, true>;
+            Q4_LAUNCH(k, dim3(q4fb_cdiv(a.T, 2)), dim3(128u), 0, s, a);
+        } else {
+            q4a_check_gemm(a, "gemm_bf16_tc_x16");
+            auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, true>;
+            Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, 64), q4fb_cdiv(a.T, 64)), dim3(128u), q4kf_bf16_gemm_lds, s, a);
+        }
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void hc_up_mix(const q4_launch & l, const q4a_hc_up_mix & a) override {
+        if (a.T <= 0 || a.E <= 0) {
+            return;
+        }
+        const q4g_stream_t s = st(l);
+        if (a.T <= 8) {
+            if (a.up.type == q4::T_BF16) {
+                auto * k = &q4fb_hc_up_mix_mv_entry<q4::T_BF16>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 2), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
+            } else {
+                auto * k = &q4fb_hc_up_mix_mv_entry<q4::T_F32>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 2), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
+            }
+        } else {
+            if (a.xn_bf16 != 0u) {
+                auto * k = &q4fb_hc_up_mix_tc_entry<true>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 64), q4fb_cdiv(a.T, 64), 1u), dim3(128u), q4kf_hc_up_mix_lds, s, a);
+            } else {
+                auto * k = &q4fb_hc_up_mix_tc_entry<false>;
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 64), q4fb_cdiv(a.T, 64), 1u), dim3(128u), q4kf_hc_up_mix_lds, s, a);
+            }
+        }
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
     bool fitq_repack_supported(int dev) const override {
         return fast_ && is_sm80(dev);
     }
@@ -1234,12 +1308,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             }
             if (a.T > 8 && a.w.type == q4::T_BF16 && is_sm80(l.dev)) {
                 q4a_check_gemm(a, "gemm_bf16_tc");
-                if (a.w.n_out <= 256) {
-                    auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16, 32>;
+                if (a.w.n_out <= 256 && a.w.n_in < 4096) {
+                    auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16, 32, false>;
                     Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, 32), q4fb_cdiv(a.T, 64)), dim3(128u), q4kf_bf16_gemm32_lds,
                               s, a);
                 } else {
-                    auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64>;
+                    auto * k = &q4fb_gemm_bf16_tc_entry<q4::T_BF16, 64, false>;
                     Q4_LAUNCH(k, dim3(q4fb_cdiv(a.w.n_out, 64), q4fb_cdiv(a.T, 64)), dim3(128u), q4kf_bf16_gemm_lds,
                               s, a);
                 }

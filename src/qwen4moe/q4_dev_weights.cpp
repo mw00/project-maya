@@ -909,6 +909,57 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
         p.dev_bytes[(size_t) e.dev] += alloc_bytes(e);
     }
+    // 2-GPU EP/TP2 load balance: split dense BF16/F32 shared-expert weights 50/50 by hidden width (nsh/2 on dev 0,
+    // nsh/2 on dev 1) when both GPUs have >= 256 MiB spare VRAM after all routed experts and head-split weights.
+    if (ep && n_dev == 2 && n_ldev == 1) {
+        std::unordered_map<const uint8_t *, q4w_tensor *> by_data;
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && e.fq == nullptr && e.tp_parts.empty() && !e.head_split &&
+                (e.t->type == q4::T_BF16 || e.t->type == q4::T_F32)) {
+                by_data[e.t->data] = &e;
+            }
+        }
+        std::vector<std::pair<q4w_tensor *, uint8_t>> sh_list;
+        uint64_t sh_dev0 = 0, sh_dev1 = 0;
+        for (const q4w_layer & L : p.host.layers) {
+            if (L.gate_sh.data == nullptr || L.up_sh.data == nullptr || L.down_sh.data == nullptr) {
+                continue;
+            }
+            const int64_t nsh = L.up_sh.n_out;
+            if (nsh < 64 || (nsh & 63) != 0 || L.gate_sh.n_out != nsh || L.down_sh.n_in != nsh) {
+                continue;
+            }
+            const auto ig = by_data.find(L.gate_sh.data);
+            const auto iu = by_data.find(L.up_sh.data);
+            const auto id = by_data.find(L.down_sh.data);
+            if (ig == by_data.end() || iu == by_data.end() || id == by_data.end()) {
+                continue;
+            }
+            sh_list.push_back({ig->second, 1});
+            sh_list.push_back({iu->second, 1});
+            sh_list.push_back({id->second, 2});
+            sh_dev1 += round_up(ig->second->bytes / 2, k_align) + round_up(iu->second->bytes / 2, k_align) +
+                       round_up(id->second->bytes / 2, k_align);
+            sh_dev0 += round_up(id->second->bytes / 2, k_align);
+        }
+        if (!sh_list.empty() && (room[0] == UINT64_MAX || sh_dev0 + (256ull << 20) <= room[0]) &&
+            (room[1] == UINT64_MAX || sh_dev1 + (256ull << 20) <= room[1])) {
+            for (const auto & pr : sh_list) {
+                pr.first->ep_sh = pr.second;
+                const uint64_t hb = round_up(pr.first->bytes / 2, k_align);
+                p.dev_bytes[1] += hb;
+                if (pr.second == 2) {
+                    p.dev_bytes[0] += hb;
+                }
+            }
+            if (room[0] != UINT64_MAX) {
+                room[0] -= sh_dev0;
+            }
+            if (room[1] != UINT64_MAX) {
+                room[1] -= sh_dev1;
+            }
+        }
+    }
     return p;
 }
 
@@ -1421,12 +1472,43 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.dtable = carve(8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
         }
-        // expert parallel: the EXL3 matrices' sign-scale vectors (small) copied here too, for its experts' products
+        // expert parallel: EXL3 sign-scale vectors and 50/50 split shared-expert halves
         for (q4w_tensor & e : p.tensors) {
-            if (d >= p.n_layer_dev && e.x3_side && e.kind == q4w_kind::raw) {
+            if (e.kind != q4w_kind::raw) {
+                continue;
+            }
+            if (d == 0 && e.ep_sh == 2) {
+                const uint64_t rows   = (uint64_t) e.t->ne[1];
+                const uint64_t rb     = q4::row_bytes(e.t->type, e.t->ne[0]);
+                const uint64_t hb     = rb / 2;
+                std::vector<uint8_t> buf((size_t) (rows * hb));
+                for (uint64_t r = 0; r < rows; ++r) {
+                    std::memcpy(buf.data() + r * hb, e.t->data + r * rb, (size_t) hb);
+                }
+                e.sh_lo_dptr = take(0, rows * hb);
+                st.put(e.sh_lo_dptr, buf.data(), rows * hb);
+                continue;
+            }
+            if (d >= p.n_layer_dev && e.x3_side) {
                 e.ep_copy.resize((size_t) p.n_dev, nullptr);
                 e.ep_copy[(size_t) d] = take(d, e.bytes);
                 st.put(e.ep_copy[(size_t) d], e.t->data, e.bytes);
+            } else if (d == 1 && e.ep_sh == 1) {
+                const uint64_t hbytes = e.bytes / 2;
+                e.ep_copy.resize((size_t) p.n_dev, nullptr);
+                e.ep_copy[1] = take(1, hbytes);
+                st.put(e.ep_copy[1], e.t->data + hbytes, hbytes);
+            } else if (d == 1 && e.ep_sh == 2) {
+                const uint64_t rows   = (uint64_t) e.t->ne[1];
+                const uint64_t rb     = q4::row_bytes(e.t->type, e.t->ne[0]);
+                const uint64_t hb     = rb / 2;
+                std::vector<uint8_t> buf((size_t) (rows * hb));
+                for (uint64_t r = 0; r < rows; ++r) {
+                    std::memcpy(buf.data() + r * hb, e.t->data + r * rb + hb, (size_t) hb);
+                }
+                e.ep_copy.resize((size_t) p.n_dev, nullptr);
+                e.ep_copy[1] = take(1, rows * hb);
+                st.put(e.ep_copy[1], buf.data(), rows * hb);
             }
         }
         // expert parallel: the slots and the table of the routed experts this device holds, of every layer
@@ -1582,6 +1664,18 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
               &q4w_layer::ple_conv1d, &q4w_layer::enorm, &q4w_layer::hnorm, &q4w_layer::head_norm}) {
             L.*f = vec(h.*f);
         }
+        if (h.down_sh.data != nullptr) {
+            const auto it = raw.find(h.down_sh.data);
+            if (it != raw.end() && it->second->ep_sh == 2 && it->second->sh_lo_dptr != nullptr) {
+                L.down_sh_lo           = h.down_sh;
+                L.down_sh_lo.data      = it->second->sh_lo_dptr;
+                L.down_sh_lo.n_in      = h.down_sh.n_in / 2;
+                L.down_sh_lo.row_bytes = h.down_sh.row_bytes / 2;
+                L.down_sh_lo.experts   = nullptr;
+                L.down_sh_lo.fq        = nullptr;
+                L.down_sh_lo.tp        = nullptr;
+            }
+        }
         p.dev.layers.push_back(L);
     }
     // expert parallel: each further device's views of the routed experts it holds
@@ -1606,6 +1700,29 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             return v;
         };
+        auto epcopy = [&](const q4_wdesc & h) {
+            q4_wdesc v{};
+            if (h.data == nullptr) {
+                return v;
+            }
+            const auto it = raw.find(h.data);
+            if (it == raw.end() || it->second->ep_sh == 0 || (size_t) d >= it->second->ep_copy.size() ||
+                it->second->ep_copy[(size_t) d] == nullptr) {
+                return v;
+            }
+            v         = h;
+            v.data    = it->second->ep_copy[(size_t) d];
+            v.experts = nullptr;
+            v.fq      = nullptr;
+            v.tp      = nullptr;
+            if (it->second->ep_sh == 1) {
+                v.n_out = h.n_out / 2;
+            } else if (it->second->ep_sh == 2) {
+                v.n_in      = h.n_in / 2;
+                v.row_bytes = h.row_bytes / 2;
+            }
+            return v;
+        };
         for (const q4w_layer & h : p.host.layers) {
             q4w_layer L;
             L.dev          = d;
@@ -1619,6 +1736,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             L.gate_exps    = epmat(h.gate_exps);
             L.up_exps      = epmat(h.up_exps);
             L.down_exps    = epmat(h.down_exps);
+            L.gate_sh      = epcopy(h.gate_sh);
+            L.up_sh        = epcopy(h.up_sh);
+            L.down_sh      = epcopy(h.down_sh);
             p.dev_ep[(size_t) d].layers.push_back(L);
         }
     }
@@ -1776,6 +1896,7 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.ep_ptrs.clear();
         e.ep_dtable.clear();
         e.ep_copy.clear();
+        e.sh_lo_dptr = nullptr;
         e.tp_split = nullptr;
         for (q4_tp_part & pt : e.tp_parts) {
             pt.w = q4_wdesc{};
