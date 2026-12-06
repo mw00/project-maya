@@ -50,6 +50,16 @@ template <int NT, int R, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_
     q4k_gdn_wy_state<NT, R, C>(q4_item(), lds, a);
 }
 
+template <int NT, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_mat_tc_entry(const q4a_gdn a, int chunk0) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_wy_mat_tc<NT, C>(q4_item(), lds, a, chunk0);
+}
+
+template <int NT, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_state_tc_entry(const q4a_gdn a, int chunk0, int nch) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_wy_state_tc<NT, C>(q4_item(), lds, a, chunk0, nch);
+}
+
 namespace {
 
 constexpr int q4g_gdn_nt = Q4K_GDN_NT;
@@ -118,6 +128,62 @@ void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+bool q4g_gdn_wy_tc_supported(const q4a_gdn & a) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
+        return false;
+    }
+    static int ok = -1;
+    if (ok < 0) {
+        ok      = 0;
+        int dev = 0;
+        if (Q4G(GetDevice)(&dev) == Q4G(Success)) {
+            int major = 0;
+            if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) &&
+                major >= 8) {
+                Q4G(FuncAttributes) fm{}, fs{};
+                if (Q4G(FuncGetAttributes)(&fm, (const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>) ==
+                        Q4G(Success) &&
+                    Q4G(FuncGetAttributes)(&fs, (const void *) &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>) ==
+                        Q4G(Success) &&
+                    fm.binaryVersion >= 80 && fs.binaryVersion >= 80) {
+                    ok = 1;
+                }
+            }
+        }
+    }
+    return ok == 1;
+#else
+    (void) a;
+    return false;
+#endif
+}
+
+void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats) {
+    q4a_check_gdn(a, "scan");
+    const uint64_t per_ch = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
+    if (wy_buf == nullptr || wy_floats < per_ch || !q4k_gdn_wy_s_ok(a.S) || a.Hv > 65535) {
+        throw q4::error("gdn_wy_tc: invalid scratch or shape");
+    }
+    const int nch_tot = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
+    const int max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
+    q4a_gdn   aw      = a;
+    aw.wy             = wy_buf;
+    aw.wy_floats      = wy_floats;
+    const unsigned sgx = q4g_gdn_cdiv(a.S, 32);
+    for (int c0 = 0; c0 < nch_tot; c0 += max_ch) {
+        const int nch_run = std::min(max_ch, nch_tot - c0);
+        auto *    km      = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>;
+        Q4_LAUNCH(km, dim3((unsigned) nch_run, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt),
+                  q4k_gdn_wy_mat_tc_lds(), s, aw, c0);
+        Q4G_CHECK(Q4G(GetLastError)());
+        auto * ks = &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>;
+        Q4_LAUNCH(ks, dim3(sgx, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt),
+                  q4k_gdn_wy_state_tc_lds(), s, aw, c0, nch_run);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
 void q4g_gdn_check() {
     const int nt = q4g_gdn_nt;
     q4g_check_kernel(&q4k_gdn_conv_entry<q4g_gdn_nt>, nt, "q4k_gdn_conv<256>");
@@ -133,4 +199,12 @@ void q4g_gdn_check() {
     q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 2, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 2, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 4, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 4, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 8, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 8, 64>");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_state_tc<256, 64>");
+#endif
 }

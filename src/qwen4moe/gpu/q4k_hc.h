@@ -134,6 +134,26 @@ Q4_DEV void q4k_hc_up_mix(const q4_item & it, unsigned char * lds, const q4a_hc_
     }
 }
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// Each block shares its block-output slice across the four residual streams.
+template <int NT>
+Q4_DEV void q4k_hc_combine4(const q4_item & it, const q4a_hc_combine & a) {
+    const int i = it.bx() * NT + it.tid();
+    if (i >= a.n_embd / 4) {
+        return;
+    }
+    const int t = it.by();
+    const float4 b = reinterpret_cast<const float4 *>(a.blk + (int64_t) t * a.ldb)[i];
+    Q4_UNROLL
+    for (int s = 0; s < 4; ++s) {
+        const float w = 2.0f * q4x_sigmoid(a.inject[(int64_t) t * 4 + s]);
+        float4 * p = reinterpret_cast<float4 *>(a.res + (int64_t) t * a.ldr + (int64_t) s * a.n_embd) + i;
+        const float4 r = *p;
+        *p = make_float4(b.x * w + r.x, b.y * w + r.y, b.z * w + r.z, b.w * w + r.w);
+    }
+}
+#endif
+
 // The scatter (hc_combine, q4_ref.cpp:941-953): one thread per (token, stream, element).
 template <int NT>
 Q4_DEV void q4k_hc_combine(const q4_item & it, unsigned char * lds, const q4a_hc_combine & a) {
@@ -212,6 +232,6 @@ void q4s_hc_combine(sycl::queue & q, const q4a_hc_combine & a);
 void q4s_hc_check(sycl::queue & q);  // at context creation (rule R4): every instance runs NT items here
 #else
 void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);
-void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a);
+void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a, bool prompt_fast = false);
 void q4g_hc_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif

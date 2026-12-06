@@ -240,7 +240,7 @@ Q4_DEV void q4k_gemvx_q6k_t1(const q4_item & it, unsigned char * lds, const q4a_
     const int      tid  = it.tid();
     float *        xs   = (float *) lds;
     float *        red  = xs + n;
-    const float *  x    = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    const float *  x    = a.x + (int64_t) q4k_mm_col(a, it.by()) * a.ldx;
     if (((uintptr_t) x & 15u) == 0u) {
         for (int i = tid; i < n / 4; i += NT) {
             const q4f_w4 v = q4f_ld16(x + 4 * i);
@@ -316,7 +316,7 @@ Q4_DEV void q4k_gemvx_q6k_t1(const q4_item & it, unsigned char * lds, const q4a_
         for (int k = 1; k < 2 * G32; ++k) {
             v = v + red[g0 + k];
         }
-        q4k_mm_store<q4::T_Q6_K>(a, r, 0, v);
+        q4k_mm_store<q4::T_Q6_K>(a, r, it.by(), v);
     }
 }
 
@@ -835,6 +835,6 @@ inline void q4x_check(const q4a_mm & a, const char * what, const q4f_plan * p = 
     }
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0);
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0, bool sm86_decode = false);
 bool q4g_gemv_exact_supported(uint32_t type);
 void q4g_gemv_exact_check();  // at context creation (rule R4)

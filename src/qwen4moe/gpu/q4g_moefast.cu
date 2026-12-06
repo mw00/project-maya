@@ -3,6 +3,7 @@
 // gpu/q4g_moefast.cu - CUDA / HIP / emulation launchers for fused routed-expert gate+up+SwiGLU (gpu/q4k_moefast.h).
 //
 #include "q4k_moefast.h"
+#include "q4k_moe.h"
 
 template <int NT, uint32_t TYPE, int P>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_gu_swiglu_entry(const q4a_moevf g, const q4_wdesc up) {
@@ -55,7 +56,7 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
     void (*k)(const q4a_moevf, const q4_wdesc) = nullptr;
     switch (g.mm.w.type) {
 #define Q4_CASE(T)                                                                                                      case q4::T_##T:                                                                                                         k = prec == 2 ? &q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>                                                              : &q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>;                                               break;
-        Q4_MOEF_TYPES(Q4_CASE)
+        Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_AMPERE_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: throw q4::error("q4g_moef_gu_swiglu: unsupported type");
     }
@@ -148,9 +149,91 @@ void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+#if defined(Q4_GPU_CUDA)
+// A lane owns the same 32-value segments as the canonical expert dot. Each distinct
+// IQ4 code maps to its own shared-memory bank, including when lanes request different
+// entries. Loading the packed nibbles once serves both halves of the segment.
+static __device__ __forceinline__ float q4m_iq4xs_segment(const uint8_t * block, int group,
+                                                          const float * x, const float * levels, int swizzle, float acc) {
+    const int high = (q4q_ld16(block + 2) >> (2 * group)) & 3;
+    const int low  = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
+    const float scale = q4f_h16(block) * (float) (16 * high + low - 32);
+    const uint8_t * q = block + 8 + 16 * group;
+    uint32_t bits[4];
+    Q4_UNROLL
+    for (int i = 0; i < 4; ++i) {
+        bits[i] = q4q_ld32(q + 4 * i);
+    }
+    Q4_UNROLL
+    for (int i = 0; i < 32; ++i) {
+        const int shift = 8 * (i % 4) + 4 * (i / 16);
+        const int code = (bits[(i % 16) / 4] >> shift) & 15;
+        acc = q4_fma(scale * levels[code], x[i ^ swizzle], acc);
+    }
+    return acc;
+}
+
+static constexpr int q4m_iq4xs_nt = 128;
+
+__global__ void Q4_LAUNCH_BOUNDS(q4m_iq4xs_nt) q4k_moe_iq4xs_up_entry(const q4a_moe a) {
+    const int t = blockIdx.z, j = blockIdx.y;
+    const int e = a.sel[(int64_t) t * a.lsel + j];
+    if (e < 0 || (a.down.experts != nullptr && a.down.experts[e] == nullptr)) {
+        return;
+    }
+    constexpr int rows = q4m_iq4xs_nt / 16;
+    constexpr int rb = 8 * q4d<q4::T_IQ4_XS>::BYTES;
+    __shared__ float xs[2048];
+    __shared__ uint4 gates[rows * rb / 16], ups[rows * rb / 16];
+    const float * input = a.cur + (int64_t) t * a.ldx;
+    const uint64_t offset = (uint64_t) blockIdx.x * rows * rb;
+    const uint4 * gate_tile = reinterpret_cast<const uint4 *>(q4d_expert(a.gate, e) + offset);
+    const uint4 * up_tile = reinterpret_cast<const uint4 *>(q4d_expert(a.up, e) + offset);
+    for (int i = threadIdx.x; i < 2048; i += q4m_iq4xs_nt) {
+        xs[i ^ ((i >> 5) & 15)] = input[i];
+    }
+    for (int i = threadIdx.x; i < rows * rb / 16; i += q4m_iq4xs_nt) {
+        gates[i] = gate_tile[i];
+        ups[i] = up_tile[i];
+    }
+    __shared__ float levels[16];
+    if (threadIdx.x < 16) {
+        levels[threadIdx.x] = (float) kvalues_iq4nl[threadIdx.x];
+    }
+    __syncthreads();
+    const int row = blockIdx.x * (q4m_iq4xs_nt / 16) + threadIdx.x / 16;
+    const int lane = threadIdx.x % 16;
+    float gate = 0.0f, up = 0.0f;
+    const uint8_t * g = reinterpret_cast<const uint8_t *>(gates) + (threadIdx.x / 16) * rb;
+    const uint8_t * u = reinterpret_cast<const uint8_t *>(ups) + (threadIdx.x / 16) * rb;
+    Q4_UNROLL
+    for (int seg = lane; seg < 64; seg += 16) {
+        const int off = (seg / 8) * q4d<q4::T_IQ4_XS>::BYTES;
+        gate = q4m_iq4xs_segment(g + off, seg % 8, xs + 32 * seg, levels, lane, gate);
+        up   = q4m_iq4xs_segment(u + off, seg % 8, xs + 32 * seg, levels, lane, up);
+    }
+    gate = q4_sum16(q4_item(), gate);
+    up   = q4_sum16(q4_item(), up);
+    if (lane == 0) {
+        a.act[((int64_t) t * a.k0 + j) * a.lda + row] = q4x_silu(gate) * up;
+    }
+}
+
+void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a) {
+    q4a_check_moe(a);
+    constexpr int rows = q4m_iq4xs_nt / 16;
+    Q4_LAUNCH(q4k_moe_iq4xs_up_entry, dim3(a.n_ff / rows, a.k_il, a.T),
+              dim3(q4m_iq4xs_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
+
 void q4g_moef_check() {
+#if defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_moe_iq4xs_up_entry, q4m_iq4xs_nt, "q4k_moe_iq4xs_up");
+#endif
 #define Q4_CASE(T)                                                                                                      q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 1>");                                                            q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 2>");
-    Q4_MOEF_TYPES(Q4_CASE)
+    Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_AMPERE_TYPES(Q4_CASE)
 #undef Q4_CASE
     q4g_check_kernel(&q4k_moef_q4k_up_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_up<1>");
     q4g_check_kernel(&q4k_moef_q4k_up_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_up<2>");
