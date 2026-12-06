@@ -54,23 +54,36 @@ template <uint32_t TYPE> void q4g_gemvx_t(q4g_stream_t s, const q4a_gemvf & g, i
 }
 
 #if defined(Q4_GPU_CUDA)
+__device__ __forceinline__ void q4x_acc4(float4 & sum, float4 w, float4 x) {
+    sum.x = q4_fma(w.x, x.x, sum.x);
+    sum.y = q4_fma(w.y, x.y, sum.y);
+    sum.z = q4_fma(w.z, x.z, sum.z);
+    sum.w = q4_fma(w.w, x.w, sum.w);
+}
+
 // One or two half-warps per row, following the exact GEMV plan. Load adjacent weight
 // rows together and permute input vectors across shared-memory banks by segment.
-template <uint32_t Type, int K, int Groups>
+// A second verify column shares the packed weight tile and its decoded float4 values.
+template <uint32_t Type, int K, int Groups, int TC = 1>
 __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gemvx_tiled_entry(const q4a_mm a) {
     constexpr int rows = 8 / Groups;
     constexpr int rb = (K / 256) * q4d<Type>::BYTES;
-    __shared__ float partial[8], levels[16];
+    __shared__ float partial[TC][8], levels[16];
     __shared__ uint4 tile[rows * rb / sizeof(uint4)];
-    __shared__ float4 xs[K / 4];
+    __shared__ float4 xs[TC][K / 4];
     const int tid = threadIdx.x, lane = tid % 16;
     const uint4 * src = reinterpret_cast<const uint4 *>(a.w.data + (uint64_t) blockIdx.x * rows * rb);
-    const float4 * x = reinterpret_cast<const float4 *>(a.x + (int64_t) blockIdx.y * a.ldx);
+    const int t0 = blockIdx.y * TC;
     for (int i = tid; i < (int) (sizeof(tile) / sizeof(uint4)); i += 128) {
         tile[i] = src[i];
     }
     for (int i = tid; i < K / 4; i += 128) {
-        xs[i ^ ((i / 8) % 8)] = x[i];
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            const int column = t0 + t < a.T ? t0 + t : t0;
+            const float4 * x = reinterpret_cast<const float4 *>(a.x + (int64_t) column * a.ldx);
+            xs[t][i ^ ((i / 8) % 8)] = x[i];
+        }
     }
     if constexpr (Type == q4::T_IQ4_XS) {
         if (tid < 16) {
@@ -79,12 +92,12 @@ __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gemvx_tiled_entry(const q4a_mm a) {
     }
     __syncthreads();
     const uint8_t * row = reinterpret_cast<const uint8_t *>(tile) + (tid / (16 * Groups)) * rb;
-    float acc = 0.0f;
+    float acc[TC] = {};
     Q4_UNROLL
     for (int seg = tid % (16 * Groups); seg < K / 32; seg += 16 * Groups) {
         const uint8_t * b = row + (seg / 8) * q4d<Type>::BYTES;
         const int ib = seg % 8;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float4 dots[TC] = {};
         if constexpr (Type == q4::T_Q5_K) {
             int sc, mn;
             q4d_k4_scale_min(b + 4, ib, sc, mn);
@@ -95,11 +108,15 @@ __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gemvx_tiled_entry(const q4a_mm a) {
             for (int j = 0; j < 8; ++j) {
                 const uint32_t codes = ((lo[j] >> (4 * (ib % 2))) & 0x0f0f0f0fu) |
                                        (((hi[j] >> ib) & 0x01010101u) << 4);
-                const float4 v = xs[seg * 8 + (j ^ (seg % 8))];
-                s0 = q4_fma(scale * (float) (codes & 31) - offset, v.x, s0);
-                s1 = q4_fma(scale * (float) ((codes >> 8) & 31) - offset, v.y, s1);
-                s2 = q4_fma(scale * (float) ((codes >> 16) & 31) - offset, v.z, s2);
-                s3 = q4_fma(scale * (float) ((codes >> 24) & 31) - offset, v.w, s3);
+                const float4 w = make_float4(scale * (float) (codes & 31) - offset,
+                                             scale * (float) ((codes >> 8) & 31) - offset,
+                                             scale * (float) ((codes >> 16) & 31) - offset,
+                                             scale * (float) ((codes >> 24) & 31) - offset);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    const float4 x = xs[t][seg * 8 + (j ^ (seg % 8))];
+                    q4x_acc4(dots[t], w, x);
+                }
             }
         } else {
             const int high = (q4q_ld16(b + 2) >> (2 * ib)) & 3;
@@ -109,28 +126,60 @@ __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gemvx_tiled_entry(const q4a_mm a) {
             Q4_UNROLL
             for (int j = 0; j < 8; ++j) {
                 const uint32_t code = codes[j % 4] >> (4 * (j / 4));
-                const float4 v = xs[seg * 8 + (j ^ (seg % 8))];
-                s0 = q4_fma(scale * levels[code & 15], v.x, s0);
-                s1 = q4_fma(scale * levels[(code >> 8) & 15], v.y, s1);
-                s2 = q4_fma(scale * levels[(code >> 16) & 15], v.z, s2);
-                s3 = q4_fma(scale * levels[(code >> 24) & 15], v.w, s3);
+                const float4 w = make_float4(scale * levels[code & 15],
+                                             scale * levels[(code >> 8) & 15],
+                                             scale * levels[(code >> 16) & 15],
+                                             scale * levels[(code >> 24) & 15]);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    const float4 x = xs[t][seg * 8 + (j ^ (seg % 8))];
+                    q4x_acc4(dots[t], w, x);
+                }
             }
         }
-        acc = (acc + (s0 + s1)) + (s2 + s3);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            acc[t] = (acc[t] + (dots[t].x + dots[t].y)) + (dots[t].z + dots[t].w);
+        }
     }
-    acc = q4_sum16(q4_item(), acc);
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = q4_sum16(q4_item(), acc[t]);
+        if constexpr (Groups == 2) {
+            if (lane == 0) {
+                partial[t][tid / 16] = acc[t];
+            }
+        }
+    }
     if constexpr (Groups == 2) {
-        if (lane == 0) {
-            partial[tid / 16] = acc;
-        }
         __syncthreads();
-        if (tid % 32 == 0) {
-            acc += partial[tid / 16 + 1];
-        }
     }
     if (tid % (16 * Groups) == 0) {
-        q4k_mm_store<Type>(a, blockIdx.x * rows + tid / (16 * Groups), blockIdx.y, acc);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if constexpr (Groups == 2) {
+                acc[t] += partial[t][tid / 16 + 1];
+            }
+            if (t0 + t < a.T) {
+                q4k_mm_store<Type>(a, blockIdx.x * rows + tid / (16 * Groups), t0 + t, acc[t]);
+            }
+        }
     }
+}
+
+template <int K, int Groups>
+void q4g_gemvx_tiled(q4g_stream_t s, const q4a_mm & a) {
+    constexpr int rows = 8 / Groups;
+    void (*kernel)(const q4a_mm);
+    if (a.w.type == q4::T_Q5_K) {
+        kernel = a.T == 1 ? &q4k_gemvx_tiled_entry<q4::T_Q5_K, K, Groups, 1>
+                          : &q4k_gemvx_tiled_entry<q4::T_Q5_K, K, Groups, 2>;
+    } else {
+        kernel = a.T == 1 ? &q4k_gemvx_tiled_entry<q4::T_IQ4_XS, K, Groups, 1>
+                          : &q4k_gemvx_tiled_entry<q4::T_IQ4_XS, K, Groups, 2>;
+    }
+    Q4_LAUNCH(kernel, dim3(a.w.n_out / rows, (a.T + 1) / 2), dim3(128), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
 }
 
 // Two weight rows of 128 Q8_0 blocks fit in a CTA's tile. Staging them together
@@ -192,17 +241,11 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         if ((a.w.type == q4::T_Q5_K || a.w.type == q4::T_IQ4_XS) && a.w.n_out % 8 == 0 &&
             (reinterpret_cast<uintptr_t>(a.x) & 15u) == 0 && a.ldx % 4 == 0) {
             if (a.w.n_in == 2048 && a.w.n_out >= 4096 && p.G == 1 && 64 % (16 * p.nck) == 0) {
-                auto k = a.w.type == q4::T_Q5_K ? &q4k_gemvx_tiled_entry<q4::T_Q5_K, 2048, 1>
-                                                : &q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 2048, 1>;
-                Q4_LAUNCH(k, dim3(a.w.n_out / 8, a.T), dim3(128), 0, s, a);
-                Q4G_CHECK(Q4G(GetLastError)());
+                q4g_gemvx_tiled<2048, 1>(s, a);
                 return;
             }
             if (a.w.n_in == 4096 && a.w.n_out == 2048 && p.G == 2 && 128 % (32 * p.nck) == 0) {
-                auto k = a.w.type == q4::T_Q5_K ? &q4k_gemvx_tiled_entry<q4::T_Q5_K, 4096, 2>
-                                                : &q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 4096, 2>;
-                Q4_LAUNCH(k, dim3(a.w.n_out / 4, a.T), dim3(128), 0, s, a);
-                Q4G_CHECK(Q4G(GetLastError)());
+                q4g_gemvx_tiled<4096, 2>(s, a);
                 return;
             }
         }
@@ -288,9 +331,13 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
 void q4g_gemv_exact_check() {
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_Q5_K, 2048, 1>, 128, "q4k_gemvx_Q5_K_2048");
+    q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_Q5_K, 2048, 1, 2>, 128, "q4k_gemvx_Q5_K_2048_t2");
     q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_Q5_K, 4096, 2>, 128, "q4k_gemvx_Q5_K_4096");
+    q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_Q5_K, 4096, 2, 2>, 128, "q4k_gemvx_Q5_K_4096_t2");
     q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 2048, 1>, 128, "q4k_gemvx_IQ4_XS_2048");
+    q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 2048, 1, 2>, 128, "q4k_gemvx_IQ4_XS_2048_t2");
     q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 4096, 2>, 128, "q4k_gemvx_IQ4_XS_4096");
+    q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 4096, 2, 2>, 128, "q4k_gemvx_IQ4_XS_4096_t2");
     q4g_check_kernel(&q4k_gemvx_q8_4096_entry, 256, "q4k_gemvx_q8_4096");
 #endif
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 1>");
