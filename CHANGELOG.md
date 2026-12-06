@@ -4,6 +4,36 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.1 - 2026-12-06
+
+Qwen4-35B-A3B gets much faster on every build of its engine, maya-qwen4moe, and now runs on Intel Arc cards too.
+Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.0 on the same PC.
+- **NVIDIA: prompt reading 6.6x and decode 5.3x faster on one V100 32 GB.** Every layer now computes on the card,
+  the steps of a token are fused into far fewer launches, and prompts are read in batches (grouped expert GEMM,
+  tiled attention).
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same card): prompt reading 2.4x, decode 4.4x faster.
+- **AMD Radeon (Linux): prompt reading 2.2x and decode 2.4x faster** on a Radeon 8065S, with matrix-core kernels
+  for prompt reading and decode.
+- **CPU: prompt reading about 14% faster** on a Ryzen AI Max+ and 26% on a two-socket Xeon, with AVX-512 and AVX2
+  expert kernels and placement per NUMA node.
+- `--drafting auto` now measures on the server's first requests and keeps drafting only where it is faster on
+  this PC.
+
+### Qwen4-35B-A3B on Intel Arc (new, preview)
+- **Intel Arc cards run Qwen4 on the GPU**, on Windows and on Linux. The setup and the picker choose it on an Intel
+  PC: `./maya.sh --setup --model qwen4` (Windows: `START-MAYA.bat --model qwen4`).
+- Measured on an Arc B580 12 GB, Windows 11, UD-IQ1_S: prompt reading 198 tok/s, decode 37 tok/s.
+
+### Fixes
+- **Qwen4 no longer stops with "q4g_ctx: out of memory on device 0"** when the setup's suggestion did not fit the
+  card (#1559): the setup now counts what the engine really maps on a card and the whole file set, `--gpus` and
+  `--reserve-gb` are honoured, and a start that does not fit moves the experts down a tier (RAM, then SSD)
+  instead of ending. Thanks to the four reporters.
+- On NVIDIA and AMD the exact path of the Qwen4 engine now matches the CPU's answers on the real model.
+
 ## v1.2.0 - 2026-12-05
 
 Qwen4-35B-A3B arrives on Maya with an engine of its own, maya-qwen4moe. It runs on NVIDIA cards from the V100 on,
