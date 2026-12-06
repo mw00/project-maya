@@ -384,7 +384,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) a.w.n_out * (uint64_t) ldk,
                                                  (uint64_t) a.T * (uint64_t) ldk, (uint64_t) a.w.n_out,
                                                  (uint64_t) a.T, 0);
-                q4g_gemm_tc(s, a, tb, false);
+                const bool use_fp22 = (fast_cls_ == q4fast_gdn || fast_cls_ == q4fast_router || fast_cls_ == q4fast_head || fast_cls_ == 0);
+                q4g_gemm_tc(s, a, tb, false, use_fp22);
             } else
 #endif
             if (!ok || (gemm_k == 0 && a.T < gemm_mma_min_)) {
@@ -553,7 +554,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     if (a[i].w.n_out <= 0) {
                         continue;
                     }
-                    q4g_gemm_tc(s, a[i], tb, did_x);
+                    const bool use_fp22 = (fast_cls_ == q4fast_gdn || fast_cls_ == q4fast_router || fast_cls_ == q4fast_head || fast_cls_ == 0);
+                    q4g_gemm_tc(s, a[i], tb, did_x, use_fp22);
                     did_x = true;
                 }
                 return;

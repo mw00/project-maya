@@ -31,6 +31,16 @@ template <int BM, int BN> __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgem
     q4k_tc_hgemm_fp22<BM, BN>(q4_item(), lds, a);
 }
 
+template <int BM, int BN> __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_x22_entry(const q4a_tc_gemm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tc_hgemm_x22<BM, BN>(q4_item(), lds, a);
+}
+
+template <int BM, int BN> __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_entry(const q4a_tc_gemm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tc_hgemm<BM, BN>(q4_item(), lds, a);
+}
+
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_tc_hcmix_entry(const q4a_tc_hcmix a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_hc_mix_gate<NT>(q4_item(), lds, a);
@@ -73,16 +83,80 @@ template <bool SPLIT> void q4g_tc_dequant_w(q4g_stream_t s, const q4a_tc_w & wa)
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+bool q4g_tc_w_exact_f16(uint32_t t) {
+    return t == q4::T_F16;
+}
+
 void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
-    if (g.n_rows >= 128) {
+    if (g.n_rows >= 128 && g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_fp22_entry<128, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<128, 128>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.n_rows >= 128) {
         auto *       k = &q4k_tc_hgemm_fp22_entry<128, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
         const size_t sm = q4k_tc_hgemm_lds<128, 64>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_fp22_entry<64, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<64, 128>();
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else {
         auto *       k = &q4k_tc_hgemm_fp22_entry<64, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
         const size_t sm = q4k_tc_hgemm_lds<64, 64>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
+    if (g.n_rows >= 128 && g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_entry<128, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<128, 128>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.n_rows >= 128) {
+        auto *       k = &q4k_tc_hgemm_entry<128, 64>;
+        const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<128, 64>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_entry<64, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<64, 128>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else {
+        auto *       k = &q4k_tc_hgemm_entry<64, 64>;
+        const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_lds<64, 64>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g) {
+    if (g.n_rows >= 128 && g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_x22_entry<128, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_x22_lds<128, 128>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.n_rows >= 128) {
+        auto *       k = &q4k_tc_hgemm_x22_entry<128, 64>;
+        const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_x22_lds<128, 64>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else if (g.mm.T >= 128) {
+        auto *       k = &q4k_tc_hgemm_x22_entry<64, 128>;
+        const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_x22_lds<64, 128>();
+        Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
+    } else {
+        auto *       k = &q4k_tc_hgemm_x22_entry<64, 64>;
+        const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_x22_lds<64, 64>();
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     }
     Q4G_CHECK(Q4G(GetLastError)());
@@ -113,7 +187,7 @@ bool q4g_gemm_tc_supported() {
 #endif
 }
 
-void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x) {
+void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x, bool fp22) {
     if (a.T <= 0 || a.w.n_out <= 0) {
         return;
     }
@@ -126,9 +200,9 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         xa.ldk    = ldk;
         xa.T      = a.T;
         xa.x16    = b.x16;
-        xa.x16_lo = b.x16_lo;
+        xa.x16_lo = fp22 ? b.x16_lo : nullptr;
         xa.inv_cs = b.inv_cs;
-        auto * kx = &q4k_tc_x_entry<Q4_TC_NT, true>;
+        auto * kx = fp22 ? &q4k_tc_x_entry<Q4_TC_NT, true> : &q4k_tc_x_entry<Q4_TC_NT, false>;
         Q4_LAUNCH(kx, dim3((unsigned) a.T, 1u, 1u), dim3((unsigned) Q4_TC_NT), 16 * sizeof(float), s, xa);
         Q4G_CHECK(Q4G(GetLastError)());
     }
@@ -147,24 +221,35 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         wa.row_off = r0;
         wa.n_rows  = nr;
         wa.ldk     = ldk;
-        wa.w16     = b.w16;
-        wa.w16_lo  = b.w16_lo;
-        wa.inv_wr  = b.inv_wr;
-        q4g_tc_dequant_w<true>(s, wa);
+        const bool w_split = fp22 && !q4g_tc_w_exact_f16(a.w.type);
+        wa.w16             = b.w16;
+        wa.w16_lo          = w_split ? b.w16_lo : nullptr;
+        wa.inv_wr          = b.inv_wr;
+        if (w_split) {
+            q4g_tc_dequant_w<true>(s, wa);
+        } else {
+            q4g_tc_dequant_w<false>(s, wa);
+        }
 
         q4a_tc_gemm ga{};
         ga.mm      = a;
         ga.w16     = b.w16;
-        ga.w16_lo  = b.w16_lo;
+        ga.w16_lo  = w_split ? b.w16_lo : nullptr;
         ga.x16     = b.x16;
-        ga.x16_lo  = b.x16_lo;
+        ga.x16_lo  = fp22 ? b.x16_lo : nullptr;
         ga.inv_wr  = b.inv_wr;
         ga.inv_cs  = b.inv_cs;
         ga.row_off = r0;
         ga.n_rows  = nr;
         ga.ldk     = ldk;
         ga.is_f8   = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
-        q4g_tc_launch_hgemm_fp22(s, ga);
+        if (!fp22) {
+            q4g_tc_launch_hgemm(s, ga);
+        } else if (w_split) {
+            q4g_tc_launch_hgemm_fp22(s, ga);
+        } else {
+            q4g_tc_launch_hgemm_x22(s, ga);
+        }
     }
 }
 
@@ -180,9 +265,9 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
     wa.n_rows  = D;
     wa.ldk     = ldk;
     wa.w16     = b.w16;
-    wa.w16_lo  = b.w16_lo;
+    wa.w16_lo  = nullptr;
     wa.inv_wr  = b.inv_wr;
-    q4g_tc_dequant_w<true>(s, wa);
+    q4g_tc_dequant_w<false>(s, wa);
 
     int32_t t_strip = (int32_t) (b.cap_hcg / (uint64_t) D);
     if (t_strip < 1) {
@@ -197,9 +282,9 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
         xa.ldk    = ldk;
         xa.T      = ts;
         xa.x16    = b.x16;
-        xa.x16_lo = b.x16_lo;
+        xa.x16_lo = nullptr;
         xa.inv_cs = b.inv_cs;
-        auto * kx = &q4k_tc_x_entry<Q4_TC_NT, true>;
+        auto * kx = &q4k_tc_x_entry<Q4_TC_NT, false>;
         Q4_LAUNCH(kx, dim3((unsigned) ts, 1u, 1u), dim3((unsigned) Q4_TC_NT), 16 * sizeof(float), s, xa);
         Q4G_CHECK(Q4G(GetLastError)());
 
@@ -216,16 +301,16 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
         q4a_tc_gemm ga{};
         ga.mm      = gm;
         ga.w16     = b.w16;
-        ga.w16_lo  = b.w16_lo;
+        ga.w16_lo  = nullptr;
         ga.x16     = b.x16;
-        ga.x16_lo  = b.x16_lo;
+        ga.x16_lo  = nullptr;
         ga.inv_wr  = b.inv_wr;
         ga.inv_cs  = b.inv_cs;
         ga.row_off = 0;
         ga.n_rows  = D;
         ga.ldk     = ldk;
         ga.is_f8   = 0;
-        q4g_tc_launch_hgemm_fp22(s, ga);
+        q4g_tc_launch_hgemm(s, ga);
 
         q4a_tc_hcmix hm{};
         hm.gate   = b.hc_gate;
@@ -250,7 +335,19 @@ void q4g_gemm_tc_check() {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_fp22_entry<128, 64>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_fp22_entry<128, 128>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_x22_entry<128, 128>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_fp22<128,128>");
     q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_fp22<128,64>");
+    q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<64, 128>, Q4_TC_NT, "q4k_tc_hgemm_fp22<64,128>");
     q4g_check_kernel(&q4k_tc_hgemm_fp22_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm_fp22<64,64>");
+    q4g_check_kernel(&q4k_tc_hgemm_x22_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_x22<128,128>");
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_entry<128, 128>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    q4g_check_kernel(&q4k_tc_hgemm_x22_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_x22<128,64>");
+    q4g_check_kernel(&q4k_tc_hgemm_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm<128,128>");
+    q4g_check_kernel(&q4k_tc_hgemm_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm<128,64>");
 #endif
 }

@@ -364,15 +364,15 @@ Q4_DEV void q4k_pf_tc_wmma(const q4_item & it, unsigned char * lds, const q4a_pf
     for (int mi = 0; mi < M_FRAGS; ++mi) {
         Q4_UNROLL
         for (int ni = 0; ni < N_FRAGS; ++ni) {
-            wm::store_matrix_sync(wbuf, acc[mi][ni], 16, wm::mem_row_major);
+            wm::store_matrix_sync(wbuf, acc[mi][ni], 16, wm::mem_col_major);
             q4_sync(it);
             const int rb = r_warp + mi * 16;
             const int cb = c_warp + ni * 16;
             Q4_UNROLL
             for (int k = 0; k < 8; ++k) {
                 const int o  = k * 32 + lane;
-                const int rl = rb + (o >> 4);
-                const int c  = cb + (o & 15);
+                const int rl = rb + (o & 15);
+                const int c  = cb + (o >> 4);
                 if (row0 + rl < a.mm.w.n_out && c < ncol && slot_c[c] >= 0) {
                     const float v = wbuf[o] * inv_wr[rl] * inv_cs_c[c];
                     q4k_tc_store(a.mm, row0 + rl, col0 + c, v, is_f8);

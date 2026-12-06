@@ -38,9 +38,11 @@
 #define Q4_ATTNPF_QSTR 264  // 256 + 8 halfs (16-byte aligned, bank-conflict-free)
 #define Q4_ATTNPF_PSTR 40   // 32 + 8 halfs (16-byte aligned)
 
+template <bool Q_SPLIT>
 constexpr size_t q4k_attn_pf_lds() {
-    // Q_hi[32][264] + Q_lo[32][264] + KV_f16[32][264] + P_hi[32][40] + P_lo[32][40] + wbuf[8][256] + scalars + ptrs
-    return (size_t) (3 * Q4_ATTNPF_BM * Q4_ATTNPF_QSTR + 2 * Q4_ATTNPF_BM * Q4_ATTNPF_PSTR) * sizeof(uint16_t) +
+    // Q_hi[32][264] (+ Q_lo[32][264] if Q_SPLIT) + KV_f16[32][264] + P_hi[32][40] + P_lo[32][40] + wbuf + scalars
+    constexpr int n_qkv = Q_SPLIT ? 3 : 2;
+    return (size_t) (n_qkv * Q4_ATTNPF_BM * Q4_ATTNPF_QSTR + 2 * Q4_ATTNPF_BM * Q4_ATTNPF_PSTR) * sizeof(uint16_t) +
            (size_t) (8 * 256 + 3 * Q4_ATTNPF_BM) * sizeof(float) +
            (size_t) (Q4_ATTNPF_BK * 3 + Q4_ATTNPF_BQ * 3 + Q4_ATTNPF_BQ + 4) * sizeof(int32_t) +
            (size_t) (2 * Q4_ATTNPF_BK) * sizeof(void *) + 128u;
@@ -119,7 +121,7 @@ Q4_DEV void q4k_attnpf_load_kv_f32_lo(uint16_t * dst_row, const uint8_t * src_ro
 
 #endif
 
-template <int NT>
+template <int NT, bool Q_SPLIT>
 Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
     static_assert(NT == Q4_ATTNPF_NT, "q4k_attn_pf: NT is 256");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -139,7 +141,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
     // Carve SMEM (16-byte aligned)
     unsigned char *  p      = lds;
     uint16_t *       Q_hi   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
-    uint16_t *       Q_lo   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
+    uint16_t *       Q_lo   = Q_SPLIT ? q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR) : nullptr;
     uint16_t *       KV_f16 = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
     uint16_t *       P_hi   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR);
     uint16_t *       P_lo   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR);
@@ -162,7 +164,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
         const int h   = g * Q4_ATTNPF_GRP + (r & 7);
         const int t   = t0 + q;
         __half2 * oh2 = reinterpret_cast<__half2 *>(Q_hi + r * Q4_ATTNPF_QSTR + b * 32);
-        __half2 * ol2 = reinterpret_cast<__half2 *>(Q_lo + r * Q4_ATTNPF_QSTR + b * 32);
+        __half2 * ol2 = Q_SPLIT ? reinterpret_cast<__half2 *>(Q_lo + r * Q4_ATTNPF_QSTR + b * 32) : nullptr;
         if (t < st.T) {
             const float4 * s4 = reinterpret_cast<const float4 *>(
                 a.q + ((int64_t) t * a.nh + h) * Q4_ATTNPF_HD + b * 32);
@@ -175,17 +177,21 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                 const __half h3 = __float2half_rn(v.w);
                 oh2[2 * j]      = __halves2half2(h0, h1);
                 oh2[2 * j + 1]  = __halves2half2(h2, h3);
-                ol2[2 * j]      = __floats2half2_rn((v.x - __half2float(h0)) * 2048.0f,
-                                                    (v.y - __half2float(h1)) * 2048.0f);
-                ol2[2 * j + 1]  = __floats2half2_rn((v.z - __half2float(h2)) * 2048.0f,
-                                                    (v.w - __half2float(h3)) * 2048.0f);
+                if constexpr (Q_SPLIT) {
+                    ol2[2 * j]     = __floats2half2_rn((v.x - __half2float(h0)) * 2048.0f,
+                                                       (v.y - __half2float(h1)) * 2048.0f);
+                    ol2[2 * j + 1] = __floats2half2_rn((v.z - __half2float(h2)) * 2048.0f,
+                                                       (v.w - __half2float(h3)) * 2048.0f);
+                }
             }
         } else {
             const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
             uint4 *     dh4 = reinterpret_cast<uint4 *>(oh2);
-            uint4 *     dl4 = reinterpret_cast<uint4 *>(ol2);
             dh4[0] = z; dh4[1] = z; dh4[2] = z; dh4[3] = z;
-            dl4[0] = z; dl4[1] = z; dl4[2] = z; dl4[3] = z;
+            if constexpr (Q_SPLIT) {
+                uint4 * dl4 = reinterpret_cast<uint4 *>(ol2);
+                dl4[0] = z; dl4[1] = z; dl4[2] = z; dl4[3] = z;
+            }
         }
     }
 
@@ -271,40 +277,52 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
             q4k_attnpf_load_kv_row(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, kr[tid >> 3], kt, tid & 7);
             q4_sync(it);
 
-            // 2. FP22 QK^T via split-K=2 WMMA -> wbuf[warp][256]
+            // 2. QK^T via split-K=2 WMMA -> wbuf[warp][256]
             {
-                wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_hi, acc_lo;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_hi;
                 wmma::fill_fragment(acc_hi, 0.0f);
-                wmma::fill_fragment(acc_lo, 0.0f);
                 const __half * qah = reinterpret_cast<const __half *>(Q_hi + (qk_rm * 16) * Q4_ATTNPF_QSTR + qk_d0);
-                const __half * qal = reinterpret_cast<const __half *>(Q_lo + (qk_rm * 16) * Q4_ATTNPF_QSTR + qk_d0);
                 const __half * kb  = reinterpret_cast<const __half *>(KV_f16 + (qk_cn * 16) * Q4_ATTNPF_QSTR + qk_d0);
-                Q4_UNROLL
-                for (int dk = 0; dk < 128; dk += 16) {
-                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-                    wmma::load_matrix_sync(fb, kb + dk, Q4_ATTNPF_QSTR);
-                    wmma::load_matrix_sync(fa, qah + dk, Q4_ATTNPF_QSTR);
-                    wmma::mma_sync(acc_hi, fa, fb, acc_hi);
-                    wmma::load_matrix_sync(fa, qal + dk, Q4_ATTNPF_QSTR);
-                    wmma::mma_sync(acc_lo, fa, fb, acc_lo);
-                }
-                if (kt == q4a_kv_f32) {
-                    q4_sync(it);
-                    q4k_attnpf_load_kv_f32_lo(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, kr[tid >> 3], tid & 7);
-                    q4_sync(it);
+                if constexpr (Q_SPLIT) {
+                    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_lo;
+                    wmma::fill_fragment(acc_lo, 0.0f);
+                    const __half * qal = reinterpret_cast<const __half *>(Q_lo + (qk_rm * 16) * Q4_ATTNPF_QSTR + qk_d0);
+                    Q4_UNROLL
+                    for (int dk = 0; dk < 128; dk += 16) {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                        wmma::load_matrix_sync(fb, kb + dk, Q4_ATTNPF_QSTR);
+                        wmma::load_matrix_sync(fa, qah + dk, Q4_ATTNPF_QSTR);
+                        wmma::mma_sync(acc_hi, fa, fb, acc_hi);
+                        wmma::load_matrix_sync(fa, qal + dk, Q4_ATTNPF_QSTR);
+                        wmma::mma_sync(acc_lo, fa, fb, acc_lo);
+                    }
+                    if (kt == q4a_kv_f32) {
+                        q4_sync(it);
+                        q4k_attnpf_load_kv_f32_lo(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, kr[tid >> 3], tid & 7);
+                        q4_sync(it);
+                        Q4_UNROLL
+                        for (int dk = 0; dk < 128; dk += 16) {
+                            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                            wmma::load_matrix_sync(fa, qah + dk, Q4_ATTNPF_QSTR);
+                            wmma::load_matrix_sync(fb, kb + dk, Q4_ATTNPF_QSTR);
+                            wmma::mma_sync(acc_lo, fa, fb, acc_lo);
+                        }
+                    }
+                    Q4_UNROLL
+                    for (int t = 0; t < acc_hi.num_elements; ++t) {
+                        acc_hi.x[t] = acc_hi.x[t] + acc_lo.x[t] * (1.0f / 2048.0f);
+                    }
+                } else {
                     Q4_UNROLL
                     for (int dk = 0; dk < 128; dk += 16) {
                         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
                         wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
                         wmma::load_matrix_sync(fa, qah + dk, Q4_ATTNPF_QSTR);
                         wmma::load_matrix_sync(fb, kb + dk, Q4_ATTNPF_QSTR);
-                        wmma::mma_sync(acc_lo, fa, fb, acc_lo);
+                        wmma::mma_sync(acc_hi, fa, fb, acc_hi);
                     }
-                }
-                Q4_UNROLL
-                for (int t = 0; t < acc_hi.num_elements; ++t) {
-                    acc_hi.x[t] = acc_hi.x[t] + acc_lo.x[t] * (1.0f / 2048.0f);
                 }
                 wmma::store_matrix_sync(wbuf + warp * 256, acc_hi, 16, wmma::mem_row_major);
             }
