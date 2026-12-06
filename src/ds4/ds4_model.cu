@@ -45,6 +45,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
+#include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
@@ -5176,6 +5177,7 @@ struct Model::Impl {
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
                 // 17-token prompt from the page cache: 2.5-2.7 s on the flow, 1.3-1.6 s in the group's windows)
                 const bool flow_tp = std::getenv("DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("DS4_FLOW_TP")) != 0;
+                std::vector<size_t> reader_off(core_threads.size(), 0);
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
                     if (cp == nullptr || cp->ring == nullptr) continue;
@@ -5202,8 +5204,15 @@ struct Model::Impl {
                     // the GPU's node.  The decode lanes have their own per-node pools; this is the prompt path's)
                     std::vector<int> reader_cpus;
                     if (core_threads.size() > 1)
-                        if (const int gn = gpu_numa_node(devs[di].id); gn >= 0 && (size_t) gn < core_threads.size())
-                            for (const os::Core& c : core_threads[(size_t) gn]) reader_cpus.push_back(c.cpus[0]);
+                        if (const int gn = gpu_numa_node(devs[di].id); gn >= 0 && (size_t) gn < core_threads.size()) {
+                            std::vector<int> node_cpus;
+                            node_cpus.reserve(core_threads[(size_t) gn].size());
+                            for (const os::Core& c : core_threads[(size_t) gn])
+                                if (!c.cpus.empty()) node_cpus.push_back(c.cpus[0]);
+                            const size_t n_workers = (size_t) std::max(0, n_readers - 1);
+                            reader_cpus = reader_core_order(node_cpus, reader_off[(size_t) gn]);
+                            reader_off[(size_t) gn] += n_workers;
+                        }
                     cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
                     if (!fl) continue;
                     cudaSetDevice(devs[di].id);
