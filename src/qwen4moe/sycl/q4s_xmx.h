@@ -6,10 +6,13 @@
 //   2. Two-stage grouped MoE prefill GEMM (q4s_xmx_pf_tc): converts X once via q4k_tc_x_to_f16, then runs 128 x 64
 //      BK=64 XMX with single-pass superblock scale bounds (q4k_pftc_fast_bound), 3-entry F16 LUT decode
 //      (q4k_pftc_decode32), and coalesced col-major epilogue stores.
-//   3. Legacy single-launch wrappers (q4s_xmx_gemm / q4s_xmx_pf_gemm) preserved for standalone unit tests.
+//   3. The hyper-connection stream mixer's gate GEMM (q4s_xmx_hc_mix_tc): the F16 128 x 64 hgemm of w_up against
+//      the low-rank projection into a gate buffer, then the sigmoid-gated stream mean (q4k_tc_hc_mix_gate<256>).
+//   4. Legacy single-launch wrappers (q4s_xmx_gemm / q4s_xmx_pf_gemm) preserved for standalone unit tests.
 
 #pragma once
 
+#include "../gpu/q4a_hc.h"
 #include "../gpu/q4k_gemm.h"
 #include "../gpu/q4k_gemm_tc.h"
 #include "../gpu/q4k_pf_tc.h"
@@ -39,6 +42,8 @@ size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22);
 void   q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22);
 size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a);
 void   q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes);
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a);
+void   q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes);
 void   q4s_xmx_check(sycl::queue & q);
 #else
 inline bool   q4s_xmx_ready(sycl::queue &) { return false; }
@@ -51,6 +56,10 @@ inline void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, boo
 inline size_t q4s_xmx_pf_tc_bytes(const q4a_mm &) { return 0; }
 inline void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t) {
     throw q4::error("q4s_xmx_pf_tc: not built");
+}
+inline size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
+inline void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
+    throw q4::error("q4s_xmx_hc_mix_tc: not built");
 }
 inline void q4s_xmx_check(sycl::queue &) {}
 #endif

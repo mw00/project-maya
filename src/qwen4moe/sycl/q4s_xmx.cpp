@@ -16,6 +16,7 @@ template <bool SPLIT> class q4s_k_tc_x16;
 template <uint32_t TYPE, bool SPLIT> class q4s_k_tc_w16;
 template <bool FP22> class q4s_k_xmx_hgemm;
 template <uint32_t TYPE> class q4s_k_xmx_pf_tc;
+template <int NT> class q4s_k_tc_hcmix;
 
 namespace {
 
@@ -116,6 +117,30 @@ template <uint32_t TYPE> void launch_pf_tc_t(sycl::queue & q, const q4a_pf_tc & 
                                                   q4s_xmx::xmx_pf_tc_body<TYPE>(q4_item(ndi), q4s_lds_ptr(lds), a);
                                               });
     });
+}
+
+template <int NT> void launch_hcmix_gate(sycl::queue & q, const q4a_tc_hcmix & a) {
+    const size_t gx = (size_t) (((int64_t) a.ts * a.n_embd + NT - 1) / NT);
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(0), h);
+        h.parallel_for<q4s_k_tc_hcmix<NT>>(q4s_range(gx, 1, 1, (size_t) NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+            q4k_tc_hc_mix_gate<NT>(q4_item(ndi), q4s_lds_ptr(lds), a);
+        });
+    });
+}
+
+// w_up [hc * n_embd, n_rank] . lo[T, n_rank] -> gate[T, hc * n_embd], scaled by w_up.scale (the mixer's gate rows)
+inline q4a_mm hc_mix_gemm_args(const q4a_hc_mix & a, float * gate) {
+    q4a_mm gm{};
+    gm.w     = a.w_up;
+    gm.x     = a.lo;
+    gm.ldx   = a.ldl;
+    gm.y     = gate;  // nullptr in the size query: q4a_check_gemm is not reached
+    gm.ldy   = a.hc * a.n_embd;
+    gm.T     = a.T;
+    gm.epi   = q4_epi_scale;
+    gm.alpha = a.w_up.scale;
+    return gm;
 }
 
 }  // namespace
@@ -275,6 +300,40 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
     }
 }
 
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a) {
+    const int64_t D    = (int64_t) a.hc * a.n_embd;
+    const size_t  gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
+    const size_t  gate = q4s_align256((size_t) a.T * (size_t) D * sizeof(float));
+    return gb + gate;
+}
+
+// The stream mixer on the matrix units: the gate rows of w_up against the low-rank projection as the 1-pass F16 XMX
+// GEMM (as the CUDA / HIP tc mixer does; the gate is a sigmoid argument, F16 suffices), then the gated stream mean.
+void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes) {
+    if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
+        return;
+    }
+    const size_t  gb = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
+    const size_t  need = q4s_xmx_hc_mix_tc_bytes(a);
+    if (scratch == nullptr || scratch_bytes < need) {
+        throw q4::error("q4s_xmx_hc_mix_tc: the scratch buffer is too small");
+    }
+    float * gate = reinterpret_cast<float *>(static_cast<uint8_t *>(scratch) + gb);
+    q4s_xmx_gemm_tc(q, hc_mix_gemm_args(a, gate), scratch, gb, false);
+
+    q4a_tc_hcmix hm{};
+    hm.gate   = gate;
+    hm.xn     = a.xn;
+    hm.mixed  = a.mixed;
+    hm.ldx    = a.ldx;
+    hm.ldm    = a.ldm;
+    hm.t0     = 0;
+    hm.ts     = a.T;
+    hm.hc     = a.hc;
+    hm.n_embd = a.n_embd;
+    launch_hcmix_gate<Q4_TC_NT>(q, hm);
+}
+
 void q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a) {
     q4a_check_gemm(a, "gemm_mma");
     if (a.w.n_out == 0) {
@@ -315,6 +374,7 @@ void q4s_xmx_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_xmx_hgemm<true>>(q, Q4_TC_NT, "q4s_xmx_hgemm<FP22>");
     q4s_check_kernel<q4s_k_tc_x16<false>>(q, Q4_TC_NT, "q4s_tc_x16<F16>");
     q4s_check_kernel<q4s_k_tc_x16<true>>(q, Q4_TC_NT, "q4s_tc_x16<FP22>");
+    q4s_check_kernel<q4s_k_tc_hcmix<Q4_TC_NT>>(q, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
 #    define Q4_CHECK(T)                                                                                                 \
         q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");            \
         q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");                \
@@ -335,6 +395,10 @@ void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool) {
 size_t q4s_xmx_pf_tc_bytes(const q4a_mm &) { return 0; }
 void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t) {
     throw q4::error("q4s_xmx_pf_tc: not built for this sub-group size");
+}
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
+void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
+    throw q4::error("q4s_xmx_hc_mix_tc: not built for this sub-group size");
 }
 void q4s_xmx_check(sycl::queue &) {}
 

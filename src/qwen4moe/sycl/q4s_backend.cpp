@@ -421,7 +421,21 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("elem", [&] { q4s_elem(q, a); });
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_HC_MIX); q4s_run("hc_up_mix", [&] { q4s_hc_up_mix(q, a.mix); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_HC_MIX);
+        q4s_run("hc_up_mix", [&] {
+            // a prompt (4.6): the gate rows as the 1-pass F16 XMX GEMM (as CUDA / HIP's tc mixer), then the gated
+            // stream mean; the canonical kernel below stays for the short cuts and when the scratch cannot be had
+            if (prompt_fast_ && a.mix.T >= 64 && gemm_env() != 1 && q4s_xmx_ready(q)) {
+                const size_t need = q4s_xmx_hc_mix_tc_bytes(a.mix);
+                void *       buf  = tc_scratch(l.dev, need);
+                if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
+                    q4s_xmx_hc_mix_tc(q, a.mix, buf, need);
+                    return;
+                }
+            }
+            q4s_hc_up_mix(q, a.mix);
+        });
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_HC_COMB); q4s_run("hc_combine", [&] { q4s_hc_combine(q, a.combine); });
