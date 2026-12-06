@@ -201,6 +201,9 @@ class q4_dev_fb {
         (void) ch;
         (void) x;
     }
+    virtual void tp_mb_xchg(const q4a_tp_xchg_req & x) {
+        (void) x;
+    }
     virtual bool hc_fast_supported(int dev) const {
         (void) dev;
         return false;
@@ -282,6 +285,10 @@ struct q4_fwd {
     uint64_t              kraw_slot = 0;
     std::vector<uint64_t> kraw_off;         // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<float *> buf;              // named scratch, see q4_dev_forward.cpp (q4fwd_buf)
+    // symmetric full-duplex 2-GPU TP2 (dev 1 mirrors trunk residual/HC/out/PLE scratch & weights)
+    bool                 sym_ok    = false;
+    const q4w_views *    sym_views = nullptr;
+    std::vector<float *> sym_buf;
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
@@ -293,6 +300,7 @@ struct q4_fwd {
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
 // allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers.
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp);
+std::vector<uint64_t> q4_dev_forward_sym_bufs(const q4::model & m, int32_t T_cap);
 
 // The trunk of one step whose record is on the device (f.rec): every layer, then the head on the step's out rows
 // (logits rows into f.logits); with f.mtp the MTP block then runs over the step's inputs without logits (6.4: input

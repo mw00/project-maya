@@ -47,7 +47,7 @@ struct q4a_fitq_moe_dyn {
 
 // Zero-copy mapped pinned host 2-GPU mailbox (4-slot ring per direction, per-block ready flags + tail ACK)
 constexpr uint32_t q4_tp_mb_slots       = 4u;
-constexpr uint32_t q4_tp_mb_max_blocks  = 16u;
+constexpr uint32_t q4_tp_mb_max_blocks  = 64u;
 constexpr uint32_t q4_tp_mb_flag_stride = 32u;  // 128 B cache line per flag
 
 enum q4_tp_recv_mode : uint32_t {
@@ -65,7 +65,7 @@ inline uint32_t q4_tp_mb_blocks(uint64_t total_bytes) {
         return 1u;
     }
     const uint64_t b = (total_bytes + 32767u) / 32768u;
-    return b > q4_tp_mb_max_blocks ? q4_tp_mb_max_blocks : (uint32_t) b;
+    return b > 16u ? 16u : (uint32_t) b;
 }
 
 struct q4a_tp_send {
@@ -112,6 +112,45 @@ struct q4a_tp_xfer {
     uint64_t     run_bytes  = 0u;
     uint64_t     run_stride = 0u;
     uint64_t     out_pitch  = 0u;
+};
+
+// Pipelined 2-block (TX + RX) full-duplex symmetric BF16 exchange kernel arguments (one per GPU).
+struct q4a_tp_xchg {
+    const uint8_t *  src        = nullptr;  // local source [len] FP32 (read-only; must not alias dst in add mode)
+    uint8_t *        dst        = nullptr;  // remote receive target (add output or remote rows start)
+    uint8_t *        local_dst  = nullptr;  // optional local rows scatter target (rows mode only; nullptr for add)
+    uint64_t         len        = 0u;       // uncompressed FP32 bytes (% 32 == 0)
+    uint8_t *        slots_out  = nullptr;
+    uint32_t *       flags_out  = nullptr;
+    const uint32_t * ack_out    = nullptr;
+    const uint8_t *  slots_in   = nullptr;
+    const uint32_t * flags_in   = nullptr;
+    uint32_t *       ack_in     = nullptr;
+    uint32_t *       state_s    = nullptr;  // sender state [4] (owned by block 0)
+    uint32_t *       state_r    = nullptr;  // receiver state [4] (owned by block 1)
+    const uint32_t * ctrl       = nullptr;
+    uint64_t         slot_bytes = 0u;
+    uint64_t         timeout_ns = 15000000000ull;
+    uint32_t         mode       = q4_tp_recv_add_f32;
+    uint32_t         n_tx       = 1u;       // TX blocks (0..n_tx-1) and RX blocks (n_tx..2*n_tx-1)
+    uint32_t         n_waves    = 1u;       // pipelined waves per block (n_tx * n_waves <= q4_tp_mb_max_blocks)
+    uint32_t         n_runs     = 1u;
+    uint64_t         run_bytes  = 0u;
+    uint64_t         run_stride = 0u;
+    uint64_t         out_pitch  = 0u;
+};
+
+// High-level 2-GPU symmetric full-duplex exchange request (dev 0 <-> dev 1 simultaneously).
+struct q4a_tp_xchg_req {
+    const void * src[2]       = { nullptr, nullptr };
+    void *       dst[2]       = { nullptr, nullptr };
+    void *       local_dst[2] = { nullptr, nullptr };
+    uint64_t     len          = 0u;
+    uint32_t     mode         = q4_tp_recv_add_f32;
+    uint32_t     n_runs       = 1u;
+    uint64_t     run_bytes    = 0u;
+    uint64_t     run_stride   = 0u;
+    uint64_t     out_pitch    = 0u;
 };
 
 // Fused HC up-projection + sigmoid-gated stream mix (replaces hc_up GEMM/GEMV + hc_mix kernel).

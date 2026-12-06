@@ -108,8 +108,23 @@ struct runner {
     const q4::hparams & hp;
     dims                d;
     int64_t             T;
+    float * const *     cur_buf = nullptr;
 
-    float * B(int i) const { return f.buf[(size_t) i]; }
+    float * B(int i) const { return (cur_buf != nullptr ? cur_buf : f.buf.data())[(size_t) i]; }
+
+    struct on_sym {
+        runner &        r;
+        q4_launch       keep_l;
+        float * const * keep_b;
+        on_sym(runner & rr, int dev) : r(rr), keep_l(rr.f.L), keep_b(rr.cur_buf) {
+            r.f.L     = q4_launch{dev, q4_queue_compute};
+            r.cur_buf = dev == 1 ? rr.f.sym_buf.data() : rr.f.buf.data();
+        }
+        ~on_sym() {
+            r.f.L     = keep_l;
+            r.cur_buf = keep_b;
+        }
+    };
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
@@ -542,7 +557,8 @@ struct runner {
 
     // ---- PLE (q4_ref.cpp ple_layer)
     void ple(const q4w_layer & L) {
-        const float * emb = reinterpret_cast<const float *>(f.rec + st.off_ple);
+        const uint8_t * rec = f.L.dev == 1 ? f.htp[1].rec : f.rec;
+        const float *   emb = reinterpret_cast<const float *>(rec + st.off_ple);
         mm(L.ple_key, emb, d.E, T, B(B_PKEY), d.D);
         mm(L.ple_value, emb, d.E, T, B(B_PVAL), d.E);
         norm(B(B_PKEY), d.E, B(B_PKEYN), d.E, T * d.hc, d.E, L.ple_norm_key, groups_of(L.ple_norm_key));
@@ -570,7 +586,8 @@ struct runner {
         c.kern   = (int32_t) hp.ple_conv_kernel;
         c.dil    = (int32_t) hp.ple_ngram_size;
         c.hist   = (int32_t) hp.ple_hist();
-        c.st     = state_at(f.sl->ple_hist);
+        c.st     = f.L.dev == 1 ? q4a_state{f.htp[1].state, f.htp_sl->slot_bytes, f.htp_sl->ple_hist}
+                                : state_at(f.sl->ple_hist);
         f.fb->fb(f.L, c);
     }
 
@@ -1730,12 +1747,788 @@ struct runner {
         f.fb->fb(f.L, a);
     }
 
+    // ---- Symmetric full-duplex 2-GPU TP2 trunk + head: both GPUs keep bit-identical B_RES via 2 full-duplex
+    // BF16 mailbox exchanges per layer (all-gather att/y, commutative all-reduce MoE), eliminating B_CUR & router
+    // broadcasts and overlapping GPU 0/1 compute in lockstep.
+    bool can_run_sym_tp2() const {
+        if (!f.fast || !f.sym_ok || !f.tp_mb || !f.moe_gpu || f.htp.size() != 2 || f.ep.size() != 1 ||
+            f.sym_views == nullptr || (int) f.sym_buf.size() != B_N || f.sym_views->layers.size() < hp.n_layer ||
+            f.steer[0].on || f.steer[1].on || !f.tap_layers.empty() || f.htp[0].dev != 0 || f.htp[1].dev != 1 ||
+            f.ep[0].dev != 1 || f.dev_grp == nullptr || d.ne > 512 || d.k0 > 32 || hp.n_expert_groups > 64 ||
+            (d.E % 4 != 0)) {
+            return false;
+        }
+        const uint64_t b_cur = (uint64_t) (T * d.E) * sizeof(float);
+        const uint64_t b_mix = (uint64_t) (T * std::max<int64_t>(d.vd / 2, d.nq_max / 2)) * sizeof(float);
+        const uint64_t b_pk  = d.kp > 0 ? (uint64_t) (T * (hp.indexer_top_k / d.kp)) * sizeof(int32_t) : 0u;
+        if (b_cur > f.tp_mb_slot || b_mix > f.tp_mb_slot || b_pk > f.tp_mb_slot) {
+            return false;
+        }
+        const q4w_views & V0 = f.plan->dev;
+        const q4_fwd_ep & E1 = f.ep[0];
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            if (il >= f.moe_mask.size() || f.moe_mask[il] == nullptr || il >= E1.dev_mask.size() ||
+                E1.dev_mask[il] == nullptr) {
+                return false;
+            }
+            const q4w_layer & L0 = V0.layers[il];
+            const q4w_layer & EL = E1.views->layers[il];
+            if (L0.gate_up_exps.fq == nullptr || !L0.gate_up_exps.fq->repacked || L0.gate_up_exps.experts == nullptr ||
+                L0.down_exps.fq == nullptr || !L0.down_exps.fq->repacked || L0.down_exps.experts == nullptr ||
+                L0.gate_up_exps.fq->n_signs > 1 || EL.gate_up_exps.fq == nullptr || !EL.gate_up_exps.fq->repacked ||
+                EL.gate_up_exps.experts == nullptr || EL.down_exps.fq == nullptr || !EL.down_exps.fq->repacked ||
+                EL.down_exps.experts == nullptr || EL.gate_up_exps.fq->n_signs > 1 || (hp.n_ff_exp[il] % 4 != 0)) {
+                return false;
+            }
+            if (L0.down_sh.data != nullptr &&
+                (L0.gate_sh.tp != nullptr || L0.up_sh.tp != nullptr || L0.down_sh.tp != nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void cols_put_local(const float * src, int64_t n, float * y, int64_t ldy, int64_t run, int64_t n_runs,
+                        int64_t k0_base, int64_t stride_y, bool round_bf16) {
+        for (int64_t j = 0; j < n_runs; ++j) {
+            q4a_fb c = fb0(q4fb_cols_put);
+            c.T      = (int32_t) T;
+            c.n      = (int32_t) run;
+            c.a      = src + j * run;
+            c.lda    = (int32_t) n;
+            c.y      = y;
+            c.ldy    = (int32_t) ldy;
+            c.k0     = (int32_t) (k0_base + j * stride_y);
+            c.kern   = round_bf16 ? 1 : 0;
+            f.fb->fb(f.L, c);
+        }
+    }
+
+    void gdn_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
+        const int64_t S = hp.ssm_d_state, Hk = hp.ssm_n_group, Hv = hp.ssm_dt_rank, Hkl = Hk / 2, Hvl = Hv / 2;
+        const int64_t cdl = (2 * Hkl + Hvl) * S, vdl = Hvl * S, ldq = cdl + vdl, ldb = 2 * Hvl;
+        for (int k = 1; k >= 0; --k) {
+            q4_fwd_htp &      X  = f.htp[(size_t) k];
+            const q4w_layer & V  = (*X.views)[(size_t) il];
+            const float *     in = k == 1 ? f.sym_buf[B_CUR] : f.buf[B_CUR];
+            on_sym            os(*this, X.dev);
+            if (V.qkvz.data != nullptr) {
+                mm(V.qkvz, in, d.E, T, X.qkvz, ldq);
+            } else {
+                mm(V.qkv, in, d.E, T, X.qkvz, ldq);
+                mm(V.z, in, d.E, T, X.qkvz + cdl, ldq);
+            }
+            if (V.ba.data != nullptr) {
+                mm(V.ba, in, d.E, T, X.ba, ldb);
+            } else {
+                mm(V.beta, in, d.E, T, X.ba, ldb);
+                mm(V.alpha, in, d.E, T, X.ba + Hvl, ldb);
+            }
+            q4a_gdn ga{};
+            ga.seq.step      = reinterpret_cast<const q4_step *>(X.rec);
+            ga.seq.rec       = X.rec;
+            ga.seq.T_cap     = f.T_cap;
+            ga.st.base       = X.state;
+            ga.st.slot_bytes = f.htp_sl->slot_bytes;
+            ga.st.off        = f.htp_sl->conv[(size_t) il];
+            ga.ssm_off       = f.htp_sl->ssm[(size_t) il];
+            ga.Hk            = (int32_t) Hkl;
+            ga.Hv            = (int32_t) Hvl;
+            ga.S             = (int32_t) S;
+            ga.dc            = (int32_t) hp.ssm_d_conv;
+            ga.eps           = hp.f_norm_rms_eps;
+            ga.qkv           = X.qkvz;
+            ga.ld_qkv        = (int32_t) ldq;
+            ga.z             = X.qkvz + cdl;
+            ga.ld_z          = (int32_t) ldq;
+            ga.b             = X.ba;
+            ga.ld_b          = (int32_t) ldb;
+            ga.al            = X.ba + Hvl;
+            ga.ld_al         = (int32_t) ldb;
+            ga.conv_w        = V.conv1d.data;
+            ga.dt            = V.dt.data;
+            ga.a             = V.a.data;
+            ga.norm_w        = V.ssm_norm.data;
+            ga.x             = X.gx;
+            ga.x_raw         = nullptr;
+            ga.beta          = X.beta;
+            ga.g             = X.g;
+            ga.o             = X.o;
+            ga.y             = X.y;
+            ga.ld_y          = (int32_t) vdl;
+            ga.wy            = nullptr;
+            ga.wy_floats     = 0;
+            f.ops->gdn_conv(f.L, ga);
+            f.ops->gdn_prep(f.L, ga);
+            if (T >= 32 && ga.S <= 128) {
+                q4a_gdn gw   = ga;
+                gw.seq.T_cap = (int32_t) T;
+                f.ops->gdn_wy(f.L, gw);
+            } else {
+                f.ops->gdn_scan(f.L, ga);
+            }
+            f.ops->gdn_out(f.L, ga);
+        }
+        const uint64_t rb   = (uint64_t) (Hkl * S) * sizeof(float);
+        const uint64_t rs   = (uint64_t) (Hk * S) * sizeof(float);
+        const uint64_t op   = (uint64_t) d.vd * sizeof(float);
+        const uint32_t bf16 = ((rb | rs | op) & 31u) == 0u ? 1u : 0u;
+        const uint64_t b_y  = (uint64_t) (T * vdl) * sizeof(float);
+        if (bf16 != 0u) {
+            q4a_tp_xchg_req xq{};
+            xq.src[0]       = f.htp[0].y;
+            xq.src[1]       = f.htp[1].y;
+            xq.dst[0]       = f.buf[B_Y] + Hkl * S;
+            xq.dst[1]       = f.sym_buf[B_Y];
+            xq.local_dst[0] = f.buf[B_Y];
+            xq.local_dst[1] = f.sym_buf[B_Y] + Hkl * S;
+            xq.len          = b_y;
+            xq.mode         = q4_tp_recv_rows;
+            xq.n_runs       = (uint32_t) (Hv / Hk);
+            xq.run_bytes    = rb;
+            xq.run_stride   = rs;
+            xq.out_pitch    = op;
+            f.fb->tp_mb_xchg(xq);
+        } else {
+            q4a_tp_xfer tx01{}, tx10{};
+            tx01.src[0]     = f.htp[0].y;
+            tx01.dst[0]     = f.sym_buf[B_Y];
+            tx01.len[0]     = b_y;
+            tx01.mode       = q4_tp_recv_rows;
+            tx01.n_runs     = (uint32_t) (Hv / Hk);
+            tx01.run_bytes  = rb;
+            tx01.run_stride = rs;
+            tx01.out_pitch  = op;
+            tx01.bf16_0     = 0u;
+
+            tx10            = tx01;
+            tx10.src[0]     = f.htp[1].y;
+            tx10.dst[0]     = f.buf[B_Y] + Hkl * S;
+
+            f.fb->tp_mb_send(1, tx10);
+            f.fb->tp_mb_send(0, tx01);
+            {
+                on_sym s1(*this, 1);
+                cols_put_local(f.htp[1].y, vdl, f.sym_buf[B_Y], d.vd, Hkl * S, Hv / Hk, Hkl * S, Hk * S, false);
+            }
+            cols_put_local(f.htp[0].y, vdl, f.buf[B_Y], d.vd, Hkl * S, Hv / Hk, 0, Hk * S, false);
+            f.fb->tp_mb_recv(0, tx01);
+            f.fb->tp_mb_recv(1, tx10);
+        }
+
+        {
+            on_sym s1(*this, 1);
+            mm(L1.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
+            hc_combine();
+        }
+        mm(L0.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
+        hc_combine();
+    }
+
+    void attn_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
+        const int64_t hd = d.hd, nh = hp.n_head[(size_t) il] / 2, nkvh = hp.n_head_kv[(size_t) il] / 2;
+        const int64_t nq = nh * hd, nkv = nkvh * hd, nq_all = nq * 2;
+        const q4_kv_layout & kl = *f.htp_kl;
+        const int32_t *      picked = nullptr;
+        int32_t              n_top  = 0;
+
+        // 1. QSA indexer runs on GPU 0 (maintains kpool/kraw); GPU 1 overlaps wq/wk/wv/kv_write with it.
+        if (L0.qsa) {
+            const float * rope0 = reinterpret_cast<const float *>(f.rec + st.off_rope);
+            const q4a_kv  kv0   = kv_of(il);
+            const int32_t npg0  = (int32_t) ((st.n0 + T + f.kl->page_cells - 1) / f.kl->page_cells);
+            const bool    stg0  = f.kv_stage != nullptr && (T > 1 || (uint64_t) npg0 * kv_region(il) <= (64ull << 20));
+            mm(L0.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
+            if (st.n_pools > st.pool0 || (T <= 8 && d.kp >= 1)) {
+                q4a_fb p  = fb0(q4fb_qsa_pool);
+                p.n       = (int32_t) d.idim;
+                p.a       = B(B_KRAW);
+                p.w       = L0.idx_k_norm.data;
+                p.eps     = hp.f_norm_rms_eps;
+                p.rope    = reinterpret_cast<const float *>(f.rec + st.off_rope_pool);
+                p.n_rot   = (int32_t) hp.n_rot;
+                p.kp      = (int32_t) d.kp;
+                p.n_pools = st.n_pools;
+                p.pool0   = st.pool0;
+                p.kv      = kv0;
+                p.st      = pst;
+                f.fb->fb(f.L, p);
+            }
+            q4a_fb k  = fb0(q4fb_qsa_keep);
+            k.n       = (int32_t) d.idim;
+            k.a       = B(B_KRAW);
+            k.kp      = (int32_t) d.kp;
+            k.n_pools = st.n_pools;
+            k.kv      = kv0;
+            k.st      = pst;
+            k.ka      = kraw_at(il);
+            f.fb->fb(f.L, k);
+            mm(L0.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            norm(B(B_QI), d.idim, B(B_QI), d.idim, T * d.ih, d.idim, L0.idx_q_norm, 1, rope0, (int32_t) d.ih);
+            const int64_t n_pool = kpool_pad((uint32_t) st.n_pools);
+            n_top                = (int32_t) std::min<int64_t>(n_pool, hp.indexer_top_k / d.kp);
+            if (n_top >= st.n_pools) {
+                n_top = 0;
+            } else {
+                q4a_fb s  = fb0(q4fb_qsa_score);
+                s.n       = (int32_t) d.ih;
+                s.a       = B(B_QI);
+                s.y       = B(B_SCORE);
+                s.ldy     = (int32_t) n_pool;
+                s.kp      = (int32_t) d.kp;
+                s.n_pools = st.n_pools;
+                s.alpha   = 1.0f / std::sqrt((float) d.idim);
+                s.kv      = stg0 ? kv_staged(il, kv0, 0, npg0) : kv0;
+                s.kv.hd   = (int32_t) d.idim;
+                f.fb->fb(f.L, s);
+                int32_t * dpick = f.dev_i32 + (int64_t) f.T_cap * d.k0;
+                q4a_fb    tk    = fb0(q4fb_qsa_topk);
+                tk.a            = B(B_SCORE);
+                tk.lda          = (int32_t) n_pool;
+                tk.out_i32      = dpick;
+                tk.n_top        = n_top;
+                tk.kp           = (int32_t) d.kp;
+                tk.n_pools      = st.n_pools;
+                f.fb->fb(f.L, tk);
+                picked          = dpick;
+            }
+        }
+
+        q4a_tp_xfer tx_pk{};
+        if (picked != nullptr) {
+            tx_pk.src[0] = picked;
+            tx_pk.dst[0] = f.htp[1].picked;
+            tx_pk.len[0] = (uint64_t) (T * n_top) * sizeof(int32_t);
+            f.fb->tp_mb_send(0, tx_pk);
+        }
+
+        for (int k = 1; k >= 0; --k) {
+            q4_fwd_htp &      X    = f.htp[(size_t) k];
+            const q4w_layer & V    = (*X.views)[(size_t) il];
+            const float *     in   = k == 1 ? f.sym_buf[B_CUR] : f.buf[B_CUR];
+            const float *     rope = reinterpret_cast<const float *>(X.rec + st.off_rope);
+            q4a_kv            kv{};
+            kv.pages       = X.pages;
+            kv.pages_host  = X.pages_host;
+            kv.n_dev_pages = X.n_dev_pages;
+            kv.page_bytes  = kl.page_bytes;
+            kv.page_cells  = kl.page_cells;
+            kv.page_tab    = X.page_tab;
+            kv.max_pages   = f.max_pages;
+            kv.k_off       = kl.k_off[(size_t) il];
+            kv.v_off       = kl.v_off[(size_t) il];
+            kv.kp_off      = 0;
+            kv.kv_type     = kl.kv_type;
+            kv.nkv         = (int32_t) nkvh;
+            kv.hd          = (int32_t) hd;
+            kv.n_ctx       = f.n_ctx;
+            on_sym os(*this, X.dev);
+            mm(V.wq, in, d.E, T, X.qf, 2 * nq);
+            norm(X.qf, 2 * hd, X.q, hd, T * nh, hd, V.q_norm, 1, rope, (int32_t) nh);
+            mm(V.wk, in, d.E, T, X.k, nkv);
+            mm(V.wv, in, d.E, T, X.v, nkv);
+            norm(X.k, hd, X.k, hd, T * nkvh, hd, V.k_norm, 1, rope, (int32_t) nkvh);
+            q4a_fb w = fb0(q4fb_kv_write);
+            w.n      = (int32_t) nkv;
+            w.a      = X.k;
+            w.b      = X.v;
+            w.kv     = kv;
+            f.fb->fb(f.L, w);
+            const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
+            const uint64_t rb  = kv_region(kl, il);
+            q4a_kv         kvs = kv;
+            if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
+                kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
+            }
+            if (k == 1 && picked != nullptr) {
+                f.fb->tp_mb_recv(0, tx_pk);
+            }
+            q4a_fb a  = fb0(q4fb_attn);
+            a.a       = X.q;
+            a.lda     = (int32_t) hd;
+            a.b       = X.qf + hd;
+            a.ldb     = (int32_t) (2 * hd);
+            a.y       = X.att;
+            a.ldy     = (int32_t) hd;
+            a.idx     = picked != nullptr ? (k == 1 ? X.picked : picked) : nullptr;
+            a.n_top   = n_top;
+            a.kp      = (int32_t) d.kp;
+            a.n_pools = st.n_pools;
+            a.nh      = (int32_t) nh;
+            a.nkv     = (int32_t) nkvh;
+            a.alpha   = 1.0f / std::sqrt((float) hd);
+            a.kv      = kvs;
+            f.fb->fb(f.L, a);
+        }
+
+        const uint64_t rb    = (uint64_t) nq * sizeof(float);
+        const uint64_t op    = (uint64_t) nq_all * sizeof(float);
+        const uint32_t bf16  = ((rb | op) & 31u) == 0u ? 1u : 0u;
+        const uint64_t b_att = (uint64_t) (T * nq) * sizeof(float);
+        if (bf16 != 0u) {
+            q4a_tp_xchg_req xq{};
+            xq.src[0]       = f.htp[0].att;
+            xq.src[1]       = f.htp[1].att;
+            xq.dst[0]       = f.buf[B_ATT] + nq;
+            xq.dst[1]       = f.sym_buf[B_ATT];
+            xq.local_dst[0] = f.buf[B_ATT];
+            xq.local_dst[1] = f.sym_buf[B_ATT] + nq;
+            xq.len          = b_att;
+            xq.mode         = q4_tp_recv_rows;
+            xq.n_runs       = 1u;
+            xq.run_bytes    = rb;
+            xq.run_stride   = 0u;
+            xq.out_pitch    = op;
+            f.fb->tp_mb_xchg(xq);
+        } else {
+            q4a_tp_xfer tx01{}, tx10{};
+            tx01.src[0]     = f.htp[0].att;
+            tx01.dst[0]     = f.sym_buf[B_ATT];
+            tx01.len[0]     = b_att;
+            tx01.mode       = q4_tp_recv_rows;
+            tx01.n_runs     = 1u;
+            tx01.run_bytes  = rb;
+            tx01.run_stride = 0u;
+            tx01.out_pitch  = op;
+            tx01.bf16_0     = 0u;
+
+            tx10            = tx01;
+            tx10.src[0]     = f.htp[1].att;
+            tx10.dst[0]     = f.buf[B_ATT] + nq;
+
+            f.fb->tp_mb_send(1, tx10);
+            f.fb->tp_mb_send(0, tx01);
+            {
+                on_sym s1(*this, 1);
+                cols_put_local(f.htp[1].att, nq, f.sym_buf[B_ATT], nq_all, nq, 1, nq, 0, false);
+            }
+            cols_put_local(f.htp[0].att, nq, f.buf[B_ATT], nq_all, nq, 1, 0, 0, false);
+            f.fb->tp_mb_recv(0, tx01);
+            f.fb->tp_mb_recv(1, tx10);
+        }
+
+        {
+            on_sym s1(*this, 1);
+            mm(L1.wo, B(B_ATT), nq_all, T, B(B_BLK), d.E);
+            hc_combine();
+        }
+        mm(L0.wo, B(B_ATT), nq_all, T, B(B_BLK), d.E);
+        hc_combine();
+    }
+
+    void moe_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
+        const int64_t ne        = d.ne;
+        const int64_t k0        = d.k0;
+        const int64_t nff       = hp.n_ff_exp[(size_t) il];
+        const int64_t k_il      = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
+        const bool    sh        = L0.down_sh.data != nullptr;
+        const int64_t nsh       = sh ? L0.up_sh.n_out : 0;
+        const int64_t nsh_half  = nsh / 2;
+        q4_fwd_ep &   X         = f.ep[0];
+        const q4w_layer & EL    = X.views->layers[(size_t) il];
+        const bool    sh_split  = sh && L0.down_sh_lo.data != nullptr && EL.down_sh.data != nullptr &&
+                                 EL.gate_sh.data != nullptr && EL.up_sh.data != nullptr && nsh_half <= k0 * nff;
+        const int32_t tw        = T <= 8 ? 8 : (T <= 16 ? 16 : 64);
+        const int32_t n_slots   = (int32_t) (T * k0);
+        const int32_t max_tiles = std::min<int32_t>(n_slots, (n_slots + tw - 1) / tw + (int32_t) ne);
+        const int32_t  est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + 1) / 2);
+        const int64_t  cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
+        const uint64_t b_cur     = (uint64_t) (T * d.E) * sizeof(float);
+        const bool     use_xchg  = (b_cur & 31u) == 0u;
+
+        // 1. GPU 1: local router + shared expert half 1 (50/50 on both decode and prompt) + routed experts -> y_loc/B_BLK
+        {
+            on_sym          s1(*this, 1);
+            const q4_launch L1q{1, q4_queue_compute};
+            if (T <= 8 && sh_split) {
+                mm_fused(B(B_CUR), d.E, T,
+                         {mm_job{&L1.gate_inp, B(B_RL), ne}, mm_job{&L1.shexp_gate_inp, B(B_SG), 1}});
+            } else {
+                mm(L1.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+                if (sh_split) {
+                    mm(L1.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+                }
+            }
+            q4a_router ra{};
+            ra.logits       = B(B_RL);
+            ra.ld           = (int32_t) ne;
+            ra.sg_logit     = sh_split ? B(B_SG) : nullptr;
+            ra.T            = (int32_t) T;
+            ra.ne           = (int32_t) ne;
+            ra.k0           = (int32_t) k0;
+            ra.n_groups     = (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
+            ra.n_group_used = (int32_t) hp.n_group_used;
+            ra.sel          = X.sel;
+            ra.wts          = X.wts;
+            ra.sg           = sh_split ? B(B_SG) : nullptr;
+            ra.counts       = nullptr;
+            ra.k_il         = (int32_t) k_il;
+            f.fb->moe_router(L1q, ra);
+
+            if (sh_split) {
+                if (T <= 8) {
+                    mm_fused(B(B_CUR), d.E, T,
+                             {mm_job{&EL.gate_sh, B(B_SHGU), 2 * nsh_half},
+                              mm_job{&EL.up_sh, B(B_SHGU) + nsh_half, 2 * nsh_half}});
+                } else {
+                    mm(EL.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh_half);
+                    mm(EL.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh_half, 2 * nsh_half);
+                }
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
+                     T, nsh_half);
+                mm(EL.down_sh, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
+            }
+
+            int32_t * g_tiles = X.grp;
+            int32_t * g_cexp  = X.grp + cexp_off;
+            q4a_moe_plan pl{};
+            pl.sel      = X.sel;
+            pl.dev_mask = X.dev_mask[(size_t) il];
+            pl.tok_in   = X.tok_in;
+            pl.cexp     = g_cexp;
+            pl.slot_pos = X.slot_pos;
+            pl.tiles    = g_tiles;
+            pl.meta     = X.meta;
+            pl.T        = (int32_t) T;
+            pl.k0       = (int32_t) k0;
+            pl.k_il     = (int32_t) k_il;
+            pl.ne       = (int32_t) ne;
+            pl.tw       = tw;
+            f.fb->moe_plan(L1q, pl);
+
+            q4a_fitq_moe_dyn gu{};
+            gu.mm.w          = EL.gate_up_exps;
+            gu.mm.x          = B(B_CUR);
+            gu.mm.ldx        = (int32_t) d.E;
+            gu.mm.y          = X.gu;
+            gu.mm.ldy        = (int32_t) (2 * nff);
+            gu.mm.T          = n_slots;
+            gu.mm.tiles      = g_tiles;
+            gu.mm.n_tiles    = max_tiles;
+            gu.mm.col_expert = g_cexp;
+            gu.mm.tile_max   = tw;
+            gu.tok_in        = X.tok_in;
+            gu.d_meta        = X.meta;
+            gu.x_rows        = (int32_t) T;
+            gu.max_tiles     = max_tiles;
+            gu.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(L1q, gu);
+
+            f.fb->swiglu_dyn(L1q, X.gu, X.act, X.meta, (int32_t) nff, n_slots);
+
+            q4a_fitq_moe_dyn dn{};
+            dn.mm.w          = EL.down_exps;
+            dn.mm.x          = X.act;
+            dn.mm.ldx        = (int32_t) nff;
+            dn.mm.y          = X.y;
+            dn.mm.ldy        = (int32_t) d.E;
+            dn.mm.T          = n_slots;
+            dn.mm.tiles      = g_tiles;
+            dn.mm.n_tiles    = max_tiles;
+            dn.mm.col_expert = g_cexp;
+            dn.mm.tile_max   = tw;
+            dn.tok_in        = nullptr;
+            dn.d_meta        = X.meta;
+            dn.x_rows        = n_slots;
+            dn.max_tiles     = max_tiles;
+            dn.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(L1q, dn);
+
+            q4a_moe_accum ac{};
+            ac.down     = X.y;
+            ac.slot_pos = X.slot_pos;
+            ac.wts      = X.wts;
+            ac.sh       = sh_split ? B(B_SH) : nullptr;
+            ac.sg       = sh_split ? B(B_SG) : nullptr;
+            ac.y        = use_xchg ? X.y_loc : B(B_BLK);
+            ac.T        = (int32_t) T;
+            ac.E        = (int32_t) d.E;
+            ac.k0       = (int32_t) k0;
+            ac.k_il     = (int32_t) k_il;
+            f.fb->moe_accum_local(L1q, ac);
+        }
+
+        // 2. GPU 0: local router + shared expert half 0 + routed experts -> B0(B_BLK)
+        if (T <= 8 && sh) {
+            mm_fused(B(B_CUR), d.E, T, {mm_job{&L0.gate_inp, B(B_RL), ne}, mm_job{&L0.shexp_gate_inp, B(B_SG), 1}});
+        } else {
+            mm(L0.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+            if (sh) {
+                mm(L0.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            }
+        }
+        q4a_router ra0{};
+        ra0.logits       = B(B_RL);
+        ra0.ld           = (int32_t) ne;
+        ra0.sg_logit     = sh ? B(B_SG) : nullptr;
+        ra0.T            = (int32_t) T;
+        ra0.ne           = (int32_t) ne;
+        ra0.k0           = (int32_t) k0;
+        ra0.n_groups     = (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
+        ra0.n_group_used = (int32_t) hp.n_group_used;
+        ra0.sel          = f.dev_i32;
+        ra0.wts          = f.dev_f32;
+        ra0.sg           = sh ? B(B_SG) : nullptr;
+        ra0.counts       = nullptr;
+        ra0.k_il         = (int32_t) k_il;
+        f.fb->moe_router(f.L, ra0);
+
+        if (sh) {
+            if (sh_split) {
+                q4_wdesc g0 = L0.gate_sh;
+                q4_wdesc u0 = L0.up_sh;
+                g0.n_out    = (int32_t) nsh_half;
+                u0.n_out    = (int32_t) nsh_half;
+                if (T <= 8) {
+                    mm_fused(B(B_CUR), d.E, T,
+                             {mm_job{&g0, B(B_SHGU), 2 * nsh_half}, mm_job{&u0, B(B_SHGU) + nsh_half, 2 * nsh_half}});
+                } else {
+                    mm(g0, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh_half);
+                    mm(u0, B(B_CUR), d.E, T, B(B_SHGU) + nsh_half, 2 * nsh_half);
+                }
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
+                     T, nsh_half);
+                mm(L0.down_sh_lo, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
+            } else {
+                mm(L0.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+                mm(L0.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                mm(L0.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            }
+        }
+
+        int32_t * g_tiles0 = f.dev_grp;
+        int32_t * g_cexp0  = f.dev_grp + cexp_off;
+        q4a_moe_plan pl0{};
+        pl0.sel      = f.dev_i32;
+        pl0.dev_mask = f.moe_mask[(size_t) il];
+        pl0.tok_in   = f.moe_tok_in;
+        pl0.cexp     = g_cexp0;
+        pl0.slot_pos = f.moe_slot_pos;
+        pl0.tiles    = g_tiles0;
+        pl0.meta     = f.moe_meta;
+        pl0.T        = (int32_t) T;
+        pl0.k0       = (int32_t) k0;
+        pl0.k_il     = (int32_t) k_il;
+        pl0.ne       = (int32_t) ne;
+        pl0.tw       = tw;
+        f.fb->moe_plan(f.L, pl0);
+
+        q4a_fitq_moe_dyn gu0{};
+        gu0.mm.w          = L0.gate_up_exps;
+        gu0.mm.x          = B(B_CUR);
+        gu0.mm.ldx        = (int32_t) d.E;
+        gu0.mm.y          = B(B_GU);
+        gu0.mm.ldy        = (int32_t) (2 * nff);
+        gu0.mm.T          = n_slots;
+        gu0.mm.tiles      = g_tiles0;
+        gu0.mm.n_tiles    = max_tiles;
+        gu0.mm.col_expert = g_cexp0;
+        gu0.mm.tile_max   = tw;
+        gu0.tok_in        = f.moe_tok_in;
+        gu0.d_meta        = f.moe_meta;
+        gu0.x_rows        = (int32_t) T;
+        gu0.max_tiles     = max_tiles;
+        gu0.est_tiles     = est_tiles;
+        f.fb->fitq_moe_dyn(f.L, gu0);
+
+        f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+
+        q4a_fitq_moe_dyn dn0{};
+        dn0.mm.w          = L0.down_exps;
+        dn0.mm.x          = B(B_ACT);
+        dn0.mm.ldx        = (int32_t) nff;
+        dn0.mm.y          = B(B_DOWN);
+        dn0.mm.ldy        = (int32_t) d.E;
+        dn0.mm.T          = n_slots;
+        dn0.mm.tiles      = g_tiles0;
+        dn0.mm.n_tiles    = max_tiles;
+        dn0.mm.col_expert = g_cexp0;
+        dn0.mm.tile_max   = tw;
+        dn0.tok_in        = nullptr;
+        dn0.d_meta        = f.moe_meta;
+        dn0.x_rows        = n_slots;
+        dn0.max_tiles     = max_tiles;
+        dn0.est_tiles     = est_tiles;
+        f.fb->fitq_moe_dyn(f.L, dn0);
+
+        q4a_moe_accum ac0{};
+        ac0.down     = B(B_DOWN);
+        ac0.slot_pos = f.moe_slot_pos;
+        ac0.wts      = f.dev_f32;
+        ac0.sh       = sh ? B(B_SH) : nullptr;
+        ac0.sg       = sh ? B(B_SG) : nullptr;
+        ac0.y        = use_xchg ? X.y0 : B(B_BLK);
+        ac0.T        = (int32_t) T;
+        ac0.E        = (int32_t) d.E;
+        ac0.k0       = (int32_t) k0;
+        ac0.k_il     = (int32_t) k_il;
+        f.fb->moe_accum_local(f.L, ac0);
+
+        // 3. Full-duplex commutative all-reduce: both GPUs get exact bf16(y0) + bf16(y1) -> bit-identical B_RES!
+        if (use_xchg) {
+            q4a_tp_xchg_req xq{};
+            xq.src[0] = X.y0;
+            xq.src[1] = X.y_loc;
+            xq.dst[0] = f.buf[B_BLK];
+            xq.dst[1] = f.sym_buf[B_BLK];
+            xq.len    = b_cur;
+            xq.mode   = q4_tp_recv_add_f32;
+            f.fb->tp_mb_xchg(xq);
+        } else {
+            q4a_tp_xfer tx01{}, tx10{};
+            tx01.src[0] = f.buf[B_BLK];
+            tx01.dst[0] = f.sym_buf[B_BLK];
+            tx01.len[0] = b_cur;
+            tx01.mode   = q4_tp_recv_add_f32;
+            tx01.bf16_0 = 0u;
+
+            tx10.src[0] = f.sym_buf[B_BLK];
+            tx10.dst[0] = f.buf[B_BLK];
+            tx10.len[0] = b_cur;
+            tx10.mode   = q4_tp_recv_add_f32;
+            tx10.bf16_0 = 0u;
+
+            f.fb->tp_mb_send(1, tx10);
+            f.fb->tp_mb_send(0, tx01);
+            f.fb->tp_mb_recv(0, tx01);
+            f.fb->tp_mb_recv(1, tx10);
+        }
+    }
+
+    void run_sym_tp2() {
+        const q4w_views & V0 = f.plan->dev;
+        const q4w_views & V1 = *f.sym_views;
+        {
+            on_sym s1(*this, 1);
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.htp[1].rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
+        }
+        {
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
+        }
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const q4w_layer & L0 = V0.layers[il];
+            const q4w_layer & L1 = V1.layers[il];
+            if (L0.ple) {
+                {
+                    on_sym s1(*this, 1);
+                    ple(L1);
+                }
+                ple(L0);
+            }
+            {
+                on_sym s1(*this, 1);
+                hc_mix(B(B_RES), T, L1.hc_attn_norm, L1.hc_attn_down, L1.hc_attn_up, L1.hc_attn_inj, L1.hc_attn_di,
+                       L1.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+            }
+            hc_mix(B(B_RES), T, L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inj, L0.hc_attn_di,
+                   L0.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+            if (L0.recr) {
+                gdn_sym((int) il, L0, L1);
+            } else {
+                attn_sym((int) il, L0, L1);
+            }
+            {
+                on_sym s1(*this, 1);
+                hc_mix(B(B_RES), T, L1.hc_ffn_norm, L1.hc_ffn_down, L1.hc_ffn_up, L1.hc_ffn_inj, L1.hc_ffn_di,
+                       L1.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+            }
+            hc_mix(B(B_RES), T, L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inj, L0.hc_ffn_di,
+                   L0.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+            moe_sym((int) il, L0, L1);
+            {
+                on_sym s1(*this, 1);
+                hc_combine();
+            }
+            hc_combine();
+        }
+        uint8_t * last_h = f.sl->last_h != q4_none ? f.state + (uint64_t) st.slot * f.sl->slot_bytes + f.sl->last_h
+                                                   : nullptr;
+        if (f.mtp) {
+            if (last_h == nullptr) {
+                throw error("GPU backend: the MTP block needs the slot's last_h");
+            }
+            f.ops->copy(f.L, B(B_HIN), last_h, (size_t) d.D * sizeof(float));
+            if (T > 1) {
+                f.ops->copy(f.L, B(B_HIN) + d.D, B(B_RES), (size_t) ((T - 1) * d.D) * sizeof(float));
+            }
+        }
+        if (last_h != nullptr) {
+            f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
+        }
+        if (st.n_out > 0) {
+            const int64_t r0 = T - st.n_out;
+            if (V0.output.tp != nullptr && V0.output.tp->n_parts == 2 && V0.output.tp->parts[0].dev == 0 &&
+                V0.output.tp->parts[1].dev == 1 && V1.head_down.data != nullptr && V1.head_up.data != nullptr) {
+                const q4_tp_split & S  = *V0.output.tp;
+                const q4_tp_part &  P1 = S.parts[1];
+                const q4_fwd_tp &   X1 = f.tp.at(1);
+                {
+                    on_sym s1(*this, 1);
+                    hc_mix(B(B_RES) + r0 * d.D, st.n_out, V1.head_norm, V1.head_down, V1.head_up, q4_wdesc{},
+                           q4_wdesc{}, 0, B(B_CUR), nullptr);
+                    mm_on(q4_launch{1, q4_queue_compute}, P1.w, B(B_CUR), d.E, st.n_out, X1.y, P1.rows);
+                }
+                const uint64_t b_out = (uint64_t) st.n_out * (uint64_t) P1.rows * sizeof(float);
+                if (b_out <= f.tp_mb_slot) {
+                    q4a_tp_xfer tx1{};
+                    tx1.src[0]     = X1.y;
+                    tx1.dst[0]     = f.logits + P1.row0;
+                    tx1.len[0]     = b_out;
+                    tx1.mode       = q4_tp_recv_rows;
+                    tx1.n_runs     = 1u;
+                    tx1.run_bytes  = (uint64_t) P1.rows * sizeof(float);
+                    tx1.run_stride = 0u;
+                    tx1.out_pitch  = (uint64_t) hp.n_vocab * sizeof(float);
+                    f.fb->tp_mb_send(1, tx1);
+                    hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
+                           q4_wdesc{}, 0, B(B_CUR), nullptr);
+                    mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                    f.fb->tp_mb_recv(1, tx1);
+                } else {
+                    hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
+                           q4_wdesc{}, 0, B(B_CUR), nullptr);
+                    mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                    f.ops->copy_peer(0, X1.back, 1, X1.y, (size_t) b_out);
+                    q4a_fb c = fb0(q4fb_cols_put);
+                    c.T      = (int32_t) st.n_out;
+                    c.n      = P1.rows;
+                    c.a      = X1.back;
+                    c.y      = f.logits;
+                    c.ldy    = (int32_t) hp.n_vocab;
+                    c.k0     = P1.row0;
+                    f.fb->fb(f.L, c);
+                }
+            } else {
+                hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{}, q4_wdesc{}, 0,
+                       B(B_CUR), nullptr);
+                mm(V0.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+            }
+        }
+        if (f.mtp) {
+            mtp_block(B(B_HIN), nullptr);
+        }
+    }
+
     void run() {
         const q4w_views & V = f.plan->dev;
         // the input rows come in the record: host-decoded token rows, or embedding rows (a picture's, with their
         // positions); the trunk reads both alike
         if (!(st.flags & (q4_step_tok_rows | q4_step_embd))) {
             throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+        }
+        if (can_run_sym_tp2()) {
+            run_sym_tp2();
+            return;
         }
         q4a_fb e = fb0(q4fb_embed);
         e.n      = (int32_t) d.E;
@@ -1896,6 +2689,38 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_HIN, mtp ? T * d.D : 1);
     set(B_CAT, mtp ? T * 2 * d.D : 1);
     set(B_HD, mtp ? 2 * d.D : 1);
+    return n;
+}
+
+std::vector<uint64_t> q4_dev_forward_sym_bufs(const q4::model & m, int32_t T_cap) {
+    const dims    d   = dims_of(m, T_cap, 0);
+    const int64_t T   = T_cap;
+    const bool    ple = m.hp().has_ple();
+    std::vector<uint64_t> n((size_t) B_N, 0);
+    auto set = [&](int i, int64_t v) { n[(size_t) i] = (uint64_t) std::max<int64_t>(v, 1); };
+    set(B_RES, T * d.D);
+    set(B_CUR, T * d.E);
+    set(B_BLK, T * d.E);
+    set(B_INJ, T * d.hc);
+    set(B_XN, T * d.D);
+    set(B_LO, T * std::max<int64_t>(d.lo_max, 64));
+    set(B_GATE, T * d.D);
+    set(B_ATT, T * d.nq_max);
+    set(B_Y, T * d.vd);
+    set(B_RL, T * d.ne);
+    set(B_SHGU, T * 2 * d.nsh);
+    set(B_SHACT, T * d.nsh);
+    set(B_SH, T * d.E);
+    set(B_SG, T);
+    if (ple) {
+        set(B_PKEY, T * d.D);
+        set(B_PVAL, T * d.E);
+        set(B_PKEYN, T * d.D);
+        set(B_PQ, T * d.D);
+        set(B_PGATE, T * d.hc);
+        set(B_PGATED, T * d.D);
+        set(B_PNORM, T * d.D);
+    }
     return n;
 }
 

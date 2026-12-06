@@ -329,9 +329,14 @@ class dev_backend final : public q4::backend {
         const uint64_t tp_bytes = opt.tp > 1 ? 4 * ((uint64_t) Tc_ * (4 * (uint64_t) hp.n_embd + 16384) +
                                                     64 * ((uint64_t) hp.n_vocab / (uint64_t) opt.tp + 128))
                                              : 0;
+        const std::vector<uint64_t> b_sym_bufs = htp_n_ == 2 ? q4_dev_forward_sym_bufs(m, Tc_) : std::vector<uint64_t>{};
+        uint64_t                    sym_buf_bytes = 0;
+        for (uint64_t x : b_sym_bufs) {
+            sym_buf_bytes += 4 * x + (x > 0 ? 256u : 0u);
+        }
         const uint64_t ep_dev_bytes = 4 * ep_rows * (2 * (uint64_t) hp.n_embd + 3 * (uint64_t) nff_max) + 4 * ep_rows +
                                       16 * (ep_rows + hp.n_expert) + 8 * (uint64_t) Tc_ * (uint64_t) hp.n_embd +
-                                      4 * (uint64_t) Tc_ + (4u << 10) + tp_bytes;
+                                      4 * (uint64_t) Tc_ + sym_buf_bytes + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m, lay.bytes, kv_bytes);
         need.fixed += 2 * (uint64_t) n_s_ * (sl_.slot_bytes + (htp_n_ > 1 ? htp_sl_.slot_bytes : 0) + 512);  // (rpd)
         need.fixed += htp_bytes + (htp_n_ > 1 ? 4 * (uint64_t) Tc_ * std::max(htp_buf_, htp_gbuf_) *
@@ -684,6 +689,21 @@ class dev_backend final : public q4::backend {
         for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
         }
+        // symmetric full-duplex 2-GPU TP2 scratch on device 1 (when weights mirrored and mailbox + GPU MoE active)
+        {
+            const char * sv  = std::getenv("MAYA_Q4_SYM_TP2");
+            const bool   off = sv != nullptr && std::string(sv) == "0";
+            if (fast_mode && !off && plan_.sym_tp2 && f_.tp_mb && f_.moe_gpu && f_.htp.size() == 2 &&
+                f_.ep.size() == 1 && f_.htp[0].dev == 0 && f_.htp[1].dev == 1 && f_.ep[0].dev == 1 &&
+                !b_sym_bufs.empty()) {
+                f_.sym_buf.reserve(b_sym_bufs.size());
+                for (uint64_t n : b_sym_bufs) {
+                    f_.sym_buf.push_back(n > 0 ? static_cast<float *>(ep_take(1, n * sizeof(float))) : nullptr);
+                }
+                f_.sym_views = &plan_.dev_sym;
+                f_.sym_ok    = true;
+            }
+        }
         ops_->sync(L_);
 
         seqs_.resize((size_t) n_s_);
@@ -1029,9 +1049,10 @@ class dev_backend final : public q4::backend {
         if (!taps_.empty()) {
             taps_[seq].assign(tap_ids_.size(), std::vector<float>());
         }
-        const int64_t      V    = info_.n_vocab;
-        const bool         all  = opt.logits == q4::logits_mode::all;
-        int64_t            cap  = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
+        const int64_t      V            = info_.n_vocab;
+        const bool         all          = opt.logits == q4::logits_mode::all;
+        const bool         reuse_logits = !all && opt.logits == q4::logits_mode::last && opt.logits_out != nullptr;
+        int64_t            cap          = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
         std::vector<float> rows;
         if (all) {
             cap = std::min<int64_t>(cap, out_cap_);
@@ -1067,7 +1088,16 @@ class dev_backend final : public q4::backend {
                 graph_step(st, 0, [&] { q4_dev_forward_step(f_, st); });
                 synced = false;
                 if (n_out > 0) {
-                    float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
+                    float * dst = nullptr;
+                    if (all) {
+                        dst = rows.data() + done * V;
+                    } else if (reuse_logits) {
+                        opt.logits_out->resize((size_t) V);
+                        dst = opt.logits_out->data();
+                    } else {
+                        rows.resize((size_t) V);
+                        dst = rows.data();
+                    }
                     read_logits(dst, (size_t) (n_out * V));
                     synced = true;
                 }
@@ -1111,7 +1141,7 @@ class dev_backend final : public q4::backend {
         if (res.n_done == in.n && opt.logits_out != nullptr) {
             if (opt.logits == q4::logits_mode::none) {
                 opt.logits_out->clear();
-            } else {
+            } else if (!reuse_logits) {
                 *opt.logits_out = std::move(rows);
             }
         }
@@ -2082,13 +2112,16 @@ class dev_backend final : public q4::backend {
                              slot_ptr(seq) + sl_.ssm[(size_t) il] + (uint64_t) r[1] * SS * 4, (uint64_t) r[2] * SS * 4);
                 }
             }
+            if (!pull && f_.sym_ok && k == 1 && htp_sl_.ple_hist != q4_none && sl_.ple_hist != q4_none) {
+                htp_copy(k, false, ls + htp_sl_.ple_hist, slot_ptr(seq) + sl_.ple_hist, 4 * hp.ple_state_floats());
+            }
         }
     }
     void htp_pull(int32_t seq) const { htp_move(seq, true); }
     void htp_push(int32_t seq) const { htp_move(seq, false); }
 
     // the record the builder just wrote to the device (and, tensor parallel by heads, the small areas each further
-    // device reads, skipping embd/ple which only device 0 uses)
+    // device reads; in symmetric TP2 device 1 also reads embd and ple)
     void upload_record(const uint8_t * rec) {
         const q4_step_layout & lay = builder_->layout();
         for (const auto & r : builder_->last_ranges()) {
@@ -2096,8 +2129,9 @@ class dev_backend final : public q4::backend {
         }
         for (size_t k = 1; k < f_.htp.size(); ++k) {
             const q4_launch Lk{ f_.htp[k].dev, q4_queue_compute };
+            const bool      copy_all = f_.sym_ok && k == 1;
             for (const auto & r : builder_->last_ranges()) {
-                if (r.first != lay.off_embd && r.first != lay.off_ple) {
+                if (copy_all || (r.first != lay.off_embd && r.first != lay.off_ple)) {
                     ops_->copy(Lk, f_.htp[k].rec + r.first, rec + r.first, r.second);
                 }
             }

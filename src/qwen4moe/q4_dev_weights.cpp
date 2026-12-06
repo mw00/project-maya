@@ -960,6 +960,80 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
+    // Symmetric full-duplex 2-GPU TP2: mirror trunk HC, wo/ssm_out, router, PLE, and output-head mixer weights
+    // onto device 1 when head_tp == 2, wo/ssm_out are not row-split, and device 1 has >= 256 MiB spare VRAM.
+    if (ep && n_dev == 2 && n_ldev == 1 && p.head_tp == 2 && opt.tp_rows < 2) {
+        std::unordered_map<const uint8_t *, q4w_tensor *> by_raw;
+        std::unordered_map<const float *, q4w_tensor *>   by_vec;
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts) {
+                by_raw[e.t->data] = &e;
+            } else if (e.kind == q4w_kind::vec && e.host_vec != nullptr) {
+                by_vec[e.host_vec] = &e;
+            }
+        }
+        std::vector<q4w_tensor *>          sym_list;
+        std::unordered_set<q4w_tensor *>   seen;
+        uint64_t                           sym_bytes = 0;
+        bool                               sym_ok    = true;
+        auto add_mat = [&](const q4_wdesc & v) {
+            if (v.data == nullptr) {
+                return;
+            }
+            const auto it = by_raw.find(v.data);
+            if (it == by_raw.end() || !it->second->tp_parts.empty() || it->second->head_split ||
+                q4::is_exl3_type(it->second->t->type)) {
+                sym_ok = false;
+                return;
+            }
+            if (seen.insert(it->second).second) {
+                sym_list.push_back(it->second);
+                sym_bytes += alloc_bytes(*it->second);
+            }
+        };
+        auto add_vec = [&](const q4w_vec & v) {
+            if (v.data == nullptr) {
+                return;
+            }
+            const auto it = by_vec.find(v.data);
+            if (it == by_vec.end()) {
+                sym_ok = false;
+                return;
+            }
+            if (seen.insert(it->second).second) {
+                sym_list.push_back(it->second);
+                sym_bytes += round_up(it->second->bytes, k_align);
+            }
+        };
+        for (uint32_t il = 0; il < p.n_layer && sym_ok; ++il) {
+            const q4w_layer & L = p.host.layers[il];
+            for (q4_wdesc q4w_layer::*f :
+                 {&q4w_layer::hc_attn_up, &q4w_layer::hc_attn_di, &q4w_layer::hc_attn_down, &q4w_layer::hc_attn_inj,
+                  &q4w_layer::hc_ffn_up, &q4w_layer::hc_ffn_di, &q4w_layer::hc_ffn_down, &q4w_layer::hc_ffn_inj,
+                  &q4w_layer::wo, &q4w_layer::ssm_out, &q4w_layer::ple_key, &q4w_layer::ple_value,
+                  &q4w_layer::gate_inp, &q4w_layer::shexp_gate_inp}) {
+                add_mat(L.*f);
+            }
+            for (q4w_vec q4w_layer::*f :
+                 {&q4w_layer::hc_attn_norm, &q4w_layer::hc_ffn_norm, &q4w_layer::ple_norm_key,
+                  &q4w_layer::ple_norm_query, &q4w_layer::ple_norm_conv, &q4w_layer::ple_conv1d}) {
+                add_vec(L.*f);
+            }
+        }
+        add_mat(p.host.head_down);
+        add_mat(p.host.head_up);
+        add_vec(p.host.head_norm);
+        if (sym_ok && !sym_list.empty() && (room[1] == UINT64_MAX || sym_bytes + (256ull << 20) <= room[1])) {
+            for (q4w_tensor * e : sym_list) {
+                e->ep_sym = true;
+                p.dev_bytes[1] += e->kind == q4w_kind::vec ? round_up(e->bytes, k_align) : alloc_bytes(*e);
+            }
+            if (room[1] != UINT64_MAX) {
+                room[1] -= sym_bytes;
+            }
+            p.sym_tp2 = true;
+        }
+    }
     return p;
 }
 
@@ -1158,6 +1232,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         return static_cast<uint8_t *>(ptr);
     };
     std::unordered_map<const float *, const float *> vec_dev;
+    std::unordered_map<const float *, const float *> vec_dev_sym;
     // tensor parallel by heads: device d's view of every trunk layer's heads (q4w_plan::heads_dev) - the rows of its
     // heads gathered (a GGUF matrix: row by row; a FITQ one: whole 128-row blocks, a record of its own), the vectors'
     // parts and the shared norms copied there
@@ -1370,6 +1445,30 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
+        // symmetric TP2: mirrored small FP32 vectors on device 1 in one pool
+        if (d == 1 && p.sym_tp2) {
+            uint64_t pool = 0;
+            for (const q4w_tensor & e : p.tensors) {
+                if (e.kind == q4w_kind::vec && e.ep_sym) {
+                    pool += round_up(e.bytes, k_align);
+                }
+            }
+            if (pool > 0) {
+                uint8_t *            base = take(1, pool);
+                std::vector<uint8_t> img((size_t) pool, 0);
+                uint64_t             off  = 0;
+                for (q4w_tensor & e : p.tensors) {
+                    if (e.kind == q4w_kind::vec && e.ep_sym) {
+                        std::memcpy(img.data() + off, e.host_vec, (size_t) e.bytes);
+                        e.ep_copy.resize((size_t) p.n_dev, nullptr);
+                        e.ep_copy[1] = base + off;
+                        vec_dev_sym.emplace(e.host_vec, reinterpret_cast<const float *>(e.ep_copy[1]));
+                        off += round_up(e.bytes, k_align);
+                    }
+                }
+                st.put(base, img.data(), pool);
+            }
+        }
         // the routed experts with VRAM slots and their address tables: one pool per device. An allocation each
         // (tens of thousands of experts of a few hundred KiB) loses a share of every one to the allocator's
         // granularity - on a 24 GB card about 4.7 GB, enough to fail a plan that fits. The pool holds this device's
@@ -1509,6 +1608,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 e.ep_copy.resize((size_t) p.n_dev, nullptr);
                 e.ep_copy[1] = take(1, rows * hb);
                 st.put(e.ep_copy[1], buf.data(), rows * hb);
+            } else if (d == 1 && e.ep_sym) {
+                e.ep_copy.resize((size_t) p.n_dev, nullptr);
+                e.ep_copy[1] = take(1, e.bytes);
+                st.put(e.ep_copy[1], e.t->data, e.bytes);
             }
         }
         // expert parallel: the slots and the table of the routed experts this device holds, of every layer
@@ -1541,7 +1644,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         // FITQ descriptors on this device: their sign vectors, row maps and input permutations resident here (an
         // expert-parallel device: those of the expert tensors it holds experts of)
         for (q4w_tensor & e : p.tensors) {
-            const bool here = e.dev == d || ((size_t) d < e.ep_dtable.size() && e.ep_dtable[(size_t) d] != nullptr);
+            const bool here = e.dev == d || ((size_t) d < e.ep_dtable.size() && e.ep_dtable[(size_t) d] != nullptr) ||
+                              (d == 1 && e.ep_sym);
             if (e.kind != q4w_kind::raw || !here || e.fq_host == nullptr || !e.tp_parts.empty() || e.head_split) {
                 continue;
             }
@@ -1747,6 +1851,63 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     p.dev.head_down = mat(p.host.head_down);
     p.dev.head_up   = mat(p.host.head_up);
     p.dev.head_norm = vec(p.host.head_norm);
+    // symmetric TP2 views on device 1 (trunk HC, wo/ssm_out, PLE, router, head mixer)
+    p.dev_sym = q4w_views{};
+    if (p.sym_tp2 && p.n_dev >= 2) {
+        auto smat = [&](const q4_wdesc & h) {
+            q4_wdesc v{};
+            if (h.data == nullptr) {
+                return v;
+            }
+            const auto it = raw.find(h.data);
+            if (it == raw.end() || !it->second->ep_sym || it->second->ep_copy.size() <= 1 ||
+                it->second->ep_copy[1] == nullptr) {
+                return v;
+            }
+            v         = h;
+            v.data    = it->second->ep_copy[1];
+            v.experts = nullptr;
+            v.tp      = nullptr;
+            v.fq      = it->second->fq_host != nullptr && it->second->fq_dev.size() > 1 ? it->second->fq_dev[1] : nullptr;
+            return v;
+        };
+        auto svec = [&](const q4w_vec & h) {
+            q4w_vec v = h;
+            if (h.data != nullptr) {
+                const auto it = vec_dev_sym.find(h.data);
+                v.data        = it != vec_dev_sym.end() ? it->second : nullptr;
+            }
+            return v;
+        };
+        for (uint32_t il = 0; il < p.n_layer; ++il) {
+            const q4w_layer & h = p.host.layers[il];
+            q4w_layer         L;
+            L.dev          = 1;
+            L.recr         = h.recr;
+            L.qsa          = h.qsa;
+            L.ple          = h.ple;
+            L.hc_attn_n_lo = h.hc_attn_n_lo;
+            L.hc_ffn_n_lo  = h.hc_ffn_n_lo;
+            L.n_ff         = h.n_ff;
+            L.n_expert     = h.n_expert;
+            for (q4_wdesc q4w_layer::*f :
+                 {&q4w_layer::hc_attn_up, &q4w_layer::hc_attn_di, &q4w_layer::hc_attn_down, &q4w_layer::hc_attn_inj,
+                  &q4w_layer::hc_ffn_up, &q4w_layer::hc_ffn_di, &q4w_layer::hc_ffn_down, &q4w_layer::hc_ffn_inj,
+                  &q4w_layer::wo, &q4w_layer::ssm_out, &q4w_layer::ple_key, &q4w_layer::ple_value,
+                  &q4w_layer::gate_inp, &q4w_layer::shexp_gate_inp}) {
+                L.*f = smat(h.*f);
+            }
+            for (q4w_vec q4w_layer::*f :
+                 {&q4w_layer::hc_attn_norm, &q4w_layer::hc_ffn_norm, &q4w_layer::ple_norm_key,
+                  &q4w_layer::ple_norm_query, &q4w_layer::ple_norm_conv, &q4w_layer::ple_conv1d}) {
+                L.*f = svec(h.*f);
+            }
+            p.dev_sym.layers.push_back(L);
+        }
+        p.dev_sym.head_down = smat(p.host.head_down);
+        p.dev_sym.head_up   = smat(p.host.head_up);
+        p.dev_sym.head_norm = svec(p.host.head_norm);
+    }
     p.uploaded      = true;
 }
 
@@ -1809,8 +1970,9 @@ void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p) {
                 continue;
             }
             if (!e.experts) {
-                if (e.dev == d && e.dptr != nullptr && fd->n_slices == 1 && slice_ok(fd->slices[0])) {
-                    add_job(e.dptr, fd->slices[0]);
+                uint8_t * ptr = e.dev == d ? e.dptr : ((d == 1 && e.ep_sym && e.ep_copy.size() > 1) ? e.ep_copy[1] : nullptr);
+                if (ptr != nullptr && fd->n_slices == 1 && slice_ok(fd->slices[0])) {
+                    add_job(ptr, fd->slices[0]);
                     descs.push_back(fd);
                 }
                 continue;
@@ -1905,5 +2067,6 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     }
     p.dev      = q4w_views{};
     p.dev_ep.clear();
+    p.dev_sym  = q4w_views{};
     p.uploaded = false;
 }

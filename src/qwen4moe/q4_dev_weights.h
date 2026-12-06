@@ -133,6 +133,7 @@ struct q4w_tensor {
     std::vector<void *>     ep_dtable;           // and each device's table ([n_dev]; nullptr: none there)
     bool                    x3_side = false;     // an EXL3 matrix's suh / svh (raw F16): expert parallel copies it
     uint8_t                 ep_sh   = 0;         // 1: gate/up row-half on EP dev 1; 2: down col-half on dev 0 + dev 1
+    bool                    ep_sym  = false;     // mirrored onto EP dev 1 for symmetric full-duplex 2-GPU TP2
     uint8_t *               sh_lo_dptr = nullptr; // dev 0 contiguous left col-half of down_sh (ep_sh == 2)
     std::vector<uint8_t *>  ep_copy;             //   to further devices ([n_dev]; q4w_upload)
     // tensor parallel: the row parts (the plan sets dev, row0, rows; q4w_upload the parts' views); empty: not split
@@ -201,6 +202,8 @@ struct q4w_plan {
     // expert parallel, after q4w_upload: per device (index = device; devices >= n_layer_dev), each planned layer's
     // routed-expert descriptors over that device's table (the other fields stay empty)
     std::vector<q4w_views>  dev_ep;
+    bool                    sym_tp2 = false;  // symmetric full-duplex 2-GPU TP2 (dev_sym populated on dev 1)
+    q4w_views               dev_sym;          // device 1's mirrored trunk HC/out/router/PLE + head views
     q4_wdesc                ple_tab;  // the PLE table (host view; never uploaded), with the scale below
     float                   ple_scale     = 1.0f;
     bool                    has_ple_scale = false;

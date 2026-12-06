@@ -182,7 +182,11 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
     } else if (OP == q4fb_rows_gather) {
         a.y[(int64_t) r * E + i] = a.a[(int64_t) (a.idx[r] / a.k0) * E + i];
     } else if (OP == q4fb_cols_put) {
-        a.y[(int64_t) r * a.ldy + a.k0 + i] = a.a[(int64_t) r * (a.lda > 0 ? a.lda : E) + i];
+        float v = a.a[(int64_t) r * (a.lda > 0 ? a.lda : E) + i];
+        if (a.kern != 0) {
+            v = q4_bf16_lo(q4_pack_bf16x2_fast(v, 0.0f));
+        }
+        a.y[(int64_t) r * a.ldy + a.k0 + i] = v;
     } else if (OP == q4fb_kv_stage) {  // r: page pool0 + r; i: a word of the layer's region
         const int32_t    k   = a.pool0 + r;
         const int32_t    p   = a.kv.page_tab[(int64_t) a.slot * a.kv.max_pages + k];
@@ -726,6 +730,11 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4fb_tp_recv_entry(const q4a_tp_recv a) {
     q4k_tp_recv<256>(q4_item(), lds, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_tp_xchg_entry(const q4a_tp_xchg a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tp_xchg<256>(q4_item(), lds, a);
+}
+
 void q4fb_check() {
 #define Q4FB_CK(OP) q4g_check_kernel(&q4fb_elem_entry<OP>, q4fb_nt, "q4fb_elem<" #OP ">");
     Q4FB_CK(q4fb_embed)
@@ -792,6 +801,7 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_vec_add_entry, 256, "q4fb_vec_add");
     q4g_check_kernel(&q4fb_tp_send_entry, 256, "q4fb_tp_send");
     q4g_check_kernel(&q4fb_tp_recv_entry, 256, "q4fb_tp_recv");
+    q4g_check_kernel(&q4fb_tp_xchg_entry, 256, "q4fb_tp_xchg");
 }
 
 // ================================================================================================================
@@ -1029,6 +1039,49 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         Q4G_CHECK(Q4G(GetLastError)());
     }
 
+    void tp_mb_xchg(const q4a_tp_xchg_req & x) override {
+        const uint64_t wire    = x.len >> 1;
+        uint32_t       n_tx    = 1u;
+        uint32_t       n_waves = 1u;
+        if (wire > 262144u) {
+            n_tx    = 8u;
+            n_waves = 8u;
+        } else if (wire > 32768u) {
+            n_tx    = 4u;
+            n_waves = 4u;
+        }
+        auto * k = &q4fb_tp_xchg_entry;
+        for (int d = 1; d >= 0; --d) {
+            const int  ch_out = d;
+            const int  ch_in  = 1 - d;
+            uint8_t *  b      = mb_dev_[d];
+            q4a_tp_xchg a{};
+            a.src        = static_cast<const uint8_t *>(x.src[d]);
+            a.dst        = static_cast<uint8_t *>(x.dst[d]);
+            a.local_dst  = static_cast<uint8_t *>(x.local_dst[d]);
+            a.len        = x.len;
+            a.slots_out  = b + mb_off_slots_[ch_out];
+            a.flags_out  = reinterpret_cast<uint32_t *>(b + mb_off_flags_[ch_out]);
+            a.ack_out    = reinterpret_cast<const uint32_t *>(b + mb_off_ack_[ch_out]);
+            a.slots_in   = b + mb_off_slots_[ch_in];
+            a.flags_in   = reinterpret_cast<const uint32_t *>(b + mb_off_flags_[ch_in]);
+            a.ack_in     = reinterpret_cast<uint32_t *>(b + mb_off_ack_[ch_in]);
+            a.state_s    = mb_st_s_[d];
+            a.state_r    = mb_st_r_[d];
+            a.ctrl       = reinterpret_cast<const uint32_t *>(b + mb_off_ctrl_);
+            a.slot_bytes = mb_slot_;
+            a.mode       = x.mode;
+            a.n_tx       = n_tx;
+            a.n_waves    = n_waves;
+            a.n_runs     = x.n_runs;
+            a.run_bytes  = x.run_bytes;
+            a.run_stride = x.run_stride;
+            a.out_pitch  = x.out_pitch;
+            Q4_LAUNCH(k, dim3(2u * n_tx), dim3(256u), q4kf_tp_mb_lds, st(q4_launch{ d, q4_queue_compute }), a);
+            Q4G_CHECK(Q4G(GetLastError)());
+        }
+    }
+
     bool hc_fast_supported(int dev) const override {
         return fast_ && is_sm80(dev);
     }
@@ -1068,10 +1121,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
         if (a.T <= 8) {
             if (a.up.type == q4::T_BF16) {
                 auto * k = &q4fb_hc_up_mix_mv_entry<q4::T_BF16>;
-                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 2), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 4), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
             } else {
                 auto * k = &q4fb_hc_up_mix_mv_entry<q4::T_F32>;
-                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 2), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
+                Q4_LAUNCH(k, dim3(q4fb_cdiv(a.E, 4), (unsigned) a.T, 1u), dim3(128u), 0, s, a);
             }
         } else {
             if (a.xn_bf16 != 0u) {
