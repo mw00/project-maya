@@ -86,6 +86,9 @@
 #include <unistd.h>
 #include <cerrno>
 #if defined(__linux__)
+#include <ucontext.h>   // (MAYA_DS4_PIPE: a round that waits between its window's two parts, PipeCo)
+#endif
+#if defined(__linux__)
 #include <sys/syscall.h>
 #endif
 #endif
@@ -418,6 +421,48 @@ struct DraftCost {
     }
 };
 
+// (MAYA_DS4_PIPE) the running round's count of the milliseconds it was set aside (null: not pipelined)
+const double* g_round_away = nullptr;
+
+#if defined(__linux__)
+// MAYA_DS4_PIPE: a decode round on a stack of its own, so it can stop between its window's two parts (Model's pipe
+// hook) and go on when the serve loop comes back to it - the other conversation's round runs in between, on the same
+// thread: nothing runs at the same time.  start(): the body until it yields or ends; resume(): on from its yield
+struct PipeCo {
+    ucontext_t ctx{}, back{};
+    std::vector<char> stack;
+    std::function<void()> body;
+    bool live = false;      // started and not ended (it is set aside at a yield)
+    static PipeCo*& cur() {
+        static PipeCo* c = nullptr;
+        return c;
+    }
+    static void entry() {
+        PipeCo* c = cur();
+        c->body();
+        c->live = false;
+    }
+    void start(std::function<void()> f) {
+        if (stack.empty()) stack.resize((size_t) 4 << 20);
+        body = std::move(f);
+        getcontext(&ctx);
+        ctx.uc_stack.ss_sp = stack.data();
+        ctx.uc_stack.ss_size = stack.size();
+        ctx.uc_link = &back;
+        makecontext(&ctx, (void (*)()) &PipeCo::entry, 0);
+        live = true;
+        resume();
+    }
+    void resume() {
+        PipeCo* prev = cur();
+        cur() = this;
+        swapcontext(&back, &ctx);
+        cur() = prev;
+    }
+    void yield() { swapcontext(&ctx, &back); }
+};
+#endif
+
 // One round of decoding after `tok` (the token at pos(), not fed yet): with the drafter, its drafts while their
 // confidence holds (at most `room` - 1 of them) - or the lookup's (lk, above) - verified together; else a plain step.
 // `out` gets the tokens that follow tok (the accepted drafts, then the trunk's next), the last of them the next round's
@@ -427,6 +472,10 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr) {
     out.clear();
     offered = accepted = 0;
+    // (MAYA_DS4_PIPE: a pipelined round is set aside between its window's two parts, while the other conversation's
+    //  round runs - that time is not this round's: g_round_away, the caller's count of it, taken out of its costs)
+    const double* const away = g_round_away;
+#define now_ms() (now_ms() - (away != nullptr ? *away : 0.0))
     const double t0 = now_ms();
     int match = 0;
     const bool drafter = spec && room > 1 && m.draft_block() > 0;
@@ -563,6 +612,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
     if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
     return true;
+#undef now_ms
 }
 
 struct Req {
@@ -2182,13 +2232,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool cool = false, in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
-            bool inflight = false;  // its token is in a pipelined step in flight (MAYA_DS4_PIPE)
+            bool inflight = false;  // (MAYA_DS4_PIPE) its token is in a pipelined step in flight - or, two tensor-parallel
+                                    // groups: its round is set aside (its tokens come when the loop goes on with it)
             bool held = false;      // its token written, its step taken at the next round (the two groups evened)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
+#if defined(__linux__)
+            PipeCo co;              // (MAYA_DS4_PIPE) its round, set aside between its window's two parts
+#endif
+            bool closing_now = false;
+            double away = 0;        // ms its rounds were set aside
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -2497,6 +2553,124 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             while (!pipe_q.empty()) pipe_take();
         };
         pipe_drain_fn = pipe_drain;
+        // a request's round as with one conversation (the model bound to it): DSpark's drafts, the prompt lookup
+        const auto round_alone = [&](Act& a) {
+                bind(a.seq);
+                if (round_log().f != nullptr) round_log().tag = "rid" + std::to_string(a.r.rid);   // (DS4_ROUND_LOG)
+                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
+                const bool closing = close_think(a);
+                a.closing_now = closing;
+                if (closing) room = 1;
+                else if (a.in_think)
+                    room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
+                // (the prompt lookup alone only: its history follows one request)
+                Lookup* L = a.r.lookup == 0 || acts.size() > 1 ? nullptr : lk;
+                if (L != nullptr && lk_owner != a.r.rid) {   // (its history: what it consumed, then the token written)
+                    L->start(m.tokens());
+                    L->sfx.append(a.tok);
+                    lk_owner = a.r.rid;
+                }
+                penalties(a.r);
+                m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
+                int off = 0, acc = 0;
+                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                if (L != nullptr) L->trust_req = a.r.trust;
+                const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
+                if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
+                           a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, L, dc)) {
+                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    fault_why = err;
+                    a.finish = "cancel";
+                    a.done = true;
+                } else {
+                    a.d_off += off;
+                    a.d_acc += acc;
+                    if (L != nullptr) {   // (this round's lookup drafts, to split them from DSpark's at DONE)
+                        a.lk_win += L->windows - lw0;
+                        a.lk_off += L->offered - lo0;
+                        a.lk_acc += L->accepted - la0;
+                    }
+                    a.cool = try_spec && off == 0;
+                    if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
+                    std::reverse(a.got.begin(), a.got.end());
+                    if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
+                    next_tok(a);
+                }
+        };
+        // MAYA_DS4_PIPE: the rounds set aside, oldest first, and their turns
+        const bool pipe_ok = [&] {
+            std::string why;
+            const char* v = read_env("MAYA_DS4_PIPE");
+            if (v == nullptr || std::string(v) != "1") return false;
+#if defined(__linux__)
+            if (m.tpipe_arm(why)) return true;
+#else
+            why = "pipelined decode (MAYA_DS4_PIPE): Linux only";
+#endif
+            std::fprintf(stderr, "ds4: %s - several answers decode in rounds together, as without it\n", why.c_str());
+            return false;
+        }();
+        // how many answers' rounds are in flight at most (MAYA_DS4_PIPE_MAX; unset: as many as the CPU lane's request
+        // ring holds, Model::tpipe_cap - more than one a GPU group still pays, measured on two groups: a round's
+        // verdict and drafts overlap the others' windows): from two answers up to that many each keeps its own rounds,
+        // more go through the model together
+        const size_t pipe_max = [&]() -> size_t {
+            if (!pipe_ok) return 0;
+            const char* v = read_env("MAYA_DS4_PIPE_MAX");
+            const int want = v != nullptr && std::atoi(v) >= 2 ? std::atoi(v) : m.tpipe_cap();
+            const int n = std::max(2, std::min(want, m.tpipe_cap()));
+            std::fprintf(stderr, "ds4: pipelined decode (MAYA_DS4_PIPE): from 2 to %d answers each in its own rounds "
+                                 "(MAYA_DS4_PIPE_MAX)\n", n);
+            return (size_t) n;
+        }();
+        std::deque<Act*> pipe_line;
+        Act* pipe_cur = nullptr;   // the request whose round is running on its own stack
+#if defined(__linux__)
+        // (the model's hook, set once: a round set aside is inside a call of it)
+        if (pipe_ok)
+            m.set_tpipe_hook([&] {   // between a window's two parts: set aside; back, the model its request's own again
+                Act* const ap = pipe_cur;
+                const double t = now_ms();
+                ap->co.yield();
+                ap->away += now_ms() - t;
+                bind(ap->seq);
+                penalties(ap->r);
+                m.set_logprobs(ap->r.logprobs, ap->closing_now ? ap->r.think_end : -1);
+            });
+        const auto pipe_resume = [&](Act& a) {
+            g_round_away = &a.away;
+            pipe_cur = &a;
+            a.co.resume();
+            pipe_cur = nullptr;
+            g_round_away = nullptr;
+            if (!a.co.live) {
+                a.inflight = false;
+                pipe_line.erase(std::remove(pipe_line.begin(), pipe_line.end(), &a), pipe_line.end());
+            }
+        };
+        const auto pipe_start = [&](Act& a) {
+            Act* ap = &a;
+            a.inflight = true;
+            pipe_line.push_back(ap);
+            m.tpipe_enable(true);
+            g_round_away = &a.away;
+            pipe_cur = ap;
+            a.co.start([&, ap] { round_alone(*ap); });
+            pipe_cur = nullptr;
+            g_round_away = nullptr;
+            m.tpipe_enable(false);
+            if (!a.co.live) {
+                a.inflight = false;
+                pipe_line.erase(std::remove(pipe_line.begin(), pipe_line.end(), ap), pipe_line.end());
+            }
+        };
+#else
+        const auto pipe_resume = [&](Act&) {};
+        const auto pipe_start = [&](Act&) {};
+#endif
+        const auto tpipe_drain = [&] {
+            while (!pipe_line.empty()) pipe_resume(*pipe_line.front());
+        };
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -2599,48 +2773,44 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return;
             }
             pipe_drain();   // (not pipelined: any group in flight first)
-            if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
-                Act& a = *need[0];
-                bind(a.seq);
-                if (round_log().f != nullptr) round_log().tag = "rid" + std::to_string(a.r.rid);   // (DS4_ROUND_LOG)
-                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
-                const bool closing = close_think(a);
-                if (closing) room = 1;
-                else if (a.in_think)
-                    room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
-                // (the prompt lookup alone only: its history follows one request)
-                Lookup* L = a.r.lookup == 0 || acts.size() > 1 ? nullptr : lk;
-                if (L != nullptr && lk_owner != a.r.rid) {   // (its history: what it consumed, then the token written)
-                    L->start(m.tokens());
-                    L->sfx.append(a.tok);
-                    lk_owner = a.r.rid;
+            // MAYA_DS4_PIPE (Model::tpipe_arm: two tensor-parallel groups, the head's running the trunk's last layers
+            // after the other's, or a chain of groups): with two answers running, or more up to pipe_max, each decodes
+            // in its own rounds - DSpark's drafts and verify windows, as alone - and the rounds overlap: a round is set
+            // aside once its window's layers up to the head group's last run are queued (PipeCo, the model's hook),
+            // the next answer's round goes on - its window's tail, its verdict, its drafts, its next window's first
+            // part - and so in turn; the groups that would wait work on the other answers meanwhile.
+            if (pipe_ok) {
+                size_t live = 0;
+                bool plain = read_line.empty();
+                for (auto& ap : acts) {
+                    const Act& a = *ap;
+                    if (a.reading) plain = false;
+                    if (a.reading || a.done) continue;
+                    ++live;
+                    if (a.r.logprobs >= 0 || !a.r.bias.empty()) plain = false;   // (their rows go up on the head's stream)
                 }
-                penalties(a.r);
-                m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
-                int off = 0, acc = 0;
-                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-                if (L != nullptr) L->trust_req = a.r.trust;
-                const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
-                if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                           a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, L, dc)) {
-                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
-                    fault_why = err;
-                    a.finish = "cancel";
-                    a.done = true;
-                } else {
-                    a.d_off += off;
-                    a.d_acc += acc;
-                    if (L != nullptr) {   // (this round's lookup drafts, to split them from DSpark's at DONE)
-                        a.lk_win += L->windows - lw0;
-                        a.lk_off += L->offered - lo0;
-                        a.lk_acc += L->accepted - la0;
+                if (plain && live >= 2 && live <= pipe_max) {
+                    if (m.tpipe_tick_due()) {   // (the expert cache's tick: with no window in flight)
+                        tpipe_drain();
+                        m.tpipe_tick();
                     }
-                    a.cool = try_spec && off == 0;
-                    if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
-                    std::reverse(a.got.begin(), a.got.end());
-                    if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
-                    next_tok(a);
+                    for (Act* a : need) pipe_start(*a);
+                    // every running answer's round is now set aside (or it ended): the older one goes on to its end
+                    Act* first = nullptr;
+                    size_t aside = 0;
+                    for (Act* a : pipe_line)
+                        if (a->inflight) {
+                            ++aside;
+                            if (first == nullptr) first = a;
+                        }
+                    if (first != nullptr && aside >= 2) pipe_resume(*first);
+                    else if (first != nullptr && need.empty()) pipe_resume(*first);   // (nothing else moves: on with it)
+                    return;
                 }
+            }
+            tpipe_drain();   // (not pipelined: a round set aside ends first)
+            if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
+                round_alone(*need[0]);
             } else if (need.size() > 1) {   // several: a round of each through the model together
                 // each one's drafts (DSpark, a conversation at a time: its own drafter rings) while their confidence
                 // holds, its share of a window at most; then every one's token and drafts through the model at once
@@ -2850,6 +3020,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
                 if (!read_line.empty() && (!answering || piece_due())) {
                     const double t = now_ms();
+                    tpipe_drain();   // (MAYA_DS4_PIPE: a round set aside ends before the model reads a prompt)
                     read_turn_next(answering);
                     if (answering) piece_ms = now_ms() - t;
                     rounds = 0;
@@ -2874,6 +3045,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         ap->finish = "cancel";
                         ap->done = true;
                     }
+                }
+            // (MAYA_DS4_PIPE: the rounds set aside end before a conversation is freed - and with it before a waiting
+            // request is admitted to it: nothing but decode rounds may use the model while a window is in flight)
+            for (auto& ap : acts)
+                if (ap->done && !ap->inflight) {
+                    tpipe_drain();
+                    break;
                 }
             bool freed = false;
             for (size_t i = 0; i < acts.size();) {
@@ -2914,6 +3092,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             ++lines_taken;
             g_busy.store(true);
             beat();
+            tpipe_drain();   // (MAYA_DS4_PIPE: a round set aside ends before a request is admitted or ended)
             if (ln == "QUIT") {
                 quit = true;
                 in.stop_all.store(true);
@@ -2982,6 +3161,268 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     prof_line(s_serve0, m.stats());   // DS4_PROF: every window the serve ran (its requests' lines are per-request)
     m.save_profile();
     return 0;
+}
+
+// --multi-check with DS4_PIPE_CHECK=1 ("the pipe check"; tests, with --parallel 2 or more and MAYA_DS4_PIPE=1): as many conversations as --parallel has, at
+// most what the model keeps in flight - the --ids prompt, and the same less its last five, ten, ... tokens - decode n greedy tokens each in drafted rounds (round(), DSpark's drafts), first one
+// after the other, then pipelined as the server runs them (each round set aside between its window's two parts, the
+// other's going on meanwhile).  Every round's window - all its rows' logits - must be the same bit for bit, and so
+// the tokens.  The times are the rounds' in all, alone and pipelined.  DS4_PIPE_CHECK_TEMP=<t>: sampled at that
+// temperature instead (seed 1234, each conversation its own counter: the same draws alone and pipelined).
+int check_pipe(maya::ds4::Model& m, const std::vector<int>& ids, int n, float conf_min) {
+#if !defined(__linux__)
+    std::fprintf(stderr, "pipe check: Linux only\n");
+    return 2;
+#else
+    std::string err;
+    const float temp = std::getenv("DS4_PIPE_CHECK_TEMP") ? (float) std::atof(std::getenv("DS4_PIPE_CHECK_TEMP")) : 0.0f;
+    const unsigned long long seed = 1234;
+    // DS4_PIPE_CHECK_REPEAT=<k>: the pipelined pass k times, each against the pass alone.  DS4_PIPE_CHECK_ALONE=1:
+    // no pipelined pass, the pass alone k times instead (does this layout repeat itself; needs no MAYA_DS4_PIPE).
+    // DS4_PIPE_CHECK_MIX=1: k times a pass alone again and a pipelined pass in turn - the two under the same
+    // conditions, each counted for itself.
+    const int reps = std::getenv("DS4_PIPE_CHECK_REPEAT") ? std::max(1, std::atoi(std::getenv("DS4_PIPE_CHECK_REPEAT"))) : 1;
+    const bool alone_only = std::getenv("DS4_PIPE_CHECK_ALONE") != nullptr && std::atoi(std::getenv("DS4_PIPE_CHECK_ALONE")) != 0;
+    const bool mix = !alone_only && std::getenv("DS4_PIPE_CHECK_MIX") != nullptr && std::atoi(std::getenv("DS4_PIPE_CHECK_MIX")) != 0;
+    if (m.seq_count() < 2 || (!alone_only && !m.tpipe_arm(err))) {
+        std::fprintf(stderr, "pipe check: %s\n", err.empty() ? "--parallel 2 or more is needed" : err.c_str());
+        return 2;
+    }
+    // (as many conversations as --parallel has, at most what the model keeps in flight; DS4_PIPE_CHECK_N: fewer)
+    int N = alone_only ? m.seq_count() : std::min(m.seq_count(), m.tpipe_cap());
+    if (const char* e = std::getenv("DS4_PIPE_CHECK_N")) N = std::max(2, std::min(N, std::atoi(e)));
+    std::vector<std::vector<int>> prompts((size_t) N);
+    // (conversation i: the prompt less its last 5 i tokens and less 7 i tokens after its first - no two conversations
+    // hold the same tokens at the same positions past the first, so one's rows in another's place would show)
+    for (int i = 0; i < N; ++i) {
+        const size_t len = ids.size() > (size_t) (5 * i + 2) ? ids.size() - (size_t) (5 * i) : ids.size();
+        const size_t skip = len > (size_t) (7 * i + 2) ? (size_t) (7 * i) : 0;
+        prompts[(size_t) i].assign(ids.begin(), ids.begin() + 1);
+        prompts[(size_t) i].insert(prompts[(size_t) i].end(), ids.begin() + 1 + (long) skip, ids.begin() + (long) len);
+    }
+    const auto prompt = [&](int i) -> bool {
+        m.seq_bind(i);
+        m.reset();
+        const std::vector<int>& p = prompts[(size_t) i];
+        for (size_t done = 0; done < p.size();) {
+            const size_t k = std::min<size_t>((size_t) m.feed_unit(), p.size() - done);
+            if (!m.feed(p.data() + done, (int) k, done + k == p.size() ? 1 : 0, err)) return false;
+            done += k;
+        }
+        return true;
+    };
+    struct Conv {
+        std::vector<int> toks;                 // the answer so far (the last one not fed yet)
+        std::vector<uint64_t> hash;            // a round: its window's logits
+        std::vector<int> rows;                 // (and how many rows)
+        std::vector<uint64_t> row;             // a token: the logits row it was taken from
+        std::vector<std::vector<uint64_t>> wrow;   // a round: every row of its window
+        std::vector<int> took;                 // (and how many tokens the round took)
+        unsigned long long counter = 0;
+        long long offered = 0, kept = 0;
+        bool failed = false;
+        PipeCo co;
+    };
+    const auto fnv = [](const std::vector<float>& v) {
+        uint64_t h = 1469598103934665603ull;
+        const unsigned char* p = (const unsigned char*) v.data();
+        for (size_t i = 0; i < v.size() * 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+    };
+    // one round of conversation i (bound here), its window's logits kept
+    const auto one_round = [&](Conv& c, int i) {
+        m.seq_bind(i);
+        std::vector<int> got;
+        std::vector<float> lg;
+        int off = 0, acc = 0;
+        const int room = std::min(16, n - (int) c.toks.size() + 1);
+        if (!round(m, c.toks.back(), room, true, conf_min, temp, 1.0f, 0, 0.0f, seed, c.counter, got, off, acc, err) ||
+            got.empty() || !m.logits(lg)) {
+            c.failed = true;
+            return;
+        }
+        c.hash.push_back(fnv(lg));
+        c.wrow.emplace_back();
+        for (size_t r = 0; (r + 1) * (size_t) m.vocab() <= lg.size(); ++r) {
+            uint64_t h = 1469598103934665603ull;
+            const unsigned char* p = (const unsigned char*) (lg.data() + r * (size_t) m.vocab());
+            for (size_t i = 0; i < (size_t) m.vocab() * 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            c.wrow.back().push_back(h);
+            if (r < got.size()) c.row.push_back(h);
+        }
+        c.took.push_back((int) got.size());
+        c.rows.push_back((int) (lg.size() / (size_t) m.vocab()));
+        c.offered += off;
+        c.kept += acc;
+        c.toks.insert(c.toks.end(), got.begin(), got.end());
+    };
+    // one pass alone: each conversation from its prompt to its n tokens, one after the other
+    const auto run_alone = [&](std::vector<Conv>& out, double& ms) -> bool {
+        for (int i = 0; i < N; ++i) {
+            if (!prompt(i)) {
+                std::fprintf(stderr, "pipe check: %s\n", err.c_str());
+                return false;
+            }
+            Conv& c = out[(size_t) i];
+            c.toks.push_back(m.sample(temp, 1.0f, 0, 0.0f, seed, c.counter++));
+            const double t0 = now_ms();
+            while ((int) c.toks.size() < n && !c.failed) one_round(c, i);
+            ms += now_ms() - t0;
+            if (c.failed) {
+                std::fprintf(stderr, "pipe check: alone, conversation %d: %s\n", i, err.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+    // one pass pipelined, as the server runs them: every conversation that has no round in flight starts one, then
+    // the oldest round set aside goes on to its end
+    const auto run_piped = [&](std::vector<Conv>& piped, double& ms) -> bool {
+        for (int i = 0; i < N; ++i) {
+            if (!prompt(i)) {
+                std::fprintf(stderr, "pipe check: %s\n", err.c_str());
+                return false;
+            }
+            piped[(size_t) i].toks.push_back(m.sample(temp, 1.0f, 0, 0.0f, seed, piped[(size_t) i].counter++));
+        }
+        int cur = -1;
+        m.set_tpipe_hook([&] {
+            const int me = cur;
+            piped[(size_t) me].co.yield();
+            m.seq_bind(me);
+        });
+        std::deque<int> line;   // the rounds set aside, oldest first
+        const auto go = [&](int i, bool start) {
+            Conv& c = piped[(size_t) i];
+            cur = i;
+            if (start) {
+                m.tpipe_enable(true);
+                c.co.start([&, i] { one_round(piped[(size_t) i], i); });
+                m.tpipe_enable(false);
+                if (c.co.live) line.push_back(i);
+            } else {
+                c.co.resume();
+                if (!c.co.live) line.erase(std::remove(line.begin(), line.end(), i), line.end());
+            }
+            cur = -1;
+        };
+        const double t1 = now_ms();
+        for (;;) {
+            bool any = false, bad = false;
+            if (m.tpipe_tick_due()) {   // (the expert cache's tick, as the server runs it: with no window in flight)
+                while (!line.empty()) go(line.front(), false);
+                m.tpipe_tick();
+            }
+            for (int i = 0; i < N; ++i) {
+                Conv& c = piped[(size_t) i];
+                bad = bad || c.failed;
+                if (c.co.live || c.failed || (int) c.toks.size() >= n) continue;
+                go(i, true);
+                any = true;
+            }
+            if (bad) break;
+            if (line.empty()) {
+                if (!any) break;
+                continue;
+            }
+            go(line.front(), false);   // (the older round on to its end; the others' windows are in flight meanwhile)
+        }
+        while (!line.empty()) go(line.front(), false);
+        ms += now_ms() - t1;
+        m.set_tpipe_hook(nullptr);
+        for (int i = 0; i < N; ++i)
+            if (piped[(size_t) i].failed) {
+                std::fprintf(stderr, "pipe check: pipelined, conversation %d: %s\n", i, err.c_str());
+                return false;
+            }
+        return true;
+    };
+    // a pass against the first pass alone: every conversation's tokens and every round's window
+    bool same = true;
+    long long rounds = 0, same_rounds = 0, drafts = 0, kept = 0;
+    long long cp_alone = 0, bad_alone = 0, cp_piped = 0, bad_piped = 0;   // conversation-passes, and those that differ
+    const auto compare = [&](const std::vector<Conv>& ref, const std::vector<Conv>& got, const char* what, int k) {
+        for (int i = 0; i < N; ++i) {
+            const Conv& a = ref[(size_t) i];
+            const Conv& b = got[(size_t) i];
+            const bool tok_same = a.toks == b.toks;
+            size_t first = 0;
+            while (first < a.toks.size() && first < b.toks.size() && a.toks[first] == b.toks[first]) ++first;
+            long long sr = 0;
+            for (size_t r = 0; r < a.hash.size() && r < b.hash.size(); ++r) sr += a.hash[r] == b.hash[r] && a.rows[r] == b.rows[r];
+            rounds += (long long) a.hash.size();
+            same_rounds += sr;
+            drafts += b.offered;
+            kept += b.kept;
+            // (the tokens' own rows: the same whatever drafts stood beside them in their windows)
+            size_t rsame = 0, rfirst = 0;
+            const size_t rn = std::min(a.row.size(), b.row.size());
+            for (size_t r = 0; r < rn; ++r) rsame += a.row[r] == b.row[r];
+            while (rfirst < rn && a.row[rfirst] == b.row[rfirst]) ++rfirst;
+            const bool ok = tok_same && a.hash.size() == b.hash.size() && sr == (long long) a.hash.size();
+            same = same && ok;
+            (what[0] == 'a' ? cp_alone : cp_piped) += 1;
+            (what[0] == 'a' ? bad_alone : bad_piped) += !ok;
+            uint64_t h = 1469598103934665603ull;   // (the pass's own mark: its tokens and its rounds' windows)
+            for (int t : b.toks) h = (h ^ (uint64_t) (unsigned) t) * 1099511628211ull;
+            for (uint64_t r : b.hash) h = (h ^ r) * 1099511628211ull;
+            std::printf("pipe check: conversation %d (%zu-token prompt): %zu tokens alone, %zu %s", i,
+                        prompts[(size_t) i].size(), a.toks.size(), b.toks.size(), what);
+            if (reps > 1) std::printf(" (pass %d)", k + 1);
+            std::printf(" - %s; rounds %zu / %zu, %lld windows the same bit for bit; %016llx%s\n",
+                        tok_same ? "the same tokens" : "TOKENS DIFFER", a.hash.size(), b.hash.size(), sr,
+                        (unsigned long long) h, ok ? "" : " - MISMATCH");
+            if (!tok_same) std::printf("pipe check:   first difference at token %zu\n", first);
+            if (!ok)
+                std::printf("pipe check:   the tokens' own rows: %zu of %zu the same, the first other one at token %zu\n",
+                            rsame, rn, rfirst);
+            // (which rows of which windows: a row past the tokens taken is a rejected draft's)
+            for (size_t r = 0, shown = 0; !ok && r < a.wrow.size() && r < b.wrow.size() && shown < 4; ++r) {
+                if (a.hash[r] == b.hash[r] && a.rows[r] == b.rows[r]) continue;
+                std::string which;
+                for (size_t j = 0; j < a.wrow[r].size() && j < b.wrow[r].size(); ++j)
+                    if (a.wrow[r][j] != b.wrow[r][j]) which += " " + std::to_string(j);
+                std::printf("pipe check:   round %zu: %d / %d rows, %d / %d tokens taken, rows that differ:%s\n", r,
+                            a.rows[r], b.rows[r], a.took[r], b.took[r], which.empty() ? " none in common" : which.c_str());
+                ++shown;
+            }
+        }
+    };
+    std::vector<Conv> ref((size_t) N);
+    double ms_alone = 0, ms_piped = 0;
+    if (!run_alone(ref, ms_alone)) return 1;
+    for (int k = 1; k < reps && alone_only; ++k) {   // (the pass alone again - does it repeat itself)
+        std::vector<Conv> again((size_t) N);
+        double ms = 0;
+        if (!run_alone(again, ms)) return 1;
+        compare(ref, again, "alone again", k);
+    }
+    for (int k = 0; k < reps && !alone_only; ++k) {
+        if (mix) {   // (a pass alone again before every pipelined one)
+            std::vector<Conv> again((size_t) N);
+            double ms = 0;
+            if (!run_alone(again, ms)) return 1;
+            compare(ref, again, "alone again", k);
+        }
+        std::vector<Conv> piped((size_t) N);
+        double ms = 0;
+        if (!run_piped(piped, ms)) return 1;
+        if (k == 0) ms_piped = ms;
+        compare(ref, piped, "pipelined", k);
+    }
+    std::printf("pipe check (temperature %.2f): %s - %lld rounds, %lld of them bit for bit; drafts %lld of %lld kept; alone %.0f ms, "
+                "pipelined %.0f ms (%.2fx)\n",
+                (double) temp, same ? "PASS" : "FAIL", rounds, same_rounds, kept, drafts, ms_alone, ms_piped,
+                ms_piped > 0 ? ms_alone / ms_piped : 0.0);
+    if (reps > 1)
+        std::printf("pipe check: conversation-passes that differ from the first pass alone: alone again %lld of %lld, "
+                    "pipelined %lld of %lld\n", bad_alone, cp_alone, bad_piped, cp_piped);
+    unsigned ring_peak = 0, ring_waits = 0;
+    m.tpipe_ring(ring_peak, ring_waits);
+    std::printf("pipe check: the CPU lane's request ring: at most %u pending, %u issues waited for it\n", ring_peak, ring_waits);
+    std::fflush(stdout);
+    return same ? 0 : 1;
+#endif
 }
 
 // --multi-check (tests, with --parallel N): N conversations - the first len - 5 i tokens of the --ids prompt each -
@@ -3895,7 +4336,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     int part_port = 0;
     bool mixed_plan = false;   // (--mixed-plan: the front's layer count for this GPU, printed; nothing loaded)
-    bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
+    bool serve_mode = false, pipe_check = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
     int sampler_n = 0;
     std::string images, enc_rgb, enc_out;
@@ -4048,6 +4489,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--parts-check needs --ids (a prompt of two chunks or more)\n");
         return 2;
     }
+    // (--multi-check with DS4_PIPE_CHECK=1: MAYA_DS4_PIPE's rounds against each conversation alone, check_pipe)
+    if (multi_check && std::getenv("DS4_PIPE_CHECK") != nullptr && std::atoi(std::getenv("DS4_PIPE_CHECK")) != 0) {
+        pipe_check = true;
+        multi_check = false;
+    }
+    if (pipe_check && (o.seqs < 2 || ids_s.empty())) {
+        std::fprintf(stderr, "--multi-check with DS4_PIPE_CHECK=1 needs --parallel 2 or more, MAYA_DS4_PIPE=1 and --ids\n");
+        return 2;
+    }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
         std::fprintf(stderr, "--multi-check needs --parallel 2..8 and --ids\n");
         return 2;
@@ -4166,6 +4616,7 @@ int main(int argc, char** argv) {
         }
         return sampler_test(m, parse_ids(ids_s), sampler_n, cli_seed);
     }
+    if (pipe_check) return check_pipe(m, parse_ids(ids_s), std::max(2, n), o.dspark_conf);
     if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
     if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));
     if (marks_check) return check_marks(m, parse_ids(ids_s), std::max(2, n));
