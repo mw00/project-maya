@@ -35,6 +35,7 @@
 #include "q4k_gemvp.h"
 #include "q4k_dec_mm.h"
 #include "q4k_gemvx.h"
+#include "q4k_gemm_tc.h"
 #include "q4k_hc.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
@@ -280,6 +281,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_elem_check();
             q4g_gdn_check();
             q4g_gdn_fast_check();
+#if !defined(Q4_GPU_HIP)
+            q4g_gemm_tc_check();
+#endif
             q4g_hc_check();
             q4g_hcfast_check();
             q4g_ple_check();
@@ -299,6 +303,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             } catch (...) {
             }
         }
+#if !defined(Q4_GPU_HIP)
+        for (size_t d = 0; d < tc_.size(); ++d) {
+            try {
+                release((int) d, tc_[d].w16, q4_mem::device);
+                release((int) d, tc_[d].w16_lo, q4_mem::device);
+                release((int) d, tc_[d].x16, q4_mem::device);
+                release((int) d, tc_[d].x16_lo, q4_mem::device);
+                release((int) d, tc_[d].inv_wr, q4_mem::device);
+                release((int) d, tc_[d].inv_cs, q4_mem::device);
+                release((int) d, tc_[d].hc_gate, q4_mem::device);
+            } catch (...) {
+            }
+        }
+#endif
     }
 
     void set_fast(bool on) override {
@@ -351,9 +369,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // nothing to say about a prompt - only about a step.
             const bool ok = (fast_ || prompt_fast_) && q4g_gemm_mma_supported();
 #else
-            const bool ok = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
+            const bool tc_ok = any_fast_ && prompt_fast_ && gemmtc_ && gemm_k == 0 && a.T >= 128 &&
+                               q4g_gemm_tc_supported();
+            const bool ok    = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
 #endif
             pf_span pf(*this, l, PF_GEMM, true);
+#if !defined(Q4_GPU_HIP)
+            if (tc_ok) {
+                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) a.w.n_out * (uint64_t) ldk,
+                                                 (uint64_t) a.T * (uint64_t) ldk, (uint64_t) a.w.n_out,
+                                                 (uint64_t) a.T, 0);
+                q4g_gemm_tc(s, a, tb, false);
+            } else
+#endif
             if (!ok || (gemm_k == 0 && a.T < gemm_mma_min_)) {
                 q4g_gemm(s, a);
             } else if (gemm_k == 2) {
@@ -486,6 +515,40 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+#if !defined(Q4_GPU_HIP)
+        if (a != nullptr && n >= 2 && a[0].T >= 128 && gemmtc_ && gemm_env() == 0 && prompt_fast_ && any_fast_ &&
+            q4g_gemm_tc_supported()) {
+            bool    ok      = true;
+            int64_t max_out = 0;
+            for (int i = 0; i < n; ++i) {
+                if (a[i].cols != nullptr || a[i].tiles != nullptr || a[i].T != a[0].T || a[i].x != a[0].x ||
+                    a[i].ldx != a[0].ldx || a[i].w.n_in != a[0].w.n_in || !q4g_gemm_supported(a[i].w.type)) {
+                    ok = false;
+                    break;
+                }
+                if (a[i].w.n_out > max_out) {
+                    max_out = a[i].w.n_out;
+                }
+            }
+            if (ok && max_out > 0) {
+                const q4g_stream_t  s   = st(l);
+                const int64_t       ldk = (a[0].w.n_in + 31) & ~31;
+                pf_span             pf(*this, l, PF_GEMM, true);
+                const q4g_tc_bufs & tb = tc_buf(l.dev, (uint64_t) max_out * (uint64_t) ldk,
+                                                (uint64_t) a[0].T * (uint64_t) ldk, (uint64_t) max_out,
+                                                (uint64_t) a[0].T, 0);
+                bool                did_x = false;
+                for (int i = 0; i < n; ++i) {
+                    if (a[i].w.n_out <= 0) {
+                        continue;
+                    }
+                    q4g_gemm_tc(s, a[i], tb, did_x);
+                    did_x = true;
+                }
+                return;
+            }
+        }
+#endif
         if (decmm_ && multi_ && fast_ && fast_cls_ != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
             q4g_dec_mm_multi(st(l), a, n);
             return;
@@ -532,6 +595,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_MIX, a.mix.T > 8);
+#if !defined(Q4_GPU_HIP)
+        if (a.mix.T >= 128 && any_fast_ && prompt_fast_ && gemmtc_ && gemm_env() == 0 &&
+            q4g_gemm_supported(a.mix.w_up.type) && q4g_gemm_tc_supported()) {
+            const int64_t       D   = (int64_t) a.mix.hc * a.mix.n_embd;
+            const int64_t       ldk = (a.mix.w_up.n_in + 31) & ~31;
+            const int64_t       ts  = a.mix.T < 512 ? a.mix.T : 512;
+            const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) D * (uint64_t) ldk, (uint64_t) ts * (uint64_t) ldk,
+                                             (uint64_t) D, (uint64_t) ts, (uint64_t) ts * (uint64_t) D);
+            q4g_hc_up_mix_tc(st(l), a.mix, tb);
+            return;
+        }
+#endif
         if (hcfast_ && any_fast_ && q4g_hc_up_mix_q4k_supported(a.mix)) {
             q4g_hc_up_mix_q4k(st(l), a.mix);
             return;
@@ -859,9 +934,69 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const char * e = std::getenv("MAYA_Q4_GPU_GDNFAST");
         return e == nullptr || std::atoi(e) != 0;
     }();
+#if !defined(Q4_GPU_HIP)
+    bool                  gemmtc_   = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_GEMMTC");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+#endif
     bool                  prompt_fast_ = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     uint32_t              fast_cls_ = 0;  // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
+#if !defined(Q4_GPU_HIP)
+    const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
+                               uint64_t need_hcg) {
+        if ((size_t) dev >= tc_.size()) {
+            tc_.resize((size_t) dev + 1);
+        }
+        q4g_tc_bufs &  b       = tc_[(size_t) dev];
+        const uint64_t w16_cap = need_w16 > (32ULL << 20) ? (32ULL << 20) : need_w16;
+        if (b.cap_w16 < w16_cap) {
+            release(dev, b.w16, q4_mem::device);
+            release(dev, b.w16_lo, q4_mem::device);
+            b.w16     = nullptr;
+            b.w16_lo  = nullptr;
+            b.cap_w16 = 0;
+            b.w16     = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
+            b.w16_lo  = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
+            b.cap_w16 = w16_cap;
+        }
+        if (b.cap_x16 < need_x16) {
+            release(dev, b.x16, q4_mem::device);
+            release(dev, b.x16_lo, q4_mem::device);
+            b.x16     = nullptr;
+            b.x16_lo  = nullptr;
+            b.cap_x16 = 0;
+            b.x16     = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
+            b.x16_lo  = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
+            b.cap_x16 = need_x16;
+        }
+        const uint64_t wr_cap = need_wr > 32768ULL ? 32768ULL : need_wr;
+        if (b.cap_wr < wr_cap) {
+            release(dev, b.inv_wr, q4_mem::device);
+            b.inv_wr = nullptr;
+            b.cap_wr = 0;
+            b.inv_wr = static_cast<float *>(alloc(dev, (size_t) wr_cap * sizeof(float), q4_mem::device));
+            b.cap_wr = wr_cap;
+        }
+        if (b.cap_cs < need_cs) {
+            release(dev, b.inv_cs, q4_mem::device);
+            b.inv_cs = nullptr;
+            b.cap_cs = 0;
+            b.inv_cs = static_cast<float *>(alloc(dev, (size_t) need_cs * sizeof(float), q4_mem::device));
+            b.cap_cs = need_cs;
+        }
+        if (b.cap_hcg < need_hcg) {
+            release(dev, b.hc_gate, q4_mem::device);
+            b.hc_gate = nullptr;
+            b.cap_hcg = 0;
+            b.hc_gate = static_cast<float *>(alloc(dev, (size_t) need_hcg * sizeof(float), q4_mem::device));
+            b.cap_hcg = need_hcg;
+        }
+        return b;
+    }
+    std::vector<q4g_tc_bufs> tc_;
+#endif
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
 };
