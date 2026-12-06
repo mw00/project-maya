@@ -1077,7 +1077,7 @@ What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | 
   wording the prompt fixes (1500 tokens counted) the four gave 34.7, 34.4, 30.2 and 29.9 tokens/s; over the fifteen
   identical prompts of the known-answer set 23.7, 23.6, 22.6, 25.4. A probe does not separate the modes: thirteen of
   them run from 23.5 to 34.7 tokens/s, against 25.3 to 26.5 in the record of the goal before (XS with the helpers)
-  and 30.9 to 34.4 in item 12's, with an MI50 beside each B60.
+  and 30.9 to 34.4 in this ledger's "Measured on the landed tree" (an MI50 beside each B60).
 - The answers: `ssd` and `p2p` lose none of `ram`'s verdicts and word 12 of its 13 passes the same. `helper`, in
   two starts, lost one and then none - the remainder of 2027 divided by 7 in the first: 4 in the three others, 2
   there; right in the second, worded "2027 / 7 = 289 remainder 4" - and worded 9 and 10 of the 13 passes the same.

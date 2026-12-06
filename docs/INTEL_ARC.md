@@ -658,7 +658,8 @@ refuses them together).
 - In `ssd`, `p2p` and `helper` a swap at a boundary can leave an expert with no copy anywhere but the pack (19 to
   43 swaps a start on XS); in `ram` every expert had its copy in the tier.
 - `ssd` (`helper_prompt`) reads a helper's experts from the pack while a prompt runs: on XS a 2K prompt takes 27 s
-  against 13 in `ram` and `p2p` (10 s of each lead's time waited on the disk), an 8K prompt 29 s against 20.
+  against 13 in `ram` and `p2p` (10.0 and 9.6 s of the two leads' time waited on the disk), an 8K prompt 29 s
+  against 20.
 - Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
   tensor-core paths other than the prompt's attention (`sycl/README.md`, "Ported so far").
 
