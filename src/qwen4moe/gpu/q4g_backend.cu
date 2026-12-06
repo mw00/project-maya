@@ -380,6 +380,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             pf_span pf(*this, l, PF_GEMM, true);
             if (tc_ok) {
                 const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                if (fast_cls_ == q4fast_hc && q4g_hc_down_tc_supported(a)) {
+                    const q4g_tc_bufs & tb = tc_buf(l.dev, (uint64_t) a.w.n_out * ldk, 0, a.w.n_out, 0, 0, false);
+                    q4g_hc_down_tc(s, a, tb);
+                    return;
+                }
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) a.w.n_out * (uint64_t) ldk,
                                                  (uint64_t) a.T * (uint64_t) ldk, (uint64_t) a.w.n_out,
                                                  (uint64_t) a.T, 0);

@@ -900,6 +900,198 @@ Q4_DEV void q4k_tc_fp22_origin(const q4_item & it, const q4a_tc_gemm & a, int & 
 #endif
 }
 
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// The large aligned prompt products use 16 warps per block. Each warp
+// retains two token fragments and four output fragments in FP32 registers.
+Q4_DEV void q4k_tc_ampere_fp22(const q4_item & it, uint16_t * sm, const q4a_tc_gemm & a) {
+    constexpr int BK = 16, tile = 128, panel = tile * BK;
+    const int warp = q4_warp_id(it), lane = q4_lane(it);
+    const int rt = (warp / 4) * 32, rr = (warp % 4) * 32;
+    int r0, t0;
+    q4k_tc_fp22_origin<tile, tile>(it, a, r0, t0);
+    float hi[2][4][4] = {}, lo[2][4][4] = {};
+    auto stage = [&](int step, int k) {
+        uint16_t * base = sm + (step & 1) * 4 * panel;
+        if (it.tid() < 256) {
+            const int row = it.tid() / 2, col = (it.tid() % 2) * 8;
+            const int ix = q4k_tc_panel_index<BK>(row, col);
+            const int64_t xo = (int64_t) (t0 + row) * a.ldk + k + col;
+            const int64_t wo = (int64_t) (r0 + row) * a.ldk + k + col;
+            auto copy = [](uint16_t * dst, const uint16_t * src) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                             "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+            };
+            copy(base + ix, a.x16 + xo);
+            copy(base + panel + ix, a.w16 + wo);
+            copy(base + 2 * panel + ix, a.x16_lo + xo);
+            copy(base + 3 * panel + ix, a.w16_lo + wo);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage(0, 0);
+    for (int k = 0, step = 0; k < a.ldk; k += BK, ++step) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        q4_sync(it);
+        if (k + BK < a.ldk) {
+            stage(step + 1, k + BK);
+        }
+        const uint16_t * x = sm + (step & 1) * 4 * panel;
+        const uint16_t * w = x + panel;
+        q4k_tc_frag_b wh[4], wl[4];
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const int ix = q4k_tc_panel_index<BK>(rr + j * 8 + (lane & 7), ((lane / 8) & 1) * 8);
+            wh[j] = q4k_tc_load_b(w + ix);
+            wl[j] = q4k_tc_load_b(w + 2 * panel + ix);
+        }
+        Q4_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int ix = q4k_tc_panel_index<BK>(rt + i * 16 + (lane & 15), (lane / 16) * 8);
+            const auto xh = q4k_tc_load_a(x + ix);
+            const auto xl = q4k_tc_load_a(x + 2 * panel + ix);
+            Q4_UNROLL
+            for (int j = 0; j < 4; ++j) {
+                q4k_tc_dot(xh, wh[j], hi[i][j]);
+                q4k_tc_dot(xl, wh[j], lo[i][j]);
+                q4k_tc_dot(xh, wl[j], lo[i][j]);
+            }
+        }
+    }
+    Q4_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            Q4_UNROLL
+            for (int e = 0; e < 4; ++e) {
+                const int t = t0 + rt + i * 16 + lane / 4 + (e / 2) * 8;
+                const int r = r0 + rr + j * 8 + (lane & 3) * 2 + e % 2;
+                const float v = (hi[i][j][e] + lo[i][j][e] * (1.0f / 2048.0f)) * a.inv_wr[r] * a.inv_cs[t];
+                q4k_tc_store(a.mm, a.row_off + r, t, v, a.is_f8 != 0);
+            }
+        }
+    }
+}
+
+Q4_DEV uint32_t q4k_tc_half2_bits(__half2 v) {
+    const __half2_raw raw = v;
+    return (uint32_t) raw.x | ((uint32_t) raw.y << 16);
+}
+
+// A block handles 32 tokens and 128 output rows. The first block also
+// computes the four inject rows, using the same activation fragments.
+template <bool SCALED>
+Q4_DEV bool q4k_tc_hc_down_tile(const q4_item & it, uint16_t * sm, const q4a_tc_gemm & a, const float * scale) {
+    constexpr int BK = 64, BN = 32, BM = 128;
+    constexpr int panel = (BN + BM + 8) * BK;
+    const int lane = q4_lane(it), warp = q4_warp_id(it);
+    const int t0 = it.by() * BN, r0 = it.bx() * BM;
+    const int rt = (warp / 8) * 16, rr = (warp % 8) * 16;
+    __half2 peak = __float2half2_rn(0.0f);
+    float acc[3][4] = {};
+    auto stage = [&](int step, int k) {
+        uint16_t * x = sm + (step & 1) * panel;
+        uint16_t * w = x + BN * BK;
+        if (it.tid() < 256) {
+            q4k_tc_stage<BM, BK>(w, a.w16, r0, a.n_rows, a.ldk, k, it.tid());
+            if (r0 == 0) {
+                q4k_tc_stage<8, BK>(w + BM * BK, a.w16, 256, a.n_rows, a.ldk, k, it.tid());
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        const int row = it.tid() / (BK / 4), off = it.tid() % (BK / 4) * 4;
+        float4 v = {};
+        if (t0 + row < a.mm.T) {
+            v = *reinterpret_cast<const float4 *>(a.mm.x + (int64_t) (t0 + row) * a.mm.ldx + k + off);
+        }
+        if constexpr (SCALED) {
+            const float s = scale[row];
+            v = make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
+        }
+        const __half2 lo = __floats2half2_rn(v.x, v.y), hi = __floats2half2_rn(v.z, v.w);
+        if constexpr (!SCALED) {
+            peak = __hmax2(peak, __habs2(lo));
+            peak = __hmax2(peak, __habs2(hi));
+        }
+        *reinterpret_cast<uint2 *>(x + q4k_tc_panel_index<BK>(row, off)) =
+            make_uint2(q4k_tc_half2_bits(lo), q4k_tc_half2_bits(hi));
+    };
+    stage(0, 0);
+    for (int k = 0, step = 0; k < a.ldk; k += BK, ++step) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        q4_sync(it);
+        if (k + BK < a.ldk) {
+            stage(step + 1, k + BK);
+        }
+        const uint16_t * x = sm + (step & 1) * panel;
+        const uint16_t * w = x + BN * BK;
+        Q4_UNROLL
+        for (int ks = 0; ks < BK; ks += 16) {
+            const auto af = q4k_tc_load_a(x + q4k_tc_panel_index<BK>(rt + (lane & 15), ks + (lane / 16) * 8));
+            Q4_UNROLL
+            for (int j = 0; j < 3; ++j) {
+                if (j < 2 || (r0 == 0 && warp % 8 == 0)) {
+                    const int row = (j < 2 ? rr + 8 * j : BM) + (lane & 7);
+                    const auto bf = q4k_tc_load_b(w + q4k_tc_panel_index<BK>(row, ks + ((lane / 8) & 1) * 8));
+                    q4k_tc_dot(af, bf, acc[j]);
+                }
+            }
+        }
+    }
+    if constexpr (!SCALED) {
+        const unsigned bits = q4k_tc_half2_bits(peak);
+        if (__syncthreads_or((bits & 0x7fff) >= 0x7400 || (bits >> 16) >= 0x7400)) {
+            return false;
+        }
+    }
+    Q4_UNROLL
+    for (int j = 0; j < 3; ++j) {
+        if (j < 2 || (r0 == 0 && warp % 8 == 0)) {
+            Q4_UNROLL
+            for (int e = 0; e < 4; ++e) {
+                const int tr = rt + lane / 4 + 8 * (e / 2);
+                const int r = (j < 2 ? r0 + rr + j * 8 : 256) + 2 * (lane % 4) + e % 2;
+                if (r < a.n_rows && t0 + tr < a.mm.T) {
+                    float v = acc[j][e] * a.inv_wr[r];
+                    if constexpr (SCALED) {
+                        v *= 1.0f / scale[tr];
+                    }
+                    q4k_tc_store(a.mm, r, t0 + tr, v, false);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+Q4_DEV void q4k_tc_hc_down(const q4_item & it, uint16_t * sm, const q4a_tc_gemm & a) {
+    if (q4k_tc_hc_down_tile<false>(it, sm, a, nullptr)) {
+        return;
+    }
+    // A half rounded to 2^14 is enough to request the guarded path. Only
+    // this tile repeats, using the regular GEMM's power of two per token.
+    float * scale = reinterpret_cast<float *>(sm + 2 * (128 + 32 + 8) * 64);
+    for (int tr = q4_warp_id(it); tr < 32; tr += 16) {
+        const int t = it.by() * 32 + tr;
+        float m = 0.0f;
+        if (t < a.mm.T) {
+            const float * row = a.mm.x + (int64_t) t * a.mm.ldx;
+            for (int k = q4_lane(it); k < a.ldk; k += 32) {
+                m = fmaxf(m, fabsf(row[k]));
+            }
+        }
+        Q4_UNROLL
+        for (int d = 16; d > 0; d /= 2) {
+            m = fmaxf(m, __shfl_down_sync(0xffffffff, m, d));
+        }
+        if (q4_lane(it) == 0) {
+            scale[tr] = q4k_pow2(-q4k_f16_expo(m));
+        }
+    }
+    q4_sync(it);
+    q4k_tc_hc_down_tile<true>(it, sm, a, scale);
+}
+#endif
+
 template <int BM, int BN>
 Q4_DEV void q4k_tc_hgemm_fp22(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a) {
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -1885,6 +2077,8 @@ struct q4a_hc_mix;
 #if !defined(Q4_GPU_SYCL)
 bool q4g_gemm_tc_supported();
 void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x = false, bool fp22 = true);
+bool q4g_hc_down_tc_supported(const q4a_mm & a);
+void q4g_hc_down_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b);
 bool q4g_hc_mix4_supported(const q4a_hc_mix & a);
 void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b, int32_t t_strip, bool mix4);
 void q4g_gemm_tc_check();
