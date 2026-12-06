@@ -21,6 +21,7 @@
 #include "q4k_gemm.h"
 #include "q4k_elem.h"
 #include "q4k_gdn.h"
+#include "q4k_moe_fast.h"
 #include "q4k_gemv.h"
 #include "q4k_norm.h"
 #include "q4k_selftest.h"
@@ -48,6 +49,10 @@ bool q4g_fitq_can_imma(const q4a_mm & a);
 int  q4g_fitq_imma_slices(const q4a_mm & a, int n_cu);
 void q4g_fitq_imma_scratch(const q4a_mm & a, int ks, uint64_t * x_floats, uint64_t * z_floats);
 void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, float * z_buf);
+void q4g_fitq_imma_moe_dyn_scratch(const q4a_mm & a, int x_rows, int max_tiles, int ks, uint64_t * x_floats,
+                                   uint64_t * z_floats);
+void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok_in, const int32_t * d_meta,
+                           int x_rows, int max_tiles, int ks, float * x_buf, float * z_buf);
 void q4g_fitq_check();
 
 // ================================================================================================================
@@ -625,6 +630,28 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_moe_router_entry(const q4a_router a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moe_router_fast<256>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_moe_plan_entry(const q4a_moe_plan a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moe_plan_dev<256>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_swiglu_dyn_entry(const float * gu, float * act, const int32_t * meta, int32_t n_ff) {
+    q4k_swiglu_dyn<256>(q4_item(), gu, act, meta, n_ff);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_moe_accum_entry(const q4a_moe_accum a) {
+    q4k_moe_accum_local<256>(q4_item(), a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4fb_vec_add_entry(float * dst, const float * src, uint64_t n) {
+    q4k_vec_add_f4<256>(q4_item(), dst, src, n);
+}
+
 void q4fb_check() {
 #define Q4FB_CK(OP) q4g_check_kernel(&q4fb_elem_entry<OP>, q4fb_nt, "q4fb_elem<" #OP ">");
     Q4FB_CK(q4fb_embed)
@@ -666,6 +693,11 @@ void q4fb_check() {
     q4g_check_kernel(&q4fb_gemm_bf16_tc_entry<q4::T_F32>, 128, "q4fb_gemm_bf16_tc<F32>");
     q4g_check_kernel(&q4fb_norm_fast_entry<256, 1>, 256, "q4fb_norm_fast<256,1>");
     q4g_check_kernel(&q4fb_norm_fast_entry<256, 8>, 256, "q4fb_norm_fast<256,8>");
+    q4g_check_kernel(&q4fb_moe_router_entry, 256, "q4fb_moe_router");
+    q4g_check_kernel(&q4fb_moe_plan_entry, 256, "q4fb_moe_plan");
+    q4g_check_kernel(&q4fb_swiglu_dyn_entry, 256, "q4fb_swiglu_dyn");
+    q4g_check_kernel(&q4fb_moe_accum_entry, 256, "q4fb_moe_accum");
+    q4g_check_kernel(&q4fb_vec_add_entry, 256, "q4fb_vec_add");
 }
 
 // ================================================================================================================
@@ -704,6 +736,70 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
     }
 
     void set_fast(bool on) override { fast_ = on; }
+
+    bool moe_gpu_supported(int dev) const override {
+        return fast_ && is_sm80(dev);
+    }
+
+    void moe_router(const q4_launch & l, const q4a_router & a) override {
+        if (a.T <= 0) {
+            return;
+        }
+        auto * k = &q4fb_moe_router_entry;
+        Q4_LAUNCH(k, dim3((unsigned) a.T), dim3(256u), q4kf_moe_router_lds, st(l), a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void moe_plan(const q4_launch & l, const q4a_moe_plan & a) override {
+        auto * k = &q4fb_moe_plan_entry;
+        Q4_LAUNCH(k, dim3(1u), dim3(256u), q4kf_moe_plan_lds, st(l), a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void fitq_moe_dyn(const q4_launch & l, const q4a_fitq_moe_dyn & a) override {
+        q4a_mm m  = a.mm;
+        m.n_tiles = a.est_tiles > 0 ? a.est_tiles : 1;
+        m.ks_tiles = m.n_tiles;
+        const int ks = q4g_fitq_imma_slices(m, n_cu(l.dev));
+        uint64_t  nx = 0, nz = 0;
+        q4g_fitq_imma_moe_dyn_scratch(m, a.x_rows, a.max_tiles, ks, &nx, &nz);
+        float * xb = grow(fq_x_, fq_xn_, l.dev, nx);
+        float * zb = grow_zero(fq_z_, fq_zn_, l.dev, nz);
+        q4g_fitq_imma_moe_dyn(st(l), a.mm, a.tok_in, a.d_meta, a.x_rows, a.max_tiles, ks, xb, zb);
+    }
+
+    void swiglu_dyn(const q4_launch & l, const float * gu, float * act, const int32_t * meta, int32_t n_ff,
+                    int32_t max_rows) override {
+        const uint64_t total4 = (uint64_t) max_rows * (uint64_t) (n_ff >> 2);
+        const unsigned grid   = (unsigned) std::min<uint64_t>(512u, (total4 + 255u) / 256u);
+        if (grid == 0u) {
+            return;
+        }
+        auto * k = &q4fb_swiglu_dyn_entry;
+        Q4_LAUNCH(k, dim3(grid), dim3(256u), 0, st(l), gu, act, meta, n_ff);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void moe_accum_local(const q4_launch & l, const q4a_moe_accum & a) override {
+        if (a.T <= 0 || a.E <= 0) {
+            return;
+        }
+        const unsigned gy = (unsigned) (((a.E >> 2) + 255) / 256);
+        auto *         k  = &q4fb_moe_accum_entry;
+        Q4_LAUNCH(k, dim3((unsigned) a.T, gy), dim3(256u), 0, st(l), a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+
+    void vec_add(const q4_launch & l, float * dst, const float * src, uint64_t n) override {
+        const uint64_t n4   = n >> 2;
+        const unsigned grid = (unsigned) std::min<uint64_t>(512u, (n4 + 255u) / 256u);
+        if (grid == 0u) {
+            return;
+        }
+        auto * k = &q4fb_vec_add_entry;
+        Q4_LAUNCH(k, dim3(grid), dim3(256u), 0, st(l), dst, src, n);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
 
     bool fitq_repack_supported(int dev) const override {
         return fast_ && is_sm80(dev);

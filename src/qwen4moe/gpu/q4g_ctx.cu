@@ -200,7 +200,7 @@ struct q4g_ops_base::impl {
     // copies between devices without peer access (copy_peer): the runtime stages them through the host and the
     // calling thread waits for both halves; these go as two async copies through pinned slots instead, the
     // destination's queue waiting on an event of the source's, so the host goes on queueing work
-    static constexpr size_t k_bounce_bytes = 4u << 20;  // a slot (bigger copies: the runtime's own)
+    static constexpr size_t k_bounce_bytes = 8u << 20;  // a slot (bigger copies: the runtime's own)
     static constexpr int    k_bounce_slots = 8;         // per (source, destination) pair
     struct bounce_slot {
         void *      p      = nullptr;

@@ -14,6 +14,7 @@
 // engine.
 #pragma once
 #include "gpu/q4a_common.h"
+#include "gpu/q4a_fast.h"
 #include "q4_dev.h"
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
@@ -72,6 +73,10 @@ struct q4_fwd_ep {
     // on the layers' device: the gathered inputs, the results back ([T_cap * k0] rows), the columns' slots
     float *   x0 = nullptr, * y0 = nullptr;
     int32_t * idx0 = nullptr;
+    // GPU-planned MoE fast path (on dev): per-layer expert masks, routed sel/wts, dynamic planner scratch, [T_cap][E] partial sum
+    std::vector<const uint8_t *> dev_mask;
+    int32_t * sel = nullptr, * tok_in = nullptr, * slot_pos = nullptr, * meta = nullptr;
+    float *   wts = nullptr, * y_loc = nullptr;
 };
 
 // The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T is the host's (no graphs yet).
@@ -133,6 +138,43 @@ class q4_dev_fb {
     virtual void fb(const q4_launch & l, const q4a_fb & a) = 0;
     // the canonical GEMV only (no fast path) for the next mm calls: true while repeatable
     virtual void set_fast(bool on) = 0;
+
+    // Fast GPU-planned MoE ops (CUDA sm_80+ fast mode; no-op defaults elsewhere).
+    virtual bool moe_gpu_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void moe_router(const q4_launch & l, const q4a_router & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void moe_plan(const q4_launch & l, const q4a_moe_plan & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void fitq_moe_dyn(const q4_launch & l, const q4a_fitq_moe_dyn & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void swiglu_dyn(const q4_launch & l, const float * gu, float * act, const int32_t * meta, int32_t n_ff,
+                            int32_t max_rows) {
+        (void) l;
+        (void) gu;
+        (void) act;
+        (void) meta;
+        (void) n_ff;
+        (void) max_rows;
+    }
+    virtual void moe_accum_local(const q4_launch & l, const q4a_moe_accum & a) {
+        (void) l;
+        (void) a;
+    }
+    virtual void vec_add(const q4_launch & l, float * dst, const float * src, uint64_t n) {
+        (void) l;
+        (void) dst;
+        (void) src;
+        (void) n;
+    }
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
@@ -148,7 +190,13 @@ struct q4_fwd {
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
     bool                    fast = false;  // non-repeatable fast GPU paths (default on unless --repeatable)
+    bool                    moe_gpu = false;  // on-device MoE routing + tile planner (all experts in VRAM)
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
+    // GPU-planned MoE scratch on device 0 (allocated when moe_gpu is true)
+    std::vector<const uint8_t *> moe_mask;  // [n_planned] per-layer device-0 expert residency mask ([ne] bytes)
+    int32_t *               moe_tok_in   = nullptr;
+    int32_t *               moe_slot_pos = nullptr;
+    int32_t *               moe_meta     = nullptr;
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes

@@ -13,6 +13,7 @@
 
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_mm.h"
+#include "gpu/q4a_moe.h"
 #include "gpu/q4a_norm.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
@@ -972,6 +973,210 @@ struct runner {
         return n1;
     }
 
+    // ---- fast on-device MoE: zero host round-trips, unique-token gate_up, local partial sums across EP devices
+    void moe_fast_gpu(int il, const q4w_layer & L) {
+        const int64_t ne   = d.ne;
+        const int64_t k0   = d.k0;
+        const int64_t nff  = hp.n_ff_exp[(size_t) il];
+        const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
+        const bool    sh   = L.down_sh.data != nullptr;
+        const int64_t nsh  = sh ? L.up_sh.n_out : 0;
+
+        // 1. Router logits and shared gate logit (fuse BF16/F32 GEMVs when T <= 8; overlap remote GPUs before sh)
+        if (T <= 8 && sh) {
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{&L.shexp_gate_inp, B(B_SG), 1}});
+        } else {
+            mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+            if (sh) {
+                mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            }
+        }
+
+        // 2. On-device router: softmax, group mask, top-k0, TwoSum weight norm, sigmoid(sg_logit)
+        q4a_router ra{};
+        ra.logits       = B(B_RL);
+        ra.ld           = (int32_t) ne;
+        ra.sg_logit     = sh ? B(B_SG) : nullptr;
+        ra.T            = (int32_t) T;
+        ra.ne           = (int32_t) ne;
+        ra.k0           = (int32_t) k0;
+        ra.n_groups     = (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
+        ra.n_group_used = (int32_t) hp.n_group_used;
+        ra.sel          = f.dev_i32;
+        ra.wts          = f.dev_f32;
+        ra.sg           = sh ? B(B_SG) : nullptr;
+        ra.counts       = nullptr;
+        ra.k_il         = (int32_t) k_il;
+        f.fb->moe_router(f.L, ra);
+
+        const int32_t tw        = T <= 8 ? 8 : (T <= 16 ? 16 : 64);
+        const int32_t n_slots   = (int32_t) (T * k0);
+        const int32_t max_tiles = std::min<int32_t>(n_slots, (n_slots + tw - 1) / tw + (int32_t) ne);
+        const int32_t n_devs    = 1 + (int32_t) f.ep.size();
+        const int32_t est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + n_devs - 1) / n_devs);
+        const int64_t cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
+
+        // 3. Launch remote EP devices FIRST so they execute in full overlap with device 0
+        for (q4_fwd_ep & X : f.ep) {
+            const q4w_layer & EL = X.views->layers[(size_t) il];
+            const q4_launch   LX{X.dev, q4_queue_compute};
+            f.ops->copy_peer(X.dev, X.x, f.L.dev, B(B_CUR), (size_t) T * (size_t) d.E * sizeof(float));
+            f.ops->copy_peer(X.dev, X.sel, f.L.dev, f.dev_i32, (size_t) n_slots * sizeof(int32_t));
+            f.ops->copy_peer(X.dev, X.wts, f.L.dev, f.dev_f32, (size_t) n_slots * sizeof(float));
+
+            int32_t * g_tiles = X.grp;
+            int32_t * g_cexp  = X.grp + cexp_off;
+            q4a_moe_plan pl{};
+            pl.sel      = X.sel;
+            pl.dev_mask = X.dev_mask[(size_t) il];
+            pl.tok_in   = X.tok_in;
+            pl.cexp     = g_cexp;
+            pl.slot_pos = X.slot_pos;
+            pl.tiles    = g_tiles;
+            pl.meta     = X.meta;
+            pl.T        = (int32_t) T;
+            pl.k0       = (int32_t) k0;
+            pl.k_il     = (int32_t) k_il;
+            pl.ne       = (int32_t) ne;
+            pl.tw       = tw;
+            f.fb->moe_plan(LX, pl);
+
+            q4a_fitq_moe_dyn gu{};
+            gu.mm.w          = EL.gate_up_exps;
+            gu.mm.x          = X.x;
+            gu.mm.ldx        = (int32_t) d.E;
+            gu.mm.y          = X.gu;
+            gu.mm.ldy        = (int32_t) (2 * nff);
+            gu.mm.T          = n_slots;
+            gu.mm.tiles      = g_tiles;
+            gu.mm.n_tiles    = max_tiles;
+            gu.mm.col_expert = g_cexp;
+            gu.mm.tile_max   = tw;
+            gu.tok_in        = X.tok_in;
+            gu.d_meta        = X.meta;
+            gu.x_rows        = (int32_t) T;
+            gu.max_tiles     = max_tiles;
+            gu.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(LX, gu);
+
+            f.fb->swiglu_dyn(LX, X.gu, X.act, X.meta, (int32_t) nff, n_slots);
+
+            q4a_fitq_moe_dyn dn{};
+            dn.mm.w          = EL.down_exps;
+            dn.mm.x          = X.act;
+            dn.mm.ldx        = (int32_t) nff;
+            dn.mm.y          = X.y;
+            dn.mm.ldy        = (int32_t) d.E;
+            dn.mm.T          = n_slots;
+            dn.mm.tiles      = g_tiles;
+            dn.mm.n_tiles    = max_tiles;
+            dn.mm.col_expert = g_cexp;
+            dn.mm.tile_max   = tw;
+            dn.tok_in        = nullptr;
+            dn.d_meta        = X.meta;
+            dn.x_rows        = n_slots;
+            dn.max_tiles     = max_tiles;
+            dn.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(LX, dn);
+
+            q4a_moe_accum ac{};
+            ac.down     = X.y;
+            ac.slot_pos = X.slot_pos;
+            ac.wts      = X.wts;
+            ac.sh       = nullptr;
+            ac.sg       = nullptr;
+            ac.y        = X.y_loc;
+            ac.T        = (int32_t) T;
+            ac.E        = (int32_t) d.E;
+            ac.k0       = (int32_t) k0;
+            ac.k_il     = (int32_t) k_il;
+            f.fb->moe_accum_local(LX, ac);
+        }
+
+        // 4. Device 0: shared expert + local routed experts in parallel with remote GPUs
+        if (sh) {
+            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+        }
+
+        int32_t * g_tiles0 = f.dev_grp;
+        int32_t * g_cexp0  = f.dev_grp + cexp_off;
+        q4a_moe_plan pl0{};
+        pl0.sel      = f.dev_i32;
+        pl0.dev_mask = f.moe_mask[(size_t) il];
+        pl0.tok_in   = f.moe_tok_in;
+        pl0.cexp     = g_cexp0;
+        pl0.slot_pos = f.moe_slot_pos;
+        pl0.tiles    = g_tiles0;
+        pl0.meta     = f.moe_meta;
+        pl0.T        = (int32_t) T;
+        pl0.k0       = (int32_t) k0;
+        pl0.k_il     = (int32_t) k_il;
+        pl0.ne       = (int32_t) ne;
+        pl0.tw       = tw;
+        f.fb->moe_plan(f.L, pl0);
+
+        q4a_fitq_moe_dyn gu0{};
+        gu0.mm.w          = L.gate_up_exps;
+        gu0.mm.x          = B(B_CUR);
+        gu0.mm.ldx        = (int32_t) d.E;
+        gu0.mm.y          = B(B_GU);
+        gu0.mm.ldy        = (int32_t) (2 * nff);
+        gu0.mm.T          = n_slots;
+        gu0.mm.tiles      = g_tiles0;
+        gu0.mm.n_tiles    = max_tiles;
+        gu0.mm.col_expert = g_cexp0;
+        gu0.mm.tile_max   = tw;
+        gu0.tok_in        = f.moe_tok_in;
+        gu0.d_meta        = f.moe_meta;
+        gu0.x_rows        = (int32_t) T;
+        gu0.max_tiles     = max_tiles;
+        gu0.est_tiles     = est_tiles;
+        f.fb->fitq_moe_dyn(f.L, gu0);
+
+        f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+
+        q4a_fitq_moe_dyn dn0{};
+        dn0.mm.w          = L.down_exps;
+        dn0.mm.x          = B(B_ACT);
+        dn0.mm.ldx        = (int32_t) nff;
+        dn0.mm.y          = B(B_DOWN);
+        dn0.mm.ldy        = (int32_t) d.E;
+        dn0.mm.T          = n_slots;
+        dn0.mm.tiles      = g_tiles0;
+        dn0.mm.n_tiles    = max_tiles;
+        dn0.mm.col_expert = g_cexp0;
+        dn0.mm.tile_max   = tw;
+        dn0.tok_in        = nullptr;
+        dn0.d_meta        = f.moe_meta;
+        dn0.x_rows        = n_slots;
+        dn0.max_tiles     = max_tiles;
+        dn0.est_tiles     = est_tiles;
+        f.fb->fitq_moe_dyn(f.L, dn0);
+
+        q4a_moe_accum ac0{};
+        ac0.down     = B(B_DOWN);
+        ac0.slot_pos = f.moe_slot_pos;
+        ac0.wts      = f.dev_f32;
+        ac0.sh       = sh ? B(B_SH) : nullptr;
+        ac0.sg       = sh ? B(B_SG) : nullptr;
+        ac0.y        = B(B_BLK);
+        ac0.T        = (int32_t) T;
+        ac0.E        = (int32_t) d.E;
+        ac0.k0       = (int32_t) k0;
+        ac0.k_il     = (int32_t) k_il;
+        f.fb->moe_accum_local(f.L, ac0);
+
+        // 5. Gather remote [T][E] partial sums and accumulate into B(B_BLK)
+        for (q4_fwd_ep & X : f.ep) {
+            f.ops->copy_peer(f.L.dev, X.y0, X.dev, X.y_loc, (size_t) T * (size_t) d.E * sizeof(float));
+            f.fb->vec_add(f.L, B(B_BLK), X.y0, (uint64_t) T * (uint64_t) d.E);
+        }
+    }
+
     // ---- MoE (q4_ref.cpp ffn_layer): the router's logits are read back, the routing runs on the host
     void moe(int il, const q4w_layer & L) {
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
@@ -980,6 +1185,28 @@ struct runner {
         const int64_t nsh = sh ? L.up_sh.n_out : 0;
         if (sh && (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr)) {
             throw error("GPU backend: a shared expert without its gate or gate projection is not built");
+        }
+        if (f.fast && f.moe_gpu && (size_t) il < f.moe_mask.size() && f.moe_mask[(size_t) il] != nullptr &&
+            L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked && L.gate_up_exps.experts != nullptr &&
+            L.down_exps.fq != nullptr && L.down_exps.fq->repacked && L.down_exps.experts != nullptr &&
+            L.gate_up_exps.fq->n_signs <= 1 && f.dev_grp != nullptr && ne <= 512 && k0 <= 32 &&
+            hp.n_expert_groups <= 64 && (nff % 4 == 0) && (d.E % 4 == 0)) {
+            bool ep_ok = true;
+            for (const q4_fwd_ep & X : f.ep) {
+                const q4w_layer & EL = X.views->layers[(size_t) il];
+                if ((size_t) il >= X.dev_mask.size() || X.dev_mask[(size_t) il] == nullptr ||
+                    EL.gate_up_exps.fq == nullptr || !EL.gate_up_exps.fq->repacked ||
+                    EL.gate_up_exps.experts == nullptr || EL.down_exps.fq == nullptr ||
+                    !EL.down_exps.fq->repacked || EL.down_exps.experts == nullptr ||
+                    EL.gate_up_exps.fq->n_signs > 1) {
+                    ep_ok = false;
+                    break;
+                }
+            }
+            if (ep_ok) {
+                moe_fast_gpu(il, L);
+                return;
+            }
         }
         // a small step: the router and the shared expert's three products of the layer's input in one launch (they
         // fuse); a prompt's step: the router alone, the shared expert's products after it while the host routes

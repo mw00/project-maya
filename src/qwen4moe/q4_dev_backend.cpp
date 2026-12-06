@@ -475,6 +475,85 @@ class dev_backend final : public q4::backend {
             X.idx0 = static_cast<int32_t *>(take(4 * ep_rows));
             f_.ep.push_back(std::move(X));
         }
+        // on-device GPU MoE routing & tile planner (zero host round-trips when all experts of a layer are in VRAM)
+        if (fast_mode && fb_->moe_gpu_supported(0) && knobs.profile_out.empty() && hp.n_expert > 0 &&
+            hp.n_expert <= 512) {
+            bool all_devs_ok = true;
+            for (const q4_fwd_ep & X : f_.ep) {
+                if (!fb_->moe_gpu_supported(X.dev)) {
+                    all_devs_ok = false;
+                    break;
+                }
+            }
+            if (all_devs_ok) {
+                const size_t n_lay = std::min(plan_.host.layers.size(), plan_.dev.layers.size());
+                const size_t ne    = (size_t) hp.n_expert;
+                bool         any_vram_lay = false;
+                std::vector<uint8_t> m0_all(n_lay * ne, 0);
+                std::vector<std::vector<uint8_t>> mep_all(f_.ep.size(), std::vector<uint8_t>(n_lay * ne, 0));
+                std::vector<char>                 lay_ok(n_lay, 0);
+                for (size_t il = 0; il < n_lay; ++il) {
+                    const q4w_layer & L = plan_.host.layers[il];
+                    if (L.expert_tier.size() != ne || L.expert_dev.size() != ne) {
+                        continue;
+                    }
+                    bool all_v = true;
+                    for (size_t e = 0; e < ne; ++e) {
+                        if (L.expert_tier[e] != q4w_tier::vram) {
+                            all_v = false;
+                            break;
+                        }
+                    }
+                    if (!all_v) {
+                        continue;
+                    }
+                    lay_ok[il]   = 1;
+                    any_vram_lay = true;
+                    for (size_t e = 0; e < ne; ++e) {
+                        if (L.expert_dev[e] == 0) {
+                            m0_all[il * ne + e] = 1;
+                        }
+                        for (size_t k = 0; k < f_.ep.size(); ++k) {
+                            if (L.expert_dev[e] == f_.ep[k].dev) {
+                                mep_all[k][il * ne + e] = 1;
+                            }
+                        }
+                    }
+                }
+                if (any_vram_lay) {
+                    uint8_t * m0_dev = static_cast<uint8_t *>(take(m0_all.size()));
+                    ops_->copy(L_, m0_dev, m0_all.data(), m0_all.size());
+                    f_.moe_mask.assign(n_lay, nullptr);
+                    for (size_t il = 0; il < n_lay; ++il) {
+                        if (lay_ok[il]) {
+                            f_.moe_mask[il] = m0_dev + il * ne;
+                        }
+                    }
+                    f_.moe_tok_in   = static_cast<int32_t *>(take(4 * ep_rows));
+                    f_.moe_slot_pos = static_cast<int32_t *>(take(4 * ep_rows));
+                    f_.moe_meta     = static_cast<int32_t *>(take(16));
+                    for (size_t k = 0; k < f_.ep.size(); ++k) {
+                        q4_fwd_ep &     X = f_.ep[k];
+                        const q4_launch LX{X.dev, q4_queue_compute};
+                        uint8_t *       mk_dev = static_cast<uint8_t *>(ep_take(X.dev, mep_all[k].size()));
+                        ops_->copy(LX, mk_dev, mep_all[k].data(), mep_all[k].size());
+                        X.dev_mask.assign(n_lay, nullptr);
+                        for (size_t il = 0; il < n_lay; ++il) {
+                            if (lay_ok[il]) {
+                                X.dev_mask[il] = mk_dev + il * ne;
+                            }
+                        }
+                        X.sel      = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
+                        X.wts      = static_cast<float *>(ep_take(X.dev, 4 * ep_rows));
+                        X.tok_in   = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
+                        X.slot_pos = static_cast<int32_t *>(ep_take(X.dev, 4 * ep_rows));
+                        X.meta     = static_cast<int32_t *>(ep_take(X.dev, 16));
+                        X.y_loc    = static_cast<float *>(ep_take(X.dev, 4 * (uint64_t) Tc_ * hp.n_embd));
+                    }
+                    f_.moe_gpu = true;
+                }
+            }
+        }
         // tensor parallel by heads: each device's local state, pages, page table, record and step buffers
         if (htp_n_ > 1 && plan_.head_tp == htp_n_) {
             const uint64_t np = hp.kpool > 0 ? (uint64_t) (opt.n_ctx / hp.kpool + 1) : 1;
