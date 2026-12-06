@@ -510,7 +510,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     h.n0    = (int32_t) n0;
     h.slot  = in.slot;
     h.n_out = in.n_out;
-    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable);
+    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window);
     if (embd) {
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {
@@ -652,7 +652,7 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     h.n0            = (int32_t) n0;
     h.slot          = slot;
     h.n_out         = 1;
-    h.flags         = flags & (q4_step_mtp | q4_step_repeatable);
+    h.flags         = flags & (q4_step_mtp | q4_step_repeatable | q4_step_window);
     if (opt_.tok_rows) {
         h.flags |= q4_step_tok_rows;
     }

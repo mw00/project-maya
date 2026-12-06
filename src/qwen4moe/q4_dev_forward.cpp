@@ -208,11 +208,14 @@ struct runner {
         f.fb->fb(f.L, c);
     }
 
-    q4a_state state_at(uint64_t off) const {
+    q4a_state state_at(uint64_t off, bool save_win = false) const {
         q4a_state s{};
         s.base       = f.state;
         s.slot_bytes = f.sl->slot_bytes;
         s.off        = off;
+        if (save_win && f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
+            s.win = f.win;
+        }
         return s;
     }
 
@@ -330,7 +333,7 @@ struct runner {
         norm(B(B_RES), d.E, B(B_PQ), d.E, T * d.hc, d.E, L.ple_norm_query, groups_of(L.ple_norm_query));
         q4a_ple p{};  // G10: the gate, the gated value and its grouped norm; the conv, the residual add, the history
         p.seq        = seq();
-        p.st         = state_at(f.sl->ple_hist);
+        p.st         = state_at(f.sl->ple_hist, true);
         p.keyn       = B(B_PKEYN);
         p.query      = B(B_PQ);
         p.value      = B(B_PVAL);
@@ -368,7 +371,7 @@ struct runner {
         }
         q4a_gdn g{};
         g.seq       = seq();
-        g.st        = state_at(f.sl->conv[(size_t) il]);
+        g.st        = state_at(f.sl->conv[(size_t) il], true);
         g.ssm_off   = f.sl->ssm[(size_t) il];
         g.Hk        = (int32_t) hp.ssm_n_group;
         g.Hv        = (int32_t) hp.ssm_dt_rank;
@@ -762,6 +765,12 @@ struct runner {
         }
         if (last_h != nullptr) {
             f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
+            if (f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
+                for (int64_t t = 0; t + 1 < T; ++t) {
+                    f.ops->copy(f.L, f.win + (uint64_t) t * f.sl->slot_bytes + f.sl->last_h,
+                                B(B_RES) + t * d.D, (size_t) d.D * sizeof(float));
+                }
+            }
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
             const int64_t r0 = T - st.n_out;

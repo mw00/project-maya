@@ -30,10 +30,11 @@ struct q4a_seq {             // the live sizes of a step, read on the device (a 
 };
 
 struct q4a_state {           // one layer's part of the per-sequence block (3.7)
-    uint8_t * base;          // slot s (a sequence or a restore point) at base + s*slot_bytes
-    uint64_t  slot_bytes;
-    uint64_t  off;           // this layer's part in a slot: GDN conv window then state, PLE history,
-};                           // QSA unfinished pool, last_h (offsets from q4_plan_state)
+    uint8_t * base       = nullptr;  // slot s (a sequence or a restore point) at base + s*slot_bytes
+    uint64_t  slot_bytes = 0;
+    uint64_t  off        = 0;        // this layer's part in a slot: GDN conv window then state, PLE history,
+    uint8_t * win        = nullptr;  // optional verify-window snapshots [T-1][slot_bytes] (nullptr outside window)
+};                                   // QSA unfinished pool, last_h (offsets from q4_plan_state)
 
 struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
     uint8_t *       pages;       // page p at pages + p*page_bytes; a page holds page_cells cells of every
@@ -101,6 +102,10 @@ Q4A_HD const float * q4a_mtp_h(const q4a_seq & q) {  // [D]
 
 Q4A_HD uint8_t * q4a_state_at(const q4a_state & st, int32_t slot) {
     return st.base + (uint64_t) slot * st.slot_bytes + st.off;
+}
+
+Q4A_HD uint8_t * q4a_state_win_at(const q4a_state & st, int32_t snap) {
+    return st.win + (uint64_t) snap * st.slot_bytes + st.off;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

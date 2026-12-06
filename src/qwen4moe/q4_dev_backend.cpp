@@ -211,6 +211,14 @@ class dev_backend final : public q4::backend {
             }
         }
         n_s_ = opt.n_seq_max;
+        win_cap_ = opt.verify_window;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_WINDOW")) {
+            win_cap_ = std::atoi(e);
+        }
+        win_cap_ = std::min<int32_t>(win_cap_, std::min<int32_t>(16, Tc_));
+        if (win_cap_ < 2) {
+            win_cap_ = 0;
+        }
 
         // the MTP block (6.4): the block of the model file only (a separate MTP file drafts with its own embedding
         // and output, which the plan does not hold yet)
@@ -366,6 +374,7 @@ class dev_backend final : public q4::backend {
         info_.experts_ram   = n_tier[1];
         info_.embd_input    = false;
         info_.mtp           = mtp_;
+        info_.verify_window = win_cap_;
         if (mtp_) {
             info_.description += ", MTP block";
         }
@@ -494,6 +503,9 @@ class dev_backend final : public q4::backend {
         ops_->copy(L_, reinterpret_cast<uint8_t *>(f_.cell_pos) + (size_t) dst * cp,
                    reinterpret_cast<const uint8_t *>(f_.cell_pos) + (size_t) src * cp, cp);
         seqs_[(size_t) dst].cells = seqs_[(size_t) src].cells;
+        if (win_seq_ == dst) {
+            win_seq_ = -1;
+        }
         upload_pages(false);
     }
 
@@ -534,6 +546,9 @@ class dev_backend final : public q4::backend {
         apply_state(seq, v);
         upload_kraw(seq, v);
         seqs_[(size_t) seq].cells = read_cells(v);
+        if (win_seq_ == seq) {
+            win_seq_ = -1;
+        }
         if (!taps_.empty()) {
             taps_[(size_t) seq].clear();
         }
@@ -570,12 +585,27 @@ class dev_backend final : public q4::backend {
             }
             prev = s;
         }
+        if (opt.verify_window) {
+            if (win_cap_ < 2 || f_.win == nullptr) {
+                throw error("append: this backend has no verify window");
+            }
+            if (in.n < 2 || in.n > win_cap_) {
+                throw error("append: verify window takes 2 to " + std::to_string(win_cap_) + " inputs");
+            }
+            if (!opt.snap_at.empty()) {
+                throw error("append: verify window cannot take restore points");
+            }
+            if (opt.chunk > 0 && opt.chunk < in.n) {
+                throw error("append: verify window must fit in one step");
+            }
+        }
         if (in.n == 0) {
             if (opt.logits_out) {
                 opt.logits_out->clear();
             }
             return res;
         }
+        win_seq_ = -1;
         if (!pages_->reserve(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
         }
@@ -611,7 +641,7 @@ class dev_backend final : public q4::backend {
                 si.tokens = in.tokens + done;
                 si.n_out  = n_out;
                 si.slot   = seq;
-                si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 copy_step_rec(st, rec);
@@ -646,6 +676,11 @@ class dev_backend final : public q4::backend {
         }
         pages_->truncate(seq, S.cells.size());
         upload_pages(false);
+        if (opt.verify_window && res.n_done == in.n) {
+            win_seq_  = seq;
+            win_len0_ = len0;
+            win_len1_ = len0 + in.n;
+        }
         if (res.n_done == in.n && opt.logits_out != nullptr) {
             if (opt.logits == q4::logits_mode::none) {
                 opt.logits_out->clear();
@@ -717,7 +752,62 @@ class dev_backend final : public q4::backend {
         }
         S.cells.truncate(it->second.pos);
         pages_->truncate(seq, it->second.pos);
+        if (win_seq_ == seq) {
+            win_seq_ = -1;
+        }
         upload_pages(false);
+    }
+
+    void window_keep(int32_t seq, int64_t len) override {
+        check_seq(seq);
+        if (win_seq_ != seq) {
+            throw error("window_keep: no active verify window on sequence " + std::to_string(seq));
+        }
+        if (len <= win_len0_ || len > win_len1_) {
+            throw error("window_keep: length " + std::to_string(len) + " is outside the active verify window (" +
+                        std::to_string(win_len0_) + ", " + std::to_string(win_len1_) + "]");
+        }
+        const int64_t len0 = win_len0_;
+        const int64_t len1 = win_len1_;
+        win_seq_           = -1;
+        if (len == len1) {
+            return;
+        }
+        const int64_t snap = len - len0 - 1;
+        ops_->copy(L_, slot_ptr(seq), f_.win + (uint64_t) snap * sl_.slot_bytes, (size_t) sl_.slot_bytes);
+        const int64_t kp = (int64_t) m_.hp().kpool;
+        const int64_t r  = kp > 0 ? len % kp : 0;
+        if (r > 0) {
+            const uint64_t rb      = kraw_row_bytes();
+            auto           fix_qsa = [&](int32_t il) {
+                if (!plan_.dev.layers[(size_t) il].qsa) {
+                    return;
+                }
+                if (sl_.pool[(size_t) il] == q4_none) {
+                    throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
+                                "'s unfinished pool");
+                }
+                ops_->copy(L_, slot_ptr(seq) + sl_.pool[(size_t) il],
+                           kraw_ptr(seq, il) + (uint64_t) (len - r) * rb, (size_t) ((uint64_t) r * rb));
+            };
+            for (int32_t il : attn_layers_) {
+                fix_qsa(il);
+            }
+            for (int32_t il : mtp_layers_) {
+                fix_qsa(il);
+            }
+        }
+        seqs_[(size_t) seq].cells.truncate(len);
+        pages_->truncate(seq, len);
+        upload_pages(false);
+        if (!taps_.empty()) {
+            const size_t keep_f = (size_t) ((len - len0) * (int64_t) info_.n_embd);
+            for (std::vector<float> & v : taps_[(size_t) seq]) {
+                if (v.size() > keep_f) {
+                    v.resize(keep_f);
+                }
+            }
+        }
     }
 
     uint64_t rp_bytes_at(int64_t) const override { return sl_.slot_bytes; }
@@ -933,7 +1023,8 @@ class dev_backend final : public q4::backend {
         n.n_ctx = opt_.n_ctx;
         n.kv    = kv_bytes;
         n.t_cap = Tc_;
-        n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
+        const uint64_t win_bytes = win_cap_ >= 2 ? sl_.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
+        n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + win_bytes + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
                   4 * (uint64_t) q4_dev_forward_ints(m, Tc_, opt_.n_ctx) + 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx +
                   4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
         for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
@@ -1470,6 +1561,11 @@ class dev_backend final : public q4::backend {
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes, "the step record"));
         f_.state     = static_cast<uint8_t *>(take(b_state, "the sequences' state"));
         ops_->fill(L_, f_.state, 0, (size_t) b_state);
+        if (win_cap_ >= 2) {
+            const uint64_t b_win = sl_.slot_bytes * (uint64_t) (win_cap_ - 1);
+            f_.win               = static_cast<uint8_t *>(take(b_win, "the verify window snapshots"));
+            ops_->fill(L_, f_.win, 0, (size_t) b_win);
+        }
         if (kl_.page_bytes > 0) {
             f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes)
                                                        : take(kv_bytes, "the KV pages"));
@@ -1619,6 +1715,9 @@ class dev_backend final : public q4::backend {
     }
 
     void clear(int32_t s) {
+        if (win_seq_ == s) {
+            win_seq_ = -1;
+        }
         seqs_[(size_t) s].cells.clear();
         pages_->truncate(s, 0);
         upload_pages(false);
@@ -1642,7 +1741,9 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_dev_ops>      ops_;
     q4_dev_fb *                      fb_ = nullptr;
     q4_launch                        L_;
-    int32_t                          Tc_ = 1, n_s_ = 1, max_pg_ = 1, out_cap_ = 1;
+    int32_t                          Tc_ = 1, n_s_ = 1, max_pg_ = 1, out_cap_ = 1, win_cap_ = 0;
+    int32_t                          win_seq_  = -1;
+    int64_t                          win_len0_ = 0, win_len1_ = 0;
     uint32_t                         kv_type_ = q4::T_F16;
     bool                             mtp_     = false;
     bool                             graphs_  = false;  // decode steps as captured graphs (run_step)

@@ -298,8 +298,9 @@ struct gpu_backend_options {
     bool               graphs       = true;           // capture decode steps (6.3)
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
-    int                lane_threads = 0;              // CPU lane threads (0: hardware threads - 1)
-    int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
+    int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

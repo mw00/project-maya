@@ -1170,18 +1170,19 @@ int run(int argc, char ** argv) {
     const std::string gpu_name;
 #endif
     // the GPU backend of this build (q4_dev.h), or the CPU reference
-    const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp) {
+    const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL)
         if (a.backend == gpu_name) {
             q4::gpu_backend_options g;
-            g.n_ctx     = n_ctx;
+            g.n_ctx         = n_ctx;
             if (a.prefill_chunk_given && a.prefill_chunk > 0) {
                 g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
             }
-            g.n_seq_max = std::max(1, a.parallel);
-            g.kv_type   = a.kv;  // (the backend refuses a KV type it does not build yet)
-            g.mtp        = mtp;
-            g.repeatable = a.repeatable;  // the canonical paths only
+            g.n_seq_max     = std::max(1, a.parallel);
+            g.kv_type       = a.kv;  // (the backend refuses a KV type it does not build yet)
+            g.mtp           = mtp;
+            g.repeatable    = a.repeatable;  // the canonical paths only
+            g.verify_window = with_win ? 8 : 0;
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
@@ -1426,7 +1427,7 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        be = make_backend(*m, threads, ctx, dc.mtp);  // (CPU: n_seq_max = --parallel, as before)
+        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup);  // (CPU: n_seq_max = --parallel, as before)
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }

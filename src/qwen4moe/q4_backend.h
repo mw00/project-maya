@@ -71,6 +71,7 @@ struct backend_info {
     uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
     bool        embd_input    = false;  // append() takes embedding rows (pictures)
     bool        mtp           = false;  // draft() works
+    int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -151,8 +152,9 @@ struct append_options {
     std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
-    bool                 cvec       = false;    // this call's inputs run with the loaded control vector
-    bool                 ablate     = false;    // ... with the refusal direction projected out of the writes
+    bool                 cvec          = false; // this call's inputs run with the loaded control vector
+    bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    bool                 verify_window = false; // keep intermediate device state for window_keep()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -231,6 +233,14 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+
+    // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
+    // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
+    virtual void          window_keep(int32_t seq, int64_t len) {
+        (void) seq;
+        (void) len;
+        throw error("this backend does not support a verify window");
+    }
 
     // --- steering (optional) ------------------------------------------------------------------------------------
     // True when this backend applies a steer_table of that kind (set_steer and append_options).

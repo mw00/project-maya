@@ -667,6 +667,75 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         CHECK(d1 == d2 && q1 == q2 && (int) d1.size() == (mtp ? 4 : 0), "%s: drafts after a restore differ",
               name.c_str());
         gpu->rp_free(ar.snaps[0].id);
+        // verify window: multi-round window appends cut back to 1..4 kept inputs match fresh runs bit for bit
+        {
+            CHECK(gpu->info().verify_window >= 4, "%s: verify_window %d < 4", name.c_str(),
+                  gpu->info().verify_window);
+            const int32_t sw  = gpu->seq_new();
+            const int32_t ref = gpu->seq_new();
+            append(*gpu, sw, p, q4::logits_mode::none);
+            append(*gpu, ref, p, q4::logits_mode::none);
+            std::vector<int32_t> stream = tokens(60, (uint32_t) V, 313);
+            size_t               pos    = 0;
+            for (int round = 0; round < 5 && pos + 5 < stream.size(); ++round) {
+                const int wlen = 2 + (round % 4);  // 2..5
+                const int keep = 1 + (round % wlen);
+                std::vector<int32_t> win_in(stream.begin() + (ptrdiff_t) pos,
+                                            stream.begin() + (ptrdiff_t) (pos + (size_t) wlen));
+                std::vector<int32_t> kept_in(win_in.begin(), win_in.begin() + keep);
+                std::vector<float>   rw, rr;
+                q4::seq_input        si;
+                si.n      = (int64_t) win_in.size();
+                si.tokens = win_in.data();
+                q4::append_options ao;
+                ao.logits        = q4::logits_mode::all;
+                ao.logits_out    = &rw;
+                ao.verify_window = true;
+                gpu->append(sw, si, ao);
+                gpu->window_keep(sw, gpu->seq_len(sw) - (int64_t) (wlen - keep));
+                CHECK(gpu->seq_len(sw) == gpu->seq_len(ref) + keep, "%s: window_keep length round %d",
+                      name.c_str(), round);
+                rr = append(*gpu, ref, kept_in, q4::logits_mode::all);
+                CHECK(rw.size() == (size_t) wlen * (size_t) V &&
+                          std::equal(rr.begin(), rr.end(), rw.begin()),
+                      "%s: window rows differ from kept prefix (round %d, keep %d/%d)",
+                      name.c_str(), round, keep, wlen);
+                std::vector<int32_t> dw, dr;
+                std::vector<float>   pw, pr;
+                gpu->draft_p(sw, stream[pos + (size_t) keep], 3, 0.0f, dw, pw);
+                gpu->draft_p(ref, stream[pos + (size_t) keep], 3, 0.0f, dr, pr);
+                CHECK(dw == dr && pw == pr, "%s: drafts after window_keep differ (round %d)",
+                      name.c_str(), round);
+                pos += (size_t) keep;
+            }
+            const std::vector<int32_t> nxt = {stream[pos]};
+            const std::vector<float>   nw  = append(*gpu, sw, nxt, q4::logits_mode::last);
+            const std::vector<float>   nr  = append(*gpu, ref, nxt, q4::logits_mode::last);
+            CHECK(compare(nw, nr, V).same, "%s: next row after 5 verify-window rounds differs", name.c_str());
+            // contract refusals: calling window_keep without an active window, or out-of-range length
+            std::string why;
+            CHECK(refused([&] { gpu->window_keep(sw, gpu->seq_len(sw)); }, why),
+                  "%s: window_keep without active window was accepted", name.c_str());
+            {
+                q4::seq_input      si;
+                int32_t            two[2] = {1, 2};
+                si.n                      = 2;
+                si.tokens                 = two;
+                q4::append_options ao;
+                ao.logits        = q4::logits_mode::none;
+                ao.verify_window = true;
+                gpu->append(sw, si, ao);
+                const int64_t cur = gpu->seq_len(sw);
+                CHECK(refused([&] { gpu->window_keep(sw, cur - 2); }, why),
+                      "%s: window_keep below window start was accepted", name.c_str());
+                CHECK(refused([&] { gpu->window_keep(sw, cur + 1); }, why),
+                      "%s: window_keep past window end was accepted", name.c_str());
+                gpu->window_keep(sw, cur - 1);
+            }
+            gpu->seq_free(sw);
+            gpu->seq_free(ref);
+            std::printf("  %-28s bit for bit (5 rounds + refusals)\n", "verify window");
+        }
         // taps: one row per input of the last append, per layer
         CHECK(gpu->tap_layers({0, 1}), "%s: tap_layers", name.c_str());
         append(*gpu, s3, {5, 6}, q4::logits_mode::none);
