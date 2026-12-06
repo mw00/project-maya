@@ -95,6 +95,18 @@ void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, si
 /// y [K][C] = down . h (raw sums) for the slots of cls 0 (down of type ty at off_down)
 void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t off_down, const float* h, int C,
                 int F, float* y, cudaStream_t s);
+/// An EXL3 pack's expert for the exact kernels (ik2_exact_x3.h): each role's (0 gate, 1 up, 2 down) FP16 suh, FP16
+/// svh and trellis at byte offsets from the expert's blob, and its K2 (2 K; mul1 codebook)
+struct OffX3 {
+    size_t suh[3], svh[3], tr[3];
+    int k2[3];
+};
+/// off_gate_up_x for an EXL3 pack's experts: h [K][F] for the slots of cls 0 in ik2_exact_x3.h's sums
+void off_gate_up_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* x, int C, int F,
+                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s);
+/// off_down_x for an EXL3 pack's experts: y [K][C] (raw sums) for the slots of cls 0
+void off_down_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* h, int C, int F,
+                 float* y, cudaStream_t s);
 /// The lane's rows of this visit into y (none: nothing waited for); a lane silent for 20 s sets ls->err and goes on.
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s);
 
