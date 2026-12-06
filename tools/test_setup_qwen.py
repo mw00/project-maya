@@ -240,7 +240,13 @@ class Dashboard(unittest.TestCase):
             self.assertIn("--mtp", off["args"])
             self.assertEqual(off["args"][off["args"].index("--mtp-max-t") + 1], "1")
             self.assertEqual(M.settings_of(off)["draft"], "none")
-            self.assertEqual(out["env"], {"MAYA_EXPERT_RAM_GB": "40"})
+            self.assertEqual((M.flag(out["args"], "--ram-experts-gb"), M.settings_of(out)["ram_gb"]), ("40", 40))
+            self.assertNotIn("env", out)
+            old = {**cfg, "env": {"MAYA_EXPERT_RAM_GB": "30", "TZ": "UTC"}}   # (a config its start has not moved)
+            self.assertEqual(M.settings_of(old)["ram_gb"], 30)
+            saved = M.apply(old, {"kv": "int8"})
+            self.assertEqual((M.flag(saved["args"], "--ram-experts-gb"), saved["env"]), ("30", {"TZ": "UTC"}))
+            self.assertNotIn("--ram-experts-gb", M.apply(out, {"ram_gb": None})["args"])
             with self.assertRaises(ValueError):             # (a config set up without the encoder)
                 M.apply(cfg, {"images": True})
             with self.assertRaises(ValueError):
@@ -477,16 +483,19 @@ class UnslothUD(unittest.TestCase):
         pack = d / "pack"
         (pack / "tokenizer").mkdir(parents=True)
         (self.d / "maya-qwen-ud-iq2_xs.json").write_text(json.dumps({"exe": "/b/maya", "args": [
-            "--pack", str(pack), "--experts-from-gguf", "/m/x.gguf", "--pool-workers", "6", "--mtp-max-t", "1"]}))
+            "--pack", str(pack), "--experts-from-gguf", "/m/x.gguf", "--pool-workers", "6", "--mtp-max-t", "1"],
+            "env": {"MAYA_EXPERT_RAM_GB": "40"}}))
         a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
-        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
-            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / UD_SHARDS[0], 65536, self.d, d, None,
-                                       UD, d / UD_SHARDS[2])
-        c = json.loads(p.read_text())
-        args = c["args"]
-        self.assertEqual((c["exe"], args[args.index("--pool-workers") + 1], args[args.index("--mtp-max-t") + 1]),
-                         (str(maya.QEXE), "6", "1"))
-        self.assertNotIn("--experts-from-gguf", args)
+        for _ in range(2):   # (the second keeps what the first wrote)
+            with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
+                p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / UD_SHARDS[0], 65536, self.d, d,
+                                           None, UD, d / UD_SHARDS[2])
+            c = json.loads(p.read_text())
+            args = c["args"]
+            self.assertEqual((c["exe"], args[args.index("--pool-workers") + 1], args[args.index("--mtp-max-t") + 1],
+                              args[args.index("--ram-experts-gb") + 1]), (str(maya.QEXE), "6", "1", "40"))
+            self.assertNotIn("--experts-from-gguf", args)
+            self.assertNotIn("env", c)
 
     def test_choose_quant(self):
         a = type("A", (), {"qwen_quant": None, "yes": True})()
@@ -755,6 +764,17 @@ class OldEngineConfig(unittest.TestCase):
         self.assertEqual(self.confs, [])
         self.assertEqual(len(self.said), 1)
         self.assertIn(p.name, self.said[0])
+
+    def test_ram_cap_moves_to_the_flag(self):
+        """The old engine's MAYA_EXPERT_RAM_GB: maya-qwen's --ram-experts-gb, out of the env; other variables stay."""
+        (self.qbuild / "maya-qwen").touch()
+        for i, (gb, more) in enumerate((("40", {"TZ": "UTC"}), ("0", None))):
+            c = {**qwen_cfg(self.d / str(i)), "env": {"MAYA_EXPERT_RAM_GB": gb, **(more or {})}}
+            p = self.d / f"c{i}.json"
+            p.write_text(json.dumps(c))
+            maya.move_to_maya_qwen(p, c)
+            out = json.loads(p.read_text())
+            self.assertEqual((out["args"][-2:], out.get("env")), (["--ram-experts-gb", gb], more))
 
     def test_other_configs_stay(self):
         """GLM on build/maya, Qwen-3.8 already on maya-qwen and Qwen4 on maya-qwen4: nothing written."""

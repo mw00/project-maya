@@ -2517,6 +2517,7 @@ Engine options, in the config's `"args"`:
 | `--max-context` | the setup's choice | the context, in tokens |
 | `--expert-cache` | `auto` | experts in VRAM: `auto` takes the free VRAM less the reserve; a number caps it |
 | `--vram-reserve-mib` | 700 | VRAM left free for the driver, the desktop and other programs |
+| `--ram-experts-gb` | unset (as far as the free RAM goes) | experts in RAM: the most-used the VRAM does not hold, up to N GiB, the rest read from the SSD; `0`: every one from the SSD (the Models page's Experts in RAM) |
 | `--expert-profile` | `<pack>/expert-profile.bin` | the ranking of every (layer, expert) pair: which start in VRAM, then RAM |
 | `--mtp` | `<pack>/mtp` | the MTP drafter's folder - always loaded (the engine's server needs it) |
 | `--mtp-max-t` | the setup's measurement | `1`: the drafter's drafts off (windows of one token, prompt-lookup drafts only) - where drafting does not measure faster; unset: drafts up to `--spec` |
@@ -2597,6 +2598,7 @@ Engine options, in the config's `"args"`:
 | `--max-context` | the setup's choice | the context, in tokens |
 | `--expert-cache` | `auto` | experts in VRAM: `auto` takes the free VRAM less the reserve; a number caps it |
 | `--vram-reserve-mib` | 512 | VRAM left free for the driver, the desktop and other programs |
+| `--ram-experts-gb` | unset (as far as the free RAM goes) | experts in RAM: the most-used the VRAM does not hold, up to N GiB, the rest read from the SSD; `0`: every one from the SSD (the Models page's Experts in RAM) |
 | `--prefill` | 4096 | the prompt's chunk, in tokens |
 | `--kv` | `int8` | the K/V's format |
 | `--kv-resident` | the setup's (above) | K/V cells kept in VRAM; the older ones in pinned RAM |

@@ -509,11 +509,12 @@ class Config(Quiet):
 
     def test_again_keeps_the_engine_settings(self):
         (self.d / "maya-qwen4-35b-a3b-ud-q4_k_xl.json").write_text(json.dumps({"exe": "x", "port": 8090, "args": [
-            "--kv", "q4_0", "--vram-reserve-mib", "1024", "--kv-resident", "8192"]}))
+            "--kv", "q4_0", "--vram-reserve-mib", "1024", "--kv-resident", "8192", "--ram-experts-gb", "40"]}))
         _, c = self.write()
         val = lambda k: c["args"][c["args"].index(k) + 1]   # noqa: E731
-        self.assertEqual((val("--kv"), val("--vram-reserve-mib"), val("--kv-resident"), c["port"]),
-                         ("q4_0", "1024", "32768", 8090))   # (--kv-resident: this card's and this context's)
+        # (--kv-resident: this card's and this context's)
+        self.assertEqual((val("--kv"), val("--vram-reserve-mib"), val("--kv-resident"), val("--ram-experts-gb"),
+                          c["port"]), ("q4_0", "1024", "32768", "40", 8090))
         _, c = self.write(a=A(vram_reserve_mib=2048))
         self.assertEqual(c["args"][c["args"].index("--vram-reserve-mib") + 1], "2048")
 
@@ -642,9 +643,9 @@ class Page(Quiet):
         p, cfg = self.write()
         out = M.apply(cfg, {"kv": "q4_0", "context": 1048576, "expert_cache": 9000, "ram_gb": 40})
         for f, v in (("--kv", "q4_0"), ("--max-context", "1048576"), ("--expert-cache", "9000"),
-                     ("--kv-resident", "32768"), ("--spec", "2")):
+                     ("--kv-resident", "32768"), ("--spec", "2"), ("--ram-experts-gb", "40")):
             self.assertEqual(M.flag(out["args"], f), v, f)
-        self.assertEqual(out["env"], {"MAYA_EXPERT_RAM_GB": "40"})
+        self.assertNotIn("env", out)
         for f in ("--mtp", "--mtp-max-t", "--vision", "--rope-scaling"):
             self.assertNotIn(f, out["args"])
         for bad in ({"draft": "mtp"}, {"images": True}, {"kv": "bf16"}):

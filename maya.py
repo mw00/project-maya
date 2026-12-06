@@ -4451,10 +4451,21 @@ def refresh_qwen(geometry: str = "flash_next") -> None:
     compile_qwen(want, src, soft=True, geometry=geometry)
 
 
+def qwen_ram_flag(args: list, env: dict) -> None:
+    """A Qwen config's MAYA_EXPERT_RAM_GB (either name) leaves `env` and is maya-qwen's --ram-experts-gb in `args`
+    (both changed in place)."""
+    ram = N.lookup(env, "MAYA_EXPERT_RAM_GB")
+    for name in N.both_names("MAYA_EXPERT_RAM_GB"):
+        env.pop(name, None)
+    if ram is not None:
+        set_arg(args, "--ram-experts-gb", ram)
+
+
 def move_to_maya_qwen(cfg_path: Path, cfg: dict) -> None:
     """At a start: a Qwen-3.8 config of the `maya` engine (its setups before maya-qwen) moves to maya-qwen, its args
-    less the old engine's --experts-from-gguf, and is written back.  maya-qwen is compiled first when it is not there,
-    with the toolchain in the old engine's stamp.  A wave64 AMD GPU stops the start, the config as it was."""
+    less the old engine's --experts-from-gguf, its MAYA_EXPERT_RAM_GB as --ram-experts-gb, and is written back.
+    maya-qwen is compiled first when it is not there, with the toolchain in the old engine's stamp.  A wave64 AMD GPU
+    stops the start, the config as it was."""
     if config_family(cfg) != "qwen" or Path(str(cfg.get("exe", ""))).name != EXE.name:
         return
     _, exe, _ = qwen_program("flash_next")
@@ -4492,7 +4503,13 @@ def move_to_maya_qwen(cfg_path: Path, cfg: dict) -> None:
     if "--experts-from-gguf" in args[:-1]:
         i = args.index("--experts-from-gguf")
         del args[i:i + 2]
+    env = dict(cfg.get("env") or {})
+    qwen_ram_flag(args, env)
     cfg["exe"], cfg["args"] = str(exe), args
+    if env:
+        cfg["env"] = env
+    else:
+        cfg.pop("env", None)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"{cfg_path.name}: {title} runs on Maya's Qwen engine now ({exe})")
 
@@ -7987,7 +8004,7 @@ def server_command(cfg_path: Path, a) -> tuple:
                                                         if cfg.get("vision") else ", text only."))
     elif config_family(cfg) == "qwen":
         say("  Loading takes a few minutes: the engine places the most-used experts in VRAM, the next ones in RAM as far")
-        say("  as the free RAM goes (MAYA_EXPERT_RAM_GB caps it) and reads the rest from the SSD when they are routed.")
+        say("  as the free RAM goes (--ram-experts-gb caps it) and reads the rest from the SSD when they are routed.")
     elif q4:
         for line in Q4S.load_line(cfg):
             say("  " + line)
@@ -12725,7 +12742,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers",
-                                                   "--ple-io"))
+                                                   "--ple-io", "--ram-experts-gb"))
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "qwen", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
@@ -12740,6 +12757,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            **({"vision": vision_keep(old.get("vision") or old.get("vision_off"), vision)} if vision else {})}
     kept += keep_server_settings(cfg, old, a, ("layer_split",))
     env = {**(old.get("env") or {}), **parse_env(a.env)}
+    qwen_ram_flag(args, env)
     if env:
         cfg["env"] = env
     if a.host:
@@ -13231,7 +13249,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, pack: Path, trunk: Path, ple: Pa
             "--expert-profile", str(profile)] + QWEN4_RUN_ARGS + \
         ["--kv", QWEN4_KV] + (["--vision"] if vision else []) + spec + ["--max-context", str(ctx)] + \
         qwen4_kv_resident(vram, ram, ctx, unified)
-    kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib") + (("--mtp-max-t",) if mtp else ()))
+    kept = keep_args(old.get("args") or [], args, ("--kv", "--vram-reserve-mib", "--ram-experts-gb") +
+                     (("--mtp-max-t",) if mtp else ()))
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "qwen4", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")

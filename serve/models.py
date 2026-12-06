@@ -9,7 +9,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
              kv_resident, cpu_threads (maya-mm3 stops at a flag it does not know: only its own are written)
   CYBER-FROST (maya-qwen, Maya's Qwen engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1):
              draft ("mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" |
-             "k8v4" | "q4_0"), ram_gb (the experts' RAM tier, MAYA_EXPERT_RAM_GB); no images (text only)
+             "k8v4" | "q4_0"), ram_gb (the experts' RAM tier, --ram-experts-gb); no images (text only)
   Hy4-flash (maya-hy4: it stops at a flag it does not know - only its own are written): draft ("mtp" | "dfly2" |
              "none": the drafters the pack names), tp ("auto" | 0: the layers split | a group's size), reserve_gb,
              prefill_chunk, cpu_threads, kv ("auto" | "q8": the latent cache's rows, --kv - 8-bit rows are the setup's
@@ -803,7 +803,8 @@ def settings_of(cfg: dict) -> dict:
         return out
     if family(cfg) in ("qwen", "qwen4"):
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
-        ram = maya_names.lookup(env, "MAYA_EXPERT_RAM_GB")
+        # (a config's MAYA_EXPERT_RAM_GB counts until a save, or Qwen-3.8's start, moves it into the flag)
+        ram = flag(args, "--ram-experts-gb", maya_names.lookup(env, "MAYA_EXPERT_RAM_GB"))
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
@@ -1047,14 +1048,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
         args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
-        env2 = dict(out.get("env") or {})
-        if ram is None:
-            for name in maya_names.both_names("MAYA_EXPERT_RAM_GB"):   # (set under either name)
-                env2.pop(name, None)
-        else:
-            for name in maya_names.both_names("MAYA_EXPERT_RAM_GB"):
-                env2.pop(name, None)
-            env2["MAYA_EXPERT_RAM_GB"] = str(ram)
+        args = set_flag(args, "--ram-experts-gb", ram) if ram is not None else drop_flag(args, "--ram-experts-gb")
+        old = maya_names.both_names("MAYA_EXPERT_RAM_GB")
+        env2 = {k: v for k, v in (out.get("env") or {}).items() if k not in old}
         if env2:
             out["env"] = env2
         else:
