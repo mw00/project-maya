@@ -26,12 +26,11 @@ constexpr size_t q4s_xmx_lds = (size_t) 64 * Q4_SYCL_XMX_WS * sizeof(uint16_t) +
                                (size_t) Q4_SYCL_XMX_RK * Q4_SYCL_XMX_XS * sizeof(uint16_t) +
                                (size_t) 2 * 64 * sizeof(float) + (size_t) 16 * 128 * sizeof(float) + 128;
 
-constexpr size_t q4s_hgemm_lds_f16 = (size_t) Q4_SYCL_TC_BM * Q4_SYCL_TC_STRA * sizeof(uint16_t) +
-                                     (size_t) Q4_SYCL_TC_BK * Q4_SYCL_TC_STRB * sizeof(uint16_t) + 128;
+constexpr size_t q4s_hgemm_lds_f16 = 2u * ((size_t) Q4_SYCL_TC_BM * Q4_SYCL_TC_STRA * sizeof(uint16_t) +
+                                           (size_t) Q4_SYCL_TC_BK * Q4_SYCL_TC_STRB * sizeof(uint16_t)) +
+                                     128;
 
-constexpr size_t q4s_hgemm_lds_fp22 = 2u * ((size_t) Q4_SYCL_TC_BM * Q4_SYCL_TC_STRA * sizeof(uint16_t) +
-                                            (size_t) Q4_SYCL_TC_BK * Q4_SYCL_TC_STRB * sizeof(uint16_t)) +
-                                      128;
+constexpr size_t q4s_hgemm_lds_fp22 = q4s_hgemm_lds_f16;
 
 constexpr size_t q4s_pf_tc_lds = (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR * sizeof(uint16_t) +
                                  (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR * sizeof(uint16_t) +
@@ -164,17 +163,17 @@ bool q4s_xmx_ready(sycl::queue & q) {
 }
 
 size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22) {
-    const size_t ldk   = (size_t) ((a.w.n_in + 31) & ~31);
+    const size_t ldk   = (size_t) ((a.w.n_in + 63) & ~63);
     const size_t slab  = (size_t) std::min<int32_t>(a.w.n_out, q4s_tc_slab_rows);
     const size_t mult  = fp22 ? 2u : 1u;
     const size_t xb    = q4s_align256((size_t) a.T * ldk * sizeof(uint16_t));
-    const size_t wb    = q4s_align256(slab * ldk * sizeof(uint16_t));
     const size_t csb   = q4s_align256((size_t) a.T * sizeof(float));
+    const size_t wb    = q4s_align256(slab * ldk * sizeof(uint16_t));
     const size_t wrb   = q4s_align256(slab * sizeof(float));
-    return mult * xb + mult * wb + csb + wrb;
+    return mult * xb + csb + mult * wb + wrb;
 }
 
-void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22) {
+void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x) {
     q4a_check_gemm(a, "gemm_tc");
     if (a.w.n_out == 0 || a.T <= 0) {
         return;
@@ -184,33 +183,36 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
         q4s_xmx_gemm(q, a);
         return;
     }
-    const int32_t ldk  = (a.w.n_in + 31) & ~31;
+    const int32_t ldk  = (a.w.n_in + 63) & ~63;
     const int32_t slab = std::min<int32_t>(a.w.n_out, q4s_tc_slab_rows);
     const size_t  xb   = q4s_align256((size_t) a.T * (size_t) ldk * sizeof(uint16_t));
-    const size_t  wb   = q4s_align256((size_t) slab * (size_t) ldk * sizeof(uint16_t));
     const size_t  csb  = q4s_align256((size_t) a.T * sizeof(float));
+    const size_t  wb   = q4s_align256((size_t) slab * (size_t) ldk * sizeof(uint16_t));
 
+    // x16 / x16_lo / inv_cs precede w16 so mm_multi can reuse X across projections with different n_out
     uint8_t *  p      = static_cast<uint8_t *>(scratch);
     uint16_t * x16    = reinterpret_cast<uint16_t *>(p); p += xb;
     uint16_t * x16_lo = fp22 ? reinterpret_cast<uint16_t *>(p) : nullptr; if (fp22) p += xb;
+    float *    inv_cs = reinterpret_cast<float *>(p); p += csb;
     uint16_t * w16    = reinterpret_cast<uint16_t *>(p); p += wb;
     uint16_t * w16_lo = fp22 ? reinterpret_cast<uint16_t *>(p) : nullptr; if (fp22) p += wb;
-    float *    inv_cs = reinterpret_cast<float *>(p); p += csb;
     float *    inv_wr = reinterpret_cast<float *>(p);
 
-    q4a_tc_x xa{};
-    xa.x      = a.x;
-    xa.ldx    = a.ldx;
-    xa.n_in   = a.w.n_in;
-    xa.ldk    = ldk;
-    xa.T      = a.T;
-    xa.x16    = x16;
-    xa.x16_lo = x16_lo;
-    xa.inv_cs = inv_cs;
-    if (fp22) {
-        launch_x_to_f16<true>(q, xa);
-    } else {
-        launch_x_to_f16<false>(q, xa);
+    if (!reuse_x) {
+        q4a_tc_x xa{};
+        xa.x      = a.x;
+        xa.ldx    = a.ldx;
+        xa.n_in   = a.w.n_in;
+        xa.ldk    = ldk;
+        xa.T      = a.T;
+        xa.x16    = x16;
+        xa.x16_lo = x16_lo;
+        xa.inv_cs = inv_cs;
+        if (fp22) {
+            launch_x_to_f16<true>(q, xa);
+        } else {
+            launch_x_to_f16<false>(q, xa);
+        }
     }
 
     const int32_t is_f8 = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
@@ -389,7 +391,7 @@ bool   q4s_xmx_ready(sycl::queue &) { return false; }
 void   q4s_xmx_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_gemm: not built for this sub-group size"); }
 void   q4s_xmx_pf_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_pf_gemm: not built for this sub-group size"); }
 size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool) { return 0; }
-void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool) {
+void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool) {
     throw q4::error("q4s_xmx_gemm_tc: not built for this sub-group size");
 }
 size_t q4s_xmx_pf_tc_bytes(const q4a_mm &) { return 0; }

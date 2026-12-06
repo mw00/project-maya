@@ -31,6 +31,7 @@
 #include "../gpu/q4k_ple.h"
 #include "../gpu/q4k_qsa.h"
 #include "../q4_dev_forward.h"
+#include "../q4_dev_mm_multi.h"
 #include "q4s_ctx.h"
 #include "q4s_xmx.h"
 
@@ -244,7 +245,7 @@ void pf_fold() {
 // ================================================================================================================
 // the ops object
 
-class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
+class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops {
   public:
     explicit q4s_ops(const std::vector<int> & devices) : q4s_ops_base(devices) {
         for (int d = 0; d < n_devices(); ++d) {
@@ -327,8 +328,8 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
                 } else if (gemm_k == 2) {
                     q4s_gemm_f16(q, a);
                 } else if (xmx && (gemm_k == 3 || a.T >= gemm_mma_min_)) {
-                    const bool   fp22 = (fast_cls_ == q4fast_gdn || fast_cls_ == q4fast_router ||
-                                       fast_cls_ == q4fast_head || a.w.type == q4::T_F32 || a.w.type == q4::T_BF16);
+                    const bool   fp22 = (fast_cls_ == q4fast_router || fast_cls_ == q4fast_head ||
+                                       fast_cls_ == 0 || a.w.type == q4::T_F32 || a.w.type == q4::T_BF16);
                     const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22);
                     void *       buf  = tc_scratch(l.dev, need);
                     q4s_xmx_gemm_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u, fp22);
@@ -407,6 +408,58 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
                 }
             }
         });
+    }
+    void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+        const int gemm_k = gemm_env();
+        if (a != nullptr && n >= 2 && prompt_fast_ && gemm_k != 1 && gemm_k != 2 && gemm_k != 4 &&
+            a[0].T >= gemm_mma_min_) {
+            sycl::queue & q = queue(l);
+            if (q4s_xmx_ready(q)) {
+                bool   ok       = true;
+                size_t max_need = 0;
+                auto   want_fp22 = [&](const q4a_mm & m) {
+                    return fast_cls_ == q4fast_router || fast_cls_ == q4fast_head || fast_cls_ == 0 ||
+                           m.w.type == q4::T_F32 || m.w.type == q4::T_BF16;
+                };
+                const bool fp22_0 = want_fp22(a[0]);
+                for (int i = 0; i < n; ++i) {
+                    if (a[i].cols != nullptr || a[i].tiles != nullptr || a[i].T != a[0].T || a[i].x != a[0].x ||
+                        a[i].ldx != a[0].ldx || a[i].w.n_in != a[0].w.n_in || !q4s_gemm_supported(a[i].w.type) ||
+                        want_fp22(a[i]) != fp22_0) {
+                        ok = false;
+                        break;
+                    }
+                    const size_t nd = q4s_xmx_gemm_tc_bytes(a[i], fp22_0);
+                    if (nd > max_need) {
+                        max_need = nd;
+                    }
+                }
+                if (ok && max_need > 0) {
+                    pf_span sp(q, PF_GEMM);
+                    q4s_run("mm_multi", [&] {
+                        void * buf = tc_scratch(l.dev, max_need);
+                        if (buf != nullptr && tc_n_[(size_t) l.dev] >= max_need) {
+                            bool did_x = false;
+                            for (int i = 0; i < n; ++i) {
+                                if (a[i].w.n_out <= 0) {
+                                    continue;
+                                }
+                                q4s_xmx_gemm_tc(q, a[i], buf, tc_n_[(size_t) l.dev], fp22_0, did_x);
+                                did_x = true;
+                            }
+                            return;
+                        }
+                        for (int i = 0; i < n; ++i) {
+                            q4s_xmx_gemm(q, a[i]);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        for (int i = 0; i < n && a != nullptr; ++i) {
+            mm(l, a[i]);
+        }
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override {
         q4s_run("quant_q8", [&] { q4s_quant_q8(queue(l), a); });

@@ -207,7 +207,7 @@ class dev_backend final : public q4::backend {
         } else if (di.backend == "sycl" && opt.n_ubatch == 512) {
             const uint64_t avail = di.mem_free > opt.vram_reserve ? di.mem_free - opt.vram_reserve : 0;
             if (avail >= (10ULL << 30)) {
-                Tc_ = 1024;
+                Tc_ = 2048;
             }
         }
         if (const char * e = std::getenv("MAYA_Q4_GPU_UBATCH")) {
