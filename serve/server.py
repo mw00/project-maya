@@ -2306,8 +2306,11 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
+        gpu = cfg.get("gpu")   # "gpu": <n> means GPU <n>: still --gpu ("gpu": false is a bool, not GPU 0)
+        if gpu is True or type(gpu) is int:
             args.append("--gpu")
+        else:   # on the CPU with CUDA hidden: no context on a GPU either (as the on-demand CPU start)
+            env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):

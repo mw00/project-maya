@@ -2579,6 +2579,44 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionCpuFallback(unittest.TestCase):
+    """"gpu": false (the CPU fallback when the model cannot lend the encoder its memory) starts the encoder without
+    --gpu and with no GPU visible; "gpu": 0 is GPU 0 and keeps --gpu."""
+
+    def test_false_is_the_cpu(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": False, "max_tokens": 2048},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--max-tokens", "2048"])
+        self.assertEqual(v.env["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_zero_is_gpu_zero(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": 0},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--gpu"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "0"})
+
+    def test_no_gpu_key_hides_the_gpus_and_keeps_the_rest(self):
+        # Value: protects=a vision entry with no "gpu" gets no --gpu and an env with only CUDA_VISIBLE_DEVICES
+        #   blanked (PATH and the rest kept; the caller's dict and os.environ untouched; env=None starts from
+        #   os.environ); fails_when=the else-branch builds a fresh {"CUDA_VISIBLE_DEVICES": ""} (the encoder loses
+        #   PATH / LD_LIBRARY_PATH), writes into the caller's env, or skips the missing key / env=None case;
+        #   why_new=test_false_is_the_cpu passes an env holding only the CUDA key and never a missing key or None;
+        #   seam=none; no_claim=main()/vision_plan wiring, the subprocess actually seeing no GPU
+        from unittest import mock
+        from serve.server import Vision
+        given = {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"}
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf"}, env=given, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "", "PATH": "/x"})   # (what _start hands Popen)
+        self.assertEqual(given, {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"})
+        with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "3", "PATH": "/y"}):
+            v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": None}, start=False)
+            self.assertEqual((v.env["CUDA_VISIBLE_DEVICES"], v.env["PATH"]), ("", "/y"))
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3")
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""
