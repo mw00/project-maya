@@ -1138,6 +1138,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             out.experts = nullptr;
             out.tp      = nullptr;
             out.n_out   = (int32_t) rows.size();
+            out.ks_rows = h.n_out;  // (the K-split of the whole matrix: q4a_mm.h)
             if (e.fq == nullptr) {  // a GGUF matrix: its rows as stored, gathered
                 const uint64_t       rb = h.row_bytes;
                 std::vector<uint8_t> b((size_t) (rb * rows.size()));
@@ -1483,6 +1484,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     q4_wdesc w2 = h;
                     w2.data     = pt.w.data;
                     w2.n_out    = pt.rows;
+                    w2.ks_rows  = h.n_out;  // (the K-split of the whole matrix: q4a_mm.h)
                     w2.fq       = pt.w.fq;
                     w2.tp       = nullptr;
                     pt.w        = w2;

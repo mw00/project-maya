@@ -18,6 +18,7 @@
 //   MAYA_Q4_GPU_EXPERTS_VRAM=P     at most P percent of the routed experts' bytes in VRAM
 //   MAYA_Q4_GPU_EXPERTS_RAM=P      at most P percent of the others in RAM (the rest: the drive tier)
 //   MAYA_Q4_GPU_KV_RAM=0|1         the KV pages in RAM: 1 always, 0 never (default: from 64K, when VRAM is short)
+//   MAYA_Q4_KV_MORE=1              KV streaming also where the pages fit but the experts do not (q4_mem_knobs)
 //   MAYA_Q4_GPU_EXPERT_TABLES=1    every routed expert read through its table, even with all of them in VRAM
 //   MAYA_Q4_EXPERT_PROFILE=FILE    the hot order from a profile (see q4_expert_profile_write)
 //   MAYA_Q4_EXPERT_PROFILE_OUT=FILE  the routing counts of the run are written there when the backend closes
@@ -40,6 +41,9 @@ struct q4_mem_knobs {
     int         kv_ram           = -1;  // -1: auto; 0 never; 1 always
     int         kv_stream        = -1;  // the KV pages in RAM keep a VRAM window (need.kv_window): -1 auto (when
                                         // kv_ram), 0 never (every page in RAM), 1 always (the pages go to RAM)
+    // with kv_stream auto: stream also where every page would fit VRAM but not every routed expert does, the VRAM the
+    // pages leave going to experts (MAYA_Q4_KV_MORE=1, --kv-streaming more; Hy4's HY4_KV_MORE)
+    bool        kv_more          = false;
     bool        expert_tables    = false;  // q4w_options::expert_tables
     std::string profile, profile_out;
 };
@@ -107,6 +111,18 @@ class q4_expert_tiers {
     // Then every selected expert of the layer has a device address until the next prepare.
     void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n);
 
+    // The hot cache: experts move between the tiers as the routing shows them hot. Each call ranks every layer's
+    // experts by their heat (the routing since the last call, plus half the heat before it) and makes up to max_swaps
+    // swaps over all layers, the largest heat gain first, each between two experts of one layer whose heats differ
+    // by more than one routed input:
+    //   - a RAM-tier expert hotter than a VRAM-tier one takes its VRAM slot: their bytes exchange through a pinned
+    //     scratch, three copies queued on l (the work queued before reads the old places, the work after the new);
+    //   - a drive-tier expert hotter than a RAM-tier one takes its pinned place (after l is drained, read from the
+    //     mapped file), the other goes back to the drive.
+    // The kernels read the same bytes from another address: the results do not change. Returns the swaps made.
+    int adapt(const q4_launch & l, int max_swaps);
+    uint64_t promotions() const { return promotions_; }  // experts moved up a tier by adapt, in all
+
     // The device address of expert e of an expert table (q4_wdesc::experts of the device views); throws for a table
     // these tiers do not hold or an expert with no address.
     const uint8_t * expert(const void * table, int64_t e) const;
@@ -135,6 +151,9 @@ class q4_expert_tiers {
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
         void *                      dtable = nullptr;
         std::vector<const uint8_t *> addr;  // per expert: its device address (nullptr: none)
+        // per expert: the bytes its place holds (a VRAM slot is carved at its first expert's size - a FITQ tensor's
+        // experts are records of their own sizes; a RAM place or a ring slot holds any expert of the tensor)
+        std::vector<uint64_t>        cap;
     };
     void   write_table(const q4_launch & l, table & t);
     void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
@@ -164,4 +183,10 @@ class q4_expert_tiers {
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
+    // the hot cache (adapt)
+    std::vector<uint64_t>                 counts_seen_;  // counts_ at the last adapt
+    std::vector<float>                    heat_;
+    uint8_t *                             scratch_ = nullptr;  // device memory, one expert of the largest layer
+    uint64_t                              promotions_ = 0;
+    void                                  sync_tiers_to_plan();
 };

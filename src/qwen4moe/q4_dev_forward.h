@@ -157,6 +157,11 @@ struct q4_fwd {
     std::vector<q4_fwd_ep> ep;            // expert parallel: the further devices (empty: none)
     std::vector<q4_fwd_tp> tp;            // tensor parallel: per device (index = device; entry 0 unused)
     std::vector<q4_fwd_htp> htp;          // tensor parallel by heads: per device (empty: the heads not split)
+    // pinned host memory for the MoE routing's round trip on the first device: the router's rows come back into its
+    // first pin_probs bytes, and a layer's tables go out from the rest (a bump area, reset after the router's rows
+    // are read: every copy out of it queued before has run by then). Null: pageable copies (synchronous)
+    uint8_t *       pin       = nullptr;
+    uint64_t        pin_probs = 0, pin_bytes = 0;
     const q4_state_layout * htp_sl = nullptr;  // their local state layout (GDN conv / ssm of the trunk)
     const q4_kv_layout *    htp_kl = nullptr;  // their local K/V page layout (the trunk's attention layers)
     // KV streaming: a prompt step (T > 1) reads one attention layer's K/V region of every page from here (staged once

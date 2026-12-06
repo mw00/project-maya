@@ -223,7 +223,10 @@ void q4g_fitq_scratch(const q4a_mm & a, int ks, uint64_t * xh_floats, uint64_t *
 }
 
 int q4g_fitq_slices(const q4a_mm & a, int n_cu) {
-    const int nb   = a.w.n_out / 128 * (a.tiles != nullptr && a.n_tiles > 0 ? a.n_tiles : 1);
+    // (from the whole matrix and the whole step: a device's share of either sums each row as one device does)
+    const int rows = a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out;
+    const int nt   = a.ks_tiles > 0 ? a.ks_tiles : a.n_tiles;
+    const int nb   = rows / 128 * (a.tiles != nullptr && nt > 0 ? nt : 1);
     const int kt   = a.w.n_in / 16;
     const int want = 4 * (n_cu > 0 ? n_cu : 32);
     int       ks   = (want + nb - 1) / nb;

@@ -972,6 +972,13 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
         l += strf(" kv_streaming=1 kv_resident=%lld kv_host_gb=", (long long) bi.kv_resident) +
              num((double) bi.kv_host_bytes / 1e9, 3);
     }
+    if (bi.gpus > 0) {  // a GPU backend: its devices, tensor parallel, decode graphs, the hot cache
+        l += strf(" gpus=%d", bi.gpus);
+        if (bi.tp > 1) {
+            l += strf(" tp=%d tp_heads=%d", bi.tp, bi.tp_heads ? 1 : 0);
+        }
+        l += strf(" graphs=%d hot_cache=%d", bi.graphs ? 1 : 0, bi.hot_cache ? 1 : 0);
+    }
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
     l += " path=" + token_safe(opt.path);
     if (!opt.end_ids.empty()) {
@@ -2346,7 +2353,11 @@ struct serve_session::impl {
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat();
+            if (be.info().hot_cache) {  // experts the hot cache moved up a tier, per token of this request
+                b += " promo=" + num((double) (be.counters().promotions - s.c0.promotions) / (double) s.n_gen, 3);
+            }
+            b += "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {

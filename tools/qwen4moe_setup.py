@@ -104,7 +104,9 @@ ENGINE_BACKENDS = ("cpu", "cuda", "hip")
 GPU_BACKENDS = ("cuda", "hip", "sycl")     # what a --backend may name; the engine's own list is ENGINE_BACKENDS
 BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's backend -> the engine's --backend
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
-KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split")
+KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split",
+              # a GPU backend's, set by hand: tensor parallel, KV streaming, the hot cache (--adapt-every 0: off)
+              "--tp", "--kv-streaming", "--kv-resident", "--adapt-every", "--adapt-swaps")
 
 # unsloth's quants at the pinned revision, the smallest main file first; each is the folder of the same name
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",

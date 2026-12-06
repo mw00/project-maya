@@ -108,6 +108,17 @@ class q4_dev_ops {
     virtual int  graph_end(const q4_launch & l)              = 0;
     virtual void graph_launch(const q4_launch & l, int graph) = 0;
     virtual void graph_free(int graph)                       = 0;  // an unknown handle is ignored
+    // Decode graphs (info().graphs): from seg_begin to seg_end the work queued on l is captured in segments, each
+    // replayed as a graph. A call that cannot be captured - a copy or fill with pageable host memory, a copy between
+    // devices, an event, a sync, an allocation - first ends the open segment: its graph takes the place of the one
+    // made at the same place (key, the segment's index) of an earlier run, its nodes' parameters updated where the
+    // shapes agree (else instantiated anew), and runs; the next segment opens after the call. The same work in the
+    // same order: the same results, with one launch a segment. seg_abort ends a run without running the open
+    // segment (an exception inside it). The defaults run everything eagerly.
+    virtual void seg_begin(const q4_launch & l, int key) { (void) l; (void) key; }
+    virtual void seg_end(const q4_launch & l) { (void) l; }
+    virtual void seg_abort(const q4_launch & l) { (void) l; }
+    virtual uint64_t seg_graphs() const { return 0; }  // segment graphs launched, in all
 
     // ---- kernel families (design section 4; Q4_DEV_FAMILIES below lists them with their argument structs)
     virtual void mm(const q4_launch & l, const q4a_mm & a)             = 0;  // 4.2, 4.3: GEMV (T <= 8) or GEMM
@@ -292,19 +303,30 @@ struct gpu_backend_options {
     std::string        kv_type      = "f16";          // "f16", "q8", "f32"
     bool               mtp          = false;          // MTP block alongside (draft())
     bool               repeatable   = false;          // canonical paths only (5.3)
-    bool               graphs       = true;           // capture decode steps (6.3)
+    // decode graphs (6.3; q4_dev_ops::seg_begin): a small step's segments between the host's round trips recorded and
+    // replayed as graphs. Off by default: on two RTX 5060 Ti a decode step is bound by the routing's round trips, not
+    // by launches (the host keeps ahead of the GPU), and a replay's start costs what the launches did
+    bool               graphs       = false;
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
     int                lane_threads = 0;              // CPU lane threads (0: hardware threads - 1)
     int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     // KV streaming: the KV pages in pinned RAM (read in place by the GPU) but every sequence's newest kv_resident
     // cells in VRAM, older pages moving out as it grows. -1 auto (when the plan puts the KV pages in RAM: a long
-    // context VRAM is short for), 0 off (pages in VRAM, or all of them in RAM), 1 on
+    // context VRAM is short for), 0 off (pages in VRAM, or all of them in RAM), 1 on, 2 auto and also where the pages
+    // fit VRAM but not every routed expert does (the room they leave goes to experts)
     int                kv_streaming = -1;
     int64_t            kv_resident  = 0;              // cells a sequence keeps in VRAM when streaming (0: 16384)
     // tensor parallel: the large dense matrices' rows split over the first tp devices (q4w_options::tp); needs
     // devices with at least tp entries (the routed experts spread over all of them as with expert parallel)
     int                tp           = 1;
+    // the hot cache (q4_expert_tiers::adapt): after every adapt_every inputs (0: never) up to adapt_swaps experts move
+    // up a tier, RAM to VRAM and drive to RAM, as the routing shows them hot
+    // the expert profile: the hot order the tiers start from (--profile; MAYA_Q4_EXPERT_PROFILE wins), and where the
+    // run's routing counts are written as one when the backend closes (MAYA_Q4_EXPERT_PROFILE_OUT wins); empty: none
+    std::string        profile, profile_out;
+    int64_t            adapt_every  = 16;
+    int                adapt_swaps  = 256;
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

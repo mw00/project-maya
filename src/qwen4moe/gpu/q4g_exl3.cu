@@ -49,7 +49,7 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_out_entry(const 
 }
 
 int q4g_exl3_slices(const q4a_mm & a, int n_cu) {
-    const int nb   = a.w.n_out / 128;
+    const int nb   = (a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out) / 128;
     const int kt   = a.w.n_in / 16;
     const int want = 4 * (n_cu > 0 ? n_cu : 32);
     int       ks   = (want + nb - 1) / nb;

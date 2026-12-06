@@ -40,6 +40,9 @@ struct q4_wdesc {
     uint64_t                expert_stride = 0;        // bytes between experts of a 3-D tensor
     uint32_t                type          = 0;        // ggml type id (q4_gguf.h T_*)
     int32_t                 n_in = 0, n_out = 0;      // values per row, rows
+    // the rows a FITQ / EXL3 product's K-split is chosen for: a part of a split matrix (tensor parallel, by rows or
+    // by heads) has its whole matrix's, so each row sums in the order one device gives it (0: n_out)
+    int32_t                 ks_rows = 0;
     float                   scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
     // FITQ matrices (type q4::T_FITQ, q4_fitq.h; gpu/q4k_fitq.h): data (or experts[e]) is a record's span - its
     // out_signs, s_row and stream / byte parts - and fq the tensor's descriptor on this view's device (the host view's
@@ -119,6 +122,7 @@ struct q4a_mm {
     int32_t       n_tiles = 0;
     const int32_t * col_expert = nullptr;  // grouped FITQ product: the expert of each column position (with tiles)
     int32_t       tile_max = 0;         // grouped FITQ product: the most columns a tile has (<= 8: the GEMV form)
+    int32_t       ks_tiles = 0;         // grouped: the step's tiles over every device, for the K-split (0: n_tiles)
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts

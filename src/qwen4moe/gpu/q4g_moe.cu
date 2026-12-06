@@ -122,7 +122,7 @@ void q4g_moe_down(q4g_stream_t s, const q4a_moe & a) {
 void q4g_moe_count(q4g_stream_t s, const q4a_moe & a) {
     q4a_check_moe_dispatch(a);
     if (a.zero_counts) {
-        Q4G_CHECK(Q4G(MemsetAsync)(a.counts, 0, (size_t) a.n_expert * sizeof(int32_t), s));
+        q4g_memset_async(a.counts, 0, (size_t) a.n_expert * sizeof(int32_t), s);
     }
     auto * k = &q4k_moe_count_entry<q4g_moe_small_nt>;
     Q4_LAUNCH(k, dim3((unsigned) a.T), dim3((unsigned) q4g_moe_small_nt), 0, s, a);

@@ -75,6 +75,12 @@ struct backend_info {
     bool        kv_streaming  = false;
     int64_t     kv_resident   = 0;      // cells a sequence keeps in VRAM
     uint64_t    kv_host_bytes = 0;      // the KV pages' pinned RAM
+    // a GPU backend's devices and how it uses them (INFO gpus, tp, tp_heads, graphs, hot_cache): 0 GPUs on the CPU
+    int32_t     gpus          = 0;
+    int32_t     tp            = 1;      // tensor parallel over that many
+    bool        tp_heads      = false;  // by heads (else by the large matrices' rows)
+    bool        graphs        = false;  // decode graphs
+    bool        hot_cache     = false;  // experts move up a tier as the routing shows them hot
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -93,6 +99,7 @@ struct backend_counters {
     uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
     uint64_t expert_lookups = 0;  // expert-cache lookups
     uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t promotions     = 0;  // experts the hot cache moved up a tier (0 without one)
 };
 
 enum class logits_mode : uint8_t {

@@ -129,13 +129,18 @@ run_out run(q4::backend & b, const std::vector<int32_t> & p, int n_dec, int64_t 
     return o;
 }
 
-std::unique_ptr<q4::backend> make(const q4::model & m, const char * kv) {
+// adapt_every: the hot cache's period (-1: the backend's default)
+std::unique_ptr<q4::backend> make(const q4::model & m, const char * kv, int64_t adapt_every = -1) {
     q4::gpu_backend_options go;
     go.n_ctx      = 512;
     go.n_seq_max  = 2;
     go.n_ubatch   = 64;
     go.kv_type    = kv;
     go.repeatable = true;
+    if (adapt_every >= 0) {
+        go.adapt_every = adapt_every;
+        go.adapt_swaps = 64;
+    }
     return q4::make_gpu_backend(m, go);
 }
 
@@ -535,13 +540,16 @@ struct cfg {
     const char * name;
     const char * vram, * ram, * kv_ram;
     bool         profile, ram_tier, drive;
+    int64_t      adapt = -1;  // the hot cache's period (-1: the default; >= 0: run twice, the second on its moves)
 };
 const cfg k_cfgs[] = {
     {"50% of the experts in VRAM, the rest in RAM", "50", nullptr, nullptr, false, true, false},
     {"30% in VRAM by the profile, RAM 50% of the rest, the drive, KV pages in RAM", "30", "50", "1", true, true, true},
     {"every expert on the drive", "0", "0", nullptr, false, false, true},
+    {"30% in VRAM, RAM 50% of the rest, the drive, the hot cache after every call", "30", "50", nullptr, false, true,
+     true, 1},
 };
-constexpr unsigned k_all = 7;
+constexpr unsigned k_all = 15;
 
 // The all-in-VRAM reference of each KV type of `plan` (Q8_0: also chunked = one step and restore = the first run,
 // and the smoke bar against the F32 rows when F32 ran first), then the settings of its mask, each = the reference
@@ -629,9 +637,18 @@ void run_model(const std::string & name, const std::vector<std::pair<const char 
             }
             try {
                 const auto               t0 = std::chrono::steady_clock::now();
-                auto                     b  = make(*m, kv);
+                auto                     b  = make(*m, kv, c.adapt);
                 const auto               t1 = std::chrono::steady_clock::now();
                 const run_out            o  = run(*b, p, n_dec, V);
+                if (c.adapt >= 0) {  // the hot cache moved experts after each call: a second run reads them there
+                    const run_out o2 = run(*b, p, n_dec, V);
+                    const uint64_t promo = b->counters().promotions;
+                    std::printf("  %s KV, %s: %llu experts moved up a tier\n", kv, c.name, (unsigned long long) promo);
+                    CHECK(promo > 0, "%s %s: the hot cache moved no expert", name.c_str(), c.name);
+                    CHECK(o2.rows == ref.rows && o2.toks == ref.toks,
+                          "%s %s KV, %s: rows after the hot cache's moves differ (rel %.3e)", name.c_str(), kv, c.name,
+                          rel(o2.rows, ref.rows));
+                }
                 const q4::backend_info & bi = b->info();
                 const q4::backend_counters bc = b->counters();
                 std::printf("  %s KV, %s: %s; ring lookups %llu hits %llu (%.1f s + %.1f s)\n", kv, c.name,

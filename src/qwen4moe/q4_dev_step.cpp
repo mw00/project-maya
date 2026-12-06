@@ -389,16 +389,40 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
 namespace {
 
 // writes n bytes of data at off and zeroes the rest of the area (cap bytes)
-void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap) {
-    if (n > 0) {
-        std::memcpy(rec + off, data, n);
+}  // namespace
+
+void q4_step_builder::begin_record(uint8_t * rec) {
+    ranges_.clear();
+    if (rec != fill_rec_) {  // (another buffer: nothing known of it)
+        fill_.clear();
+        fill_rec_ = rec;
     }
-    if (cap > n) {
-        std::memset(rec + off + n, 0, cap - n);
-    }
+    ranges_.emplace_back(0u, q4_step_header_bytes);
 }
 
-}  // namespace
+// an area of the record: n bytes of data, then zeros to its cap (only as far as an earlier build into this buffer
+// left bytes; past that it holds zeros already)
+void q4_step_builder::put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap) {
+    if (cap == 0) {
+        return;
+    }
+    size_t     prev = cap;
+    const auto it   = fill_.find(off);
+    if (it != fill_.end()) {
+        prev = it->second;
+    }
+    if (n > 0 && data != rec + off) {
+        std::memmove(rec + off, data, n);
+    }
+    const size_t z = std::min(cap, std::max(prev, n));
+    if (z > n) {
+        std::memset(rec + off + n, 0, z - n);
+    }
+    fill_[off] = n;
+    if (z > 0) {
+        ranges_.emplace_back(off, (uint32_t) z);
+    }
+}
 
 q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8_t * rec) {
     const q4::hparams & hp    = m_.hp();
@@ -526,6 +550,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     h.off_ple       = lay_.off_ple;
     h.off_out       = lay_.off_out;
     h.off_mtp_h     = lay_.off_mtp_h;
+    begin_record(rec);
     std::memset(rec, 0, q4_step_header_bytes);
     std::memcpy(rec, &h, sizeof h);
 
@@ -665,6 +690,7 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     h.off_ple       = lay_.off_ple;
     h.off_out       = lay_.off_out;
     h.off_mtp_h     = lay_.off_mtp_h;
+    begin_record(rec);
     std::memset(rec, 0, q4_step_header_bytes);
     std::memcpy(rec, &h, sizeof h);
 

@@ -37,7 +37,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
+#include <vector>
 #include <string>
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -153,13 +155,9 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 // Q4_LAUNCH(kernel, grid, block, lds_bytes, stream, args...), in launch code only (never in a kernel body). A template
 // kernel with several template arguments is launched through a function pointer: `auto * k = &my_kernel<128, 4>;`.
 // SYCL launches through q4_sycl.h (q4s_range, q4s_lds_ptr).
-#    if defined(Q4_GPU_EMU)
-#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
-            hipLaunchKernelGGL(kernel, (grid), (block), (smem), (stream), __VA_ARGS__)
-#    else
-#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
-            kernel<<<(grid), (block), (smem), (stream)>>>(__VA_ARGS__)
-#    endif
+// While a run of decode-graph segments is open on the stream (q4g_seg_rec), the launch is recorded, not issued.
+#    define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
+        q4g_launch((kernel), dim3(grid), dim3(block), (size_t) (smem), (stream), __VA_ARGS__)
 
 // The group-local memory of a kernel, 16-byte aligned, in an entry point only: Q4_DYNAMIC_SMEM(unsigned char, lds);
 // then pass lds to the body. Its size is the lds_bytes of the launch (at most Q4_LDS_MAX).
@@ -795,6 +793,103 @@ inline q4g_error_t q4g_graph_instantiate(q4g_graph_exec_t * exec, q4g_graph_t gr
 #    else
     return hipGraphInstantiate(exec, graph, nullptr, nullptr, 0);
 #    endif
+}
+
+// the nodes a captured graph holds
+inline size_t q4g_graph_nodes(q4g_graph_t graph) {
+#    if defined(Q4_GPU_EMU)
+    return graph->nodes.size();
+#    else
+    size_t n = 0;
+    if (Q4G(GraphGetNodes)(graph, nullptr, &n) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
+        return 0;
+    }
+    return n;
+#    endif
+}
+
+// An instantiated graph made to run another graph of the same shape (the nodes' parameters updated in place, far
+// cheaper than instantiating); false when the shapes differ (then instantiate the new one)
+inline bool q4g_graph_update(q4g_graph_exec_t exec, q4g_graph_t graph) {
+#    if defined(Q4_GPU_EMU)
+    exec->nodes = graph->nodes;
+    return true;
+#    elif defined(Q4_GPU_CUDA)
+    cudaGraphExecUpdateResultInfo info{};
+    const bool ok = cudaGraphExecUpdate(exec, graph, &info) == cudaSuccess;
+#    else
+    hipGraphNode_t           bad = nullptr;
+    hipGraphExecUpdateResult r   = hipGraphExecUpdateSuccess;
+    const bool               ok  = hipGraphExecUpdate(exec, graph, &bad, &r) == hipSuccess;
+#    endif
+#    if !defined(Q4_GPU_EMU)
+    if (!ok) {
+        (void) Q4G(GetLastError)();
+    }
+    return ok;
+#    endif
+}
+
+// ---- decode graphs (q4g_ctx.cu seg_begin): while a run of segments is open on a queue, the launches on it, and its
+// copies and fills between memory the context allocated, are recorded here instead of issued, with their kernels,
+// shapes and argument bytes. At a cut the context replays the segment's graph of an earlier run when the record is
+// that run's, byte for byte; else it runs the recorded work (captured into the graph once the same record came twice
+// in a row). Issued in the same order with the same arguments either way: the same results.
+struct q4g_seg_rec {
+    q4g_stream_t                       s = nullptr;
+    std::vector<std::function<void()>> run;
+    std::vector<unsigned char>         sig;
+    template <class T> void put(const T & v) {
+        const unsigned char * b = reinterpret_cast<const unsigned char *>(&v);
+        sig.insert(sig.end(), b, b + sizeof(T));
+    }
+};
+
+// this thread's open record (null: none)
+inline q4g_seg_rec *& q4g_seg_cur() {
+    static thread_local q4g_seg_rec * p = nullptr;
+    return p;
+}
+
+#    if defined(__CUDACC__) || defined(__HIP__) || defined(Q4_GPU_EMU)
+template <class K, class... A>
+inline void q4g_launch_now(K k, dim3 g, dim3 b, size_t smem, q4g_stream_t s, A... a) {
+#        if defined(Q4_GPU_EMU)
+    q4emu::launch(k, g, b, smem, s, a...);
+#        else
+    k<<<g, b, smem, s>>>(a...);
+#        endif
+}
+
+template <class K, class... A>
+inline void q4g_launch(K k, dim3 g, dim3 b, size_t smem, q4g_stream_t s, A... a) {
+    q4g_seg_rec * r = q4g_seg_cur();
+    if (r == nullptr || r->s != s) {
+        q4g_launch_now(k, g, b, smem, s, a...);
+        return;
+    }
+    r->put(k);
+    r->put(g);
+    r->put(b);
+    r->put(smem);
+    (r->put(a), ...);
+    r->run.emplace_back([=]() { q4g_launch_now(k, g, b, smem, s, a...); });
+}
+#    endif
+
+// a fill of device memory on s, recorded as a launch is
+inline void q4g_memset_async(void * p, int v, size_t n, q4g_stream_t s) {
+    q4g_seg_rec * r = q4g_seg_cur();
+    if (r == nullptr || r->s != s) {
+        Q4G_CHECK(Q4G(MemsetAsync)(p, v, n, s));
+        return;
+    }
+    r->put('F');
+    r->put(p);
+    r->put(v);
+    r->put(n);
+    r->run.emplace_back([=]() { Q4G_CHECK(Q4G(MemsetAsync)(p, v, n, s)); });
 }
 
 // What the host needs to know about a device to pick kernels and launch shapes.

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <numeric>
 #include <string>
@@ -188,6 +189,7 @@ struct runner {
         a.n_tiles    = n_tiles;
         a.col_expert = col_expert;
         a.tile_max   = tile_max;
+        a.ks_tiles   = step_tiles;
         f.ops->mm(on != nullptr ? *on : f.L, a);
     }
 
@@ -229,11 +231,25 @@ struct runner {
 
     q4a_fb fb0(int32_t op) const {
         q4a_fb a{};
-        a.op   = op;
-        a.T    = (int32_t) T;
-        a.n0   = st.n0;
-        a.slot = st.slot;
-        a.hc   = (int32_t) d.hc;
+        a.op = op;
+        a.T  = (int32_t) T;
+        a.hc = (int32_t) d.hc;
+        // the step's first cell and slot only for the ops that read them: every other op's arguments then stay the
+        // same step after step, which a decode graph's replay needs (ops seg_begin)
+        switch (op) {
+            case q4fb_kv_write:
+            case q4fb_kv_stage:
+            case q4fb_attn:
+            case q4fb_qsa_pool:
+            case q4fb_qsa_keep:
+            case q4fb_qsa_score:
+            case q4fb_ple_conv:
+                a.n0   = st.n0;
+                a.slot = st.slot;
+                break;
+            default:
+                break;
+        }
         return a;
     }
 
@@ -400,6 +416,25 @@ struct runner {
     }
 
     // ---- gated DeltaNet (G9's kernels; q4_ref.cpp gdn_layer)
+    // the MoE routing's tables out to the first device from pinned memory (q4_fwd::pin): an async copy, which a
+    // decode graph's segment records (ops seg_begin); pageable and synchronous without the pinned area or room in it
+    uint64_t pin_at = 0;
+    // a MoE layer's grouped FITQ products: the tile width and the tiles of the whole step (every device's): each
+    // device's share then tiles and sums its columns as one device does (expert parallel's same bits)
+    int64_t step_tw    = 0;
+    int32_t step_tiles = 0;
+    void put_dev(void * dst, const void * src, size_t bytes) {
+        const uint64_t at = (pin_at + 15) / 16 * 16;
+        if (f.pin == nullptr || f.pin_probs + at + bytes > f.pin_bytes) {
+            f.ops->copy(f.L, dst, src, bytes);
+            return;
+        }
+        uint8_t * p = f.pin + f.pin_probs + at;
+        std::memcpy(p, src, bytes);
+        pin_at = at + bytes;
+        f.ops->copy(f.L, dst, p, bytes);
+    }
+
     // the helpers below launch on another device's compute queue while one of these lives (tensor parallel by heads)
     struct on_device {
         runner &  r;
@@ -795,7 +830,7 @@ struct runner {
         }
         q0.push_back(n1);
         // this device: the columns' input rows (token row of slot s: s / k0), gathered compactly, then over to X
-        f.ops->copy(f.L, X.idx0, idx.data(), idx.size() * sizeof(int32_t));
+        put_dev(X.idx0, idx.data(), idx.size() * sizeof(int32_t));
         q4a_fb g = fb0(q4fb_rows_gather);
         g.T      = (int32_t) n1;
         g.n      = (int32_t) d.E;
@@ -828,7 +863,7 @@ struct runner {
         };
         int32_t * g_tiles = nullptr, * g_cexp = nullptr;
         int32_t   n_tiles = 0;
-        const int64_t tw = fitq_tile_cols(n1, (int64_t) ex.size());
+        const int64_t tw = step_tw > 0 ? step_tw : fitq_tile_cols(n1, (int64_t) ex.size());
         if (grouped) {
             std::vector<int32_t> tiles, cexp((size_t) n1);
             for (size_t i = 0; i < ex.size(); ++i) {
@@ -879,7 +914,14 @@ struct runner {
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
         std::vector<float> probs((size_t) (T * ne));
-        f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
+        if (f.pin != nullptr && probs.size() * sizeof(float) <= f.pin_probs) {  // (pinned: async, then a sync)
+            f.ops->copy(f.L, f.pin, B(B_RL), probs.size() * sizeof(float));
+            f.ops->sync(f.L);
+            std::memcpy(probs.data(), f.pin, probs.size() * sizeof(float));
+        } else {
+            f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
+        }
+        pin_at = 0;  // (every copy out of the pinned area queued before has run: the router's rows are back)
         for (int64_t t = 0; t < T; ++t) {  // softmax (the reference's softmax_inplace at scale 1)
             float * x  = probs.data() + t * ne;
             float   mx = -INFINITY;
@@ -962,15 +1004,35 @@ struct runner {
                 cols[(size_t) at[(size_t) sel[(size_t) s]]++] = (int32_t) s;
             }
         }
-        f.ops->copy(f.L, f.dev_i32, cols.data(), cols.size() * sizeof(int32_t));
-        f.ops->copy(f.L, f.dev_f32, wts.data(), wts.size() * sizeof(float));
-        q4a_fb g = fb0(q4fb_moe_gather);
-        g.n      = (int32_t) d.E;
-        g.k0     = (int32_t) k0;
-        g.a      = B(B_CUR);
-        g.y      = B(B_XS);
-        f.fb->fb(f.L, g);
+        put_dev(f.dev_i32, cols.data(), cols.size() * sizeof(int32_t));
+        put_dev(f.dev_f32, wts.data(), wts.size() * sizeof(float));
+        // the routed columns' rows, gathered once the step's host copies are queued (a decode graph's segment then
+        // runs from here to the next layer's routing without a cut: ops seg_begin)
+        bool       gathered = false;
+        const auto gather   = [&]() {
+            if (gathered) {
+                return;
+            }
+            gathered = true;
+            q4a_fb g = fb0(q4fb_moe_gather);
+            g.n      = (int32_t) d.E;
+            g.k0     = (int32_t) k0;
+            g.a      = B(B_CUR);
+            g.y      = B(B_XS);
+            f.fb->fb(f.L, g);
+        };
         const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
+        {  // the step's tile width and tiles (step_tw), from every device's columns and experts
+            int64_t x_tot = 0;
+            for (int64_t e = 0; e < ne; ++e) {
+                x_tot += first[(size_t) e + 1] > first[(size_t) e] ? 1 : 0;
+            }
+            step_tw    = fitq_tile_cols(T * k0, x_tot);
+            step_tiles = 0;
+            for (int64_t e = 0; e < ne; ++e) {
+                step_tiles += (int32_t) ((first[(size_t) e + 1] - first[(size_t) e] + step_tw - 1) / step_tw);
+            }
+        }
         // expert parallel: the experts a further device holds run there first (it works while this device computes
         // the others); their results come back after this device's products
         std::vector<char>    elsewhere((size_t) ne, 0);
@@ -986,14 +1048,7 @@ struct runner {
         int32_t   n_tiles = 0;
         int64_t   tw      = 64;
         if (grouped) {
-            int64_t n_here = 0, x_here = 0;  // this device's columns and experts
-            for (int64_t e = 0; e < ne; ++e) {
-                if (!elsewhere[(size_t) e] && first[(size_t) e + 1] > first[(size_t) e]) {
-                    n_here += first[(size_t) e + 1] - first[(size_t) e];
-                    ++x_here;
-                }
-            }
-            tw = fitq_tile_cols(n_here, x_here);
+            tw = step_tw;  // (the step's: every device tiles its experts' columns alike)
             std::vector<int32_t> tiles, cexp((size_t) (T * k0));
             for (int64_t e = 0; e < ne; ++e) {
                 for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += tw) {
@@ -1008,13 +1063,15 @@ struct runner {
             n_tiles = (int32_t) (tiles.size() / 3);
             g_tiles = f.dev_grp;
             g_cexp  = f.dev_grp + 3 * (T * k0 + ne);
-            f.ops->copy(f.L, g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
-            f.ops->copy(f.L, g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
+            put_dev(g_tiles, tiles.data(), tiles.size() * sizeof(int32_t));
+            put_dev(g_cexp, cexp.data(), cexp.size() * sizeof(int32_t));
+            gather();
             if (n_tiles > 0) {  // (none: every routed expert is on a further device)
                 mm_grouped(L.gate_up_exps, B(B_XS), d.E, T * k0, B(B_GU), 2 * nff, f.dev_i32, g_tiles, n_tiles,
                            g_cexp, (int32_t) tw);
             }
         }
+        gather();
         for (int64_t e = 0; e < ne && !grouped; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n == 0 || elsewhere[(size_t) e]) {
@@ -1040,6 +1097,21 @@ struct runner {
                    f.dev_i32 + b);
             }
         }
+        // the shared expert (it reads the layer's input only): before the further devices' results are waited for,
+        // so this device works meanwhile
+        const bool sh = L.down_sh.data != nullptr;
+        if (sh) {
+            const int64_t nsh = L.up_sh.n_out;
+            if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
+                throw error("GPU backend: a shared expert without its gate or gate projection is not built");
+            }
+            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+        }
         for (size_t k = 0; k < f.ep.size(); ++k) {  // the further devices' results into their slot rows
             if (ep_n[k] == 0) {
                 continue;
@@ -1053,19 +1125,6 @@ struct runner {
             sc.a      = X.y0;
             sc.y      = B(B_DOWN);
             f.fb->fb(f.L, sc);
-        }
-        const bool sh = L.down_sh.data != nullptr;
-        if (sh) {
-            const int64_t nsh = L.up_sh.n_out;
-            if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
-                throw error("GPU backend: a shared expert without its gate or gate projection is not built");
-            }
-            mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-            mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
-            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-            mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
-            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
         }
         q4a_fb c = fb0(q4fb_moe_combine);
         c.n      = (int32_t) d.E;

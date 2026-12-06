@@ -545,7 +545,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             return;
         }
         if (q4::is_fitq_type(a.w.type)) {  // gpu/q4g_fitq.cu: its own input transform, product and output transform
-            const int ks = q4g_fitq_slices(a, n_cu(l.dev));
+            const int ks = q4g_fitq_slices(a, n_cu(0));  // (the first device's: another device's share sums alike)
             uint64_t  nx = 0, np = 0;
             q4g_fitq_scratch(a, ks, &nx, &np);
             float *   xh = grow(fq_x_, fq_xn_, l.dev, nx);
@@ -554,7 +554,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb {
             return;
         }
         if (q4::is_exl3_type(a.w.type)) {  // gpu/q4g_exl3.cu: its own input transform, product and output transform
-            const int ks = q4g_exl3_slices(a, n_cu(l.dev));
+            const int ks = q4g_exl3_slices(a, n_cu(0));
             float *   xh = grow(x3_x_, x3_xn_, l.dev, (uint64_t) 8 * (uint64_t) a.w.n_in);
             float *   pt = ks > 1 ? grow(x3_p_, x3_pn_, l.dev, (uint64_t) ks * 8 * (uint64_t) a.w.n_out) : nullptr;
             q4g_exl3_mm(s, a, ks, xh, pt);

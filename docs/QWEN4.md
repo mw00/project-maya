@@ -145,7 +145,9 @@ block are in the same file, so the engram-table and MTP-file options do not appl
 
 How the engine reads FITQ and what it was checked against is in [qwen4moe/FITQ.md](qwen4moe/FITQ.md): against the BF16
 model (2,044 WikiText-2 positions) mean KL 0.062 and the same top token 90 %, as good as FITQ's own reference. On two
-RTX 5060 Ti 16 GB (`--gpus 0,1`: every expert in VRAM) it reads a 4K-token prompt in 14 s and writes 28-37 tokens/s.
+RTX 5060 Ti 16 GB (`--gpus 0,1 --tp 2`: the heads split, every expert in VRAM) it reads a 4K-token prompt in 12.7 s
+and writes 23-41 tokens/s; on one of them (experts in RAM, the hot cache moving the busy ones into VRAM) 18.6 s and
+17.5-24.7 tokens/s.
 
 ## Setting it up
 
@@ -259,11 +261,14 @@ and `/health`.
 
 **Being finished** - in progress, and they come before this engine merges:
 
-- **The GPU backends**: NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). The engine computes on the CPU today, and the
-  setup says so in one line whatever card the PC has.
-- **The real files**: no answer has come from a real quant yet - the tests run on the tiny GGUFs, and a real file is
-  read as far as its header. Every one of the 23 must load and answer before the merge (plan step 9, D3).
-- **Drafting**: the MTP block is read from every main file and `--drafting` is taken, but no token is drafted yet.
+- **The GPU backends**: NVIDIA (CUDA) runs here - one GPU or several (`--gpus 0,1`: expert parallel; `--tp N`: the
+  heads split), KV streaming, the hot cache, decode graphs ([qwen4moe/FITQ.md](qwen4moe/FITQ.md) 5); AMD (HIP)
+  shares its code and is not run on hardware yet; Intel Arc (SYCL) runs text, not the FITQ quant.
+- **The real files**: the FITQ 4.0 bpw quant, the EXL3 4.0 bpw quant and unsloth's UD-Q4_K_XL answer on this
+  branch (FITQ: KL 0.062 against BF16); every one of the 23 GGUF quants must load and answer before the merge (plan
+  step 9, D3).
+- **Drafting**: MTP and prompt-lookup drafting work on the CPU and the GPU (the same greedy tokens as without);
+  `--drafting auto` drafts on a GPU and measures each choice when the server sends draft ids.
 - **Pictures**: the tower and the mmproj loader are here and tested, but the engine has no `--mmproj` flag yet.
 
 **These may follow the merge** (plan section 6, D3):
@@ -276,8 +281,6 @@ and `/health`.
 
 **Also not on this branch:**
 
-- one answer at a time (`--parallel` takes a number; this build runs one conversation);
-- tensor parallel and expert parallel (`--tp`, `--ep`);
 - control vectors (`cvec`) and the refusal-ablation flags;
 - prompt-lookup (suffix n-gram) drafting;
 - another engram table, or the Q8_0 MTP file: `--qwen4moe-engram` and `--qwen4moe-mtp q8` need `--ple` and `--mtp` in

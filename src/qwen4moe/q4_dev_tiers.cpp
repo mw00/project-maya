@@ -120,6 +120,7 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.experts_vram_pct = env_int("MAYA_Q4_GPU_EXPERTS_VRAM", 0, 100, -1);
     k.experts_ram_pct  = env_int("MAYA_Q4_GPU_EXPERTS_RAM", 0, 100, -1);
     k.kv_ram           = env_int("MAYA_Q4_GPU_KV_RAM", 0, 1, -1);
+    k.kv_more          = env_int("MAYA_Q4_KV_MORE", 0, 1, 0) == 1;
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
     if (const char * p = std::getenv("MAYA_Q4_EXPERT_PROFILE")) {
         k.profile = p;
@@ -248,6 +249,11 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     if (k.kv_stream == 1 && need.kv_window > 0 && need.kv > need.kv_window) {
         s.kv_ram = true;  // streaming asked for: the pages in RAM, the window in VRAM
     }
+    if (k.kv_more && k.kv_stream < 0 && k.kv_ram < 0 && !s.kv_ram && need.kv_window > 0 &&
+        need.kv > need.kv_window && room_kv < w_all &&
+        need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2) {
+        s.kv_ram = true;  // the pages fit, the experts do not: the window in VRAM, the rest of the room to experts
+    }
     s.kv_stream              = s.kv_ram && k.kv_stream != 0 && need.kv_window > 0 && need.kv_window < need.kv;
     const uint64_t dev_other = need.fixed + (s.kv_ram ? (s.kv_stream ? need.kv_window : 0) : need.kv);
     if (s.usable < dev_other + w_fixed) {
@@ -288,7 +294,12 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 
     // pass 2: the experts in hot order within the budget; the RAM tier within the pin budget, less the drive tier's
     // ring when experts are left to the drive (q4_expert_tiers pins the ring before the RAM tier can be short of it)
-    wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    try {  // (a profile of another shape - the MTP block planned or not, another model - is left out, with a note)
+        wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    } catch (const std::exception & e) {
+        wo.hot.clear();
+        s.notes.push_back(std::string("the expert profile is not used: ") + e.what());
+    }
     p1     = q4w_plan();
     s.hot  = wo.hot;
     wo.budget.assign(1, budget);
@@ -362,8 +373,12 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         tb.off    = layer_bytes_[(size_t) t.layer];
         tb.dtable = t.dtable;
         tb.addr.assign(n_expert_, nullptr);
+        tb.cap.assign(n_expert_, t.expert_bytes);
         for (size_t x = 0; x < t.expert_ptrs.size() && x < n_expert_; ++x) {
             tb.addr[x] = t.expert_ptrs[x];
+            if (t.expert_ptrs[x] != nullptr) {
+                tb.cap[x] = t.expert_size(x);
+            }
         }
         layer_bytes_[(size_t) t.layer] += rup(t.expert_bytes, k_al);
         by_table_[t.dtable] = tabs_.size();
@@ -503,9 +518,18 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     for (size_t x = 0; x < n_all; ++x) {
         ++n_[(int) tier_[x]];
     }
-    // the plan says what the tiers hold now
+    sync_tiers_to_plan();
+    const q4_launch l{0, q4_queue_compute};
+    for (table & tb : tabs_) {
+        write_table(l, tb);
+    }
+    ops_.sync(l);
+}
+
+// the plan says what the tiers hold now
+void q4_expert_tiers::sync_tiers_to_plan() {
     for (uint32_t il = 0; il < n_planned_; ++il) {
-        for (q4w_views * v : {&plan.host, &plan.dev}) {
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
             if (il < v->layers.size()) {
                 q4w_layer & L = v->layers[il];
                 for (size_t e = 0; e < L.expert_tier.size() && e < n_expert_; ++e) {
@@ -514,11 +538,149 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             }
         }
     }
-    const q4_launch l{0, q4_queue_compute};
-    for (table & tb : tabs_) {
-        write_table(l, tb);
+}
+
+int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
+    const size_t n_all = (size_t) n_planned_ * n_expert_;
+    if (max_swaps <= 0 || tabs_.empty() || n_all == 0) {
+        return 0;
     }
-    ops_.sync(l);
+    if (heat_.size() != n_all) {
+        heat_.assign(n_all, 0.0f);
+        counts_seen_.assign(n_all, 0);
+    }
+    for (size_t x = 0; x < n_all; ++x) {
+        heat_[x]        = 0.5f * heat_[x] + (float) (counts_[x] - counts_seen_[x]);
+        counts_seen_[x] = counts_[x];
+    }
+    // per layer: its lower tier's hottest against its upper tier's coldest, pair by pair while the gain holds
+    struct swap_t {
+        float    gain;
+        uint32_t il, up, down;  // up: the expert that moves up, down: the one that gives its place
+        bool     vram;          // RAM -> VRAM (else drive -> RAM)
+    };
+    std::vector<swap_t> cand;
+    std::vector<uint32_t> lo, hi;
+    for (uint32_t il = 0; il < n_planned_; ++il) {
+        if (layer_tabs_[il].empty()) {
+            continue;
+        }
+        const float * h = heat_.data() + (size_t) il * n_expert_;
+        for (int pass = 0; pass < 2; ++pass) {  // RAM -> VRAM, drive -> RAM
+            const q4w_tier from = pass == 0 ? q4w_tier::ram : q4w_tier::file;
+            const q4w_tier to   = pass == 0 ? q4w_tier::vram : q4w_tier::ram;
+            lo.clear();
+            hi.clear();
+            for (uint32_t e = 0; e < n_expert_; ++e) {
+                const q4w_tier t = tier_[(size_t) il * n_expert_ + e];
+                if (t == from) {
+                    lo.push_back(e);
+                } else if (t == to) {
+                    hi.push_back(e);
+                }
+            }
+            std::sort(lo.begin(), lo.end(),
+                      [h](uint32_t a, uint32_t b) { return h[a] > h[b] || (h[a] == h[b] && a < b); });
+            std::sort(hi.begin(), hi.end(),
+                      [h](uint32_t a, uint32_t b) { return h[a] < h[b] || (h[a] == h[b] && a < b); });
+            for (size_t i = 0; i < lo.size() && i < hi.size(); ++i) {
+                const float gain = h[lo[i]] - h[hi[i]];
+                if (gain <= 1.0f) {
+                    break;
+                }
+                cand.push_back({gain, il, lo[i], hi[i], pass == 0});
+            }
+        }
+    }
+    if (cand.empty()) {
+        return 0;
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const swap_t & a, const swap_t & b) { return a.gain > b.gain; });
+    std::vector<uint8_t>  dirty(tabs_.size(), 0), touched(n_all, 0);
+    bool                  drained = false;
+    std::vector<copy_job> jobs;
+    int                   made = 0;
+    for (const swap_t & s : cand) {
+        const size_t xu = (size_t) s.il * n_expert_ + s.up, xd = (size_t) s.il * n_expert_ + s.down;
+        if (made >= max_swaps) {
+            break;
+        }
+        if (touched[xu] || touched[xd]) {  // (an expert moves once a call)
+            continue;
+        }
+        bool fits = true;  // up's bytes fit down's place in every tensor of the layer
+        for (size_t ti : layer_tabs_[s.il]) {
+            fits = fits && tabs_[ti].t->expert_size(s.up) <= tabs_[ti].cap[s.down];
+        }
+        if (!fits) {
+            continue;
+        }
+        if (s.vram) {
+            // up's pinned bytes and down's VRAM slot exchange: down -> scratch, up -> down's slot, scratch -> up's
+            // old place, queued in that order on l. The scratch is device memory: every copy then has the device on
+            // one side and keeps the queue's order (a host-to-host copy may run on the host at once)
+            if (scratch_ == nullptr) {
+                uint64_t sb = 0;
+                for (uint64_t b : layer_bytes_) {
+                    sb = std::max(sb, b);
+                }
+                try {
+                    scratch_ = static_cast<uint8_t *>(ops_.alloc(l.dev, (size_t) sb, q4_mem::device));
+                } catch (const std::exception &) {
+                    continue;  // (no device room: the tiers stay as they are)
+                }
+            }
+            for (size_t ti : layer_tabs_[s.il]) {
+                table &         tb = tabs_[ti];
+                const uint8_t * v  = tb.addr[s.down];
+                const uint8_t * r  = tb.addr[s.up];
+                const uint64_t  nd = tb.t->expert_size(s.down), nu = tb.t->expert_size(s.up);
+                ops_.copy(l, scratch_ + tb.off, v, (size_t) nd);
+                ops_.copy(l, const_cast<uint8_t *>(v), r, (size_t) nu);
+                ops_.copy(l, const_cast<uint8_t *>(r), scratch_ + tb.off, (size_t) nd);
+                tb.addr[s.up]   = v;
+                tb.addr[s.down] = r;
+                std::swap(tb.cap[s.up], tb.cap[s.down]);
+                dirty[ti] = 1;
+            }
+            tier_[xu] = q4w_tier::vram;
+            tier_[xd] = q4w_tier::ram;
+        } else {
+            // down's pinned place takes up's bytes from the mapped file; down goes to the drive
+            if (!drained) {
+                ops_.sync(l);  // (the work queued before may read the place, or up's ring slot)
+                drained = true;
+            }
+            const int32_t w = where_[xu];
+            if (w >= 0) {  // up was in the ring: its slot is free again
+                slot_owner_[(size_t) w] = -1;
+                where_[xu]              = -1;
+            }
+            for (size_t ti : layer_tabs_[s.il]) {
+                table &   tb = tabs_[ti];
+                uint8_t * p  = const_cast<uint8_t *>(tb.addr[s.down]);
+                jobs.push_back({p, tb.t->expert_src(s.up), tb.t->expert_size(s.up)});
+                tb.addr[s.up]   = p;
+                tb.addr[s.down] = nullptr;
+                tb.cap[s.up]    = tb.cap[s.down];
+                tb.cap[s.down]  = tb.eb;
+                dirty[ti]       = 1;
+            }
+            tier_[xu] = q4w_tier::ram;
+            tier_[xd] = q4w_tier::file;
+        }
+        touched[xu] = touched[xd] = 1;
+        ++promotions_;
+        ++made;
+    }
+    run_copies(jobs, threads_);
+    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+        if (dirty[ti]) {
+            write_table(l, tabs_[ti]);
+        }
+    }
+    sync_tiers_to_plan();
+    return made;
 }
 
 q4_expert_tiers::~q4_expert_tiers() {
@@ -532,6 +694,13 @@ q4_expert_tiers::~q4_expert_tiers() {
 }
 
 void q4_expert_tiers::release_all() noexcept {
+    if (scratch_ != nullptr) {
+        try {
+            ops_.release(0, scratch_, q4_mem::device);
+        } catch (...) {
+        }
+        scratch_ = nullptr;
+    }
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
             ops_.release(0, it->first, q4_mem::host_mapped);

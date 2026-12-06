@@ -274,7 +274,14 @@ class dev_backend final : public q4::backend {
         wo.embd    = 0;
         wo.backend = di.backend;
         q4_mem_knobs knobs = q4_mem_knobs_env();
-        knobs.kv_stream    = opt.kv_streaming;
+        if (knobs.profile.empty()) {
+            knobs.profile = opt.profile;
+        }
+        if (knobs.profile_out.empty()) {
+            knobs.profile_out = opt.profile_out;
+        }
+        knobs.kv_stream    = opt.kv_streaming == 2 ? -1 : opt.kv_streaming;
+        knobs.kv_more      = knobs.kv_more || opt.kv_streaming == 2;
         // tensor parallel by heads: one device's local state and step buffers (its pages: kv_bytes on the first device,
         // b_pages_loc or its window on the others)
         uint64_t htp_bytes = 0;
@@ -374,6 +381,11 @@ class dev_backend final : public q4::backend {
         f_.kraw_off = kraw_off_;
 
         f_.ops       = ops_.get();
+        {  // decode graphs (opt.graphs, or MAYA_Q4_GPU_GRAPHS=1 / 0) where the device library replays them
+            const char * gv = std::getenv("MAYA_Q4_GPU_GRAPHS");
+            const bool   on = gv != nullptr ? std::string(gv) == "1" : opt.graphs;
+            graphs_         = on && di.graphs;
+        }
         f_.fb        = fb_;
         f_.m         = &m;
         f_.plan      = &plan_;
@@ -417,6 +429,16 @@ class dev_backend final : public q4::backend {
         // a grouped FITQ product's tiles and its columns' experts (gpu/q4k_fitq.h): small, kept for every model
         f_.dev_grp = static_cast<int32_t *>(take(sizeof(int32_t) * 4 * ((uint64_t) Tc_ * k0 + (uint64_t) hp.n_expert)));
         f_.logits  = static_cast<float *>(take(b_logit));
+        {  // the MoE routing's round trip through pinned memory (q4_fwd::pin): the router's rows, then the tables
+            f_.pin_probs = (4 * (uint64_t) Tc_ * hp.n_expert + 255) / 256 * 256;
+            f_.pin_bytes = f_.pin_probs + 4 * (6 * (uint64_t) Tc_ * (uint64_t) k0 + 3 * (uint64_t) hp.n_expert) + 4096;
+            try {
+                f_.pin = static_cast<uint8_t *>(ops_->alloc(0, (size_t) f_.pin_bytes, q4_mem::host_pinned));
+                pin_ = f_.pin;
+            } catch (const std::exception &) {
+                f_.pin = nullptr;  // (the pageable copies then)
+            }
+        }
         for (int dv = 1; dv <= n_ep; ++dv) {
             q4_fwd_ep X;
             X.dev   = dv;
@@ -565,6 +587,11 @@ class dev_backend final : public q4::backend {
         info_.embd_input    = false;
         info_.mtp           = mtp_;
         info_.kv_streaming  = kv_win_ > 0;
+        info_.gpus          = ops_->n_devices();
+        info_.tp            = std::max(1, opt.tp);
+        info_.tp_heads      = htp_n_ > 1;
+        info_.graphs        = graphs_;
+        info_.hot_cache     = opt.adapt_every > 0 && opt.adapt_swaps > 0 && tiers_->n_ram() + tiers_->n_file() > 0;
         info_.kv_resident   = (int64_t) kv_win_ * kl_.page_cells;
         info_.kv_host_bytes = kv_host_;
         for (int dv = 1; dv <= n_ep; ++dv) {
@@ -610,6 +637,14 @@ class dev_backend final : public q4::backend {
             } catch (...) {
             }
         }
+        for (void * p : {static_cast<void *>(pin_), static_cast<void *>(pin_logits_)}) {
+            if (p != nullptr) {
+                try {
+                    ops_->release(0, p, q4_mem::host_pinned);
+                } catch (...) {
+                }
+            }
+        }
         try {
             tiers_.reset();  // the RAM tier, the ring, the KV pages in RAM (and the profile when asked)
         } catch (...) {
@@ -648,6 +683,7 @@ class dev_backend final : public q4::backend {
         q4::backend_counters c = counters_;
         c.expert_hits          = tiers_->hits();  // the drive tier's ring
         c.expert_lookups       = tiers_->lookups();
+        c.promotions           = tiers_->promotions();
         return c;
     }
 
@@ -827,14 +863,11 @@ class dev_backend final : public q4::backend {
                 si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
-                for (size_t k = 1; k < f_.htp.size(); ++k) {  // (tensor parallel by heads: the record there too)
-                    ops_->copy_peer(f_.htp[k].dev, f_.htp[k].rec, 0, f_.rec, builder_->layout().bytes);
-                }
-                q4_dev_forward_step(f_, st);
+                upload_record(rec);
+                graph_step(T, 0, [&] { q4_dev_forward_step(f_, st); });
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
-                    ops_->copy(L_, dst, f_.logits, (size_t) (n_out * V) * sizeof(float));
+                    read_logits(dst, (size_t) (n_out * V));
                 }
                 for (size_t k = 0; k < tap_ids_.size(); ++k) {
                     std::vector<float> & tr  = taps_[seq][k];
@@ -862,6 +895,13 @@ class dev_backend final : public q4::backend {
         }
         pages_->truncate(seq, S.cells.size());
         upload_pages(false);
+        // the hot cache: after enough routed inputs the hottest experts move up a tier (queued after this call's
+        // work; the next call's steps read them where they are then)
+        adapt_seen_ += res.n_done;
+        if (opt_.adapt_every > 0 && adapt_seen_ >= opt_.adapt_every) {
+            adapt_seen_ = 0;
+            tiers_->adapt(L_, opt_.adapt_swaps);
+        }
         if (res.n_done == in.n && opt.logits_out != nullptr) {
             if (opt.logits == q4::logits_mode::none) {
                 opt.logits_out->clear();
@@ -1096,9 +1136,9 @@ class dev_backend final : public q4::backend {
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
                 uint8_t *     rec = align16(rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                ops_->copy(L_, f_.rec, rec, builder_->layout().bytes);
-                q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]);
-                ops_->copy(L_, lg.data(), f_.logits, (size_t) V * sizeof(float));
+                upload_record(rec);
+                graph_step(1, 1, [&] { q4_dev_mtp_step(f_, st, h[i & 1], h[(i + 1) & 1]); });
+                read_logits(lg.data(), (size_t) V);
                 const int64_t k = std::min<int64_t>(10, V);
                 std::iota(ord.begin(), ord.end(), 0);
                 std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int32_t a, int32_t b) {
@@ -1747,6 +1787,58 @@ class dev_backend final : public q4::backend {
     void htp_pull(int32_t seq) const { htp_move(seq, true); }
     void htp_push(int32_t seq) const { htp_move(seq, false); }
 
+    // the record the builder just wrote to the device (and, tensor parallel by heads, to every device's copy): only
+    // the ranges it wrote (q4_step_builder::last_ranges), which keeps each copy equal to the host's buffer
+    void upload_record(const uint8_t * rec) {
+        for (const auto & r : builder_->last_ranges()) {
+            ops_->copy(L_, f_.rec + r.first, rec + r.first, r.second);
+        }
+        for (size_t k = 1; k < f_.htp.size(); ++k) {
+            for (const auto & r : builder_->last_ranges()) {
+                ops_->copy_peer(f_.htp[k].dev, f_.htp[k].rec + r.first, 0, f_.rec + r.first, r.second);
+            }
+        }
+    }
+
+    // n floats of the logits rows back to the host: through pinned memory when they fit it (a pageable copy is staged
+    // by the runtime: a decode step's one row took 1.6 ms that way, 0.2 ms pinned)
+    void read_logits(float * dst, size_t n) {
+        if (pin_logits_ == nullptr && !pin_logits_tried_) {
+            pin_logits_tried_ = true;
+            try {
+                pin_logits_ = static_cast<float *>(
+                    ops_->alloc(0, sizeof(float) * (size_t) 8 * (size_t) m_.hp().n_vocab, q4_mem::host_pinned));
+            } catch (const std::exception &) {
+                pin_logits_ = nullptr;
+            }
+        }
+        if (pin_logits_ == nullptr || n > (size_t) 8 * (size_t) m_.hp().n_vocab) {
+            ops_->copy(L_, dst, f_.logits, n * sizeof(float));
+            return;
+        }
+        ops_->copy(L_, pin_logits_, f_.logits, n * sizeof(float));
+        ops_->sync(L_);
+        std::memcpy(dst, pin_logits_, n * sizeof(float));
+    }
+
+    // A step of T inputs: a small one (a decode step, a draft, a check of drafts) runs as decode graphs - captured in
+    // segments between the host's round trips (the routing) and replayed (q4_dev_ops::seg_begin): the same kernels,
+    // one launch a segment; a prompt step runs eagerly. kind: 0 the trunk's step, 1 the MTP block's.
+    template <class F> void graph_step(int64_t T, int kind, F && run) {
+        if (!graphs_ || T > 8) {
+            run();
+            return;
+        }
+        ops_->seg_begin(L_, (int) (kind * 64 + T));
+        try {
+            run();
+        } catch (...) {
+            ops_->seg_abort(L_);
+            throw;
+        }
+        ops_->seg_end(L_);
+    }
+
     void * ep_take(int dev, uint64_t bytes) {
         void * p = ops_->alloc(dev, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         ep_allocs_.emplace_back(dev, p);
@@ -1850,6 +1942,11 @@ class dev_backend final : public q4::backend {
     uint64_t                         kraw_need_ = 0;  // what the memory plan leaves for the raw indexer keys
     q4::backend_info                 info_;
     q4::backend_counters             counters_;
+    int64_t                          adapt_seen_ = 0;  // inputs since the hot cache's last adapt
+    bool                             graphs_     = false;  // decode graphs (graph_step)
+    uint8_t *                        pin_        = nullptr;  // q4_fwd::pin (released with the backend)
+    float *                          pin_logits_ = nullptr;  // read_logits' pinned rows
+    bool                             pin_logits_tried_ = false;
 };
 
 }  // namespace

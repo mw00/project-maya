@@ -271,6 +271,9 @@ struct args {
     int                      kv_streaming = -1;  // --kv-streaming auto|on|off (a GPU backend's)
     int                      tp           = 1;   // --tp N: tensor parallel over the first N of --gpus
     int64_t                  kv_resident  = 0;   // --kv-resident N: cells a sequence keeps in VRAM when streaming
+    int64_t                  adapt_every  = 16;  // --adapt-every N: the hot cache's period in inputs (0, --no-promote)
+    int                      adapt_swaps  = 256; // --adapt-swaps N: experts moved up a tier at most a period
+    bool                     graph        = false;  // --graph: decode graphs (--no-graph: eager, the default)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -364,9 +367,15 @@ const char * const USAGE =
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
     "  --gpus L                 the GPU backend's devices, e.g. 0,1; two or more spread the routed experts over\n"
     "                           them (expert parallel); unused on the CPU backend\n"
-    "  --kv-streaming auto|on|off  the KV pages in pinned RAM with every sequence's newest --kv-resident cells in\n"
-    "                           VRAM (auto: when VRAM is short of a long context's pages); a GPU backend's\n"
+    "  --kv-streaming auto|more|on|off  the KV pages in pinned RAM with every sequence's newest --kv-resident\n"
+    "                           cells in VRAM (auto: when VRAM is short of a long context's pages; more: also\n"
+    "                           when the pages fit but the routed experts do not); a GPU backend's\n"
     "  --kv-resident N          cells a sequence keeps in VRAM when streaming (default 16384)\n"
+    "  --adapt-every N, --adapt-swaps M, --no-promote   the hot cache: every N inputs (default 16) up to M\n"
+    "                           experts (default 256) move up a tier, RAM to VRAM, drive to RAM, as routing\n"
+    "                           shows them hot (the same results; a GPU backend's)\n"
+    "  --graph, --no-graph      decode graphs: a decode step's segments replayed as CUDA / HIP graphs (the same\n"
+    "                           results; off by default: no faster on two RTX 5060 Ti, see QWEN4.md)\n"
     "  --tp N                   tensor parallel over the first N of --gpus: the attention and linear layers' heads\n"
     "                           (each GPU its heads' K/V and state) and the output head's rows (where the heads\n"
     "                           cannot split, the large dense matrices' rows); the routed experts as with --gpus\n"
@@ -782,11 +791,32 @@ std::string parse_args(int argc, char ** argv, args & a) {
             }
             a.tp = (int) n;
         } else if (f == "--kv-streaming") {
-            if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "1" && v != "0")) {
-                return "--kv-streaming needs auto, on or off";
+            if (!value(v) || (v != "auto" && v != "more" && v != "on" && v != "off" && v != "1" && v != "0")) {
+                return "--kv-streaming needs auto, more, on or off";
             }
-            a.kv_streaming = v == "auto" ? -1 : (v == "on" || v == "1") ? 1 : 0;
+            a.kv_streaming = v == "auto" ? -1 : v == "more" ? 2 : (v == "on" || v == "1") ? 1 : 0;
             a.glm_only.push_back(f + " " + v);  // (logged as ignored on the CPU backend: PROTOCOL.md 1.1)
+        } else if (f == "--adapt-every" || f == "--adapt-swaps") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return f + " needs a number";
+            }
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 0 || n > (1ll << 30)) {
+                return f + " needs a number, 0 or more (0: no hot cache)";
+            }
+            if (f == "--adapt-every") {
+                a.adapt_every = (int64_t) n;
+            } else {
+                a.adapt_swaps = (int) n;
+            }
+            a.glm_only.push_back(f + " " + v);
+        } else if (f == "--graph" || f == "--no-graph") {
+            a.graph = f == "--graph";
+            a.glm_only.push_back(f);
+        } else if (f == "--no-promote") {
+            a.adapt_every = 0;
+            a.glm_only.push_back(f);
         } else if (f == "--kv-resident") {
             char * end = nullptr;
             if (!value(v)) {
@@ -1201,6 +1231,23 @@ int run(int argc, char ** argv) {
             g.kv_streaming = a.kv_streaming;
             g.tp           = a.tp;
             g.kv_resident  = a.kv_resident;
+            g.adapt_every  = a.adapt_every;
+            g.profile      = a.profile;
+            // what this run's routing learns, beside the calibration store (tools/qwen4moe_cal.py profile_path: the
+            // store qwen4moe-calibration[-<quant>].txt, the profile expert-profile[-<quant>].bin)
+            if (!a.ignore_cal && !a.cal_file.empty()) {
+                const std::string dir  = a.cal_file.find('/') != std::string::npos
+                                             ? a.cal_file.substr(0, a.cal_file.rfind('/') + 1)
+                                             : std::string();
+                std::string       stem = a.cal_file.substr(dir.size());
+                stem                   = stem.substr(0, stem.rfind('.'));
+                const std::string base = "qwen4moe-calibration";
+                g.profile_out = dir + (stem.rfind(base + "-", 0) == 0
+                                           ? "expert-profile-" + stem.substr(base.size() + 1) + ".bin"
+                                           : std::string("expert-profile.bin"));
+            }
+            g.graphs       = a.graph;
+            g.adapt_swaps  = a.adapt_swaps;
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1399,13 +1446,15 @@ int run(int argc, char ** argv) {
         }
         say("maya-qwen4moe: " + s + ": unused, the CPU backend places nothing on a GPU");
     }
-    if (!a.profile.empty()) {
+    if (!a.profile.empty() && a.backend != gpu_name) {
         say("maya-qwen4moe: --profile " + a.profile + ": the CPU backend keeps no expert profile (the setup names the "
             "one a GPU backend learns beside the calibration store), ignored");
     }
     for (const std::string & g : a.glm_only) {
-        if (a.backend == gpu_name && (g.rfind("--kv-streaming ", 0) == 0 || g.rfind("--kv-resident ", 0) == 0)) {
-            continue;  // the GPU backend's own (KV streaming)
+        if (a.backend == gpu_name && (g.rfind("--kv-streaming ", 0) == 0 || g.rfind("--kv-resident ", 0) == 0 ||
+                                      g.rfind("--adapt-", 0) == 0 || g == "--no-promote" || g == "--graph" ||
+                                      g == "--no-graph")) {
+            continue;  // the GPU backend's own (KV streaming, the hot cache)
         }
         say("maya-qwen4moe: " + g + ": a GLM engine's flag (the Models page writes it into a config it takes for "
             "GLM's), ignored");
@@ -1424,7 +1473,7 @@ int run(int argc, char ** argv) {
         rq.min_p        = a.spec_min_p;
         rq.min_p_given  = a.spec_min_p_given;
         rq.cal_file     = a.ignore_cal ? std::string() : a.cal_file;
-        rq.backend_name = "cpu";
+        rq.backend_name = a.backend == gpu_name ? gpu_name : std::string("cpu");  // (auto drafts by default on a GPU)
         rq.engine       = q4::engine_version();
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;

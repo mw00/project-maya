@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -257,7 +258,17 @@ class q4_step_builder {
     // prefetch of 4.10: the top candidates, before sampling). Nothing without PLE or without a cache.
     void prefetch_next(const q4_cells & cells, const int32_t * cand, int n_cand);
 
+    // The byte ranges (offset, bytes) the last build or build_draft wrote: the header, and of every area its rows
+    // and what an earlier build into the same buffer had left past them (zeroed now). A device copy kept equal to the
+    // buffer stays equal when only these are copied (a decode step's record is a few KiB of its 8 MiB).
+    const std::vector<std::pair<uint32_t, uint32_t>> & last_ranges() const { return ranges_; }
+
   private:
+    void begin_record(uint8_t * rec);
+    void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges_;
+    std::unordered_map<uint32_t, size_t>      fill_;  // per area: the bytes an earlier build may have left nonzero
+    const uint8_t *                           fill_rec_ = nullptr;
     const q4::model &       m_;
     q4_step_options         opt_;
     q4_ple_cache *          ple_ = nullptr;

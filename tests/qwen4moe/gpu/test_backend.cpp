@@ -750,6 +750,50 @@ void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
     std::printf("  %-28s state written, read, copied and restored: the same bits\n", "tensor parallel (heads)");
 }
 
+// Decode graphs (gpu_backend_options::graphs; ops seg_begin) and copies between devices without peer access (the
+// bounce slots, MAYA_Q4_GPU_NO_PEER=1): one device with graphs, and two devices with both, against one device eager -
+// prompt rows and n_dec greedy decode rows bit for bit (from the third decode step on a segment's graph replays)
+void run_graphs(const std::string & name, int n_prompt, int n_dec) {
+    int n_dev = 0;
+    Q4G_CHECK(Q4G(GetDeviceCount)(&n_dev));
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    q4::gpu_backend_options    go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    go.adapt_every = 0;
+    auto eager    = q4::make_gpu_backend(*m, go);
+    go.graphs     = true;
+    auto graphs   = q4::make_gpu_backend(*m, go);
+    std::unique_ptr<q4::backend> two;
+    if (n_dev >= 2) {
+        setenv("MAYA_Q4_GPU_NO_PEER", "1", 1);
+        go.devices = {0, 1};
+        go.tp      = 2;
+        two        = q4::make_gpu_backend(*m, go);
+        unsetenv("MAYA_Q4_GPU_NO_PEER");
+    }
+    const std::vector<int32_t> p  = tokens(n_prompt, (uint32_t) V, 13);
+    const int32_t              s0 = eager->seq_new(), s1 = graphs->seq_new(), s2 = two ? two->seq_new() : -1;
+    std::vector<float>         r0 = append(*eager, s0, p, q4::logits_mode::all);
+    std::vector<float>         r1 = append(*graphs, s1, p, q4::logits_mode::all);
+    std::vector<float>         r2 = two ? append(*two, s2, p, q4::logits_mode::all) : r0;
+    CHECK(r1 == r0 && r2 == r0, "%s: graphs / bounce prompt rows differ", name.c_str());
+    for (int i = 0; i < n_dec; ++i) {
+        const int32_t t = greedy(r0, V);
+        r0              = append(*eager, s0, {t}, q4::logits_mode::last);
+        r1              = append(*graphs, s1, {t}, q4::logits_mode::last);
+        r2              = two ? append(*two, s2, {t}, q4::logits_mode::last) : r0;
+        CHECK(r1 == r0, "%s: decode graphs' row %d differs from eager", name.c_str(), i);
+        CHECK(r2 == r0, "%s: two devices without peer access (and graphs), row %d differs", name.c_str(), i);
+    }
+    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits (graphs%s)\n", "decode graphs", n_prompt, n_dec,
+                two ? "; two devices, heads split, bounce copies" : "");
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(Q4_GPU_EMU)
@@ -774,6 +818,11 @@ int main(int argc, char ** argv) {
         run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 2);
     } catch (const std::exception & e) {
         CHECK(false, "expert parallel: %s", e.what());
+    }
+    try {
+        run_graphs(names[0], 6, 5);
+    } catch (const std::exception & e) {
+        CHECK(false, "decode graphs: %s", e.what());
     }
     if (std::getenv("Q4T_EP_ONLY")) {  // (the two-device checks alone)
         std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);

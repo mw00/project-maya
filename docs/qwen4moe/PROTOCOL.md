@@ -71,9 +71,10 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   (1025-1026), and the engine MUST still start. qwen4moe takes `--vram-reserve-mib`, `--expert-cache`,
   `--kv-streaming`, `--kv-resident` and `--dflash` with their value and ignores each with one stderr line
   (`maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored`), and reads `--prefill auto|<N>` as
-  `--prefill-chunk` (`auto`: 512). On a GPU backend `--kv-streaming auto|on|off` and `--kv-resident <N>` are its
-  own (KV streaming, INFO `kv_streaming`; `off` keeps the pages where the memory plan puts them) and are not
-  logged. GLM's own contract test starts its engine with `--prefill auto` too (section 11).
+  `--prefill-chunk` (`auto`: 512). On a GPU backend `--kv-streaming auto|more|on|off` and `--kv-resident <N>` are its
+  own (KV streaming, INFO `kv_streaming`; `off` keeps the pages where the memory plan puts them; `more` streams also
+  where the pages fit but the routed experts do not) and are not logged, nor are its `--adapt-every <N>`,
+  `--adapt-swaps <N>`, `--no-promote` (the hot cache) and `--graph` / `--no-graph` (decode graphs). GLM's own contract test starts its engine with `--prefill auto` too (section 11).
 
 ### 1.2 Environment
 
@@ -219,6 +220,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `think_soft` | serve/qwen4moe_chat.py:454-458 (`engine_soft_closes`: the server sends the stop tables and makes no close of its own) | 1 | the engine closes the reasoning at a sentence's or line's end past GEN `think_soft` (6.4) | **day one**: 1 |
 | `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
 | `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
+| `gpus`, `tp`, `tp_heads`, `graphs`, `hot_cache` | settings.js / monitor.js (other engines' `gpus`) | int, int, 0/1, 0/1, 0/1 | a GPU backend's devices (`--gpus`); tensor parallel over `tp` of them (only when above 1), by heads (`tp_heads=1`) or by the large matrices' rows; decode graphs (`--graph`); the hot cache (`--adapt-every`, on when experts live outside VRAM) | GPU backend only |
 | `kv_streaming`, `kv_resident`, `kv_host_gb` | settings.js / monitor.js (other engines' keys) | 0/1, int (cells), float (GB) | KV streaming on a GPU backend: the KV pages in pinned RAM, every sequence's newest `kv_resident` cells in VRAM | only when streaming (`--kv-streaming on`, or auto at a long context VRAM is short for) |
 | `path` | no reader yet (ik2 sends it; no page reads either) | str | where the weights are read from: ik2's expert path `resident` / `offload` / `cache` | **day one**: `map` (the model file, mapped and read as it is used) |
 | `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded (`--ablate FILE`), so a request's `ablate=1` projects it out | **day one**: 1 with `--ablate`, with `ablate_default=0\|1` (`--ablate-default`) |
@@ -481,11 +483,12 @@ and its LP. `INFO logprobs=20` is the most n the engine takes; a `logprobs=` abo
 `tok_s`, `ms_tok`, `vram_hit`, `ram_fetch`, `disk`, `promo`, `cpu`, `ram`, `disk_mb`, `engram_ms` (server.py:4120-4126)
 and `/metrics` exports the PROM_STAT keys (server.py:4150-4173); its tier view needs `vram_used` or `ram_used`
 (serve/web/monitor.js:290-297). Untagged with several conversations (server.py:1345-1347). Day one: `STAT tok_s=<f>
-ms_tok=<f> kv_used=<f> kv_cap=<f>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came), and
+ms_tok=<f> kv_used=<f> kv_cap=<f> promo=<n>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came), and
 neither `vram_used` nor `ram_used`: without them the Monitor's tier card stays hidden (serve/web/monitor.js:296); with
 them an unknown kind gets GLM's tier set and serve/web/server.js:110-118 counts every expert in neither tier as read
 from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse in milliseconds; `kv_used` and `kv_cap` are
-7.5's. A STAT line MUST NOT
+7.5's; `promo` counts the experts the GPU backend's hot cache has moved up a tier since the start (RAM to VRAM, the
+drive to RAM; 0 on the CPU backend and with every expert in VRAM). A STAT line MUST NOT
 come between a T and its LP.
 
 ### 4.7 DP (drafting)

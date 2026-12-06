@@ -100,6 +100,19 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
 
 - **VRAM, RAM, drive.** Experts that do not fit VRAM go to the RAM tier (pinned, read in place by the GPU) and past it
   to the drive (the ring, read when picked): `MAYA_Q4_GPU_EXPERTS_RAM=0` or `50` give the same tokens as the default.
+  The tiers start from the expert profile (`--profile`, the one the setup names; a profile of another shape is left
+  out with a note) and, with a calibration store, write what the run's routing learned beside it
+  (`expert-profile[-<quant>].bin`, tools/qwen4moe_cal.py `profile_path`) for the next start.
+- **The hot cache (expert streaming).** Every `--adapt-every` inputs (default 16) up to `--adapt-swaps` experts
+  (default 256) move up a tier as the routing shows them hot (`q4_expert_tiers::adapt`): each expert's heat is its
+  routing since the last call plus half the heat before, and per layer the lower tier's hottest swap with the upper
+  tier's coldest while the gain is above one routed input, the largest gains first. RAM to VRAM: the two experts'
+  bytes exchange through a device scratch, three copies queued on the compute queue (the step before reads the old
+  places, the step after the new); a FITQ expert moves only into a VRAM slot it fits (its record's own size). The
+  drive to RAM: after the queue drains, read from the mapped file into the colder expert's pinned place. The kernels
+  read the same bytes elsewhere: the same tokens. One RTX 5060 Ti with 2,937 experts in RAM, a 4K prompt then 190
+  tokens: decode 13.5 tokens/s without it, 18.0 with it (UD-Q4_K_XL GGUF, 5,242 in RAM: 6.8 to 8.9). `--no-promote`
+  or `--adapt-every 0` turns it off; INFO `hot_cache`, STAT `promo` (experts moved a token).
 - **KV streaming** (`--kv-streaming auto|on|off`, `--kv-resident N` cells, default 16384; any weight format): the KV
   pages in pinned RAM, read in place by the GPU, and every sequence's newest N cells in VRAM - as a sequence grows its
   older pages move out (q4_kv_pages' two pools and window). A prompt step stages each attention layer's part of the
@@ -107,7 +120,9 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
   decode step too while that part is 64 MiB or less. `auto` streams where the memory plan would put every page in
   RAM (a long context VRAM is short for: a 256K context on one 16 GB card keeps an 863 MiB window). The same tokens
   with and without it, prefix reuse and MTP drafting included; a 512-cell window at a 4K context costs the prompt
-  nothing and decode about 10 %. INFO `kv_streaming`, `kv_resident`, `kv_host_gb`.
+  nothing and decode about 10 %. INFO `kv_streaming`, `kv_resident`, `kv_host_gb`. `--kv-streaming more`
+  (`MAYA_Q4_KV_MORE=1`, Hy4's `HY4_KV_MORE`) streams also where the pages fit but not every routed expert does: the
+  room the pages leave goes to experts. Hy4's `HY4_KV_GROW` has no counterpart: it changes the answers' last bits.
 - **Expert parallel** (`--gpus 0,1`, two GPUs or more; any weight format). The layers stay on the first GPU; every
   routed expert takes a VRAM slot on one of the GPUs, each in hot order to the GPU with the fewest of its layer's experts
   that has room, so a token's experts split evenly. At an MoE layer the step gathers the input rows of the columns
@@ -131,43 +146,100 @@ experts have works with them, with the same tokens (checked greedy on a 606-toke
   matrices by rows instead (the description says why); `MAYA_Q4_TP_SPLIT=rows` or `both` measures the row split
   alone or with the heads.
   On two RTX 5060 Ti without peer access (GPUs 4 and 5, the 4K-token prompt, 64 greedy tokens, the same tokens in
-  every case):
+  every case; measured when the split was chosen, before the host-side changes below):
 
   | | prompt | decode |
   | --- | --- | --- |
-  | expert parallel alone (`--gpus 0,1`) | 14.3 s | 28.5 tokens/s |
+  | expert parallel alone (`--gpus 0,1`) | 14.7 s | 22.0 tokens/s |
   | `--tp 2`, heads (+ the output head's rows) | 12.9 s | 21.5 tokens/s |
   | `--tp 2`, heads and every large matrix's rows | 13.9 s | 19.3 tokens/s |
   | `--tp 2`, rows only (`MAYA_Q4_TP_SPLIT=rows`) | 16.4 s | 19.4 tokens/s |
 
-  The heads split gives the fastest prompt; a decode step crosses PCIe twice per layer without peer access, so expert
-  parallel alone decodes faster there. With the UD-Q4_K_XL GGUF `--tp 2` is faster both ways (a 606-token prompt 2.45
-  s against 2.76 s, decode 28.9 against 26.9 tokens/s). KLD with `--tp 2`: 0.0615 (top-1 90.1 %).
+  With the host-side changes the heads split is the fastest both ways (section 7: 12.7 s, 23.2 tokens/s at 4K,
+  41.0 short), and with the UD-Q4_K_XL GGUF too (17.4 s against 20.6 s, 21.6 against 20.5 tokens/s). A 256K context
+  keeps all its K/V in VRAM over the two cards (expert parallel alone, the K/V on the first card, streams it). KLD with `--tp 2`: one GPU's, 0.061596.
+- **Several GPUs sum like one.** A FITQ (and EXL3) product splits each row's sum over K in slices chosen from the
+  whole matrix and the whole step, never from a device's share: a part of a split matrix chooses them for its whole
+  matrix's rows (`q4_wdesc::ks_rows`), a device's grouped experts for the step's tiles over every device
+  (`q4a_mm::ks_tiles`, the tile width from the step's columns and experts), and all from the first GPU's compute
+  units. So one GPU, `--gpus 0,1`, `--tp 2` and KV streaming give the same bits: the same greedy tokens on the 4K
+  prompt (64 tokens), the same KLD to the last digit (0.061596), and on a served conversation with MTP drafts and
+  prefix reuse.
+- **Decode graphs** (`--graph`; off by default). A decode step (or a draft, or a check of drafts: 8 inputs at most)
+  runs in segments between the host's round trips: while a segment is open its launches (and its copies and fills
+  between device memory) are recorded with their argument bytes (`q4g_seg_rec`); at the cut the segment's CUDA / HIP
+  graph of an earlier step replays when the record is that step's byte for byte, is captured (and updated in place,
+  `cudaGraphExecUpdate`) when the same record came twice in a row, and the work runs as recorded otherwise. The same
+  kernels with the same arguments in the same order: the same tokens (checked on both GPU paths and the emulation).
+  The fallback ops take the step's first cell and slot only where they read them, so 71 % of one GPU's segments
+  replay. It is off by default because on two RTX 5060 Ti it is not faster (2.84 s against 2.83 s for 64 tokens at
+  4K): the host keeps ahead of these GPUs, and a decode step waits on its routing round trips, not on launches.
+- **The host's side of a step.** Measured on the profile of a decode step and changed, the same tokens: the step
+  record goes up only where the builder wrote (`q4_step_builder::last_ranges`: a few KiB of its 8.5 MiB, 1.6 ms a
+  step before), the MoE routing's tables go through pinned memory (async), copies between GPUs without peer access
+  go as two async copies through pinned slots (the host no longer waits on each), and the shared expert runs before
+  the further GPUs' results are waited for. Decode after a 100-token prompt on two GPUs: 33.9 to 40.5 tokens/s.
 - **Drafting and several conversations.** `--drafting mtp`, `mtp+lookup` (the MTP block is FITQ too) and
   `--parallel N` work as with a GGUF, with the same greedy tokens.
 
-## 6. Checks and speed
+## 6. Against the other engines
+
+The feature table drawn up on 5 Dec 2026 from main's maya-qwen4moe (v1.2.0) against the other engines (GLM, DeepSeek,
+MiniMax, Hy4, Inkling 2, Ling) - its Qwen4 column, and where the engine stands on this branch (GPU features checked on
+two RTX 5060 Ti with the FITQ quant; "same tokens" means greedy tokens equal to one GPU's, or to the feature off):
+
+| Feature (the table's row) | main's maya-qwen4moe | this branch |
+| --- | --- | --- |
+| Runs with no GPU at all | yes | yes (FITQ too: the CPU product, section 3) |
+| Several GPUs | one card; `--gpus` ignored | `--gpus 0,1` (expert parallel) and `--tp N`; same tokens; INFO `gpus` |
+| Tensor parallel | no | `--tp N`: the heads split, each GPU its heads' K/V and state (section 5); same bits |
+| Expert parallel | no | `--gpus 0,1`: each GPU computes the routed experts it holds, prompt and decode; same bits |
+| Experts over VRAM / RAM / SSD | yes, fixed at the start | yes, from the expert profile (`--profile`), the learned one written back |
+| Busy experts moved into VRAM while running | no | the hot cache (`--adapt-every`, on by default): +33 % decode on one GPU, same tokens |
+| Fast GPU kernels | partial | FITQ's own GEMV / GEMM / grouped kernels (section 4); the rest as main |
+| CUDA graphs | no | decode graphs (`--graph`): built and exact, off by default (not faster here, section 5) |
+| KV streaming (long context) | no (KV in RAM from 64K) | `--kv-streaming auto|more|on|off`, on every GPU's heads with `--tp`; same tokens |
+| MTP drafting | yes; `--drafting auto` off on a GPU (the backend named "cpu") | yes; auto drafts on a GPU (the real name) |
+| Prompt-lookup drafting | yes | yes |
+| Trained drafter | no, by design | no (the owner's decision stands) |
+| Pictures | CPU only | CPU only (not in this goal; no image section on the quant's card) |
+| Several chats at once | yes | yes, on the GPU too (`--parallel 2`: same tokens) |
+| Saved conversations, restore points | yes | yes, the heads split included (state records byte for byte one GPU's) |
+| Control vectors, refusal ablation | CPU only | CPU only (not in this goal) |
+| Per-PC calibration | drafting only | drafting, and the learned expert profile beside the store |
+| Mixed AMD + NVIDIA | no | no |
+| Tool calls, thinking, the three APIs | yes | yes |
+| Setup and picker | GGUF quants | GGUF, EXL3 4.0 bpw and FITQ 4.0 bpw (section 1) |
+
+`tools/qwen4/parity_map.json` (and `docs/qwen4moe/PARITY.md` made from it) carries the same rows against every
+engine's flags and keys: tensor-parallel, expert-split-gpus, gpus, kv-streaming, expert-parallel, parallel,
+mtp-drafting and the hot cache are done there; cuda-graphs done (off by default, the reason given); the expert tiers'
+other engines' knobs and calibration stay partial or planned.
+
+## 7. Checks and speed
 
 Quality: the engine's `--kld` over 4 chunks of 1,024 WikiText-2 test tokens (2,044 scored positions) against logits
 of the BF16 model (`fitq eval` capture of the original checkpoint):
 
 | | KLD mean | top-1 same | PPL |
 | --- | --- | --- | --- |
-| maya-qwen4moe, FITQ 4.0 bpw, CUDA (one GPU or two) | 0.0617 | 90.3 % | 7.007 |
+| maya-qwen4moe, FITQ 4.0 bpw, CUDA (one GPU, `--gpus 0,1` or `--tp 2`: the same bits) | 0.0616 | 90.1 % | 7.008 |
 | fitq's own reference (A8 route) on the same positions | 0.0638 | 90.3 % | |
 | BF16 | 0 | 100 % | 7.054 |
 
-Speed, RTX 5060 Ti 16 GB cards (PCIe 3.0 x8, no peer access), greedy, a 4,022-token prompt then 128 tokens, and 128
-tokens after a 64-token prompt:
+Speed, RTX 5060 Ti 16 GB cards (PCIe 3.0 x8, no peer access), greedy (`--ids`, `-n 128`): a 4,022-token prompt then
+128 tokens, and a 100-token prompt then its 74 tokens (to the end id). Every row of one model writes the same tokens:
 
 | Setup | 4K prompt | Decode at 4K | Decode, short |
 | --- | --- | --- | --- |
-| FITQ 4.0 bpw, one GPU (2,937 experts in pinned RAM) | 18.2 s | 16.0 tokens/s | |
-| FITQ 4.0 bpw, `--gpus 0,1` (every expert in VRAM) | 14.3 s | 28.5 tokens/s | 36.9 tokens/s |
-| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1`, `MAYA_Q4_GPU_VRAM_MIB=13000` | 28.2 s | 23.9 tokens/s | 31.5 tokens/s |
+| FITQ 4.0 bpw, one GPU (2,937 experts in pinned RAM), `--no-promote` | 18.6 s | 14.2 tokens/s | 19.6 tokens/s |
+| FITQ 4.0 bpw, one GPU, the hot cache (default) | 18.6 s | 17.5 tokens/s | 24.7 tokens/s |
+| FITQ 4.0 bpw, `--gpus 0,1` (every expert in VRAM) | 14.3 s | 22.9 tokens/s | 40.2 tokens/s |
+| FITQ 4.0 bpw, `--gpus 0,1 --tp 2` (the heads split) | 12.7 s | 23.2 tokens/s | 41.0 tokens/s |
+| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1` | 20.6 s | 20.5 tokens/s | |
+| unsloth UD-Q4_K_XL GGUF, `--gpus 0,1 --tp 2` | 17.4 s | 21.6 tokens/s | |
 
-(The GGUF needs the VRAM cap: without it the backend's memory plan runs out of device memory at the start, on one GPU
-or two; the FITQ quant does not.) What holds the rest is the engine's, not FITQ's: in a prompt, the canonical GEMM of
-the BF16 tensors FITQ keeps exact (the router, the shared experts) and the fallback attention kernel take about 2.5 of
-the first GPU's 4.3 busy seconds for 2K tokens; a decode step is bound by the host (about 3,500 launches and a routing
-round trip per MoE layer; no CUDA graph yet).
+(The GGUF on one card still needs `MAYA_Q4_GPU_VRAM_MIB=13000`: without it the memory plan runs out of device memory
+at the start; on two cards and with the FITQ quant it does not.) A decode step is bound by the host's round trips -
+the routing at every MoE layer, and the copies between the two GPUs without peer access - not by launches: GPU 0 is
+busy about three quarters of a decode step, and decode graphs do not change that (section 5).

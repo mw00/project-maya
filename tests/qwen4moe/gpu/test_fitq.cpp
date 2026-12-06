@@ -363,6 +363,39 @@ Q4T_CASE(grouped) {
     q4t::record("FITQ grouped expert product vs fitq_matmul", "rel", worst, 2e-5, worst <= 2e-5);
 }
 
+// the K-split (q4g_fitq_slices) of a device's share is the whole's: a part of a split matrix (ks_rows: its whole
+// matrix's rows) and a device's grouped experts (ks_tiles: the step's tiles over every device) choose what the whole
+// matrix and the whole step would, so each row sums in the order one device gives it (tensor and expert parallel)
+Q4T_CASE(ks_of_the_whole) {
+    for (int cu : {8, 36, 82}) {
+        for (int K : {512, 2048}) {
+            for (int rows : {256, 1024, 4096}) {
+                q4a_mm whole{};
+                whole.w.n_in  = K;
+                whole.w.n_out = rows;
+                q4a_mm part   = whole;
+                part.w.n_out  = rows / 2;
+                part.w.ks_rows = rows;
+                Q4T_CHECK(q4g_fitq_slices(part, cu) == q4g_fitq_slices(whole, cu),
+                          "a half of %d rows (K %d, %d CUs): ks %d, the whole's %d", rows, K, cu,
+                          q4g_fitq_slices(part, cu), q4g_fitq_slices(whole, cu));
+            }
+            static const int32_t tiles[3] = {0, 0, 1};
+            q4a_mm g{};
+            g.w.n_in    = K;
+            g.w.n_out   = 512;
+            g.tiles     = tiles;
+            g.n_tiles   = 8;
+            q4a_mm share = g;
+            share.n_tiles  = 3;
+            share.ks_tiles = 8;
+            Q4T_CHECK(q4g_fitq_slices(share, cu) == q4g_fitq_slices(g, cu),
+                      "3 of 8 tiles (K %d, %d CUs): ks %d, the step's %d", K, cu, q4g_fitq_slices(share, cu),
+                      q4g_fitq_slices(g, cu));
+        }
+    }
+}
+
 Q4T_CASE(refusals) {
     q4t::rng r(0xf17c1004u);
     auto     o = make_mat(r, 4, 256, 256, 1, 1, false);
