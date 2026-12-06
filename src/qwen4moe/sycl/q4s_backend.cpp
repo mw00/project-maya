@@ -220,7 +220,7 @@ void pf_fold() {
         order[i] = i;
     }
     std::sort(order, order + PF_N, [&](int a, int b) { return p.ns[a] > p.ns[b]; });
-    std::printf("prof: %" PRId64 " us of device time in %d groups:\n", (int64_t) (tot / 1000u), p.used);
+    std::fprintf(stderr, "prof: %" PRId64 " us of device time in %d groups:\n", (int64_t) (tot / 1000u), p.used);
     for (int k = 0; k < PF_N; ++k) {
         const int i = order[k];
         if (p.calls[i] == 0) {
@@ -229,10 +229,10 @@ void pf_fold() {
         const int64_t us   = (int64_t) ((p.ns[i] + 500u) / 1000u);
         const int64_t pc   = (int64_t) ((p.ns[i] * 1000u) / (tot > 0u ? tot : 1u));
         const int64_t each = p.calls[i] > 0 ? us / p.calls[i] : 0;
-        std::printf("  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64 " us/group\n",
-                    pf_names[i], us, pc / 10, pc % 10, p.calls[i], each);
+        std::fprintf(stderr, "  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64 " us/group\n",
+                     pf_names[i], us, pc / 10, pc % 10, p.calls[i], each);
     }
-    std::fflush(stdout);
+    std::fflush(stderr);
     for (int i = 0; i < PF_N; ++i) {
         p.ns[i]    = 0;
         p.calls[i] = 0;
@@ -273,6 +273,12 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
         for (size_t d = 0; d < q8_.size(); ++d) {
             try {
                 release((int) d, q8_[d], q4_mem::device);
+            } catch (...) {
+            }
+        }
+        for (size_t d = 0; d < tc_.size(); ++d) {
+            try {
+                release((int) d, tc_[d], q4_mem::device);
             } catch (...) {
             }
         }
@@ -321,21 +327,28 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
                 } else if (gemm_k == 2) {
                     q4s_gemm_f16(q, a);
                 } else if (xmx && (gemm_k == 3 || a.T >= gemm_mma_min_)) {
-                    q4s_gemm_mma(q, a);
+                    const bool   fp22 = (fast_cls_ == q4fast_gdn || fast_cls_ == q4fast_router ||
+                                       fast_cls_ == q4fast_head || a.w.type == q4::T_F32 || a.w.type == q4::T_BF16);
+                    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22);
+                    void *       buf  = tc_scratch(l.dev, need);
+                    q4s_xmx_gemm_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u, fp22);
                 } else {
                     q4s_gemm(q, a);
                 }
             });
             return;
         }
-        // a grouped launch (tiles): the prefill MoE's expert blocks (4.7); on Xe2 (XMX) use q4s_pf_gemm by default
+        // a grouped launch (tiles): the prefill MoE's expert blocks (4.7); on Xe2 (XMX) use q4s_xmx_pf_tc by default
         // when prompt_fast_ is on (repeatable keeps canonical q4s_gemm)
         if (a.tiles != nullptr && a.cols != nullptr && q4s_gemm_supported(a.w.type)) {
             pf_span    sp(q, PF_GEMM_GROUP);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
-                if (prompt_fast_ && gemm_k != 1 &&
-                    ((xmx && a.T >= 64) || ((gemm_k == 2 || gemm_k == 3) && a.T >= 2048))) {
+                if (prompt_fast_ && gemm_k != 1 && xmx && a.T >= 64) {
+                    const size_t need = q4s_xmx_pf_tc_bytes(a);
+                    void *       buf  = tc_scratch(l.dev, need);
+                    q4s_xmx_pf_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u);
+                } else if (prompt_fast_ && gemm_k != 1 && (gemm_k == 2 || gemm_k == 3) && a.T >= 2048) {
                     q4s_pf_gemm(q, a);
                 } else {
                     q4s_gemm(q, a);
@@ -650,8 +663,32 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb {
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     uint32_t              fast_cls_     = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_       = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2
+    void * tc_scratch(int dev, size_t bytes) {
+        if ((size_t) dev >= tc_.size()) {
+            tc_.resize((size_t) dev + 1, nullptr);
+            tc_n_.resize((size_t) dev + 1, 0);
+        }
+        if (tc_n_[(size_t) dev] < bytes) {
+            if (tc_[(size_t) dev] != nullptr) {
+                release(dev, tc_[(size_t) dev], q4_mem::device);
+                tc_[(size_t) dev]   = nullptr;
+                tc_n_[(size_t) dev] = 0;
+            }
+            try {
+                tc_[(size_t) dev]   = alloc(dev, bytes, q4_mem::device);
+                tc_n_[(size_t) dev] = bytes;
+            } catch (...) {
+                tc_[(size_t) dev]   = nullptr;
+                tc_n_[(size_t) dev] = 0;
+            }
+        }
+        return tc_[(size_t) dev];
+    }
+
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
+    std::vector<void *>   tc_;
+    std::vector<size_t>   tc_n_;
 };
 
 }  // namespace
