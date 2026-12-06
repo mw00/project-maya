@@ -359,7 +359,113 @@ inline void xmx_hgemm_body(const q4_item & it, unsigned char * lds, const tc_gem
     }
 }
 
-// Grouped MoE 128 x 64 BK=64 XMX kernel with pre-converted X_f16, single-pass superblock bounds, and coalesced stores.
+// Packed 32-bit SLM decode for the hot IQ1/IQ2 routed-expert types (16 uint32 writes instead of 32 uint16 writes)
+template <uint32_t TYPE>
+inline void xmx_pftc_decode32_u32(const uint8_t * row, int k0, int n, float s, uint16_t * dst) {
+    uint32_t * d32 = reinterpret_cast<uint32_t *>(dst);
+    if constexpr (TYPE == q4::T_IQ1_S) {
+        const uint8_t * b     = row + (uint64_t) (k0 >> 8) * 50;
+        const int       ib    = (k0 >> 5) & 7;
+        const float     d     = q4d_f16(q4d_le16(b));
+        const uint32_t  h     = q4d_le16(b + 34 + 2 * ib);
+        const float     dl    = d * (float) (int) (2u * ((h >> 12) & 7u) + 1u) * s;
+        const float     delta = (h & 0x8000u) != 0u ? -IQ1S_DELTA : IQ1S_DELTA;
+        const uint32_t  lut[3] = {
+            (uint32_t) q4_f32_to_f16(dl * (-1.0f + delta)),
+            (uint32_t) q4_f32_to_f16(dl * delta),
+            (uint32_t) q4_f32_to_f16(dl * (1.0f + delta)),
+        };
+        Q4_UNROLL
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx  = (uint32_t) b[2 + 4 * ib + l] | (((h >> (3 * l)) & 7u) << 8);
+            const uint32_t grid = iq1s_grid_gpu[idx];
+            d32[4 * l + 0]      = lut[grid & 3u] | (lut[(grid >> 8) & 3u] << 16);
+            d32[4 * l + 1]      = lut[(grid >> 16) & 3u] | (lut[(grid >> 24) & 3u] << 16);
+            d32[4 * l + 2]      = lut[(grid >> 4) & 3u] | (lut[(grid >> 12) & 3u] << 16);
+            d32[4 * l + 3]      = lut[(grid >> 20) & 3u] | (lut[(grid >> 28) & 3u] << 16);
+        }
+        return;
+    } else if constexpr (TYPE == q4::T_IQ2_XXS) {
+        const uint8_t * b   = row + (uint64_t) (k0 >> 8) * 66;
+        const int       ib  = (k0 >> 5) & 7;
+        const float     d   = q4d_f16(q4d_le16(b));
+        const uint8_t * g   = b + 2 + 8 * ib;
+        const uint32_t  aux = q4d_le32(g + 4);
+        const float     db  = d * (0.5f + (float) (aux >> 28)) * 0.25f * s;
+        Q4_UNROLL
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid  = iq2xxs_grid[g[l]];
+            const uint32_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            Q4_UNROLL
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t h0 = q4_f32_to_f16(db * q4d_byte(grid, 2 * j + 0) * q4d_sign(signs, 2 * j + 0));
+                const uint32_t h1 = q4_f32_to_f16(db * q4d_byte(grid, 2 * j + 1) * q4d_sign(signs, 2 * j + 1));
+                d32[4 * l + j]    = h0 | (h1 << 16);
+            }
+        }
+        return;
+    } else if constexpr (TYPE == q4::T_IQ1_M) {
+        const uint8_t * b  = row + (uint64_t) (k0 >> 8) * 56;
+        const int       ib = (k0 >> 5) & 7;
+        const uint32_t  s0 = q4d_le16(b + 48);
+        const uint32_t  s1 = q4d_le16(b + 50);
+        const uint32_t  s2 = q4d_le16(b + 52);
+        const uint32_t  s3 = q4d_le16(b + 54);
+        const float     d  = q4d_f16((s0 >> 12) | ((s1 >> 8) & 0xf0u) | ((s2 >> 4) & 0xf00u) | (s3 & 0xf000u));
+        const uint32_t  sw = q4d_le16(b + 48 + 2 * (ib >> 1));
+        Q4_UNROLL
+        for (int r = 0; r < 2; ++r) {
+            const int   sh = 6 * (ib & 1) + 3 * r;
+            const float dl = d * (float) (int) (2u * ((sw >> sh) & 7u) + 1u) * s;
+            Q4_UNROLL
+            for (int kk = 0; kk < 2; ++kk) {
+                const int      l     = 2 * r + kk;
+                const uint32_t hq    = b[32 + 2 * ib + r];
+                const uint32_t idx   = (uint32_t) b[4 * ib + l] | (((l & 1) != 0 ? hq << 4 : hq << 8) & 0x700u);
+                const float    delta = (hq & ((l & 1) != 0 ? 0x80u : 0x08u)) != 0u ? -IQ1M_DELTA : IQ1M_DELTA;
+                const uint32_t lut[3] = {
+                    (uint32_t) q4_f32_to_f16(dl * (-1.0f + delta)),
+                    (uint32_t) q4_f32_to_f16(dl * delta),
+                    (uint32_t) q4_f32_to_f16(dl * (1.0f + delta)),
+                };
+                const uint32_t grid = iq1s_grid_gpu[idx];
+                d32[4 * l + 0]      = lut[grid & 3u] | (lut[(grid >> 8) & 3u] << 16);
+                d32[4 * l + 1]      = lut[(grid >> 16) & 3u] | (lut[(grid >> 24) & 3u] << 16);
+                d32[4 * l + 2]      = lut[(grid >> 4) & 3u] | (lut[(grid >> 12) & 3u] << 16);
+                d32[4 * l + 3]      = lut[(grid >> 20) & 3u] | (lut[(grid >> 28) & 3u] << 16);
+            }
+        }
+        return;
+    } else if constexpr (TYPE == q4::T_IQ2_XS) {
+        const uint8_t * b  = row + (uint64_t) (k0 >> 8) * 74;
+        const int       ib = (k0 >> 5) & 7;
+        const float     d  = q4d_f16(q4d_le16(b));
+        Q4_UNROLL
+        for (int r = 0; r < 2; ++r) {
+            const uint32_t sc = ((uint32_t) b[66 + ib] >> (4 * r)) & 15u;
+            const float    db = d * (0.5f + (float) sc) * 0.25f * s;
+            Q4_UNROLL
+            for (int kk = 0; kk < 2; ++kk) {
+                const int      l     = 2 * r + kk;
+                const uint32_t q     = q4d_le16(b + 2 + 2 * (4 * ib + l));
+                const uint64_t grid  = iq2xs_grid[q & 511u];
+                const uint32_t signs = ksigns_iq2xs[q >> 9];
+                Q4_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t h0 = q4_f32_to_f16(db * q4d_byte(grid, 2 * j + 0) * q4d_sign(signs, 2 * j + 0));
+                    const uint32_t h1 = q4_f32_to_f16(db * q4d_byte(grid, 2 * j + 1) * q4d_sign(signs, 2 * j + 1));
+                    d32[4 * l + j]    = h0 | (h1 << 16);
+                }
+            }
+        }
+        return;
+    } else {
+        q4k_pftc_decode32<TYPE>(row, k0, n, s, dst);
+    }
+}
+
+// Grouped MoE 128 x 64 BK=64 XMX kernel: double-buffered SLM (1 barrier per 64 K), coalesced 16-byte smB gather,
+// packed 32-bit SLM weight decode, single-pass superblock bounds, and coalesced stores.
 template <uint32_t TYPE>
 inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf_tc & a) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -393,8 +499,10 @@ inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf
     const int             ldk  = a.ldk;
 
     unsigned char * p       = lds;
-    uint16_t *      smA     = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR);
-    uint16_t *      smB     = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR);
+    uint16_t *      smA_0   = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR);
+    uint16_t *      smB_0   = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR);
+    uint16_t *      smA_1   = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR);
+    uint16_t *      smB_1   = take32<uint16_t>(p, (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR);
     float *         wr      = q4_lds_take<float>(p, Q4_SYCL_PF_BM);
     float *         inv_wr  = q4_lds_take<float>(p, Q4_SYCL_PF_BM);
     float *         col_inv = q4_lds_take<float>(p, Q4_SYCL_PF_BN);
@@ -444,17 +552,21 @@ inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf
         mx::joint_matrix_fill(sg, acc[m], 0.0f);
     }
 
-    const int       r_l  = tid >> 1;          // 0..127
-    const int       half = tid & 1;           // 0 or 1
+    const int       r_l  = tid >> 1;
+    const int       half = tid & 1;
     const int       gr_w = row0 + r_l;
     const uint8_t * wrow = gr_w < a.mm.w.n_out ? (base + (uint64_t) gr_w * a.mm.w.row_bytes) : nullptr;
     const float     ws_l = wr[r_l];
 
-    for (int k0 = 0; k0 < n; k0 += Q4_SYCL_PF_BK) {
-        // 2 threads per weight row decode 32 values straight into smA[128][72]
-        uint16_t * dst_a = smA + (size_t) r_l * Q4_SYCL_PF_STR + half * 32;
+    // smB [64 x 64]: 4 threads per column, 16 consecutive halfs (2 x 16 B) each
+    const int       bc   = tid >> 2;
+    const int       bk   = (tid & 3) * 16;
+    const int       ci_b = col_idx[bc];
+
+    auto decode_a = [&](uint16_t * dst_sm, int k0) {
+        uint16_t * dst_a = dst_sm + (size_t) r_l * Q4_SYCL_PF_STR + half * 32;
         if (wrow != nullptr && k0 + half * 32 < n) {
-            q4k_pftc_decode32<TYPE>(wrow, k0 + half * 32, n, ws_l, dst_a);
+            xmx_pftc_decode32_u32<TYPE>(wrow, k0 + half * 32, n, ws_l, dst_a);
         } else {
             uint32_t * d32 = reinterpret_cast<uint32_t *>(dst_a);
             Q4_UNROLL
@@ -462,29 +574,53 @@ inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf
                 d32[i] = 0u;
             }
         }
-
-        // Coalesced gather of X_f16[col_idx[c], k0..k0+63] into smB[64][72] (K-major)
-        Q4_UNROLL
-        for (int c = sgi; c < Q4_SYCL_PF_BN; c += 16) {
-            const int ci = col_idx[c];
-            if (ci >= 0) {
-                const uint16_t * sx = a.x16 + (int64_t) ci * ldk + k0;
-                smB[(size_t) (ln + 0) * Q4_SYCL_PF_STR + c]  = sx[ln + 0];
-                smB[(size_t) (ln + 16) * Q4_SYCL_PF_STR + c] = sx[ln + 16];
-                smB[(size_t) (ln + 32) * Q4_SYCL_PF_STR + c] = sx[ln + 32];
-                smB[(size_t) (ln + 48) * Q4_SYCL_PF_STR + c] = sx[ln + 48];
-            } else {
-                smB[(size_t) (ln + 0) * Q4_SYCL_PF_STR + c]  = 0;
-                smB[(size_t) (ln + 16) * Q4_SYCL_PF_STR + c] = 0;
-                smB[(size_t) (ln + 32) * Q4_SYCL_PF_STR + c] = 0;
-                smB[(size_t) (ln + 48) * Q4_SYCL_PF_STR + c] = 0;
+    };
+    auto fetch_b = [&](int k0, q4f_w4 & b0, q4f_w4 & b1) {
+        if (ci_b >= 0) {
+            const uint16_t * sx = a.x16 + (int64_t) ci_b * ldk + k0 + bk;
+            b0                  = q4f_ld16(sx);
+            b1                  = q4f_ld16(sx + 8);
+        } else {
+            Q4_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                b0.v[i] = 0u;
+                b1.v[i] = 0u;
             }
         }
-        q4_sync(it);
+    };
+    auto store_b = [&](uint16_t * dst_sm, const q4f_w4 & b0, const q4f_w4 & b1) {
+        Q4_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            dst_sm[(size_t) (bk + 2 * j + 0) * Q4_SYCL_PF_STR + bc]     = (uint16_t) (b0.v[j] & 0xFFFFu);
+            dst_sm[(size_t) (bk + 2 * j + 1) * Q4_SYCL_PF_STR + bc]     = (uint16_t) (b0.v[j] >> 16);
+            dst_sm[(size_t) (bk + 8 + 2 * j + 0) * Q4_SYCL_PF_STR + bc] = (uint16_t) (b1.v[j] & 0xFFFFu);
+            dst_sm[(size_t) (bk + 8 + 2 * j + 1) * Q4_SYCL_PF_STR + bc] = (uint16_t) (b1.v[j] >> 16);
+        }
+    };
+
+    uint16_t * smA[2] = {smA_0, smA_1};
+    uint16_t * smB[2] = {smB_0, smB_1};
+
+    if (n > 0) {
+        q4f_w4 b0, b1;
+        fetch_b(0, b0, b1);
+        decode_a(smA[0], 0);
+        store_b(smB[0], b0, b1);
+    }
+    q4_sync(it);
+
+    int stage = 0;
+    for (int k0 = 0; k0 < n; k0 += Q4_SYCL_PF_BK) {
+        const int next_k = k0 + Q4_SYCL_PF_BK;
+        const int nxt    = stage ^ 1;
+        q4f_w4    pb0, pb1;
+        if (next_k < n) {
+            fetch_b(next_k, pb0, pb1);
+        }
 
         const int nr = (n - k0 < Q4_SYCL_PF_BK) ? (n - k0) : Q4_SYCL_PF_BK;
         for (int k = 0; k < nr; k += 16) {
-            const half_t * xb = reinterpret_cast<const half_t *>(smB + (size_t) k * Q4_SYCL_PF_STR + ct);
+            const half_t * xb = reinterpret_cast<const half_t *>(smB[stage] + (size_t) k * Q4_SYCL_PF_STR + ct);
             mx::joint_matrix_load(
                 sg, frag_b,
                 sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(xb),
@@ -492,7 +628,7 @@ inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf
             Q4_UNROLL
             for (int m = 0; m < 4; ++m) {
                 const half_t * wa =
-                    reinterpret_cast<const half_t *>(smA + (size_t) (rt + 8 * m) * Q4_SYCL_PF_STR + k);
+                    reinterpret_cast<const half_t *>(smA[stage] + (size_t) (rt + 8 * m) * Q4_SYCL_PF_STR + k);
                 mx::joint_matrix_load(
                     sg, frag_a,
                     sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(wa),
@@ -500,11 +636,17 @@ inline void xmx_pf_tc_body(const q4_item & it, unsigned char * lds, const q4a_pf
                 mx::joint_matrix_mad(sg, acc[m], frag_a, frag_b, acc[m]);
             }
         }
-        q4_sync(it);
+        if (next_k < n) {
+            decode_a(smA[nxt], next_k);
+            store_b(smB[nxt], pb0, pb1);
+            q4_sync(it);
+        }
+        stage = nxt;
     }
+    q4_sync(it);
 
-    // Coalesced epilogue reusing smA as col-major float scratch (16 * 128 floats = 8 KiB)
-    float *    buf   = reinterpret_cast<float *>(smA) + (size_t) sgi * 128;
+    // Coalesced epilogue reusing smA_0 as col-major float scratch (16 * 128 floats = 8 KiB)
+    float *    buf   = reinterpret_cast<float *>(smA_0) + (size_t) sgi * 128;
     const bool is_f8 = a.is_f8 != 0;
     Q4_UNROLL
     for (int m = 0; m < 4; ++m) {

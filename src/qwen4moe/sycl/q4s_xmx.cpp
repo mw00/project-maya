@@ -33,10 +33,10 @@ constexpr size_t q4s_hgemm_lds_f16 = 2u * ((size_t) Q4_SYCL_TC_BM * Q4_SYCL_TC_S
 
 constexpr size_t q4s_hgemm_lds_fp22 = q4s_hgemm_lds_f16;
 
-constexpr size_t q4s_pf_tc_lds = (size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR * sizeof(uint16_t) +
-                                 (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR * sizeof(uint16_t) +
+constexpr size_t q4s_pf_tc_lds = 2u * ((size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR * sizeof(uint16_t) +
+                                       (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR * sizeof(uint16_t)) +
                                  (size_t) (2 * Q4_SYCL_PF_BM + Q4_SYCL_PF_BN) * sizeof(float) +
-                                 (size_t) Q4_SYCL_PF_BN * sizeof(int32_t) + 128;
+                                 (size_t) Q4_SYCL_PF_BN * sizeof(int32_t) + 256;
 
 template <bool Q_SPLIT> constexpr size_t q4s_attn_pf_lds() {
     constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_HD * Q4_SYCL_APF_KSTR;
