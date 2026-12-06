@@ -11,8 +11,10 @@
 //   2. q4k_tc_w_to_f16<256, T, SPLIT> dequantizes W[n_rows, n_in] ONCE -> W_hi (and W_lo when SPLIT) + inv_wr[n_rows].
 //   3. q4k_tc_hgemm_fp22<BM, BN>    computes acc_hi = W_hi * X_hi, acc_lo = W_hi * X_lo + W_lo * X_hi on WMMA 16x16x16
 //                                   Tensor Cores, and writes epilogue((acc_hi + acc_lo / 2048) * inv_wr * inv_cs).
-//   4. q4k_tc_hgemm<BM, BN>         double-buffered 1-pass F16 WMMA GEMM used for hc_up_mix (where F16 suffices).
-//   5. q4k_tc_hc_mix_gate<256>      fuses sigmoid(gate) * xn stream mean after computing gate = W_up @ lo via WMMA.
+//   4. q4k_tc_hgemm<BM, BN>         single-pass F16 GEMM. The Ampere path uses asynchronous tile copies and
+//                                   m16n8k16, and writes results directly from the accumulator fragments.
+//   5. HC up projection              the four-stream Ampere epilogue computes the sigmoid-weighted mean in registers.
+//                                   Other shapes use q4k_tc_hc_mix_gate over the projected gate buffer.
 
 #pragma once
 
@@ -125,6 +127,36 @@ Q4_DEV void q4k_tc_x_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
     uint16_t *    dst    = a.x16 + (int64_t) t * ldk;
     uint16_t *    dst_lo = SPLIT ? (a.x16_lo + (int64_t) t * ldk) : nullptr;
     float *       sm     = q4_lds_take<float>(lds, 16);
+
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (!SPLIT) {
+        // An aligned full row needs no padding. Convert contiguous vectors
+        // directly, then repeat with the computed scale only for wide rows.
+        if (n == ldk && (n & 3) == 0 && ((uintptr_t) src & 15u) == 0) {
+            float m = 0.0f;
+            for (int k = tid * 4; k < n; k += NT * 4) {
+                const float4 v = *reinterpret_cast<const float4 *>(src + k);
+                *reinterpret_cast<ushort4 *>(dst + k) =
+                    make_ushort4(q4_f32_to_f16(v.x), q4_f32_to_f16(v.y), q4_f32_to_f16(v.z), q4_f32_to_f16(v.w));
+                m = q4_max(m, q4_max(q4_max(q4_fabsf(v.x), q4_fabsf(v.y)), q4_max(q4_fabsf(v.z), q4_fabsf(v.w))));
+            }
+            const int expo = q4k_f16_expo(q4k_tc_block_max(it, sm, m));
+            if (tid == 0) {
+                a.inv_cs[t] = q4k_pow2(expo);
+            }
+            if (expo != 0) {
+                const float sc = q4k_pow2(-expo);
+                for (int k = tid * 4; k < n; k += NT * 4) {
+                    const float4 v = *reinterpret_cast<const float4 *>(src + k);
+                    *reinterpret_cast<ushort4 *>(dst + k) = make_ushort4(
+                        q4_f32_to_f16(v.x * sc), q4_f32_to_f16(v.y * sc),
+                        q4_f32_to_f16(v.z * sc), q4_f32_to_f16(v.w * sc));
+                }
+            }
+            return;
+        }
+    }
+#endif
 
     if (n <= 8192 && (n & 3) == 0) {
         const bool a16 = (((uintptr_t) src & 15u) == 0u);
@@ -709,6 +741,165 @@ constexpr size_t q4k_tc_hgemm_1p_lds() {
     return ab > wb ? ab : wb;
 }
 
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Stage a row-major panel in 16-byte transactions. Rotating the K vector by
+// the row index spreads each ldmatrix group of eight rows over all 32 banks.
+template <int BK>
+Q4_DEV int q4k_tc_panel_index(int row, int k) {
+    return row * BK + (k ^ (((row / (64 / BK)) & (BK / 8 - 1)) * 8));
+}
+
+template <int ROWS, int BK, bool MIX = false>
+Q4_DEV void q4k_tc_stage(uint16_t * sm, const uint16_t * src, int row0, int rows, int ldk, int k, int tid) {
+    Q4_UNROLL
+    for (int v = tid; v < ROWS * BK / 8; v += Q4_TC_NT) {
+        const int row = v / (BK / 8);
+        const int col = (v % (BK / 8)) * 8;
+        // In the fused mixer four adjacent eight-row fragments are the four
+        // streams at the same embedding offset. One warp reduces them in registers.
+        const int source_row = MIX ? row0 + (row / 32) * 8 + row % 8 + ((row / 8) % 4) * (rows / 4) : row0 + row;
+        const bool valid = source_row < rows && k < ldk;
+        const uint16_t * p = valid ? src + (int64_t) source_row * ldk + k + col : src;
+        const unsigned addr = (unsigned) __cvta_generic_to_shared(sm + q4k_tc_panel_index<BK>(row, col));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(addr), "l"(p), "r"(valid ? 16 : 0) : "memory");
+    }
+}
+
+struct q4k_tc_frag_a { unsigned v[4]; };
+struct q4k_tc_frag_b { unsigned v[2]; };
+
+Q4_DEV q4k_tc_frag_a q4k_tc_load_a(const uint16_t * p) {
+    q4k_tc_frag_a a;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a.v[0]), "=r"(a.v[1]), "=r"(a.v[2]), "=r"(a.v[3])
+                 : "r"((unsigned) __cvta_generic_to_shared(p)));
+    return a;
+}
+
+Q4_DEV q4k_tc_frag_b q4k_tc_load_b(const uint16_t * p) {
+    q4k_tc_frag_b b;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(b.v[0]), "=r"(b.v[1]) : "r"((unsigned) __cvta_generic_to_shared(p)));
+    return b;
+}
+
+Q4_DEV void q4k_tc_dot(const q4k_tc_frag_a & a, const q4k_tc_frag_b & b, float (&c)[4]) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(b.v[0]), "r"(b.v[1]));
+}
+
+// The MMA rows are tokens, so register pairs in each lane cover adjacent
+// output channels. The epilogue can write directly from the accumulators.
+template <int BM, int BN, bool MIX = false>
+Q4_DEV void q4k_tc_ampere(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a,
+                             const float * xn = nullptr, int ldx = 0) {
+    constexpr int BK = 32;
+    constexpr int PANEL = BK * (BN + BM);
+    constexpr int STAGES = 2;
+    constexpr int MT = BN / (2 * 16);
+    constexpr int MR = BM / (4 * 8);
+    const int warp = q4_warp_id(it);
+    const int lane = q4_lane(it);
+    const int rt = (warp / 4) * MT * 16;
+    const int rr = (warp % 4) * MR * 8;
+    const int t0 = it.by() * BN;
+    const int r0 = it.bx() * (MIX ? BM / 4 : BM);
+    float hi[MT][MR][4] = {};
+    auto stage = [&](int step, int k) {
+        uint16_t * x = reinterpret_cast<uint16_t *>(lds) + (step % STAGES) * PANEL;
+        uint16_t * w = x + BN * BK;
+        q4k_tc_stage<BN, BK>(x, a.x16, t0, a.mm.T, a.ldk, k, it.tid());
+        q4k_tc_stage<BM, BK, MIX>(w, a.w16, r0, a.n_rows, a.ldk, k, it.tid());
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage(0, 0);
+    for (int k = 0, step = 0; k < a.ldk; k += BK, ++step) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        q4_sync(it);
+        if (k + BK < a.ldk) {
+            stage(step + 1, k + BK);
+        }
+        const uint16_t * x = reinterpret_cast<const uint16_t *>(lds) + (step % STAGES) * PANEL;
+        const uint16_t * w = x + BN * BK;
+        Q4_UNROLL
+        for (int ks = 0; ks < BK; ks += 16) {
+            q4k_tc_frag_b bh[MR];
+            Q4_UNROLL
+            for (int j = 0; j < MR; ++j) {
+                const int idx = q4k_tc_panel_index<BK>(rr + j * 8 + (lane & 7), ks + ((lane >> 3) & 1) * 8);
+                bh[j] = q4k_tc_load_b(w + idx);
+            }
+            Q4_UNROLL
+            for (int i = 0; i < MT; ++i) {
+                const int idx = q4k_tc_panel_index<BK>(rt + i * 16 + (lane & 15), ks + (lane >> 4) * 8);
+                const auto ah = q4k_tc_load_a(x + idx);
+                Q4_UNROLL
+                for (int j = 0; j < MR; ++j) {
+                    q4k_tc_dot(ah, bh[j], hi[i][j]);
+                }
+            }
+        }
+    }
+    if constexpr (MIX) {
+        static_assert(BM == 128, "four single-pass stream fragments per warp");
+        Q4_UNROLL
+        for (int i = 0; i < MT; ++i) {
+            Q4_UNROLL
+            for (int e = 0; e < 4; ++e) {
+                const int t = t0 + rt + 16 * i + (lane >> 2) + (e / 2) * 8;
+                if (t >= a.mm.T) {
+                    continue;
+                }
+                const int c = r0 + (warp % 4) * 8 + (lane & 3) * 2 + e % 2;
+                float sum = 0.0f;
+                Q4_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const int r = c + j * (a.n_rows / 4);
+                    const float gate = hi[i][j][e] * a.inv_wr[r] * a.inv_cs[t] * a.mm.alpha;
+                    sum += xn[(int64_t) t * ldx + r] * q4x_sigmoid(gate);
+                }
+                a.mm.y[(int64_t) t * a.mm.ldy + c] = sum * 0.25f;
+            }
+        }
+    } else {
+        Q4_UNROLL
+        for (int i = 0; i < MT; ++i) {
+            Q4_UNROLL
+            for (int j = 0; j < MR; ++j) {
+                Q4_UNROLL
+                for (int e = 0; e < 4; ++e) {
+                    const int t = t0 + rt + 16 * i + (lane >> 2) + (e / 2) * 8;
+                    const int r = r0 + rr + 8 * j + (lane & 3) * 2 + e % 2;
+                    if (t < a.mm.T && r < a.n_rows) {
+                        const float v = hi[i][j][e];
+                        q4k_tc_store(a.mm, a.row_off + r, t, v * a.inv_wr[r] * a.inv_cs[t], a.is_f8 != 0);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Group four adjacent weight tiles across the token grid for L2 reuse.
+template <int BM, int BN>
+Q4_DEV void q4k_tc_fp22_origin(const q4_item & it, const q4a_tc_gemm & a, int & r0, int & t0) {
+    r0 = it.bx() * BM;
+    t0 = it.by() * BN;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int nr = (a.n_rows + BM - 1) / BM;
+    const int nt = (a.mm.T + BN - 1) / BN;
+    if (nr % 4 == 0) {
+        const int64_t idx = (int64_t) it.by() * nr + it.bx();
+        r0 = (int) (idx / (4 * (int64_t) nt) * 4 + idx % 4) * BM;
+        t0 = (int) (idx / 4 % nt) * BN;
+    }
+#else
+    (void) a;
+#endif
+}
+
 template <int BM, int BN>
 Q4_DEV void q4k_tc_hgemm_fp22(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a) {
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -725,8 +916,8 @@ Q4_DEV void q4k_tc_hgemm_fp22(const q4_item & it, unsigned char * lds, const q4a
     const int tid   = it.tid();
     const int wrp   = q4_warp_id(it);
     const int lane  = q4_lane(it);
-    const int r0    = it.bx() * BM;
-    const int t0    = it.by() * BN;
+    int r0, t0;
+    q4k_tc_fp22_origin<BM, BN>(it, a, r0, t0);
     const int ldk   = a.ldk;
     const int r_vec = tid >> 2;
     const int k_vec = (tid & 3) * 8;
@@ -1049,8 +1240,8 @@ Q4_DEV void q4k_tc_hgemm_x22(const q4_item & it, unsigned char * lds, const q4a_
     const int tid   = it.tid();
     const int wrp   = q4_warp_id(it);
     const int lane  = q4_lane(it);
-    const int r0    = it.bx() * BM;
-    const int t0    = it.by() * BN;
+    int r0, t0;
+    q4k_tc_fp22_origin<BM, BN>(it, a, r0, t0);
     const int ldk   = a.ldk;
     const int r_vec = tid >> 2;
     const int k_vec = (tid & 3) * 8;
@@ -1326,7 +1517,9 @@ Q4_DEV void q4k_tc_hgemm_x22(const q4_item & it, unsigned char * lds, const q4a_
 
 template <int BM, int BN>
 Q4_DEV void q4k_tc_hgemm(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a) {
-#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    q4k_tc_ampere<BM, BN>(it, lds, a);
+#elif defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     static_assert(BM == 64 || BM == 128, "q4k_tc_hgemm: BM is 64 or 128");
     static_assert(BN == 64 || BN == 128, "q4k_tc_hgemm: BN is 64 or 128");
     namespace wm          = nvcuda::wmma;
@@ -1692,6 +1885,7 @@ struct q4a_hc_mix;
 #if !defined(Q4_GPU_SYCL)
 bool q4g_gemm_tc_supported();
 void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x = false, bool fp22 = true);
-void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b);
+bool q4g_hc_mix4_supported(const q4a_hc_mix & a);
+void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b, int32_t t_strip, bool mix4);
 void q4g_gemm_tc_check();
 #endif

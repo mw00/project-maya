@@ -636,10 +636,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (hc_tc_ok) {
             const int64_t       D   = (int64_t) a.mix.hc * a.mix.n_embd;
             const int64_t       ldk = (a.mix.w_up.n_in + 31) & ~31;
-            const int64_t       ts  = a.mix.T < 512 ? a.mix.T : 512;
+            const bool          mix4 = q4g_hc_mix4_supported(a.mix);
+            const int32_t       ts   = mix4 || a.mix.T < 512 ? a.mix.T : 512;
             const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) D * (uint64_t) ldk, (uint64_t) ts * (uint64_t) ldk,
-                                             (uint64_t) D, (uint64_t) ts, (uint64_t) ts * (uint64_t) D);
-            q4g_hc_up_mix_tc(st(l), a.mix, tb);
+                                             (uint64_t) D, (uint64_t) ts, mix4 ? 0 : (uint64_t) ts * (uint64_t) D, false);
+            q4g_hc_up_mix_tc(st(l), a.mix, tb, ts, mix4);
             return;
         }
         if (hcfast_ && any_fast_ && q4g_hc_up_mix_q4k_supported(a.mix)) {
@@ -650,7 +651,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_COMB, a.combine.T > 8);
-        q4g_hc_combine(st(l), a.combine);
+        q4g_hc_combine(st(l), a.combine, prompt_fast_);
     }
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
         if (hcfast_ && any_fast_ && q4g_hc_combine_norm_supported(c, n)) {
