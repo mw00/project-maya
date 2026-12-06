@@ -5,7 +5,7 @@
 <h1 align="center">Project Maya</h1>
 
 <p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) and Inkling 2 Mini (26 B) on your own GPU</b><br>
-private and fast · one NVIDIA GPU or up to 16 · AMD and Windows · chat, pictures, OpenAI- and
+private and fast · one NVIDIA GPU or up to 16 · AMD, Intel Arc and Windows · chat, pictures, OpenAI- and
 Anthropic-compatible API · several requests at once</p>
 
 <p align="center">
@@ -27,7 +27,7 @@ with <b><a href="https://github.com/needmorevram">@needmorevram</a></b></p>
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya is free. If it runs well on your PC, sponsoring it pays for the test hardware and the work on it.</sub></p>
 
-Models this size usually need a datacenter. Maya runs five of them on the hardware you already have:
+Models this size usually need a datacenter. Maya runs seven of them on the hardware you already have:
 **GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1017**, **MiniMax-M3.1-Flash**, **Hy4-Flash**, **Ling-3.2-air** and **Inkling 2 Small** - and the smaller **Qwen4-35B-A3B** and **Inkling 2 Mini**. Each model has an engine built for it. It
 keeps the experts your conversation uses most on the GPU, the next ones in RAM and the rest on your NVMe SSD, and moves
 them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to them. Nothing leaves your machine.
@@ -390,11 +390,11 @@ The setup shows every download before it starts it, builds everything once (20-4
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview, Inkling 2 Mini only):** a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini and Qwen4-35B-A3B, and as experimental GLM-5.3-Flash · Maya-XS and Hy4-Flash · Maya-XS, on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
-  v1.1.90 entry in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
-  Other models on Intel: not yet; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend:
+  v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
+  The other models on Intel: not yet; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend:
   [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
 - **Updating:** the page's **Settings › About and updates**, or `git pull` then `./setup.sh`. The model isn't downloaded again.
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache): `./maya.sh --import-model FOLDER`
