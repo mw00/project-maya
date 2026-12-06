@@ -50,7 +50,10 @@
 // whose drafts were all kept and falling to kept + 1 after a rejection. The first spec_n_min drafts are offered
 // whatever their confidence; after them a draft below spec_min_p (the MTP head) or with a cumulative confidence below
 // spec_cum (the product of the head's confidences; the lookup's share) ends the proposal. lookup_trust offers a lookup
-// proposal at its full length.
+// proposal at its full length. The MTP head's drafts are also held to their worth (spec_adapt, on by default):
+// position i is offered while the share of drafts the verify keeps there pays for what it costs in this request's
+// measured times (spec_decoder::mtp_len) - a backend whose verify step of a few inputs costs close to as many steps
+// (or a model whose head is often wrong) gets short rounds, one with cheap verifies longer ones.
 
 #pragma once
 
@@ -84,13 +87,15 @@ struct draft_params {
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
     int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust
+    bool    adapt        = true;   // GEN spec_adapt: the MTP drafts held to their measured worth (0: off)
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
 
 // A GEN key of the drafting: returns false when `key` is not one. For one that is, sets the field, or writes why
 // the value cannot be used into `err` (the request is refused). Keys: spec, spec_n_min, spec_min_p, spec_cum,
-// suffix_draft, lookup_trust, and the engine's own spec_mtp=0|1 (the MTP head off / on for this request).
+// suffix_draft, lookup_trust, spec_adapt=0|1, and the engine's own spec_mtp=0|1 (the MTP head off / on for this
+// request).
 bool draft_key(const std::string & key, const std::string & value, draft_params & p, std::string & err);
 
 // "off", "mtp", "lookup" or "mtp+lookup": INFO spec=
@@ -289,6 +294,9 @@ class spec_decoder {
     void           rp_drop();
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
+    // The MTP drafts a round offers at most, of n: positions while each is worth its cost (prepare's note)
+    int32_t mtp_len(int32_t n) const;
+    void    note_append(size_t T, double ms);  // an append's time, by its inputs (mtp_len's costs)
 
     decode_setup s_;
     draft_params dp_;
@@ -313,6 +321,12 @@ class spec_decoder {
     draft_proposal       prop_, lk_;
     draft_source         src_   = draft_source::none;
     int32_t              n_cur_ = 2;
+    // mtp_len's measurements: per draft position, the MTP drafts the verify reached and those it kept; the time of
+    // an append of T inputs (a moving average, 0: none yet) and of one MTP draft step
+    uint32_t mtp_seen_[SPEC_MAX] = {}, mtp_kept_[SPEC_MAX] = {};
+    double   append_ms_[SPEC_MAX + 1] = {};
+    double   draft_step_ms_ = 0.0;
+    uint64_t mtp_rounds_    = 0;
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

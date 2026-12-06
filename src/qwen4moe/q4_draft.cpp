@@ -195,6 +195,12 @@ bool draft_key(const std::string & key, const std::string & value, draft_params 
                 p.lookup_min = (int32_t) v;
             }
         }
+    } else if (key == "spec_adapt") {
+        if (!to_whole(value, v) || v < 0 || v > 1) {
+            bad("0 or 1 is needed");
+        } else {
+            p.adapt = v == 1;
+        }
     } else if (key == "lookup_trust") {
         if (!to_whole(value, v) || v < 0 || v > 1) {
             bad("0 or 1 is needed");
@@ -670,7 +676,9 @@ void spec_decoder::flush_carry() {
     in.pos    = first_positions((size_t) in.n);
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
-    st_.verify_ms += ms_since(t);
+    const double ms = ms_since(t);
+    st_.verify_ms += ms;
+    note_append(carry_.size(), ms);
     ++st_.appends;
     st_.replayed += carry_.size();
     s_.live->insert(s_.live->end(), carry_.begin(), carry_.end());
@@ -737,9 +745,22 @@ const spec_decoder::plan & spec_decoder::prepare() {
             }
             const bool lk_first = have_lk && (dp_.lookup_trust || !dp_.mtp ||
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
-            if (!lk_first && dp_.mtp) {
+            // (spec_n_min drafts whatever their worth)
+            const int32_t n_mtp = !lk_first && dp_.mtp
+                                      ? (dp_.adapt ? std::max(std::min(n, dp_.n_min), mtp_len(n)) : n)
+                                      : 0;
+            mtp_rounds_ += !lk_first && dp_.mtp ? 1u : 0u;  // (mtp_len's probes count these)
+            if (n_mtp > 0) {
                 flush_carry();  // the head reads the sequence's last hidden state
-                mtp_.propose(q, prop_);
+                draft_query qm = q;
+                qm.n_max       = n_mtp;
+                qm.n_free      = std::min(dp_.n_min, n_mtp);
+                const clk::time_point tm = clk::now();
+                mtp_.propose(qm, prop_);
+                // the head's steps: one a draft, and the one whose confidence ended the run short of n_mtp
+                const size_t steps = std::min<size_t>((size_t) n_mtp, prop_.tokens.size() + 1);
+                const double per   = ms_since(tm) / (double) steps;
+                draft_step_ms_     = draft_step_ms_ > 0.0 ? 0.8 * draft_step_ms_ + 0.2 * per : per;
                 cut(prop_, false);
                 if (!prop_.tokens.empty()) {
                     src_ = draft_source::mtp;
@@ -862,6 +883,12 @@ void spec_decoder::finish(const std::vector<float> & rows) {
         }
         ++j;
     }
+    if (src_ == draft_source::mtp) {  // the positions the verify reached: those kept and the first not kept
+        for (size_t i = 0; i < k && i <= kept && i < (size_t) SPEC_MAX; ++i) {
+            ++mtp_seen_[i];
+            mtp_kept_[i] += i < kept ? 1u : 0u;
+        }
+    }
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
     const size_t keep = base_ + 1 + j;
     if (keep < n_in) {
@@ -878,6 +905,52 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
 }
 
+void spec_decoder::note_append(size_t T, double ms) {
+    if (T >= 1 && T <= (size_t) SPEC_MAX) {
+        double & a = append_ms_[T];
+        a          = a > 0.0 ? 0.8 * a + 0.2 * ms : ms;
+    }
+}
+
+// How many MTP drafts a round offers, of the n it may: a draft at position i (counted from 0) pays when the verify
+// keeps it often enough. Kept, it saves a step (s, the time of an append of one input); offered, it costs a draft step
+// (d) and what one more input adds to the verify step (m); not kept, the round's accepted inputs are appended again
+// (about one step: the sequence's recurrent state goes back to the round's start, and the head reads its last hidden
+// state). So position i pays while its rate a_i of being kept, once the verify reaches it, is at least
+// (m + d + s) / (2 s). The times are this request's own (the backend's: a GPU's verify step of a few inputs costs far
+// less than as many steps, a CPU's more); before two append sizes are timed the bar is 0.75. The rate starts from
+// 4 of 5 and moves with the request's own drafts; every 16th round the head could draft in offers one position past
+// the bar, so a position that stopped paying is tried again. The written tokens do not depend on it.
+int32_t spec_decoder::mtp_len(int32_t n) const {
+    if (n <= 0) {
+        return 0;
+    }
+    double s = 0.0, m = -1.0;
+    size_t t_lo = 0, t_hi = 0;
+    for (size_t T = 1; T <= (size_t) SPEC_MAX; ++T) {
+        if (append_ms_[T] > 0.0) {
+            t_lo = t_lo == 0 ? T : t_lo;
+            t_hi = T;
+        }
+    }
+    if (t_lo > 0 && t_hi > t_lo) {
+        m = std::max(0.0, (append_ms_[t_hi] - append_ms_[t_lo]) / (double) (t_hi - t_lo));
+        s = append_ms_[t_lo] - m * (double) (t_lo - 1);
+    }
+    double bar = 0.75;
+    if (m >= 0.0 && s > 0.0) {
+        bar = std::min(0.95, std::max(0.5, (m + draft_step_ms_ + s) / (2.0 * s)));
+    }
+    const bool probe = mtp_rounds_ % 16 == 15;
+    for (int32_t i = 0; i < n && i < SPEC_MAX; ++i) {
+        const double a = ((double) mtp_kept_[i] + 4.0) / ((double) mtp_seen_[i] + 5.0);
+        if (a < bar) {
+            return std::min(n, i + (probe ? 1 : 0));
+        }
+    }
+    return n;
+}
+
 void spec_decoder::round() {
     const plan &   p = prepare();
     seq_input      in;
@@ -892,7 +965,9 @@ void spec_decoder::round() {
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
-    st_.verify_ms += ms_since(t);
+    const double ms = ms_since(t);
+    st_.verify_ms += ms;
+    note_append(p.input.size(), ms);
     finish(rows_);
 }
 
