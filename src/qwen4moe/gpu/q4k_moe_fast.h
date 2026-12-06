@@ -184,6 +184,12 @@ Q4_DEV void q4k_moe_router_fast(const q4_item & it, unsigned char * lds, const q
     if (tid == 0 && a.sg_logit != nullptr && a.sg != nullptr) {
         a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
     }
+    if (a.counts != nullptr) {
+        const int nk = a.k_il > 0 && a.k_il < a.k0 ? a.k_il : a.k0;
+        for (int j = tid; j < nk; j += NT) {
+            q4_atomic_add(&a.counts[psel[j]], 1);
+        }
+    }
 }
 
 // 1-CTA on-device MoE tile planner (NT = 256, supports ne <= 512).

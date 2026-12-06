@@ -1996,9 +1996,11 @@ struct serve_session::impl {
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
                     ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
-                    ds.shape = [&](const float * row) -> const float * {
-                        return st_on ? starts_mask(r, row) : row;
-                    };
+                    if (st_on) {
+                        ds.shape = [&](const float * row) -> const float * {
+                            return st_on ? starts_mask(r, row) : row;
+                        };
+                    }
                     ds.wrote = [&](int32_t tok) {
                         ++dec_gen;
                         ++think_written;

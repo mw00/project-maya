@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -269,7 +270,10 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt = {});
 void q4w_upload(q4_dev_ops & ops, q4w_plan & plan, uint64_t chunk_bytes = 64ull << 20);
 
 // Optional load-time in-place FITQ payload repack into sm_80+ warp-tile IMMA order (no-op when unsupported).
-void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & plan);
+// When `ram_expert_ptr` is supplied, layers whose experts reside solely in VRAM and pinned mapped RAM (no drive-tier
+// experts) are also repacked in place across both tiers so GPU IMMA kernels and adapt() swaps operate seamlessly.
+void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & plan,
+                     const std::function<uint8_t *(const void * dtable, size_t x)> & ram_expert_ptr = {});
 
 // Frees the device memory of q4w_upload (the plan's device views are cleared).
 void q4w_release(q4_dev_ops & ops, q4w_plan & plan);

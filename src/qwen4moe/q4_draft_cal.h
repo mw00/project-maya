@@ -41,7 +41,7 @@ std::vector<std::vector<int32_t>> read_ids_file(const std::string & path, uint32
 struct drafting_choice {
     bool        mtp    = false;
     bool        lookup = false;
-    float       min_p  = 0.5f;
+    float       min_p  = 0.2f;
     std::string why;  // for the `drafting: <choice> - <why>` line
     const char * name() const { return draft_choice_name(mtp, lookup); }
 };
@@ -49,7 +49,7 @@ struct drafting_choice {
 struct drafting_request {
     std::string mode = "auto";   // auto | on | off | mtp | lookup | mtp+lookup
     bool        has_mtp = false; // the model has a usable MTP head
-    float       min_p   = 0.5f;  // --spec-min-p
+    float       min_p   = 0.2f;  // --spec-min-p
     bool        min_p_given = false;
     std::string cal_file;        // "" : nothing is kept
     std::string model_key;       // names the model in the cal-file (no spaces)

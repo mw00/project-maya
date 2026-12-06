@@ -117,6 +117,10 @@ class q4_expert_tiers {
     // Then every selected expert of the layer has a device address until the next prepare.
     void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n);
 
+    // Fold per-expert routing counts accumulated on the GPU ([n_planned * n_expert]) into counts_ and live tier hit
+    // counters (vram_hits / ram_fetches) for GPU-routed layers so adapt() and telemetry stay exact without host sync.
+    void ingest_counts(const int32_t * gpu_counts, size_t n);
+
     // The hot cache: experts move between the tiers as the routing shows them hot. Each call ranks every layer's
     // experts by their heat (the routing since the last call, plus half the heat before it) and makes up to max_swaps
     // swaps over all layers, the largest heat gain first, each between two experts of one layer whose heats differ
@@ -227,6 +231,7 @@ class q4_expert_tiers {
     // the hot cache (adapt)
     std::vector<uint64_t>                 counts_seen_;  // counts_ at the last adapt
     std::vector<float>                    heat_;
+    uint64_t                              adapt_routed0_[3] = {0, 0, 0};
     uint8_t *                             scratch_ = nullptr;  // device memory, one expert of the largest layer
     uint64_t                              promotions_ = 0;
     void                                  sync_tiers_to_plan();

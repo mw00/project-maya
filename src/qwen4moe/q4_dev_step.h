@@ -216,10 +216,11 @@ struct q4_step_input {
 
 // One sequence's metadata within a multi-request batched decode step (T = B independent sequences, 1 token each).
 struct q4_batch_item {
-    int32_t slot    = 0;
-    int32_t n0      = 0;  // sequence length before this token
-    int32_t n_pools = 0;  // (n0 + 1) / kpool
-    int32_t pool0   = 0;  // n0 / kpool
+    int32_t slot     = 0;
+    int32_t n0       = 0;  // sequence length before this token
+    int32_t n_pools  = 0;  // (n0 + 1) / kpool
+    int32_t pool0    = 0;  // n0 / kpool
+    bool    has_host = false;  // true if any KV page of this slot resides in host RAM
 };
 
 struct q4_step_options {

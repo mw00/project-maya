@@ -233,9 +233,15 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     for (const q4w_tensor & t : p1.tensors) {
         if (t.experts && t.kind == q4w_kind::raw) {
             const uint64_t ne = (uint64_t) t.t->ne[2];
-            whole += t.slots ? ne * rup(t.expert_bytes, k_al) + rup(8 * ne, k_al) : rup(t.bytes, k_al);
-            slots += ne * rup(t.expert_bytes, k_al);
-            exact += ne * t.expert_bytes;
+            uint64_t       t_slots = 0, t_exact = 0;
+            for (uint64_t x = 0; x < ne; ++x) {
+                const uint64_t xb = t.expert_size(x);
+                t_exact += xb;
+                t_slots += rup(xb, k_al);
+            }
+            whole += t.slots ? t_slots + rup(8 * ne, k_al) : rup(t.bytes, k_al);
+            slots += t_slots;
+            exact += t_exact;
             tabs += rup(8 * ne, k_al) + k_al;
         }
     }
@@ -704,8 +710,37 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
         heat_.assign(n_all, 0.0f);
         counts_seen_.assign(n_all, 0);
     }
+    const uint64_t dv      = routed_[0] - adapt_routed0_[0];
+    const uint64_t dr      = routed_[1] - adapt_routed0_[1];
+    const uint64_t df      = routed_[2] - adapt_routed0_[2];
+    adapt_routed0_[0]      = routed_[0];
+    adapt_routed0_[1]      = routed_[1];
+    adapt_routed0_[2]      = routed_[2];
+    const uint64_t dtot    = dv + dr + df;
+    const double   win_hit = dtot > 0 ? (double) dv / (double) dtot : 0.0;
+    const bool     has_file = n_[2] > 0;
+    // Retain longer Zipf history when running VRAM+RAM only, and apply adaptive hysteresis once VRAM hit rate is high
+    // so steady-state decode stops thrashing PCIe swaps while keeping cold-start warmup and drive-tier tests fast.
+    const float decay    = (!has_file && n_expert_ >= 32) ? 0.70f : 0.5f;
+    float       gain_min = 1.0f;
+    int         swap_cap = max_swaps;
+    if (!has_file && n_expert_ >= 32 && dtot >= 256) {
+        if (win_hit >= 0.94) {
+            gain_min = 5.0f;
+            swap_cap = std::min(max_swaps, 4);
+        } else if (win_hit >= 0.90) {
+            gain_min = 3.0f;
+            swap_cap = std::min(max_swaps, 16);
+        } else if (win_hit >= 0.85) {
+            gain_min = 1.8f;
+            swap_cap = std::min(max_swaps, 32);
+        } else {
+            gain_min = 1.0f;
+            swap_cap = std::min(max_swaps, 64);
+        }
+    }
     for (size_t x = 0; x < n_all; ++x) {
-        heat_[x]        = 0.5f * heat_[x] + (float) (counts_[x] - counts_seen_[x]);
+        heat_[x]        = decay * heat_[x] + (float) (counts_[x] - counts_seen_[x]);
         counts_seen_[x] = counts_[x];
     }
     // per layer: its lower tier's hottest against its upper tier's coldest, pair by pair while the gain holds
@@ -736,14 +771,50 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
             }
             std::sort(lo.begin(), lo.end(),
                       [h](uint32_t a, uint32_t b) { return h[a] > h[b] || (h[a] == h[b] && a < b); });
-            std::sort(hi.begin(), hi.end(),
-                      [h](uint32_t a, uint32_t b) { return h[a] < h[b] || (h[a] == h[b] && a < b); });
-            for (size_t i = 0; i < lo.size() && i < hi.size(); ++i) {
-                const float gain = h[lo[i]] - h[hi[i]];
-                if (gain <= 1.0f) {
-                    break;
+            auto slot_cap = [&](uint32_t e) {
+                uint64_t sum = 0;
+                for (size_t ti : layer_tabs_[il]) {
+                    sum += tabs_[ti].cap[e];
                 }
-                cand.push_back({gain, il, lo[i], hi[i], pass == 0});
+                return sum;
+            };
+            std::sort(hi.begin(), hi.end(), [h, &slot_cap](uint32_t a, uint32_t b) {
+                if (h[a] != h[b]) {
+                    return h[a] < h[b];
+                }
+                const uint64_t ca = slot_cap(a), cb = slot_cap(b);
+                if (ca != cb) {
+                    return ca < cb;
+                }
+                return a < b;
+            });
+            std::vector<uint8_t> hi_used(hi.size(), 0);
+            for (size_t i = 0; i < lo.size(); ++i) {
+                size_t best_j = hi.size();
+                for (size_t j = 0; j < hi.size(); ++j) {
+                    if (hi_used[j]) {
+                        continue;
+                    }
+                    const float gain = h[lo[i]] - h[hi[j]];
+                    if (gain <= gain_min) {
+                        break;
+                    }
+                    bool fits = true;
+                    for (size_t ti : layer_tabs_[il]) {
+                        if (tabs_[ti].t->expert_size(lo[i]) > tabs_[ti].cap[hi[j]]) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (fits) {
+                        best_j = j;
+                        break;
+                    }
+                }
+                if (best_j < hi.size()) {
+                    hi_used[best_j] = 1;
+                    cand.push_back({h[lo[i]] - h[hi[best_j]], il, lo[i], hi[best_j], pass == 0});
+                }
             }
         }
     }
@@ -757,7 +828,7 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps) {
     int                   made = 0;
     for (const swap_t & s : cand) {
         const size_t xu = (size_t) s.il * n_expert_ + s.up, xd = (size_t) s.il * n_expert_ + s.down;
-        if (made >= max_swaps) {
+        if (made >= swap_cap) {
             break;
         }
         if (touched[xu] || touched[xd]) {  // (an expert moves once a call)
@@ -897,6 +968,20 @@ void * q4_expert_tiers::map_alloc(uint64_t bytes) {
 void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
     // a pageable source: the copy is done when it returns, ordered after the work queued on l
     ops_.copy(l, t.dtable, t.addr.data(), t.addr.size() * sizeof(const uint8_t *));
+}
+
+void q4_expert_tiers::ingest_counts(const int32_t * gpu_counts, size_t n) {
+    if (gpu_counts == nullptr) {
+        return;
+    }
+    const size_t lim = std::min(n, counts_.size());
+    for (size_t x = 0; x < lim; ++x) {
+        const int32_t c = gpu_counts[x];
+        if (c > 0) {
+            counts_[x] += (uint64_t) c;
+            routed_[(int) tier_[x]] += (uint64_t) c;
+        }
+    }
 }
 
 void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n) {

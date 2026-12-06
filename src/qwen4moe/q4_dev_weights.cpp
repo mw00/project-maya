@@ -608,10 +608,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     const bool ep    = n_dev > n_ldev;
     p.head_dev       = n_ldev - 1;
     p.layer_dev.assign(p.n_planned, 0);
-    // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; one expert's
-    // bytes exactly and as device slots (each expert tensor's slot rounded up to the allocation alignment)
-    std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0), eb_exact(p.n_planned, 0),
-        eb_slot(p.n_planned, 0);
+    // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; per expert:
+    // its exact bytes and device-slot bytes (each expert tensor's actual record rounded up to allocation alignment)
+    const uint64_t        n_all_ex = (uint64_t) p.n_planned * hp.n_expert;
+    std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0), ex_exact((size_t) n_all_ex, 0),
+        ex_slot((size_t) n_all_ex, 0);
     uint64_t head_bytes = 0;
     for (const q4w_tensor & e : p.tensors) {
         if (e.kind == q4w_kind::host || e.t == w.tok_embd) {
@@ -638,8 +639,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                             std::to_string(hp.n_expert));
             }
             routed[(size_t) e.layer] += e.t->nbytes;
-            eb_exact[(size_t) e.layer] += e.expert_bytes;
-            eb_slot[(size_t) e.layer] += round_up(e.expert_bytes, k_align);
+            const size_t base_x = (size_t) e.layer * hp.n_expert;
+            for (uint32_t x = 0; x < hp.n_expert; ++x) {
+                const uint64_t xb = e.expert_size(x);
+                ex_exact[base_x + x] += xb;
+                ex_slot[base_x + x] += round_up(xb, k_align);
+            }
             fixed[(size_t) e.layer] += round_up(8 * (uint64_t) e.t->ne[2], k_align) + k_align;  // table, alignment
         } else {
             fixed[(size_t) e.layer] += n;
@@ -760,21 +765,77 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
-    // routed experts in hot order (opt.hot), else by index (6.2): expert 0 of every layer of the device, then expert 1
+    // routed experts in hot order (opt.hot), else by index (6.2): expert 0 of every layer of the device, then expert 1.
+    // When MTP is active, prioritize MTP layer experts first so speculative draft steps never stall on PCIe RAM reads.
     std::vector<uint32_t> order;
     {
         const uint64_t       n_all = (uint64_t) p.n_planned * hp.n_expert;
         std::vector<uint8_t> seen((size_t) n_all, 0);
+        if (opt.mtp && p.n_planned > hp.n_layer) {
+            for (uint32_t x : opt.hot) {
+                if (x < n_all && x / hp.n_expert >= hp.n_layer && !seen[x]) {
+                    seen[x] = 1;
+                    order.push_back(x);
+                }
+            }
+            for (uint32_t il = hp.n_layer; il < p.n_planned; ++il) {
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    const uint32_t x = il * hp.n_expert + e;
+                    if (!seen[x]) {
+                        seen[x] = 1;
+                        order.push_back(x);
+                    }
+                }
+            }
+        }
         for (uint32_t x : opt.hot) {
             if (x < n_all && !seen[x]) {
                 seen[x] = 1;
                 order.push_back(x);
             }
         }
-        for (uint32_t e = 0; e < hp.n_expert; ++e) {
+        bool mixed_bit = false;
+        for (uint32_t il = 0; il < p.n_planned && !mixed_bit && hp.n_expert > 1; ++il) {
+            const uint64_t sz0 = ex_slot[(size_t) il * hp.n_expert];
+            for (uint32_t e = 1; e < hp.n_expert; ++e) {
+                if (ex_slot[(size_t) il * hp.n_expert + e] != sz0) {
+                    mixed_bit = true;
+                    break;
+                }
+            }
+        }
+        if (mixed_bit) {
+            // Mixed-bit quantizations (FITQ): sort experts descending by slot size *within each layer* and interleave
+            // across layers by rank. Every layer gets a balanced share of VRAM slots (never starving low-bit layers),
+            // while larger experts in each layer enter VRAM first so RAM experts fit any VRAM slot during adapt().
+            std::vector<std::vector<uint32_t>> per_layer(p.n_planned);
+            size_t                             max_len = 0;
             for (uint32_t il = 0; il < p.n_planned; ++il) {
-                if (!seen[(size_t) il * hp.n_expert + e]) {
-                    order.push_back(il * hp.n_expert + e);
+                auto & v = per_layer[il];
+                v.reserve(hp.n_expert);
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    const uint32_t x = il * hp.n_expert + e;
+                    if (!seen[x]) {
+                        v.push_back(x);
+                    }
+                }
+                std::stable_sort(v.begin(), v.end(),
+                                 [&ex_slot](uint32_t a, uint32_t b) { return ex_slot[a] > ex_slot[b]; });
+                max_len = std::max(max_len, v.size());
+            }
+            for (size_t r = 0; r < max_len; ++r) {
+                for (uint32_t il = 0; il < p.n_planned; ++il) {
+                    if (r < per_layer[il].size()) {
+                        order.push_back(per_layer[il][r]);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                for (uint32_t il = 0; il < p.n_planned; ++il) {
+                    if (!seen[(size_t) il * hp.n_expert + e]) {
+                        order.push_back(il * hp.n_expert + e);
+                    }
                 }
             }
         }
@@ -786,11 +847,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         std::vector<int32_t> cnt((size_t) p.n_planned * (size_t) n_dev, 0);
         for (uint32_t x : order) {
             const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+            const uint64_t eb = ex_exact[x], es = ex_slot[x];
             q4w_tier &     tr = p.host.layers[il].expert_tier[e];
             int            best = -1;
             for (int d = 0; d < n_dev; ++d) {
                 if ((d < n_ldev && d != p.layer_dev[il]) ||
-                    (room[(size_t) d] != UINT64_MAX && eb_slot[il] > room[(size_t) d])) {
+                    (room[(size_t) d] != UINT64_MAX && es > room[(size_t) d])) {
                     continue;
                 }
                 if (best < 0 || cnt[(size_t) il * n_dev + d] < cnt[(size_t) il * n_dev + best]) {
@@ -802,15 +864,15 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 p.host.layers[il].expert_dev[e]     = (int8_t) best;
                 ++cnt[(size_t) il * n_dev + best];
                 if (room[(size_t) best] != UINT64_MAX) {
-                    room[(size_t) best] -= eb_slot[il];
+                    room[(size_t) best] -= es;
                 }
-            } else if (eb_exact[il] <= ram_left) {
+            } else if (eb <= ram_left) {
                 tr = q4w_tier::ram;
-                ram_left -= eb_exact[il];
-                p.ram_bytes += eb_exact[il];
+                ram_left -= eb;
+                p.ram_bytes += eb;
             } else {
                 tr = q4w_tier::file;
-                p.file_bytes += eb_exact[il];
+                p.file_bytes += eb;
             }
         }
     }
@@ -821,13 +883,14 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 if (p.layer_dev[il] != d) {
                     continue;
                 }
-                const uint64_t eb = eb_exact[il];
+                const uint64_t eb = ex_exact[x];
+                const uint64_t es = ex_slot[x];
                 q4w_tier &     tr = p.host.layers[il].expert_tier[e];
-                if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
+                if (room[(size_t) d] == UINT64_MAX || es <= room[(size_t) d]) {
                     tr                              = q4w_tier::vram;
                     p.host.layers[il].expert_dev[e] = (int8_t) d;
                     if (room[(size_t) d] != UINT64_MAX) {
-                        room[(size_t) d] -= eb_slot[il];
+                        room[(size_t) d] -= es;
                     }
                 } else if (eb <= ram_left) {
                     tr = q4w_tier::ram;
@@ -862,24 +925,34 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         const uint64_t max_alloc =
             opt.max_alloc.empty() || opt.max_alloc[(size_t) e.dev] == 0 ? UINT64_MAX : opt.max_alloc[(size_t) e.dev];
         if (e.experts) {
-            const q4w_layer & L        = p.host.layers[(size_t) e.layer];
-            uint64_t          resident = 0;
-            for (q4w_tier tr : L.expert_tier) {
-                resident += tr == q4w_tier::vram ? 1 : 0;
+            const q4w_layer & L         = p.host.layers[(size_t) e.layer];
+            uint64_t          resident  = 0;
+            uint64_t          res_exact = 0;
+            uint64_t          res_slots = 0;
+            for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+                if (L.expert_tier[x] == q4w_tier::vram) {
+                    ++resident;
+                    const uint64_t xb = e.expert_size(x);
+                    res_exact += xb;
+                    res_slots += round_up(xb, k_align);
+                }
             }
             if (ep) {  // per-expert slots on each expert's device, a table on each device that holds some
                 std::vector<uint64_t> on((size_t) n_dev, 0);
+                std::vector<uint64_t> on_slots((size_t) n_dev, 0);
                 for (size_t x = 0; x < L.expert_dev.size(); ++x) {
                     if (L.expert_tier[x] == q4w_tier::vram && L.expert_dev[x] >= 0) {
-                        ++on[(size_t) L.expert_dev[x]];
+                        const size_t dv = (size_t) L.expert_dev[x];
+                        ++on[dv];
+                        on_slots[dv] += round_up(e.expert_size(x), k_align);
                     }
                 }
-                e.bytes = resident * e.expert_bytes;
+                e.bytes = res_exact;
                 e.slots = true;
                 for (int d = 0; d < n_dev; ++d) {
                     if (on[(size_t) d] > 0 || d == e.dev) {
-                        p.dev_bytes[(size_t) d] += on[(size_t) d] * round_up(e.expert_bytes, k_align) +
-                                                   round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+                        p.dev_bytes[(size_t) d] +=
+                            on_slots[(size_t) d] + round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
                     }
                 }
                 continue;
@@ -888,12 +961,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 throw error("tensor " + e.t->name + ": one expert (" + gb(e.expert_bytes) +
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
-            e.bytes = resident * e.expert_bytes;
+            e.bytes = res_exact;
             e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc || e.fq != nullptr;
             if (e.slots) {
                 // per-expert slots and a table of their pointers
-                p.dev_bytes[(size_t) e.dev] += resident * round_up(e.expert_bytes, k_align) +
-                                               round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+                p.dev_bytes[(size_t) e.dev] += res_slots + round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
                 continue;
             }
         } else if (e.kind == q4w_kind::raw && e.bytes > max_alloc) {
@@ -1918,7 +1990,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     p.uploaded      = true;
 }
 
-void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p) {
+void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p,
+                     const std::function<uint8_t *(const void * dtable, size_t x)> & ram_expert_ptr) {
     if (!p.uploaded) {
         return;
     }
@@ -1988,17 +2061,23 @@ void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p) {
                 continue;
             }
             const q4w_layer & L = p.host.layers[(size_t) e.layer];
-            bool all_vram = !L.expert_tier.empty();
-            for (q4w_tier t : L.expert_tier) {
-                if (t != q4w_tier::vram) {
-                    all_vram = false;
-                    break;
+            bool all_ok = !L.expert_tier.empty();
+            for (size_t x = 0; x < L.expert_tier.size() && all_ok; ++x) {
+                const q4w_tier t = L.expert_tier[x];
+                if (t == q4w_tier::vram) {
+                    continue;
                 }
+                if (t == q4w_tier::ram) {
+                    if (!ram_expert_ptr || (d == e.dev && (e.dtable == nullptr || ram_expert_ptr(e.dtable, x) == nullptr))) {
+                        all_ok = false;
+                    }
+                    continue;
+                }
+                all_ok = false;  // drive-tier (file) experts are loaded raw into the ring at runtime
             }
-            if (!all_vram) {
+            if (!all_ok) {
                 continue;
             }
-            bool all_ok = true;
             for (int32_t x = 0; x < fd->n_slices; ++x) {
                 if (!slice_ok(fd->slices[x])) {
                     all_ok = false;
@@ -2009,14 +2088,21 @@ void q4w_fitq_repack(q4_dev_ops & ops, q4w_plan & p) {
                 continue;
             }
             for (size_t x = 0; x < L.expert_tier.size() && (int32_t) x < fd->n_slices; ++x) {
-                if (L.expert_dev[x] != d) {
-                    continue;
-                }
                 uint8_t * ptr = nullptr;
-                if (d == e.dev) {
-                    ptr = x < e.expert_ptrs.size() ? e.expert_ptrs[x] : nullptr;
-                } else {
-                    ptr = x < e.ep_ptrs.size() ? e.ep_ptrs[x] : nullptr;
+                if (L.expert_tier[x] == q4w_tier::vram) {
+                    if (L.expert_dev[x] != d) {
+                        continue;
+                    }
+                    if (d == e.dev) {
+                        ptr = x < e.expert_ptrs.size() ? e.expert_ptrs[x] : nullptr;
+                    } else {
+                        ptr = x < e.ep_ptrs.size() ? e.ep_ptrs[x] : nullptr;
+                    }
+                } else if (L.expert_tier[x] == q4w_tier::ram) {
+                    if (d != e.dev || !ram_expert_ptr || e.dtable == nullptr) {
+                        continue;
+                    }
+                    ptr = ram_expert_ptr(e.dtable, x);
                 }
                 if (ptr != nullptr) {
                     add_job(ptr, fd->slices[x]);

@@ -265,6 +265,19 @@ class backend {
         }
     }
 
+    // Optional fast path for pure-greedy decoding/verification: appends `in` and computes each requested output row's
+    // greedy argmax (lower-id tie-break, with non-finite check) directly on the device, avoiding multi-MB logits DtoH
+    // transfers. Returns false when unsupported (caller falls back to append() with logits_out).
+    virtual bool append_argmax(int32_t seq, const seq_input & in, const append_options & opt,
+                               std::vector<int32_t> & ids_out, append_result & res_out) {
+        (void) seq;
+        (void) in;
+        (void) opt;
+        (void) ids_out;
+        (void) res_out;
+        return false;
+    }
+
     // --- restore points -----------------------------------------------------------------------------------------
     // A restore point at seq's current length (> 0).
     virtual restore_point rp_take(int32_t seq) = 0;

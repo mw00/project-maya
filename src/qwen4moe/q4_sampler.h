@@ -155,6 +155,11 @@ class sampler {
     void advance(uint64_t n);
 
     bool                    greedy() const { return greedy_; }
+    bool                    pure_greedy() const {
+        return greedy_ && p_.logit_bias.empty() &&
+               (p_.penalty_last_n == 0 ||
+                (p_.repeat_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f));
+    }
     int32_t                 n_vocab() const { return n_vocab_; }
     const sampling_params & params() const { return p_; }
     uint64_t                draws() const { return draws_; }  // generator outputs used since reset()

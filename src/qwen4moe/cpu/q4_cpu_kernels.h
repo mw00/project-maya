@@ -126,6 +126,29 @@ using quant_fn = void (*)(const float * x, int64_t n, int8_t * q, float * d, int
 // One 16x16 unsigned-byte FITQ weight tile accumulated into acc[t * 16 + r] += sum_{i<16} q[r*16 + i] * x[t*xs + i].
 using fitq_tile16_fn = void (*)(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16);
 
+// One 128-row slab (or 64-row half-slab when row_half is 0 or 1; -1 for both halves) of a repacked FITQ IMMA weight
+// matrix [K/64][W/4][32 lanes][4 u32] multiplied by T quantized int8 rotated input rows xq[T][K], producing raw int32
+// sums acc_out[t * 128 + r] (for the requested rows r).
+// Caller guarantees |xq| <= 127 for codes 3/4 and |xq| <= 63 for codes -1, 0, 1, 2, 5, 6 (preventing int16 saturation).
+using fitq_imma_slab_fn = void (*)(const uint32_t * slab, int code, int K, const int8_t * xq, int T, int32_t * acc_out,
+                                   int row_half);
+
+// Rotate + symmetric-int8 quantize one FITQ input row of length K (optional in_perm/in_signs, FWHT block rot_in).
+using fitq_rot_quant_fn = void (*)(const float * src, const uint32_t * in_signs, const int32_t * in_perm, int64_t K,
+                                   int64_t rot_in, float * tmp, int8_t * q127, int32_t * sum127, int8_t * q63,
+                                   int32_t * sum63, float * amax_out);
+
+// Fused SwiGLU(gate, up) + rotate + symmetric-int8 quantize for one FITQ MoE down-projection input row of length K.
+using fitq_swiglu_rot_quant_fn = void (*)(const float * gate, const float * up, const uint32_t * in_signs,
+                                          const int32_t * in_perm, int64_t K, int64_t rot_in, float * tmp,
+                                          int8_t * q127, int32_t * sum127, int8_t * q63, int32_t * sum63,
+                                          float * amax_out);
+
+// Dequantize + output FWHT + output sign-flip for one 128-row FITQ IMMA slab across T_s slots.
+using fitq_imma_finish_fn = void (*)(const int32_t * acc, const uint16_t * s_row, const uint32_t * out_signs,
+                                     int64_t sr0, int64_t rot_out, float centre, float u_inv, int32_t T_s,
+                                     const float * xamax, const int32_t * xsum, float * dst, int64_t dst_stride);
+
 struct type_kernels {
     vec_dot_fn dot;
     gemm_fn    gemm;  // optional; without it the dispatcher calls dot for each (row, token)
@@ -135,9 +158,13 @@ struct type_kernels {
 // replaces a type's {dot, gemm} pair only when the ISA file set its dot (a gemm alone is ignored, so a type never
 // mixes one lane's dot with another lane's gemm). quant[] entries replace the generic quantizers.
 struct kernel_table {
-    type_kernels   type[wt::COUNT];
-    quant_fn       quant[k_act_formats];
-    fitq_tile16_fn fitq_tile16;
+    type_kernels             type[wt::COUNT];
+    quant_fn                 quant[k_act_formats];
+    fitq_tile16_fn           fitq_tile16;
+    fitq_imma_slab_fn        fitq_imma_slab;
+    fitq_rot_quant_fn        fitq_rot_quant;
+    fitq_swiglu_rot_quant_fn fitq_swiglu_rot_quant;
+    fitq_imma_finish_fn      fitq_imma_finish;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

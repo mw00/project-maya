@@ -42,8 +42,9 @@ struct q4_fwd_htp {
     uint8_t *                      pages       = nullptr;  // [pages][htp_kl->page_bytes] (streaming: n_dev_pages)
     uint8_t *                      pages_host  = nullptr;  // KV streaming: page n_dev_pages + i at + i * page_bytes
     int32_t                        n_dev_pages = 0;
-    uint8_t *                      kv_stage    = nullptr;  // KV streaming: a layer's region of a sequence's pages
-    const int32_t *                stage_tab   = nullptr;
+    uint8_t *                      kv_stage       = nullptr;  // KV streaming: a layer's region of a sequence's pages
+    uint64_t                       kv_stage_bytes = 0;
+    const int32_t *                stage_tab      = nullptr;
     const int32_t *                page_tab    = nullptr;  // (entry 0: q4_fwd::page_tab)
     int32_t *                      picked      = nullptr;  // [T_cap][n_top]: a QSA layer's picked pools (entry 0: none)
     float *                        in          = nullptr;  // [T_cap][E]: the layer's input (entry 0: none, B_CUR)
@@ -234,6 +235,21 @@ class q4_dev_fb {
         (void) id_base;
         (void) out;
     }
+    // Fast GPU multi-row greedy argmax + non-finite check (bit-exact with host check_row + greedy argmax).
+    virtual bool argmax_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t ld, int32_t n,
+                             int32_t id_base, q4a_argmax * out) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) ld;
+        (void) n;
+        (void) id_base;
+        (void) out;
+    }
 };
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
@@ -255,9 +271,12 @@ struct q4_fwd {
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // GPU-planned MoE scratch on device 0 (allocated when moe_gpu is true)
     std::vector<const uint8_t *> moe_mask;  // [n_planned] per-layer device-0 expert residency mask ([ne] bytes)
-    int32_t *               moe_tok_in   = nullptr;
-    int32_t *               moe_slot_pos = nullptr;
-    int32_t *               moe_meta     = nullptr;
+    int32_t *               moe_tok_in     = nullptr;
+    int32_t *               moe_slot_pos   = nullptr;
+    int32_t *               moe_meta       = nullptr;
+    int32_t *               moe_counts     = nullptr;  // optional [n_planned * ne] device atomic routing counts
+    size_t                  moe_counts_ne  = 0;
+    size_t                  moe_counts_n   = 0;
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
@@ -289,8 +308,10 @@ struct q4_fwd {
     const q4_kv_layout *    htp_kl = nullptr;  // their local K/V page layout (the trunk's attention layers)
     // KV streaming: a prompt step (T > 1) reads one attention layer's K/V region of every page from here (staged once
     // a layer and step) instead of through PCIe per query; stage_tab: [n_slots][max_pages], page k -> k
-    uint8_t *       kv_stage  = nullptr;
-    const int32_t * stage_tab = nullptr;
+    uint8_t *       kv_stage         = nullptr;
+    uint64_t        kv_stage_bytes   = 0;
+    const int32_t * stage_tab        = nullptr;
+    bool            kv_slot_has_host = false;  // true iff the active slot has at least one KV page in host RAM
     float *         logits = nullptr;     // [64][n_vocab]
     // the raw indexer keys of every cell (docs/qwen4moe/STATE.md section 2): per QSA layer [n_ctx][idim] of the KV
     // type, per slot. The state block holds the unfinished pool only; a state record holds every cell and a cut
@@ -313,6 +334,10 @@ struct q4_fwd {
     float *                spec_snap_last_h      = nullptr;  // [K][hc_dim] (dev 0)
     // MTP GPU draft_pick output buffers ([20] on dev 0, [10] on dev 1)
     q4a_top *              draft_top[2]          = { nullptr, nullptr };
+    // GPU greedy verify argmax output buffers ([2 * out_cap] on dev 0, [out_cap] on dev 1)
+    bool                   argmax_only           = false;
+    bool                   argmax_tp2            = false;
+    q4a_argmax *           argmax_out[2]         = { nullptr, nullptr };
     // Separate-file external MTP drafter: device copy of mtp_tok_embd rows [T_cap][E] when distinct from trunk tok_embd
     float *                mtp_embd              = nullptr;
     // Multi-request batched decode: pre-populated per-slot T=1 headers [n_slots] and per-item pool RoPE [n_slots][n_rot]
@@ -349,6 +374,7 @@ std::vector<uint64_t> q4_dev_forward_sym_bufs(const q4::model & m, int32_t T_cap
 // i paired with the trunk's residual of input i - 1, the first with the slot's last_h before the step). The host
 // header st must be the record's. Throws q4::error.
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
+bool q4_dev_can_sym_tp2(const q4_fwd & f, int64_t T);
 
 // Multi-request batched decode step: runs T = n_items independent sequences (1 token each) sharing all weight
 // projections, hyper-connections, router, MoE (VRAM/EP/CPU-lane), norms, and output head while updating each

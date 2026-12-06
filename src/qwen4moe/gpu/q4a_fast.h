@@ -166,3 +166,11 @@ struct q4a_hc_up_mix {
     float         alpha   = 0.25f;
     uint32_t      xn_bf16 = 0u;
 };
+
+// GPU greedy argmax + non-finite check output per logits row (bit-exact with host check_row + greedy argmax).
+struct q4a_argmax {
+    float    v   = 0.0f;
+    int32_t  id  = -1;
+    uint32_t bad = 0u;  // non-zero if any logit in the row was NaN or +/-Inf
+    uint32_t pad = 0u;
+};

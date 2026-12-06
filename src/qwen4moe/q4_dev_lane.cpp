@@ -21,8 +21,10 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -554,6 +556,414 @@ void run_fitq_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t
     });
 }
 
+// Fast AVX-512 / SIMD path for repacked FITQ IMMA experts in pinned RAM:
+// Rotates + quantizes each unique input token once per layer (when signs are shared), dispatches 128-row IMMA slabs
+// directly to lane.k.fitq_imma_slab with fused output Hadamard + sign epilogue, using reusable scratch (zero mallocs).
+struct fitq_imma_scratch {
+    std::vector<float>        rot_tmp;
+    std::vector<float>        act_row;
+    std::vector<int8_t>       xq127_tok, xq63_tok;
+    std::vector<float>        xamax_tok;
+    std::vector<int32_t>      xsum127_tok, xsum63_tok;
+    std::vector<int8_t>       xq_gu, xq_dn;
+    std::vector<float>        xamax_gu, xamax_dn;
+    std::vector<int32_t>      xsum_gu, xsum_dn;
+    std::vector<int32_t>      acc_gu;
+    std::vector<float>        gu_out;
+    std::vector<q4::fitq_mat> m_gu, m_up, m_dn;
+    std::vector<int32_t>      job_qmax_gu, job_qmax_up, job_qmax_dn;
+    struct slab_work {
+        size_t  job;
+        int     half;  // -1: full 128 rows, 0/1: 64-row half-slab
+        int32_t ob, sb;
+    };
+    std::vector<slab_work>    sw_gu, sw_dn;
+};
+
+float fitq_centre_of(int code) {
+    static constexpr float c[7] = {32347.0f / 256.0f, 32347.0f / 256.0f, 32347.0f / 256.0f, 5376.0f / 256.0f,
+                                   7296.0f / 256.0f,  29312.0f / 256.0f, 28800.0f / 256.0f};
+    return (code >= 0 && code < 7) ? c[code] : 128.0f;
+}
+
+int fitq_words_of(int code) {
+    static constexpr int w[7] = {16, 20, 24, 28, 32, 40, 48};
+    return (code >= 0 && code < 7) ? w[code] : 64;
+}
+
+void fitq_rot_quant_row(const q4::fitq_side & s, const uint32_t * in_signs, int64_t K, int64_t rot_in,
+                        const float * src, float * tmp, int8_t * q127, int32_t & sum127, int8_t * q63, int32_t & sum63,
+                        float & amax_out) {
+    for (int64_t i = 0; i < K; ++i) {
+        float v = s.in_perm.empty() ? src[i] : src[s.in_perm[(size_t) i]];
+        if (in_signs != nullptr && fitq_sign_set(in_signs, i)) {
+            v = -v;
+        }
+        tmp[i] = v;
+    }
+    if (rot_in > 1) {
+        q4::fitq_had(tmp, K, rot_in);
+    }
+    float amax = 0.0f;
+    for (int64_t i = 0; i < K; ++i) {
+        const float a = std::fabs(tmp[i]);
+        if (a > amax) {
+            amax = a;
+        }
+    }
+    amax_out = amax;
+    if (!(amax > 0.0f) || !std::isfinite(amax)) {
+        if (q127 != nullptr) {
+            std::memset(q127, 0, (size_t) K);
+            sum127 = 0;
+        }
+        if (q63 != nullptr) {
+            std::memset(q63, 0, (size_t) K);
+            sum63 = 0;
+        }
+        return;
+    }
+    if (q127 != nullptr) {
+        const float sc = 127.0f / amax;
+        int32_t     sm = 0;
+        for (int64_t i = 0; i < K; ++i) {
+            const float v = tmp[i] * sc;
+            int32_t     q = (int32_t) (v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+            q             = q > 127 ? 127 : (q < -127 ? -127 : q);
+            q127[i]       = (int8_t) q;
+            sm += q;
+        }
+        sum127 = sm;
+    }
+    if (q63 != nullptr) {
+        const float sc = 63.0f / amax;
+        int32_t     sm = 0;
+        for (int64_t i = 0; i < K; ++i) {
+            const float v = tmp[i] * sc;
+            int32_t     q = (int32_t) (v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+            q             = q > 63 ? 63 : (q < -63 ? -63 : q);
+            q63[i]        = (int8_t) q;
+            sm += q;
+        }
+        sum63 = sm;
+    }
+}
+
+void fitq_imma_finish_slab(const q4::fitq_mat & m, int32_t sb, int32_t ob, int32_t T_s, const int32_t * acc,
+                           const float * xamax, const int32_t * xsum, float qmax, float * dst, int64_t dst_stride,
+                           q4::cpu::fitq_imma_finish_fn fn) {
+    const float      centre = fitq_centre_of(m.code);
+    const float      u_inv  = (m.code >= 0 ? m.unit : 1.0f) / qmax;
+    const uint16_t * srw    = m.s_row + (size_t) sb * 128u;
+    const uint32_t * osg    = m.rot_out > 1 ? m.out_signs : nullptr;
+    if (fn != nullptr) {
+        fn(acc, srw, osg, (int64_t) sb * 128, m.rot_out, centre, u_inv, T_s, xamax, xsum, dst + (size_t) ob * 128u,
+           dst_stride);
+        return;
+    }
+    float row_sc[128];
+    for (int r = 0; r < 128; ++r) {
+        row_sc[r] = u_inv * q4::cpu::k_fp16(srw[r]);
+    }
+    float z[128];
+    for (int32_t t = 0; t < T_s; ++t) {
+        const int32_t * at = acc + (size_t) t * 128u;
+        const float     cx = centre * (float) xsum[t];
+        const float     ax = xamax[t];
+        for (int r = 0; r < 128; ++r) {
+            z[r] = ((float) at[r] - cx) * (ax * row_sc[r]);
+        }
+        if (m.rot_out > 1) {
+            q4::fitq_had(z, 128, m.rot_out);
+        }
+        float * out_r = dst + (size_t) t * (size_t) dst_stride + (size_t) ob * 128u;
+        if (osg != nullptr) {
+            const int64_t sr0 = (int64_t) sb * 128;
+            for (int r = 0; r < 128; ++r) {
+                out_r[r] = fitq_sign_set(osg, sr0 + r) ? -z[r] : z[r];
+            }
+        } else {
+            std::memcpy(out_r, z, 128u * sizeof(float));
+        }
+    }
+}
+
+void run_fitq_imma_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t n_jobs, const float * x_cur,
+                        int32_t T_step, int32_t k0, float * out, q4::thread_pool * pool) {
+    const q4::hparams &       hp     = m.hp();
+    const q4::layer_tensors & lw     = m.w().layers[(size_t) il];
+    const int64_t             E      = (int64_t) hp.n_embd;
+    const int64_t             n_ff   = (int64_t) hp.n_ff_exp[(size_t) il];
+    const bool                merged = lw.ffn_gate_up_exps != nullptr;
+    const q4::fitq_side &     sd_g   = merged ? *lw.ffn_gate_up_exps->fq : *lw.ffn_gate_exps->fq;
+    const q4::fitq_side *     sd_u   = merged ? nullptr : lw.ffn_up_exps->fq;
+    const q4::fitq_side &     sd_dn  = *lw.ffn_down_exps->fq;
+    const q4::cpu::lane &           ln       = q4::cpu::default_lane();
+    q4::cpu::fitq_imma_slab_fn      slab_fn  = ln.k.fitq_imma_slab;
+    q4::cpu::fitq_rot_quant_fn      rot_fn   = ln.k.fitq_rot_quant;
+    q4::cpu::fitq_swiglu_rot_quant_fn swg_fn = ln.k.fitq_swiglu_rot_quant;
+    q4::cpu::fitq_imma_finish_fn    fin_fn   = ln.k.fitq_imma_finish;
+    if (slab_fn == nullptr || !merged) {
+        run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        return;
+    }
+
+    int32_t total_slots = 0;
+    for (size_t j = 0; j < n_jobs; ++j) {
+        total_slots = std::max(total_slots, jobs[j].out_pos + jobs[j].n_slots);
+    }
+    if (total_slots <= 0) {
+        return;
+    }
+
+    static thread_local fitq_imma_scratch sc_tls;
+    fitq_imma_scratch &                   sc = sc_tls;
+    sc.m_gu.resize(n_jobs);
+    sc.m_dn.resize(n_jobs);
+    sc.job_qmax_gu.resize(n_jobs);
+    sc.job_qmax_dn.resize(n_jobs);
+    sc.sw_gu.clear();
+    sc.sw_dn.clear();
+
+    bool need_127 = false, need_63 = false;
+    bool shared_signs = true;
+    const uint32_t * sg0      = nullptr;
+    const uint32_t * sg0_orig = nullptr;
+    int64_t          rot_in0  = 1;
+    for (size_t j = 0; j < n_jobs; ++j) {
+        const q4_lane_job & jb = jobs[j];
+        const size_t        e  = (size_t) jb.expert;
+        sc.m_gu[j]             = rebase_fitq_mat(sd_g.mats[e], jb.gate_up);
+        sc.m_dn[j]             = rebase_fitq_mat(sd_dn.mats[e], jb.down);
+        const int cg           = sc.m_gu[j].code;
+        const int cd           = sc.m_dn[j].code;
+        sc.job_qmax_gu[j]      = (cg == 3 || cg == 4) ? 127 : 63;
+        sc.job_qmax_dn[j]      = (cd == 3 || cd == 4) ? 127 : 63;
+        need_127               = need_127 || (sc.job_qmax_gu[j] == 127);
+        need_63                = need_63 || (sc.job_qmax_gu[j] == 63);
+        if (j == 0) {
+            sg0      = sc.m_gu[j].in_signs;
+            sg0_orig = sd_g.mats[e].in_signs;
+            rot_in0  = sc.m_gu[j].rot_in;
+        } else if (sd_g.mats[e].in_signs != sg0_orig || sc.m_gu[j].rot_in != rot_in0) {
+            shared_signs = false;
+        }
+        const int32_t n_sl_gu  = (int32_t) (sd_g.view_rows() / 128);
+        const bool    split_gu = (n_jobs * (size_t) n_sl_gu) < 32u;
+        for (int32_t ob = 0; ob < n_sl_gu; ++ob) {
+            const int32_t sb = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
+            if (split_gu) {
+                sc.sw_gu.push_back({j, 0, ob, sb});
+                sc.sw_gu.push_back({j, 1, ob, sb});
+            } else {
+                sc.sw_gu.push_back({j, -1, ob, sb});
+            }
+        }
+        const int32_t n_sl_dn = (int32_t) (sd_dn.view_rows() / 128);
+        for (int32_t ob = 0; ob < n_sl_dn; ++ob) {
+            const int32_t sb = sd_dn.rows_map.empty() ? ob : (int32_t) sd_dn.rows_map[(size_t) ob];
+            sc.sw_dn.push_back({j, -1, ob, sb});
+        }
+    }
+    (void) sd_u;
+
+    sc.rot_tmp.resize((size_t) std::max(E, n_ff));
+    sc.xq_gu.resize((size_t) total_slots * (size_t) E);
+    sc.xamax_gu.resize((size_t) total_slots);
+    sc.xsum_gu.resize((size_t) total_slots);
+    sc.gu_out.resize((size_t) total_slots * (size_t) (2 * n_ff));
+
+    // Rotate + quantize unique tokens once when all experts share in_signs (standard Qwen4 FITQ), then gather per job
+    if (shared_signs && T_step > 0) {
+        sc.xamax_tok.resize((size_t) T_step);
+        if (need_127) {
+            sc.xq127_tok.resize((size_t) T_step * (size_t) E);
+            sc.xsum127_tok.resize((size_t) T_step);
+        }
+        if (need_63) {
+            sc.xq63_tok.resize((size_t) T_step * (size_t) E);
+            sc.xsum63_tok.resize((size_t) T_step);
+        }
+        // Track which token indices [0..T_step-1] are actually referenced by CPU jobs
+        uint64_t tok_mask = 0u;
+        for (size_t j = 0; j < n_jobs; ++j) {
+            for (int32_t q = 0; q < jobs[j].n_slots; ++q) {
+                const int32_t tok = jobs[j].slots[q] / k0;
+                if (tok >= 0 && tok < 64) {
+                    tok_mask |= (1ull << tok);
+                }
+            }
+        }
+        const int32_t * ip_g = sd_g.in_perm.empty() ? nullptr : sd_g.in_perm.data();
+        for (int32_t t = 0; t < T_step; ++t) {
+            if (T_step <= 64 && ((tok_mask >> t) & 1ull) == 0u) {
+                continue;
+            }
+            int32_t  s127 = 0, s63 = 0;
+            int8_t * q127 = need_127 ? (sc.xq127_tok.data() + (size_t) t * (size_t) E) : nullptr;
+            int8_t * q63  = need_63 ? (sc.xq63_tok.data() + (size_t) t * (size_t) E) : nullptr;
+            if (rot_fn != nullptr) {
+                rot_fn(x_cur + (size_t) t * (size_t) E, sg0, ip_g, E, rot_in0, sc.rot_tmp.data(), q127, &s127, q63,
+                       &s63, &sc.xamax_tok[(size_t) t]);
+            } else {
+                fitq_rot_quant_row(sd_g, sg0, E, rot_in0, x_cur + (size_t) t * (size_t) E, sc.rot_tmp.data(), q127,
+                                   s127, q63, s63, sc.xamax_tok[(size_t) t]);
+            }
+            if (need_127) sc.xsum127_tok[(size_t) t] = s127;
+            if (need_63)  sc.xsum63_tok[(size_t) t]  = s63;
+        }
+        for (size_t j = 0; j < n_jobs; ++j) {
+            const q4_lane_job & jb   = jobs[j];
+            const bool          q127 = sc.job_qmax_gu[j] == 127;
+            const int8_t *      srcq = q127 ? sc.xq127_tok.data() : sc.xq63_tok.data();
+            const int32_t *     srcs = q127 ? sc.xsum127_tok.data() : sc.xsum63_tok.data();
+            for (int32_t q = 0; q < jb.n_slots; ++q) {
+                const int32_t tok = jb.slots[q] / k0;
+                const int32_t dst = jb.out_pos + q;
+                std::memcpy(sc.xq_gu.data() + (size_t) dst * (size_t) E, srcq + (size_t) tok * (size_t) E, (size_t) E);
+                sc.xamax_gu[(size_t) dst] = sc.xamax_tok[(size_t) tok];
+                sc.xsum_gu[(size_t) dst]  = srcs[(size_t) tok];
+            }
+        }
+    } else {
+        const int32_t * ip_g = sd_g.in_perm.empty() ? nullptr : sd_g.in_perm.data();
+        for (size_t j = 0; j < n_jobs; ++j) {
+            const q4_lane_job & jb   = jobs[j];
+            const bool          q127 = sc.job_qmax_gu[j] == 127;
+            for (int32_t q = 0; q < jb.n_slots; ++q) {
+                const int32_t tok = jb.slots[q] / k0;
+                const int32_t dst = jb.out_pos + q;
+                int32_t       s127 = 0, s63 = 0;
+                int8_t *      dst_q = sc.xq_gu.data() + (size_t) dst * (size_t) E;
+                if (rot_fn != nullptr) {
+                    rot_fn(x_cur + (size_t) tok * (size_t) E, sc.m_gu[j].in_signs, ip_g, E, sc.m_gu[j].rot_in,
+                           sc.rot_tmp.data(), q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q, &s63,
+                           &sc.xamax_gu[(size_t) dst]);
+                } else {
+                    fitq_rot_quant_row(sd_g, sc.m_gu[j].in_signs, E, sc.m_gu[j].rot_in,
+                                       x_cur + (size_t) tok * (size_t) E, sc.rot_tmp.data(), q127 ? dst_q : nullptr,
+                                       s127, q127 ? nullptr : dst_q, s63, sc.xamax_gu[(size_t) dst]);
+                }
+                sc.xsum_gu[(size_t) dst] = q127 ? s127 : s63;
+            }
+        }
+    }
+
+    auto par_run = [&](int64_t n, const std::function<void(int64_t, int64_t)> & fn) {
+        if (pool != nullptr && pool->size() > 1 && n > 1) {
+            pool->parallel_for(n, fn, 1);
+        } else {
+            fn(0, n);
+        }
+    };
+
+    // Pass 1: gate_up slabs (or 64-row half-slabs when n_jobs is small so all cores stay busy)
+    const int32_t n_sl_gu0 = (int32_t) (sd_g.view_rows() / 128);
+    const bool    split_gu = !sc.sw_gu.empty() && sc.sw_gu[0].half >= 0;
+    if (split_gu) {
+        sc.acc_gu.resize((size_t) total_slots * (size_t) (2 * n_ff));
+    }
+    par_run((int64_t) sc.sw_gu.size(), [&](int64_t a, int64_t b) {
+        int32_t acc_buf[8 * 128];
+        std::vector<int32_t> acc_big;
+        for (int64_t k = a; k < b; ++k) {
+            const auto &         w   = sc.sw_gu[(size_t) k];
+            const q4_lane_job &  jb  = jobs[w.job];
+            const q4::fitq_mat & mt  = sc.m_gu[w.job];
+            const int32_t        T_s = jb.n_slots;
+            const int            W       = fitq_words_of(mt.code);
+            const uint32_t *     payload = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
+            const size_t         slab_u32 = (size_t) (E / 64) * (size_t) (W / 4) * 128u;
+            const uint32_t *     slab_p  = payload + (size_t) w.sb * slab_u32;
+            if (w.half >= 0) {
+                int32_t * acc = sc.acc_gu.data() + ((size_t) jb.out_pos * (size_t) n_sl_gu0 + (size_t) w.ob * (size_t) T_s) * 128u;
+                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) jb.out_pos * (size_t) E, T_s, acc, w.half);
+            } else {
+                int32_t * acc = acc_buf;
+                if (T_s > 8) {
+                    acc_big.resize((size_t) T_s * 128u);
+                    acc = acc_big.data();
+                }
+                slab_fn(slab_p, mt.code, (int) E, sc.xq_gu.data() + (size_t) jb.out_pos * (size_t) E, T_s, acc, -1);
+                fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc, sc.xamax_gu.data() + jb.out_pos,
+                                      sc.xsum_gu.data() + jb.out_pos, (float) sc.job_qmax_gu[w.job],
+                                      sc.gu_out.data() + (size_t) jb.out_pos * (size_t) (2 * n_ff), 2 * n_ff, fin_fn);
+            }
+        }
+    });
+    if (split_gu) {
+        for (size_t j = 0; j < n_jobs; ++j) {
+            const q4_lane_job &  jb  = jobs[j];
+            const q4::fitq_mat & mt  = sc.m_gu[j];
+            const int32_t        T_s = jb.n_slots;
+            for (int32_t ob = 0; ob < n_sl_gu0; ++ob) {
+                const int32_t sb  = sd_g.rows_map.empty() ? ob : (int32_t) sd_g.rows_map[(size_t) ob];
+                const int32_t * acc = sc.acc_gu.data() + ((size_t) jb.out_pos * (size_t) n_sl_gu0 + (size_t) ob * (size_t) T_s) * 128u;
+                fitq_imma_finish_slab(mt, sb, ob, T_s, acc, sc.xamax_gu.data() + jb.out_pos,
+                                      sc.xsum_gu.data() + jb.out_pos, (float) sc.job_qmax_gu[j],
+                                      sc.gu_out.data() + (size_t) jb.out_pos * (size_t) (2 * n_ff), 2 * n_ff, fin_fn);
+            }
+        }
+    }
+
+    // Bridge: SwiGLU + rotate/quantize inputs for down projection (small: total_slots * n_ff floats)
+    sc.xq_dn.resize((size_t) total_slots * (size_t) n_ff);
+    sc.xamax_dn.resize((size_t) total_slots);
+    sc.xsum_dn.resize((size_t) total_slots);
+    const int32_t * ip_dn = sd_dn.in_perm.empty() ? nullptr : sd_dn.in_perm.data();
+    if (swg_fn == nullptr) {
+        sc.act_row.resize((size_t) n_ff);
+    }
+    for (size_t j = 0; j < n_jobs; ++j) {
+        const q4_lane_job & jb   = jobs[j];
+        const bool          q127 = sc.job_qmax_dn[j] == 127;
+        for (int32_t q = 0; q < jb.n_slots; ++q) {
+            const int32_t pos   = jb.out_pos + q;
+            const float * g     = sc.gu_out.data() + (size_t) pos * (size_t) (2 * n_ff);
+            const float * u     = g + n_ff;
+            int32_t       s127  = 0, s63 = 0;
+            int8_t *      dst_q = sc.xq_dn.data() + (size_t) pos * (size_t) n_ff;
+            if (swg_fn != nullptr) {
+                swg_fn(g, u, sc.m_dn[j].in_signs, ip_dn, n_ff, sc.m_dn[j].rot_in, sc.rot_tmp.data(),
+                       q127 ? dst_q : nullptr, &s127, q127 ? nullptr : dst_q, &s63, &sc.xamax_dn[(size_t) pos]);
+            } else {
+                for (int64_t i = 0; i < n_ff; ++i) {
+                    sc.act_row[(size_t) i] = q4x_silu(g[i]) * u[i];
+                }
+                fitq_rot_quant_row(sd_dn, sc.m_dn[j].in_signs, n_ff, sc.m_dn[j].rot_in, sc.act_row.data(),
+                                   sc.rot_tmp.data(), q127 ? dst_q : nullptr, s127, q127 ? nullptr : dst_q, s63,
+                                   sc.xamax_dn[(size_t) pos]);
+            }
+            sc.xsum_dn[(size_t) pos] = q127 ? s127 : s63;
+        }
+    }
+
+    // Pass 2: down slabs -> fused output Hadamard + sign -> out[slot][E]
+    par_run((int64_t) sc.sw_dn.size(), [&](int64_t a, int64_t b) {
+        int32_t acc_buf[8 * 128];
+        std::vector<int32_t> acc_big;
+        for (int64_t k = a; k < b; ++k) {
+            const auto &        w   = sc.sw_dn[(size_t) k];
+            const q4_lane_job & jb  = jobs[w.job];
+            const q4::fitq_mat & mt = sc.m_dn[w.job];
+            const int32_t       T_s = jb.n_slots;
+            int32_t *           acc = acc_buf;
+            if (T_s > 8) {
+                acc_big.resize((size_t) T_s * 128u);
+                acc = acc_big.data();
+            }
+            const int        W        = fitq_words_of(mt.code);
+            const uint32_t * payload  = mt.code >= 0 ? mt.streams : reinterpret_cast<const uint32_t *>(mt.u8);
+            const size_t     slab_u32 = (size_t) (n_ff / 64) * (size_t) (W / 4) * 128u;
+            const uint32_t * slab_p   = payload + (size_t) w.sb * slab_u32;
+            slab_fn(slab_p, mt.code, (int) n_ff, sc.xq_dn.data() + (size_t) jb.out_pos * (size_t) n_ff, T_s, acc, -1);
+            fitq_imma_finish_slab(mt, w.sb, w.ob, T_s, acc, sc.xamax_dn.data() + jb.out_pos,
+                                  sc.xsum_dn.data() + jb.out_pos, (float) sc.job_qmax_dn[w.job],
+                                  out + (size_t) jb.out_pos * (size_t) E, E, fin_fn);
+        }
+    });
+}
+
 void run_exl3_jobs(const q4::model & m, int il, const q4_lane_job * jobs, size_t n_jobs, const float * x_cur,
                    int32_t k0, float * out, q4::thread_pool * pool) {
     const q4::hparams &       hp     = m.hp();
@@ -779,14 +1189,19 @@ bool q4_lane_layer_supported(const q4::model & m, int il, bool allow_approx) {
 }
 
 void q4_lane_run_jobs(const q4::model & m, int il, const q4w_layer & L_host, const q4_lane_job * jobs, size_t n_jobs,
-                      const float * x_cur, int32_t T, int32_t k0, float * out, q4::thread_pool * pool, bool fast) {
+                      const float * x_cur, int32_t T, int32_t k0, float * out, q4::thread_pool * pool, bool fast,
+                      bool fitq_imma) {
     if (n_jobs == 0 || T <= 0 || jobs == nullptr || x_cur == nullptr || out == nullptr) {
         return;
     }
     const q4::layer_tensors & lw = m.w().layers[(size_t) il];
     const uint32_t            dt = lw.ffn_down_exps->type;
     if (q4::is_fitq_type(dt)) {
-        run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        if (fitq_imma) {
+            run_fitq_imma_jobs(m, il, jobs, n_jobs, x_cur, T, k0, out, pool);
+        } else {
+            run_fitq_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
+        }
     } else if (q4::is_exl3_type(dt)) {
         run_exl3_jobs(m, il, jobs, n_jobs, x_cur, k0, out, pool);
     } else {

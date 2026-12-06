@@ -917,7 +917,7 @@ struct runner {
                         f.fb->fb(f.L, w);
                         const int32_t npg = (int32_t) ((bi.n0 + 1 + kl.page_cells - 1) / kl.page_cells);
                         q4a_kv        kvs = kv;
-                        if (X.kv_stage != nullptr && (uint64_t) npg * rb <= (64ull << 20)) {
+                        if (X.kv_stage != nullptr && bi.has_host && (uint64_t) npg * rb <= X.kv_stage_bytes) {
                             kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab, bi.slot);
                         }
                         const int32_t nt = n_top_per_b != nullptr ? n_top_per_b[b] : 0;
@@ -949,7 +949,7 @@ struct runner {
                     const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
                     const uint64_t rb  = kv_region(kl, il);
                     q4a_kv         kvs = kv;
-                    if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
+                    if (X.kv_stage != nullptr && f.kv_slot_has_host && (uint64_t) npg * rb <= X.kv_stage_bytes) {
                         kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
                     }
                     q4a_fb a  = fb0(q4fb_attn);
@@ -1114,7 +1114,8 @@ struct runner {
             for (int32_t b = 0; b < n_batch; ++b) {
                 const q4_batch_item & bi     = batch[b];
                 const int32_t         npg    = (int32_t) ((bi.n0 + 1 + f.kl->page_cells - 1) / f.kl->page_cells);
-                const bool            stage  = f.kv_stage != nullptr && (uint64_t) npg * kv_region(il) <= (64ull << 20);
+                const bool            stage  =
+                    f.kv_stage != nullptr && bi.has_host && (uint64_t) npg * kv_region(il) <= f.kv_stage_bytes;
                 bool                  staged = false;
                 q4a_kv                kvs    = kv;
                 const int32_t *       picked = nullptr;
@@ -1234,7 +1235,8 @@ struct runner {
         // (a decode step too while the layer's region of the sequence's pages is small: its query heads would read each
         // K/V row across PCIe again and again; past 64 MiB they read in place, the QSA layers only their picked pools)
         const int32_t npg    = (int32_t) ((st.n0 + T + f.kl->page_cells - 1) / f.kl->page_cells);
-        const bool    stage  = f.kv_stage != nullptr && (T > 1 || (uint64_t) npg * kv_region(il) <= (64ull << 20));
+        const bool    stage  = f.kv_stage != nullptr && f.kv_slot_has_host &&
+                            (uint64_t) npg * kv_region(il) <= f.kv_stage_bytes;
         bool          staged = false;
         q4a_kv        kvs    = kv;
         if (L.qsa) {
@@ -1466,7 +1468,7 @@ struct runner {
     void moe_fast_gpu(int il, const q4w_layer & L) {
         const int64_t ne   = d.ne;
         const int64_t k0   = d.k0;
-        if (f.gpu_vram_picks != nullptr) {
+        if (f.gpu_vram_picks != nullptr && f.moe_counts == nullptr) {
             *f.gpu_vram_picks += (uint64_t) T * (uint64_t) k0;
         }
         const int64_t nff  = hp.n_ff_exp[(size_t) il];
@@ -1522,7 +1524,9 @@ struct runner {
         ra.sel          = f.dev_i32;
         ra.wts          = f.dev_f32;
         ra.sg           = sh ? (sh_split ? (f.dev_f32 + n_slots) : B(B_SG)) : nullptr;
-        ra.counts       = nullptr;
+        ra.counts       = (f.moe_counts != nullptr && (size_t) il * f.moe_counts_ne + (size_t) ne <= f.moe_counts_n)
+                              ? (f.moe_counts + (size_t) il * f.moe_counts_ne)
+                              : nullptr;
         ra.k_il         = (int32_t) k_il;
         f.fb->moe_router(f.L, ra);
 
@@ -1754,7 +1758,11 @@ struct runner {
         if (sh && (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr)) {
             throw error("GPU backend: a shared expert without its gate or gate projection is not built");
         }
-        if (f.fast && f.moe_gpu && (size_t) il < f.moe_mask.size() && f.moe_mask[(size_t) il] != nullptr &&
+        const bool cpu_take_layer =
+            f.cpu_lane && f.tiers != nullptr && (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
+            T <= f.cpu_lane_max_t && il < (int) hp.n_layer && f.lane_d_out != nullptr && f.lane_d_idx != nullptr;
+        if (!cpu_take_layer && f.fast && f.moe_gpu && (size_t) il < f.moe_mask.size() &&
+            f.moe_mask[(size_t) il] != nullptr &&
             L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked && L.gate_up_exps.experts != nullptr &&
             L.down_exps.fq != nullptr && L.down_exps.fq->repacked && L.down_exps.experts != nullptr &&
             L.gate_up_exps.fq->n_signs <= 1 && f.dev_grp != nullptr && ne <= 512 && k0 <= 32 &&
@@ -1787,18 +1795,29 @@ struct runner {
         } else {
             mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
         }
-        std::vector<float> probs((size_t) (T * ne));
+        struct moe_host_scratch {
+            std::vector<float>       probs, selp, wts, h_cur_tmp;
+            std::vector<int32_t>     sel, o, cols, first, at, cpu_idx, tiles, cexp;
+            std::vector<char>        elsewhere;
+            std::vector<int64_t>     ep_n;
+            std::vector<q4_lane_job> cpu_jobs;
+        };
+        static thread_local moe_host_scratch ms;
+        const size_t n_rl = (size_t) (T * ne);
         // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
         // host waits for the rows alone and routes while the device works. When the hybrid CPU compute lane is enabled
         // for this layer, B_CUR is copied back in the same round-trip (zero extra synchronization).
         const bool lane_fast = f.fast && !(st.flags & q4_step_repeatable);
-        const bool try_cpu   = f.cpu_lane && f.tiers != nullptr && (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
+        const bool fitq_repacked = (L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked) &&
+                                   (L.down_exps.fq != nullptr && L.down_exps.fq->repacked);
+        const bool try_cpu   = f.cpu_lane && f.tiers != nullptr &&
+                             (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
                              T <= f.cpu_lane_max_t && f.lane_d_out != nullptr && f.lane_d_idx != nullptr &&
                              q4_lane_layer_supported(*f.m, il, lane_fast || f.cpu_lane_force);
-        const bool sh_pin = f.pin != nullptr && probs.size() * sizeof(float) <= f.pin_probs;
+        const bool sh_pin = f.pin != nullptr && n_rl * sizeof(float) <= f.pin_probs;
         int        ev_rl  = -1;
         if (sh_pin) {
-            f.ops->copy(f.L, f.pin, B(B_RL), probs.size() * sizeof(float));
+            f.ops->copy(f.L, f.pin, B(B_RL), n_rl * sizeof(float));
             if (try_cpu && f.lane_h_cur != nullptr) {
                 f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
             }
@@ -1814,100 +1833,156 @@ struct runner {
             mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
             elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
         }
-        std::vector<float> h_cur_tmp;
-        const float *      h_cur_ptr = nullptr;
+        const float * h_cur_ptr = nullptr;
+        const bool    fast_topk = lane_fast && hp.n_expert_groups <= 1 && k0 <= 32;
+        const float * rl_in     = nullptr;
         if (sh_pin) {
             q4_dev_wait(*f.ops, ev_rl);
             f.ops->event_free(ev_rl);
-            std::memcpy(probs.data(), f.pin, probs.size() * sizeof(float));
+            if (fast_topk) {
+                rl_in = reinterpret_cast<const float *>(f.pin);
+            } else {
+                ms.probs.resize(n_rl);
+                std::memcpy(ms.probs.data(), f.pin, n_rl * sizeof(float));
+            }
             if (try_cpu) {
                 if (f.lane_h_cur != nullptr) {
                     h_cur_ptr = f.lane_h_cur;
                 } else {
-                    h_cur_tmp.resize((size_t) (T * d.E));
-                    f.ops->copy(f.L, h_cur_tmp.data(), B(B_CUR), h_cur_tmp.size() * sizeof(float));
-                    h_cur_ptr = h_cur_tmp.data();
+                    ms.h_cur_tmp.resize((size_t) (T * d.E));
+                    f.ops->copy(f.L, ms.h_cur_tmp.data(), B(B_CUR), ms.h_cur_tmp.size() * sizeof(float));
+                    h_cur_ptr = ms.h_cur_tmp.data();
                 }
             }
         } else {
-            f.ops->copy(f.L, probs.data(), B(B_RL), probs.size() * sizeof(float));
+            ms.probs.resize(n_rl);
+            f.ops->copy(f.L, ms.probs.data(), B(B_RL), n_rl * sizeof(float));
+            rl_in = ms.probs.data();
             if (try_cpu) {
-                h_cur_tmp.resize((size_t) (T * d.E));
-                f.ops->copy(f.L, h_cur_tmp.data(), B(B_CUR), h_cur_tmp.size() * sizeof(float));
-                h_cur_ptr = h_cur_tmp.data();
+                ms.h_cur_tmp.resize((size_t) (T * d.E));
+                f.ops->copy(f.L, ms.h_cur_tmp.data(), B(B_CUR), ms.h_cur_tmp.size() * sizeof(float));
+                h_cur_ptr = ms.h_cur_tmp.data();
             }
         }
         pin_at = 0;  // (every copy out of the pinned area queued before has run: the router's rows are back)
-        for (int64_t t = 0; t < T; ++t) {  // softmax (the reference's softmax_inplace at scale 1)
-            float * x  = probs.data() + t * ne;
-            float   mx = -INFINITY;
-            for (int64_t i = 0; i < ne; ++i) {
-                x[i] *= 1.0f;
-                mx = std::max(mx, x[i]);
-            }
-            double sum = 0.0;
-            for (int64_t i = 0; i < ne; ++i) {
-                const float e = std::exp(x[i] - mx);
-                x[i]          = e;
-                sum += (double) e;
-            }
-            const float inv = (float) (1.0 / sum);
-            for (int64_t i = 0; i < ne; ++i) {
-                x[i] *= inv;
-            }
-        }
-        std::vector<float> selp = probs;
-        if (hp.n_expert_groups > 1) {
-            const int64_t ng = hp.n_expert_groups, per = ne / ng, nused = hp.n_group_used;
-            std::vector<int32_t> ord((size_t) std::max(per, ng));
-            std::vector<float>   gsc((size_t) ng);
+        auto & sel = ms.sel;
+        auto & wts = ms.wts;
+        sel.resize((size_t) (T * k0));
+        wts.resize((size_t) (T * k0));
+        if (fast_topk) {
+            // Monotonicity of exp: top-k of softmax(x) == top-k of raw logits x, and the 1/Z softmax normalizer
+            // cancels when normalizing top-k weights (only k0 exp() calls instead of ne, and O(ne) selection).
+            float   top_v[32];
+            int32_t top_i[32];
             for (int64_t t = 0; t < T; ++t) {
-                const float * pr = selp.data() + t * ne;
-                for (int64_t gi = 0; gi < ng; ++gi) {
-                    const float * gp = pr + gi * per;
-                    std::iota(ord.begin(), ord.begin() + per, 0);
-                    std::sort(ord.begin(), ord.begin() + per, [gp](int32_t a, int32_t b) { return gp[a] > gp[b]; });
-                    double sum = 0.0;
-                    sum += (double) gp[ord[0]];
-                    sum += (double) gp[ord[1]];
-                    gsc[(size_t) gi] = (float) sum;
+                const float * x = rl_in + t * ne;
+                for (int64_t j = 0; j < k0; ++j) {
+                    top_v[j] = -INFINITY;
+                    top_i[j] = 0;
                 }
-                std::iota(ord.begin(), ord.begin() + ng, 0);
-                std::sort(ord.begin(), ord.begin() + ng, [&](int32_t a, int32_t b) { return gsc[a] > gsc[b]; });
-                std::vector<uint8_t> keep_g((size_t) ng, 0);
-                for (int64_t j = 0; j < nused; ++j) {
-                    keep_g[(size_t) ord[(size_t) j]] = 1;
+                for (int64_t i = 0; i < ne; ++i) {
+                    const float v = x[i];
+                    if (v > top_v[k0 - 1]) {
+                        int64_t pos = k0 - 1;
+                        while (pos > 0 && v > top_v[pos - 1]) {
+                            top_v[pos] = top_v[pos - 1];
+                            top_i[pos] = top_i[pos - 1];
+                            --pos;
+                        }
+                        top_v[pos] = v;
+                        top_i[pos] = (int32_t) i;
+                    }
                 }
-                float * row = selp.data() + t * ne;
-                for (int64_t gi = 0; gi < ng; ++gi) {
-                    if (!keep_g[(size_t) gi]) {
-                        std::fill(row + gi * per, row + (gi + 1) * per, -INFINITY);
+                const float mx = top_v[0];
+                double      sum = 0.0;
+                for (int64_t j = 0; j < k0; ++j) {
+                    const float e              = std::exp(top_v[j] - mx);
+                    sel[(size_t) (t * k0 + j)] = top_i[j];
+                    wts[(size_t) (t * k0 + j)] = e;
+                    sum += (double) e;
+                }
+                const float inv = 1.0f / std::max((float) sum, 6.103515625e-5f);
+                for (int64_t j = 0; j < k0; ++j) {
+                    wts[(size_t) (t * k0 + j)] *= inv;
+                }
+            }
+        } else {
+            auto & probs = ms.probs;
+            for (int64_t t = 0; t < T; ++t) {  // softmax (the reference's softmax_inplace at scale 1)
+                float * x  = probs.data() + t * ne;
+                float   mx = -INFINITY;
+                for (int64_t i = 0; i < ne; ++i) {
+                    x[i] *= 1.0f;
+                    mx = std::max(mx, x[i]);
+                }
+                double sum = 0.0;
+                for (int64_t i = 0; i < ne; ++i) {
+                    const float e = std::exp(x[i] - mx);
+                    x[i]          = e;
+                    sum += (double) e;
+                }
+                const float inv = (float) (1.0 / sum);
+                for (int64_t i = 0; i < ne; ++i) {
+                    x[i] *= inv;
+                }
+            }
+            ms.selp = probs;
+            auto & selp = ms.selp;
+            if (hp.n_expert_groups > 1) {
+                const int64_t ng = hp.n_expert_groups, per = ne / ng, nused = hp.n_group_used;
+                std::vector<int32_t> ord((size_t) std::max(per, ng));
+                std::vector<float>   gsc((size_t) ng);
+                for (int64_t t = 0; t < T; ++t) {
+                    const float * pr = selp.data() + t * ne;
+                    for (int64_t gi = 0; gi < ng; ++gi) {
+                        const float * gp = pr + gi * per;
+                        std::iota(ord.begin(), ord.begin() + per, 0);
+                        std::sort(ord.begin(), ord.begin() + per, [gp](int32_t a, int32_t b) { return gp[a] > gp[b]; });
+                        double sum = 0.0;
+                        sum += (double) gp[ord[0]];
+                        sum += (double) gp[ord[1]];
+                        gsc[(size_t) gi] = (float) sum;
+                    }
+                    std::iota(ord.begin(), ord.begin() + ng, 0);
+                    std::sort(ord.begin(), ord.begin() + ng, [&](int32_t a, int32_t b) { return gsc[a] > gsc[b]; });
+                    std::vector<uint8_t> keep_g((size_t) ng, 0);
+                    for (int64_t j = 0; j < nused; ++j) {
+                        keep_g[(size_t) ord[(size_t) j]] = 1;
+                    }
+                    float * row = selp.data() + t * ne;
+                    for (int64_t gi = 0; gi < ng; ++gi) {
+                        if (!keep_g[(size_t) gi]) {
+                            std::fill(row + gi * per, row + (gi + 1) * per, -INFINITY);
+                        }
                     }
                 }
             }
-        }
-        std::vector<int32_t> sel((size_t) (T * k0)), o((size_t) ne);
-        std::vector<float>   wts((size_t) (T * k0));
-        for (int64_t t = 0; t < T; ++t) {
-            const float * pr = selp.data() + t * ne;
-            std::iota(o.begin(), o.end(), 0);
-            std::sort(o.begin(), o.end(), [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
-            double sum = 0.0;
-            for (int64_t j = 0; j < k0; ++j) {
-                sel[(size_t) (t * k0 + j)] = o[(size_t) j];
-                wts[(size_t) (t * k0 + j)] = probs[(size_t) (t * ne + o[(size_t) j])];
-                sum += (double) wts[(size_t) (t * k0 + j)];
-            }
-            const float wclamp = std::max((float) sum, 6.103515625e-5f);
-            for (int64_t j = 0; j < k0; ++j) {
-                wts[(size_t) (t * k0 + j)] = wts[(size_t) (t * k0 + j)] / wclamp;
+            auto & o = ms.o;
+            o.resize((size_t) ne);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * pr = selp.data() + t * ne;
+                std::iota(o.begin(), o.end(), 0);
+                std::sort(o.begin(), o.end(), [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
+                double sum = 0.0;
+                for (int64_t j = 0; j < k0; ++j) {
+                    sel[(size_t) (t * k0 + j)] = o[(size_t) j];
+                    wts[(size_t) (t * k0 + j)] = probs[(size_t) (t * ne + o[(size_t) j])];
+                    sum += (double) wts[(size_t) (t * k0 + j)];
+                }
+                const float wclamp = std::max((float) sum, 6.103515625e-5f);
+                for (int64_t j = 0; j < k0; ++j) {
+                    wts[(size_t) (t * k0 + j)] = wts[(size_t) (t * k0 + j)] / wclamp;
+                }
             }
         }
         if (f.tiers != nullptr) {  // routing counts; the drive tier's experts into the ring
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
         }
         // slots t*k0 + j grouped by expert
-        std::vector<int32_t> cols((size_t) (T * k0)), first((size_t) ne + 1, 0);
+        auto & cols  = ms.cols;
+        auto & first = ms.first;
+        cols.resize((size_t) (T * k0));
+        first.assign((size_t) ne + 1, 0);
         for (int64_t s = 0; s < T * k0; ++s) {
             ++first[(size_t) sel[(size_t) s] + 1];
         }
@@ -1915,7 +1990,8 @@ struct runner {
             first[(size_t) e + 1] += first[(size_t) e];
         }
         {
-            std::vector<int32_t> at(first.begin(), first.end() - 1);
+            auto & at = ms.at;
+            at.assign(first.begin(), first.end() - 1);
             for (int64_t s = 0; s < T * k0; ++s) {
                 cols[(size_t) at[(size_t) sel[(size_t) s]]++] = (int32_t) s;
             }
@@ -1951,14 +2027,18 @@ struct runner {
         }
         // expert parallel: the experts a further device holds run there first (it works while this device computes
         // the others); their results come back after this device's products
-        std::vector<char>    elsewhere((size_t) ne, 0);
-        std::vector<int64_t> ep_n(f.ep.size(), 0);
+        auto & elsewhere = ms.elsewhere;
+        auto & ep_n      = ms.ep_n;
+        elsewhere.assign((size_t) ne, 0);
+        ep_n.assign(f.ep.size(), 0);
         for (size_t k = 0; k < f.ep.size(); ++k) {
             ep_n[k] = ep_launch(f.ep[k], il, first, cols, elsewhere, nff);
         }
         // hybrid CPU compute lane: partition RAM/drive-tier experts for concurrent host execution while GPU runs VRAM experts
-        std::vector<q4_lane_job> cpu_jobs;
-        std::vector<int32_t>     cpu_idx;
+        auto & cpu_jobs = ms.cpu_jobs;
+        auto & cpu_idx  = ms.cpu_idx;
+        cpu_jobs.clear();
+        cpu_idx.clear();
         if (try_cpu && h_cur_ptr != nullptr) {
             for (int64_t e = 0; e < ne; ++e) {
                 const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
@@ -2002,7 +2082,10 @@ struct runner {
         int64_t   tw      = 64;
         if (grouped) {
             tw = step_tw;  // (the step's: every device tiles its experts' columns alike)
-            std::vector<int32_t> tiles, cexp((size_t) (T * k0));
+            auto & tiles = ms.tiles;
+            auto & cexp  = ms.cexp;
+            tiles.clear();
+            cexp.resize((size_t) (T * k0));
             for (int64_t e = 0; e < ne; ++e) {
                 for (int64_t b = first[(size_t) e]; b < first[(size_t) e + 1] && !elsewhere[(size_t) e]; b += tw) {
                     tiles.push_back((int32_t) e);
@@ -2061,7 +2144,7 @@ struct runner {
                 h_out_ptr = h_out_tmp.data();
             }
             q4_lane_run_jobs(*f.m, il, f.plan->host.layers[(size_t) il], cpu_jobs.data(), cpu_jobs.size(), h_cur_ptr,
-                             (int32_t) T, (int32_t) k0, h_out_ptr, f.lane_pool, lane_fast);
+                             (int32_t) T, (int32_t) k0, h_out_ptr, f.lane_pool, lane_fast, fitq_repacked);
             if (f.cpu_lane_picks != nullptr) {
                 *f.cpu_lane_picks += (uint64_t) cpu_idx.size();
             }
@@ -2319,7 +2402,8 @@ struct runner {
             const float * rope0 = reinterpret_cast<const float *>(f.rec + st.off_rope);
             const q4a_kv  kv0   = kv_of(il);
             const int32_t npg0  = (int32_t) ((st.n0 + T + f.kl->page_cells - 1) / f.kl->page_cells);
-            const bool    stg0  = f.kv_stage != nullptr && (T > 1 || (uint64_t) npg0 * kv_region(il) <= (64ull << 20));
+            const bool    stg0  = f.kv_stage != nullptr && f.kv_slot_has_host &&
+                               (uint64_t) npg0 * kv_region(il) <= f.kv_stage_bytes;
             mm(L0.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
             const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
             if (st.n_pools > st.pool0 || (T <= 8 && d.kp >= 1)) {
@@ -2420,7 +2504,7 @@ struct runner {
             const int32_t  npg = (int32_t) ((st.n0 + T + kl.page_cells - 1) / kl.page_cells);
             const uint64_t rb  = kv_region(kl, il);
             q4a_kv         kvs = kv;
-            if (X.kv_stage != nullptr && (T > 1 || (uint64_t) npg * rb <= (64ull << 20))) {
+            if (X.kv_stage != nullptr && f.kv_slot_has_host && (uint64_t) npg * rb <= X.kv_stage_bytes) {
                 kvs = kv_staged(rb, kv, 0, npg, X.kv_stage, X.stage_tab);
             }
             if (k == 1 && picked != nullptr) {
@@ -2502,7 +2586,7 @@ struct runner {
     void moe_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
         const int64_t ne        = d.ne;
         const int64_t k0        = d.k0;
-        if (f.gpu_vram_picks != nullptr) {
+        if (f.gpu_vram_picks != nullptr && f.moe_counts == nullptr) {
             *f.gpu_vram_picks += (uint64_t) T * (uint64_t) k0;
         }
         const int64_t nff       = hp.n_ff_exp[(size_t) il];
@@ -2655,7 +2739,9 @@ struct runner {
         ra0.sel          = f.dev_i32;
         ra0.wts          = f.dev_f32;
         ra0.sg           = sh ? B(B_SG) : nullptr;
-        ra0.counts       = nullptr;
+        ra0.counts       = (f.moe_counts != nullptr && (size_t) il * f.moe_counts_ne + (size_t) ne <= f.moe_counts_n)
+                               ? (f.moe_counts + (size_t) il * f.moe_counts_ne)
+                               : nullptr;
         ra0.k_il         = (int32_t) k_il;
         f.fb->moe_router(f.L, ra0);
 
@@ -2860,46 +2946,70 @@ struct runner {
                 const q4_tp_split & S  = *V0.output.tp;
                 const q4_tp_part &  P1 = S.parts[1];
                 const q4_fwd_tp &   X1 = f.tp.at(1);
+                const q4_launch     L1{1, q4_queue_compute};
                 {
                     on_sym s1(*this, 1);
                     hc_mix(B(B_RES) + r0 * d.D, st.n_out, V1.head_norm, V1.head_down, V1.head_up, q4_wdesc{},
                            q4_wdesc{}, 0, B(B_CUR), nullptr);
-                    mm_on(q4_launch{1, q4_queue_compute}, P1.w, B(B_CUR), d.E, st.n_out, X1.y, P1.rows);
+                    mm_on(L1, P1.w, B(B_CUR), d.E, st.n_out, X1.y, P1.rows);
                 }
-                const uint64_t b_out = (uint64_t) st.n_out * (uint64_t) P1.rows * sizeof(float);
-                if (b_out <= f.tp_mb_slot) {
+                if (f.argmax_only && f.argmax_tp2 && f.argmax_out[0] != nullptr && f.argmax_out[1] != nullptr &&
+                    f.fb->argmax_supported(0) && f.fb->argmax_supported(1)) {
+                    f.fb->argmax_rows(L1, X1.y, st.n_out, P1.rows, P1.rows, P1.row0, f.argmax_out[1]);
                     q4a_tp_xfer tx1{};
-                    tx1.src[0]     = X1.y;
-                    tx1.dst[0]     = f.logits + P1.row0;
-                    tx1.len[0]     = b_out;
-                    tx1.mode       = q4_tp_recv_rows;
-                    tx1.n_runs     = 1u;
-                    tx1.run_bytes  = (uint64_t) P1.rows * sizeof(float);
-                    tx1.run_stride = 0u;
-                    tx1.out_pitch  = (uint64_t) hp.n_vocab * sizeof(float);
+                    tx1.src[0] = f.argmax_out[1];
+                    tx1.dst[0] = f.argmax_out[0] + st.n_out;
+                    tx1.len[0] = (uint64_t) st.n_out * sizeof(q4a_argmax);
                     f.fb->tp_mb_send(1, tx1);
                     hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
                            q4_wdesc{}, 0, B(B_CUR), nullptr);
-                    mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                    mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, S.parts[0].rows);
+                    f.fb->argmax_rows(f.L, f.logits, st.n_out, S.parts[0].rows, S.parts[0].rows, 0, f.argmax_out[0]);
                     f.fb->tp_mb_recv(1, tx1);
                 } else {
-                    hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
-                           q4_wdesc{}, 0, B(B_CUR), nullptr);
-                    mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
-                    f.ops->copy_peer(0, X1.back, 1, X1.y, (size_t) b_out);
-                    q4a_fb c = fb0(q4fb_cols_put);
-                    c.T      = (int32_t) st.n_out;
-                    c.n      = P1.rows;
-                    c.a      = X1.back;
-                    c.y      = f.logits;
-                    c.ldy    = (int32_t) hp.n_vocab;
-                    c.k0     = P1.row0;
-                    f.fb->fb(f.L, c);
+                    const uint64_t b_out = (uint64_t) st.n_out * (uint64_t) P1.rows * sizeof(float);
+                    if (b_out <= f.tp_mb_slot) {
+                        q4a_tp_xfer tx1{};
+                        tx1.src[0]     = X1.y;
+                        tx1.dst[0]     = f.logits + P1.row0;
+                        tx1.len[0]     = b_out;
+                        tx1.mode       = q4_tp_recv_rows;
+                        tx1.n_runs     = 1u;
+                        tx1.run_bytes  = (uint64_t) P1.rows * sizeof(float);
+                        tx1.run_stride = 0u;
+                        tx1.out_pitch  = (uint64_t) hp.n_vocab * sizeof(float);
+                        f.fb->tp_mb_send(1, tx1);
+                        hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
+                               q4_wdesc{}, 0, B(B_CUR), nullptr);
+                        mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                        f.fb->tp_mb_recv(1, tx1);
+                    } else {
+                        hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{},
+                               q4_wdesc{}, 0, B(B_CUR), nullptr);
+                        mm_on(f.L, S.parts[0].w, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                        f.ops->copy_peer(0, X1.back, 1, X1.y, (size_t) b_out);
+                        q4a_fb c = fb0(q4fb_cols_put);
+                        c.T      = (int32_t) st.n_out;
+                        c.n      = P1.rows;
+                        c.a      = X1.back;
+                        c.y      = f.logits;
+                        c.ldy    = (int32_t) hp.n_vocab;
+                        c.k0     = P1.row0;
+                        f.fb->fb(f.L, c);
+                    }
+                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                        f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
+                                          f.argmax_out[0]);
+                    }
                 }
             } else {
                 hc_mix(B(B_RES) + r0 * d.D, st.n_out, V0.head_norm, V0.head_down, V0.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                        B(B_CUR), nullptr);
                 mm(V0.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+                if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                    f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
+                                      f.argmax_out[0]);
+                }
             }
         }
         if (f.mtp) {
@@ -2992,6 +3102,10 @@ struct runner {
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    B(B_CUR), nullptr);
             mm(V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+            if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
+                                  f.argmax_out[0]);
+            }
         }
         if (f.mtp) {
             mtp_block(B(B_HIN), nullptr);
@@ -3184,6 +3298,16 @@ void q4_dev_ops::mm_multi(const q4_launch & l, const q4a_mm * a, int n) {
     for (int i = 0; i < n; ++i) {
         mm(l, a[i]);
     }
+}
+
+bool q4_dev_can_sym_tp2(const q4_fwd & f, int64_t T) {
+    if (f.m == nullptr || f.plan == nullptr || T <= 0) {
+        return false;
+    }
+    q4_step dummy{};
+    dummy.T = (int32_t) T;
+    runner r{const_cast<q4_fwd &>(f), dummy, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), T};
+    return r.can_run_sym_tp2();
 }
 
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
