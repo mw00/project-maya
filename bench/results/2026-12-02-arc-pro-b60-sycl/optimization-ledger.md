@@ -997,3 +997,170 @@ The server's QA of both engines, 23 checks each: 21 pass; the two that fail are 
      of the three.
   3. *As today, with a host tier that holds every expert the pools lack.* Maya-M needs 76.3 GB of pinned memory
      for it, and the machine has 62 GB.
+
+### 29. The host tier holds only what no GPU holds: the helper planned first, and four prompt sources (2026-12-06)
+
+Asked on 2026-12-06, after item 28: whether the host tier needs a second copy of the experts the helpers hold, and
+for "a config option with 4 options (SSD, RAM, P2P (copy from helper via pcie) and helper (computed on the helper)),
+this way a user can tweak it for their own system". Made in the branch `glm-helper-tier-prompt-source` of the
+prefill worktree, in three commits (the link and its helper program, the engine, the server) and this record.
+
+What item 28 left open, in its own numbers: each MI50 took exactly the experts its lead's pool lacks (2794 and 3068
+on XS, 14.0 and 15.7 GiB of cards that hold 30.8), and the tier (16.97 + 18.66 GB, 7038 slots) kept a second copy of
+those 5862 experts and about 1,200 empty slots. Two defects beside it, found while reading: the lead made the 1 GiB
+prompt exchange at every start with a discrete helper and nothing read it (the helper program refused it: "the
+prompt exchange needs an open integrated helper"); and the port's lead never could use the exchange at all, because
+its runtime registers no existing memory and the opening then zeroed its capacity.
+
+What changes. The setting is `MAYA_GLM_HELPER_PROMPT` = `ram` | `ssd` | `p2p` | `helper` (the server's
+`helper_prompt`; a bad value refuses the start).
+
+- `ram`, or nothing: the first behaviour. The link opens over the pinned tier and the helper takes its part's
+  experts no pool holds, from the lead's copies. Unchanged, except that a discrete helper no longer has an exchange,
+  and that an expert of the helper with no slot in the tier goes to it through the link's stage instead of ending
+  the start - which is what lets Maya-M start in `ram`.
+- `ssd`, `p2p`, `helper`: `fast_helper_plan` (glm_fast_path.cu) opens the link with no tier to map and asks the
+  card for its VRAM before `fast_setup` sizes the tier; the helper takes each layer's next-ranked experts after the
+  pool's, round-robin over the layers as the tier was filled, until that VRAM is used. The warm streams them in
+  through the staging as the pool's experts are, and the tier is sized for what neither holds. A prompt takes such
+  an expert from the pack (`ssd`), out of the helper's VRAM through the link's stage (`p2p`: one expert a call, the
+  pack's bytes if a fetch fails), or sends the chunk's rows to the helper over the exchange, by key (`helper`: a
+  chunk of at most 32K tokens, the exchange's 1 GiB made in this mode alone). Decode is the same in the four: the
+  helper computes its own experts. At a boundary a swap hands the tier slot of the expert going to the helper to the
+  one leaving it. The three refuse an EXL3 pack (its experts are read by other calls than these paths make), an
+  expert larger than the link's 64 MiB stage (every insert of a planned helper travels through it) and a helper
+  program built before the change - each with a line that says which.
+- The link (remote_experts.cpp, glm_helper_server.cpp): an insert takes the call's stage as a replacement does; a
+  helper program answers whether it takes an expert by key (kCapOwn) and serves a fetch (kFetch); the lead sends an
+  insert's and a replacement's bytes through the stage whenever the helper maps no tier (`link_tier_` - found by
+  the code review before any run: a swap would have handed the helper a tier address it cannot read); the exchange
+  is made in two steps, its pages only where they are read; the port's lead brings the helper's sum over in a copy
+  (`pf_out_rows`). The review's second find before any run, in the same family: hlp_finish asked that copy for E
+  times the exchange's bytes.
+- The helper's self-check (`MAYA_GLM_HELPER_CHECK`, off by default; no run of item 28 set it) failed the first
+  start here, in `ram`, at its strict limit: "layer 21's 4 experts on CUDA99 differ from CUDA0's own sum (rel_L2
+  0.000118, limit 1e-5)" - the layers before it within 1e-5. It compares a sum by the helper's kernels with one by the
+  lead's "with the same kernels", which two cards of one maker keep and an MI50 on HIP beside the port's B60 do not.
+  Two changes, the default untouched: the limit is `MAYA_GLM_HELPER_CHECK_TOL` (1e-5 as before), and the byte half -
+  which looked at the RAM tier alone, so compared nothing for a helper keeping a copy of its own - has such a helper
+  send the sampled expert back over the link and compares those bytes exactly. The runs below set the limit at 1e-2
+  (the prompt call's at its own default), far under a wrong byte, key or weight (a large factor), and quote the worst
+  the check saw.
+
+- **Measured: XS with an MI50 beside each B60, 2026-12-06, through the server** (a 32K context, two slots;
+  the helper's self-check on, its limit 1e-2). The figures are the engine's own lines (`a1/facts-table-xs.txt`,
+  `chunk-lines-xs.txt` of the goal's record):
+
+  | `helper_prompt` | tier pinned | memory after the start | decode, 512 tokens | 2K prompt | 8K prompt | needles | known answers |
+  |---|---|---|---|---|---|---|---|
+  | `ram` | 16.96 + 18.66 = 35.62 GB (3386 + 3650 slots) | 17.29 GB | 28.0 tokens/s | 13 s | 20 s | both | 13 of 15 |
+  | `ssd` | 2.98 + 2.99 = 5.97 GB (594 + 582) | 47.45 GB | 24.4 | 27 s | 29 s | both | 13 of 15 |
+  | `p2p` | 5.97 GB | 47.60 GB | 27.9 | 13 s | 20 s | both | 13 of 15 |
+  | `helper` | 5.97 GB | 45.4 GB | 26.5 | 7 s | 22 s | both | 13 of 15 (12 in a first start) |
+
+  Each helper was asked first and took the same 2792 and 3068 experts as before the change (13.98 and 15.67 GiB
+  of the 31.32 GiB its card has). The tier of the three modes is the room a prompt needs when it borrows the pool's
+  tail and for disk reads - about 27 slots a MoE layer, empty after the warm - so 29.7 GB of pinned memory is given
+  back. The self-check: every sampled copy sent back over the link (84 and 88 experts) equal to the pack's bytes; the
+  sums within 1.18e-4 and 9.56e-5 of the lead's own - the same values in `ram`, where the tier's bytes were compared.
+- A 2K prompt (2037 tokens), the engine's chunk line on each lead - wall, and of it a wait on the disk: `ram` 7.9 s
+  and 3.9 s (13.9 and 15.1 GB streamed from the tier); `ssd` 13.0 and 13.0 s (10.0 and 9.6 s of it waited on the
+  disk); `p2p` 8.5 and 4.0 s (1.2 s waited at most); `helper` 3.2 and 2.8 s - the lead streams 1.2 GB only, its
+  helper's experts' rows being computed there. The 8K prompt (8156 tokens): `ram` 12.5 and 6.9 s, `ssd` 14.0 and
+  13.7, `p2p` 12.3 and 7.0, `helper` 11.3 and 9.7 - there the helper's compute is the wide lead's limit. Over the
+  whole run (13,042 prompt tokens a lead): stream time on the narrow lead 78.8 s in `ram`, 125.3 in `ssd`, 82.1 in
+  `p2p`, 27.1 in `helper`; on the wide one 33.8, 118.6, 35.0, 22.6 s.
+- Decode is the same work in the four modes - the helpers computed 18,353 and 22,234 routes in `ram` and 18,505 and
+  22,283 in `ssd` over a run - and its rate spreads with the start: one story gave `p2p` 27.9 tokens/s in one start
+  and 23.5 in another, `ram` 28.0 and 28.5, `ssd` 24.4 and 26.8, `helper` 26.7, 26.5 and 24.1. On a generation whose
+  wording the prompt fixes (1500 tokens counted) the four gave 34.7, 34.4, 30.2 and 29.9 tokens/s; over the fifteen
+  identical prompts of the known-answer set 23.7, 23.6, 22.6, 25.4. A probe does not separate the modes: thirteen of
+  them run from 23.5 to 34.7 tokens/s, against the 25 to 34 of item 28's runs.
+- The answers: `ssd` and `p2p` lose none of `ram`'s verdicts and word 12 of its 13 passes the same. `helper`, in
+  two starts, lost one and then none - the remainder of 2027 divided by 7 in the first: 4 in the three others, 2
+  there; right in the second, worded "2027 / 7 = 289 remainder 4" - and worded 9 and 10 of the 13 passes the same.
+  Long texts are no guide in this engine (`ssd` and `p2p`, which compute what `ram` computes, part from its story
+  after 177 characters in one pass and 36 in another; `helper` after 174 and 31). What is `helper`'s own is that
+  prompt's distribution in the probe's start: sampled 20 times at temperature 1, 4 came 7 and 8 times in the other
+  modes and not once in `helper` (3 six times, 5 four, 6 two).
+- Why, measured by a third half of the self-check, made for this: where the link has the exchange the same
+  experts go through the prompt call, a row each, and the rows summed are held to the lead's kernels and to the
+  helper's own decode call. On this pair the call is 1.55e-2 (the first part's worst, layer 14) and 4.7e-3 (the
+  second's) from the lead's kernels, and from the helper's own decode call by the same amounts: so it maps the
+  experts, the rows and the weights right (a wrong one is off by a large factor), and the helper's prompt products
+  are less exact than its decode products for this pack's types. That is the integrated helper's prompt call as well
+  - the same code in the helper program - a property of those products and not of this change, and it is what moves
+  the weak prompt in `helper`. The call has a limit of its own, `MAYA_GLM_HELPER_CHECK_PROMPT_TOL` (0.1, where a
+  fault shows), and the check's line names both gaps.
+
+- **Measured: Maya-M with the same helpers, 2026-12-06, through the server** (the same context and slots; no
+  known-answer set - none of item 28's ran on it in a useful time; `a1/facts-table-maya-m.txt`):
+
+  | `helper_prompt` | tier pinned | memory after the start | decode, 256 tokens | 2K prompt | 8K prompt | needles |
+  |---|---|---|---|---|---|---|
+  | `ram` | 19.70 + 20.63 = 40.33 GB (2441 + 2515 slots) | 15.23 GB | 17.1 tokens/s | 139 s | not run | found |
+  | `ssd` | 2.79 + 5.80 = 8.59 GB (343 + 702) | 47.29 GB | 17.0 | 127 s | 522 s | both |
+  | `p2p` | 8.59 GB (343 + 702) | 47.10 GB | 17.2 | 125 s | 509 s | both |
+  | `helper` | 8.59 GB (344 + 702) | 44.94 GB | 15.1 | 128 s | 505 s | both |
+
+  The prompt cells are the server's walls; the engine's own lines say the same (139.8 s; 126.6 and 521.5; 125.4 and
+  508.7; 127.7 and 505.4). The 2 GB less left after the start in `helper` are its prompt exchange (1 GiB) and the
+  pages the check read of it.
+- It starts in every mode, `ram` included, where item 28's start ended at the first helper. In `ram` that is this
+  change's doing too: the helper holds 3878 and 3895 experts where the tiers have 2441 and 2515 slots, and of the 80
+  sampled on each part 19 were outside the tier and went to the helper through the stage - before, such an expert
+  ended the start ("an expert outside the shared RAM tier"). In the three modes each MI50 takes 3882 and 3817
+  experts, 31.31 GiB of the 31.32 GiB its card has, and the tier is the room a prompt needs (343 and 702 slots): every
+  expert of the model is in a pool, on a helper or in the tier - a pool and its helper cover a whole part (1960 +
+  3882 experts against the 5376 of part 0, 1975 + 3817 against the 5632 of part 1) - and 31.7 GB less is pinned
+  than in `ram`. The warm streams 52.4 and 55.8 GB in 129 and 128 s (37.5 and 38.9 GB in 90 and 85 s in `ram`): the
+  helpers' experts go through the staging as the pool's do.
+- And in `ram` some of its experts are still read from the disk at a route. The engine prints "disk misses stream
+  to the GPU behind their reads" once a process, at the first such read (`glm_fast_path.cu`, the service loop):
+  the line is in both `ram` runs' logs (the main pass's and the probe pass's, each at its first request) and in none
+  of the six runs of the other modes. There the helpers take 3878 and 3895 of the 4330 and 4412 experts no main pool
+  slot holds, and the tier's 4956 slots cannot hold a copy of those and the rest: up to 452 and 517 experts stay
+  on the disk. The second copy was what did not fit.
+- The setting does not change a prompt's time on this model. Its experts are of types the port's prompt path does
+  not cover - "glm prefill: CUDA0 has no prompt path (not covered: blk.3 experts (types 22/21) ...) - token by
+  token" - so every mode reads a prompt a token at a time, at about the decode's pace: 2038 tokens in 125 to 139 s, 8157 in 505 to 522 s. Decode: the table's one request a mode (a story, the first of its start) gave 17.1, 17.0, 17.2 and
+  15.1 tokens/s, and the 15.1 did not repeat - a second start of each mode (`a1/probe-table-maya-m.txt`) decoded a
+  counting text at 24.7 to 25.6 tokens/s in the three modes and at 20.0 in `ram`, and a story after it at 17.9 to
+  18.2 against 12.5: `ram` is the mode that reads experts from the disk on this model. Beside item 28's 2.0 to 3.7
+  on the two B60s alone, where 33 to 50 % of the routed experts came from the disk, the helpers hold what the
+  pools lack. In `ram`
+  the 8K prompt was not run: at that pace it is eight minutes of reads.
+- The self-check: the decode call within 2.44e-4 and 8.65e-08 of the lead's in `ram`, 3.86e-05 and 8.59e-08 in the
+  three others, and every copy sent back over the link (19 + 19 in `ram`, 84 + 88 in the others) equal to the
+  pack's bytes. The prompt call in `helper`: 0.29 % (the first part's 21 layers) and 0.59 % (the second's 22) from
+  the lead's kernels and from the helper's own decode call, by the same amounts - smaller gaps than XS's 1.55 % and
+  0.47 %, with this pack's types.
+
+**The default is `ram` still.** The three modes are measured on one machine, with two cards of one maker as leads
+and two of another as helpers; the first flow is the one every run before this change made. For this machine, by the
+lines above: `p2p` where the memory is wanted - `ram`'s verdicts and `ram`'s prompt times on XS, 30 GB given back,
+and on Maya-M nothing read from the disk, where `ram` still reads some experts at a route, with 31.7 GB given
+back; `helper` where a short prompt matters more than
+a weakly held answer, knowing what the helper program's prompt products are; `ssd` only where the pack is faster
+than this machine's.
+
+**What it costs and what is left open.**
+
+- The tier of the planned modes keeps a room for borrowing and disk reads - about 27 slots a MoE layer on XS (5.97 GB,
+  empty after the warm), 343 and 702 slots on Maya-M.
+- A swap whose incoming expert has no tier slot (a pool-tail expert: 19 to 43 swaps a start on XS) leaves the
+  outgoing expert to the pack when it is next routed; in `ram` every expert had its tier copy. The tier's free slots
+  could take it; that bookkeeping (a slot's state, key, tick and two tables) was not traced here.
+- `p2p`'s bytes go the helper's VRAM, the one 64 MiB stage and the landing ring - a round trip for each batch of the
+  reader (two experts by default). On this machine, where the narrow lead is the limit, that is as fast as `ram`; on a
+  lead with a wider link it would be the limit itself.
+- The context window: its own memory is VRAM on these cards (the engine's line at a start: state and KV of a
+  32K context, 0.25 GB a card). What the three modes give back is host memory; a larger context needs it only
+  through the experts its
+  state pushes out of the pools, which go to the helpers and to the tier - and in `ram` each of those on a helper
+  cost its copy in the tier as well. The 30 GB are not 30 GB of context.
+- The helper program's prompt products: which product and which of the pack's types carry XS's 1.55 % was not
+  traced (`src/prefill/`: a family chosen by hardware and type).
+- A model whose experts the port's prompt path does not cover (Maya-M) gains no prompt speed - its prompts are
+  read token by token in every mode - but the memory, and that nothing is read from the disk: the measured gain
+  there is a start that holds the whole model and a decode and prompts that wait for no pack.
