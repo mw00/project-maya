@@ -4,7 +4,8 @@
 //   MXK_ATTR  the tier's instruction set as a function attribute (GCC / Clang: target(...); MSVC: nothing - it takes
 //             any intrinsic) on every function here, so the file is built for the baseline and each tier's code runs
 //             only where ds4_gguf_cpu.cpp's CPU check says it can
-//   MXK_256 or MXK_512, and MXK_VNNI (vpdpbusd; else vpmaddubsw + vpmaddwd)
+//   MXK_256 or MXK_512, and MXK_VNNI (vpdpbusd; else vpmaddubsw + vpmaddwd), or MXK_AVX1 (AVX without AVX2 / FMA:
+//             128-bit integer dots, the fma in software, ds4_fma_ro.hpp)
 // and gets MXK_NS::rows(...) (and with MXK_256 and no MXK_VNNI, MXK_NS::quant(...)); the macros are undefined at the end.
 //
 // The arithmetic is the device's (ds4_gguf.cu, mx_dot) - a block's 32 codes times the int8 activations summed exactly
@@ -37,6 +38,70 @@ MXK_ATTR inline __m256 group_dw(const uint8_t* p, const float* e8) {
     return _mm256_setr_ps(e8[p[0]], e8[p[2 * kBlockBytes]], e8[p[4 * kBlockBytes]], e8[p[6 * kBlockBytes]],
                           e8[p[kBlockBytes]], e8[p[3 * kBlockBytes]], e8[p[5 * kBlockBytes]], e8[p[7 * kBlockBytes]]);
 }
+
+#if defined(MXK_AVX1)
+// ---------------------------------------------------------------- AVX1 (Sandy / Ivy Bridge): no 256-bit integer, no FMA
+// one block's 32 codes (as w + 12) times its int8 activations (lo 16 at xl, hi 16 at xh): 4 int32 (pmaddubsw + pmaddwd),
+// the same u8 x s8 products as the 256-bit pair_dot, a block at a time
+MXK_ATTR inline __m128i blk_dot(const uint8_t* pb, const __m128i lut, const __m128i m4, const int8_t* xl,
+                                const int8_t* xh) {
+    const __m128i c = _mm_loadu_si128((const __m128i*) (pb + 1));
+    const __m128i a1 = _mm_shuffle_epi8(lut, _mm_and_si128(c, m4));
+    const __m128i a2 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(c, 4), m4));
+    const __m128i p = _mm_add_epi16(_mm_maddubs_epi16(a1, _mm_loadu_si128((const __m128i*) xl)),
+                                    _mm_maddubs_epi16(a2, _mm_loadu_si128((const __m128i*) xh)));
+    return _mm_madd_epi16(p, _mm_set1_epi16(1));
+}
+template <int N>
+MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
+                            const float* e8, int pf) {
+    const __m128i lut = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const int ng = k / 256;
+    const int8_t* xq[N];
+    const float* xd[N];
+    const int32_t* xc[N];
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* a = (const uint8_t*) act[i];
+        xq[i] = (const int8_t*) a;
+        xd[i] = (const float*) (a + k);
+        xc[i] = (const int32_t*) (a + k + k / 8);
+    }
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* p = w + (size_t) r * rb;
+        __m256 acc[N];
+        for (int i = 0; i < N; ++i) acc[i] = _mm256_setzero_ps();
+        for (int G = 0; G < ng; ++G, p += 8 * kBlockBytes) {
+            if (pf > 0) _mm_prefetch((const char*) p + pf, _MM_HINT_T0);
+            const __m256 dw = group_dw(p, e8);
+            for (int i = 0; i < N; ++i) {
+                // the group's int8 region (quad 2 G at 256 G, quad 2 G + 1 at 256 G + 128); block j of the group has its
+                // lo 16 at (j / 4) * 128 + 16 (j % 4), its hi 16 at + 64 (the activation layout, ds4_gguf_cpu.cpp)
+                const int8_t* b = xq[i] + (size_t) G * 256;
+                const __m128i d0 = blk_dot(p + 0 * kBlockBytes, lut, m4, b + 0, b + 64);
+                const __m128i d2 = blk_dot(p + 2 * kBlockBytes, lut, m4, b + 32, b + 96);
+                const __m128i d4 = blk_dot(p + 4 * kBlockBytes, lut, m4, b + 128, b + 192);
+                const __m128i d6 = blk_dot(p + 6 * kBlockBytes, lut, m4, b + 160, b + 224);
+                const __m128i d1 = blk_dot(p + 1 * kBlockBytes, lut, m4, b + 16, b + 80);
+                const __m128i d3 = blk_dot(p + 3 * kBlockBytes, lut, m4, b + 48, b + 112);
+                const __m128i d5 = blk_dot(p + 5 * kBlockBytes, lut, m4, b + 144, b + 208);
+                const __m128i d7 = blk_dot(p + 7 * kBlockBytes, lut, m4, b + 176, b + 240);
+                // each hadd tree gives the 4 blocks' totals; even blocks 0 2 4 6 -> lanes 0..3, odd 1 3 5 7 -> 4..7, the
+                // scale / correction lane order (group_dw, xc, xd)
+                __m128i lo = _mm_hadd_epi32(_mm_hadd_epi32(d0, d2), _mm_hadd_epi32(d4, d6));
+                __m128i hi = _mm_hadd_epi32(_mm_hadd_epi32(d1, d3), _mm_hadd_epi32(d5, d7));
+                lo = _mm_add_epi32(lo, _mm_loadu_si128((const __m128i*) (xc[i] + 8 * G)));
+                hi = _mm_add_epi32(hi, _mm_loadu_si128((const __m128i*) (xc[i] + 8 * G + 4)));
+                const __m256i tot = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                // the scalar tier's std::fma, bit for bit, without an FMA unit (ds4_fma_ro.hpp)
+                acc[i] = fma_ro::fma8_guarded(_mm256_cvtepi32_ps(tot), _mm256_mul_ps(dw, _mm256_loadu_ps(xd[i] + 8 * G)),
+                                              acc[i]);
+            }
+        }
+        for (int i = 0; i < N; ++i) y[i][r - r0] = hsum256(acc[i]);
+    }
+}
+#endif  // MXK_AVX1
 
 #if defined(MXK_256)
 // ---------------------------------------------------------------- 256-bit: a pair of blocks a step
@@ -247,3 +312,4 @@ MXK_ATTR inline void rows(const uint8_t* w, size_t rb, int k, int r0, int r1, co
 #undef MXK_256
 #undef MXK_512
 #undef MXK_VNNI
+#undef MXK_AVX1
