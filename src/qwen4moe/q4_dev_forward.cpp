@@ -957,11 +957,17 @@ struct runner {
         if (sh && (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr)) {
             throw error("GPU backend: a shared expert without its gate or gate projection is not built");
         }
-        // the router and the shared expert's three products of the layer's input: one launch where they fuse
-        mm_fused(B(B_CUR), d.E, T,
-                 {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
-                  mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
-                  mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+        // a small step: the router and the shared expert's three products of the layer's input in one launch (they
+        // fuse); a prompt's step: the router alone, the shared expert's products after it while the host routes
+        const bool fuse_sh = T <= 8;
+        if (fuse_sh) {
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
+                      mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
+                      mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+        } else {
+            mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
+        }
         std::vector<float> probs((size_t) (T * ne));
         // the router's rows come back while the device runs the shared expert (it reads the layer's input only): the
         // host waits for the rows alone and routes while the device works
@@ -972,6 +978,11 @@ struct runner {
             ev_rl = f.ops->event_record(f.L);
         }
         if (sh) {
+            if (!fuse_sh) {
+                mm(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+                mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+                mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
+            }
             elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
             mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
             elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
