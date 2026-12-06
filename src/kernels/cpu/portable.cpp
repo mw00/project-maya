@@ -1,6 +1,7 @@
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
+#include "maya/kernels/cpu/iq_avx1.hpp"
 #include "maya/kernels/cpu/iq_avx2.hpp"
 #include "maya/kernels/cpu/iq_avx512.hpp"
 #include "maya/kernels/cpu/iq_avx512_one.hpp"
@@ -110,6 +111,10 @@ void iq256_rows1(int, const uint8_t*, size_t, int, const void* const*, int, floa
 }
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 IQ4_NL kernel");
+}
+
+void iq128_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX i-quant kernel");   // (never reached: cpu_avx1_ok() is false off x86)
 }
 
 bool iq512_one_supported(int) noexcept { return false; }
