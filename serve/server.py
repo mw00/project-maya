@@ -3136,9 +3136,8 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") == "ling" and "spec" in info:
-        # (maya-ling's INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off; its mtp= says only that the
-        #  draft block is loaded, also where the measurement then kept drafting off)
+    if info.get("engine_kind") in ("ling", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-qwen4moe INFO spec=: what the start decided - mtp+lookup, mtp, lookup or off)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
     ds = dspark if dspark is not None else info.get("dspark")
@@ -3589,11 +3588,19 @@ class Service:
         rng = models.context_range(self.trained_context, self.engine.max_context, str(info.get("engine_kind") or ""))
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
-        # a streamed cache's RAM (KV streaming: maya-mm3's VRAM lines' kv_ram - every position's K / V in pinned RAM,
-        # the engine's own count at this context) and the RAM free now: the dashboard scales the one against the other
+        # a streamed cache's RAM (KV streaming: VRAM lines' kv_ram - every position's K / V in pinned RAM, the engine's
+        # own count at this context; fallback to INFO kv_host_gb when no VRAM line was emitted)
         kv_ram = sum(int(p.get("kv_ram") or 0) for p in getattr(self.engine, "vram", None) or [])
+        kv_ram_gb = round(kv_ram / 2**30, 3) if kv_ram else None
+        if kv_ram_gb is None and info.get("kv_host_gb"):
+            try:
+                v = float(info["kv_host_gb"])
+                if v > 0:
+                    kv_ram_gb = round(v, 3)
+            except (TypeError, ValueError):
+                pass
         ram = {}
-        if kv_ram:
+        if kv_ram_gb:
             try:
                 import psutil
                 vm = psutil.virtual_memory()
@@ -3603,7 +3610,7 @@ class Service:
         return {"context": self.engine.max_context, **rng,
                 "kv_gb": info.get("kv_gb"), "kv_ctx": info.get("kv_ctx"),
                 "kv_resident": info.get("kv_resident") or 0,
-                "kv_ram_gb": round(kv_ram / 2**30, 3) if kv_ram else None, **ram,
+                "kv_ram_gb": kv_ram_gb, **ram,
                 "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
                 "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
 
@@ -8881,12 +8888,12 @@ def main() -> int:
         if kept:
             print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
     args = [str(x) for x in cfg.get("args") or []]
-    tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
-    flag = next((f for f in tc_flags if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack; Ling: --gguf/--model/-m)
-    if flag:                                            # the model's folder: the parent of the pack or GGUF file
+    tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) in ("ling", "qwen4moe") else ("--glm-pack", "--gguf")
+    flag = next((f for f in tc_flags if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack; Ling/Qwen4: --gguf/--model/-m)
+    if flag:                                            # the model's folder: the parent of the pack or GGUF file (or the dir itself for FITQ/EXL3)
         target_p = Path(args[args.index(flag) + 1]).resolve()
-        svc.model_dir = target_p.parent
-        tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
+        svc.model_dir = target_p if target_p.is_dir() else target_p.parent
+        tc_src = target_p if (models.family(cfg) in ("ling", "qwen4moe") and (target_p.is_file() or target_p.is_dir())) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder

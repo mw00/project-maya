@@ -109,13 +109,19 @@ export function tierShares(n, eng = {}) {
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
   }
   const ds4 = eng.engine_kind === "ds4";
-  const vu = n.vram_used || 0, ru = n.ram_used || 0;
+  // (maya-qwen4moe on a GPU: before the first STAT arrives, show the start's placement from INFO)
+  const q4Init = eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && n.vram_used == null && n.ram_used == null;
+  const vu = q4Init ? (+eng.vram_slots || +eng.expert_slots || 0) : (n.vram_used || 0);
+  const ru = q4Init ? (+eng.ram_slots || 0) : (n.ram_used || 0);
   const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
   const disk = Math.max(0, total - vu - ru);
   const gbOf = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  const numOf = (x) => (x != null && x !== "" && Number.isFinite(+x) ? +x : null);
   // (maya-ling names the SSD's bytes ssd_gb)
-  return {vu, ru, total, disk, vramGb: gbOf(n.vram_gb), ramGb: gbOf(n.ram_gb),
-          diskGb: gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb)};
+  return {vu, ru, total, disk,
+          vramGb: q4Init ? numOf(eng.vram_gb) : gbOf(n.vram_gb),
+          ramGb: q4Init ? numOf(eng.ram_gb) : gbOf(n.ram_gb),
+          diskGb: q4Init ? numOf(eng.disk_gb) : gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb)};
 }
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)

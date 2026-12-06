@@ -56,6 +56,26 @@ namespace q4 {
 
 class model;
 
+// Per-GPU VRAM breakdown after load, for stdout VRAM lines (serve/gpu_map.py: "What fills the GPU").
+struct backend_vram {
+    int32_t     dev     = 0;
+    std::string pci;              // "0000:01:00.0", or empty ("-")
+    uint64_t    total   = 0;
+    uint64_t    free    = 0;
+    uint64_t    weights = 0;      // dense trunk weights
+    uint64_t    kv      = 0;      // KV cache + state slots + raw indexer keys in VRAM
+    uint64_t    kv_ram  = 0;      // KV pages pinned in RAM (KV streaming)
+    uint64_t    act     = 0;      // working buffers / scratch / record / logits
+    uint64_t    drafter = 0;      // MTP block weights
+    uint64_t    pool    = 0;      // routed expert pool on this device
+    uint64_t    tp      = 0;      // TP buffers / mirrored weights (when tp > 1)
+    uint64_t    slots   = 0;      // routed expert slots on this device
+    int32_t     layer_a = 0;      // first layer (inclusive)
+    int32_t     layer_b = 0;      // end layer (exclusive: [layer_a, layer_b))
+    int64_t     ctx     = 0;
+    int32_t     tp_n    = 0;      // TP group size (>1 when tensor parallel)
+};
+
 // What a backend is and holds, for the engine's start lines and INFO keys (docs/qwen4moe/PROTOCOL.md section 2).
 struct backend_info {
     std::string name;                // "cpu", "cuda", "hip", "sycl"
@@ -66,9 +86,12 @@ struct backend_info {
     int32_t     n_seq_max = 1;       // sequences that can exist at once
     int32_t     n_threads = 0;       // CPU threads it computes with (INFO cpu_threads)
     std::string kv_type;             // what its attention cache stores: "f32", "f16", "q8"
-    uint64_t    experts_total = 0;   // routed experts over every trunk MoE layer (INFO experts)
-    uint64_t    experts_vram  = 0;   // of those, held in VRAM (INFO expert_slots)
-    uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
+    uint64_t    experts_total      = 0;  // routed experts over every trunk MoE layer (INFO experts)
+    uint64_t    experts_vram       = 0;  // of those, held in VRAM (INFO expert_slots / vram_slots)
+    uint64_t    experts_ram        = 0;  // held in RAM (INFO ram_slots); the rest are read from the SSD
+    uint64_t    experts_vram_bytes = 0;  // trunk routed experts in VRAM, bytes (INFO / STAT vram_gb)
+    uint64_t    experts_ram_bytes  = 0;  // trunk routed experts in pinned RAM, bytes (INFO / STAT ram_gb)
+    uint64_t    experts_file_bytes = 0;  // trunk routed experts on disk/model file, bytes (INFO / STAT disk_gb)
     bool        embd_input    = false;  // append() takes embedding rows (pictures)
     bool        mtp           = false;  // draft() works
     // KV streaming (a GPU backend's): every sequence's newest kv_resident cells in VRAM, the rest in pinned RAM
@@ -81,6 +104,7 @@ struct backend_info {
     bool        tp_heads      = false;  // by heads (else by the large matrices' rows)
     bool        graphs        = false;  // decode graphs
     bool        hot_cache     = false;  // experts move up a tier as the routing shows them hot
+    std::vector<backend_vram> vram;     // per-GPU memory breakdown (empty on CPU backend)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -96,10 +120,14 @@ struct backend_memory {
 
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
-    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
-    uint64_t expert_lookups = 0;  // expert-cache lookups
+    uint64_t expert_hits    = 0;  // drive-ring hits (GPU) or backend-reported cache hits (tests)
+    uint64_t expert_lookups = 0;  // drive-ring lookups (GPU) or backend-reported cache lookups (tests)
     uint64_t inputs         = 0;  // inputs run through the trunk
     uint64_t promotions     = 0;  // experts the hot cache moved up a tier (0 without one)
+    uint64_t vram_hits      = 0;  // routed expert picks served from VRAM
+    uint64_t vram_lookups   = 0;  // total routed expert picks (VRAM + RAM + file)
+    uint64_t ram_fetches    = 0;  // routed expert picks served from pinned RAM
+    uint64_t disk_fetches   = 0;  // routed expert picks read from the model file (drive ring misses)
 };
 
 enum class logits_mode : uint8_t {

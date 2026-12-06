@@ -754,7 +754,9 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         if (sel[s] < 0 || (uint32_t) sel[s] >= n_expert_) {
             throw error("q4_expert_tiers: expert " + std::to_string(sel[s]) + " is out of range");
         }
-        ++counts_[x0 + (size_t) sel[s]];
+        const size_t x = x0 + (size_t) sel[s];
+        ++counts_[x];
+        ++routed_[(int) tier_[x]];
     }
     if (ring_slots_ == 0 || layer_tabs_[(size_t) il].empty()) {
         return;
@@ -784,6 +786,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
     if (miss.empty()) {
         return;
     }
+    file_reads_ += (uint64_t) miss.size();
     ops_.sync(l);  // the work queued before may still read the slots about to be reused
     std::vector<uint8_t>  dirty(tabs_.size(), 0);
     std::vector<copy_job> jobs;

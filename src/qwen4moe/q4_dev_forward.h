@@ -315,6 +315,8 @@ struct q4_fwd {
     // host scratch
     std::vector<float>   h_f;
     std::vector<int32_t> h_i;
+    // GPU-planned all-VRAM MoE selections counter (moe_fast_gpu / moe_sym; null when unused)
+    uint64_t *           gpu_vram_picks = nullptr;
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp

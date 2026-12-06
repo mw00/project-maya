@@ -1208,6 +1208,9 @@ struct runner {
     void moe_fast_gpu(int il, const q4w_layer & L) {
         const int64_t ne   = d.ne;
         const int64_t k0   = d.k0;
+        if (f.gpu_vram_picks != nullptr) {
+            *f.gpu_vram_picks += (uint64_t) T * (uint64_t) k0;
+        }
         const int64_t nff  = hp.n_ff_exp[(size_t) il];
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         const bool    sh   = L.down_sh.data != nullptr;
@@ -2150,6 +2153,9 @@ struct runner {
     void moe_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
         const int64_t ne        = d.ne;
         const int64_t k0        = d.k0;
+        if (f.gpu_vram_picks != nullptr) {
+            *f.gpu_vram_picks += (uint64_t) T * (uint64_t) k0;
+        }
         const int64_t nff       = hp.n_ff_exp[(size_t) il];
         const int64_t k_il      = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         const bool    sh        = L0.down_sh.data != nullptr;

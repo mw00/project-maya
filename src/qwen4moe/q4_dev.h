@@ -47,6 +47,7 @@ enum class q4_mem : uint8_t {
 struct q4_dev_info {
     int         index = 0;
     std::string backend, name, arch;  // "cuda" / "hip" / "sycl" / "emu"; "sm_70", "gfx1151", "bmg_g21", "emu32"
+    std::string pci;                  // PCI bus id "0000:01:00.0" (empty when unavailable)
     int         warp = 32, n_cu = 0;  // the sub-group width the kernels were built for (checked by the probe)
     uint64_t    mem_total = 0, mem_free = 0, max_alloc = 0;  // max_alloc: 4 GiB on Arc A, 2 GiB when not reported
     bool        integrated = false;                          // APU: host memory is device memory (sun)

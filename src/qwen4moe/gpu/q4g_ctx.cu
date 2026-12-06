@@ -371,6 +371,14 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             set_caps(di, pr.major, pr.minor);
+#if !defined(Q4_GPU_EMU)
+            {
+                char pbuf[32];
+                std::snprintf(pbuf, sizeof pbuf, "%04x:%02x:%02x.0", (unsigned) pr.pciDomainID,
+                              (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
+                di.pci = pbuf;
+            }
+#endif
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
             char pci[64];
             std::snprintf(pci, sizeof pci, "/sys/bus/pci/devices/%04x:%02x:%02x.0/", (unsigned) pr.pciDomainID,

@@ -544,10 +544,13 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     kv = `${eng.kv === "q8" ? "8-bit" : "16-bit (F16)"}, all in VRAM (7 attention layers; the other 35 keep a fixed-size state)`;
   } else if (eng.engine_kind === "qwen4moe") {
     // (maya-qwen4moe's INFO: kv=f16|q8, the format asked - its CPU backend keeps FP32 whatever it says; a kv_type key,
-    //  once the engine sends one, names what it keeps)
+    //  once the engine sends one, names what it keeps; kv_resident streams the rest from pinned RAM)
     const cpu = qwen4moeOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
+    const win = !cpu && +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
     kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
-         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
+         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}`
+                : win ? `streamed: ${fmt(win)} positions per layer in VRAM, the rest in RAM`
+                      : "all in VRAM"}` +
          " (10 attention layers; the other 30 keep a fixed-size state)";
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)

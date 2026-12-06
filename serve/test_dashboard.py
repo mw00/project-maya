@@ -1296,12 +1296,40 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertTrue(got["plain"].startswith("How much text the model holds at once"))
         self.assertEqual(got["ask"], [['<p class="muted">Its cost here: about 5.8 GB of RAM for the context, computed on the '
                                        'CPU.</p>'], []])
-        # (every key the page reads for Qwen4 is one maya-qwen4moe prints in its INFO line)
-        info = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
-        info = info[info.index('"INFO engine=%s engine_kind=qwen4moe'):info.index("std::string serve_ready_line")]
+        # (every key the page reads for Qwen4 is one maya-qwen4moe prints in its INFO / STAT / VRAM lines)
+        serve_src = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
+        info = serve_src[serve_src.index('"INFO engine=%s engine_kind=qwen4moe'):serve_src.index("std::string serve_ready_line")]
         for k in ("engine_kind=qwen4moe", "kv=%s", "experts=%llu", "expert_slots=%llu", "ram_slots=%llu", "spec=%s",
-                  "mtp=%d", "backend=%s"):                     # (backend: the Monitor's CPU / GPU figures, server.js)
+                  "mtp=%d", "backend=%s", "vram_slots=%llu", "vram_gb=%s", "ram_gb=%s", "disk_gb=%s"):
             self.assertIn(k, info)
+        for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
+                  "disk_gb=", "VRAM dev="):
+            self.assertIn(k, serve_src)
+        draft_src = (ROOT / "src/qwen4moe/q4_draft.cpp").read_text(encoding="utf-8")
+        for k in ("draft_acc=", "draft_off="):
+            self.assertIn(k, draft_src)
+        # GPU Qwen4: pre-STAT tierShares fallback from INFO, live speculationView from STAT draft_acc/draft_off,
+        # and streamed KV cache wording in Settings -> About
+        q4_live = self.node("""
+const set = await import(web + "/settings.js");
+const gpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cuda", kv: "f16", max_context: 131072,
+  kv_streaming: 1, kv_resident: 16384, experts: 10240, expert_slots: 6464, vram_slots: 6464, ram_slots: 3776,
+  vram_gb: "9.85", ram_gb: "5.76", disk_gb: "0.00", spec: "mtp", mtp: 1, speculation: ["MTP"]};
+const cpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cpu", kv: "f16", experts: 10240,
+  expert_slots: 0, ram_slots: 10240, spec: "off", mtp: 0};
+const now = 1000;
+const liveSpec = sv.speculationView({engine: gpu, live: {state: "generating", elapsed_s: 5, spec_off: false},
+  tiers: {now: {time: now - 1, draft_acc: 30, draft_off: 40}}}, now);
+st.S.metrics = {engine: gpu};
+const kvStream = (set.facts().find((r) => r[0] === "KV cache") || [])[1];
+console.log(JSON.stringify({preGpu: sv.tierShares({}, gpu), preCpu: sv.tierShares({}, cpu), liveSpec, kvStream}));""")
+        self.assertEqual(q4_live["preGpu"], {"vu": 6464, "ru": 3776, "total": 10240, "disk": 0,
+                                             "vramGb": 9.85, "ramGb": 5.76, "diskGb": 0.0})
+        self.assertEqual(q4_live["preCpu"]["vu"], 0)
+        self.assertEqual(q4_live["liveSpec"]["state"], "kept")
+        self.assertEqual(q4_live["liveSpec"]["short"], "75%")
+        self.assertEqual(q4_live["liveSpec"]["detail"], "30 of 40 drafted")
+        self.assertIn("streamed: 16,384 positions per layer in VRAM, the rest in RAM", q4_live["kvStream"])
         turbo = (ROOT / "serve/web/turbo.js").read_text(encoding="utf-8")
         self.assertIn('["hy4", "ik2", "ling", "qwen4"].includes(familyOf())', turbo)   # (no expert skipping to promise)
 

@@ -276,11 +276,18 @@ def trained_context(model_dir) -> int | None:
         from gguf_reader import GGUFFile                # (tools/, on the path above)
         p = Path(model_dir)
         shards = [p] if p.is_file() else (sorted(p.glob("*-00001-of-*.gguf")) or sorted(p.glob("*.gguf")))
-        if not shards:
-            return None
-        md = GGUFFile(shards[0]).metadata
-        n = md.get(f"{md.get('general.architecture', '')}.context_length")
-        return int(n) if isinstance(n, int) and n > 0 else None
+        if shards:
+            md = GGUFFile(shards[0]).metadata
+            n = md.get(f"{md.get('general.architecture', '')}.context_length")
+            return int(n) if isinstance(n, int) and n > 0 else None
+        # FITQ / EXL3 / HF model folders carry config.json instead of a GGUF shard
+        cfg_p = (p / "config.json") if p.is_dir() else None
+        if cfg_p and cfg_p.is_file():
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+            n = cfg.get("max_position_embeddings") or tc.get("max_position_embeddings")
+            return int(n) if isinstance(n, int) and n > 0 else None
+        return None
     except Exception:  # noqa: BLE001 - a header it can't read: the fallback range
         return None
 

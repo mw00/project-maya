@@ -140,6 +140,10 @@ class q4_expert_tiers {
     uint64_t pinned() const { return pinned_; }          // every pinned byte of the tiers
     uint64_t lookups() const { return lookups_; }        // drive-tier experts asked for
     uint64_t hits() const { return hits_; }              // of those, already in the ring
+    uint64_t vram_hits() const { return routed_[0]; }    // routed selections served from VRAM
+    uint64_t ram_fetches() const { return routed_[1]; }  // routed selections served from pinned RAM
+    uint64_t file_picks() const { return routed_[2]; }   // routed selections whose home is the model file
+    uint64_t file_reads() const { return file_reads_; }  // actual mapped-file reads (drive ring misses)
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
 
@@ -181,6 +185,8 @@ class q4_expert_tiers {
     std::vector<uint64_t>                 slot_used_;   // the prepare call that last used it
     std::vector<int32_t>                  where_;       // [n_planned * n_expert]: its slot, -1: none
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
+    uint64_t                              routed_[3] = {0, 0, 0};  // routed selections in prepare(): [vram, ram, file]
+    uint64_t                              file_reads_ = 0;         // actual file reads into the drive ring
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
     // the hot cache (adapt)
