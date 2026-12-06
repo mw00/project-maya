@@ -107,6 +107,20 @@ q4_step_layout q4_step_plan(const q4_step_dims & d) {
     return L;
 }
 
+std::vector<q4_step_range> q4_step_used(const q4_step_layout & L, int64_t T) {
+    const uint64_t             rows = (uint64_t) T * (uint64_t) L.dims.n_embd * 4;
+    std::vector<q4_step_range> r;
+    r.push_back({0, L.off_embd});
+    if (L.dims.embd) {
+        r.push_back({L.off_embd, rows});
+    }
+    if (L.dims.ple) {
+        r.push_back({L.off_ple, rows});
+    }
+    r.push_back({L.off_out, (uint64_t) L.bytes - L.off_out});
+    return r;
+}
+
 // ================================================================================================================
 // RoPE
 
@@ -574,7 +588,8 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             }
             n = (size_t) (T * E) * 4;
         }
-        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
+        // (the T rows only: the rows past T are not uploaded, q4_dev_backend.cpp put_rec, and no kernel reads them)
+        put_area(rec, lay_.off_embd, dst, n, (size_t) (T * E) * 4);
     }
 
     // ---- PLE rows through the row cache (q4_dev_ple.h), or straight from the mapped table
@@ -588,7 +603,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
                               dst + r * (size_t) tab_.head_dim);
             }
         }
-        put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4);
+        put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (T * E) * 4);
     }
 
     // ---- the output rows
@@ -707,9 +722,9 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
             q4::dequantize_row(te->type, te->data + (uint64_t) tok * q4::row_bytes(te->type, E), dst, E);
             n = (size_t) E * 4;
         }
-        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
+        put_area(rec, lay_.off_embd, dst, n, (size_t) E * 4);  // (the one row a draft step uploads)
         if (lay_.dims.ple) {
-            put_area(rec, lay_.off_ple, nullptr, 0, (size_t) (Tcap * E) * 4);
+            put_area(rec, lay_.off_ple, nullptr, 0, (size_t) E * 4);
         }
         if (lay_.dims.mtp) {
             put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);

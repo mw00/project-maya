@@ -802,7 +802,7 @@ void test_builder_inputs() {
         CHECK(!throws([&] { q4_step_builder bm(*m, 8, true, opt, &mine); }));
     }
 
-    // a record depends only on its inputs: the same step into buffers of different garbage
+    // a record's step bytes (q4_step_used) depend only on its inputs: the same step into buffers of different garbage
     std::vector<uint8_t> b1(b.layout().bytes + 16, 0xab), b2(b.layout().bytes + 16, 0xcd);
     uint8_t *            r1 = b1.data();
     uint8_t *            r2 = b2.data();
@@ -824,7 +824,9 @@ void test_builder_inputs() {
     s.flags  = q4_step_mtp;
     const q4_step h1 = b.build(c1, s, r1);
     const q4_step h2 = b.build(c2, s, r2);
-    CHECK(std::memcmp(r1, r2, b.layout().bytes) == 0);
+    for (const q4_step_range & u : q4_step_used(b.layout(), 3)) {
+        CHECK(std::memcmp(r1 + u.off, r2 + u.off, (size_t) u.bytes) == 0);
+    }
     CHECK(h1.T == 3 && h1.n0 == 5 && h1.slot == 2 && h1.n_out == 3 && (h1.flags & q4_step_mtp) && h2.n0 == 5);
     const int32_t * outr = reinterpret_cast<const int32_t *>(r1 + h1.off_out);
     CHECK(outr[0] == 0 && outr[1] == 1 && outr[2] == 2);

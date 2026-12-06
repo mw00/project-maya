@@ -22,25 +22,39 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_had_in_entry(con
     q4k_exl3_had_in<NT>(q4_item(), lds, a);
 }
 
-template <int NT, int K> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_mm_entry(const q4a_exl3_mm a) {
+template <int NT, int K, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_mm_entry(const q4a_exl3_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_exl3_mm<NT, K>(q4_item(), lds, a);
+    q4k_exl3_mm<NT, K, TC>(q4_item(), lds, a);
 }
 
-// the product's kernel for K bits a weight
+// the product's kernel for K bits a weight and up to TC columns (1, 2, 4 or 8)
 using q4k_exl3_mm_fn = void (*)(const q4a_exl3_mm);
-q4k_exl3_mm_fn q4k_exl3_mm_kernel(int K) {
+template <int K> q4k_exl3_mm_fn q4k_exl3_mm_kernel_k(int TC) {
+    switch (TC) {
+        case 1: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, K, 1>;
+        case 2: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, K, 2>;
+        case 4: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, K, 4>;
+        default: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, K, 8>;
+    }
+}
+
+q4k_exl3_mm_fn q4k_exl3_mm_kernel(int K, int TC) {
     switch (K) {
-        case 1: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 1>;
-        case 2: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 2>;
-        case 3: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 3>;
-        case 4: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 4>;
-        case 5: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 5>;
-        case 6: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 6>;
-        case 7: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 7>;
-        case 8: return &q4k_exl3_mm_entry<q4k_exl3_mm_nt, 8>;
+        case 1: return q4k_exl3_mm_kernel_k<1>(TC);
+        case 2: return q4k_exl3_mm_kernel_k<2>(TC);
+        case 3: return q4k_exl3_mm_kernel_k<3>(TC);
+        case 4: return q4k_exl3_mm_kernel_k<4>(TC);
+        case 5: return q4k_exl3_mm_kernel_k<5>(TC);
+        case 6: return q4k_exl3_mm_kernel_k<6>(TC);
+        case 7: return q4k_exl3_mm_kernel_k<7>(TC);
+        case 8: return q4k_exl3_mm_kernel_k<8>(TC);
     }
     throw q4::error("q4g_exl3_mm: " + std::to_string(K) + " bits a weight: 1 to 8 are built");
+}
+
+// the column count of the kernel for tn columns
+int q4k_exl3_tc(int tn) {
+    return tn <= 1 ? 1 : tn <= 2 ? 2 : tn <= 4 ? 4 : 8;
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_out_entry(const q4a_exl3_mm a) {
@@ -73,7 +87,6 @@ void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
         throw q4::error("q4g_exl3_mm: a split product needs its partial sums' buffer");
     }
     auto * kh = &q4k_exl3_had_in_entry<q4k_exl3_had_nt>;
-    auto * km = q4k_exl3_mm_kernel(q4::exl3_bits(a.w.type));
     auto * ko = &q4k_exl3_out_entry<q4k_exl3_had_nt>;
     for (int32_t t0 = 0; t0 < a.T; t0 += q4k_exl3_tmax) {
         const int32_t tn = a.T - t0 < q4k_exl3_tmax ? a.T - t0 : q4k_exl3_tmax;
@@ -101,6 +114,7 @@ void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
         if (a.col_scale != nullptr) {
             k.col_scale = a.col_scale + t0;
         }
+        auto *      km = q4k_exl3_mm_kernel(q4::exl3_bits(a.w.type), q4k_exl3_tc(tn));
         q4a_exl3_mm x;
         x.mm   = k;
         x.xh   = xh;
@@ -120,7 +134,9 @@ void q4g_exl3_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * xh, float * p
 void q4g_exl3_check() {
     q4g_check_kernel(&q4k_exl3_had_in_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_had_in<128>");
     for (int K = 1; K <= 8; ++K) {
-        q4g_check_kernel(q4k_exl3_mm_kernel(K), q4k_exl3_mm_nt, "q4k_exl3_mm<256, K>");
+        for (int tc : {1, 2, 4, 8}) {
+            q4g_check_kernel(q4k_exl3_mm_kernel(K, tc), q4k_exl3_mm_nt, "q4k_exl3_mm<256, K, TC>");
+        }
     }
     q4g_check_kernel(&q4k_exl3_out_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_out<128>");
 }

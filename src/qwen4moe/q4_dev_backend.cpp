@@ -1531,19 +1531,14 @@ class dev_backend final : public q4::backend {
     // PCIe. MAYA_Q4_RP_HOST=1 keeps them on the host.
     bool rp_on_dev() const { return mtp_ && std::getenv("MAYA_Q4_RP_HOST") == nullptr; }
 
-    // the step record to the device: the header, the token, position and rotary areas, the T rows of the embedding
-    // and PLE areas a step of T inputs reads (they are sized for T_cap), the output rows and the MTP state
+    // the step record to the device: the bytes of a step of T inputs (q4_step_used; no kernel reads the embedding or
+    // PLE rows past T, and the areas are sized for T_cap)
     void put_rec(const uint8_t * rec, int64_t T) {
-        const q4_step_layout & lay = builder_->layout();
-        const uint64_t         n   = (uint64_t) T * (uint64_t) m_.hp().n_embd * 4;
-        ops_->copy(L_, f_.rec, rec, lay.off_embd);
-        if (lay.dims.embd) {
-            ops_->copy(L_, f_.rec + lay.off_embd, rec + lay.off_embd, (size_t) n);
+        for (const q4_step_range & r : q4_step_used(builder_->layout(), T)) {
+            if (r.bytes > 0) {
+                ops_->copy(L_, f_.rec + r.off, rec + r.off, (size_t) r.bytes);
+            }
         }
-        if (lay.dims.ple) {
-            ops_->copy(L_, f_.rec + lay.off_ple, rec + lay.off_ple, (size_t) n);
-        }
-        ops_->copy(L_, f_.rec + lay.off_out, rec + lay.off_out, lay.bytes - lay.off_out);
     }
 
     void * take(uint64_t bytes) {

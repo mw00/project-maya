@@ -93,6 +93,16 @@ struct q4_step_layout {
 // Throws q4::error when a dimension is out of range or the record would not fit 32-bit offsets.
 q4_step_layout q4_step_plan(const q4_step_dims & d);
 
+// The bytes of a record of T inputs that hold its step, the ones a backend uploads: the header up to the embedding
+// area (tokens, positions, RoPE rows), the T rows of the embedding and PLE areas (they are sized for T_cap) and the
+// output and MTP areas. They depend only on the step's inputs; the build leaves the rows of the two areas past T as
+// they were.
+struct q4_step_range {
+    uint64_t off   = 0;
+    uint64_t bytes = 0;
+};
+std::vector<q4_step_range> q4_step_used(const q4_step_layout & L, int64_t T);
+
 // ================================================================================================================
 // RoPE rows (design 4.5)
 
@@ -231,7 +241,8 @@ class q4_step_builder {
     const q4_ple_params &  ple() const { return pp_; }
 
     // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned;
-    // areas the step does not use are zeroed, so a record depends only on its inputs). Returns the record's header.
+    // areas the step does not use are zeroed, but for the embedding and PLE rows past T: the bytes of q4_step_used
+    // depend only on its inputs). Returns the record's header.
     // Throws q4::error, before changing anything, for inputs it cannot place (T out of range, positions out of
     // order, a token outside the vocabulary, a negative slot or one past q4_step_options::n_slots, q4_step_mtp on a
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
@@ -243,7 +254,8 @@ class q4_step_builder {
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
     // where the RoPE rows of the pools the token completes are taken). Writes the header, the token, its position,
     // its RoPE row at (pos, pos, pos, 0), the RoPE rows of the pools it completes at [t, y, x, t] of their first cell,
-    // and its logits row (n_out = 1, out = {0}); the areas the record does not use are zeroed. `tok`'s cell is
+    // and its logits row (n_out = 1, out = {0}); the areas the record does not use are zeroed (q4_step_used of T
+    // = 1: the embedding and PLE rows after the first are left as they were). `tok`'s cell is
     // appended to mtp_cells, which the next iteration's pool rows need; a throw before the append leaves it unchanged.
     // With q4_step_options::tok_rows the token's row is decoded from the MTP block's embedding on the host into
     // off_embd and q4_step_tok_rows is set (a table kept on the host, 3.3), as build does for the trunk.

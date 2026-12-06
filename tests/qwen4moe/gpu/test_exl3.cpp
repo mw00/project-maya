@@ -2,9 +2,10 @@
 //
 // test_exl3.cpp - EXL3 matrices on the GPU (gpu/q4k_exl3.h, gpu/q4g_exl3.cu; docs/qwen4moe/EXL3.md), against the CPU's
 // q4::exl3_matmul (q4_exl3.h), on random trellises (every bit pattern is a valid encoding) and sign-scale vectors:
-//   product     bitrates 1 to 8, the three codebooks, n_in / n_out from one block of 128 up, T = 1 to 11 (more than
-//               one launch of 8 columns), the input split over 1 slice and over the launcher's own choice: within
-//               2e-5 of the largest |y| of the CPU's result (the two add in different orders)
+//   product     bitrates 1 to 8, the three codebooks, n_in / n_out from one block of 128 up, T = 1 to 11 (every
+//               column count of the kernel, more than one launch of 8 columns), the input split over 1 slice and over
+//               the launcher's own choice: within 2e-5 of the largest |y| of the CPU's result (the two add in
+//               different orders)
 //   epilogues   scale, col, scale_silu_lo with and without y2, the cols gather / scatter: the same bar, against the
 //               CPU's result through the same epilogue
 //   repeat      the same launch twice: the same bits
@@ -174,7 +175,7 @@ Q4T_CASE(product) {
                 std::vector<float> x    = q4t::normal_vec(r, (size_t) (rows * sh.n_in));
                 q4t::dev_buf<float> dx(x), dy((size_t) (rows * sh.n_out));
                 const bool big = sh.n_in * sh.n_out > 256 * 384;
-                for (int T : light() || big ? std::vector<int>{1, 9} : std::vector<int>{1, 3, 8, 11}) {
+                for (int T : light() || big ? std::vector<int>{1, 9} : std::vector<int>{1, 2, 3, 8, 11}) {
                     for (int ks : {1, 0}) {
                         q4a_mm a{};
                         a.w   = m.w;

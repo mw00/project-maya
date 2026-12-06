@@ -167,8 +167,11 @@ Q4_DEV void q4k_exl3_finish(const q4_item & it, const q4a_mm & a, float * ys, in
     }
 }
 
-template <int NT, int K>
+// TC: the columns the launch holds sums for (1, 2, 4 or 8; T <= TC): fewer registers for the decode steps' few
+// columns, the same products in the same order at every TC.
+template <int NT, int K, int TC = q4k_exl3_tmax>
 Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_mm & ar) {
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_exl3_mm: TC is 1, 2, 4 or 8");
     const q4a_mm & a  = ar.mm;
     const float *  xh = ar.xh;
     static_assert(NT == 256, "q4k_exl3_mm: 16 groups of 16 lanes");
@@ -188,11 +191,11 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
     const q4k_exl3_run run_lay[2] = {q4k_exl3_run_of<K>(L * 8), q4k_exl3_run_of<K>((L + 16) * 8)};
     const int      r0   = (L & 3) * 2;          // the lane's rows: r0, r0 + 1, r0 + 8, r0 + 9
     // the lane's columns, in the order the runs give them: run L (c, c + 8), run L + 16 (c + 4, c + 12), c = L / 4
-    float acc[4][q4k_exl3_tmax];
+    float acc[4][TC];
     Q4_UNROLL
     for (int c = 0; c < 4; ++c) {
         Q4_UNROLL
-        for (int t = 0; t < q4k_exl3_tmax; ++t) {
+        for (int t = 0; t < TC; ++t) {
             acc[c][t] = 0.0f;
         }
     }
@@ -209,19 +212,40 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
         }
         q4_sync(it);
         // two tile rows a step: the work-group's 8 tiles of each are contiguous in the trellis (a row of tiles is
-        // [n_out / 16] tiles), so all 256 threads load them as consecutive words, then each group decodes its own
-        constexpr int nw = 8 * K;  // words a tile
-        const int     kq = (k0 + kn) / 16;
+        // [n_out / 16] tiles), so all 256 threads load them as consecutive words, then each group decodes its own.
+        // A thread loads its words of the next step into registers before it decodes this one (the loads are in
+        // flight during the decode).
+        constexpr int nw  = 8 * K;                  // words a tile
+        constexpr int per = (16 * nw + NT - 1) / NT;  // words a thread loads a step
+        const int     kq  = (k0 + kn) / 16;
+        uint32_t      pre[per];
+        const auto    fetch = [&](int ks) {
+            Q4_UNROLL
+            for (int j = 0; j < per; ++j) {
+                const int i = tid + j * NT;
+                if (i < 16 * nw) {
+                    const int h = i / (8 * nw), r = i % (8 * nw);  // which tile row, word within the 8 tiles
+                    const int kb = ks + h;
+                    pre[j]       = kb < kq ? reinterpret_cast<const uint32_t *>(
+                                           a.w.data + ((uint64_t) kb * (uint64_t) nt + (uint64_t) ob * 8u) * tb)[r]
+                                            : 0u;
+                }
+            }
+        };
+        fetch(k0 / 16);
         for (int ks0 = k0 / 16; ks0 < kq; ks0 += 2) {
             q4_sync(it);  // (the step before is decoded)
-            for (int i = tid; i < 16 * nw; i += NT) {
-                const int h = i / (8 * nw), r = i % (8 * nw);  // which tile row, word within the 8 tiles
-                const int kb = ks0 + h;
-                tl[i]        = kb < kq ? reinterpret_cast<const uint32_t *>(
-                                      a.w.data + ((uint64_t) kb * (uint64_t) nt + (uint64_t) ob * 8u) * tb)[r]
-                                       : 0u;
+            Q4_UNROLL
+            for (int j = 0; j < per; ++j) {
+                const int i = tid + j * NT;
+                if (i < 16 * nw) {
+                    tl[i] = pre[j];
+                }
             }
             q4_sync(it);
+            if (ks0 + 2 < kq) {
+                fetch(ks0 + 2);
+            }
             const int kb = ks0 + half;
             if (kb >= kq) {
                 continue;
@@ -240,7 +264,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
                 float * lo = acc[2 * run];
                 float * hi = acc[2 * run + 1];
                 Q4_UNROLL
-                for (int t = 0; t < q4k_exl3_tmax; ++t) {
+                for (int t = 0; t < TC; ++t) {
                     if (t < T) {
                         const float * x  = xs + t * q4k_exl3_kc + xr;
                         const float   x0 = x[r0], x1 = x[r0 + 1], x2 = x[r0 + 8], x3 = x[r0 + 9];
@@ -255,7 +279,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
     Q4_UNROLL
     for (int c = 0; c < 4; ++c) {
         Q4_UNROLL
-        for (int t = 0; t < q4k_exl3_tmax; ++t) {
+        for (int t = 0; t < TC; ++t) {
             float v = acc[c][t];
             v += q4_shfl_xor(it, v, 1);
             v += q4_shfl_xor(it, v, 2);
@@ -269,7 +293,7 @@ Q4_DEV void q4k_exl3_mm(const q4_item & it, unsigned char * lds, const q4a_exl3_
         Q4_UNROLL
         for (int c = 0; c < 4; ++c) {
             Q4_UNROLL
-            for (int t = 0; t < q4k_exl3_tmax; ++t) {
+            for (int t = 0; t < TC; ++t) {
                 if (t < T) {
                     part[(half * q4k_exl3_tmax + t) * 128 + tc * 16 + col[c]] = acc[c][t];
                 }
