@@ -903,6 +903,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4g_moef_q4k_up(s, a);
                 return;
             }
+            if (decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 && q4g_moef_bf16_up_supported(a)) {
+                q4g_moef_bf16_up(s, a);
+                return;
+            }
 #if defined(Q4_GPU_CUDA)
             if (smem_tiled_decode(l.dev) && decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 &&
                 q4g_moef_iq4xs_up_supported(a)) {
@@ -966,6 +970,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (!moe_fast(a)) {
             if (decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 && q4g_moef_q4k_down_supported(a)) {
                 q4g_moef_q4k_down(s, a);
+                return;
+            }
+            if (decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 && q4g_moef_bf16_down_supported(a)) {
+                q4g_moef_bf16_down(s, a);
                 return;
             }
             q4g_moe_down(s, a);

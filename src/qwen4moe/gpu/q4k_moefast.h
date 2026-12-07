@@ -523,6 +523,188 @@ inline bool q4g_moef_q4k_down_supported(const q4a_moe & a) {
 void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
+// Fast coalesced BF16 routed-expert MoE kernels (for VRAM experts; skips nullptr experts for the CPU RAM lane,
+// reading a.lane in down). Works for both decode (T = 1..8) and prefill (T > 8).
+template <int G32>
+Q4_DEV void q4k_moef_bf16_up(const q4_item & it, unsigned char * lds, const q4a_moe & a) {
+    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_moef_bf16_up: G32 is 1, 2 or 4");
+    constexpr int R  = 8 / G32;
+    const int     t  = it.by() / a.k_il;
+    const int     ju = it.by() - t * a.k_il;
+    if (t >= a.T || ju >= a.k_il) {
+        return;
+    }
+    const int e = a.sel[(int64_t) t * a.lsel + ju];
+    if (e < 0 || (a.down.experts != nullptr && a.down.experts[e] == nullptr)) {
+        return;
+    }
+    const bool       merged = a.gate_up.data != nullptr || a.gate_up.experts != nullptr;
+    const q4_wdesc & wg     = merged ? a.gate_up : a.gate;
+    const q4_wdesc & wu     = merged ? a.gate_up : a.up;
+    const uint8_t *  bg     = q4d_expert(wg, e);
+    const uint8_t *  bu     = q4d_expert(wu, e);
+    if (bg == nullptr || bu == nullptr) {
+        return;
+    }
+    const int     tid  = it.tid();
+    const int     w32  = tid >> 5;
+    const int     lane = tid & 31;
+    const int     rho  = w32 / G32;
+    const int     gi   = w32 - rho * G32;
+    const int     r    = it.bx() * R + rho;
+    const bool    live = r < a.n_ff;
+    const float * x    = a.cur + (int64_t) t * a.ldx;
+    const bool    xa16 = ((uintptr_t) x & 15u) == 0u;
+    float         ag   = 0.0f;
+    float         au   = 0.0f;
+    if (live) {
+        const uint8_t * rg  = bg + (uint64_t) r * wg.row_bytes;
+        const uint8_t * ru  = bu + (uint64_t) (merged ? r + a.n_ff : r) * wu.row_bytes;
+        const bool      ag4 = ((uintptr_t) rg & 3u) == 0u;
+        const bool      au4 = ((uintptr_t) ru & 3u) == 0u;
+        const int       n4  = a.n_embd >> 2;
+        for (int i = gi * 32 + lane; i < n4; i += 32 * G32) {
+            float x0, x1, x2, x3;
+            if (xa16) {
+                const q4f_w4 vx = q4f_ld16(x + 4 * i);
+                x0 = q4_as_f32(vx.v[0]); x1 = q4_as_f32(vx.v[1]);
+                x2 = q4_as_f32(vx.v[2]); x3 = q4_as_f32(vx.v[3]);
+            } else {
+                x0 = x[4 * i]; x1 = x[4 * i + 1]; x2 = x[4 * i + 2]; x3 = x[4 * i + 3];
+            }
+            const uint8_t * pg  = rg + 8 * i;
+            const uint32_t  ug0 = ag4 ? q4q_ld32(pg) : q4d_le32(pg);
+            const uint32_t  ug1 = ag4 ? q4q_ld32(pg + 4) : q4d_le32(pg + 4);
+            ag = q4_fma(q4_as_f32((ug0 & 0xffffu) << 16), x0,
+                 q4_fma(q4_as_f32(ug0 & 0xffff0000u), x1,
+                 q4_fma(q4_as_f32((ug1 & 0xffffu) << 16), x2,
+                 q4_fma(q4_as_f32(ug1 & 0xffff0000u), x3, ag))));
+            const uint8_t * pu  = ru + 8 * i;
+            const uint32_t  uu0 = au4 ? q4q_ld32(pu) : q4d_le32(pu);
+            const uint32_t  uu1 = au4 ? q4q_ld32(pu + 4) : q4d_le32(pu + 4);
+            au = q4_fma(q4_as_f32((uu0 & 0xffffu) << 16), x0,
+                 q4_fma(q4_as_f32(uu0 & 0xffff0000u), x1,
+                 q4_fma(q4_as_f32((uu1 & 0xffffu) << 16), x2,
+                 q4_fma(q4_as_f32(uu1 & 0xffff0000u), x3, au))));
+        }
+    }
+    float *     red  = (float *) lds;
+    const float sg16 = q4_sum16(it, ag);
+    const float su16 = q4_sum16(it, au);
+    if (q4_lane16(it) == 0) {
+        const int g16 = q4_group16(it);
+        red[g16]      = sg16;
+        red[16 + g16] = su16;
+    }
+    q4_sync(it);
+    if (live && gi == 0 && lane == 0) {
+        const int g0 = 2 * rho * G32;
+        float     vg = red[g0];
+        float     vu = red[16 + g0];
+        Q4_UNROLL
+        for (int k = 1; k < 2 * G32; ++k) {
+            vg = vg + red[g0 + k];
+            vu = vu + red[16 + g0 + k];
+        }
+        a.act[(int64_t) (t * a.k0 + ju) * a.lda + r] = q4x_silu(vg) * vu;
+    }
+}
+
+template <int G32>
+Q4_DEV void q4k_moef_bf16_down(const q4_item & it, unsigned char * lds, const q4a_moe & a) {
+    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_moef_bf16_down: G32 is 1, 2 or 4");
+    constexpr int R = 8 / G32;
+    const int     t = it.by();
+    if (t >= a.T) {
+        return;
+    }
+    const int  tid  = it.tid();
+    const int  w32  = tid >> 5;
+    const int  lane = tid & 31;
+    const int  rho  = w32 / G32;
+    const int  gi   = w32 - rho * G32;
+    const int  r    = it.bx() * R + rho;
+    const bool live = r < a.n_embd;
+    const int  n4   = a.n_ff >> 2;
+    float *    red  = (float *) lds;
+    float      tot  = 0.0f;
+    for (int ju = 0; ju < a.k_il; ++ju) {
+        const int       e   = a.sel[(int64_t) t * a.lsel + ju];
+        const float     wt  = a.wts[(int64_t) t * a.lwt + ju];
+        const uint8_t * bd  = (e >= 0) ? q4d_expert(a.down, e) : nullptr;
+        float           acc = 0.0f;
+        if (live && bd != nullptr) {
+            const uint8_t * row = bd + (uint64_t) r * a.down.row_bytes;
+            const bool      a4  = ((uintptr_t) row & 3u) == 0u;
+            const float *   x   = a.act + (int64_t) (t * a.k0 + ju) * a.lda;
+            const bool      x16 = ((uintptr_t) x & 15u) == 0u;
+            for (int i = gi * 32 + lane; i < n4; i += 32 * G32) {
+                float x0, x1, x2, x3;
+                if (x16) {
+                    const q4f_w4 vx = q4f_ld16(x + 4 * i);
+                    x0 = q4_as_f32(vx.v[0]); x1 = q4_as_f32(vx.v[1]);
+                    x2 = q4_as_f32(vx.v[2]); x3 = q4_as_f32(vx.v[3]);
+                } else {
+                    x0 = x[4 * i]; x1 = x[4 * i + 1]; x2 = x[4 * i + 2]; x3 = x[4 * i + 3];
+                }
+                const uint8_t * p  = row + 8 * i;
+                const uint32_t  u0 = a4 ? q4q_ld32(p) : q4d_le32(p);
+                const uint32_t  u1 = a4 ? q4q_ld32(p + 4) : q4d_le32(p + 4);
+                acc = q4_fma(q4_as_f32((u0 & 0xffffu) << 16), x0,
+                      q4_fma(q4_as_f32(u0 & 0xffff0000u), x1,
+                      q4_fma(q4_as_f32((u1 & 0xffffu) << 16), x2,
+                      q4_fma(q4_as_f32(u1 & 0xffff0000u), x3, acc))));
+            }
+        }
+        const float s16 = q4_sum16(it, acc);
+        if (q4_lane16(it) == 0) {
+            red[q4_group16(it)] = s16;
+        }
+        q4_sync(it);
+        if (live && gi == 0 && lane == 0) {
+            float dj = 0.0f;
+            if (bd != nullptr) {
+                const int g0 = 2 * rho * G32;
+                dj           = red[g0];
+                Q4_UNROLL
+                for (int k = 1; k < 2 * G32; ++k) {
+                    dj = dj + red[g0 + k];
+                }
+            } else if (a.lane != nullptr) {
+                dj = a.lane[(int64_t) (t * a.k0 + ju) * a.ldlane + r];
+            }
+            tot = tot + dj * wt;
+        }
+        q4_sync(it);
+    }
+    if (live && gi == 0 && lane == 0) {
+        if (a.sh != nullptr) {
+            tot = tot + a.sh[(int64_t) t * a.ldh + r];
+        }
+        a.out[(int64_t) t * a.ldo + r] = tot;
+    }
+}
+
+inline bool q4g_moef_bf16_up_supported(const q4a_moe & a) {
+    if (a.T < 1 || (int64_t) a.T * a.k_il > 65535 || a.n_ff <= 0 || a.n_embd <= 0 || (a.n_embd & 3) != 0 ||
+        a.k_il <= 0 || a.act == nullptr || a.cur == nullptr || a.sel == nullptr) {
+        return false;
+    }
+    if (q4a_moe_merged(a)) {
+        return a.gate_up.type == q4::T_BF16;
+    }
+    return a.gate.type == q4::T_BF16 && a.up.type == q4::T_BF16;
+}
+
+inline bool q4g_moef_bf16_down_supported(const q4a_moe & a) {
+    return a.T >= 1 && a.T <= 65535 && a.n_ff > 0 && (a.n_ff & 3) == 0 && a.n_embd > 0 && a.k_il > 0 &&
+           a.down.type == q4::T_BF16 && a.act != nullptr && a.out != nullptr && a.sel != nullptr &&
+           a.wts != nullptr;
+}
+
+void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a);
+void q4g_moef_bf16_down(q4g_stream_t s, const q4a_moe & a);
+
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
 bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
