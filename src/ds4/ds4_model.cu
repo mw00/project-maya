@@ -1346,6 +1346,21 @@ struct Model::Impl {
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
+    // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
+    // drafter's routing (the async path's route_publish / route_pair) add route_prior to the selection score of each
+    // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
+    // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
+    float route_prior = 0.0f;
+    float prior_now = 0.0f;
+    struct PriorScope {   // prior_now = v for a scope, then back
+        float& at;
+        const float was;
+        PriorScope(float& a, float v) : at(a), was(a) { a = v; }
+        ~PriorScope() { at = was; }
+    };
+    // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
+    // round the scores differently)
+    float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
     bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
@@ -4172,6 +4187,19 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decoded token's router stage on the lead in two launches: its gate and "
                                      "the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE)%s\n",
                              route_fuse_win ? "; a decode window's rows too (DS4_ROUTE_FUSE=2)" : "");
+        }
+        if (const char* v = ds4_env("DS4_ROUTE_PRIOR")) {   // (MAYA_DS4_ROUTE_PRIOR)
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(f) || f < 0.0f) {
+                err = std::string("DS4_ROUTE_PRIOR=") + v + ": a number >= 0 (0 = off)";
+                return false;
+            }
+            route_prior = f;
+            if (route_prior > 0.0f)
+                std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR=%g: decode, verify windows and the drafter pick an expert held "
+                                     "in VRAM with %g more on its routing score, weights unchanged (changes the "
+                                     "answers; prompts route as before)\n", route_prior, route_prior);
         }
         if (helper_id >= 0 && !helper_open(err)) return false;
         if (helper_shared) {
@@ -18604,6 +18632,7 @@ struct Model::Impl {
     // running product at least cum_min) - the lazy head stops where it stops, but not before min_n rows
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int max_n = 0,
                 float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0) {
+        PriorScope ps(prior_now, route_prior);   // (the DSpark blocks route through layer() too)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -18923,6 +18952,7 @@ struct Model::Impl {
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -19282,7 +19312,11 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
         const double tv = now_ms();
-        const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        bool ok;
+        {
+            PriorScope ps(prior_now, route_prior);
+            ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        }
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
@@ -19439,7 +19473,11 @@ struct Model::Impl {
     bool step(int token, bool want_logits, std::string& err) {
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
-        const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        bool ok;
+        {
+            PriorScope ps(prior_now, route_prior);
+            ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        }
         tok_ab_end(1, ok);
         return ok;
     }
@@ -24579,6 +24617,7 @@ struct Model::Impl {
                 rp.k = l.k_exp;
                 rp.route_scale = g.route_scale;
                 rp.vram = rh_vtab(l);
+                rp.prior = prior_for(l);
                 rp.x = d.x;
                 rp.dim = D;
                 rp.idx = d.ridx;
@@ -24625,7 +24664,8 @@ struct Model::Impl {
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
-                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr);
+                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
+                              prior_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {
@@ -25401,7 +25441,10 @@ struct Model::Impl {
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
-        ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        {
+            PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
+            ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        }
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
