@@ -750,7 +750,9 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a) {
     }
 }
 
-bool q4s_dec_mm_multi_supported(const q4a_mm * a, int n) { return q4g_dec_mm_multi_supported(a, n); }
+bool q4s_dec_mm_multi_supported(const q4a_mm * a, int n) {
+    return q4g_dec_mm_multi_supported(a, n) && a[0].w.type != q4::T_Q8_0;
+}
 
 void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
     q4a_mm b[3]    = {};
