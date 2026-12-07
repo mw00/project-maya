@@ -4,6 +4,13 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.7 - 2026-12-07
+
+Hotfix for Windows NVIDIA builds of Qwen4-35B-A3B (`maya-qwen4moe`).
+
+### Fixes
+- **Windows NVIDIA build fix for Qwen4-35B-A3B:** removed GNU-only `__builtin_memcpy` calls in `src/qwen4moe/gpu/q4k_attn_fast.h` (using the engine's portable `q4d_le16` and `q4q_ld32h` device loaders) and guarded the AMD-only `ext_vector_type` typedef in `src/qwen4moe/gpu/q4k_pf_tc.h` under `#elif defined(Q4_GPU_HIP)`, unblocking `nvcc` + MSVC builds on Windows with identical token IDs and speed on NVIDIA and AMD.
+
 ## v1.2.6 - 2026-12-07
 
 Qwen4-35B-A3B (`maya-qwen4moe`) gets faster prompt reading and decode across NVIDIA, AMD Radeon and Intel Arc, gains automatic multi-GPU layer splitting, an updated Q8_0 MTP drafter, support for four ISTA-DASLab GSQ-RCO quants, GPU picture support, faster local CUDA builds and Windows Intel runtime bundling.
