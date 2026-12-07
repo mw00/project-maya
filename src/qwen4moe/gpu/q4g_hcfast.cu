@@ -41,9 +41,14 @@ void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_nor
 
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a) {
     q4a_check_hc_mix(a);
-    const int      tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const int tc = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+#if defined(Q4_GPU_HIP)
+    const unsigned gx  = (unsigned) ((a.n_embd + 31) / 32);
+    const size_t   lds = 0u;
+#else
     const unsigned gx  = (unsigned) ((a.n_embd + 7) / 8);
     const size_t   lds = (size_t) (tc * 256 + 16 * tc * a.hc) * sizeof(float);
+#endif
     void (*k)(const q4a_hc_mix) = tc == 1 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 1>
                                 : tc == 2 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 2>
                                 : tc == 4 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>

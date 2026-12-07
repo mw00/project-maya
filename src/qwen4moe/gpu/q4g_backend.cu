@@ -375,22 +375,23 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const int  gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
 #if defined(Q4_GPU_HIP)
-            // AMD: the prompt body serves every class, not only a mask class. A class the mask keeps canonical at a
-            // decode step (the GDN's, whose fast GEMV does not clear the golden gate) has no fast path to prefer at a
-            // prompt either, and the canonical GEMM reads it 3.2x slower (2235 us a launch against 701 at a 512-input
-            // chunk, Radeon 8065S): at a prompt the batched body is the design's (its own 2e-3 bar), so the mask has
-            // nothing to say about a prompt - only about a step.
-            const bool tc_ok = (fast_ || prompt_fast_) && gemmtc_ && gemm_k == 0 && a.T >= 128 &&
+            // AMD: the prompt body serves every class, not only a mask class. For 9 <= T < 32, fall through to the
+            // batched 8-column decode GEMV path instead of slow canonical GEMM; from T >= 32 use WMMA.
+            const bool tc_ok = (fast_ || prompt_fast_) && gemmtc_ && gemm_k == 0 && a.T >= 32 &&
                                q4g_gemm_tc_supported();
+            const bool small_batched = (fast_ || prompt_fast_) && gemmtc_ && gemm_k == 0 && a.T < 32 &&
+                                       q4g_gemm_tc_supported();
             const bool ok    = (fast_ || prompt_fast_) && q4g_gemm_mma_supported();
 #else
-            const bool tc_ok = any_fast_ && prompt_fast_ && gemmtc_ && gemm_k == 0 && a.T >= 128 &&
-                               q4g_gemm_tc_supported();
-            const bool ok    = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
+            const bool tc_ok         = any_fast_ && prompt_fast_ && gemmtc_ && gemm_k == 0 && a.T >= 128 &&
+                                       q4g_gemm_tc_supported();
+            const bool small_batched = false;
+            const bool ok            = fast_ && prompt_fast_ && q4g_gemm_mma_supported();  // a mask class, while the prompt path runs
 #endif
+            if (!small_batched) {
             pf_span pf(*this, l, PF_GEMM, true);
             if (tc_ok) {
-                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                const int64_t       ldk = q4k_tc_ldk(a.w.n_in);
                 if (q4g_nv_only && fast_cls_ == q4fast_hc && q4g_hc_down_tc_supported(a)) {
                     const q4g_tc_bufs & tb = tc_buf(l.dev, (uint64_t) a.w.n_out * ldk, 0, a.w.n_out, 0, 0, false);
                     q4g_hc_down_tc(s, a, tb);
@@ -431,6 +432,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
             }
             return;
+            }
         }
         // a grouped launch (tiles): the prefill MoE's expert blocks (4.7). The F16 grouped body (gpu/q4k_pfil.h,
         // decodes each weight row once per 64-column tile) is opt-in: it is the one fast body whose F16 staging of
@@ -445,8 +447,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // shares a decode between 4 columns only, is the better and the exact one
 #if defined(Q4_GPU_HIP)
             // AMD: pre-converted X_f16 + wave32 WMMA grouped MoE when supported; falls back to the AMD grouped body.
-            if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
-                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+            if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 1 && q4g_pf_tc_supported()) {
+                const int64_t       ldk = q4k_tc_ldk(a.w.n_in);
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
                 q4g_pf_tc(s, a, tb);
@@ -458,7 +460,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const bool pf_ok = prompt_fast_ && g != 1 && a.T >= 2048;
 #else
             if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
-                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                const int64_t       ldk = q4k_tc_ldk(a.w.n_in);
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
                 q4g_pf_tc(s, a, tb);
@@ -493,15 +495,50 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const int P = fast_prec();
         bool      canonical = false;
 #if defined(Q4_GPU_HIP)
-        if (decmm_ && fast_ && fast_cls_ != q4fast_head && a.w.type == q4::T_Q8_0 && q4g_dec_mm_supported(a)) {
-            q4g_dec_mm(s, a);
-            return;
+        if (decmm_ && (any_fast_ || (a.T > 8 && prompt_fast_)) && fast_cls_ != q4fast_head && a.w.type == q4::T_Q8_0) {
+            q4a_mm t8 = a;
+            t8.T      = a.T < 8 ? a.T : 8;
+            if (q4g_dec_mm_supported(t8)) {
+                pf_span pf(*this, l, PF_GEMV, a.T > 8);
+                for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+                    q4a_mm k = a;
+                    k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
+                    k.x      = a.x + (int64_t) t0 * a.ldx;
+                    k.y      = a.y + (int64_t) t0 * a.ldy;
+                    if (a.y2 != nullptr) {
+                        k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+                    }
+                    if (a.col_scale != nullptr) {
+                        k.col_scale = a.col_scale + t0;
+                    }
+                    q4g_dec_mm(s, k);
+                }
+                return;
+            }
         }
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
 #endif
-        if (!canonical && decmm_ && fast_ && (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
-            q4g_dec_mm(s, a);
-            return;
+        if (!canonical && decmm_ && (fast_ || (a.T > 8 && prompt_fast_)) &&
+            (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1))) {
+            q4a_mm t8 = a;
+            t8.T      = a.T < 8 ? a.T : 8;
+            if (q4g_dec_mm_supported(t8)) {
+                pf_span pf(*this, l, PF_GEMV, a.T > 8);
+                for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+                    q4a_mm k = a;
+                    k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
+                    k.x      = a.x + (int64_t) t0 * a.ldx;
+                    k.y      = a.y + (int64_t) t0 * a.ldy;
+                    if (a.y2 != nullptr) {
+                        k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+                    }
+                    if (a.col_scale != nullptr) {
+                        k.col_scale = a.col_scale + t0;
+                    }
+                    q4g_dec_mm(s, k);
+                }
+                return;
+            }
         }
         const bool gfast = !canonical && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                            q4g_gemv_fast_supported(a.w.type);
@@ -558,7 +595,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
 #if defined(Q4_GPU_HIP)
-        const bool tc_m_ok = a != nullptr && n >= 2 && a[0].T >= 128 && gemmtc_ && gemm_env() == 0 && prompt_fast_ &&
+        const bool tc_m_ok = a != nullptr && n >= 2 && a[0].T >= 32 && gemmtc_ && gemm_env() == 0 && prompt_fast_ &&
                              (fast_ || prompt_fast_) && q4g_gemm_tc_supported();
 #else
         const bool tc_m_ok = a != nullptr && n >= 2 && a[0].T >= 128 && gemmtc_ && gemm_env() == 0 && prompt_fast_ &&
@@ -579,7 +616,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
             if (ok && max_out > 0) {
                 const q4g_stream_t  s   = st(l);
-                const int64_t       ldk = (a[0].w.n_in + 31) & ~31;
+                const int64_t       ldk = q4k_tc_ldk(a[0].w.n_in);
                 pf_span             pf(*this, l, PF_GEMM, true);
                 const q4g_tc_bufs & tb = tc_buf(l.dev, (uint64_t) max_out * (uint64_t) ldk,
                                                 (uint64_t) a[0].T * (uint64_t) ldk, (uint64_t) max_out,
@@ -600,10 +637,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+#if defined(Q4_GPU_HIP)
+        if (decmm_ && multi_ && (fast_ || (a != nullptr && a[0].w.type == q4::T_Q8_0 && any_fast_)) &&
+            fast_cls_ != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
+            q4g_dec_mm_multi(st(l), a, n);
+            return;
+        }
+#else
         if (decmm_ && multi_ && fast_ && fast_cls_ != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
             q4g_dec_mm_multi(st(l), a, n);
             return;
         }
+#endif
         if (!multi_ || !fast_ || a == nullptr || n < 2 || n > 3 || !q4g_mm_multi_supported(a, n)) {
             for (int i = 0; i < n && a != nullptr; ++i) {
                 mm(l, a[i]);
@@ -633,7 +678,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
         pf_span pf(*this, l, PF_NORM, a.rows > 8);
-        if (hcfast_ && any_fast_ && q4g_norm_fast_supported(a)) {
+        if (hcfast_ && (any_fast_ || prompt_fast_) && q4g_norm_fast_supported(a)) {
             q4g_norm_fast(st(l), a);
             return;
         }
@@ -651,7 +696,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_MIX, a.mix.T > 8);
 #if defined(Q4_GPU_HIP)
-        const bool hc_tc_ok = a.mix.T >= 128 && prompt_fast_ && gemmtc_ && gemm_env() == 0 &&
+        const bool hc_tc_ok = a.mix.T >= 32 && prompt_fast_ && gemmtc_ && gemm_env() == 0 &&
                               q4g_gemm_supported(a.mix.w_up.type) && q4g_gemm_tc_supported();
 #else
         const bool hc_tc_ok = a.mix.T >= 128 && any_fast_ && prompt_fast_ && gemmtc_ && gemm_env() == 0 &&
@@ -659,17 +704,28 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
         if (hc_tc_ok) {
             const int64_t       D   = (int64_t) a.mix.hc * a.mix.n_embd;
-            const int64_t       ldk = (a.mix.w_up.n_in + 31) & ~31;
-            const bool          mix4 = q4g_nv_only && q4g_hc_mix4_supported(a.mix);
+            const int64_t       ldk = q4k_tc_ldk(a.mix.w_up.n_in);
+            const bool          mix4 = q4g_hc_mix4_supported(a.mix);
             const int32_t       ts   = mix4 || a.mix.T < 512 ? a.mix.T : 512;
             const q4g_tc_bufs & tb  = tc_buf(l.dev, (uint64_t) D * (uint64_t) ldk, (uint64_t) ts * (uint64_t) ldk,
                                              (uint64_t) D, (uint64_t) ts, mix4 ? 0 : (uint64_t) ts * (uint64_t) D, false);
             q4g_hc_up_mix_tc(st(l), a.mix, tb, ts, mix4);
             return;
         }
-        if (hcfast_ && any_fast_ && q4g_hc_up_mix_q4k_supported(a.mix)) {
-            q4g_hc_up_mix_q4k(st(l), a.mix);
-            return;
+        if (hcfast_ && any_fast_) {
+            q4a_hc_mix t8 = a.mix;
+            t8.T          = a.mix.T < 8 ? a.mix.T : 8;
+            if (q4g_hc_up_mix_q4k_supported(t8)) {
+                for (int32_t t0 = 0; t0 < a.mix.T; t0 += 8) {
+                    q4a_hc_mix k = a.mix;
+                    k.T          = a.mix.T - t0 < 8 ? a.mix.T - t0 : 8;
+                    k.lo         = a.mix.lo + (int64_t) t0 * a.mix.ldl;
+                    k.xn         = a.mix.xn + (int64_t) t0 * a.mix.ldx;
+                    k.mixed      = a.mix.mixed + (int64_t) t0 * a.mix.ldm;
+                    q4g_hc_up_mix_q4k(st(l), k);
+                }
+                return;
+            }
         }
 #if defined(Q4_GPU_CUDA)
         if (sm86(l.dev) && hcfast_ && any_fast_ && q4g_hc_rank256_supported(a.mix)) {
@@ -684,7 +740,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_hc_combine(st(l), a.combine, q4g_nv_only && prompt_fast_);
     }
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
-        if (hcfast_ && any_fast_ && q4g_hc_combine_norm_supported(c, n)) {
+        if (hcfast_ && (any_fast_ || prompt_fast_) && q4g_hc_combine_norm_supported(c, n)) {
             q4g_hc_combine_norm(st(l), c, n);
             return;
         }
@@ -706,6 +762,36 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return true;
         }
         return false;
+    }
+    bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
+#if defined(Q4_GPU_HIP)
+        if (!prompt_fast_ || !gemmtc_ || gemm_env() != 0 || !q4g_pf_tc_supported() || q4a_moe_merged(e) ||
+            e.k0 != e.k_il || e.k0 <= 0 || !q4g_gemm_supported(e.gate.type) || !q4g_gemm_supported(e.up.type)) {
+            return false;
+        }
+        const q4g_stream_t s   = st(l);
+        const int64_t      ldk = q4k_tc_ldk(e.gate.n_in);
+        const q4g_tc_bufs & tb = tc_buf(l.dev, 0, (uint64_t) e.T * (uint64_t) ldk, 0, (uint64_t) e.T, 0, false);
+        pf_span            pf(*this, l, PF_GEMM_GROUP, true);
+        q4a_mm             a{};
+        a.w       = e.gate;
+        a.x       = e.cur;
+        a.ldx     = e.ldx;
+        a.y       = e.act;
+        a.ldy     = e.lda;
+        a.T       = e.T * e.k_il;
+        a.cols    = e.bucket;
+        a.tiles   = e.tiles;
+        a.n_tiles = e.n_tiles;
+        q4g_pf_tc(s, a, tb, false, e.k0, false);
+        a.w = e.up;
+        q4g_pf_tc(s, a, tb, true, e.k0, true);
+        return true;
+#else
+        (void) l;
+        (void) e;
+        return false;
+#endif
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
@@ -829,7 +915,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         g.ldy       = a.ldo;
         g.sh        = a.sh;
         g.ldsh      = a.ldh;
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
         if (decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes)) {
             q4g_moef_down_cu(s, g, P);
             return;
@@ -860,7 +946,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
         pf_span pf(*this, l, PF_QSA_SEL, a.sel.seq.T_cap > 8);
-        if (q4g_nv_only && prompt_fast_ && gemmtc_ && a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel)) {
+        if (prompt_fast_ && gemmtc_ && a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel)) {
             const uint64_t need_f = (uint64_t) a.sel.seq.T_cap * (uint64_t) a.sel.ld_score;
             const uint64_t req_w  = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
@@ -910,7 +996,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
-        if (q4g_nv_only && prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr && q4g_gdn_wy_tc_supported(a)) {
+        if (prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr && q4g_gdn_wy_tc_supported(a)) {
             const uint64_t per_ch  = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
             const uint64_t need_f  = q4a_gdn_wy_floats(a.Hv, a.S, a.seq.T_cap);
             const uint64_t req_w   = std::min<uint64_t>(need_f * 2u, 32ULL << 20);

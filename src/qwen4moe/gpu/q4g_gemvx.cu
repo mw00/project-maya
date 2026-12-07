@@ -35,10 +35,10 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_entry(const q4a_mm a) {
 }
 
 #if defined(Q4_GPU_HIP)
-template <int NT, int G32, int TC, int MR>
+template <int NT, int G8, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_hip_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_gemvx_q4k_hip<NT, G32, TC, MR>(q4_item(), lds, a);
+    q4k_gemvx_q4k_hip<NT, G8, TC>(q4_item(), lds, a);
 }
 #endif
 
@@ -282,22 +282,21 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
     if (force_g == 0 && force_nck == 0 && a.cols == nullptr && a.w.type == q4::T_Q4_K && a.T >= 1 && a.T <= 8 && a.w.n_in % 256 == 0) {
 #if defined(Q4_GPU_HIP)
         const int    tc   = q4_gemv_tc(a.T);
-        const int    mr   = tc == 8 ? 2 : 4;
         const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
-        const int    rpb  = (8 / g32) * mr;
+        const int    g8   = (a.w.n_out < 512 && nb >= 16) ? 4 : ((a.w.n_out < 1024 && nb >= 8) ? 2 : 1);
+        const int    rpb  = 8 / g8;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
-        const size_t lds  = g32 == 1 ? 0u : (size_t) (8 * mr * tc) * sizeof(float);
+        const size_t lds  = g8 == 1 ? 0u : (size_t) (8 * tc) * sizeof(float);
         void (*k)(const q4a_mm) = nullptr;
-#define Q4_PICK_Q4K_HIP(TC, MR)                                                         \
-    k = g32 == 1 ? &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 1, TC, MR>                      \
-      : g32 == 2 ? &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 2, TC, MR>                      \
-                 : &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 4, TC, MR>;
+#define Q4_PICK_Q4K_HIP(TC)                                                         \
+    k = g8 == 1 ? &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 1, TC>                       \
+      : g8 == 2 ? &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 2, TC>                       \
+                : &q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, 4, TC>;
         switch (tc) {
-            case 1: Q4_PICK_Q4K_HIP(1, 4); break;
-            case 2: Q4_PICK_Q4K_HIP(2, 4); break;
-            case 4: Q4_PICK_Q4K_HIP(4, 4); break;
-            default: Q4_PICK_Q4K_HIP(8, 2); break;
+            case 1: Q4_PICK_Q4K_HIP(1); break;
+            case 2: Q4_PICK_Q4K_HIP(2); break;
+            case 4: Q4_PICK_Q4K_HIP(4); break;
+            default: Q4_PICK_Q4K_HIP(8); break;
         }
 #undef Q4_PICK_Q4K_HIP
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
@@ -381,10 +380,10 @@ void q4g_gemv_exact_check() {
 #undef Q4_CHK_Q4K
 #if defined(Q4_GPU_HIP)
 #define Q4_CHK_Q4K_HIP(G)                                                                                  \
-    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 1, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",1,4>"); \
-    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 2, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",2,4>"); \
-    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 4, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",4,4>"); \
-    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 8, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",8,2>");
+    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 1>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",1>"); \
+    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",2>"); \
+    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",4>"); \
+    q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 8>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",8>");
     Q4_CHK_Q4K_HIP(1) Q4_CHK_Q4K_HIP(2) Q4_CHK_Q4K_HIP(4)
 #undef Q4_CHK_Q4K_HIP
 #endif

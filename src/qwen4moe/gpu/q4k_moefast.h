@@ -120,7 +120,7 @@ Q4_DEV void q4k_moevf_gu_swiglu(const q4_item & it, unsigned char * lds, const q
 }
 
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
 constexpr int q4k_moef_gu_cu_nt   = 128;
 constexpr int q4k_moef_down_cu_nt = 64;
 

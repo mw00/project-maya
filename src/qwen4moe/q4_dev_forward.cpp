@@ -674,31 +674,33 @@ struct runner {
             f.ops->moe_count(f.L, e);
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
-            // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
-            q4a_fb g = fb0(q4fb_moe_x);
-            g.a      = B(B_CUR);
-            g.y      = B(B_DOWN);
-            g.n      = (int32_t) d.E;
-            g.k0     = (int32_t) k0;
-            g.k_il   = (int32_t) k_il;
-            f.fb->fb(f.L, g);
-            q4a_mm a{};
-            a.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
-            a.x      = B(B_DOWN);
-            a.ldx    = (int32_t) d.E;
-            a.y      = B(B_GU);
-            a.ldy    = (int32_t) (2 * nff);
-            a.T      = (int32_t) (T * k_il);
-            a.cols   = bucket;
-            a.tiles  = tiles;
-            a.n_tiles = ntile;
-            f.ops->mm(f.L, a);
-            if (!q4a_moe_merged(e)) {
-                a.w = e.up;
-                a.y = B(B_GU) + nff;
+            if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
+                // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
+                q4a_fb g = fb0(q4fb_moe_x);
+                g.a      = B(B_CUR);
+                g.y      = B(B_DOWN);
+                g.n      = (int32_t) d.E;
+                g.k0     = (int32_t) k0;
+                g.k_il   = (int32_t) k_il;
+                f.fb->fb(f.L, g);
+                q4a_mm a{};
+                a.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
+                a.x      = B(B_DOWN);
+                a.ldx    = (int32_t) d.E;
+                a.y      = B(B_GU);
+                a.ldy    = (int32_t) (2 * nff);
+                a.T      = (int32_t) (T * k_il);
+                a.cols   = bucket;
+                a.tiles  = tiles;
+                a.n_tiles = ntile;
                 f.ops->mm(f.L, a);
+                if (!q4a_moe_merged(e)) {
+                    a.w = e.up;
+                    a.y = B(B_GU) + nff;
+                    f.ops->mm(f.L, a);
+                }
+                elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
             }
-            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
         } else {
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);

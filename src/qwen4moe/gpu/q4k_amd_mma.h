@@ -29,9 +29,21 @@
 
 #if defined(Q4_MMA_AMD_WMMA)
 
+// Fast branchless FP32 -> FP16 conversion for finite scaled values on AMD HIP (1 hardware v_cvt_f16_f32 / v_pack_b32_f16)
+typedef _Float16 q4_amd_h2 __attribute__((ext_vector_type(2)));
+
+Q4_DEV uint16_t q4p_f16_fast(float f) {
+    return __builtin_bit_cast(uint16_t, (_Float16) f);
+}
+
+Q4_DEV uint32_t q4p_pack_h2_amd(float a, float b) {
+    const q4_amd_h2 h = {(_Float16) a, (_Float16) b};
+    return __builtin_bit_cast(uint32_t, h);
+}
+
 // three F16 values in one 64-bit word (value i at bit 16 i): a lattice entry's three possible values
 Q4_DEV uint64_t q4p_lut3(float a, float b, float c) {
-    return (uint64_t) q4_f32_to_f16(a) | ((uint64_t) q4_f32_to_f16(b) << 16) | ((uint64_t) q4_f32_to_f16(c) << 32);
+    return (uint64_t) q4p_f16_fast(a) | ((uint64_t) q4p_f16_fast(b) << 16) | ((uint64_t) q4p_f16_fast(c) << 32);
 }
 
 // IQ1_S: the eight values of a lattice entry n (its nibbles are grid + 1 = 0, 1, 2; values 0 .. 3 the low nibbles
@@ -196,6 +208,73 @@ Q4_DEV q4_wmma_h16 q4p_frag(const uint16_t * p) {
     q4_wmma_h16 r;
     __builtin_memcpy(&r, p, sizeof(r));
     return r;
+}
+
+// Native per-lane operand fragment for wave32 WMMA: 16 halfs on gfx11, 8 halfs on gfx12 (saves 8 VGPRs/frag on RDNA4)
+#    if Q4_MMA_AMD_WMMA == 12
+typedef q4_wmma_h8 q4_wmma_frag;
+#    else
+typedef q4_wmma_h16 q4_wmma_frag;
+#    endif
+
+// Load a 16-half K-slice from a 32-half-stride XOR-swizzled LDS panel: chunk c = ((ks >> 3) + sub) ^ ((r >> 1) & 3)
+Q4_DEV q4_wmma_frag q4p_frag_swz32(const uint16_t * sm, int r, int ks, int hi) {
+    const int swz = (r >> 1) & 3;
+    const int c0  = (ks >> 3);
+#    if Q4_MMA_AMD_WMMA == 12
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, sm + (size_t) r * 32u + (size_t) (((c0 + hi) ^ swz) * 8), sizeof(res));
+    return res;
+#    else
+    (void) hi;
+    uint32_t tmp[8];
+    __builtin_memcpy(tmp, sm + (size_t) r * 32u + (size_t) ((c0 ^ swz) * 8), 16);
+    __builtin_memcpy(tmp + 4, sm + (size_t) r * 32u + (size_t) (((c0 + 1) ^ swz) * 8), 16);
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, tmp, sizeof(res));
+    return res;
+#    endif
+}
+
+// Load a 16-half K-slice from a 64-half-stride XOR-swizzled LDS panel: chunk c = ((ks >> 3) + sub) ^ (r & 7)
+Q4_DEV q4_wmma_frag q4p_frag_swz64(const uint16_t * sm, int r, int ks, int hi) {
+    const int swz = r & 7;
+    const int c0  = ks >> 3;
+#    if Q4_MMA_AMD_WMMA == 12
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, sm + (size_t) r * 64u + (size_t) (((c0 + hi) ^ swz) * 8), sizeof(res));
+    return res;
+#    else
+    (void) hi;
+    uint32_t tmp[8];
+    __builtin_memcpy(tmp, sm + (size_t) r * 64u + (size_t) ((c0 ^ swz) * 8), 16);
+    __builtin_memcpy(tmp + 4, sm + (size_t) r * 64u + (size_t) (((c0 + 1) ^ swz) * 8), 16);
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, tmp, sizeof(res));
+    return res;
+#    endif
+}
+
+// Load a 16-half K-slice from an arbitrary-stride row-major LDS panel (16 halfs on gfx11, 8 halfs on gfx12)
+Q4_DEV q4_wmma_frag q4p_frag_str(const uint16_t * sm, int r, int stride, int ks, int hi) {
+#    if Q4_MMA_AMD_WMMA == 12
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, sm + (size_t) r * (size_t) stride + (size_t) (ks + 8 * hi), sizeof(res));
+    return res;
+#    else
+    (void) hi;
+    q4_wmma_frag res;
+    __builtin_memcpy(&res, sm + (size_t) r * (size_t) stride + (size_t) ks, sizeof(res));
+    return res;
+#    endif
+}
+
+Q4_DEV q4_wmma_f8 q4p_mma_fast(q4_wmma_frag a, q4_wmma_frag b, q4_wmma_f8 c) {
+#    if Q4_MMA_AMD_WMMA == 12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#    else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#    endif
 }
 
 #endif  // Q4_MMA_AMD_WMMA
