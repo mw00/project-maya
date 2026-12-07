@@ -1252,8 +1252,8 @@ struct Model::Impl {
         double win_s = 0;                                              // windows: seconds a window took, so far
         int64_t win_n = 0;
         int last_cls = 0, last_nw = 0;                                 // the last pick's size class, its windows
-        double m = 1;                                                  // the picks' spread, against the profile's
-        int64_t n_m = 0;
+        PathSpreadCalibration spread;                                  // the picks' spread against the profile's, by class
+        std::string key, saved;                                        // their line in the pack's times file, as last written
         int last = -1;                                                 // the last pick: 1 the flow, 0 windows
         double last_pred = 0;                                          // its prediction (s, before its k)
     } pm;
@@ -20690,6 +20690,7 @@ struct Model::Impl {
             if (first > 0 || (int) cold.size() >= n_cpu) pm.cpu_cold = bytes / std::max(1e-3, t_first / 1000.0);
         }
         pm.on = pm.dma > 0 && pm.copy > 0 && pm.cpu > 0;
+        if (pm.on) pm_load();
         if (o.verbose) {
             char dk[32] = "not measured", cc[32] = "not measured";
             if (pm.disk > 0) std::snprintf(dk, sizeof dk, "%.2f GB/s", pm.disk / 1e9);
@@ -20701,8 +20702,8 @@ struct Model::Impl {
         }
     }
     // layer l's CPU-lane experts (VRAM holds the rest) and the chance a token picks a given one of them: the profile's
-    // share of the layer's picks they took, spread evenly over them, times pm.m (what the flow's runs found)
-    double pm_rate(const Layer& l, int& n_cold) const {
+    // share of the layer's picks they took, spread evenly over them, times m (what the flow's runs of that size found)
+    double pm_rate(const Layer& l, int& n_cold, double m) const {
         const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
         double sum = 0, cold = 0;
         n_cold = 0;
@@ -20712,31 +20713,61 @@ struct Model::Impl {
         }
         if (n_cold == 0) return 0.0;
         const double share = sum > 0 && cold > 0 ? cold / sum : (double) n_cold / l.n_exp;
-        return pm.m * (double) l.k_exp * share / n_cold;
+        return m * (double) l.k_exp * share / n_cold;
     }
     // the CPU-lane experts n tokens pick in the trunk's layers, expected (each layer's n_cold (1 - e^(-rate n)))
-    double pm_picks(int n) const {
+    double pm_picks(int n, double m) const {
         double d = 0;
         for (int il = 0; il < g.nl; ++il) {
             int nc = 0;
-            const double a = pm_rate(L[(size_t) il], nc);
+            const double a = pm_rate(L[(size_t) il], nc, m);
             d += nc * (1.0 - std::exp(-a * n));
         }
         return d;
     }
-    // a run of one chunk of n tokens on the flow picked `picked` CPU-lane experts: pm.m to what makes the expectation
-    // that (bisection over its log; a running mean of the log)
+    // a run of one chunk of n tokens on the flow picked `picked` CPU-lane experts: the spread that makes the expectation
+    // that (bisection over its log), learned for the prompt's size class (a running mean of the log).  Only a run
+    // pick_path decides for (under kPickMax tokens) is learned from: a long prompt fills every layer's CPU-lane experts
+    // whatever the spread is, and its skip runs the later layers on its last rows alone, so the spread that explains its
+    // count is far too small - one spread for every length made the short turns after a 19,355-token prompt look like
+    // 2.8 GB of CPU-lane experts where they move about 36, and they took windows at twice the flow's time (#1074)
     void pm_learn(int n, double picked) {
-        if (!pm.on || n < 2 || picked < 1) return;
-        const double m0 = pm.m;
+        if (!pm.on || n < 2 || n >= kPickMax || picked < 1) return;
         double lo = std::log(1e-3), hi = std::log(1e3);
-        for (int it = 0; it < 40; ++it) {
-            pm.m = std::exp(0.5 * (lo + hi));
-            (pm_picks(n) < picked ? lo : hi) = 0.5 * (lo + hi);
-        }
-        const double obs = 0.5 * (lo + hi);
-        pm.m = std::exp(pm.n_m == 0 ? obs : 0.7 * std::log(m0) + 0.3 * obs);
-        ++pm.n_m;
+        for (int it = 0; it < 40; ++it) (pm_picks(n, std::exp(0.5 * (lo + hi))) < picked ? lo : hi) = 0.5 * (lo + hi);
+        pm.spread.observe_size_class(pm_cls(n), std::exp(0.5 * (lo + hi)));
+        pm_save();
+    }
+    // the spreads and the flow's factors in the pack's times file (lane-times.txt, as the PCIe lane's times are; under
+    // this build, pack, GPU, the count of CPU-lane experts and whether their copies are DMA'd in place), so a start
+    // begins from what this PC measured instead of the baseline one: read once the speeds are timed, written when a run
+    // moved them (DS4_LANE_CAL=none: neither)
+    // layer l's experts in RAM copies go to the GPU by DMA from where they lie (no pass through staging)
+    bool pm_in_place(const Layer& l) const {
+        return ram_pinned || (copy_mode && cp_dma && flow_copy_dma && (NH == 1 || l.nm == 1));
+    }
+    void pm_load() {
+        const std::string f = lane_file();
+        if (f.empty() || devs.empty()) return;
+        long long cold = 0;
+        for (const Layer& l : L)
+            for (int e = 0; e < l.n_exp; ++e) cold += l.slot[(size_t) e] < 0;
+        pm.key = lane_dev_key(0) + " | pick cold " + std::to_string(cold) + " dma " +
+                 (!L.empty() && pm_in_place(L[0]) ? "1" : "0");
+        const std::string vals = pcie::cal_get(f, pm.key);
+        if (vals.empty() || !path_calibration_parse(vals, pm.flow, pm.spread)) return;
+        pm.saved = vals;
+        if (o.verbose)
+            std::fprintf(stderr, "ds4: the picks' spread and the flow's factors by prompt size from the times file: %s\n",
+                         vals.c_str());
+    }
+    void pm_save() {
+        if (pm.key.empty()) return;
+        const std::string vals = path_calibration_text(pm.flow, pm.spread);
+        if (vals == pm.saved) return;
+        pm.saved = vals;
+        pcie::cal_put(lane_file(), pm.key, vals,
+                      [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
     }
     // a prompt of n tokens that the flow could take (n >= chunk_min): true the flow, false windows of 16 - each path's
     // time predicted from the bytes of CPU-lane experts it would move (the flow: each picked one once, n_cold (1 -
@@ -20752,21 +20783,24 @@ struct Model::Impl {
         pm.last = -1;
         if (pick_len > 0) return prompt_by_length(n, pick_len);   // (DS4_PROMPT_PICK=length)
         if (!pm.on || n >= kPickMax || !o.expert_cache) return true;
-        double f_res = 0, f_cold = 0, w = 0;
-        const int nw = n / kWin, rem = n % kWin;
+        double f_res = 0, f_dma = 0, f_cold = 0, w = 0;
+        const int nw = n / kWin, rem = n % kWin, cls = pm_cls(n);
+        const double m = pm.spread.spread_for_size_class(cls);
         for (int il = 0; il < g.nl; ++il) {
             // (MAYA_MIXED_FRONT: the other GPU's layers never run here - their experts in RAM or not must not pick
             //  this front's path: that made a short prompt's reading, and so its answer, hang on the page cache)
             if (front_only && away(il)) continue;
             const Layer& l = L[(size_t) il];
             int nc = 0;
-            const double a = pm_rate(l, nc);
+            const double a = pm_rate(l, nc, m);
             if (nc == 0) continue;
-            int sampled = 0, res = 0, seen = 0;
+            int sampled = 0, res = 0, held = 0, seen = 0;
+            const bool in_place = pm_in_place(l);
             const int step = std::max(1, nc / 32);
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || seen++ % step != 0) continue;
                 bool r = !l.ram.empty() && l.ram[(size_t) e] >= 0;
+                held += r && in_place;
                 if (!r) {
                     r = true;
                     for (int p = 0; p < 3 && r; ++p) r = os::resident_sampled(mx_mat(l, e, p), mx_part_bytes(l, p), 2);
@@ -20775,16 +20809,22 @@ struct Model::Impl {
                 res += r;
             }
             const double share = sampled > 0 ? (double) res / sampled : 0.0, b = (double) l.blob;
+            const double dma = sampled > 0 ? (double) held / sampled : 0.0;
             auto u = [&](int t) { return nc * (1.0 - std::exp(-a * t)); };
-            f_res += share * u(n) * b;
+            f_dma += dma * u(n) * b;
+            f_res += (share - dma) * u(n) * b;
             f_cold += (1.0 - share) * u(n) * b;
             w += ((double) nw * u(kWin) + (rem > 0 ? u(rem) : 0.0)) * b;
         }
         const double r_fr = std::min(pm.copy, pm.dma), r_fc = pm.disk > 0 ? std::min(pm.disk, pm.dma) : r_fr;
         const double r_wc = pm.cpu_cold > 0 ? pm.cpu_cold : 1.0 / (1.0 / r_fc + 1.0 / pm.cpu);
-        const double t_flow = f_res / r_fr + f_cold / r_fc;
+        // (the flow: the experts in RAM copies it DMAs from where they lie at the DMA's speed - through the readers' copy
+        // into staging only those the page cache holds; the copies were counted at the staging's speed too, 14.9 GB/s
+        // against the DMA's 28.7 on one R9700, which made the flow look twice as slow until its factor was learned)
+        const double t_flow = f_dma / pm.dma + f_res / r_fr + f_cold / r_fc;
         const double t_win = std::max(0.0, w - f_cold) / pm.cpu + f_cold / r_wc;
-        const int cls = pm_cls(n), n_win = (n + kWin - 1) / kWin;
+        const int n_win = (n + kWin - 1) / kWin;
+        f_res += f_dma;
         // (windows: once some ran, what a window took on average times the windows the prompt needs - each pays the
         // fixed costs of every layer on every GPU again, which a pass of the flow pays once)
         const double pf = pm_k(cls) * t_flow, pw = pm.win_n > 0 ? pm.win_s * n_win : t_win;
@@ -20845,6 +20885,7 @@ struct Model::Impl {
             ++pm.win_n;
         } else {
             pm.flow.observe_size_class(pm.last_cls, ms / 1000.0 / pm.last_pred);
+            pm_save();
         }
         pm.last = -1;
     }

@@ -957,6 +957,14 @@ the size class that produced them: 2-31, 32-127, 128-511, or 512 and more tokens
 calibration, so a slow tiny warm-up does not inflate a larger prompt's flow estimate. Windows remain available when
 predicted faster; reads of at least 2,048 new tokens use flow when that path is available.
 
+The same holds for how widely a prompt's tokens spread over the experts VRAM does not hold, which sets how many bytes
+each path is predicted to move: it is learned per size class from reads under 2,048 tokens, and an unmeasured class
+takes the nearest measured one's. A long first prompt therefore no longer changes the estimate for the short turns
+after it. Both sets of numbers are kept in `lane-times.txt` beside the model's pack, so the next start begins from what
+this PC measured (delete the file to measure again; `DS4_LANE_CAL=none` keeps nothing). Experts in RAM copies that the
+flow sends to the GPU from where they lie (`DS4_FLOW_COPY_DMA=1`, or pinned RAM slots) are predicted at the DMA's
+measured speed, not at the speed of the copy into staging they skip.
+
 This learning is automatic. `./maya.sh --calibrate` separately tunes GPU grouping and CPU threads under the config's
 memory policy. The Models page's **Experts VRAM does not hold** choice remains unchanged: **Auto** copies them when
 they fit, **From the files** leaves them file-backed, and **In RAM** copies as many as the budget permits.
