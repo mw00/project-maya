@@ -1488,6 +1488,21 @@ Turing and AMD the setting does nothing.
 | --- | --- | --- |
 | `MAYA_DS4_Q8MV_TC` | off (0) | `1`: Q8_0 GEMVs of 3 to 16 columns on the tensor cores (the same bits); `2`: two columns too (no faster on an RTX 3090) |
 
+## DeepSeek: BF16 GEMVs - rows a warp, and the tensor cores
+
+A pack's BF16 matrices are read by `bf16_mv`, a warp a row, each lane reading every column's FP32 activations. With
+4+ columns (a few requests at once, a verify window) `bf16_mv_rows_kernel` gives a warp 2-4 rows and streams the
+weights past L1, so the activations stay cached: each row keeps its `fmaf` chain and `warp_sum`, the same bits. On by
+default. `MAYA_DS4_BF16_TC` puts these GEMVs on the tensor cores (`mma.sync` m16n8k16): each FP32 activation is split
+into three BF16 parts (hi + mid + lo, FP32's 24 bits), so every product is exact in FP32; the tensor cores sum
+64-wide chunks and the chunks join FP32 running sums. Not the CUDA cores' bits (another order of FP32 sums), and
+closer to the exact sums. Compute capability 8.0 and newer, CUDA only.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_BF16_ROWS` | 4 rows a warp at 4+ columns (2 at 16 columns and for two) | `1`: the stock kernel, a warp a row; `2` / `4`: that many rows a warp. The same bits. 4x CMP 170HX, `--tp 2`, 8 conversations: +9.8% |
+| `MAYA_DS4_BF16_TC` | off (0) | `2`: every BF16 GEMV on the tensor cores, so a row's sums never depend on its batch; `1`: 3+ columns only (where they are faster). The answers change: against FP64 sums the error is 0.022-0.046 (mean, in units of 2^-24 x sum\|w x\|) where the CUDA cores' is 0.055-0.062. 4x CMP 170HX, `--tp 4`, 8 conversations: the dense GEMVs 0.37 -> 0.17 ms and the layer step 1.80 -> 1.48 ms; perplexity on held-out text 7.3578 -> 7.3655 (decode path), unchanged on the prompt path |
+
 ## DeepSeek: tensor-parallel layers without the host
 
 A decoded layer whose routed experts are all in VRAM skips the host (no mailbox, no wait) when it runs on one GPU.
