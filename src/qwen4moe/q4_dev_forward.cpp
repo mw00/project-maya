@@ -934,6 +934,44 @@ struct runner {
         e.ldo      = (int32_t) d.E;
         e.n_ff     = (int32_t) nff;
         e.n_embd   = (int32_t) d.E;
+        const bool           cpu_ram = f.tiers != nullptr && f.tiers->has_cpu_ram() && L.down_exps.experts != nullptr;
+        std::vector<int32_t> sel_vec;
+        std::vector<float>   cur_vec;
+        int32_t *            sel_p = nullptr;
+        float *              cur_p = nullptr;
+        if (cpu_ram) {
+            const size_t n_sel_el = (size_t) (T * k0);
+            const size_t n_cur_el = (size_t) (T * d.E);
+            if (f.cpu_sel != nullptr && f.cpu_cur != nullptr) {
+                sel_p = f.cpu_sel;
+                cur_p = f.cpu_cur;
+            } else {
+                sel_vec.resize(n_sel_el);
+                cur_vec.resize(n_cur_el);
+                sel_p = sel_vec.data();
+                cur_p = cur_vec.data();
+            }
+            f.ops->copy(f.L, sel_p, f.dev_i32, n_sel_el * sizeof(int32_t));
+            f.ops->copy(f.L, cur_p, B(B_CUR), n_cur_el * sizeof(float));
+            if (f.cpu_sel != nullptr && f.cpu_cur != nullptr) {
+                f.ops->sync(f.L);
+            }
+        }
+        if (f.host_sel && (f.tiers->needs_prepare() || !f.tiers->profile_out.empty())) {
+            std::vector<int32_t> sel((size_t) (T * k_il));
+            if (cpu_ram) {
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t j = 0; j < k_il; ++j) {
+                        sel[(size_t) (t * k_il + j)] = sel_p[(size_t) (t * k0 + j)];
+                    }
+                }
+            } else {
+                for (int64_t t = 0; t < T; ++t) {
+                    f.ops->copy(f.L, sel.data() + t * k_il, f.dev_i32 + t * k0, (size_t) k_il * sizeof(int32_t));
+                }
+            }
+            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
+        }
         e.n_expert = (int32_t) ne;
         const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
         const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
@@ -1082,6 +1120,18 @@ struct runner {
         }
         // the down pass is the routed experts' own: the launcher reads the class's precision and the flag, and the
         // shared expert's mm above left both of its own behind
+        if (cpu_ram) {
+            const size_t       n_lane_el = (size_t) (T * k0 * d.E);
+            std::vector<float> lane_vec;
+            float *            lane_p = f.cpu_lane;
+            if (lane_p == nullptr) {
+                lane_vec.resize(n_lane_el);
+                lane_p = lane_vec.data();
+            }
+            if (f.tiers->compute_cpu_ram(il, L, sel_p, T, k0, k_il, cur_p, d.E, nff, lane_p, f.pool)) {
+                f.ops->copy(f.L, B(B_DOWN), lane_p, n_lane_el * sizeof(float));
+            }
+        }
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
         if (pf) {
