@@ -41,4 +41,10 @@ void q4s_moef_q4k_up(sycl::queue & q, const q4a_moe & a);
 bool q4s_moef_q4k_down_supported(const q4a_moe & a);
 void q4s_moef_q4k_down(sycl::queue & q, const q4a_moe & a);
 
+bool q4s_moef_iq_up_supported(const q4a_moe & a);
+void q4s_moef_iq_up(sycl::queue & q, const q4a_moe & a);
+
+bool q4s_moef_iq_down_supported(const q4a_moe & a);
+void q4s_moef_iq_down(sycl::queue & q, const q4a_moe & a);
+
 void q4s_decode_fast_check(sycl::queue & q);
