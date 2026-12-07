@@ -868,7 +868,8 @@ struct runner {
         if (L.recr || L.ple) {
             throw error("GPU backend: an MTP block with a recurrent or PLE layer is not built");
         }
-        const float * e = reinterpret_cast<const float *>(f.rec + st.off_embd);
+        const bool    use_mtp_embd = f.lay != nullptr && f.lay->dims.mtp_embd && (st.flags & q4_step_embd) == 0;
+        const float * e = reinterpret_cast<const float *>(f.rec + (use_mtp_embd ? f.lay->off_mtp_embd : st.off_embd));
         norm(h_in, d.E, B(B_XN), d.E, T * d.hc, d.E, L.hnorm, groups_of(L.hnorm));  // hnorm over each stream
         norm(e, d.E, B(B_CUR), d.E, T, d.E, L.enorm, 1);                           // enorm over the embedding
         q4a_fb c = fb0(q4fb_mtp_cat);
@@ -890,7 +891,9 @@ struct runner {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
-            mmc(q4fast_head, f.plan->dev.output, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            const q4_wdesc & out_w =
+                f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
+            mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
         }
     }
 };

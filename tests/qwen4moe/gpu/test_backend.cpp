@@ -84,13 +84,18 @@
 #endif
 
 #include "q4_convo.h"
+#include "q4_dev_weights.h"
 #include "q4_model.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -914,16 +919,22 @@ int main(int argc, char ** argv) {
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
     std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     if (argc > 1) {
-        names.assign(argv + 1, argv + argc);
+        if (argc == 2 && std::string(argv[1]) == "--separate-mtp") {
+            names.clear();
+        } else {
+            names.assign(argv + 1, argv + argc);
+        }
     }
     // (the emulation is slow: the first model gets every check, the others the F32 rows and drafts; Q4T_FULL=all:
     // every check on every model)
     const bool full_all = std::getenv("Q4T_FULL") && std::string(std::getenv("Q4T_FULL")) == "all";
 #if defined(Q4_GPU_EMU)
-    try {
-        test_budget(names[0]);
-    } catch (const std::exception & e) {
-        CHECK(false, "budget: %s", e.what());
+    if (!names.empty()) {
+        try {
+            test_budget(names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "budget: %s", e.what());
+        }
     }
 #endif
     for (const std::string & n : names) {
@@ -933,6 +944,99 @@ int main(int argc, char ** argv) {
                       full ? 3 : 2, full);
         } catch (const std::exception & e) {
             CHECK(false, "%s: %s", n.c_str(), e.what());
+        }
+    }
+    // Separate --mtp file: both shared-head (byte-identical) and distinct token_embd/output tensors must match CPU.
+    {
+        const std::string trunk = "bench/qwen4moe/layouts/q4tiny-trunk.gguf";
+        const std::string mtp_p = "bench/qwen4moe/layouts/mtp-q4tiny-trunk.gguf";
+        std::ifstream     ft(trunk, std::ios::binary), fm(mtp_p, std::ios::binary);
+        CHECK(ft.good() && fm.good(), "separate-mtp: missing %s or %s", trunk.c_str(), mtp_p.c_str());
+        if (ft.good() && fm.good()) {
+            try {
+                auto check_sep = [&](const char * tag, const std::string & mf, bool expect_own_head) {
+                    q4::model_files files;
+                    files.model = {trunk};
+                    files.mtp   = mf;
+                    auto m      = q4::model::load(files);
+                    CHECK(m->has_mtp() && m->mtp_file() != nullptr, "%s: mtp_file loaded", tag);
+                    const bool own_head = !q4w_same_matrix(m->w().mtp_output, m->w().output) &&
+                                          !q4w_same_matrix(m->w().mtp_tok_embd, m->w().tok_embd);
+                    CHECK(own_head == expect_own_head, "%s: head sharing state (%d != %d)", tag, (int) own_head,
+                          (int) expect_own_head);
+                    q4::cpu_backend_options co;
+                    co.n_ctx = 256; co.n_seq_max = 2; co.n_threads = 4; co.mtp = true;
+                    auto cpu = q4::make_cpu_backend(*m, co);
+                    q4::gpu_backend_options go;
+                    go.n_ctx = 256; go.n_seq_max = 2; go.n_ubatch = 64; go.kv_type = "f32";
+                    go.repeatable = true; go.mtp = true;
+                    auto gpu = q4::make_gpu_backend(*m, go);
+                    const int64_t              V = m->hp().n_vocab;
+                    const std::vector<int32_t> p = tokens(8, (uint32_t) V, 11);
+                    const int32_t              sc = cpu->seq_new(), sg = gpu->seq_new();
+                    const std::vector<float>   rc = append(*cpu, sc, p, q4::logits_mode::last);
+                    const std::vector<float>   rg = append(*gpu, sg, p, q4::logits_mode::last);
+                    check_n(tag, compare(rg, rc, V), 1e-5);
+                    int32_t best = 0;
+                    for (int64_t k = 1; k < V; ++k) {
+                        if (rc[(size_t) k] > rc[(size_t) best]) { best = (int32_t) k; }
+                    }
+                    std::vector<int32_t> dc, dg;
+                    std::vector<float>   pc, pg;
+                    cpu->draft_p(sc, best, 3, 0.0f, dc, pc);
+                    gpu->draft_p(sg, best, 3, 0.0f, dg, pg);
+                    CHECK(dc == dg && !dc.empty(), "%s: draft tokens match CPU (%zu vs %zu)", tag, dg.size(), dc.size());
+                    double dp = 0.0;
+                    for (size_t k = 0; k < std::min(pc.size(), pg.size()); ++k) {
+                        dp = std::max(dp, std::fabs((double) pg[k] - (double) pc[k]));
+                    }
+                    CHECK(dp <= 1e-4, "%s: draft p_top max diff %.3e", tag, dp);
+                    std::printf("  %s: ok (drafts %zu, p_top max diff %.3e)\n", tag, dg.size(), dp);
+                };
+                check_sep("separate-mtp shared-head", mtp_p, false);
+                // Mutate token_embd.weight and output.weight in a temp copy so distinct-head GPU paths run too.
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(fm)), std::istreambuf_iterator<char>());
+                auto                 orig = q4::gguf_model_file::open_file(mtp_p);
+                const auto *         te   = orig->tensor("token_embd.weight");
+                const auto *         ow   = orig->tensor("output.weight");
+                if (te && ow && te->type == q4::T_F32 && ow->type == q4::T_F32 && te->nbytes >= 64 && ow->nbytes >= 64) {
+                    auto find_off = [&](const q4::gguf_tensor * t) -> size_t {
+                        auto it = std::search(raw.begin(), raw.end(), t->data, t->data + 64);
+                        return it == raw.end() ? raw.size() : (size_t) (it - raw.begin());
+                    };
+                    const size_t base_off = find_off(te);
+                    const size_t out_off  = find_off(ow);
+                    if (base_off + te->nbytes <= raw.size() && out_off + ow->nbytes <= raw.size()) {
+                        for (uint64_t o = 0; o < te->nbytes; o += 4) {
+                            float v;
+                            std::memcpy(&v, raw.data() + base_off + o, 4);
+                            v = -v;
+                            std::memcpy(raw.data() + base_off + o, &v, 4);
+                        }
+                        for (uint64_t o = 0; o < ow->nbytes; o += 4) {
+                            float v;
+                            std::memcpy(&v, raw.data() + out_off + o, 4);
+                            v *= 2.0f;
+                            std::memcpy(raw.data() + out_off + o, &v, 4);
+                        }
+                        const uint64_t tag_id =
+                            (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                            (uint64_t) reinterpret_cast<uintptr_t>(raw.data());
+                        const std::string tmp =
+                            (std::filesystem::temp_directory_path() /
+                             ("q4_test_sep_mtp_" + std::to_string((unsigned long long) tag_id) + ".gguf"))
+                                .string();
+                        {
+                            std::ofstream fo(tmp, std::ios::binary);
+                            fo.write(reinterpret_cast<const char *>(raw.data()), (std::streamsize) raw.size());
+                        }
+                        check_sep("separate-mtp distinct-head", tmp, true);
+                        std::remove(tmp.c_str());
+                    }
+                }
+            } catch (const std::exception & e) {
+                CHECK(false, "separate-mtp: %s", e.what());
+            }
         }
     }
     std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);

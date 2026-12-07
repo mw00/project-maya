@@ -71,9 +71,10 @@ struct q4_step_dims {
     int32_t n_embd = 0;      // E
     int32_t hc_dim = 0;      // D
     int32_t kpool  = 0;      // QSA pool size (0: no QSA layers, no pool rows)
-    bool    embd   = true;   // room for embedding rows / host token rows
-    bool    ple    = false;  // room for PLE rows
-    bool    mtp    = false;  // room for the MTP input
+    bool    embd     = true;   // room for embedding rows / host token rows
+    bool    ple      = false;  // room for PLE rows
+    bool    mtp      = false;  // room for the MTP input
+    bool    mtp_embd = false;  // room for separate MTP token embedding rows (when mtp_tok_embd != tok_embd)
 };
 
 // The fixed layout of a record of capacity T_cap: the same offsets for every step of that capacity (a captured graph
@@ -89,6 +90,7 @@ struct q4_step_layout {
     uint32_t     off_ple       = 0;
     uint32_t     off_out       = 0;
     uint32_t     off_mtp_h     = 0;
+    uint32_t     off_mtp_embd  = 0;
     uint32_t     bytes         = 0;  // the whole record (a multiple of 16)
 };
 
@@ -217,6 +219,7 @@ struct q4_step_input {
 
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              mtp_tok_rows = false;    // decode separate MTP token rows into off_mtp_embd when mtp_tok_embd != tok_embd
     bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
     q4::thread_pool * pool         = nullptr;  // threads that read missed PLE rows (nullptr: the calling thread)

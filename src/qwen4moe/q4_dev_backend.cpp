@@ -235,14 +235,11 @@ class dev_backend final : public q4::backend {
             win_cap_ = 0;
         }
 
-        // the MTP block (6.4): the block of the model file only (a separate MTP file drafts with its own embedding
-        // and output, which the plan does not hold yet)
+        // the MTP block (6.4): built-in or from a separate MTP file (its own embedding stays on the host; its output
+        // matrix is placed on the head device when it differs from the trunk's).
         mtp_ = opt.mtp;
         if (mtp_ && !m.has_mtp()) {
             throw error("GPU backend: MTP was requested, but " + m.mtp_note());
-        }
-        if (mtp_ && (m.w().mtp_tok_embd != m.w().tok_embd || m.w().mtp_output != m.w().output)) {
-            throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
         // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave
@@ -304,9 +301,10 @@ class dev_backend final : public q4::backend {
         max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
         q4_step_options so;
-        so.tok_rows  = true;
-        so.zero_tail = false;
-        so.n_slots  = n_s_;
+        so.tok_rows     = true;
+        so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
+        so.zero_tail    = false;
+        so.n_slots      = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
         out_cap_ = std::min<int32_t>(64, Tc_);
@@ -1776,6 +1774,9 @@ class dev_backend final : public q4::backend {
         if (L.dims.embd) {
             cp(L.off_embd, (size_t) st.T * (size_t) L.dims.n_embd * 4);
         }
+        if (L.dims.mtp_embd && (st.flags & q4_step_embd) == 0) {
+            cp(L.off_mtp_embd, (size_t) st.T * (size_t) L.dims.n_embd * 4);
+        }
         if (L.dims.ple) {
             cp(L.off_ple, (size_t) st.T * (size_t) L.dims.n_embd * 4);
         }
@@ -1916,6 +1917,10 @@ class dev_backend final : public q4::backend {
         }
         if (lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
             ops_->copy(L_, f_.rec + st.off_embd, rec + st.off_embd,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+            ops_->copy(L_, f_.rec + lay.off_mtp_embd, rec + lay.off_mtp_embd,
                        (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
         }
         if (lay.dims.ple) {

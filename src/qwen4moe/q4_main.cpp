@@ -237,6 +237,7 @@ struct args {
     bool                 serve = false, info = false, help = false, version = false, backends = false, licence = false;
     std::string          model;
     std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
+    std::string          mtp;                  // --mtp: a separate MTP drafter GGUF, in place of the model's MTP block
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
@@ -328,6 +329,7 @@ const char * const USAGE =
     "  --ple FILE               a table file on its own (one tensor, per_layer_token_embd.weight, the repo's\n"
     "                           engram/*.gguf_file): it replaces the model's n-gram table, whose own table part may\n"
     "                           then be absent (llama.cpp's --ple)\n"
+    "  --mtp FILE               a separate MTP drafter GGUF (MTP/mtp-*.gguf): replaces the model's built-in MTP block\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
     "  --kv f16|q8              KV cache format (fp16 = f16)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
@@ -477,6 +479,10 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.ple) || a.ple.empty()) {
                 return "--ple needs a file (an n-gram table on its own: per_layer_token_embd.weight, the model's "
                        "table part may then be absent)";
+            }
+        } else if (f == "--mtp") {
+            if (!value(a.mtp) || a.mtp.empty()) {
+                return "--mtp needs a file (a separate MTP drafter GGUF)";
             }
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) {
@@ -1247,12 +1253,13 @@ int run(int argc, char ** argv) {
     std::unique_ptr<q4::model> m;
     const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty()) {
+        if (a.ple.empty() && a.mtp.empty()) {
             m = q4::model::load(a.model);
-        } else {                                     // (--ple: the table file is one of the model's files)
+        } else {                                     // (--ple / --mtp: extra files alongside the model)
             q4::model_files files;
             files.model.push_back(a.model);
             files.ple = a.ple;
+            files.mtp = a.mtp;
             m = q4::model::load(files);
         }
     } catch (const std::exception & e) {
@@ -1339,8 +1346,8 @@ int run(int argc, char ** argv) {
     say(strf("maya-qwen4moe: model family %s (tokenizer %s)%s, %s; weights mapped: %.2f GiB (%s), read as they are "
              "used", q4::family_name(hp.fam), hp.tokenizer_pre.empty() ? "-" : hp.tokenizer_pre.c_str(),
              hp.name.empty() ? "" : (", \"" + hp.name + "\"").c_str(),
-             m->has_mtp() ? "MTP block present" : "no MTP block", (double) m->file().data_bytes() / (1u << 30),
-             m->type_summary().c_str()));
+             m->has_mtp() ? (m->mtp_note().empty() ? "MTP block present" : m->mtp_note().c_str()) : "no MTP block",
+             (double) m->data_bytes() / (1u << 30), m->type_summary().c_str()));
     if (hp.fam == q4::family::unknown) {
         say("maya-qwen4moe: WARNING - " + a.model + ": tokenizer.ggml.pre is \"" + hp.tokenizer_pre +
             "\", neither Qwen4's \"qwen4\" nor Qwen3.8's \"qwen35\"; running it as Qwen4");
@@ -1406,6 +1413,9 @@ int run(int argc, char ** argv) {
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
         rq.model_key    = q4::cal_model_key(a.model);
+        if (!a.mtp.empty()) {
+            rq.model_key += "+" + q4::cal_model_key(a.mtp);
+        }
         std::string ids_path = a.draft_ids;
         if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
             ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");
@@ -1733,6 +1743,7 @@ int run(int argc, char ** argv) {
     so.mtp            = dc.mtp && bi.mtp;
     so.draft.mtp      = so.mtp;
     so.draft.lookup   = dc.lookup;
+    so.draft.window   = dc.window;
     so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
     so.prefill_chunk  = a.prefill_chunk;
@@ -1763,11 +1774,19 @@ int run(int argc, char ** argv) {
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         // the identity a file must carry: the engine, the model file (name, size, a fingerprint of its bytes), the
         // state's layout
-        so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::engine_version(),
+        std::string mtp_key = bi.mtp ? "1" : "0";
+        if (bi.mtp && m->mtp_file() != nullptr && !a.mtp.empty()) {
+            std::error_code mec;
+            const uintmax_t msz = std::filesystem::file_size(std::filesystem::u8path(a.mtp), mec);
+            mtp_key += ":" + std::filesystem::u8path(a.mtp).filename().u8string() + ":" +
+                       std::to_string((unsigned long long) (mec ? 0 : msz)) + ":" +
+                       file_fingerprint(a.mtp, mec ? 0 : (uint64_t) msz);
+        }
+        so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %s", q4::engine_version(),
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
                            file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
-                           bi.kv_type.c_str(), bi.mtp ? 1 : 0);
+                           bi.kv_type.c_str(), mtp_key.c_str());
     }
 
     if (a.parallel > 1) {
