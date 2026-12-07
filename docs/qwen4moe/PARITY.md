@@ -18,7 +18,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 722 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 615 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (615).
+- docs/SETTINGS.md: 723 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 230, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -338,7 +338,7 @@ The RAM tier: pinned RAM for experts and its caps (--pin-ram-gib, --ram-cap-gib,
 
 - Flags: `--glm-ram-resident` (maya), `--glm-ram-slack` (maya), `--no-pin-pool` (mm3), `--pin-ram-gib` (ling), `--ram-cap-gib` (ling)
 - INFO / STAT keys: `ram_experts` (ds4)
-- docs/SETTINGS.md: 15 rows: `DS4_RAM_MARGIN_GB`, `DS4_REQUIRE_ALL_RAM`, `HY4_RAM_HEADROOM_GB`, `IK2_HEADROOM_MB`, `IK2_PIN_CAP_GB, IK2_PIN_CHUNK_MB, IK2_PIN_ROOM_MB`, `MAYA_DS4_PIN_BY_NEED`, `MAYA_DS4_PIN_GB`, `MAYA_DS4_PIN_LAST`, `MAYA_DS4_PIN_ROOM_GB`, `MAYA_EXPERT_RAM_GB`, `MAYA_GLM_PIN_ROOM_MB`, `MAYA_GLM_RAM_BALANCED`, `MAYA_GLM_RAM_GB`, `MAYA_GLM_RAM_HEADROOM_GB`, `MAYA_GLM_RAM_RESIDENT`
+- docs/SETTINGS.md: 16 rows: `DS4_RAM_MARGIN_GB`, `DS4_REQUIRE_ALL_RAM`, `HY4_RAM_HEADROOM_GB`, `IK2_HEADROOM_MB`, `IK2_PIN_CAP_GB, IK2_PIN_CHUNK_MB, IK2_PIN_ROOM_MB`, `MAYA_DS4_PIN_BY_NEED`, `MAYA_DS4_PIN_GB`, `MAYA_DS4_PIN_LAST`, `MAYA_DS4_PIN_ROOM_GB`, `MAYA_EXPERT_HEADROOM_GB`, `MAYA_EXPERT_RAM_GB`, `MAYA_GLM_PIN_ROOM_MB`, `MAYA_GLM_RAM_BALANCED`, `MAYA_GLM_RAM_GB`, `MAYA_GLM_RAM_HEADROOM_GB`, `MAYA_GLM_RAM_RESIDENT`
 
 ### expert-skip
 
@@ -2150,6 +2150,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `--kv` | maya | kv-format |
 | `MAYA_CPU_SENSOR_ROOT` | maya | server-own |
 | `MAYA_EXPERT_RAM_GB` | maya | expert-ram-tier |
+| `MAYA_EXPERT_HEADROOM_GB` | maya | expert-ram-tier |
 | `MAYA_EXPERT_STAGERS` | maya | direct-io |
 
 #### Hy4-Flash
