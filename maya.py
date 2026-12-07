@@ -3519,21 +3519,18 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     update's rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before is not
     started (#805)."""
     def stop(what):
-        msg = f"the engine build stopped while {what} (the reason is above)"
-        hint = ("common causes: 'unsupported Microsoft Visual Studio version' - CUDA 12.x needs Visual Studio 2019 or "
-                "2022 (its Build Tools are enough; only CUDA 13.2 and newer take 2026);" if WIN else
-                "common causes: 'unsupported GNU version' - install an older g++ your CUDA accepts (e.g. g++-13) and run "
-                "again (it is found by itself), or pass --host-compiler g++-13;") + (
-                "\n       'Unsupported gpu architecture compute_70' (or compute_61) - CUDA 13 cannot build for Volta "
-                "or Pascal, install CUDA 12.x;\n       the compiler killed (out of memory) - close programs and run it "
-                "again "
-                "(it continues)")
+        msg = f"the engine build stopped while {what}"
+        hint = None
+        if what in ("configuring", "compiling"):
+            hint = ("See the compiler output above." if S.full_build_output() else
+                    f"See the build output in {ROOT / 'build-engine.log'}.")
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805, on NVIDIA as on AMD)
+            action = "fix the reason, then start Maya again (it compiles again)"
             fail("Maya's NVIDIA engine changed with this update, and " + msg + ": the engine from before does not "
                  "match this version, so it is not started",
-                 hint + "\n       fix the reason, then start Maya again (it compiles again)")
+                 f"{hint}\n       {action}" if hint else action)
         fail(msg, hint)
 
     cmake = pick_cmake()
