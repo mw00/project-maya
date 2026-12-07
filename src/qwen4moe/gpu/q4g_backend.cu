@@ -289,7 +289,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_moevf_check();
             q4g_moef_check();
 #if defined(Q4_GPU_CUDA)
-            sm86_.push_back(info(d).arch == "sm_86");
+            const q4g_device_info di = q4g_query_device(runtime_id(d));
+            caps_.push_back(dev_caps{di.cc, di.smem_per_sm});
 #endif
             q4g_norm_check();
             q4g_elem_check();
@@ -548,7 +549,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (gfast) {
                 q4g_gemv_fast(s, k, P);
             } else if (xfast) {
-                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && sm86(l.dev));
+                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev));
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {
@@ -672,7 +673,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #if defined(Q4_GPU_CUDA)
-        if (sm86(l.dev) && hcfast_ && any_fast_ && q4g_hc_rank256_supported(a.mix)) {
+        if (fast_hc_rank256(l.dev) && hcfast_ && any_fast_ && q4g_hc_rank256_supported(a.mix)) {
             q4g_hc_mix_rank256(st(l), a.mix);
             return;
         }
@@ -739,7 +740,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
 #if defined(Q4_GPU_CUDA)
-            if (sm86(l.dev) && decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 &&
+            if (smem_tiled_decode(l.dev) && decmm_ && fast_ && (fast_cls_ & q4fast_experts) != 0 &&
                 q4g_moef_iq4xs_up_supported(a)) {
                 q4g_moef_iq4xs_up(s, a);
                 return;
@@ -772,7 +773,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         g.y   = a.act;  // the gate rows at act[slot][0 .. n_ff), the up rows at act[slot][n_ff .. 2 * n_ff)
         g.ldy = a.lda;
         if (!mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
-            q4g_moef_gu_supported(ty, w.row_bytes, sm86(l.dev))) {
+            q4g_moef_gu_supported(ty, w.row_bytes, extra_moef_iq(l.dev))) {
             q4g_moef_gu_swiglu(s, g, a.up, P);
             return;
         }
@@ -946,9 +947,29 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         throw q4::error(std::string("GPU backend: the ") + fam + " kernels (" + pkg + ") are not built yet");
     }
     q4g_stream_t st(const q4_launch & l) const { return (q4g_stream_t) stream(l); }
-    bool sm86(int dev) const {
+    // Capability-based NVIDIA kernel selection (#1567): gated by compute capability and per-SM shared memory
+    // rather than a single architecture number, so sm_80 (A100, 170HX), sm_86, sm_89, sm_90, sm_100, sm_120 all
+    // receive the paths their hardware supports.
+    bool smem_tiled_decode(int dev) const {
 #if defined(Q4_GPU_CUDA)
-        return sm86_[dev];
+        return (size_t) dev < caps_.size() && caps_[(size_t) dev].cc >= 80 &&
+               caps_[(size_t) dev].smem_per_sm >= (96u * 1024u);
+#else
+        (void) dev;
+        return false;
+#endif
+    }
+    bool fast_hc_rank256(int dev) const {
+#if defined(Q4_GPU_CUDA)
+        return (size_t) dev < caps_.size() && caps_[(size_t) dev].cc >= 80;
+#else
+        (void) dev;
+        return false;
+#endif
+    }
+    bool extra_moef_iq(int dev) const {
+#if defined(Q4_GPU_CUDA)
+        return (size_t) dev < caps_.size() && caps_[(size_t) dev].cc >= 70;
 #else
         (void) dev;
         return false;
@@ -1049,7 +1070,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
 #if defined(Q4_GPU_CUDA)
-    std::vector<bool> sm86_;
+    struct dev_caps {
+        int    cc          = 0;
+        size_t smem_per_sm = 0;
+    };
+    std::vector<dev_caps> caps_;
 #endif
     bool                  fast_     = false;  // this class's decode GEMV (q4fast_*)
     bool                  any_fast_ = false;  // set_fast(true) was called (never under --repeatable)

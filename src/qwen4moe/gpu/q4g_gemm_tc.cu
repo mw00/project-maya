@@ -42,16 +42,6 @@ template <int BM, int BN> __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgem
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-bool q4g_tc_sm86_supported() {
-    int dev = 0, major = 0, minor = 0;
-    Q4G(FuncAttributes) attr{};
-    return Q4G(GetDevice)(&dev) == Q4G(Success) &&
-           Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major == 8 &&
-           Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) == Q4G(Success) && minor == 6 &&
-           Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_hgemm_entry<64, 64>) == Q4G(Success) &&
-           attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
-}
-
 __global__ void Q4_LAUNCH_BOUNDS(512) q4k_tc_ampere_fp22_entry(const q4a_tc_gemm a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -71,6 +61,10 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_entry(const q4a_tc_gemm a
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_ampere<128, 64, true>(q4_item(), lds, a, xn, ldx);
 #endif
+}
+
+bool q4g_tc_ampere_supported() {
+    return q4g_cuda_kernel_capable(&q4k_tc_mix4_entry, 80);
 }
 #endif
 
@@ -122,10 +116,11 @@ bool q4g_tc_w_exact_f16(uint32_t t) {
 
 void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (g.n_rows >= 2048 && g.n_rows % 128 == 0 && g.mm.T % 128 == 0 && q4g_tc_sm86_supported()) {
+    constexpr size_t sm_amp = 2 * 4 * 128 * 16 * sizeof(uint16_t);
+    if (g.n_rows >= 2048 && g.n_rows % 128 == 0 && g.mm.T % 128 == 0 &&
+        q4g_cuda_kernel_capable(&q4k_tc_ampere_fp22_entry, 80, sm_amp)) {
         const dim3 grid((unsigned) g.n_rows / 128, (unsigned) g.mm.T / 128);
-        constexpr size_t sm = 2 * 4 * 128 * 16 * sizeof(uint16_t);
-        Q4_LAUNCH((&q4k_tc_ampere_fp22_entry), grid, dim3(512), sm, s, g);
+        Q4_LAUNCH((&q4k_tc_ampere_fp22_entry), grid, dim3(512), sm_amp, s, g);
         Q4G_CHECK(Q4G(GetLastError)());
         return;
     }
@@ -157,14 +152,6 @@ void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
-
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-bool q4g_tc_ampere_supported() {
-    Q4G(FuncAttributes) attr{};
-    return Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_mix4_entry) == Q4G(Success) &&
-           attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
-}
-#endif
 
 void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -250,22 +237,7 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g) {
 
 bool q4g_gemm_tc_supported() {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    int dev = 0;
-    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
-        return false;
-    }
-    int major = 0;
-    if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
-        return false;
-    }
-    if (major < 7) {
-        return false;
-    }
-    Q4G(FuncAttributes) f{};
-    if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_tc_hgemm_fp22_entry<128, 64>) != Q4G(Success)) {
-        return false;
-    }
-    return f.binaryVersion >= 70;
+    return q4g_cuda_kernel_capable(&q4k_tc_hgemm_fp22_entry<128, 64>, 70);
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
     q4g_device_prop_t p{};
@@ -346,8 +318,10 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
 
 bool q4g_hc_down_tc_supported(const q4a_mm & a) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    constexpr size_t sm = 2 * (128 + 32 + 8) * 64 * sizeof(uint16_t) + 32 * sizeof(float);
     return a.epi == q4_epi_scale_silu_lo && a.w.type == q4::T_Q8_0 && a.w.n_in == 8192 && a.w.n_out == 260 &&
-           a.ldx % 4 == 0 && (reinterpret_cast<uintptr_t>(a.x) & 15u) == 0 && q4g_tc_sm86_supported();
+           a.ldx % 4 == 0 && (reinterpret_cast<uintptr_t>(a.x) & 15u) == 0 &&
+           q4g_cuda_kernel_capable(&q4k_tc_hc_down_entry, 80, sm);
 #else
     (void) a;
     return false;
@@ -480,7 +454,7 @@ void q4g_gemm_tc_check() {
     q4g_check_kernel(&q4k_tc_hcmix_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_tc_hgemm_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm<64,64>");
-    if (q4g_tc_sm86_supported()) {
+    if (q4g_tc_ampere_supported()) {
         q4g_check_kernel(&q4k_tc_ampere_fp22_entry, 512, "q4k_tc_ampere_fp22");
         q4g_check_kernel(&q4k_tc_hc_down_entry, 512, "q4k_tc_hc_down");
     }

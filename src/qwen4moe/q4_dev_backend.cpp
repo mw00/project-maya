@@ -200,7 +200,8 @@ class dev_backend final : public q4::backend {
         // decode steps as captured graphs (design 6.3) where the device runs them and the vendor gains from them: not
         // on HIP RDNA (gfx10xx-gfx12xx); MAYA_Q4_GPU_GRAPHS=0/1 overrides
         graphs_ = di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-        win_rows_ = di.backend == "cuda" && di.arch == "sm_86";
+        const int cuda_cc = (di.backend == "cuda" && di.arch.rfind("sm_", 0) == 0) ? std::atoi(di.arch.c_str() + 3) : 0;
+        win_rows_         = cuda_cc >= 80;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             graphs_ = di.graphs && std::atoi(e) != 0;
         }

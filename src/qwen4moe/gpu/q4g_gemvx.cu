@@ -3,7 +3,7 @@
 // gpu/q4g_gemvx.cu - the CUDA / HIP / emulation entry points and launcher of the exact fast GEMV (gpu/q4k_gemvx.h).
 //
 //   void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0,
-//                       bool sm86_decode = false)
+//                       bool tiled_decode = false)
 //        T = 1 to 8, a type of Q4_XTYPES, FP32 x directly (no quantised activation rows); force_g / force_nck pin the
 //        plan (tests)
 //   bool q4g_gemv_exact_supported(uint32_t type)
@@ -235,14 +235,14 @@ bool q4g_gemv_exact_supported(uint32_t type) {
     return q4x_has(type);
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool sm86_decode) {
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool tiled_decode) {
     const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck);
     q4x_check(a, "gemvx", &p);
     if (a.w.n_out == 0) {
         return;
     }
 #if defined(Q4_GPU_CUDA)
-    if (sm86_decode && force_g == 0 && force_nck == 0 && a.cols == nullptr && a.w.experts == nullptr &&
+    if (tiled_decode && force_g == 0 && force_nck == 0 && a.cols == nullptr && a.w.experts == nullptr &&
         a.w.data != nullptr && (reinterpret_cast<uintptr_t>(a.w.data) & 15u) == 0) {
         // Each canonical chunk must contain whole rounds of the lanes assigned to a row.
         // Then tiling the complete row leaves every lane's chain and the final reduction intact.
@@ -265,7 +265,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
     }
 #endif
     // A verify column uses the same Q6_K reduction as one ordinary decode.
-    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q6_K && (a.T == 1 || sm86_decode) && a.w.n_in <= 8192 &&
+    if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q6_K && (a.T == 1 || tiled_decode) && a.w.n_in <= 8192 &&
         a.w.n_in % 256 == 0) {
         const int    nb   = a.w.n_in / 256;
         const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));

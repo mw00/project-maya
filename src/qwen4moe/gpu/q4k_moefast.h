@@ -14,14 +14,14 @@
 #define Q4_MOEF_TYPES(X) X(IQ1_S) X(IQ1_M) X(IQ2_XXS) X(IQ2_XS) X(Q4_K)
 
 #if defined(Q4_GPU_CUDA)
-#define Q4_MOEF_AMPERE_TYPES(X) X(IQ3_S) X(IQ3_XXS) X(IQ2_S)
+#define Q4_MOEF_EXTRA_TYPES(X) X(IQ3_S) X(IQ3_XXS) X(IQ2_S)
 #else
-#define Q4_MOEF_AMPERE_TYPES(X)
+#define Q4_MOEF_EXTRA_TYPES(X)
 #endif
 
-inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere = false) {
+inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool extra_iq = false) {
 #if !defined(Q4_GPU_CUDA)
-    (void) ampere;
+    (void) extra_iq;
 #endif
     if (!q4g_moevf_supported(type, row_bytes)) {
         return false;
@@ -30,8 +30,8 @@ inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere
 #define Q4_CASE(T) case q4::T_##T: return true;
         Q4_MOEF_TYPES(Q4_CASE)
 #undef Q4_CASE
-#define Q4_CASE(T) case q4::T_##T: return ampere;
-        Q4_MOEF_AMPERE_TYPES(Q4_CASE)
+#define Q4_CASE(T) case q4::T_##T: return extra_iq;
+        Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: return false;
     }

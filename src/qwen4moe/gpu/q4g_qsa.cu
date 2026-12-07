@@ -108,24 +108,10 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
         return false;
     }
-    static int ok = -1;
-    if (ok < 0) {
-        ok      = 0;
-        int dev = 0;
-        if (Q4G(GetDevice)(&dev) == Q4G(Success)) {
-            int major = 0;
-            if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) &&
-                major >= 8) {
-                Q4G(FuncAttributes) f{};
-                if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>) ==
-                        Q4G(Success) &&
-                    f.binaryVersion >= 80) {
-                    ok = 1;
-                }
-            }
-        }
-    }
-    return ok == 1;
+    const bool   k_q8 = a.kv.kv_type == q4a_kv_q8_0;
+    const size_t lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+    return k_q8 ? q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 80, lds)
+                : q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 80, lds);
 #else
     (void) a;
     return false;
