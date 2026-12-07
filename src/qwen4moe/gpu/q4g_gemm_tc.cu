@@ -43,13 +43,25 @@ template <int BM, int BN> __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgem
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 bool q4g_tc_sm86_supported() {
-    int dev = 0, major = 0, minor = 0;
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    int                 major = 0, minor = 0;
     Q4G(FuncAttributes) attr{};
-    return Q4G(GetDevice)(&dev) == Q4G(Success) &&
-           Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major == 8 &&
-           Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) == Q4G(Success) && minor == 6 &&
-           Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_hgemm_entry<64, 64>) == Q4G(Success) &&
-           attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    const bool          ok =
+        Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major == 8 &&
+        Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) == Q4G(Success) && minor == 6 &&
+        Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_hgemm_entry<64, 64>) == Q4G(Success) &&
+        attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(512) q4k_tc_ampere_fp22_entry(const q4a_tc_gemm a) {
@@ -165,9 +177,22 @@ void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 bool q4g_tc_ampere_supported() {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
     Q4G(FuncAttributes) attr{};
-    return Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_mix4_entry) == Q4G(Success) &&
-           attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    const bool          ok =
+        Q4G(FuncGetAttributes)(&attr, (const void *) &q4k_tc_mix4_entry) == Q4G(Success) &&
+        attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 }
 #endif
 
@@ -259,25 +284,35 @@ bool q4g_gemm_tc_supported() {
     if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    int major = 0;
-    if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
-        return false;
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
     }
-    if (major < 7) {
-        return false;
-    }
+    int                 major = 0;
     Q4G(FuncAttributes) f{};
-    if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_tc_hgemm_fp22_entry<128, 64>) != Q4G(Success)) {
-        return false;
+    const bool          ok =
+        Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major >= 7 &&
+        Q4G(FuncGetAttributes)(&f, (const void *) &q4k_tc_hgemm_fp22_entry<128, 64>) == Q4G(Success) &&
+        f.binaryVersion >= 70;
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
     }
-    return f.binaryVersion >= 70;
+    return ok;
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
-    q4g_device_prop_t p{};
-    if (Q4G(GetDevice)(&dev) != Q4G(Success) || Q4G(GetDeviceProperties)(&p, dev) != Q4G(Success)) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    return q4k_wmma_amd_arch(p.gcnArchName);
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    q4g_device_prop_t p{};
+    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) && q4k_wmma_amd_arch(p.gcnArchName);
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 #else
     return false;
 #endif

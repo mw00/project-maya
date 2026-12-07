@@ -290,6 +290,7 @@ namespace q4 {
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
+    std::vector<int>   layer_counts;                  // exact layer count per device (empty: auto or split)
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;
     uint32_t           n_ubatch     = 512;            // inputs per step at most

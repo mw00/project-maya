@@ -454,15 +454,10 @@ def hw_of(vrams, ram_gb: float, unified: bool = False):
 
 
 def engine_cards(vrams) -> list:
-    """The graphics memory the engine's GPU backend really plans on: one card.  The backend computes on a single
-    device (src/qwen4moe/q4_dev_backend.cpp: "one device"; q4_main.cpp opens the first id of --gpus and nothing
-    else), so the fit counts that card alone - two 16 GB cards are 16 GB for every tensor of the model, not 32.
-    A model whose weights do not fit the card is not resident there: the plan keeps its hottest routed experts on the
-    GPU and the rest in RAM (q4_dev_tiers.cpp), which is the fit planner's gpu+ram mode.  The card is vrams[0]: the
-    engine's device 0, and maya.py starts the engine with CUDA_DEVICE_ORDER=PCI_BUS_ID, so that is the first card
-    the setup picked.  Integrated-memory PCs count one budget already (fit_verdict's unified branch)."""
-    cards = [float(v or 0) for v in (vrams or [])]
-    return cards[:1]
+    """The graphics memory the engine's GPU backend plans on: every selected card (src/qwen4moe/q4_dev_backend.cpp
+    splits the model's layers across 1..N cards and keeps any overflow experts in RAM).  Integrated-memory PCs count
+    one budget already (fit_verdict's unified branch)."""
+    return [float(v or 0) for v in (vrams or [])]
 
 
 def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parallel: int = 1, table=None) -> int:
@@ -483,8 +478,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
-    the disk).  The cards are engine_cards' - the one the engine's GPU backend computes on (a second card does not
-    make a bigger model resident: what does not fit the card goes to RAM, the "gpu+ram" mode; #1559).
+    the disk).  The cards are engine_cards' - every card the setup picked (the GPU backend splits layers across them).
     unified: an integrated-memory PC, whose budget is apu_budget_gb.  Returns {"mode", "mode_name",
     "speed", "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
     import qwen4moe_fit as QF
@@ -945,9 +939,9 @@ def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: P
                 reserve_gb: float | None = None, table: Path | None = None, mtp: Path | None = None,
                 mmproj: Path | None = None, backend: str = "cpu") -> list:
     """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
-    cache, the backend (none: the engine's default, the CPU), the GPU ids (the PC's own, which the engine opens with
-    CUDA_DEVICE_ORDER=PCI_BUS_ID - maya.py - so that --gpus 0 is the first card the setup picked; a count 0..N-1 is
-    taken as the ids), the reserve, drafting, the options' files, the calibration store, and the expert profile - the
+    cache, the backend (none: the engine's default, the CPU), the GPU ordinals (0..N-1 for CUDA/HIP because
+    serve/server.py exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES; raw ids for SYCL),
+    the reserve, drafting, the options' files, the calibration store, and the expert profile - the
     one a backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
             "--kv", kv_of(kv)]
@@ -957,7 +951,8 @@ def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: P
     if backend and backend != "cpu":
         args += ["--backend", backend]
     if len(gpus) > 1:
-        args += ["--gpus", ",".join(str(i) for i in gpus)]
+        dev_ids = gpus if backend in ("intel", "sycl") else list(range(len(gpus)))
+        args += ["--gpus", ",".join(str(i) for i in dev_ids)]
     if reserve_gb is not None:
         args += ["--reserve-gb", f"{reserve_gb:.1f}"]
     args += ["--drafting", drafting]

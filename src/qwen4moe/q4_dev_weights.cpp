@@ -176,10 +176,17 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
     q4w_plan p;
     p.m       = &m;
-    p.n_dev   = opt.budget.empty() ? 1 : (int) opt.budget.size();
+    p.n_dev   = !opt.budget.empty()       ? (int) opt.budget.size()
+                : !opt.layer_counts.empty() ? (int) opt.layer_counts.size()
+                : !opt.split.empty()        ? (int) opt.split.size()
+                                            : 1;
     p.n_layer = hp.n_layer;
     if (!opt.split.empty() && (int) opt.split.size() != p.n_dev) {
         throw error("q4w_make_plan: " + std::to_string(opt.split.size()) + " split proportions for " +
+                    std::to_string(p.n_dev) + " devices");
+    }
+    if (!opt.layer_counts.empty() && (int) opt.layer_counts.size() != p.n_dev) {
+        throw error("q4w_make_plan: " + std::to_string(opt.layer_counts.size()) + " layer counts for " +
                     std::to_string(p.n_dev) + " devices");
     }
     if (!opt.max_alloc.empty() && (int) opt.max_alloc.size() != p.n_dev) {
@@ -348,14 +355,38 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     const uint64_t embd_bytes = embd != nullptr && !w.output_tied ? alloc_bytes(*embd) : 0;
-    if (n_dev > 1) {
+    uint64_t       mtp_bytes  = 0;
+    for (uint32_t il = p.n_layer; il < p.n_planned; ++il) {
+        mtp_bytes += fixed[il] + routed[il];
+    }
+    if (!opt.layer_counts.empty()) {
+        uint64_t sum = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            if (opt.layer_counts[(size_t) d] < 0) {
+                throw error("q4w_make_plan: layer count for device " + std::to_string(d) + " is negative");
+            }
+            sum += (uint64_t) opt.layer_counts[(size_t) d];
+        }
+        if (sum != p.n_layer) {
+            throw error("q4w_make_plan: layer counts sum to " + std::to_string(sum) + ", the model has " +
+                        std::to_string(p.n_layer) + " layers");
+        }
+        uint32_t il = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            for (int c = 0; c < opt.layer_counts[(size_t) d]; ++c) {
+                p.layer_dev[il++] = d;
+            }
+        }
+    } else if (n_dev > 1) {
         std::vector<double> share((size_t) n_dev, 0.0);
         for (int d = 0; d < n_dev; ++d) {
             if (!opt.split.empty()) {
                 share[(size_t) d] = opt.split[(size_t) d] > 0.0f ? (double) opt.split[(size_t) d] : 0.0;
+            } else if (opt.budget.empty()) {
+                share[(size_t) d] = 1.0;
             } else {
-                uint64_t shared = d == p.head_dev ? head_bytes : 0;
-                if (d == 0) {
+                uint64_t shared = d == p.head_dev ? head_bytes + mtp_bytes : 0;
+                if (d == 0 && opt.embd != 0) {
                     shared += embd_bytes;
                 }
                 share[(size_t) d] = opt.budget[(size_t) d] > shared ? (double) (opt.budget[(size_t) d] - shared) : 0.0;
@@ -462,30 +493,35 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
-    uint64_t ram_left = opt.ram_experts;
-    for (int d = 0; d < n_dev; ++d) {
-        for (uint32_t x : order) {
-            {
-                const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
-                if (p.layer_dev[il] != d) {
-                    continue;
-                }
-                const uint64_t eb = eb_exact[il];
-                q4w_tier &     tr = p.host.layers[il].expert_tier[e];
-                if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
-                    tr = q4w_tier::vram;
-                    if (room[(size_t) d] != UINT64_MAX) {
-                        room[(size_t) d] -= eb_slot[il];
-                    }
-                } else if (eb <= ram_left) {
-                    tr = q4w_tier::ram;
-                    ram_left -= eb;
-                    p.ram_bytes += eb;
-                } else {
-                    tr = q4w_tier::file;
-                    p.file_bytes += eb;
-                }
+    // Pass 1: fill each device's VRAM room in hot order; Pass 2: fill the global RAM tier in hot order, rest to file.
+    for (uint32_t il = 0; il < p.n_planned; ++il) {
+        p.host.layers[il].expert_tier.assign((size_t) p.host.layers[il].n_expert, q4w_tier::file);
+    }
+    for (uint32_t x : order) {
+        const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+        const int      d  = p.layer_dev[il];
+        if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
+            p.host.layers[il].expert_tier[e] = q4w_tier::vram;
+            if (room[(size_t) d] != UINT64_MAX) {
+                room[(size_t) d] -= eb_slot[il];
             }
+        }
+    }
+    uint64_t ram_left = opt.ram_experts;
+    for (uint32_t x : order) {
+        const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+        q4w_tier &     tr = p.host.layers[il].expert_tier[e];
+        if (tr == q4w_tier::vram) {
+            continue;
+        }
+        const uint64_t eb = eb_exact[il];
+        if (eb <= ram_left) {
+            tr = q4w_tier::ram;
+            ram_left -= eb;
+            p.ram_bytes += eb;
+        } else {
+            tr = q4w_tier::file;
+            p.file_bytes += eb;
         }
     }
 

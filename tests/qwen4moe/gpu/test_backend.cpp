@@ -905,6 +905,186 @@ void test_budget(const std::string & name) {
     std::printf("%s: budget (%.1f MiB on the device) experts in RAM 16 KiB short, all in VRAM with 16 KiB to spare\n",
                 name.c_str(), used / 1048576.0);
 }
+
+// Multi-GPU layer split under CPU emulation (requires Q4_EMU_DEVICES >= 2; tests 3-GPU too when >= 3):
+//   - 2-GPU auto split, manual layer counts, and manual boundary split vs 1-GPU repeatable (bit-for-bit!)
+//   - 3-GPU auto split vs 1-GPU repeatable (when Q4_EMU_DEVICES >= 3)
+//   - Pipelined multi-chunk prompt vs 1-GPU single-step (bit-for-bit!)
+//   - state_io cross-device portability: save on 2-GPU -> load on 1-GPU and save on 1-GPU -> load on 2-GPU
+//   - Restore points (rp_take / seq_restore), verify window (window_keep), MTP draft_p, hybrid VRAM+RAM tiers
+void test_multi_gpu(const std::string & name) {
+    int n_emu = 0;
+    CHECK(hipGetDeviceCount(&n_emu) == hipSuccess, "multi: hipGetDeviceCount");
+    if (n_emu < 2) {
+        return;
+    }
+    std::unique_ptr<q4::model> m  = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const q4::hparams &        hp = m->hp();
+    const int64_t              V  = hp.n_vocab;
+    std::vector<int32_t>       prompt(8);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (int32_t) ((i * 7 + 3) % (size_t) V);
+    }
+
+    q4::gpu_backend_options o1;
+    o1.n_ctx         = 128;
+    o1.n_seq_max     = 2;
+    o1.n_ubatch      = 16;
+    o1.kv_type       = "f32";
+    o1.repeatable    = true;
+    o1.mtp           = m->has_mtp();
+    o1.verify_window = 4;
+    o1.devices       = {0};
+    auto          g1 = q4::make_gpu_backend(*m, o1);
+    const int32_t s1 = g1->seq_new();
+    const std::vector<float> r1_prompt = append(*g1, s1, prompt, q4::logits_mode::last);
+    std::vector<int32_t>     tok1;
+    std::vector<float>       r1_dec;
+    int32_t                  cur = greedy(r1_prompt, V);
+    tok1.push_back(cur);
+    for (int step = 0; step < 2; ++step) {
+        const std::vector<float> row = append(*g1, s1, {cur}, q4::logits_mode::last);
+        r1_dec.insert(r1_dec.end(), row.begin(), row.end());
+        cur = greedy(row, V);
+        tok1.push_back(cur);
+    }
+    std::vector<uint8_t> st_1gpu;
+    g1->seq_write(s1, st_1gpu);
+    std::vector<int32_t> d1;
+    std::vector<float>   p1;
+    if (m->has_mtp()) {
+        g1->draft_p(s1, cur, 3, 0.0f, d1, p1);
+    }
+    std::printf("  multi: 1-GPU ref ready\n");
+
+    // 2-GPU auto split + pipelined prompt (chunk=3 over 8 tokens -> 3 micro-batches) + decode + MTP + state_io
+    q4::gpu_backend_options o2 = o1;
+    o2.devices                 = {0, 1};
+    auto          g2           = q4::make_gpu_backend(*m, o2);
+    const int32_t s2           = g2->seq_new();
+    const std::vector<float> r2_prompt = append(*g2, s2, prompt, q4::logits_mode::last, 3);
+    {
+        const row_cmp c = compare(r2_prompt, r1_prompt, V);
+        CHECK(c.same, "multi 2-GPU auto pipelined prompt differs from 1-GPU (rel=%.2e maxr=%.2e)", c.rel, c.maxr);
+    }
+    std::vector<int32_t> tok2;
+    std::vector<float>   r2_dec;
+    cur = greedy(r2_prompt, V);
+    tok2.push_back(cur);
+    for (int step = 0; step < 2; ++step) {
+        const std::vector<float> row = append(*g2, s2, {cur}, q4::logits_mode::last);
+        r2_dec.insert(r2_dec.end(), row.begin(), row.end());
+        cur = greedy(row, V);
+        tok2.push_back(cur);
+    }
+    CHECK(tok2 == tok1, "multi 2-GPU auto decode tokens differ from 1-GPU");
+    {
+        const row_cmp c = compare(r2_dec, r1_dec, V);
+        CHECK(c.same, "multi 2-GPU auto decode logits differ from 1-GPU (rel=%.2e)", c.rel);
+    }
+    if (m->has_mtp()) {
+        std::vector<int32_t> d2;
+        std::vector<float>   p2;
+        g2->draft_p(s2, cur, 3, 0.0f, d2, p2);
+        CHECK(d2 == d1 && p2 == p1, "multi 2-GPU draft_p differs from 1-GPU");
+    }
+    std::printf("  multi: 2-GPU auto + pipeline + decode + MTP ok\n");
+
+    // Cross-device state_io portability: 2-GPU bytes == 1-GPU bytes, load 2-GPU state on 1-GPU & vice versa
+    std::vector<uint8_t> st_2gpu;
+    g2->seq_write(s2, st_2gpu);
+    CHECK(st_2gpu == st_1gpu, "multi 2-GPU seq_write bytes (%zu) != 1-GPU (%zu)", st_2gpu.size(), st_1gpu.size());
+    {
+        const int32_t s1b = g1->seq_new();
+        const int32_t s2b = g2->seq_new();
+        g1->seq_read(s1b, st_2gpu.data(), st_2gpu.size());
+        g2->seq_read(s2b, st_1gpu.data(), st_1gpu.size());
+        const std::vector<float> a1 = append(*g1, s1b, {cur}, q4::logits_mode::last);
+        const std::vector<float> a2 = append(*g2, s2b, {cur}, q4::logits_mode::last);
+        CHECK(compare(a1, a2, V).same, "multi cross-device state_io next token differs");
+        g1->seq_free(s1b);
+        g2->seq_free(s2b);
+    }
+    std::printf("  multi: cross-device state_io ok\n");
+
+    // Restore point + verify_window + window_keep on 2-GPU
+    {
+        const int32_t        s2r = g2->seq_new();
+        std::vector<int32_t> p_first(prompt.begin(), prompt.begin() + 4);
+        std::vector<int32_t> p_rest(prompt.begin() + 4, prompt.end());
+        append(*g2, s2r, p_first, q4::logits_mode::none);
+        const q4::restore_point rp = g2->rp_take(s2r);
+        append(*g2, s2r, p_rest, q4::logits_mode::none);
+        g2->seq_restore(s2r, rp.id);
+        const std::vector<float> r_again = append(*g2, s2r, p_rest, q4::logits_mode::last);
+        CHECK(compare(r_again, r1_prompt, V).same, "multi 2-GPU restore differs from 1-GPU");
+        q4::append_options vo;
+        vo.logits                  = q4::logits_mode::last;
+        vo.verify_window           = true;
+        std::vector<int32_t> wtoks = {tok1[0], tok1[1], tok1[2]};
+        q4::seq_input        wi;
+        wi.tokens = wtoks.data();
+        wi.n      = (int64_t) wtoks.size();
+        g2->append(s2r, wi, vo);
+        g2->window_keep(s2r, (int64_t) prompt.size() + 1);
+        const std::vector<float> after_win = append(*g2, s2r, {tok1[1]}, q4::logits_mode::last);
+        std::vector<float>       want_row(r1_dec.begin() + V, r1_dec.begin() + 2 * V);
+        CHECK(compare(after_win, want_row, V).same, "multi 2-GPU window_keep differs from 1-GPU");
+        g2->rp_free(rp.id);
+        g2->seq_free(s2r);
+    }
+    std::printf("  multi: restore + verify_window ok\n");
+
+    // Manual layer counts (1, n_layer-1) AND manual boundary split (N-1 boundary index)
+    if (hp.n_layer >= 2) {
+        q4::gpu_backend_options om = o2;
+        om.layer_counts            = {1, (int) hp.n_layer - 1};
+        auto          gm           = q4::make_gpu_backend(*m, om);
+        const int32_t sm           = gm->seq_new();
+        const std::vector<float> rm = append(*gm, sm, prompt, q4::logits_mode::last);
+        CHECK(compare(rm, r1_prompt, V).same, "multi 2-GPU manual counts (1, %u) differs from 1-GPU", hp.n_layer - 1);
+
+        q4::gpu_backend_options ob = o2;
+        ob.layer_counts            = {(int) (hp.n_layer / 2)};
+        auto          gb           = q4::make_gpu_backend(*m, ob);
+        const int32_t sb           = gb->seq_new();
+        const std::vector<float> rb = append(*gb, sb, prompt, q4::logits_mode::last);
+        CHECK(compare(rb, r1_prompt, V).same, "multi 2-GPU manual boundary (%u) differs from 1-GPU", hp.n_layer / 2);
+    }
+    std::printf("  multi: manual counts & boundary ok\n");
+
+    // 3-GPU auto split when Q4_EMU_DEVICES >= 3 and n_layer >= 3
+    if (n_emu >= 3 && hp.n_layer >= 3) {
+        q4::gpu_backend_options o3 = o1;
+        o3.devices                 = {0, 1, 2};
+        auto          g3           = q4::make_gpu_backend(*m, o3);
+        const int32_t s3           = g3->seq_new();
+        const std::vector<float> r3 = append(*g3, s3, prompt, q4::logits_mode::last, 3);
+        CHECK(compare(r3, r1_prompt, V).same, "multi 3-GPU auto pipelined prompt differs from 1-GPU");
+        const std::vector<float> r3d = append(*g3, s3, {tok1[0]}, q4::logits_mode::last);
+        std::vector<float>       want0(r1_dec.begin(), r1_dec.begin() + V);
+        CHECK(compare(r3d, want0, V).same, "multi 3-GPU decode differs from 1-GPU");
+    }
+    std::printf("  multi: 3-GPU auto ok\n");
+
+    // Hybrid VRAM + RAM tiers across 2 GPUs
+    {
+        setenv("MAYA_Q4_GPU_EXPERTS_VRAM", "50", 1);
+        q4::gpu_backend_options oh = o2;
+        oh.mtp                     = false;
+        auto          gh           = q4::make_gpu_backend(*m, oh);
+        unsetenv("MAYA_Q4_GPU_EXPERTS_VRAM");
+        CHECK(gh->info().experts_ram > 0 && gh->info().experts_vram > 0,
+              "multi 2-GPU hybrid expected both VRAM and RAM experts (got vram=%lld ram=%lld)",
+              (long long) gh->info().experts_vram, (long long) gh->info().experts_ram);
+        const int32_t sh            = gh->seq_new();
+        const std::vector<float> rh = append(*gh, sh, prompt, q4::logits_mode::last);
+        CHECK(compare(rh, r1_prompt, V).same, "multi 2-GPU hybrid VRAM+RAM differs from 1-GPU");
+    }
+
+    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid ok\n",
+                name.c_str(), n_emu);
+}
 #endif
 
 }  // namespace
@@ -912,19 +1092,39 @@ void test_budget(const std::string & name) {
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
-    std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
-    if (argc > 1) {
-        names.assign(argv + 1, argv + argc);
+    bool                     multi_only = false;
+    std::vector<std::string> names;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--multi-only") {
+            multi_only = true;
+        } else {
+            names.push_back(argv[i]);
+        }
+    }
+    if (names.empty()) {
+        names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     }
     // (the emulation is slow: the first model gets every check, the others the F32 rows and drafts; Q4T_FULL=all:
     // every check on every model)
     const bool full_all = std::getenv("Q4T_FULL") && std::string(std::getenv("Q4T_FULL")) == "all";
 #if defined(Q4_GPU_EMU)
+    if (multi_only) {
+        try {
+            test_multi_gpu(names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "multi: %s", e.what());
+        }
+        std::printf("test_backend (multi): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
     try {
         test_budget(names[0]);
+        test_multi_gpu(names[0]);
     } catch (const std::exception & e) {
-        CHECK(false, "budget: %s", e.what());
+        CHECK(false, "budget/multi: %s", e.what());
     }
+#else
+    (void) multi_only;
 #endif
     for (const std::string & n : names) {
         try {

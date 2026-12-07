@@ -751,9 +751,9 @@ using q4g_event_t  = Q4G(Event_t);
 #    endif
 inline q4g_error_t q4g_malloc_host(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaMallocHost(p, n);
+    return cudaHostAlloc(p, n, cudaHostAllocPortable);
 #    else
-    return hipHostMalloc(p, n, hipHostMallocDefault);
+    return hipHostMalloc(p, n, hipHostMallocPortable);
 #    endif
 }
 
@@ -768,17 +768,17 @@ inline q4g_error_t q4g_free_host(void * p) {
 #        pragma clang diagnostic pop
 #    endif
 
-// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped; HIP:
-// hipHostMalloc with hipHostMallocMapped)
+// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped |
+// cudaHostAllocPortable; HIP: hipHostMalloc with hipHostMallocMapped | hipHostMallocPortable)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif
