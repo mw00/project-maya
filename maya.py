@@ -3507,6 +3507,7 @@ def toolkit_root_defs(nvcc) -> list:
 
 BUILD_ERROR = re.compile(r"\bfatal error\b|\berror (?:C\d{3,5}|LNK\d{3,5})\b|^\s*error:|(?<![\w-])error: ")
 BUILD_NOT_A_CAUSE = re.compile(r"^\s*FAILED:|.*\b(?:subcommand failed|ninja: build stopped)\b")
+BUILD_WARNING = re.compile(r"(?:^|\s)warning(?: C\d{3,4}|:)(?=\s|:)")
 
 
 def build_error_lines(text: str, limit: int = 4) -> list:
@@ -3516,7 +3517,8 @@ def build_error_lines(text: str, limit: int = 4) -> list:
     lines = [x.strip() for x in text.splitlines()]
     out = []
     for i, line in enumerate(lines):
-        if not line or BUILD_NOT_A_CAUSE.match(line) or not BUILD_ERROR.search(line):
+        if not line or BUILD_NOT_A_CAUSE.match(line) or not BUILD_ERROR.search(line) \
+                or BUILD_WARNING.search(line):          # (a warning's prose can say "error: " - it is no error line)
             continue
         for w in reversed(lines[max(0, i - 2):i]):
             if "warning C" in w and w not in out:
@@ -3556,6 +3558,27 @@ def build_cause_hints(text: str) -> list:
     return hints
 
 
+def build_stop_hint(what: str, log: Path) -> str:
+    """The hint under a stopped build: the compiler's own error and the causes the log names.  The log is read only
+    for this run's compile: MAYA_BUILD_OUTPUT=full writes none, and one from an older run must not be blamed for this
+    one (2026-12-07, the reason the setup hint exists)."""
+    text = ""
+    if what in ("compiling", "configuring") and log.exists():
+        text = log.read_text(encoding="utf-8", errors="replace")
+    parts = []
+    errors = build_error_lines(text)
+    if errors:
+        parts.append("the compiler's error: " + "\n       ".join(errors))
+    causes = build_cause_hints(text)
+    if causes:
+        parts.append("common causes that the log names:\n       " + "\n       ".join(causes))
+    if text:
+        parts.append(f"the compilers' output: {log}")
+    elif what in ("compiling", "configuring") and S.full_build_output():
+        parts.append("the compiler's output was on the screen (MAYA_BUILD_OUTPUT=full shows every line as it comes)")
+    return "\n       ".join(parts)
+
+
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
                    target: str = "maya", also=()) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/ - and of the targets in `also`
@@ -3563,21 +3586,10 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     update's rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before is not
     started (#805)."""
     def stop(what):
-        msg = f"the engine build stopped while {what} (the reason is above)"
-        log = ROOT / "build-engine.log"
-        text = log.read_text(encoding="utf-8", errors="replace") \
-            if what in ("compiling", "configuring") and log.exists() else ""
-        errors = build_error_lines(text)
-        parts = []
-        if errors:
-            parts.append("the compiler's error: " + "\n       ".join(errors))
-        causes = build_cause_hints(text)
-        if causes:
-            parts.append("common causes that the log names:\n       " + "\n       ".join(causes))
-        if log.exists():
-            parts.append(f"the compilers' output: {log}"
-                         + ("" if errors else " (MAYA_BUILD_OUTPUT=full shows every line as it comes)"))
-        hint = "\n       ".join(parts)
+        msg = f"the engine build stopped while {what}"
+        if what in ("compiling", "configuring"):
+            msg += " (the reason is above)"
+        hint = build_stop_hint(what, ROOT / "build-engine.log")
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805, on NVIDIA as on AMD)
@@ -3673,6 +3685,10 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     The screen gets ONE line for the step (`what`: files done, time so far); the tools' own output goes to `log` in
     the install folder, whose last lines are printed when the step stops (S.BuildLog).  MAYA_BUILD_OUTPUT=full, or
     --full-build-output: every line on the screen as it comes, no log."""
+    try:                                      # (a stop must not blame a log from an older run: full output writes none)
+        (ROOT / log).unlink()
+    except OSError:
+        pass
     full = S.full_build_output()
     bat = None
     feats = S.win_simd_features() if WIN and not S.ARM else []

@@ -71,6 +71,15 @@ class BuildLogLines(unittest.TestCase):
         self.assertIsNone(log)
         self.assertIn("  > ", shown)                               # (the commands, echoed as before)
 
+    def test_full_output_leaves_no_earlier_log_to_blame(self):
+        with tempfile.TemporaryDirectory() as t, patch.object(maya, "ROOT", Path(t)), patch.object(maya, "WIN", False), \
+                patch.dict(os.environ, {"MAYA_BUILD_OUTPUT": "full"}), redirect_stdout(io.StringIO()):
+            stale = Path(t) / "build-vision.log"
+            stale.write_text("error: from the run before", encoding="utf-8")
+            stopped = maya.cmake_steps(py("pass"), py("import sys; sys.exit(1)"), None, "", log="build-vision.log")
+            self.assertEqual(stopped, "compiling")
+            self.assertFalse(stale.exists())                       # (a stop must not read it: see test_setup_buildlog)
+
 
 class TheReason(unittest.TestCase):
     """The setup names the compiler's own error - and only the causes the log matches: it used to list Visual Studio
@@ -106,6 +115,34 @@ class TheReason(unittest.TestCase):
 
     def test_cmake_errors_are_not_the_compilers(self):
         self.assertEqual(maya.build_error_lines("CMake Error at cmake/qwen4moe.cmake:12:\n  something"), [])
+
+    def test_a_warning_that_says_error_is_no_error_line(self):
+        warning = ("C:\\maya\\src\\qwen4moe\\gpu\\q4g_qsa.cu(76): warning C4189: 'gx': local variable is initialized "
+                   "but not referenced (treated as an error: no)")
+        self.assertEqual(maya.build_error_lines(warning), [])
+
+    def test_the_hint_never_blames_a_log_from_an_older_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            log = Path(t) / "build-engine.log"
+            self.assertEqual(maya.build_stop_hint("looking for CMake 3.24+", log), "")
+            log.write_text(self.LOG, encoding="utf-8")
+            self.assertEqual(maya.build_stop_hint("looking for CMake 3.24+", log), "")   # (no build, no log read)
+            hint = maya.build_stop_hint("compiling", log)
+            self.assertIn("error C2220", hint)
+            self.assertIn("the compilers' output: " + str(log), hint)
+            self.assertNotIn("on the screen", hint)
+            with patch.dict(os.environ, {"MAYA_BUILD_OUTPUT": "full"}):
+                self.assertIn("on the screen", maya.build_stop_hint("compiling", Path(t) / "gone.log"))
+
+    def test_a_failure_before_the_build_points_at_nothing_above(self):
+        seen = []
+        with patch.object(maya, "pick_cmake", return_value=None), \
+                patch.object(maya, "fail", side_effect=lambda msg, hint=None: seen.append((msg, hint))):
+            maya.compile_engine([75], [0], "nvcc", None, Path("llama"), "src")
+        self.assertEqual(len(seen), 1)
+        msg, hint = seen[0]
+        self.assertNotIn("reason is above", msg)
+        self.assertEqual(hint, "")
 
 
 class Progress(unittest.TestCase):
