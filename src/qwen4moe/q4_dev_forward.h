@@ -107,6 +107,9 @@ struct q4_fwd {
     const q4_kv_layout *    kl  = nullptr;
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
+    int32_t                 il0 = 0, il1 = -1;  // trunk layers [il0, il1) on this device (-1: hp.n_layer)
+    bool                    do_embed = true;    // run q4fb_embed from rec into B_RES
+    bool                    do_head  = true;    // update last_h, run head logits, run MTP alongside
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
@@ -148,8 +151,12 @@ struct q4_fwd {
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
-// allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers.
-std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp);
+// allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers; with_ple: with PLE buffers.
+std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                          bool with_ple = true);
+
+// The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
+float * q4_dev_forward_res(q4_fwd & f);
 
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);

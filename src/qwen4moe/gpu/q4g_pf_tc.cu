@@ -55,16 +55,21 @@ bool q4g_pf_tc_ampere_ready() {
     if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    int major = 0;
-    if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success) || major < 8) {
-        return false;
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
     }
+    int                 major = 0;
     Q4G(FuncAttributes) f{};
-    if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_pftc_ampere_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ4_XS>) !=
-        Q4G(Success)) {
-        return false;
+    const bool          ok =
+        Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major >= 8 &&
+        Q4G(FuncGetAttributes)(&f, (const void *) &q4k_pftc_ampere_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ4_XS>) ==
+            Q4G(Success) &&
+        f.binaryVersion >= 80;
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
     }
-    return f.binaryVersion >= 80;
+    return ok;
 }
 #endif
 
@@ -76,25 +81,35 @@ bool q4g_pf_tc_supported() {
     if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    int major = 0;
-    if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
-        return false;
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
     }
-    if (major < 7) {
-        return false;
-    }
+    int                 major = 0;
     Q4G(FuncAttributes) f{};
-    if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>) != Q4G(Success)) {
-        return false;
+    const bool          ok =
+        Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && major >= 7 &&
+        Q4G(FuncGetAttributes)(&f, (const void *) &q4k_pftc_wmma_entry<Q4_PFTC_NT, q4::T_IQ1_S>) == Q4G(Success) &&
+        f.binaryVersion >= 70;
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
     }
-    return f.binaryVersion >= 70;
+    return ok;
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
-    q4g_device_prop_t p{};
-    if (Q4G(GetDevice)(&dev) != Q4G(Success) || Q4G(GetDeviceProperties)(&p, dev) != Q4G(Success)) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    return q4k_wmma_amd_arch(p.gcnArchName);
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    q4g_device_prop_t p{};
+    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) && q4k_wmma_amd_arch(p.gcnArchName);
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 #else
     return false;
 #endif

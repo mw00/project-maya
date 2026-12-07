@@ -763,22 +763,28 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
         // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
-        if (st.flags & q4_step_embd) {
-            throw error("GPU backend: embedding rows are not built yet");
+        if (f.do_embed) {
+            if (st.flags & q4_step_embd) {
+                throw error("GPU backend: embedding rows are not built yet");
+            }
+            if (!(st.flags & q4_step_tok_rows)) {
+                throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+            }
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
         }
-        if (!(st.flags & q4_step_tok_rows)) {
-            throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+        if (f.cell_pos != nullptr) {
+            cell_pos();
         }
-        q4a_fb e = fb0(q4fb_embed);
-        e.n      = (int32_t) d.E;
-        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
-        e.y      = B(B_RES);
-        f.fb->fb(f.L, e);
-        cell_pos();
         capturing       = f.ablate && q4::ablate_capture_on();
         cap_res         = capturing && q4::ablate_capture_res();
+        const uint32_t l0 = (uint32_t) std::max<int32_t>(0, f.il0);
+        const uint32_t l1 = f.il1 < 0 ? hp.n_layer : (uint32_t) std::min<int32_t>((int32_t) hp.n_layer, f.il1);
         bool pre_normed = false;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
@@ -809,7 +815,7 @@ struct runner {
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true);
             moe((int) il, L);
             ablate_write(il);  // the MoE write
-            bool fuse_next = (il + 1 < hp.n_layer) && !V.layers[il + 1].ple;
+            bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
             if (fuse_next) {
                 for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                     if (f.tap_layers[k] == (int32_t) (il + 1)) {
@@ -823,6 +829,9 @@ struct runner {
             } else {
                 hc_combine();
             }
+        }
+        if (!f.do_head) {
+            return;
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
@@ -898,7 +907,8 @@ struct runner {
 
 }  // namespace
 
-std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp) {
+std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                          bool with_ple) {
     const dims    d = dims_of(m, T_cap, n_ctx);
     const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
     std::vector<uint64_t> n((size_t) B_N, 1);
@@ -935,7 +945,7 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_SHACT, T * d.nsh);
     set(B_SH, T * d.E);
     set(B_SG, 2 * T);  // the shared gate's logits, then its sigmoid at T_cap
-    const bool ple = m.hp().has_ple();
+    const bool ple = with_ple && m.hp().has_ple();
     set(B_PKEY, ple ? T * d.D : 1);
     set(B_PVAL, ple ? T * d.E : 1);
     set(B_PKEYN, ple ? T * d.D : 1);
@@ -947,6 +957,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_CAT, mtp ? T * 2 * d.D : 1);
     set(B_HD, mtp ? 2 * d.D : 1);
     return n;
+}
+
+float * q4_dev_forward_res(q4_fwd & f) {
+    return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
 }
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
