@@ -258,7 +258,8 @@ class Names(TempDir):
         self.assertIn("maya-qwen4moe", maya.ENGINE_PROCESSES)
         self.assertEqual(maya.exe_for_target("maya-qwen4moe").name,
                          "maya-qwen4moe.exe" if maya.WIN else "maya-qwen4moe")
-        self.assertNotIn("qwen4moe", maya.ABLATE_DIRECTIONS)    # (the engine has no --ablate)
+        self.assertEqual(maya.ABLATE_DIRECTIONS["qwen4moe"],     # (its refusal direction: Maya's own repo)
+                         ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"))
         cfg = {"exe": str(maya.exe_for_target("maya-qwen4moe")), "installer": {"family": "qwen4moe"}}
         self.assertEqual(maya.config_family(cfg), "qwen4moe")
         self.assertEqual(maya.bench_exe(cfg), maya.exe_for_target("maya-qwen4moe"))
@@ -1311,8 +1312,13 @@ class FakeInstall(TempDir):
         self.man = {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
         self.d = d
 
-    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda"):
+    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda", direction=None):
         repo = self.root / "repo"
+        fetched = self.fetched = []
+
+        def fetch(key, models):                             # (the refusal direction: no download in a test)
+            fetched.append((key, models))
+            return direction
         repo.mkdir(exist_ok=True)
         exe = repo / "build" / "maya-qwen4moe"
         built = []
@@ -1338,9 +1344,41 @@ class FakeInstall(TempDir):
                 mock.patch.object(maya, "qwen4_tokenizer_step", tokenizer), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "offer_download", offer or mock.Mock(side_effect=AssertionError("download"))), \
-                mock.patch.object(maya, "rotational", return_value=False):
+                mock.patch.object(maya, "rotational", return_value=False), \
+                mock.patch.object(maya, "fetch_ablate_direction", fetch):
             got, out = said(maya.set_up_qwen4moe, a, {})
         return got, out, built
+
+    def test_the_refusal_direction(self):
+        """Step 8 ends with the model's refusal direction (maya.ablate_step): loaded, off by default; without one in
+        the repo the config has none."""
+        got, out, _ = self.run_setup(args(models_dir=str(self.models)))
+        self.assertEqual(self.fetched, [("qwen4moe", self.models.resolve())])
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertNotIn("ablate", cfg)
+        self.assertNotIn("--ablate", cfg["args"])
+        self.assertEqual(cfg["installer"]["ablate"], "none")       # (a setup again tries again)
+        sys.path.insert(0, str(Path(maya.__file__).resolve().parent / "tools"))
+        import ablate_fit as AF
+        (self.models / "refusal-directions").mkdir(parents=True, exist_ok=True)
+        f = AF.write_direction(self.models / "refusal-directions" / "Qwen4-35B-A3B-refusal-direction.gguf",
+                               [1.0] * 16, "Qwen4-35B-A3B", "UD-Q4_K_XL", 20, 1.5)
+        got, out, _ = self.run_setup(args(models_dir=str(self.models)), direction=f)
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["ablate"], {"file": str(f), "model": "Qwen4-35B-A3B", "fitted_on": "UD-Q4_K_XL"})
+        ar = cfg["args"]
+        self.assertEqual((ar[ar.index("--ablate") + 1], ar[ar.index("--ablate-default") + 1]), (str(f), "off"))
+        self.assertEqual(cfg["installer"]["ablate"], "loaded")
+        got, out, _ = self.run_setup(args(models_dir=str(self.models), ablation="off"), direction=f)
+        self.assertNotIn("--ablate", json.loads(got.read_text(encoding="utf-8"))["args"])   # (--ablation off)
+
+    def test_a_gguf_of_ones_own_gets_the_direction_only_at_the_models_size(self):
+        self.assertEqual(maya.qwen4_hidden(self.first), None)         # (the stand-in has no embedding_length)
+        own = write_gguf(self.root / "own" / "own.gguf", [("general.architecture", "qwen4exp"),
+                                                          ("qwen4exp.embedding_length", 2048)], ["blk.0.hc_attn_norm.weight"])
+        self.assertEqual(maya.qwen4_hidden(own), 2048)
+        self.assertIsNone(maya.qwen4_hidden(self.root / "missing.gguf"))
+        self.assertEqual(maya.QWEN4_HIDDEN, 2048)
 
     def test_the_whole_setup(self):
         got, out, built = self.run_setup(args(models_dir=str(self.models)))

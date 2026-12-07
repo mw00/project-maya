@@ -1630,9 +1630,11 @@ the sampling settings), which starts at the model's default. Off by default ever
 The switch is there only when the model has a direction file and its engine projects one: DeepSeek (`maya-ds4`),
 MiniMax (`maya-mm3`, not with `--tp`: the tensor-parallel path does not project), and GLM-5.3-Flash and GLM-5.3
 (`maya --glm-pack ... --ablate FILE`, a control vector of the model's hidden size; not on the Mac engine) and
-Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card). Qwen has
+Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card) and
+Qwen4-35B-A3B (`maya-qwen4moe`, on its CPU, CUDA, HIP and SYCL backends). Qwen has
 none. Maya's own direction files are published for DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, GLM-5.3-Flash, GLM-5.3 and
-Inkling-2-Mini (the setup downloads them, see below); for another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
+Inkling-2-Mini, and Qwen4-35B-A3B's is fetched the same way from its repo (the setup downloads them, see below); for
+another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
 main layers on every path - the decode token, the verify windows, the batched rows of `--parallel` (each row by its
 own conversation), the prompt chunks, every card of a split and the experts the CPU lane computes (they join the FFN
 output before it is projected; the lossy `MAYA_GLM_DEFER_CPU` deferral is skipped for a projecting conversation). The
@@ -1642,7 +1644,15 @@ visit - the attention's (the short conv's output, before it joins the stream or 
 three passes of the looped core each project their own: the token path, the verify windows, the prompt chunks, the
 batched rows of `--parallel` (each row by its own conversation), two GPUs and the offload path with the experts in RAM.
 The drafter (the DSpark model and the prompt lookup) only proposes: the main layers check every draft, so drafting
-on and off give the same tokens with the direction on. Without a file, the Models page
+on and off give the same tokens with the direction on. On Qwen4-35B-A3B the projection covers the two writes of
+every layer - the attention's or Gated DeltaNet's output and the MoE's, before they join the four hyper-connection
+streams - on every path: the token, the verify windows, the prompt chunks and the batched rows of `--parallel`, on the
+CPU and on the CUDA, HIP and SYCL backends. The streams also carry the token's embedding and the per-layer embeddings
+(PLE), which no write projection reaches, so removing the component once (scale 1) leaves most refusals in place; the
+model's file sets `maya.ablate.scale` 1.75 (an over-projection: each write's component along r is turned past zero),
+measured on UD-Q4_K_XL and UD-IQ1_S. The MTP drafter only proposes and the projecting trunk checks every draft, so the
+tokens kept are the ablated model's; as without a direction, a verify window's rows can round differently from
+one-token steps, so a long answer with drafting on can be worded differently from one with drafting off. Without a file, the Models page
 and the Chat show no switch, `/health` and `/props` say `"ablate": {"available":
 false, ...}`, and a request with `"ablate": true` gets a 400 (an answer that came back unchanged could not be told from
 one that was ablated).
@@ -1669,7 +1679,7 @@ at), `maya.ablate.model`, `maya.ablate.fitted_on` (the quant it was fitted on) a
 names it as `"ablate": {"file": "<path>", "fitted_on": "<quant>"}` (optional `"scale"`), with `--ablate FILE
 --ablate-default off` in its engine `args`. The setup downloads the file from the `refusal-directions/` folder of the
 model's own Maya repo, or from the repo's top when that folder has none (`GLM-5.3-Flash`, `GLM-5.3`,
-`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash` and `Inkling-2-Mini-refusal-direction.gguf`, a few KB, into
+`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash`, `Inkling-2-Mini` and `Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, into
 `<models folder>/refusal-directions/`), and writes both; when the repo has none yet, there is no connection or the file
 is not a direction for that model, the setup goes on without it and the switch stays off. A file named by hand (outside
 that folder) is kept as it is.
@@ -1689,6 +1699,13 @@ candidates) and the direction of the best one is written (`maya.ablate.fit_layer
 sum of the writes up to a visit stands in for the stream there, as the streams' mean does on DeepSeek. The file's one
 direction is then projected out at every visit's writes, as on the other models. A prompt is read in one chunk for the
 fit (up to 512 tokens: the fitting sets' prompts are well below that).
+
+On Qwen4-35B-A3B (hyper-connections, four streams) `collect` sums the plain writes as everywhere else, and
+`MAYA_ABLATE_CAPTURE_MODE=res` reads the streams' mean of the residual each mixer reads instead (two records a layer,
+already the residual: not for `collect`'s sum). The shipped direction is the writes' sum entering layer 26 (of 40),
+thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer whose direction separates the held-out
+prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
+from measured refusal rates, not from the separation score.
 
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 

@@ -1824,12 +1824,29 @@
     "branch:serve/models.py:ablate_args",
     "branch:serve/models.py:ablate_choice"
    ],
-   "status": "planned: 3A (Refusal ablation: flags, INFO, GEN ablate; qwen4moe joins ABLATE_FAMILIES)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
-   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
-   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
-   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "status": "done",
+   "qwen4moe": [
+    "--ablate",
+    "--ablate-default",
+    "--ablate-layer",
+    "--ablate-scale",
+    "key:ablate",
+    "key:ablate_default",
+    "gen:ablate"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_steer_dev.cpp",
+    "serve/test_qwen4moe_models.py",
+    "tools/test_setup_ablate.py",
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "cuda": "q4_dev_ops::steer (gpu/q4k_elem.h q4k_steer): both writes of every layer, every path (token, verify windows, prompt chunks, --parallel rows)",
+   "hip": "the same kernels as CUDA (gpu/q4k_elem.h, built for HIP)",
+   "sycl": "sycl/q4s_elem.cpp: the same projection",
+   "os": "Linux and Windows (the SYCL backend on Windows 11)",
+   "tested_on": "7 Dec 2026, the shipped direction file: Jupiter V100 32 GB (CUDA sm_70) UD-Q4_K_XL and UD-IQ1_S, Sun Radeon 8065S (HIP gfx1151) UD-IQ1_S, Uranus Arc B580 (SYCL, Windows 11) UD-IQ1_S - tools/ablate_fit.py eval (refusals 99-100% -> 1-2%, verdict ok), the loop check 0/5, and a request without ablate gives the same token ids as no direction file (drafting off on all three, MTP drafting too on Jupiter and Sun)",
+   "note": "the direction file: Qwen4-35B-A3B-refusal-direction.gguf (tools/qwen4/download.json \"ablate\"; fitted on UD-Q4_K_XL at layer 26, maya.ablate.scale 1.75)"
   },
   {
    "id": "vision",
