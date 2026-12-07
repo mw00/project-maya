@@ -23604,13 +23604,15 @@ struct Model::Impl {
     // copy and event of forward_serial's span above - as one CUDA graph, replayed by a single cudaGraphLaunch.  The
     // launch hooks (ds4_pdl.cuh) journal every launch, the journal telling the story; this is the model's half.
     // A bucket holds one window shape - a conversation, a T, a verify window or not, and the compressor phases that
-    // alternate with the position (graphs_phase) - captured once on its first window.  Every later window of the
-    // shape runs the host path again with the launches suppressed (the fill), which recomputes all its values - no
-    // parameter is ever derived anywhere else - and the replay re-feeds the dynamic sites' nodes; a static site that
-    // journals other values than the capture saw means the window's shape left the bucket's (or the bucket was
-    // wrong), and the bucket is captured again, its old graph dropped: the conversation only grows, an old phase
-    // does not return.  Anything that refuses - a capture error, a journal that cannot hold, a node that does not
-    // match - disarms graphs for the run with one line on stderr, and the window runs as it always did.  The same
+    // alternate with the position (graphs_phase) - captured once on its first window.  Every window - the first
+    // included - runs the host path once with the launches suppressed (the fill), which recomputes all its values -
+    // no parameter is ever derived anywhere else - and a bucket hit's replay re-feeds the dynamic sites' nodes from
+    // the fill's journal; a static site that journals a shape the capture's does not hold means the window's shape
+    // left the bucket's (or the bucket was wrong), and the bucket is captured again from the window's own start
+    // (the fill's advance rolled back by a snapshot, its capture's journals audited against the fill's), the old
+    // graph dropped: the conversation only grows, an old phase does not return.  Anything that refuses - a capture
+    // error, a journal that cannot hold, a node that does not match, an audit that finds the capture apart from its
+    // fill - disarms graphs for the run with one line on stderr, and the window runs as it always did.  The same
     // kernels in the same order with the same values: the outputs are the eager path's, bit for bit.
     bool graphs_step = false;   // (MAYA_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)
 #if !defined(MAYA_USE_HIP)
@@ -23632,6 +23634,25 @@ struct Model::Impl {
         uint64_t phase = 0;
         std::vector<GraphMem> mem;             // one a member that ran the window (a device its own graph)
     };
+    // (the recap's snapshot: the window's host bookkeeping as its fill finds it.  The fill - a window's one cheap
+    //  traversal - advances it once, as any window's does, and a recap's capture must run from this same start to
+    //  advance it once again; the fields are the counters a traversal advances: the all-reduces', the head's
+    //  hand-offs', the look-ahead reads' tokens, the folded q rotation's pending state.  The drafter's own counters
+    //  never move inside a window's traversal - its windows run eager - but they are kept anyway: the audit below
+    //  would name the first entry they ever moved, were that to change.  Everything else the traversal touches is
+    //  read-only, idempotent (an Engram batch finishes once, its later finishes return at once) or convergent (the
+    //  h / h2 pointer swap pairs up within a layer); the statistics are left to double - a recap window's experts and
+    //  Engram waits count twice, the rare path's small cost, noted here)
+    struct GraphSnap {
+        struct D {
+            unsigned ar_seq = 0, head_seq = 0, pf_tok = 0;
+            int q_fin_n = 0;
+            bool q_fin_on = false;
+            Finish q_fin;
+        };
+        std::vector<D> dev;
+        unsigned d_xseq = 0, mk_seq = 0;
+    };
     static constexpr int kGraphWins = 24;        // the buckets: a conversation's shapes, a shape a phase
     static constexpr int kGraphReCap = 24;       // a shape's re-captures past which graphs disarm (a bug, not a phase)
     static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
@@ -23639,8 +23660,10 @@ struct Model::Impl {
     int graphs_recaps = 0, graphs_capfails = 0;
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
     std::vector<GraphWin> gwins;
-    GraphWin gscratch;   // (the one traversal a graphs window runs: captured, journaled - a bucket hit replays its
-                         //  old exec re-fed from the scratch's journal, a shape it will not hold promotes the scratch)
+    GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
+                         //  left its bucket promotes this, its window the bucket's first run)
+    GraphWin gfill;      // (every window's fill: its one cheap traversal's journals - a bucket hit's re-feed source
+                         //  and the recap's audit reference; no graph of it anywhere)
 
     static bool graphs_env() {
 #if defined(MAYA_USE_HIP)
@@ -24027,13 +24050,89 @@ struct Model::Impl {
         }
         return true;
     }
-    // this window through the graphs: a bucket's fill and replay, or the window's capture (recorded, then replayed
-    // immediately - its host bookkeeping was consumed once, by the traversal, and the replay is the one execution
-    // that answers it), or, when nothing of that can be trusted, the eager path.  One GPU: the head's stream alone.
-    // The threads form: every member's thread captures its own device's stream, its own journal, into its own graph
-    // of the bucket - the members' hand-offs and all-reduces are flag spins the kernels resolve at execution, the
-    // host-mapped sequences the fill re-feeds - and a replay launches every member's graph, the lead's first.
-    // false only on a real error
+    // the recap's safety net: the capture traversal and the fill traversal ran the same window from the same start
+    // (the snapshot's restore saw to the start), so their journals agree entry for entry - the same launches in the
+    // same order, every dynamic site's parameters byte for byte (the values the re-feed replays and the values the
+    // capture baked must both be the window's own).  Anything apart is a field the snapshot missed: the capture
+    // would have baked a window the host never ran, and the bucket it promotes would replay it - so the difference
+    // is named (the entry, its kernel, the argument and byte that moved) and the caller disarms: fail-closed, never
+    // silently wrong.  A static site's bytes are not compared: their lazy tails (a fixed-length jobs array's rows
+    // past its count) drift between traversals by design, their shape the contract everywhere else too.  The dynamic
+    // families stage whole by-value structs, so the arrays they carry only partly fill are zero-initialized where
+    // they are declared (AttnRows, Rows): the bytes the kernels do not read are zero in both traversals, and the
+    // bytes they do read are the window's own
+    bool graphs_audit(int di, const graphs::Journal& f, const graphs::Journal& c) {
+        if (f.bad || c.bad) return true;   // (a journal past its limits: the promotion's own check disarms on it, and
+                                           //  the comparison of truncated journals says nothing)
+        if (f.e.size() != c.e.size()) {
+            size_t i = 0;
+            while (i < f.e.size() && i < c.e.size()) {   // (where the two paths split, named: the counts alone say
+                if (f.e[i].k != c.e[i].k) break;          //  nothing of the window)
+                ++i;
+            }
+            void* fk = nullptr;
+            if (i < f.e.size()) std::memcpy(&fk, &f.e[i].k, sizeof fk);
+            else std::memcpy(&fk, &c.e[i].k, sizeof fk);
+            std::fprintf(stderr, "ds4: graphs audit: member %d: the recap's capture took %zu launches, the fill %zu - "
+                         "apart at entry %zu (%s)\n", di, c.e.size(), f.e.size(), i, kernel_name(fk));
+            return false;
+        }
+        for (size_t i = 0; i < f.e.size(); ++i) {
+            const graphs::Entry& a = f.e[i];
+            const graphs::Entry& b = c.e[i];
+            if (a.k != b.k || a.n != b.n || a.dyn != b.dyn || a.smem != b.smem ||
+                std::memcmp(&a.grid, &b.grid, sizeof(dim3)) != 0 ||
+                std::memcmp(&a.block, &b.block, sizeof(dim3)) != 0 ||
+                std::memcmp(a.sz, b.sz, sizeof(a.sz)) != 0) {
+                void* fk = nullptr;
+                void* ck = nullptr;
+                std::memcpy(&fk, &a.k, sizeof fk);
+                std::memcpy(&ck, &b.k, sizeof ck);
+                std::fprintf(stderr, "ds4: graphs audit: member %d: entry %zu of %zu apart: the fill %s (%d args, grid "
+                             "%ux%u, block %u, smem %zu%s), the capture %s (%d args, grid %ux%u, block %u, smem %zu"
+                             "%s)\n", di, i, f.e.size(), kernel_name(fk), a.n, a.grid.x, a.grid.y, a.block.x, a.smem,
+                             a.dyn ? " [dyn]" : "", kernel_name(ck), b.n, b.grid.x, b.grid.y, b.block.x, b.smem,
+                             b.dyn ? " [dyn]" : "");
+                return false;
+            }
+            if (!a.dyn) continue;
+            size_t of = a.at, oc = b.at;
+            for (int q = 0; q < a.n; ++q) {   // (the walk body-side: a comma in the header would add sz[q] after ++q,
+                if (a.sz[q] > 0 &&             //  one argument late - the first smoke's wild find)
+                    std::memcmp(f.a.data() + of, c.a.data() + oc, a.sz[q]) != 0) {
+                    size_t byte = 0;
+                    const unsigned char* fb = f.a.data() + of;
+                    const unsigned char* cb = c.a.data() + oc;
+                    while (byte + 1 < a.sz[q] && fb[byte] == cb[byte]) ++byte;
+                    void* fk = nullptr;
+                    std::memcpy(&fk, &a.k, sizeof fk);
+                    std::fprintf(stderr, "ds4: graphs audit: member %d: dynamic entry %zu of %zu (%s): argument %d of %d "
+                                 "moved (first byte %zu of %zu: the fill %02x, the capture %02x)\n", di, i, f.e.size(),
+                                 kernel_name(fk), q, a.n, byte, (size_t) a.sz[q], fb[byte], cb[byte]);
+                    for (size_t x = byte > 23 ? byte - 24 : 0;   // (a bring-up dump: 24 bytes each side of the move,
+                         x < a.sz[q] && x < byte + 40; ++x)      //  the argument's own view of what left)
+                        std::fprintf(stderr, "%s%02x", x == byte ? ">>" : "", fb[x]);
+                    std::fprintf(stderr, " |");
+                    for (size_t x = byte > 23 ? byte - 24 : 0; x < a.sz[q] && x < byte + 40; ++x)
+                        std::fprintf(stderr, "%s%02x", x == byte ? ">>" : "", cb[x]);
+                    std::fprintf(stderr, "\n");
+                    return false;
+                }
+                of += a.sz[q];
+                oc += b.sz[q];
+            }
+        }
+        return true;
+    }
+    // this window through the graphs: a fill first - the window's one traversal, cheap, its journal the re-feed
+    // source - then either a bucket hit's re-feed and replay (the fill advanced the window once, the replay is the
+    // one execution that answers it) or the recap: the fill's advance rolled back by a snapshot, the window
+    // captured from its own start, the capture's journals audited against the fill's, the capture promoted and run.
+    // When nothing of that can be trusted, the eager path (from the restored start - the window advances once
+    // whichever way it runs).  One GPU: the head's stream alone.  The threads form: every member's thread fills or
+    // captures its own device's stream, its own journal, into its own graph of the bucket - the members' hand-offs
+    // and all-reduces are flag spins the kernels resolve at execution, the host-mapped sequences the fill re-feeds
+    // - and a replay launches every member's graph, the lead's first.  false only on a real error
     bool graphs_run(int64_t p0, int T, std::string& err) {
         ++graphs_win_n;   // (the toggle's count: this window asked for graphs, whichever way it ran)
         if (par) {   // (the threads form: every window - the capture's and every replay's - its own seq, the
@@ -24140,90 +24239,108 @@ struct Model::Impl {
             if (!b.mem.empty() && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
                 b.phase == ph)
                 w = &b;
-        // the window's ONE traversal, in capture mode: the host path runs once (its window-scoped bookkeeping - the
-        // compressor's partial groups, the rings' cursors, the mailboxes' sequences - advancing exactly once, as the
-        // eager path's does), every launch recorded into the scratch's journals.  A bucket hit replays its old exec
-        // re-fed from the scratch's journal (the scratch's own graph discarded); a shape the bucket will not hold,
-        // or no bucket at all, promotes the scratch itself.  The old fill-then-recapture double traversal is what
-        // the recap hangs were: the fill advanced the window's bookkeeping and the re-capture advanced it again, and
-        // the window after a recap - replayed or eager - waited on a state two windows ahead (measured: ar +160 for
-        // one window's all-reduces, the hang at the next window, eager or not)
-        gscratch = GraphWin();
-        gscratch.mem.assign(devs.size(), GraphMem());
-        for (int di : members) gscratch.mem[(size_t) di].dev = di;
-        std::vector<std::string> cerrs(devs.size());
-        traverse(graphs::Mode::kCapture, gscratch, cerrs);
-        bool ok = true;
-        for (const std::string& e : cerrs)
-            if (!e.empty()) ok = false;
-        auto scrap = [&]() {   // (the scratch's graphs die in their member's own context, their journals released)
-            for (GraphMem& sm : gscratch.mem) {
-                if (sm.g == nullptr && sm.x == nullptr) continue;
-                cudaSetDevice(devs[(size_t) sm.dev].id);
-                if (sm.x != nullptr) cudaGraphExecDestroy(sm.x);
-                if (sm.g != nullptr) cudaGraphDestroy(sm.g);
+        // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
+        // does, and a recap's capture - the only other traversal a window ever runs - restores it first and advances
+        // it once again from this same start, the eager path's own count (the fields are GraphSnap's; the story of
+        // what else a traversal touches and why it needs no snapshot is at the struct)
+        GraphSnap sn;
+        sn.dev.resize(devs.size());
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& e = devs[di];
+            sn.dev[di].ar_seq = e.ar_seq;
+            sn.dev[di].head_seq = e.head_seq;
+            sn.dev[di].pf_tok = e.pf_tok;
+            sn.dev[di].q_fin_n = e.q_fin_n;
+            sn.dev[di].q_fin_on = e.q_fin_on;
+            sn.dev[di].q_fin = e.q_fin;
+        }
+        sn.d_xseq = d_xseq;
+        sn.mk_seq = mk_seq;
+        auto restore = [&]() {
+            for (size_t di = 0; di < devs.size() && di < sn.dev.size(); ++di) {
+                Dev& e = devs[di];
+                e.ar_seq = sn.dev[di].ar_seq;
+                e.head_seq = sn.dev[di].head_seq;
+                e.pf_tok = sn.dev[di].pf_tok;
+                e.q_fin_n = sn.dev[di].q_fin_n;
+                e.q_fin_on = sn.dev[di].q_fin_on;
+                e.q_fin = sn.dev[di].q_fin;
             }
-            gscratch = GraphWin();
+            d_xseq = sn.d_xseq;
+            mk_seq = sn.mk_seq;
         };
-        if (!ok) {
-            // the traversal or its capture would not run: the eager path decides which - a real error fails the
-            // same way, a capture-hostile call runs fine, and a few of those disarm graphs.  (A capture that never
-            // began advanced nothing; one that failed midway has, and the eager retry runs the window again - rare,
-            // named below under the debug, and the capfails budget keeps it from looping)
+        // the window's ONE traversal, and it a fill: the same host path with the launches suppressed - every
+        // parameter recomputed by the code that owns it, journaled for the re-feed, no graph built or destroyed.  A
+        // bucket hit re-feeds its old exec from this journal and replays it: the fill advanced the window's
+        // bookkeeping exactly once, and the replay is the one execution that answers it (the fill's copies and
+        // events run - the launches alone are suppressed - writing the very bytes the replay's own nodes write
+        // again).  A shape the bucket will not hold, or no bucket at all, takes the recap below: restore, capture,
+        // audit, promote.  The double traversal the recap hangs were (the fill's advance and the re-capture's, ar
+        // +160 for a window's worth of 80) is held to one advance by the restore; the capture-first shape this
+        // replaces held it by capturing every replay window whole - ~1600 nodes built and thrown away a window,
+        // the quiet-host band's -5..-27%
+        gfill = GraphWin();
+        gfill.mem.assign(devs.size(), GraphMem());
+        for (int di : members) gfill.mem[(size_t) di].dev = di;
+        std::vector<std::string> ferrs(devs.size());
+        traverse(graphs::Mode::kFill, gfill, ferrs);
+        bool fok = true;
+        for (const std::string& e : ferrs)
+            if (!e.empty()) fok = false;
+        if (!fok) {
+            // the host path itself would not run: a real error, the eager path fails the same way (nothing is
+            // capture-shaped about a fill).  The fill may have advanced part of the window on its way there:
+            // restore, and the eager retry runs it once, whole.  A quirk that only a fill trips - the eager retry
+            // then succeeds - is budgeted like a capture refusal, three and graphs disarm
             if (graphs_debug())
-                for (size_t di = 0; di < cerrs.size(); ++di)
-                    if (!cerrs[di].empty())
-                        std::fprintf(stderr, "ds4: graphs: member %zu's capture did not take: %s\n", di,
-                                     cerrs[di].c_str());
-            scrap();
+                for (size_t di = 0; di < ferrs.size(); ++di)
+                    if (!ferrs[di].empty())
+                        std::fprintf(stderr, "ds4: graphs: member %zu's fill did not run: %s\n", di,
+                                     ferrs[di].c_str());
+            restore();
             if (!eager()) return false;
-            if (++graphs_capfails >= 3) disarm("a captured window would not run (the debug names the refusal)");
+            if (++graphs_capfails >= 3) disarm("a window's fill would not run (the debug names the refusal)");
             return true;
         }
         // (MAYA_DS4_GRAPHS_FUSE=N, a test hook, unset: off: from the Nth refill on a static site's shape is bent -
-        // the shape must refuse, the scratch promoted, and with the bend every window the disarm must come within
-        // kGraphReCap windows and decode continue eager and correct.  Shapes are compared only: nothing bent is
-        // ever fed to the device)
+        // the shape must refuse, the window recap, and with the bend every window the disarm must come within
+        // kGraphReCap windows and decode continue eager and correct - every one of those recap windows audited
+        // whole, the hook a full-coverage run of the safety net.  Shapes are compared only: nothing bent is ever
+        // fed to the device, and the bend is un-bent before the recap's audit reads the journal)
         static const int fuse = [] {
             const char* v = ds4_env("MAYA_DS4_GRAPHS_FUSE");
             return v != nullptr ? std::max(1, std::atoi(v)) : 0;
         }();
         graphs::Entry* bent = nullptr;
         if (fuse > 0 && ++graphs_fuse_n >= (unsigned) fuse)
-            for (size_t be = 0; be < gscratch.mem[0].jr.e.size(); ++be)
-                if (!gscratch.mem[0].jr.e[be].dyn) {
-                    gscratch.mem[0].jr.e[be].grid.x ^= 1u;   // (a static site's grid, a shape the bucket
-                    bent = &gscratch.mem[0].jr.e[be];   //  cannot hold - bent for the comparison alone: un-bent
-                    bent_ix = (int) be;   //  before the scratch's journal becomes a bucket's reference)
+            for (size_t be = 0; be < gfill.mem[0].jr.e.size(); ++be)
+                if (!gfill.mem[0].jr.e[be].dyn) {
+                    gfill.mem[0].jr.e[be].grid.x ^= 1u;   // (a static site's grid, a shape the bucket
+                    bent = &gfill.mem[0].jr.e[be];   //  cannot hold - bent for the comparison alone: un-bent
+                    bent_ix = (int) be;   //  before the recap's audit reads this journal)
                     if (graphs_debug())
                         std::fprintf(stderr, "ds4: graphs fuse: bent entry %zu of %zu (grid now %u)\n", be,
-                                     gscratch.mem[0].jr.e.size(), gscratch.mem[0].jr.e[be].grid.x);
+                                     gfill.mem[0].jr.e.size(), gfill.mem[0].jr.e[be].grid.x);
                     break;
                 }
         if (w != nullptr) {
             // the bucket holds the window's shape: its execs replay, re-fed every dynamic site's node with the
-            // values this window's own traversal staged (the shape - the same kernels in the same order, each
-            // static site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
+            // values this window's own fill staged (the shape - the same kernels in the same order, each static
+            // site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
             bool held = true;
             for (GraphMem& m : w->mem) {
                 if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must ask nothing
-                    if (!gscratch.mem[(size_t) m.dev].jr.e.empty()) held = false;   //  of it either, or the shape
-                    continue;   //  moved and the scratch is promoted below)
+                    if (!gfill.mem[(size_t) m.dev].jr.e.empty()) held = false;   //  of it either, or the shape
+                    continue;   //  moved and the window recaps below)
                 }
                 cudaSetDevice(devs[(size_t) m.dev].id);   // (its member's context first: an exec's re-feeds belong
-                if (!(held = !gscratch.mem[(size_t) m.dev].jr.bad &&
-                      graphs_refill(m, gscratch.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
+                if (!(held = !gfill.mem[(size_t) m.dev].jr.bad &&
+                      graphs_refill(m, gfill.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
             }
             if (held) {
-                for (int di : members) {   // (the scratch's graphs ran nothing and become nothing - the old bucket's
-                    GraphMem& sm = gscratch.mem[(size_t) di];   //  execs answer this window)
-                    if (sm.g != nullptr) {
-                        cudaSetDevice(devs[(size_t) di].id);
-                        cudaGraphDestroy(sm.g);
-                        sm.g = nullptr;
-                    }
-                    sm.jr.e.clear();
-                    sm.jr.a.clear();
+                for (int di : members) {   // (the fill's journals spent - the window re-fed, the old bucket's execs
+                    gfill.mem[(size_t) di].jr.e.clear();   //  answer it; there was never a graph of it to drop)
+                    gfill.mem[(size_t) di].jr.a.clear();
                 }
                 if (graphs_debug())   // (a bring-up trace: every member's launch of this window's replay - a hang
                     for (GraphMem& m : w->mem)   //  localizes to its last printed line; the all-reduce counter with
@@ -24244,35 +24361,78 @@ struct Model::Impl {
                              "T %u phase %llx (seq %u, %d recap%s)\n", (long long) p0, T,
                              (unsigned long long) ph, w->T, (unsigned long long) w->phase, w->seq,
                              graphs_recaps, graphs_recaps == 1 ? "" : "s");
-            // the shape left the bucket's: the scratch's capture takes its place - the window's one traversal
-            // already ran, its graph already recorded; nothing is traversed again
+            // the shape left the bucket's: the window recaps - restore, capture, audit, promote
             ++graphs_recaps;
             w_was_recap = true;
             if (graphs_debug())
-                std::fprintf(stderr, "ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), "
-                             "promoting the scratch's capture of win %u\n", graphs_recaps, w->seq, w->T,
-                             (unsigned long long) w->phase, wplan.win);
+                std::fprintf(stderr, "ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), capturing "
+                             "win %u anew\n", graphs_recaps, w->seq, w->T, (unsigned long long) w->phase, wplan.win);
             drop(*w);
             // (a shape that keeps leaving its buckets disarms graphs - but only after this window's promotion
-            //  ran: its one traversal already advanced the window's bookkeeping, and an eager retry would
-            //  advance it again.  The budget is checked after the launch below)
-        } else if (gwins.size() >= (size_t) kGraphWins) {   // (no room: the oldest bucket is evicted - the
-            w = &gwins.front();   //  scratch's traversal already advanced this window, an eager retry would
-            drop(*w);   //  advance it twice; a rare shape is worth an evicted common one)
+            //  ran: the capture below is the window's one advancing traversal on this path, and an eager retry
+            //  would advance it again.  The budget is checked after the launch below)
+        } else if (gwins.size() >= (size_t) kGraphWins) {   // (no room: the oldest bucket is evicted - the window
+            w = &gwins.front();   //  recaps for its own bucket, a rare shape worth an evicted common one)
+            drop(*w);
         } else {
             gwins.emplace_back();
             w = &gwins.back();
         }
-        // the promotion: the scratch's graph a member's becomes the bucket's, its journal the reference (the shape
-        // each entry must hold, the bytes the match tells the nodes by), its window the bucket's first run.
-        // (the fuse hook's bend is un-bent first - whichever way the window got here, a bucket that would not
-        //  hold it or no bucket at all, the journal the nodes must match is the one the traversal staged)
-        if (bent != nullptr) {
-            bent->grid.x ^= 1u;
+        // the recap: the window's shape left its bucket, or never had one.  The fill already advanced the window's
+        // bookkeeping once; the capture that becomes the new bucket's must run from the state the fill started
+        // from - restore, and the capture's traversal advances it once again: one window, one advance, whichever
+        // way it ran.  The capture's journals are then audited against the fill's (graphs_audit): the same start,
+        // the same window, the same host path - anything apart is a field the snapshot missed, named and disarmed,
+        // never silently baked into the bucket every later window of this shape would replay
+        if (bent != nullptr) {   // (the fuse hook's bend forced this path alone: the journal the audit reads is the
+            bent->grid.x ^= 1u;   //  one the traversal staged)
             if (graphs_debug())
                 std::fprintf(stderr, "ds4: graphs fuse: un-bent entry %d (grid back %u)\n", bent_ix,
                              bent->grid.x);
         }
+        restore();
+        gscratch = GraphWin();
+        gscratch.mem.assign(devs.size(), GraphMem());
+        for (int di : members) gscratch.mem[(size_t) di].dev = di;
+        std::vector<std::string> cerrs(devs.size());
+        traverse(graphs::Mode::kCapture, gscratch, cerrs);
+        bool cok = true;
+        for (const std::string& e : cerrs)
+            if (!e.empty()) cok = false;
+        auto scrap = [&]() {   // (the capture's graphs die in their member's own context, their journals released)
+            for (GraphMem& sm : gscratch.mem) {
+                if (sm.g == nullptr && sm.x == nullptr) continue;
+                cudaSetDevice(devs[(size_t) sm.dev].id);
+                if (sm.x != nullptr) cudaGraphExecDestroy(sm.x);
+                if (sm.g != nullptr) cudaGraphDestroy(sm.g);
+            }
+            gscratch = GraphWin();
+        };
+        if (!cok) {
+            // the capture would not take: restore again (a capture that failed midway advanced part of the window
+            // on its way to the refusal), and the eager retry runs it once, whole.  A real error fails the same way
+            // there; a capture-hostile call runs fine, and the capfails budget disarms after a few
+            if (graphs_debug())
+                for (size_t di = 0; di < cerrs.size(); ++di)
+                    if (!cerrs[di].empty())
+                        std::fprintf(stderr, "ds4: graphs: member %zu's capture did not take: %s\n", di,
+                                     cerrs[di].c_str());
+            scrap();
+            restore();
+            if (!eager()) return false;
+            if (++graphs_capfails >= 3) disarm("a captured window would not run (the debug names the refusal)");
+            return true;
+        }
+        for (int di : members)   // (the audit, every promotion path through here: the fill's journals against the
+            if (!graphs_audit(di, gfill.mem[(size_t) di].jr,   //  capture's - a recap, a first window, an eviction
+                             gscratch.mem[(size_t) di].jr)) {   //  alike, the promoted bucket audited whole)
+                scrap();
+                restore();
+                disarm("the recap's capture journals differ from its fill (the audit names the entry)");
+                return eager();
+            }
+        // the promotion: the capture's graph a member's becomes the bucket's, its journal the reference (the shape
+        // each entry must hold, the bytes the match tells the nodes by), its window the bucket's first run
         w->mem.assign(devs.size(), GraphMem());
         for (int di : members) {
             GraphMem& sm = gscratch.mem[(size_t) di];
@@ -24284,6 +24444,7 @@ struct Model::Impl {
             sm.jr.a.clear();
         }
         gscratch = GraphWin();
+        gfill = GraphWin();   // (the fill's journals released - the audit read, the bucket promoted)
         bool any = false;
         for (int di : members) any = any || !w->mem[(size_t) di].jr.e.empty();
         for (int di : members) {
@@ -24299,7 +24460,8 @@ struct Model::Impl {
                                                            : cudaGetErrorString(ie));
                 drop(*w);
                 disarm("a member's graph would not instantiate");
-                return eager();
+                restore();   // (the capture advanced the window once; the eager retry must run it from its start -
+                return eager();   //  twice-advanced is the recap hangs' very shape)
             }
             // the capture's journal becomes the bucket's reference; the journal itself goes back to scratch
             m.cap = std::move(m.jr.e);
@@ -24589,7 +24751,10 @@ struct Model::Impl {
                     compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
                 }
             }
-            Rows lim;
+            // (MAYA_DS4_GRAPHS: the rows arrays here are zero-initialized - only the first T entries are ever set,
+            //  and the graphs' audit compares a dynamic site's staged bytes whole; the rows past the count are inert
+            //  either way, zero now and deterministic)
+            Rows lim{};
             int clen_max = 0;
             for (int t = 0; t < T; ++t) {
                 lim.n[t] = (int) ((p0 + t + 1) / R);
@@ -24638,7 +24803,7 @@ struct Model::Impl {
                     for (int t = 0; t < T; ++t)
                         restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
                     if (l.uses_cand && restrict_) {
-                        Rows cl;   // the candidate positions of each query: its blocks x blk
+                        Rows cl{};   // the candidate positions of each query: its blocks x blk
                         int nmax = 0;
                         for (int t = 0; t < T; ++t) {
                             cl.n[t] = lim.n[t];
@@ -24649,7 +24814,7 @@ struct Model::Impl {
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
-                        Rows tr;
+                        Rows tr{};
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
                             tr.k[t] = lim.k[t];
@@ -24662,7 +24827,7 @@ struct Model::Impl {
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
                         if (l.cand_src) {
-                            Rows cr;
+                            Rows cr{};
                             for (int t = 0; t < T; ++t) {
                                 cr.n[t] = lim.n[t];
                                 cr.k[t] = g.cand_topk;
@@ -24820,7 +24985,7 @@ struct Model::Impl {
             if (!l.mtp)
                 ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
         }
-        AttnRows ar;
+        AttnRows ar{};   // (MAYA_DS4_GRAPHS: zero-initialized - the rows past T inert, the staged bytes deterministic)
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {
                 ar.win0[t] = 0;
