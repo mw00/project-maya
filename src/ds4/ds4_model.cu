@@ -24488,15 +24488,40 @@ struct Model::Impl {
             // values this window's own fill staged (the shape - the same kernels in the same order, each static
             // site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
             bool held = true;
-            for (GraphMem& m : w->mem) {
-                if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must ask nothing
-                    if (!gfill.mem[(size_t) m.dev].jr.e.empty()) held = false;   //  of it either, or the shape
-                    continue;   //  moved and the window recaps below)
+            if (par) {
+                // the threads form: every member's worker re-feeds its own exec, in parallel - the fill each
+                // member's thread just journaled, its own exec its own thread re-feeds (the same worker the
+                // capture must begin and end on: an exec's re-feeds belong to the device that took it).  The
+                // lead did all the members' re-feeds serially once - ~600 SetParams a window on one thread,
+                // and under a busy host that thread alone was the window (the TP2 form behind eager at the
+                // extremes); the members' workers already hold the fills, and the re-feeds join them there.
+                // The barrier is the workers' own submit / wait - the fills' and the captures' handshake, no
+                // new mechanism - and the verdicts come back a member a flag
+                std::vector<char> okd(devs.size(), 1);
+                for (int di : members)
+                    workers[(size_t) di]->submit([this, di, &w, &okd] {
+                        GraphMem& m = w->mem[(size_t) di];
+                        if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must
+                            if (!gfill.mem[(size_t) di].jr.e.empty()) okd[(size_t) di] = 0;   //  ask nothing of it
+                            return;   //  either, or the shape moved and the window recaps)
+                        }
+                        cudaSetDevice(devs[(size_t) di].id);
+                        if (gfill.mem[(size_t) di].jr.bad || !graphs_refill(m, gfill.mem[(size_t) di].jr))
+                            okd[(size_t) di] = 0;
+                    });
+                for (auto& wk : workers) wk->wait();
+                for (char o : okd)
+                    if (!o) held = false;
+            } else
+                for (GraphMem& m : w->mem) {
+                    if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must ask nothing
+                        if (!gfill.mem[(size_t) m.dev].jr.e.empty()) held = false;   //  of it either, or the shape
+                        continue;   //  moved and the window recaps below)
+                    }
+                    cudaSetDevice(devs[(size_t) m.dev].id);   // (its member's context first: an exec's re-feeds belong
+                    if (!(held = !gfill.mem[(size_t) m.dev].jr.bad &&
+                          graphs_refill(m, gfill.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
                 }
-                cudaSetDevice(devs[(size_t) m.dev].id);   // (its member's context first: an exec's re-feeds belong
-                if (!(held = !gfill.mem[(size_t) m.dev].jr.bad &&
-                      graphs_refill(m, gfill.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
-            }
             if (held) {
                 for (int di : members) {   // (the fill's journals spent - the window re-fed, the old bucket's execs
                     gfill.mem[(size_t) di].jr.e.clear();   //  answer it; there was never a graph of it to drop)
