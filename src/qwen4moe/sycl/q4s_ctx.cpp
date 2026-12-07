@@ -294,6 +294,20 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.graphs = false;
 #endif
         di.lds_max       = d.d.get_info<sycl::info::device::local_mem_size>();
+        di.smem_per_sm   = di.lds_max;
+        di.smem_optin    = di.lds_max;
+        di.l2_bytes      = d.d.get_info<sycl::info::device::global_mem_cache_size>();
+        {
+            q4_gpu_caps c{};
+            c.hw_n_cu        = di.n_cu;
+            c.n_cu           = di.n_cu;
+            c.warp           = di.warp;
+            c.smem_per_block = (size_t) di.lds_max;
+            c.smem_per_sm    = (size_t) di.smem_per_sm;
+            c.smem_optin     = (size_t) di.smem_optin;
+            c.l2_bytes       = (size_t) di.l2_bytes;
+            di.caps          = q4_gpu_caps_finalize(c);
+        }
 
         // the probe: the device must run sub-groups of Q4_SYCL_SG of consecutive work-items
         const std::vector<size_t> sgs = d.d.get_info<sycl::info::device::sub_group_sizes>();
