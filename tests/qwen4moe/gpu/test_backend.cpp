@@ -737,7 +737,102 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
             gpu->seq_free(ref);
             std::printf("  %-28s bit for bit (5 rounds + refusals)\n", "verify window");
         }
-        // taps: one row per input of the last append, per layer
+    // embedding rows (pictures: M-RoPE 2-D positions, shifted trailing tokens, chunking, state save/read, refusals)
+    if (full) {
+        CHECK(gpu->info().embd_input, "%s: GPU backend reports embd_input = false", name.c_str());
+        const int64_t E = (int64_t) m->hp().n_embd;
+        const int32_t ny = 2, nx = 3, n_pic = ny * nx;
+        std::vector<float> pic((size_t) (n_pic * E));
+        for (int64_t i = 0; i < n_pic * E; ++i) {
+            pic[(size_t) i] = 0.05f * std::sin((float) (i * 13 + 7) * 0.17f);
+        }
+        const std::vector<int32_t> pre = {1, 2, 3};
+        const int32_t              p0  = (int32_t) pre.size();
+        std::vector<int32_t>       epos((size_t) (n_pic * 4));
+        for (int32_t y = 0; y < ny; ++y) {
+            for (int32_t x = 0; x < nx; ++x) {
+                const size_t k = (size_t) (y * nx + x) * 4u;
+                epos[k + 0u]   = p0;
+                epos[k + 1u]   = p0 + y;
+                epos[k + 2u]   = p0 + x;
+                epos[k + 3u]   = 0;
+            }
+        }
+        const int32_t              next_p = p0 + std::max(ny, nx);
+        const std::vector<int32_t> post   = {4, 5, 6};
+        const std::vector<int32_t> tpos   = {next_p, next_p + 1, next_p + 2};
+
+        auto run_pic = [&](q4::backend & b, int32_t seq, int64_t chunk) {
+            append(b, seq, pre, q4::logits_mode::none);
+            q4::seq_input ei;
+            ei.n    = n_pic;
+            ei.embd = pic.data();
+            ei.pos  = epos.data();
+            q4::append_options eo;
+            eo.logits = q4::logits_mode::none;
+            eo.chunk  = chunk;
+            b.append(seq, ei, eo);
+            q4::seq_input ti;
+            ti.n      = (int64_t) post.size();
+            ti.tokens = post.data();
+            ti.pos    = tpos.data();
+            q4::append_options to;
+            to.logits = q4::logits_mode::all;
+            std::vector<float> out;
+            to.logits_out = &out;
+            to.chunk      = chunk;
+            b.append(seq, ti, to);
+            return out;
+        };
+
+        const int32_t se_c = cpu->seq_new();
+        const int32_t se_g = gpu->seq_new();
+        const std::vector<float> lc = run_pic(*cpu, se_c, 0);
+        const std::vector<float> lg = run_pic(*gpu, se_g, 0);
+        check_n("embd_input rows", compare(lg, lc, m->hp().n_vocab), eps);
+        CHECK(greedy(lg, m->hp().n_vocab) == greedy(lc, m->hp().n_vocab),
+              "%s: embd_input argmax differs from CPU reference", name.c_str());
+
+        // chunked embedding append + state save/read round-trip after a picture
+        const int32_t se_g2 = gpu->seq_new();
+        const std::vector<float> lg2 = run_pic(*gpu, se_g2, 2);
+        CHECK(compare(lg2, lg, m->hp().n_vocab).same, "%s: chunked embd_input differs from unchunked", name.c_str());
+        gpu->seq_free(se_g2);
+        std::vector<uint8_t> sb;
+        gpu->seq_write(se_g, sb);
+        const int32_t se_g3 = gpu->seq_new();
+        gpu->seq_read(se_g3, sb.data(), sb.size());
+        const std::vector<float> cont1 = append(*gpu, se_g, {7, 8}, q4::logits_mode::all);
+        const std::vector<float> cont2 = append(*gpu, se_g3, {7, 8}, q4::logits_mode::all);
+        CHECK(compare(cont2, cont1, m->hp().n_vocab).same,
+              "%s: state save/read after embd_input continues with different bits", name.c_str());
+
+        // refusals: embedding rows without pos, both tokens and embd, verify_window on embd
+        std::string why;
+        {
+            q4::seq_input bad;
+            bad.n    = 1;
+            bad.embd = pic.data();
+            CHECK(refused([&] { gpu->append(se_g, bad, {}); }, why), "%s: embd without pos was accepted", name.c_str());
+            bad.tokens = pre.data();
+            bad.pos    = epos.data();
+            CHECK(refused([&] { gpu->append(se_g, bad, {}); }, why), "%s: tokens+embd together was accepted",
+                  name.c_str());
+            q4::seq_input wbad;
+            wbad.n    = 2;
+            wbad.embd = pic.data();
+            wbad.pos  = epos.data();
+            q4::append_options wopt;
+            wopt.verify_window = true;
+            CHECK(refused([&] { gpu->append(se_g, wbad, wopt); }, why), "%s: verify_window on embd was accepted",
+                  name.c_str());
+        }
+        cpu->seq_free(se_c);
+        gpu->seq_free(se_g);
+        gpu->seq_free(se_g3);
+    }
+
+    // taps: one row per input of the last append, per layer
         CHECK(gpu->tap_layers({0, 1}), "%s: tap_layers", name.c_str());
         append(*gpu, s3, {5, 6}, q4::logits_mode::none);
         std::vector<float> tr;

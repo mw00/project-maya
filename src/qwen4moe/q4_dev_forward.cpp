@@ -763,11 +763,8 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
         // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
-        if (st.flags & q4_step_embd) {
-            throw error("GPU backend: embedding rows are not built yet");
-        }
-        if (!(st.flags & q4_step_tok_rows)) {
-            throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+        if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
+            throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
         }
         q4a_fb e = fb0(q4fb_embed);
         e.n      = (int32_t) d.E;

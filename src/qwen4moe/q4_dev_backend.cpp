@@ -6,8 +6,9 @@
 // q4_dev_ops it is given: the CUDA/HIP one (gpu/q4g_backend.cu: make_gpu_backend), or the CPU emulation's in the tests.
 //
 // Step 1 of G12 (one device; the routed experts that do not fit VRAM in RAM or read from the drive, and the KV pages
-// in RAM from 64K up: q4_dev_tiers.h): F32, F16 and Q8_0 KV; token inputs (embedding rows are refused: the
-// backend says embd_input = false); restore points are host copies of the state block; the MTP block of the model
+// in RAM from 64K up: q4_dev_tiers.h): F32, F16 and Q8_0 KV; token inputs and embedding rows (pictures: embd_input =
+// true, with 4-int M-RoPE positions for embedding rows and optional 1-int positions for tokens); restore points are
+// host copies of the state block; the MTP block of the model
 // file alongside the trunk and draft()/draft_p() as one draft step per token (design 6.4; the draft sampler on the
 // host, over the logits row read back).
 //
@@ -386,7 +387,7 @@ class dev_backend final : public q4::backend {
         info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
         info_.experts_vram  = n_tier[0];
         info_.experts_ram   = n_tier[1];
-        info_.embd_input    = false;
+        info_.embd_input    = true;
         info_.mtp           = mtp_;
         info_.verify_window = win_cap_;
         if (mtp_) {
@@ -605,6 +606,17 @@ class dev_backend final : public q4::backend {
         apply_state(seq, v);
         upload_kraw(seq, v);
         seqs_[(size_t) seq].cells = read_cells(v);
+        if (v.n > 0) {
+            std::vector<int32_t> cp((size_t) v.n * 3u);
+            const q4_cells &     cells = seqs_[(size_t) seq].cells;
+            for (int64_t i = 0; i < v.n; ++i) {
+                cp[(size_t) i * 3u + 0u] = cells[i].t;
+                cp[(size_t) i * 3u + 1u] = cells[i].y;
+                cp[(size_t) i * 3u + 2u] = cells[i].x;
+            }
+            ops_->copy(L_, f_.cell_pos + (int64_t) seq * (int64_t) info_.n_ctx * 3, cp.data(),
+                       cp.size() * sizeof(int32_t));
+        }
         if (win_seq_ == seq) {
             win_seq_ = -1;
         }
@@ -622,22 +634,43 @@ class dev_backend final : public q4::backend {
         q4::append_result res;
         seq_t &           S    = seqs_[(size_t) seq];
         const int64_t     len0 = S.cells.size();
-        if (in.n < 0 || (in.n > 0 && in.tokens == nullptr && in.embd == nullptr)) {
-            throw error("append: malformed input");
+        if (in.n < 0) {
+            throw error("append: a negative input count");
         }
-        if (in.embd != nullptr) {
-            throw error("append: this backend does not take embedding rows yet");
+        if (in.n > 0 && (in.tokens == nullptr) == (in.embd == nullptr)) {
+            throw error("append: give either tokens or embedding rows");
         }
-        if (in.pos != nullptr) {
-            throw error("append: token inputs take no positions");
+        if (in.embd != nullptr && in.pos == nullptr) {
+            throw error("append: embedding rows need their positions");
         }
         if (len0 + in.n > info_.n_ctx) {
             throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
                         std::to_string(info_.n_ctx));
         }
-        for (int64_t i = 0; i < in.n; ++i) {
-            if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
-                throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
+        if (in.tokens != nullptr) {
+            int32_t prev_pos = S.cells.pos_max();
+            for (int64_t i = 0; i < in.n; ++i) {
+                if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                    throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
+                }
+                if (in.pos != nullptr) {
+                    const int32_t t = in.pos[i];
+                    if (t < 0 || t <= prev_pos) {
+                        throw error("append: token position " + std::to_string(t) + " does not come after " +
+                                    std::to_string(prev_pos));
+                    }
+                    prev_pos = t;
+                }
+            }
+        } else if (in.embd != nullptr) {
+            int32_t prev_pos = S.cells.pos_max();
+            for (int64_t i = 0; i < in.n; ++i) {
+                const int32_t t = in.pos[4 * i];
+                if (t < 0 || t < prev_pos) {
+                    throw error("append: embedding row position " + std::to_string(t) + " comes before " +
+                                std::to_string(prev_pos));
+                }
+                prev_pos = t;
             }
         }
         int64_t prev = len0;
@@ -648,6 +681,9 @@ class dev_backend final : public q4::backend {
             prev = s;
         }
         if (opt.verify_window) {
+            if (in.embd != nullptr) {
+                throw error("append: verify window takes tokens only");
+            }
             if (win_cap_ < 2 || f_.win == nullptr) {
                 throw error("append: this backend has no verify window");
             }
@@ -699,10 +735,16 @@ class dev_backend final : public q4::backend {
                     n_out = 1;
                 }
                 q4_step_input si;
-                si.T      = T;
-                si.tokens = in.tokens + done;
-                si.n_out  = n_out;
-                si.slot   = seq;
+                si.T = T;
+                if (in.tokens != nullptr) {
+                    si.tokens = in.tokens + done;
+                    si.pos    = in.pos != nullptr ? in.pos + done : nullptr;
+                } else {
+                    si.embd = in.embd + done * (int64_t) info_.n_embd;
+                    si.pos  = in.pos + 4 * done;
+                }
+                si.n_out = n_out;
+                si.slot  = seq;
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window | (win_rows_ ? q4_step_win_rows : 0) : 0);
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
