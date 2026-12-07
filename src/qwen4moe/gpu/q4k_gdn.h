@@ -70,7 +70,8 @@ Q4_HD size_t q4k_gdn_lds_round(size_t floats) {
 }
 
 Q4_HD size_t q4k_gdn_scan_lds_bytes(int S) {
-    return q4k_gdn_lds_round((size_t) 4 * (size_t) S) + q4k_gdn_lds_round((size_t) 2 * Q4K_GDN_NT);
+    const size_t tb = S <= 128 ? 8u : 4u;
+    return q4k_gdn_lds_round(2u * tb * (size_t) (2 * S)) + q4k_gdn_lds_round(4u * tb);
 }
 
 Q4_HD size_t q4k_gdn_wy_mat_lds_bytes() {
@@ -218,27 +219,23 @@ Q4_DEV void q4k_gdn_prep(const q4_item & it, unsigned char * lds, const q4a_gdn 
 // ---------------------------------------------------------------------------------------------------------------
 // gdn_scan
 
-// q4_sum16's tree (design 5.3) over 16 lane values in group-local memory: the bits q4_sum16 gives lane 0 (and every
-// lane), without the four shuffle rounds
-Q4_DEV float q4k_gdn_sum16(const float * p) {
-    return (((p[0] + p[8]) + (p[4] + p[12])) + ((p[2] + p[10]) + (p[6] + p[14]))) +
-           (((p[1] + p[9]) + (p[5] + p[13])) + ((p[3] + p[11]) + (p[7] + p[15])));
-}
-
 template <int NT, int R>
 Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_gdn_scan: 64 to Q4_NT_MAX threads, a multiple of 64");
     constexpr int S = 16 * R;  // q4_seg_len(S) = R: lane l holds the canonical segment l of every row dot
     static_assert(R >= 1 && R <= 32 && S % (NT / 16) == 0, "q4k_gdn_scan: S = 16 R, the work-group in one head");
-    constexpr int RW = NT / 16;                 // rows per work-group
-    constexpr int PF = (2 * S + NT - 1) / NT;   // k and q values each thread stages per token
-    const int     T  = a.seq.step->T;
+    constexpr int RW  = NT / 16;  // rows per work-group
+    constexpr int TB  = S <= 128 ? 8 : 4;
+    constexpr int KQS = TB * 2 * S;
+    constexpr int PF  = (KQS + NT - 1) / NT;
+    const int     T   = a.seq.step->T;
     if (T <= 0) {
         return;
     }
-    float * kq  = q4_lds_take<float>(lds, 4 * S);        // [2][k | q], token t in half t & 1
-    float * red = q4_lds_take<float>(lds, 2 * RW * 16);  // [2][row][lane]: the lane sums of d and of o
+    float * kq = q4_lds_take<float>(lds, (size_t) (2 * KQS));  // [2][TB][k | q]
+    float * gb = q4_lds_take<float>(lds, (size_t) (4 * TB));   // [2][2 * TB]: eg[TB], bt[TB]
 
+    const int tid = it.tid();
     const int g   = q4_group16(it);
     const int r0  = it.bx() * RW;
     const int row = r0 + g;
@@ -257,85 +254,107 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
         m[e] = M[e];
     }
     const float scale = 1.0f / q4_sqrtf((float) S);
-    float *     rd    = red + g * 16;            // this row's lane sums of d
-    float *     ro    = red + RW * 16 + g * 16;  // ... and of o
 
-    // value e of the staged [k | q] of token t
-    const auto kq_at = [&](int t, int e) {
-        const float * xt = a.x + (size_t) t * (size_t) cd;
-        return e < S ? xt[kd + kh * S + e] : xt[kh * S + e - S];
-    };
-    Q4_UNROLL
-    for (int p = 0; p < PF; ++p) {
-        const int e = it.tid() + p * NT;
-        if (e < 2 * S) {
-            kq[e] = kq_at(0, e);
-        }
-    }
-    float g_n = a.g[h], b_n = a.beta[h], v_n = a.x[2 * kd + h * S + j];
-    q4_sync(it);
-
-    for (int t = 0; t < T; ++t) {
-        const float * buf = kq + (t & 1) * 2 * S;
-        float *       nxt = kq + ((t + 1) & 1) * 2 * S;
-        const float * kk  = buf + l * R;
-        const float * qq  = buf + S + l * R;
-        const float   eg  = q4x_expf(g_n);
-        const float   bt  = b_n;
-        const float   vj  = v_n;
-        // the next token's inputs, loaded while this one is computed
-        float pf[PF];
+    auto load_kq_batch = [&](int t_base, float (&dst)[PF]) {
         Q4_UNROLL
         for (int p = 0; p < PF; ++p) {
-            pf[p] = 0.0f;
-        }
-        if (t + 1 < T) {
-            Q4_UNROLL
-            for (int p = 0; p < PF; ++p) {
-                const int e = it.tid() + p * NT;
-                pf[p]       = e < 2 * S ? kq_at(t + 1, e) : 0.0f;
+            const int idx = tid + p * NT;
+            if (idx < KQS) {
+                const int b  = idx / (2 * S);
+                const int e  = idx - b * (2 * S);
+                const int tt = t_base + b;
+                if (tt < T) {
+                    const float * xt = a.x + (size_t) tt * (size_t) cd;
+                    dst[p]           = e < S ? xt[kd + kh * S + e] : xt[kh * S + e - S];
+                } else {
+                    dst[p] = 0.0f;
+                }
+            } else {
+                dst[p] = 0.0f;
             }
-            g_n = a.g[(size_t) (t + 1) * a.Hv + h];
-            b_n = a.beta[(size_t) (t + 1) * a.Hv + h];
-            v_n = a.x[(size_t) (t + 1) * cd + 2 * kd + h * S + j];
+        }
+    };
+    auto store_kq_batch = [&](int half, const float (&src)[PF]) {
+        float * out = kq + (size_t) half * (size_t) KQS;
+        Q4_UNROLL
+        for (int p = 0; p < PF; ++p) {
+            const int idx = tid + p * NT;
+            if (idx < KQS) {
+                out[idx] = src[p];
+            }
+        }
+    };
+    auto stage_gb = [&](int half, int t_base) {
+        if (tid < TB) {
+            const int tt = t_base + tid;
+            float *   gh = gb + half * (2 * TB);
+            gh[tid]      = tt < T ? q4x_expf(a.g[(size_t) tt * (size_t) a.Hv + h]) : 0.0f;
+            gh[TB + tid] = tt < T ? a.beta[(size_t) tt * (size_t) a.Hv + h] : 0.0f;
+        }
+    };
+
+    float pf[PF];
+    load_kq_batch(0, pf);
+    store_kq_batch(0, pf);
+    stage_gb(0, 0);
+    q4_sync(it);
+
+    int half = 0;
+    for (int t0 = 0; t0 < T; t0 += TB) {
+        const int n_tok = q4_min(TB, T - t0);
+        const int tn    = t0 + TB;
+        if (tn < T) {
+            load_kq_batch(tn, pf);
+        }
+        float vb[TB];
+        Q4_UNROLL
+        for (int b = 0; b < TB; ++b) {
+            vb[b] = b < n_tok ? a.x[(size_t) (t0 + b) * (size_t) cd + 2 * kd + h * S + j] : 0.0f;
         }
 
-        float acc = 0.0f;
-        Q4_UNROLL
-        for (int e = 0; e < R; ++e) {
-            m[e] = m[e] * eg;
-            acc  = q4x_fma(m[e], kk[e], acc);
-        }
-        rd[l] = acc;
-        q4_sync(it);  // the lane sums of d; the o sums of token t - 1 were read before it
-        const float d     = q4k_gdn_sum16(rd);
-        const float delta = (vj - d) * bt;
-        acc               = 0.0f;
-        Q4_UNROLL
-        for (int e = 0; e < R; ++e) {
-            m[e] = m[e] + kk[e] * delta;
-            acc  = q4x_fma(m[e], qq[e], acc);
-        }
-        if (a.st.win != nullptr && t + 1 < T) {
-            float * Mw = q4a_gdn_ssm_win(a, t) + (size_t) row * S + (size_t) l * R;
+        const float * cur_kq = kq + (size_t) half * (size_t) KQS;
+        const float * cur_gb = gb + half * (2 * TB);
+        for (int b = 0; b < n_tok; ++b) {
+            const float * kk = cur_kq + (size_t) b * (size_t) (2 * S) + l * R;
+            const float * qq = kk + S;
+            const float   eg = cur_gb[b];
+            const float   bt = cur_gb[TB + b];
+            const float   vj = vb[b];
+            float         kv[R];
+            float         acc = 0.0f;
             Q4_UNROLL
             for (int e = 0; e < R; ++e) {
-                Mw[e] = m[e];
+                kv[e] = kk[e];
+                m[e]  = m[e] * eg;
+                acc   = q4x_fma(m[e], kv[e], acc);
             }
-        }
-        ro[l] = acc;
-        if (t + 1 < T) {
+            const float d     = q4_sum16(it, acc);
+            const float delta = (vj - d) * bt;
+            acc               = 0.0f;
             Q4_UNROLL
-            for (int p = 0; p < PF; ++p) {
-                const int e = it.tid() + p * NT;
-                if (e < 2 * S) {
-                    nxt[e] = pf[p];  // the other half: its last reads (token t - 1) were before the barrier above
+            for (int e = 0; e < R; ++e) {
+                m[e] = m[e] + kv[e] * delta;
+                acc  = q4x_fma(m[e], qq[e], acc);
+            }
+            if (a.st.win != nullptr && t0 + b + 1 < T) {
+                float * Mw = q4a_gdn_ssm_win(a, t0 + b) + (size_t) row * S + (size_t) l * R;
+                Q4_UNROLL
+                for (int e = 0; e < R; ++e) {
+                    Mw[e] = m[e];
                 }
             }
+            const float o = q4_sum16(it, acc);
+            if (l == 0) {
+                a.o[(size_t) (t0 + b) * (size_t) vd + (size_t) (h * S + j)] = o * scale;
+            }
         }
-        q4_sync(it);  // the lane sums of o and the next token's k and q; the d sums were read before it
-        if (l == 0) {
-            a.o[(size_t) t * (size_t) vd + (size_t) (h * S + j)] = q4k_gdn_sum16(ro) * scale;
+
+        if (tn < T) {
+            const int nxt = half ^ 1;
+            store_kq_batch(nxt, pf);
+            stage_gb(nxt, tn);
+            q4_sync(it);
+            half = nxt;
         }
     }
     Q4_UNROLL
