@@ -21,10 +21,12 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
         return false;
     }
+    static q4g_cuda_cap_cache c_f32;
+    static q4g_cuda_cap_cache c_other;
     if (a.kv.kv_type == q4a_kv_f32) {
-        return q4g_cuda_kernel_capable(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, 70, q4k_attn_pf_lds<true>());
+        return c_f32.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, 70, q4k_attn_pf_lds<true>());
     }
-    return q4g_cuda_kernel_capable(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, 70, q4k_attn_pf_lds<false>());
+    return c_other.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, 70, q4k_attn_pf_lds<false>());
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
         return false;

@@ -60,7 +60,8 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_pftc_volta_entry(const q4a_pf_tc a) {
 }
 
 bool q4g_pf_tc_ampere_ready() {
-    return q4g_cuda_kernel_capable(&q4k_pftc_ampere_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ4_XS>, 80);
+    static q4g_cuda_cap_cache c;
+    return c.query(&q4k_pftc_ampere_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ4_XS>, 80);
 }
 #endif
 
@@ -68,8 +69,9 @@ bool q4g_pf_tc_ampere_ready() {
 
 bool q4g_pf_tc_supported() {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache c_volta;
     return q4g_pf_tc_ampere_ready() ||
-           q4g_cuda_kernel_capable(&q4k_pftc_volta_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ1_S>, 70);
+           c_volta.query(&q4k_pftc_volta_entry<Q4_PFTC_NT, Q4_PFTC_A_BM, q4::T_IQ1_S>, 70);
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success)) {

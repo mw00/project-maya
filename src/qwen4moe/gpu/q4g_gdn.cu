@@ -133,8 +133,10 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a) {
     if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
         return false;
     }
-    return q4g_cuda_kernel_capable(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_mat_tc_lds()) &&
-           q4g_cuda_kernel_capable(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_state_tc_lds());
+    static q4g_cuda_cap_cache c_mat;
+    static q4g_cuda_cap_cache c_state;
+    return c_mat.query(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_mat_tc_lds()) &&
+           c_state.query(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_state_tc_lds());
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
         return false;

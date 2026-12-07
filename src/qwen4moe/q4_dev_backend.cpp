@@ -401,8 +401,34 @@ class dev_backend final : public q4::backend {
 
         seqs_.resize((size_t) n_s_);
         info_.name = di0.backend;
+        auto fmt_caps = [&](const q4_dev_info & di) {
+            std::string s = di.arch;
+            const char * unit = di.backend == "cuda" ? "SMs" : di.backend == "sycl" ? "Xe" : "CUs";
+            if (di.caps.n_cu > 0) {
+                s += ", ";
+                if (di.caps.n_cu_overridden()) {
+                    s += std::to_string(di.caps.hw_n_cu) + "->" + std::to_string(di.caps.n_cu) + " " + unit;
+                } else {
+                    s += std::to_string(di.caps.n_cu) + " " + unit;
+                }
+            }
+            if (di.l2_bytes >= (1ull << 20)) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 20) + " MiB";
+            } else if (di.l2_bytes >= 1024ull) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 10) + " KiB";
+            }
+            if (di.smem_optin >= 1024ull) {
+                s += ", smem " + std::to_string(di.smem_optin >> 10) + " KiB";
+            }
+            s += opt.repeatable ? ", repeatable" : (fast_mask_ != 0 ? ", fast on" : ", fast off");
+            s += std::string(", scale ") + q4_gpu_scale_mode_name(di.caps.scale_mode);
+            if (di.caps.scale_mode == q4_gpu_scale_mode::auto_mode) {
+                s += di.caps.scale_enabled ? ":on" : ":off";
+            }
+            return s;
+        };
         if (n_dev_ == 1) {
-            info_.description = di0.name + " (" + di0.arch + "), " + opt.kv_type + " KV, weights " +
+            info_.description = di0.name + " (" + fmt_caps(di0) + "), " + opt.kv_type + " KV, weights " +
                                 fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
@@ -411,7 +437,7 @@ class dev_backend final : public q4::backend {
                 if (d > 0) {
                     info_.description += ", ";
                 }
-                info_.description += "[" + std::to_string(d) + "] " + p.di.name + " (" + p.di.arch + ") ";
+                info_.description += "[" + std::to_string(d) + "] " + p.di.name + " (" + fmt_caps(p.di) + ") ";
                 if (p.il0 < p.il1) {
                     info_.description += "L" + std::to_string(p.il0) + "-" + std::to_string(p.il1 - 1);
                 } else {

@@ -237,6 +237,11 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.integrated    = gi.integrated;
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
+            di.cc            = gi.cc;
+            di.smem_per_sm   = gi.smem_per_sm;
+            di.smem_optin    = gi.smem_optin;
+            di.l2_bytes      = gi.l2_bytes;
+            di.caps          = gi.caps;
             set_caps(di, pr.major, pr.minor);
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
             char pci[64];
