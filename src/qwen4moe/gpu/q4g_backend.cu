@@ -577,6 +577,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
 #endif
+#if defined(Q4_GPU_HIP)
         if (!canonical && decmm_ && (tls().fast || (a.T > 8 && tls().prompt_fast)) &&
             (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1))) {
             q4a_mm t8 = a;
@@ -599,6 +600,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+#else
+        if (!canonical && decmm_ && tls().fast &&
+            (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
+            q4g_dec_mm(s, a);
+            return;
+        }
+#endif
         const bool gfast = !canonical && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                            q4g_gemv_fast_supported(a.w.type);
         const bool fast = !canonical && !gfast && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
@@ -774,6 +782,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_hc_up_mix_tc(s, a.mix, tb, ts, mix4);
             return;
         }
+#if defined(Q4_GPU_HIP)
         if (hcfast_ && any_fast_.load(std::memory_order_relaxed)) {
             q4a_hc_mix t8 = a.mix;
             t8.T          = a.mix.T < 8 ? a.mix.T : 8;
@@ -789,6 +798,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+#else
+        if (hcfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_hc_up_mix_q4k_supported(a.mix)) {
+            q4g_hc_up_mix_q4k(s, a.mix);
+            return;
+        }
+#endif
 #if defined(Q4_GPU_CUDA)
         if (fast_hc_rank256(l.dev) && hcfast_ && any_fast_.load(std::memory_order_relaxed) &&
             q4g_hc_rank256_supported(a.mix)) {
