@@ -134,9 +134,12 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
 
 void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {
     (void) q4k_qsa_sel_check(a0, max_pools, q4a_attn_ta);
-    const unsigned gx = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
-    const int      ta = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
-    float * const  sb = score_buf != nullptr && ta_buf >= q4a_attn_ta ? score_buf : a0.score;
+    const unsigned gx    = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
+    // q4k_qsa_score_tc launches tiles of Q4_QSA_TC_BM rows and checks t < st.T (not y < ta_buf), so ta must be a
+    // multiple of Q4_QSA_TC_BM <= ta_buf to prevent the last tile from writing past the end of score_buf.
+    const int      ta_al = (ta_buf / Q4_QSA_TC_BM) * Q4_QSA_TC_BM;
+    const int      ta    = score_buf != nullptr && ta_al >= q4a_attn_ta ? ta_al : q4a_attn_ta;
+    float * const  sb    = score_buf != nullptr && ta_al >= q4a_attn_ta ? score_buf : a0.score;
     for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
         q4a_qsa_sel a = a0;
         const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
