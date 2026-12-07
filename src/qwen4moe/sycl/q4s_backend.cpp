@@ -467,7 +467,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp_v(q, PF_GEMV);
         if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) &&
             (fast_cls_ != q4fast_head || a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K) && q4s_dec_mm_supported(a)) {
-            q4s_run("dec_mm", [&] { q4s_dec_mm(q, a); });
+            q4s_run("dec_mm", [&] { q4s_dec_mm(q, a, gpu_caps(l.dev).scale_n_cu()); });
             return;
         }
         // T <= 8 column by column: the fast GEMV family (gpu/q4k_gemvf.h) for a class the mask lets through and a
@@ -575,7 +575,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4s_dec_mm_multi_supported(a, n)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
-            q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n); });
+            q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n, gpu_caps(l.dev).scale_n_cu()); });
             return;
         }
         for (int i = 0; i < n && a != nullptr; ++i) {
@@ -648,7 +648,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (fast_ && q4s_shexp_gu_swiglu_supported(gate, up, y)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
-            q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y); });
+            q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y, gpu_caps(l.dev).scale_n_cu()); });
             return true;
         }
         return false;
