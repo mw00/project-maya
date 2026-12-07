@@ -20,6 +20,7 @@ on a fake install: no network, no GPU, no engine build.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -49,6 +50,11 @@ ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_REV = "59927ab1c064e8e822557d052bc92023ec7e26c3"
 SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
 SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+DRAFTER_REV = "2" * 40
+NEW_MTP_FILE = "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"
+NEW_MTP = f"MTP/{NEW_MTP_FILE}"
+NEW_MTP_SIZE = 2006805984
+NEW_MTP_SHA = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
 ISTA_PARTS = {
     "GSQ-RCO-IQ2_S": (13386391840,),
     "GSQ-RCO-Q2_K_XL": (14462927136,),
@@ -100,9 +106,9 @@ def part_names(name: str) -> list:
     return [f"{name}/Qwen4-35B-A3B-{name}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
 
 
-def real_manifest() -> dict:
+def real_manifest(drafter_rev: str = DRAFTER_REV) -> dict:
     """The download manifest of the repo at REV, as tools/qwen4/download.json pins it (the sizes real, the sha256
-    made up): "files" by their path in the repo."""
+    made up): "files" by their path in the repo, plus the updated MTP drafter in Maya's repo."""
     files, sources = {}, {}
     for name, sizes in PARTS.items():
         for path, size in zip(part_names(name), sizes):
@@ -116,7 +122,9 @@ def real_manifest() -> dict:
         files[path] = [size, fake_sha(path)]
     for path, size in EXTRA.items():
         files[path] = [size, fake_sha(path)]
-    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files, "sources": sources}
+    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files, "sources": sources,
+            "mtp_drafter": {"repo": SIDE_REPO, "revision": drafter_rev, "folder": "MTP",
+                            "files": {NEW_MTP_FILE: [NEW_MTP_SIZE, NEW_MTP_SHA]}}}
 
 
 # ---------------------------------------------------------------------------------------------------- tiny GGUFs
@@ -200,6 +208,7 @@ class Names(TempDir):
     def test_every_quant_resolves_to_its_files(self):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
+        self.assertEqual(Q4S.DEFAULT_MTP, "q8")
         self.assertEqual(Q4S.listed(man), list(Q4S.OFFERED))
         self.assertEqual(len(Q4S.OFFERED), 26)
         for name in Q4S.OFFERED:
@@ -217,22 +226,28 @@ class Names(TempDir):
                 self.assertEqual(p["first"], self.root / part_names(name)[0])
                 self.assertEqual(p["bundled"], Q4S.BUNDLED_TABLE[name])
                 self.assertEqual(p["mmproj"].hub, "mmproj-F16.gguf")             # (plan D9: F16 by default)
-                self.assertIsNone(p["mtp"])                                      # (plan D8: the built-in block)
+                self.assertEqual(p["mtp"].hub, NEW_MTP)
+                self.assertEqual((p["mtp"].pin.repo, p["mtp"].pin.revision, p["mtp"].pin.size, p["mtp"].pin.sha256),
+                                 (SIDE_REPO, DRAFTER_REV, NEW_MTP_SIZE, NEW_MTP_SHA))
+                p_bi = Q4S.plan(man, key, self.root, mtp="builtin", engine_flags=ALL_FLAGS)
+                self.assertIsNone(p_bi["mtp"])
                 if name in ISTA_PARTS:
                     self.assertEqual(p["table_type"], "Q8_0")
                     self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
                     self.assertIsNone(p["skipped"])
                     self.assertAlmostEqual(Q4S.main_gb(man, name), ISTA_PARTS[name][0] / 1e9)
                     self.assertAlmostEqual(Q4S.download_gb(man, name), (ISTA_PARTS[name][0] + ENGRAM["Q8_0"]) / 1e9)
-                    self.assertEqual(Q4S.need_bytes(p), ISTA_PARTS[name][0] + ENGRAM["Q8_0"] + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual(Q4S.need_bytes(p),
+                                     ISTA_PARTS[name][0] + ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
                     self.assertEqual(parts[0].pin.repo, ISTA_REPO)
                     self.assertEqual(parts[0].pin.revision, ISTA_REV)
                 else:
                     self.assertEqual(parts[-1].pin.size, ENGRAM[Q4S.BUNDLED_TABLE[name]])   # (its last part: the table)
                     self.assertAlmostEqual(Q4S.main_gb(man, name), sum(PARTS[name][:-1]) / 1e9)
-                    self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + EXTRA["mmproj-F16.gguf"])
-                    self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO})
-                    self.assertEqual({w.pin.revision for w in p["wants"]}, {REV})
+                    self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO, SIDE_REPO})
+                    self.assertEqual({w.pin.repo for w in p_bi["wants"]}, {REPO})
+                    self.assertEqual({w.pin.revision for w in p_bi["wants"]}, {REV})
 
     @PICTURES
     def test_ista_gsq_rco_uses_mayas_side_engram_and_refuses_own(self):
@@ -246,7 +261,21 @@ class Names(TempDir):
         part = [w for w in p["wants"] if w.role == "part"][0]
         self.assertEqual((part.pin.repo, part.pin.revision), (ISTA_REPO, ISTA_REV))
         gs = Q4S.groups(p, "test")
-        self.assertEqual(len(gs), 3)                                    # (ISTA root, Maya engram/, Maya mmproj)
+        if Q4S.mtp_drafter_pending(man):
+            self.assertIsNone(p["mtp"])                                 # (placeholder revision: does not fetch old MTP)
+            self.assertTrue(any("placeholder" in n.lower() for n in p["notes"]), p["notes"])
+            self.assertEqual(len(gs), 3)                                # (ISTA root, Maya engram/, Maya mmproj)
+        else:
+            self.assertEqual(p["mtp"].hub, NEW_MTP)
+            self.assertEqual(p["mtp"].pin.repo, SIDE_REPO)
+            self.assertEqual(len(gs), 4)                                # (ISTA root, Maya engram/, Maya MTP/, Maya mmproj)
+        # once mtp_drafter is pinned to a real HF commit SHA, ISTA quants get the updated Q8_0 drafter from Maya's repo
+        pinned_man = copy.deepcopy(man)
+        pinned_man["mtp_drafter"]["revision"] = DRAFTER_REV
+        pp = Q4S.plan(pinned_man, "gsq-rco-iq2_s", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(pp["mtp"].hub, NEW_MTP)
+        self.assertEqual((pp["mtp"].pin.repo, pp["mtp"].pin.revision), (SIDE_REPO, DRAFTER_REV))
+        self.assertEqual(len(Q4S.groups(pp, "test")), 4)
         self.assertEqual(gs[0][2]["repo"], ISTA_REPO)
         self.assertEqual(gs[0][2]["folder"], "")
         self.assertEqual(gs[1][2]["repo"], SIDE_REPO)
@@ -687,8 +716,9 @@ class Options(TempDir):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q8_0", engine_flags=ALL_FLAGS)
         self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
         self.assertEqual(p["skipped"].hub, part_names("UD-Q4_K_XL")[1])   # (its own table: not downloaded)
-        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mmproj"])
-        self.assertEqual(Q4S.need_bytes(p), PARTS["UD-Q4_K_XL"][0] + ENGRAM["Q8_0"] + EXTRA["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mtp", "mmproj"])
+        self.assertEqual(Q4S.need_bytes(p),
+                         PARTS["UD-Q4_K_XL"][0] + ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
         mf = Q4S.model_files({"args": Q4S.engine_args(p["first"], 32768, "f16", 1, "auto", self.root / "c.txt",
                                                        table=p["table"].local)})
         self.assertEqual(mf, [p["first"], p["table"].local])        # (part 2 is not opened: the table stands in)
@@ -703,7 +733,7 @@ class Options(TempDir):
     @PICTURES
     def test_the_mtp_file_and_the_pictures(self):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", vision="F32", engine_flags=ALL_FLAGS)
-        self.assertEqual(p["mtp"].hub, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertEqual(p["mtp"].hub, NEW_MTP)
         self.assertEqual(p["mmproj"].hub, "mmproj-F32.gguf")
         for kw, word in ((dict(drafting="off"), "drafting is off"), (dict(backend="intel"), "Intel"),
                          (dict(engine_flags=frozenset()), "--mtp")):
@@ -734,7 +764,7 @@ class Options(TempDir):
         self.assertEqual(files, [first])
         self.assertEqual(m["files"], {first.name: PARTS["UD-Q4_K_XL"][0]})
         self.assertEqual(m["sha256"], {first.name: fake_sha(part_names("UD-Q4_K_XL")[0])})
-        rest = ENGRAM["Q8_0"] + EXTRA["MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"] + EXTRA["mmproj-F16.gguf"]
+        rest = ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"]
         self.assertAlmostEqual(m["also_gb"], rest / 1e9)            # (its disk check covers the whole download)
         self.assertEqual(Q4S.need_bytes(p), PARTS["UD-Q4_K_XL"][0] - 10 + rest)
         self.assertEqual(Q4S.disk_shortfall(p, 10 ** 13), 0.0)
@@ -753,6 +783,11 @@ class Options(TempDir):
 # vision files from there. The fake listing below has small sizes: a test writes the files.
 SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
 SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+DRAFTER_REV = "2" * 40
+NEW_MTP_FILE = "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"
+NEW_MTP = f"MTP/{NEW_MTP_FILE}"
+NEW_MTP_SIZE = 2006805984
+NEW_MTP_SHA = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
 SIDE_FILES = ("engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file",
               "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
               "mmproj-BF16.gguf", "mmproj-F16.gguf")
@@ -762,13 +797,14 @@ SIZES = {PARTS14[0]: 100, PARTS14[1]: 200, PARTSBF[0]: 101, PARTSBF[1]: 102, PAR
          "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": 300,
          "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": 400, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": 500,
          "engram/Qwen4-35B-A3B-engram-BF16.gguf_file": 600, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": 700,
+         NEW_MTP: 750,
          "mmproj-F16.gguf": 800, "mmproj-BF16.gguf": 900, "mmproj-F32.gguf": 1000}
 
 
-def side_manifest(side_rev: str = SIDE_REV, side: bool = True) -> dict:
+def side_manifest(side_rev: str = SIDE_REV, side: bool = True, drafter_rev: str | None = DRAFTER_REV) -> dict:
     """The repo's layout with files a test can write (its own sizes and sha256), and Maya's copy ("side") of the six
-    side files it holds; side=False: the manifest alone, as a tree without "side" reads."""
-    files = {p: [n, fake_sha(p)] for p, n in SIZES.items()}
+    side files it holds plus the updated MTP drafter; side=False: the manifest alone, as a tree without "side" reads."""
+    files = {p: [n, fake_sha(p)] for p, n in SIZES.items() if p != NEW_MTP}
     eng = {p.rpartition("/")[2]: v for p, v in files.items() if p.startswith("engram/")}
     man = {"repo": REPO, "revision": REV, "files": files,
            "quants": {"UD-Q4_K_XL": {"folder": "UD-Q4_K_XL",
@@ -781,6 +817,9 @@ def side_manifest(side_rev: str = SIDE_REV, side: bool = True) -> dict:
                                               "mmproj-F32.gguf": files["mmproj-F32.gguf"]}}}
     if side:
         man["side"] = {"repo": SIDE_REPO, "revision": side_rev, "files": {p: files[p] for p in SIDE_FILES}}
+    if drafter_rev is not None:
+        man["mtp_drafter"] = {"repo": SIDE_REPO, "revision": drafter_rev, "folder": "MTP",
+                              "files": {NEW_MTP_FILE: [SIZES[NEW_MTP], fake_sha(NEW_MTP)]}}
     return man
 
 
@@ -807,24 +846,28 @@ class SideSources(TempDir):
         self.assertEqual((p["table"].pin.repo, p["table"].pin.revision), (SIDE_REPO, SIDE_REV))
         self.assertEqual(p["table"].local, self.root / p["table"].hub)
         self.assertEqual(p["skipped"].hub, PARTS14[1])                    # (its own table part: not downloaded)
-        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mmproj"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mtp", "mmproj"])
         self.assertEqual([w.hub for w in p["wants"] if w.role == "part"], [PARTS14[0]])
         self.assertEqual(p["wants"][0].pin.repo, REPO)                    # (the weights: unsloth)
         self.assertEqual(p["wants"][0].pin.revision, REV)
+        self.assertEqual((p["mtp"].hub, p["mtp"].pin.repo, p["mtp"].pin.revision), (NEW_MTP, SIDE_REPO, DRAFTER_REV))
         self.assertEqual(p["mmproj"].pin.repo, SIDE_REPO)                 # (the vision file: Maya's copy)
-        self.assertEqual(Q4S.need_bytes(p), SIZES[PARTS14[0]] + SIZES[p["table"].hub] + SIZES["mmproj-F16.gguf"])
-        # one download an offer: the weights' folder of the repo, then the engram/ folder of Maya's
+        self.assertEqual(Q4S.need_bytes(p),
+                         SIZES[PARTS14[0]] + SIZES[p["table"].hub] + SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
+        # one download an offer: the weights' folder of the repo, then Maya's engram/, MTP/ and mmproj
         gs = Q4S.groups(p, "about")
         self.assertEqual([(g[0], g[2]["repo"], g[2]["revision"], g[2]["folder"]) for g in gs],
                          [(self.root / "UD-Q4_K_XL", REPO, REV, "UD-Q4_K_XL"),
                           (self.root / "engram", SIDE_REPO, SIDE_REV, "engram"),
+                          (self.root / "MTP", SIDE_REPO, DRAFTER_REV, "MTP"),
                           (self.root, SIDE_REPO, SIDE_REV, "")])
-        # the config's command line: the table as --ple, and the engine opens part 1 and the table only
+        # the config's command line: the table as --ple, the updated drafter as --mtp
         cfg = {"args": Q4S.engine_args(p["first"], 32768, "f16", 1, "auto", self.root / "c.txt",
-                                       table=p["table"].local)}
+                                       table=p["table"].local, mtp=p["mtp"].local)}
         self.assertEqual(cfg["args"].count("--ple"), 1)
         self.assertEqual(cfg["args"][cfg["args"].index("--ple") + 1], str(p["table"].local))
-        self.assertEqual(Q4S.model_files(cfg), [p["first"], p["table"].local])
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(p["mtp"].local))
+        self.assertEqual(Q4S.model_files(cfg), [p["first"], p["table"].local, p["mtp"].local])
 
     @PICTURES
     def test_an_install_with_the_unsloth_part_downloads_nothing(self):
@@ -836,15 +879,17 @@ class SideSources(TempDir):
         self.assertIsNone(p["table"])
         self.assertIsNone(p["table_type"])
         self.assertIsNone(p["skipped"])
-        self.assertEqual([w.role for w in p["wants"]], ["part", "part", "mmproj"])
-        self.assertEqual([w.hub for w in Q4S.missing(p)], ["mmproj-F16.gguf"])   # (no new table, no part again)
-        self.assertEqual(Q4S.need_bytes(p), SIZES["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "part", "mtp", "mmproj"])
+        self.assertEqual([w.hub for w in Q4S.missing(p)], [NEW_MTP, "mmproj-F16.gguf"])   # (adds updated MTP, keeps main)
+        self.assertEqual(Q4S.need_bytes(p), SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="builtin",
+                                                   engine_flags=ALL_FLAGS)["wants"]], ["part", "part", "mmproj"])
         # a part still downloading (shorter than its size) is not an install: the table comes from Maya's repo, and the
         # rest of the part is not asked for (it is the table, which the engram file stands in for)
         self.write(self.root, PARTS14[1], SIZES[PARTS14[1]] - 1)
         q = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
         self.assertEqual(q["table_type"], "IQ4_NL")
-        self.assertEqual(Q4S.need_bytes(q), SIZES[SIDE_FILES[0]] + SIZES["mmproj-F16.gguf"])
+        self.assertEqual(Q4S.need_bytes(q), SIZES[SIDE_FILES[0]] + SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
         # that part is a file the engine would open beside part 1 and fail on (it is truncated): the setup removes
         # it, while a whole install's part is kept
         stale = Q4S.stale_part(q)
@@ -882,9 +927,16 @@ class SideSources(TempDir):
                          ["mmproj"].pin.repo, SIDE_REPO)
         self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, vision="F32", engine_flags=ALL_FLAGS)
                          ["mmproj"].pin.repo, REPO)
-        # the MTP file, when it is asked for, is Maya's copy
-        self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", engine_flags=ALL_FLAGS)
-                         ["mtp"].pin.repo, SIDE_REPO)
+        # the MTP file, by default, is the updated one from Maya's copy; builtin opts out
+        mtp_p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", engine_flags=ALL_FLAGS)
+        self.assertEqual((mtp_p["mtp"].hub, mtp_p["mtp"].pin.repo, mtp_p["mtp"].pin.revision),
+                         (NEW_MTP, SIDE_REPO, DRAFTER_REV))
+        self.assertIsNone(Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="builtin", engine_flags=ALL_FLAGS)["mtp"])
+        # a PLACEHOLDER revision for mtp_drafter is not followed and never silently falls back to the old Q8_0 file
+        pending = Q4S.plan(side_manifest(drafter_rev="PLACEHOLDER"), "ud-q4_k_xl", self.root,
+                           engine_flags=ALL_FLAGS)
+        self.assertIsNone(pending["mtp"])
+        self.assertTrue(any("placeholder" in n.lower() for n in pending["notes"]), pending["notes"])
 
 
 # ---------------------------------------------------------------------------------------------------- the config
@@ -1453,7 +1505,28 @@ class FakeInstall(TempDir):
         self.assertEqual(ar[ar.index("--backend") + 1], "cuda")
         self.assertEqual(ar[ar.index("--kv") + 1], "q8")
         self.assertEqual((cfg["backend"], cfg["gpu"]), ("cuda", [0]))
-        self.assertIn("fit: resident", out)
+        self.assertEqual(cfg["installer"]["mtp"], "q8")                  # (DEFAULT_MTP: updated Q8_0 drafter by default)
+
+    def test_default_updated_mtp_and_builtin_opt_out(self):
+        """Setup defaults to q8 (updated drafter) for every quant; passes --mtp once engine supports it; builtin opts out."""
+        mtp_file = self.d / NEW_MTP
+        mtp_file.parent.mkdir(parents=True, exist_ok=True)
+        mtp_file.write_bytes(b"m" * 32)
+        self.man["mtp_drafter"] = {
+            "repo": SIDE_REPO, "revision": DRAFTER_REV, "folder": "MTP",
+            "files": {NEW_MTP_FILE: [32, hashlib.sha256(b"m" * 32).hexdigest()]},
+        }
+        got, _, _ = self.run_setup(args(models_dir=str(self.models)),
+                                   flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["installer"]["mtp"], "q8")
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(mtp_file))
+        got_bi, out_bi, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_mtp="builtin"),
+                                           flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi = json.loads(got_bi.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi["installer"]["mtp"], "builtin")
+        self.assertNotIn("--mtp", cfg_bi["args"])
+        self.assertIn("fit: resident", out_bi)
         self.assertTrue((self.d / "UD-Q4_K_XL" / maya.VERIFIED).is_file())   # (every file's sha256 checked)
 
     def test_a_pc_with_no_gpu_sets_it_up_on_the_cpu(self):

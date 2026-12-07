@@ -13952,7 +13952,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8 (docs/QWEN4MOE_PLAN.md 3B): the PC (check_pc: NVIDIA from V100 on, AMD, Intel Arc as
     an experiment - text only, no drafting there yet; a Mac refused), the quant (--qwen4moe-quant / --model's, the one
     a folder holds, else asked with the one that fits this PC suggested: plan D7), the context, drafting, the engram
-    table, MTP and pictures (plan D8, D9: the MTP block and mmproj-F16 by default), the engine (build/maya-qwen4moe),
+    table, MTP and pictures (plan D8, D9: the updated Q8_0 MTP file from Maya's repo and mmproj-F16 by default), the engine (build/maya-qwen4moe),
     the files (pinned by the manifest, the disk checked first, sha256-checked) or a Qwen4 MoE GGUF of the user's own
     (--model-dir, tools/qwen4moe_detect.py: a dense Qwen4 refused), the tokenizer and the chat template, the config.
     What is faster on a PC the engine measures at its first start and keeps in its calibration file (--cal-file)."""
@@ -14040,7 +14040,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 "faster, and keeps the result"}[drafting]))
     same = config_family(prev) == "qwen4moe"
     table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
-    mtp = getattr(a, "qwen4moe_mtp", None) or (inst.get("mtp") if same else None) or "builtin"
+    mtp = getattr(a, "qwen4moe_mtp", None) or (inst.get("mtp") if same else None) or Q4S.DEFAULT_MTP
     vision = "off" if getattr(a, "no_vision", False) else \
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
     options = {"table": table, "mtp": mtp, "vision": vision, "drafting": drafting}
@@ -14270,8 +14270,9 @@ def main() -> int:
                          f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
                          f"quant's own, in its last file")
     ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
-                    help=f"{QWEN4_SHOWN}'s drafting: builtin = the MTP block inside the main file (the default), q8 = "
-                         "the Q8_0 MTP file of the repo (2.0 GB more)")
+                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (the default, "
+                         "2.0 GB, faster drafting without re-downloading the model), builtin = the MTP block inside "
+                         "the main file")
     ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
                     help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "

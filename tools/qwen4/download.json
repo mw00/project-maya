@@ -1543,6 +1543,21 @@
    ]
   }
  },
+ "mtp_drafter": {
+  "_": "Default Q8_0 MTP drafter for Project Maya v1.2.6+: updated weights from Qwen/Qwen4-35B-A3B (commit e45bb9529f2e6c3f4c2c91984926a3e1619f296d, via unsloth/Qwen4-35B-A3B-GGUF commit 400b9113d44de8dfb8541a690aebbeaf8f597d3b MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), stored in Maya's own repo next to the original file (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf stays in place so released versions pinned to 19701451adf39f4bdb364b020d4141dd9adc4d33 keep working). Replace the PLACEHOLDER revision below with the 40-hex commit SHA returned when uploading MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf.",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "PLACEHOLDER",
+  "folder": "MTP",
+  "source_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "source_revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+  "source_path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+  "files": {
+   "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf": [
+    2006805984,
+    "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+   ]
+  }
+ },
  "ablate": {
   "_": "Refusal ablation: the model's direction file (a control vector, tools/ablate_fit.py: fitted on UD-Q4_K_XL at layer 26, scale 1.75, thinking off and on pooled) from Maya's own repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once the revision is filled in; with a PLACEHOLDER revision the setup reads the repo's main and checks the file's shape.",
   "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
