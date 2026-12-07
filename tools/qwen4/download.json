@@ -1636,12 +1636,13 @@
  },
  "_total": "56 files, 992164314720 bytes (992.16 GB) at the revision",
  "fitq": {
-  "_": "FITQ quants of the same model (Morrowmake's FITQ format, https://github.com/Morrowmake/fitq), each from a Hugging Face repo of its own at a pinned commit, read in place by maya-qwen4moe --model <folder> (a folder with one *.fitq file). The engine reads config.json, tokenizer.json, tokenizer_config.json, chat_template.jinja and the .fitq file: the model's weights, its n-gram table (\"table_bytes\" of it, kept on the host as a GGUF quant's table is) and its MTP block; so no --ple and no MTP file. \"bytes\" and \"layers\" are the file's parts by role (the header's parts summed; \"headers\": the header and what the engine does not read as a weight), what the fit planner plans the quant with.",
+  "_": "FITQ quants of the same model (Morrowmake's FITQ format, https://github.com/Morrowmake/fitq), each from a Hugging Face repo at a pinned commit (and optional \"hub_folder\" subfolder inside the repo), read in place by maya-qwen4moe --model <folder> (a folder with one *.fitq file). The engine reads config.json, tokenizer.json, tokenizer_config.json, chat_template.jinja and the .fitq file: the model's weights, its n-gram table (\"table_bytes\" of it, kept on the host as a GGUF quant's table is) and its MTP block; so no --ple and no MTP file. \"bytes\" and \"layers\" are the file's parts by role (the header's parts summed; \"headers\": the header and what the engine does not read as a weight), what the fit planner plans the quant with.",
   "quants": {
    "FITQ-4.0bpw": {
     "key": "fitq-4.0bpw",
-    "repo": "needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw",
-    "revision": "f95562f7a7fd7381e006d26960396bc09fdd8cde",
+    "repo": "peasantsmith/Qwen4-35B-A3B-FITQ",
+    "revision": "8f084fb1dfc024bfffc2cb22fef8618a7b4f9eef",
+    "hub_folder": "Qwen4-35B-A3B-FITQ-4.0bpw",
     "license": "Apache 2.0 (LICENSE)",
     "folder": "FITQ-4.0bpw",
     "about": "Morrowmake's FITQ format, snapshot 1.0: 4.0 bits a weight in the routed experts (t3 to t6 a expert), the attention and linear-attention projections packed, o_proj / out_proj and the head plain8, the router, shared experts and small projections exact (BF16), the n-gram table packedrow t4, the MTP block t4; one file, model.fitq",
@@ -1650,22 +1651,11 @@
      "model.fitq"
     ],
     "table_bytes": 10560236800,
-    "not_downloaded": {
-     "README.md": "the model card: nothing reads it",
-     ".gitattributes": "the repo's own git settings"
-    },
+    "not_downloaded": {},
     "files": {
-     ".gitattributes": [
-      1617,
-      "baea6e4ed4f6d7aa12bc6e1b601d280a6b620a6071a643b0f31bdf738c6a8fbe"
-     ],
      "LICENSE": [
       11544,
       "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
-     ],
-     "README.md": [
-      3795,
-      "17c58435349b8f4ebcb4e003316f7c795fb927343781e2dddbd1e251579685dd"
      ],
      "chat_template.jinja": [
       11897,

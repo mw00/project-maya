@@ -269,6 +269,7 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.tier_of(config(quant="FITQ-4.0bpw", key=key)), "FITQ-4.0bpw")
         self.assertEqual(Q.config_label(config(quant="FITQ-4.0bpw", key=key)), "Qwen4-35B-A3B · FITQ 4.0 bpw")
         for text in ("qwen4-fitq-4.0bpw", "QWEN4-FITQ-4.0BPW", "qwen4moe-fitq-4.0bpw", "Qwen4-35B-A3B-FITQ-4.0bpw",
+                     "peasantsmith/Qwen4-35B-A3B-FITQ", "hf.co/peasantsmith/Qwen4-35B-A3B-FITQ",
                      "needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw", "hf.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw"):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, key), text)
         for text in ("FITQ-4.0bpw", "unsloth/Qwen4-35B-A3B-GGUF:FITQ-4.0bpw", "qwen4-fitq-3.0bpw"):
@@ -289,7 +290,7 @@ class Names(unittest.TestCase):
         self.assertEqual(len(f["layers"]), 40)
         self.assertAlmostEqual(S.main_gb(man, "FITQ-4.0bpw") + S.table_gb(man, "FITQ-4.0bpw"),
                                S.fitq_pins(man, "FITQ-4.0bpw")["model.fitq"].size / 1e9, places=6)
-        self.assertEqual(S.made_by(man, key), "needmorevramog's FITQ quant")
+        self.assertEqual(S.made_by(man, key), "peasantsmith's FITQ quant")
 
     def test_qwen38_unchanged(self):
         """CYBER-FROST and unsloth's Qwen3.8 file keep family "qwen" and its names."""

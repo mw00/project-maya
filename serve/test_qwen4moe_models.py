@@ -522,7 +522,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual(len(c), 24)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["needmorevramog"] * 2)
+        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["needmorevramog", "peasantsmith"])
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_exl3_quant(self):
@@ -541,11 +541,11 @@ class Catalog(unittest.TestCase):
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_fitq_quant(self):
-        """needmorevramog's FITQ quant: its own row as the EXL3 quant's, by its maker, its size the files the setup
+        """peasantsmith's FITQ quant: its own row as the EXL3 quant's, by its repo owner, its size the files the setup
         downloads, its bits; the setup command names it."""
         r = self.cat(rows=model_pull._qwen4_downloads())["qwen4-fitq-4.0bpw"]
         self.assertEqual((r["name"], r["group"], r["by"], r["size_gb"], r["installed"]),
-                         ("Qwen4-35B-A3B · FITQ 4.0 bpw", "other", "needmorevramog", 30.2, False))
+                         ("Qwen4-35B-A3B · FITQ 4.0 bpw", "other", "peasantsmith", 30.2, False))
         self.assertIn("FITQ, 4.00 bits a weight", r["note"])
         cmd = model_pull.setup_command("qwen4-fitq-4.0bpw", {"installer": {}})
         self.assertEqual(cmd[cmd.index("--model") + 1], "qwen4-fitq-4.0bpw")

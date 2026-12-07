@@ -361,13 +361,13 @@ def qwen4_exl3_label(name: str) -> str:
     return re.sub(r"^(EXL3|FITQ)-(\d+(?:\.\d+)?)bpw$", r"\1 \2 bpw", str(name))
 
 
-# needmorevramog's FITQ quant of Qwen4-35B-A3B (Morrowmake's FITQ format; QWEN4_FITQ_REPO at the commit tools/qwen4/
-# download.json pins, its "fitq"), read in place by maya-qwen4moe from its folder, as the EXL3 quant: its key
-# "fitq-4.0bpw", its name "FITQ-4.0bpw", setup id qwen4-fitq-4.0bpw, config maya-qwen4-fitq-4.0bpw.json, shown as
-# "Qwen4-35B-A3B · FITQ 4.0 bpw".
-QWEN4_FITQ_REPO = "needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw"
+# FITQ quant of Qwen4-35B-A3B (Morrowmake's FITQ format; QWEN4_FITQ_REPO at the commit tools/qwen4/download.json pins,
+# its "fitq"), read in place by maya-qwen4moe from its folder, as the EXL3 quant: its key "fitq-4.0bpw", its name
+# "FITQ-4.0bpw", setup id qwen4-fitq-4.0bpw, config maya-qwen4-fitq-4.0bpw.json, shown as "Qwen4-35B-A3B · FITQ 4.0 bpw".
+QWEN4_FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
 QWEN4_FITQ = {"fitq-4.0bpw": "FITQ-4.0bpw"}                    # key -> its name
-QWEN4_FITQ_REPOS = {QWEN4_FITQ_REPO.lower(): "fitq-4.0bpw"}    # its Hugging Face name -> key
+QWEN4_FITQ_REPOS = {QWEN4_FITQ_REPO.lower(): "fitq-4.0bpw",    # its Hugging Face name (and prior mirror) -> key
+                    "needmorevramog/qwen4-35b-a3b-fitq-4.0bpw": "fitq-4.0bpw"}
 QWEN4_FITQ_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_FITQ.items())
 
 

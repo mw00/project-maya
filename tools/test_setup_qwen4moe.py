@@ -2069,7 +2069,7 @@ def fitq_folder(d: Path, size: int | None = None, model_type: str = "qwen4_moe")
 
 
 class Fitq(TempDir):
-    """needmorevramog's FITQ quant of Qwen4-35B-A3B: an option beside unsloth's GGUFs and the EXL3 quant, read in
+    """peasantsmith's FITQ quant of Qwen4-35B-A3B: an option beside unsloth's GGUFs and the EXL3 quant, read in
     place from its folder (one .fitq file)."""
 
     man = fitq_manifest()
@@ -2097,7 +2097,7 @@ class Fitq(TempDir):
         self.assertIn("FITQ-4.0bpw", maya.model_option(args(qwen4moe_quant="FITQ-9.9bpw")))
         self.assertEqual((Q4S.setup_id(FITQ_KEY), Q4S.config_stem(FITQ_KEY), Q4S.name_of(FITQ_KEY)),
                          (FITQ_ID, "maya-qwen4-fitq-4.0bpw", FITQ_NAME))
-        self.assertEqual(Q4S.made_by(self.man, FITQ_KEY), "needmorevramog's FITQ quant")
+        self.assertEqual(Q4S.made_by(self.man, FITQ_KEY), "peasantsmith's FITQ quant")
         rows = []
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: rows.extend(o) or d):
             self.assertEqual(maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768), "ud-q5_k_xl")
@@ -2106,7 +2106,7 @@ class Fitq(TempDir):
         self.assertIn("main file 19.6 GB, its engram table 10.6 GB (in RAM); runs on the GPU at 32K", note)
         self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [32.0], 128, 131072, man=self.man)["mode"], "gpu")
         self.assertEqual(Q4S.fit_verdict(FITQ_KEY, [16.0], 64, 131072, man=self.man)["mode_name"], "hybrid")
-        self.assertIn("(needmorevramog's FITQ quant)", note)
+        self.assertIn("(peasantsmith's FITQ quant)", note)
 
     @PICTURES
     def test_its_files_and_where_they_go(self):
@@ -2116,9 +2116,17 @@ class Fitq(TempDir):
         self.assertEqual((p["name"], p["key"], p["first"]), (FITQ_NAME, FITQ_KEY, home))
         self.assertEqual((p["table"], p["mtp"], p["skipped"], p["table_type"]), (None, None, None, None))
         parts = [w for w in p["wants"] if w.role == "part"]
-        files = REAL_FITQ["quants"][FITQ_NAME]["files"]
-        self.assertEqual(sorted(w.hub for w in parts), sorted(set(files) - {"README.md", ".gitattributes"}))
-        self.assertEqual({w.local for w in parts}, {home / w.hub for w in parts})
+        entry = REAL_FITQ["quants"][FITQ_NAME]
+        files = entry["files"]
+        hub_folder = entry["hub_folder"]
+        self.assertEqual(sorted(w.hub for w in parts), sorted(f"{hub_folder}/{n}" for n in files))
+        self.assertEqual({w.local for w in parts}, {home / n for n in files})
+        grps = Q4S.groups(p, "FITQ")
+        fitq_grp = next(m for d, _, m in grps if d == home)
+        self.assertEqual((fitq_grp["repo"], fitq_grp["revision"], fitq_grp["folder"]),
+                         ("peasantsmith/Qwen4-35B-A3B-FITQ", entry["revision"], hub_folder))
+        self.assertEqual(maya.file_url(fitq_grp, "model.fitq"),
+                         f"https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ/resolve/{entry['revision']}/{hub_folder}/model.fitq")
         self.assertEqual(p["mmproj"].local, self.root / "mmproj-F16.gguf")    # (the GGUFs' projector, shared)
         p2 = Q4S.plan(self.man, FITQ_KEY, self.root, table="Q8_0", mtp="q8", engine_flags=ALL_FLAGS)
         self.assertEqual((p2["table"], p2["mtp"]), (None, None))              # (its own table and MTP block)

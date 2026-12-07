@@ -10,8 +10,8 @@ the code under `src/qwen4moe` is written for this engine, its decode loop follow
 Code: `src/qwen4moe/q4_fitq.h`, `q4_fitq.cpp` (the format on the CPU), `q4_fitq_load.cpp` (the folder as a GGUF),
 `gpu/q4k_fitq.h` and `gpu/q4g_fitq.cu` (the GPU products). Tests: `tests/qwen4moe/test_fitq.cpp`,
 `tests/qwen4moe/gpu/test_fitq.cpp`. The quant this was built and measured with:
-[needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw) (30.2 GB:
-17.5 GB of matrices, the 10.6 GB n-gram table at 4 bits, 1.1 GB of BF16 tensors kept exact).
+[peasantsmith/Qwen4-35B-A3B-FITQ](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ) (`Qwen4-35B-A3B-FITQ-4.0bpw/`,
+quantized by needmorevram; 30.2 GB: 17.5 GB of matrices, the 10.6 GB n-gram table at 4 bits, 1.1 GB of BF16 tensors kept exact).
 
 ## 1. The folder
 

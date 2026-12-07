@@ -28,8 +28,8 @@ test_setup_qwen4moe.py):
   - needmorevramog's EXL3 quant of the same model (EXL3_QUANTS, the manifest's "exl3"): offered beside the GGUFs
     (choices), never suggested; its folder read in place (--model <folder>) with its own n-gram table and MTP block,
     pictures from the GGUFs' projector; its fit from the manifest's byte figures (exl3_facts);
-  - needmorevramog's FITQ quant likewise (FITQ_QUANTS, the manifest's "fitq"): one .fitq file in its folder that holds
-    the n-gram table and the MTP block too (fitq_facts: its "table_bytes" are the engram part of the file).
+  - the FITQ quant likewise (FITQ_QUANTS, the manifest's "fitq", peasantsmith/Qwen4-35B-A3B-FITQ): one .fitq file in its
+    folder that holds the n-gram table and the MTP block too (fitq_facts: its "table_bytes" are the engram part of the file).
 
 A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
 so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
@@ -135,7 +135,7 @@ EXL3_QUANTS = ("EXL3-4.0bpw",)
 EXL3_READS = ("config.json", "tokenizer.json", "tokenizer_config.json")   # (the engine's, beside every *.safetensors)
 EXL3_TABLE = "ngram_embedding.safetensors"
 EXL3_MODEL_TYPE = "qwen4_moe"             # (config.json's model_type: Qwen4-35B-A3B; 40 layers, 256 experts)
-# needmorevramog's FITQ quant (Morrowmake's FITQ format; the manifest's "fitq" pins its repo, commit and files): read in
+# FITQ quant (Morrowmake's FITQ format; the manifest's "fitq" pins its repo, commit, optional hub_folder and files): read in
 # place by maya-qwen4moe --model <its folder>, a folder with one *.fitq file - its n-gram table and its MTP block are in
 # that file, so no --ple and no MTP file. Offered beside the GGUFs and the EXL3 quant (choices), never suggested.
 FITQ_QUANTS = ("FITQ-4.0bpw",)
@@ -1236,7 +1236,8 @@ def exl3_plan(man: dict, name: str, model_dir, table: str | None = None, mtp: st
     if mtp == "q8":
         notes.append(f"the MTP file: {name} drafts with the MTP block in its own files - the Q8_0 MTP file is for the "
                      "GGUF quants")
-    wants = [Want("part", p, home / p, pins[p]) for p in files]
+    hub_folder = str(fitq_entry(man, name).get("hub_folder") or "").strip("/")
+    wants = [Want("part", f"{hub_folder}/{p}" if hub_folder else p, home / p, pins[p]) for p in files]
     mmproj = vision_want(pinned(man), d, vision, backend, engine_flags, notes)
     return {"name": name, "key": name.lower(), "first": home, "table": None, "mtp": None, "mmproj": mmproj,
             "skipped": None, "notes": notes, "bundled": None, "table_type": None, "exl3": True,
@@ -1262,7 +1263,8 @@ def fitq_plan(man: dict, name: str, model_dir, table: str | None = None, mtp: st
     if mtp == "q8":
         notes.append(f"the MTP file: {name} drafts with the MTP block in its own file - the Q8_0 MTP file is for the "
                      "GGUF quants")
-    wants = [Want("part", p, home / p, pins[p]) for p in files]
+    hub_folder = str(fitq_entry(man, name).get("hub_folder") or "").strip("/")
+    wants = [Want("part", f"{hub_folder}/{p}" if hub_folder else p, home / p, pins[p]) for p in files]
     mmproj = vision_want(pinned(man), d, vision, backend, engine_flags, notes)
     return {"name": name, "key": name.lower(), "first": home, "table": None, "mtp": None, "mmproj": mmproj,
             "skipped": None, "notes": notes, "bundled": None, "table_type": None, "fitq": True,
@@ -1564,7 +1566,7 @@ def load_line(cfg: dict) -> list:
     where = "on the CPU (this PC has no GPU the engine computes on, or its build has none for it)" \
         if backend == "cpu" else "on the GPU (" + backend.upper() + ")"
     model = Path(args[args.index("--model") + 1]) if "--model" in args[:-1] else None
-    kind = "EXL3" if model is not None and model.is_dir() else "GGUF"
+    kind = ("FITQ" if fitq_config(model) is not None else "EXL3") if model is not None and model.is_dir() else "GGUF"
     return [f"{SHOWN}: the engine reads the {kind} files in place (no pack) and computes {where};",
             "loading takes seconds to a minute, the engram table stays in RAM; one answer at a time" +
             (", pictures read by the vision file." if pictures else ", text only.")]
