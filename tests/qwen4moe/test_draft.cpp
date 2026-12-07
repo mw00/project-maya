@@ -856,8 +856,9 @@ void test_tiny_mtp() {
             // answer exactly, and the tokens are a draw of the plain request's distribution (sampler_test checks
             // that distribution over many seeds; here it is the real head's q end to end)
             const reply g0 = s.ask(gen_line(30, p, bans + " spec=1 temperature=0.9 seed=5"));
-            const reply g1 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=5"));
-            const reply g2 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=5"));
+            // (spec_adapt=0: the tiny models' heads are mostly wrong, which the measured worth would stop drafting)
+            const reply g1 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec_adapt=0 spec=8 temperature=0.9 seed=5"));
+            const reply g2 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec_adapt=0 spec=8 temperature=0.9 seed=5"));
             CHECK(g0.ok && g1.ok && g2.ok && g0.T.size() == 30 && g1.T.size() == 30);
             CHECK(g1.T == g2.T);  // the same seed, the same answer (the drafts' stream comes from it)
             CHECK(g1.dp.size() == 1);

@@ -24,16 +24,23 @@ test_setup_qwen4moe.py):
     config's arguments;
   - the calibration store (tools/qwen4moe_cal.py, src/qwen4moe/q4_cal.h): its path in the model folder, what this PC
     measured for the file (cal_summary, for the setup's output), and the expert profile a backend learned beside it -
-    the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again.
+    the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again;
+  - peasantsmith's EXL3 quant of the same model (EXL3_QUANTS, the manifest's "exl3"): offered beside the GGUFs
+    (choices), never suggested; its folder read in place (--model <folder>) with its own n-gram table and MTP block,
+    pictures from the GGUFs' projector; its fit from the manifest's byte figures (exl3_facts).
 
 A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
 so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
-too.  The engine reads the GGUF files in place (--model, the first part): nothing is converted.
+too.  The engine reads the GGUF files in place (--model, the first part): nothing is converted.  An EXL3 quant's repo
+is mirrored into a folder of its own, <folder>/EXL3-4.0bpw/ (or the folder given is that quant's folder itself).
 
 The manifest's form (tools/qwen/download_unsloth.json's conventions; any of these is read): "repo", "revision",
 "license"; "files": {path in the repo: [bytes, sha256]}; "quants": {"UD-Q4_K_XL": {"folder"?, "files": {name or path:
 [bytes, sha256]}, "table"?: "IQ4_NL"}}; "engram" / "mtp" / "vision": {"repo"?, "revision"?, "folder"?, "files": {...}}.
-A file is told by its path: the quant's folder, engram-<TYPE>.gguf_file, mtp-*.gguf, mmproj-<TYPE>.gguf."""
+A file is told by its path: the quant's folder, engram-<TYPE>.gguf_file, mtp-*.gguf, mmproj-<TYPE>.gguf.  "exl3":
+{"quants": {"EXL3-4.0bpw": {"repo", "revision", "folder" (in the model folder), "bits", "main" (the model files),
+"ngram" (its n-gram table), "not_downloaded" {path: why}, "files" {path in its repo: [bytes, sha256]}, "bytes" (the
+model files' bytes by part), "layers" ([routed experts, the rest] a trunk layer)}}}."""
 from __future__ import annotations
 
 import hashlib
@@ -115,6 +122,15 @@ TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
                  "BF16": "BF16"}
+# peasantsmith's EXL3 quant (exllamav3's format; the manifest's "exl3" pins its repo, commit and files): read in place
+# by maya-qwen4moe --model <its folder>, whose config.json says quant_method "exl3" - its own n-gram table
+# (ngram_embedding.safetensors) and its MTP block are in that folder, so no --ple, no MTP file and no split parts.
+# Offered beside unsloth's GGUFs (choices), never suggested: plan D7's rule picks among the GGUFs, UD-Q4_K_XL stays the
+# default.  Its name has the form of GLM's EXL3 downloads ("EXL3-3.05bpw"); tools/maya_quants.py names it on screen
+EXL3_QUANTS = ("EXL3-4.0bpw",)
+EXL3_READS = ("config.json", "tokenizer.json", "tokenizer_config.json")   # (the engine's, beside every *.safetensors)
+EXL3_TABLE = "ngram_embedding.safetensors"
+EXL3_MODEL_TYPE = "qwen4_moe"             # (config.json's model_type: Qwen4-35B-A3B; 40 layers, 256 experts)
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
@@ -192,12 +208,17 @@ def key_of(text) -> str | None:
         if low.startswith(prefix):
             low = low[len(prefix):]
             break
-    return low if low in {n.lower() for n in QUANT_NAMES} else None
+    return low if low in {n.lower() for n in QUANT_NAMES + EXL3_QUANTS} else None
 
 
 def name_of(key) -> str | None:
-    """The quant's name in the repo ("UD-Q4_K_XL") for its key, or None."""
-    return next((n for n in QUANT_NAMES if n.lower() == str(key or "").lower()), None)
+    """The quant's name ("UD-Q4_K_XL", "EXL3-4.0bpw") for its key, or None."""
+    return next((n for n in QUANT_NAMES + EXL3_QUANTS if n.lower() == str(key or "").lower()), None)
+
+
+def is_exl3(key) -> bool:
+    """Whether a quant (its key or name) is an EXL3 one (EXL3_QUANTS) rather than one of unsloth's GGUFs."""
+    return name_of(key) in EXL3_QUANTS
 
 
 MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
@@ -242,8 +263,9 @@ def shown(key=None, gb: float | None = None) -> str:
 
 
 def ids() -> list:
-    """Every offered quant's setup id, the smallest first (NOT_OFFERED: none of those)."""
-    return [setup_id(n.lower()) for n in OFFERED]
+    """Every offered quant's setup id, unsloth's GGUFs the smallest first (NOT_OFFERED: none of those), then the EXL3
+    ones."""
+    return [setup_id(n.lower()) for n in OFFERED + EXL3_QUANTS]
 
 
 def defaults(inst: dict) -> tuple:
@@ -364,6 +386,9 @@ def mmproj_path(pins: dict, kind: str) -> str | None:
 
 def main_gb(man: dict, name: str) -> float | None:
     """A quant's main files without its table (what sits in the GPUs), GB."""
+    if name in EXL3_QUANTS:
+        pins = exl3_pins(man, name)
+        return sum(pins[p].size for p in exl3_entry(man, name)["main"]) / 1e9 if exl3_files(man, name) else None
     pins = pinned(man)
     parts = quant_parts(pins, name)
     return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else \
@@ -371,10 +396,198 @@ def main_gb(man: dict, name: str) -> float | None:
 
 
 def download_gb(man: dict, name: str) -> float | None:
-    """A quant's files, its table included, GB."""
+    """A quant's files, its table included, GB (an EXL3 quant: every file of its folder the setup downloads)."""
+    if name in EXL3_QUANTS:
+        pins = exl3_pins(man, name)
+        return sum(pins[p].size for p in exl3_files(man, name)) / 1e9 or None
     pins = pinned(man)
     parts = quant_parts(pins, name)
     return sum(pins[p].size for p in parts) / 1e9 if parts else None
+
+
+def table_gb(man: dict, name: str) -> float | None:
+    """A quant's n-gram (engram) table, GB: a GGUF quant's last part, an EXL3 quant's ngram_embedding.safetensors -
+    what stays in RAM."""
+    if name in EXL3_QUANTS:
+        return exl3_pins(man, name)[EXL3_TABLE].size / 1e9 if exl3_files(man, name) else None
+    pins = pinned(man)
+    parts = quant_parts(pins, name)
+    return pins[parts[-1]].size / 1e9 if len(parts) > 1 else None
+
+
+# ---------------------------------------------------------------------------------------------------- EXL3 quants
+def exl3_entry(man: dict, name: str) -> dict:
+    """The manifest's record of an EXL3 quant ("exl3" / "quants" / name), {} when it has none."""
+    sec = man.get("exl3") if isinstance(man.get("exl3"), dict) else {}
+    quants = sec.get("quants") if isinstance(sec.get("quants"), dict) else {}
+    e = quants.get(name)
+    return e if isinstance(e, dict) else {}
+
+
+def exl3_pins(man: dict, name: str) -> dict:
+    """{path in its repo: Pin} for an EXL3 quant's files, at its repo's commit; {} unless the manifest names the repo
+    and pins it to a commit (40 hex digits)."""
+    e = exl3_entry(man, name)
+    repo, rev = str(e.get("repo") or ""), str(e.get("revision") or "")
+    if not repo or not re.fullmatch(r"[0-9a-f]{40}", rev) or not isinstance(e.get("files"), dict):
+        return {}
+    pins = {path: _pin(value, repo, rev) for path, value in e["files"].items()}
+    return {path: p for path, p in pins.items() if p is not None}
+
+
+def exl3_files(man: dict, name: str) -> list:
+    """The files of an EXL3 quant the setup downloads, by their path in its repo: every pinned one but those the
+    manifest leaves out ("not_downloaded"); [] when it does not pin all the engine reads (EXL3_READS, the model files,
+    the n-gram table)."""
+    e, pins = exl3_entry(man, name), exl3_pins(man, name)
+    skip = set(e.get("not_downloaded") or ())
+    main = e.get("main") if isinstance(e.get("main"), list) else []
+    need = [*EXL3_READS, *main, e.get("ngram")]
+    if not main or e.get("ngram") != EXL3_TABLE or any(n not in pins or n in skip for n in need):
+        return []
+    return [p for p in pins if p not in skip]
+
+
+def exl3_listed(man: dict) -> list:
+    """The EXL3 quants whose files the manifest pins (EXL3_QUANTS' order)."""
+    return [n for n in EXL3_QUANTS if exl3_files(man, n)]
+
+
+def choices(man: dict) -> list:
+    """What the setup's picker and the Models page offer: unsloth's GGUF quants the manifest pins (listed, the
+    smallest first), then the EXL3 ones (exl3_listed).  suggested() picks among the GGUFs alone."""
+    return listed(man) + exl3_listed(man)
+
+
+def maker(man: dict, key) -> str:
+    """Who made a quant's files, by its repo's owner: "unsloth" for the GGUFs, the EXL3 repo's owner for an EXL3."""
+    repo = exl3_entry(man, name_of(key)).get("repo") if is_exl3(key) else (man.get("repo") or REPO)
+    return str(repo or REPO).split("/")[0]
+
+
+def made_by(man: dict, key) -> str:
+    """The quant's kind and maker in words: "unsloth's GGUF quant", "peasantsmith's EXL3 quant"."""
+    return f"{maker(man, key)}'s {'EXL3' if is_exl3(key) else 'GGUF'} quant"
+
+
+def exl3_facts(man: dict, name: str) -> dict | None:
+    """An EXL3 quant as the fit planner's table holds a quant (tools/qwen4/quant_table.json's form: tools/qwen4/
+    make_quant_table.py quant_facts) from the manifest's figures: the model files' bytes by part and by trunk layer,
+    the token embedding on the host, the n-gram table's file.  The vision tower's tensors (which the engine does not
+    upload) and the files' headers are counted with the head, on the GPU - so main_bytes is the model files' size, a
+    conservative figure.  None when the figures are missing or do not add up to the files."""
+    e, pins, files = exl3_entry(man, name), exl3_pins(man, name), exl3_files(man, name)
+    b, layers = e.get("bytes"), e.get("layers")
+    if not files or not isinstance(b, dict) or not isinstance(layers, list):
+        return None
+    try:
+        layers = [[int(x), int(o)] for x, o in layers]
+        need = ("routed_experts", "trunk_other", "mtp_experts", "mtp_rest", "token_embd", "output", "vision", "headers")
+        v = {k: int(b[k]) for k in need}
+    except (KeyError, TypeError, ValueError):
+        return None
+    main = [[f"{e.get('folder') or name}/{p}", pins[p].size] for p in e["main"]]
+    if sum(v.values()) != sum(s for _, s in main) or sum(x for x, _ in layers) != v["routed_experts"] or \
+            sum(o for _, o in layers) != v["trunk_other"]:
+        return None
+    table = pins[EXL3_TABLE].size
+    return {"main": main, "engram": [f"{e.get('folder') or name}/{EXL3_TABLE}", table, "EXL3"],
+            "main_bytes": sum(s for _, s in main), "token_embd": [v["token_embd"], "BF16"],
+            "output": v["output"] + v["vision"] + v["headers"], "tied": False, "layers": layers,
+            "mtp": [v["mtp_experts"], v["mtp_rest"]], "engram_bytes": table, "types": {}}
+
+
+def fit_table(man: dict | None = None, table: dict | None = None) -> dict:
+    """The fit planner's table (tools/qwen4/quant_table.json, or `table`) with the EXL3 quants the manifest pins
+    added (exl3_facts): what fit_verdict plans an EXL3 quant with.  suggested() keeps the planner's own table, so an
+    EXL3 quant is never suggested."""
+    import qwen4moe_fit as QF
+    man = load_manifest() if man is None else man
+    t = table if table is not None else QF.load_table()
+    extra = {n: f for n in exl3_listed(man) if (f := exl3_facts(man, n)) is not None}
+    return {**t, "quants": {**t["quants"], **extra}} if extra else t
+
+
+def exl3_config(folder) -> dict | None:
+    """A folder's config.json when it is an EXL3 model's (quantization_config.quant_method "exl3": the engine's own
+    test, src/qwen4moe/q4_exl3.h is_exl3_model), else None."""
+    try:
+        conf = json.loads((Path(folder) / "config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(conf, dict) or not isinstance(conf.get("quantization_config"), dict):
+        return None
+    return conf if conf["quantization_config"].get("quant_method") == "exl3" else None
+
+
+def exl3_problem(folder) -> str | None:
+    """Why a folder is not Qwen4-35B-A3B in EXL3 - its config.json says another model, or no EXL3 quant at all - or None
+    when it is (model_type qwen4_moe, 40 layers, 256 experts, quant_method exl3)."""
+    conf = exl3_config(folder)
+    if conf is None:
+        return f"{Path(folder)}: no EXL3 model there (its config.json does not say quant_method \"exl3\")"
+    text = conf.get("text_config") if isinstance(conf.get("text_config"), dict) else conf
+    got = (conf.get("model_type"), text.get("num_hidden_layers"), text.get("num_experts"))
+    if got != (EXL3_MODEL_TYPE, 40, 256):
+        return (f"{Path(folder) / 'config.json'}: an EXL3 quant of another model (model_type {got[0]!r}, {got[1]} "
+                f"layers, {got[2]} experts), not {MODEL}'s")
+    return None
+
+
+def exl3_bits(folder) -> float | None:
+    """The bits a weight an EXL3 folder's config.json gives (quantization_config.bits), or None."""
+    conf = exl3_config(folder)
+    try:
+        return float(conf["quantization_config"]["bits"]) if conf else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def exl3_folder(where) -> Path | None:
+    """A Qwen4-35B-A3B EXL3 folder in `where`, any bits: the folder itself, else one of its subfolders one level down
+    (a model folder the setup filled: <folder>/EXL3-4.0bpw), the setup's own folder names first; None: none there.
+    A file is no EXL3 model, but its config.json stands for its folder (as the engine takes it)."""
+    if not where:
+        return None
+    p = Path(where).expanduser()
+    p = p.parent if p.is_file() and p.name == "config.json" else p
+    if not p.is_dir():
+        return None
+    if exl3_problem(p) is None:
+        return p
+    try:
+        subs = sorted((d for d in p.iterdir() if d.is_dir()), key=lambda d: (d.name not in EXL3_QUANTS, d.name))
+    except OSError:
+        return None
+    return next((d for d in subs if exl3_problem(d) is None), None)
+
+
+def exl3_home(model_dir, name: str, man: dict | None = None) -> Path:
+    """Where an EXL3 quant's files are (or go): the folder given when it is an EXL3 folder itself (one of the user's,
+    --model-dir), else its own folder in the model folder (the manifest's "folder": <folder>/EXL3-4.0bpw) - or, where
+    that is not there, a folder a level down that holds this quant under another name (exl3_folder, at the bits the
+    manifest pins): files already there are used in place."""
+    d = Path(model_dir)
+    if exl3_config(d) is not None:
+        return d
+    e = exl3_entry(man or {}, name)
+    own = d / str(e.get("folder") or name)
+    if exl3_config(own) is None:
+        found = exl3_folder(d)
+        if found is not None and e.get("bits") is not None and exl3_bits(found) == e.get("bits"):
+            return found
+    return own
+
+
+def exl3_trained_context(folder) -> int | None:
+    """The context an EXL3 folder's model was trained for (config.json: max_position_embeddings, its text_config's
+    first; Qwen4-35B-A3B: 1,048,576), or None - the Models page's Context size, as a GGUF's header gives it."""
+    conf = exl3_config(folder)
+    if conf is None:
+        return None
+    text = conf.get("text_config") if isinstance(conf.get("text_config"), dict) else conf
+    n = text.get("max_position_embeddings", conf.get("max_position_embeddings"))
+    return int(n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
 
 
 # ---------------------------------------------------------------------------------------------------- choices
@@ -449,16 +662,18 @@ def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parall
 
 
 def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unified: bool = False,
-                ram_total_gb: float | None = None, parallel: int = 1, table=None) -> dict:
+                ram_total_gb: float | None = None, parallel: int = 1, table=None, man: dict | None = None) -> dict:
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
     the disk).  The cards are engine_cards' - the one the engine's GPU backend computes on (a second card does not
     make a bigger model resident: what does not fit the card goes to RAM, the "gpu+ram" mode; #1559).
-    unified: an integrated-memory PC, whose budget is apu_budget_gb.  Returns {"mode", "mode_name",
-    "speed", "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
+    unified: an integrated-memory PC, whose budget is apu_budget_gb.  An EXL3 quant is planned with its
+    manifest's figures (fit_table; man: the manifest, None: read).  Returns {"mode", "mode_name", "speed",
+    "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
     import qwen4moe_fit as QF
     name = name_of(key) or str(key)
+    plan_table = fit_table(man) if table is None and name in EXL3_QUANTS else table
     if unified:
         budget = apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]),
                                float(ram_total_gb if ram_total_gb is not None else ram_gb))
@@ -467,7 +682,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     else:
         hw = hw_of(engine_cards(vrams), ram_gb)
     try:
-        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table)
+        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=plan_table)
     except (ValueError, OSError) as e:      # (a GGUF of the user's own: the planner has no table row for it)
         cache = cache_bytes(ctx, kv, None, parallel, table)
         return {"quant": name, "mode": None, "mode_name": None, "speed": "", "cache_bytes": cache,
@@ -698,11 +913,17 @@ def stale_part(p: dict):
 
 def find_quant(man: dict, model_dir: Path) -> str | None:
     """The pinned quant whose first part is in the folder (the repo's layout or straight in it), or None - the ones
-    the setup does not offer too (NOT_OFFERED: a user's own BF16 folder is still the repo's BF16 quant)."""
+    the setup does not offer too (NOT_OFFERED: a user's own BF16 folder is still the repo's BF16 quant).  An EXL3
+    quant: the folder is its EXL3 folder, or holds it as <folder>/EXL3-4.0bpw - Qwen4-35B-A3B's at the bits the manifest
+    pins (another EXL3 of the model is not that quant's files)."""
     pins = pinned(man)
     for n in reversed(QUANT_NAMES):
         parts = quant_parts(pins, n)
         if parts and local_path(model_dir, parts[0]).is_file():
+            return n
+    for n in exl3_listed(man):
+        home = exl3_home(model_dir, n, man)
+        if exl3_problem(home) is None and exl3_bits(home) == exl3_entry(man, n).get("bits"):
             return n
     return None
 
@@ -722,6 +943,8 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
     name = name_of(key)
     if name is None:
         raise Refused(f"{key!r} is not a quant of {MODEL}", "one of: " + ", ".join(ids()))
+    if name in EXL3_QUANTS:
+        return exl3_plan(man, name, model_dir, table, mtp, vision, backend, engine_flags)
     pins = pinned(man)
     parts = quant_parts(pins, name)
     if not parts:
@@ -774,19 +997,54 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
             raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with the MTP block of the main file")
         out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
         wants.append(out["mtp"])
-    if vision != "off" and backend == "intel":
+    out["mmproj"] = vision_want(pins, d, vision, backend, engine_flags, notes)
+    out["wants"] = wants + ([out["mmproj"]] if out["mmproj"] else [])
+    return out
+
+
+def vision_want(pins: dict, d: Path, vision: str, backend: str, engine_flags, notes: list) -> Want | None:
+    """The vision file a plan downloads (mmproj-<vision>.gguf in the model folder), or None - off, on Intel (text
+    only there yet), or an engine that reads no pictures in --serve - with the reason added to notes."""
+    if vision == "off":
+        return None
+    if backend == "intel":
         notes.append("pictures are not on Intel GPUs yet: text only")
-    elif vision != "off" and not serves_pictures(engine_flags):
+        return None
+    if not serves_pictures(engine_flags):
         notes.append(f"pictures: this {ENGINE} reads no pictures in --serve yet (no {MMPROJ_FLAG} with --serve) - "
                      f"text only")
-    elif vision != "off":
-        hub = mmproj_path(pins, vision)
-        if hub is None:
-            raise Refused(f"{MANIFEST.name} pins no mmproj-{vision}.gguf", "--no-vision sets it up without pictures")
-        out["mmproj"] = Want("mmproj", hub, local_path(d, hub), pins[hub])
-        wants.append(out["mmproj"])
-    out["wants"] = wants
-    return out
+        return None
+    hub = mmproj_path(pins, vision)
+    if hub is None:
+        raise Refused(f"{MANIFEST.name} pins no mmproj-{vision}.gguf", "--no-vision sets it up without pictures")
+    return Want("mmproj", hub, local_path(d, hub), pins[hub])
+
+
+def exl3_plan(man: dict, name: str, model_dir, table: str | None = None, mtp: str = "builtin",
+              vision: str = DEFAULT_VISION, backend: str = "cuda", engine_flags=frozenset()) -> dict:
+    """plan() for an EXL3 quant: its folder (exl3_home) is "first", what --model names, and every file of its repo the
+    setup downloads is a "part" of it, mirrored into that folder (the n-gram table and the MTP block among them: no
+    table, MTP or split options - asked for, they are said and left out); the vision file is the GGUF quants' own, in
+    the model folder (vision_want).  The same keys as plan()'s, and "exl3": True."""
+    files = exl3_files(man, name)
+    if not files:
+        raise Refused(f"{MANIFEST.name} pins no files for {shown(name.lower())}",
+                      f"the manifest ({MANIFEST}) is not there yet or lists no {name}")
+    if table and table not in TABLES and table != "own":
+        raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
+    d, pins, notes = Path(model_dir), exl3_pins(man, name), []
+    home = exl3_home(d, name, man)
+    if table and table != "own":
+        notes.append(f"the engram table {table}: {name} reads its own n-gram table ({EXL3_TABLE}) - the GGUF tables "
+                     "are for the GGUF quants")
+    if mtp == "q8":
+        notes.append(f"the MTP file: {name} drafts with the MTP block in its own files - the Q8_0 MTP file is for the "
+                     "GGUF quants")
+    wants = [Want("part", p, home / p, pins[p]) for p in files]
+    mmproj = vision_want(pinned(man), d, vision, backend, engine_flags, notes)
+    return {"name": name, "key": name.lower(), "first": home, "table": None, "mtp": None, "mmproj": mmproj,
+            "skipped": None, "notes": notes, "bundled": None, "table_type": None, "exl3": True,
+            "wants": wants + ([mmproj] if mmproj else [])}
 
 
 def missing(p: dict) -> list:
@@ -856,13 +1114,26 @@ def tokenizer_hash() -> str:
         return ""
 
 
+def source_size(first: Path) -> int:
+    """The size the tokenizer's record keeps of its source: the GGUF's, or an EXL3 folder's tokenizer files'
+    (EXL3_READS) - a change of either writes the tokenizer again."""
+    p = Path(first)
+    if not p.is_dir():
+        return p.stat().st_size
+    return sum((p / n).stat().st_size for n in EXL3_READS if (p / n).is_file())
+
+
 def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: bool = False) -> tuple:
     """<model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py: tokenizer.json with pre
     "qwen4", vocab.json, merges.txt, the chat template): (its folder, a line to say).  The template: a
     chat_template.jinja beside the model wins, else the GGUF's own, else tools/qwen4/chat_template.jinja.  Written
-    again only when the GGUF, the template or the tokenizer module changed."""
+    again only when the GGUF, the template or the tokenizer module changed.  An EXL3 folder (first a folder): its
+    tokenizer.json read as the converter reads it (from_hf_dir: the GGUFs' vocabulary, merges and end ids), and the
+    template the GGUFs carry (tools/qwen4/chat_template.jinja, the one the server is checked with) unless one is beside
+    the model - the folder's own chat_template.jinja is another version of it (it opens <think> itself)."""
     tdir = Path(out) / "tokenizer"
-    sig = {"name": Path(first).name, "size": Path(first).stat().st_size, "tokenizer": tokenizer_hash(),
+    exl3 = Path(first).is_dir()
+    sig = {"name": Path(first).name, "size": source_size(first), "tokenizer": tokenizer_hash(),
            "template": hashlib.sha256(own_template.read_bytes()).hexdigest()[:16] if own_template else None}
     try:
         rec = json.loads((Path(out) / SOURCES).read_text(encoding="utf-8"))
@@ -874,9 +1145,9 @@ def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: b
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from serve.qwen4_tokenizer import Qwen4Tokenizer, write_pack_dir
-    tok = Qwen4Tokenizer.from_gguf(first)
+    tok = Qwen4Tokenizer.from_hf_dir(first) if exl3 else Qwen4Tokenizer.from_gguf(first)
     write_pack_dir(tok, tdir)
-    embedded = tok.chat_template
+    embedded = None if exl3 else tok.chat_template
     if own_template is not None:
         (tdir / "chat_template.jinja").write_text(own_template.read_text(encoding="utf-8"), encoding="utf-8")
         said = "the chat template beside the model"
@@ -886,7 +1157,13 @@ def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: b
             said += f" (it differs from {TEMPLATE.relative_to(ROOT)}; the GGUF's is used, as llama.cpp does)"
     else:
         (tdir / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
-        said = f"the model's chat template ({TEMPLATE.relative_to(ROOT)}: the GGUF has none)"
+        if exl3:
+            theirs = tok.chat_template or ""
+            said = f"the chat template unsloth's GGUFs carry ({TEMPLATE.relative_to(ROOT)}" + (
+                "; the EXL3 folder's own differs, and is not used)" if theirs.replace("\r\n", "\n").strip() !=
+                TEMPLATE.read_text(encoding="utf-8").replace("\r\n", "\n").strip() and theirs else ")")
+        else:
+            said = f"the model's chat template ({TEMPLATE.relative_to(ROOT)}: the GGUF has none)"
     (Path(out) / SOURCES).write_text(json.dumps(sig, indent=1), encoding="utf-8")
     return tdir, f"tokenizer: {tdir} (pre {tok.pre}, {tok.n_vocab} tokens; {said})"
 
@@ -1019,20 +1296,35 @@ def cal_file(cfg: dict) -> Path | None:
 
 def model_files(cfg: dict) -> list:
     """The files a config's engine opens: part 1 (--model) and its numbered parts beside it (a part the --ple table
-    stands in for may be missing), the --ple table, the MTP file, the vision file."""
+    stands in for may be missing), the --ple table, the MTP file, the vision file.  An EXL3 quant: its folder (--model)
+    and the files the engine reads in it (exl3_reads)."""
     args = [str(x) for x in cfg.get("args") or []]
     val = lambda f: Path(args[args.index(f) + 1]) if f in args[:-1] else None  # noqa: E731
     first, out = val("--model"), []
     if first is not None:
         out.append(first)
         m = SPLIT_RX.search(first.name)
-        if m:
+        if first.is_dir():                         # (an EXL3 folder: the files the engine reads in it)
+            out += exl3_reads(first)
+        elif m:
             count = int(m.group(2))
             parts = [first.with_name(first.name[:m.start()] + f"-{i:05d}-of-{count:05d}.gguf")
                      for i in range(2, count + 1)]
             out += parts[:-1] if val(PLE_FLAG) is not None else parts
     out += [p for p in (val(PLE_FLAG), val(MTP_FLAG), val(MMPROJ_FLAG)) if p is not None]
     return out
+
+
+def exl3_reads(folder) -> list:
+    """The files maya-qwen4moe reads in an EXL3 folder: config.json and the tokenizer's (EXL3_READS), the model files
+    its model.safetensors.index.json names (every model*.safetensors there without one) and the n-gram table."""
+    d = Path(folder)
+    try:
+        index = json.loads((d / "model.safetensors.index.json").read_text(encoding="utf-8-sig"))
+        shards = sorted({str(v) for v in (index.get("weight_map") or {}).values()})
+    except (OSError, ValueError, AttributeError):
+        shards = sorted(p.name for p in d.glob("model*.safetensors"))
+    return [d / n for n in (*EXL3_READS, *shards, EXL3_TABLE)]
 
 
 def thinking_off(question: str) -> str:
@@ -1049,6 +1341,8 @@ def load_line(cfg: dict) -> list:
     backend = args[args.index("--backend") + 1] if "--backend" in args[:-1] else "cpu"
     where = "on the CPU (this PC has no GPU the engine computes on, or its build has none for it)" \
         if backend == "cpu" else "on the GPU (" + backend.upper() + ")"
-    return [f"{SHOWN}: the engine reads the GGUF files in place (no pack) and computes {where};",
+    model = Path(args[args.index("--model") + 1]) if "--model" in args[:-1] else None
+    kind = "EXL3" if model is not None and model.is_dir() else "GGUF"
+    return [f"{SHOWN}: the engine reads the {kind} files in place (no pack) and computes {where};",
             "loading takes seconds to a minute, the engram table stays in RAM; one answer at a time" +
             (", pictures read by the vision file." if pictures else ", text only.")]

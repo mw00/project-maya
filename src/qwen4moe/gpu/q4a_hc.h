@@ -56,3 +56,38 @@ struct q4a_hc {
     q4a_hc_mix     mix;
     q4a_hc_combine combine;
 };
+
+// Repack of an F16 HC up-projection [hc * n_embd, n_rank] into [hc, n_embd / 4, n_rank, 4] for coalesced 16-byte
+// streaming loads in the fused HC decode kernel (q4k_hc_gr_finalize).
+struct q4a_hc_repack {
+    const uint16_t * src    = nullptr;
+    uint16_t *       dst    = nullptr;
+    int32_t          hc     = 0;
+    int32_t          n_embd = 0;
+    int32_t          n_rank = 0;
+};
+
+// Fused Qwen4Exp gated-residual hyper-connection (fast path, repeatable off): combines grouped RMSNorm, down+inject
+// projection, up-gate projection, sigmoid stream mean, and optional folded previous hc_combine into two launches
+// (q4k_hc_gr_dots + q4k_hc_gr_finalize), requiring hc == 4, n_embd % 8 == 0, n_rank % 2 == 0, F16 down/inj/up_t.
+struct q4a_hc_fused {
+    float *          res        = nullptr;  // [T][4][n_embd] FP32, updated in place when fold_apply != 0
+    const float *    y_prev     = nullptr;  // [T][n_embd] FP32 (previous block output) when fold_apply != 0
+    const float *    inj_prev   = nullptr;  // [T][4] FP32 (previous raw v/hc before 2*sigmoid) when fold_apply != 0
+    const float *    norm_w     = nullptr;  // [w_groups][n_embd] FP32 (includes +1)
+    int32_t          w_groups   = 4;        // 4 or 1
+    const uint16_t * down       = nullptr;  // [n_rank][4 * n_embd] F16 (or merged [n_rank+4][4 * n_embd])
+    const uint16_t * inj_w      = nullptr;  // [4][4 * n_embd] F16 (or nullptr if merged in down / head mixer)
+    const uint16_t * up_t       = nullptr;  // [4][n_embd/4][n_rank][4] F16 repacked
+    float *          dots       = nullptr;  // [8][(n_rank + 5) * 4] FP32 scratch
+    float *          inject     = nullptr;  // [T][4] FP32 out (raw v/hc), or nullptr (head mixer)
+    float *          mixed      = nullptr;  // [T][n_embd] FP32 out
+    float            eps        = 1e-6f;
+    int32_t          T          = 0;        // total tokens (launcher chunks by 8)
+    int32_t          n_embd     = 0;        // E, multiple of 8
+    int32_t          n_rank     = 0;        // low rank, multiple of 2
+    int32_t          has_inj    = 0;        // 1 if inject is written (M = n_rank + 4), else 0 (M = n_rank)
+    int32_t          fold_apply = 0;        // 1 if previous hc_combine is folded in
+    int32_t          is_i8      = 0;        // 1 when down/inj_w/up_t are group-64 INT8 + FP16 scales
+    int32_t          down_rows  = 0;        // rows in down buffer (n_rank + 4 if merged, else n_rank)
+};

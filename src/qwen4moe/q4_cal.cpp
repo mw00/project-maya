@@ -5,12 +5,18 @@
 
 #include "q4_cal.h"
 
+#include "q4_backend.h"
+#include "q4_serve.h"
+
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <ostream>
 #include <sstream>
 #include <system_error>
 
@@ -263,11 +269,35 @@ std::string cal_host_key(const std::string & gpu, const std::string & driver) {
 }
 
 std::string cal_model_key(const std::string & path) {
-    std::error_code ec;
-    const uintmax_t bytes = std::filesystem::file_size(std::filesystem::u8path(path), ec);
-    const auto      u8    = std::filesystem::u8path(path).filename().u8string();  // (std::u8string under C++20)
+    std::string cleaned = path;
+    while (cleaned.size() > 1 && (cleaned.back() == '/' || cleaned.back() == '\\')) {
+        cleaned.pop_back();
+    }
+    const std::filesystem::path p = std::filesystem::u8path(cleaned);
+    std::error_code             ec;
+    uint64_t                    bytes = 0;
+    if (std::filesystem::is_directory(p, ec) && !ec) {
+        // EXL3 model directory: sum direct regular file sizes so any re-quant or replacement invalidates the key.
+        for (const auto & ent : std::filesystem::directory_iterator(p, ec)) {
+            if (ec) {
+                break;
+            }
+            std::error_code fec;
+            if (ent.is_regular_file(fec) && !fec) {
+                const uintmax_t sz = ent.file_size(fec);
+                if (!fec) {
+                    bytes += (uint64_t) sz;
+                }
+            }
+        }
+    } else {
+        ec.clear();
+        const uintmax_t sz = std::filesystem::file_size(p, ec);
+        bytes              = ec ? 0 : (uint64_t) sz;
+    }
+    const auto        u8 = p.filename().u8string();  // (std::u8string under C++20)
     const std::string name(u8.begin(), u8.end());
-    return slug(name) + ":" + std::to_string((unsigned long long) (ec ? 0 : bytes));
+    return slug(name) + ":" + std::to_string((unsigned long long) bytes);
 }
 
 std::vector<std::string> cal_lines(const std::string & path) {
@@ -434,6 +464,274 @@ bool cal_put(const std::string & path, const cal_record & in, std::string * warn
         return false;
     }
     return true;
+}
+
+gpu_cal_result run_gpu_calibration(backend & be, const gpu_cal_options & opt, std::ostream & log) {
+    gpu_cal_result res;
+    res.prefill_chunk = opt.prefill_chunk;
+    res.pcie_share    = opt.pcie_share;
+    if (opt.cal_file.empty()) {
+        return res;
+    }
+
+    const backend_info bi  = be.info();
+    const std::string  eng = engine_version();
+    const std::string  mk  = opt.model_key;
+
+    auto fmt_f = [](double v, int prec) {
+        char b[64];
+        std::snprintf(b, sizeof b, "%.*f", prec, v);
+        return std::string(b);
+    };
+
+    // 1. Try cached fresh `gpu_run` record unless --recalibrate was requested.
+    if (!opt.recalibrate) {
+        cal_record  rec;
+        std::string warn;
+        if (cal_get(opt.cal_file, "gpu_run", mk, bi.name, eng, rec, &warn, bi.host_gpu, bi.host_driver)) {
+            int64_t c_chunk = 0;
+            double  c_pcie = -1.0, c_dec = 0.0, c_pp = 0.0;
+            if (rec.integer("prefill_chunk", c_chunk) && c_chunk >= 1 && !opt.prefill_chunk_given) {
+                res.prefill_chunk = c_chunk;
+            }
+            if (rec.number("pcie_share", c_pcie) && c_pcie >= 0.0 && c_pcie <= 1.0 && !opt.pcie_share_given &&
+                bi.experts_ram > 0) {
+                res.pcie_share = (float) c_pcie;
+                be.set_pcie_share(res.pcie_share);
+            }
+            rec.number("decode_tok_s", c_dec);
+            rec.number("prefill_tok_s", c_pp);
+            res.decode_tok_s  = c_dec;
+            res.prefill_tok_s = c_pp;
+            res.loaded        = true;
+            log << "maya-qwen4moe: calibration " << opt.cal_file << ": loaded gpu_run (prefill_chunk="
+                << res.prefill_chunk << ", pcie_share=" << fmt_f(res.pcie_share, 2) << ", decode="
+                << fmt_f(res.decode_tok_s, 1) << " tok/s, prefill=" << fmt_f(res.prefill_tok_s, 1)
+                << " tok/s, gpu=" << slug(bi.host_gpu.empty() ? NONE : bi.host_gpu) << ")\n";
+            return res;
+        }
+        if (!warn.empty()) {
+            log << "maya-qwen4moe: WARNING - " << warn << "\n";
+        }
+    }
+
+    // 2. Live non-destructive GPU benchmark on a throwaway sequence.
+    using clk  = std::chrono::steady_clock;
+    const auto t_start = clk::now();
+    log << "maya-qwen4moe: measuring this PC once: gpu_run (" << bi.name
+        << (bi.host_gpu.empty() ? "" : (", " + bi.host_gpu)) << ")...\n";
+    log.flush();
+
+    int32_t seq = -1;
+    try {
+        seq = be.seq_new();
+    } catch (const std::exception & e) {
+        log << "maya-qwen4moe: WARNING - gpu_run calibration skipped: " << e.what() << "\n";
+        return res;
+    }
+    struct seq_guard {
+        backend & b;
+        int32_t   s;
+        ~seq_guard() {
+            if (s >= 0) {
+                try {
+                    b.seq_free(s);
+                } catch (...) {
+                }
+            }
+        }
+    } guard{be, seq};
+
+    const uint32_t V = std::max<uint32_t>(bi.n_vocab, 4u);
+    auto argmax = [](const std::vector<float> & lg) -> int32_t {
+        if (lg.empty()) {
+            return 1;
+        }
+        size_t best = 0;
+        for (size_t i = 1; i < lg.size(); ++i) {
+            if (lg[i] > lg[best]) {
+                best = i;
+            }
+        }
+        return (int32_t) best;
+    };
+
+    try {
+        std::vector<float> logits;
+
+        // 2a. Prefill chunk sweep (when context is large enough and --prefill-chunk was not forced).
+        const int64_t pp_len = std::min<int64_t>(512, std::max<int64_t>(0, bi.n_ctx - 32));
+        if (pp_len >= 64) {
+            std::vector<int32_t> prompt((size_t) pp_len);
+            for (int64_t i = 0; i < pp_len; ++i) {
+                prompt[(size_t) i] = (int32_t) (1u + (uint32_t) ((i * 131 + 17) % (V - 1u)));
+            }
+            // Warmup step (16 tokens) so CUDA kernels/graphs are ready.
+            {
+                be.seq_clear(seq);
+                seq_input si;
+                si.n      = 16;
+                si.tokens = prompt.data();
+                append_options ao;
+                ao.logits     = logits_mode::last;
+                ao.logits_out = &logits;
+                ao.chunk      = 16;
+                be.append(seq, si, ao);
+            }
+
+            std::vector<int64_t> cands;
+            if (opt.prefill_chunk_given) {
+                cands.push_back(opt.prefill_chunk);
+            } else {
+                for (int64_t c : {int64_t(128), int64_t(256), int64_t(512)}) {
+                    if (c <= pp_len) {
+                        cands.push_back(c);
+                    }
+                }
+                if (cands.empty()) {
+                    cands.push_back(pp_len);
+                }
+            }
+
+            double  best_pp_tps = 0.0;
+            int64_t best_chunk  = res.prefill_chunk;
+            for (int64_t ch : cands) {
+                be.seq_clear(seq);
+                seq_input si;
+                si.n      = pp_len;
+                si.tokens = prompt.data();
+                append_options ao;
+                ao.logits     = logits_mode::last;
+                ao.logits_out = &logits;
+                ao.chunk      = ch;
+                const auto   t0  = clk::now();
+                be.append(seq, si, ao);
+                const double sec = std::chrono::duration<double>(clk::now() - t0).count();
+                const double tps = sec > 0.0 ? (double) pp_len / sec : 0.0;
+                if (tps > best_pp_tps) {
+                    best_pp_tps = tps;
+                    best_chunk  = ch;
+                }
+            }
+            res.prefill_tok_s = best_pp_tps;
+            if (!opt.prefill_chunk_given) {
+                res.prefill_chunk = best_chunk;
+            }
+        }
+
+        // 2b. Decode burst (+ hybrid PCIe/CPU expert split sweep when RAM experts exist and --pcie-share not forced).
+        const int64_t pfx_len = std::min<int64_t>(16, std::max<int64_t>(1, bi.n_ctx - 20));
+        const int64_t dec_n   = std::min<int64_t>(12, std::max<int64_t>(1, bi.n_ctx - pfx_len - 1));
+        std::vector<int32_t> pfx((size_t) pfx_len);
+        for (int64_t i = 0; i < pfx_len; ++i) {
+            pfx[(size_t) i] = (int32_t) (1u + (uint32_t) ((i * 37 + 5) % (V - 1u)));
+        }
+        be.seq_clear(seq);
+        {
+            seq_input si;
+            si.n      = pfx_len;
+            si.tokens = pfx.data();
+            append_options ao;
+            ao.logits     = logits_mode::last;
+            ao.logits_out = &logits;
+            ao.chunk      = pfx_len;
+            be.append(seq, si, ao);
+        }
+        const int32_t first_tok = argmax(logits);
+        restore_point rp        = be.rp_take(seq);
+        struct rp_guard {
+            backend & b;
+            int32_t   id;
+            ~rp_guard() {
+                if (id >= 0) {
+                    try {
+                        b.rp_free(id);
+                    } catch (...) {
+                    }
+                }
+            }
+        } rpg{be, rp.id};
+
+        auto measure_decode = [&](float pcie_f) -> double {
+            be.seq_restore(seq, rp.id);
+            int32_t tok = first_tok;
+            // 2 warmup tokens outside timer
+            for (int w = 0; w < 2 && w < dec_n; ++w) {
+                seq_input si;
+                si.n      = 1;
+                si.tokens = &tok;
+                append_options ao;
+                ao.logits     = logits_mode::last;
+                ao.logits_out = &logits;
+                ao.pcie_frac  = pcie_f;
+                be.append(seq, si, ao);
+                tok = argmax(logits);
+            }
+            const int64_t timed = std::max<int64_t>(1, dec_n - 2);
+            const auto    t0    = clk::now();
+            for (int64_t k = 0; k < timed; ++k) {
+                seq_input si;
+                si.n      = 1;
+                si.tokens = &tok;
+                append_options ao;
+                ao.logits     = logits_mode::last;
+                ao.logits_out = &logits;
+                ao.pcie_frac  = pcie_f;
+                be.append(seq, si, ao);
+                tok = argmax(logits);
+            }
+            const double sec = std::chrono::duration<double>(clk::now() - t0).count();
+            return sec > 0.0 ? (double) timed / sec : 0.0;
+        };
+
+        if (bi.experts_ram > 0 && !opt.pcie_share_given) {
+            double best_tps = 0.0;
+            float  best_f   = res.pcie_share;
+            for (float f : {1.0f, 0.75f, 0.50f, 0.25f, 0.0f}) {
+                const double tps = measure_decode(f);
+                if (tps > best_tps) {
+                    best_tps = tps;
+                    best_f   = f;
+                }
+            }
+            res.pcie_share   = best_f;
+            res.decode_tok_s = best_tps;
+            be.set_pcie_share(best_f);
+        } else {
+            res.decode_tok_s = measure_decode(res.pcie_share);
+        }
+        res.measured = true;
+    } catch (const std::exception & e) {
+        log << "maya-qwen4moe: WARNING - gpu_run calibration failed: " << e.what() << "\n";
+        return res;
+    }
+
+    // 3. Persist measured gpu_run record atomically to cal_file.
+    cal_record rec;
+    rec.kind = "gpu_run";
+    rec.set("model", mk);
+    rec.set("backend", bi.name);
+    rec.set("engine", eng);
+    rec.set("prefill_chunk", std::to_string((long long) res.prefill_chunk));
+    rec.set("pcie_share", fmt_f(res.pcie_share, 2));
+    rec.set("decode_tok_s", fmt_f(res.decode_tok_s, 1));
+    rec.set("prefill_tok_s", fmt_f(res.prefill_tok_s, 1));
+    rec.set("tp", std::to_string(std::max(1, bi.tp)));
+    rec.set("vram_slots", std::to_string((unsigned long long) bi.experts_vram));
+    rec.set("ram_slots", std::to_string((unsigned long long) bi.experts_ram));
+
+    std::string warn;
+    res.saved          = cal_put(opt.cal_file, rec, &warn, bi.host_gpu, bi.host_driver);
+    const double tot_s = std::chrono::duration<double>(clk::now() - t_start).count();
+    if (!res.saved && !warn.empty()) {
+        log << "maya-qwen4moe: WARNING - " << warn << "\n";
+    }
+    log << "maya-qwen4moe: measured this PC once in " << fmt_f(tot_s, 1) << " s: gpu_run (prefill_chunk="
+        << res.prefill_chunk << ", pcie_share=" << fmt_f(res.pcie_share, 2) << ", decode="
+        << fmt_f(res.decode_tok_s, 1) << " tok/s, prefill=" << fmt_f(res.prefill_tok_s, 1) << " tok/s)"
+        << (res.saved ? (" -> saved to " + opt.cal_file) : "") << "\n";
+    log.flush();
+    return res;
 }
 
 }  // namespace q4

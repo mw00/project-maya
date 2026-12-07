@@ -11,6 +11,7 @@
 //   fast_q8     quant_q8 bit for bit its CPU twin; gemv_q8 for every type of Q4_WQ8TYPES and T = 1 .. 8 within the bar
 //               of 4.2 against the canonical result: |y - y_c| <= 2^-7 sum |w_i| m_b(i) + 1e-6 sum |w_i x_i|
 //               (worst reported as the ratio to the bar); its epilogues B against the twin on its own plain output
+//   split       two matrices in one launch (q4a_mm::w_hi): the bits of the two launches (not SYCL)
 //   launcher    refusals (q4a_check_mm) and the context check of every instance
 //   bench       with Q4_GEMV_BENCH=1 only: time per call and GB/s of the weight bytes at the real model's shapes
 //               (GPU_DESIGN 2.3: n_embd 2048, expert FFN 512, vocab 248320)
@@ -248,7 +249,8 @@ void twin_store(const q4a_mm & a, const float * col_scale, int r, int t, float v
 
 std::vector<int64_t> lengths_of(int qk) {
     switch (qk) {
-        case 1: return {1, 15, 16, 17, 33, 96, 513, 1000, 4128};  // 513, 1000: L 32 with a short last segment
+        // 256, 320: segments of 16; 513, 1000: of 32 with a short last one
+        case 1: return {1, 15, 16, 17, 33, 96, 256, 320, 513, 1000, 2048, 4128};
         case 32: return {32, 96, 4128};
         case 64: return {64, 192, 4160};
         default: return {256, 768, 4352};
@@ -265,7 +267,10 @@ Q4T_CASE(canonical) {
         for (int64_t n_in : lengths_of(block_of(t))) {
             const int64_t n_out = n_outs[k++ % 3];
             dev_weight    W(t, n_in, n_out, sane_weight(r, t, n_in, n_out));
-            const int64_t ldx = n_in + 3, ldy = n_out + 2;
+            // 256, 320 (segments of 16) and 2048 (of 32): every column of x 16-byte aligned (the element types' vector
+            // loads, q4k_gemv_dot_vec, at every T); the others misaligned past the first (the byte loads)
+            const bool    al  = n_in == 2048 || n_in == 256 || n_in == 320;
+            const int64_t ldx = al ? n_in + 4 : n_in + 3, ldy = n_out + 2;
             const std::vector<float> xh = q4t::normal_vec(r, (size_t) (8 * ldx));
             q4t::dev_buf<float>      x(xh), y((size_t) (8 * ldy));
             // the CPU twin: every row with every column
@@ -683,6 +688,66 @@ template <class F> bool throws(F && f) {
     }
     return false;
 }
+
+#if !defined(Q4_GPU_SYCL)
+// two matrices of one type and width in one launch (q4a_mm::w_hi, the HC down and inject): the rows below n_lo from
+// w, the others from w_hi, through q4_epi_scale_silu_lo into y and y2 - the bits of the two launches apart
+Q4T_CASE(split) {
+    q4t::rng r(0x6e3d0009);
+    for (uint32_t t : {(uint32_t) q4::T_F16, (uint32_t) q4::T_F32, (uint32_t) q4::T_Q8_0}) {
+        for (int64_t n_in : {(int64_t) 8192, (int64_t) 4128}) {
+            const int64_t n_lo = 37, n_hi = 4;
+            dev_weight    A(t, n_in, n_lo, sane_weight(r, t, n_in, n_lo));
+            dev_weight    Bm(t, n_in, n_hi, sane_weight(r, t, n_in, n_hi));
+            const int64_t ldx = n_in + 4;
+            q4t::dev_buf<float> x(q4t::normal_vec(r, (size_t) (8 * ldx)));
+            for (int T : {1, 3}) {
+                q4t::dev_buf<float> y1((size_t) (8 * n_lo)), z1((size_t) (8 * n_hi)), y2((size_t) (8 * n_lo)),
+                    z2((size_t) (8 * n_hi));
+                for (auto * b : {&y1, &z1, &y2, &z2}) {
+                    b->upload(std::vector<float>(b->n, k_sentinel));
+                }
+                q4a_mm a{};
+                a.x     = x.p;
+                a.ldx   = (int32_t) ldx;
+                a.T     = T;
+                a.alpha = 0.25f;
+                q4a_mm lo = a;  // the two launches
+                lo.w      = A.w;
+                lo.y      = y1.p;
+                lo.ldy    = (int32_t) n_lo;
+                lo.epi    = q4_epi_scale_silu_lo;
+                lo.n_lo   = (int32_t) n_lo;
+                gemv(lo);
+                q4a_mm hi = a;
+                hi.w      = Bm.w;
+                hi.y      = z1.p;
+                hi.ldy    = (int32_t) n_hi;
+                hi.epi    = q4_epi_scale;
+                gemv(hi);
+                q4a_mm both  = a;  // and the one
+                both.w       = A.w;
+                both.w.n_out = (int32_t) (n_lo + n_hi);
+                both.w_hi    = Bm.w.data;
+                both.y       = y2.p;
+                both.ldy     = (int32_t) n_lo;
+                both.epi     = q4_epi_scale_silu_lo;
+                both.n_lo    = (int32_t) n_lo;
+                both.y2      = z2.p;
+                both.ldy2    = (int32_t) n_hi;
+                gemv(both);
+                char what[96];
+                std::snprintf(what, sizeof what, "split %s n_in %lld T %d: low rows", q4::type_name(t),
+                              (long long) n_in, T);
+                q4t::check_bits(what, y2.download(), y1.download());
+                std::snprintf(what, sizeof what, "split %s n_in %lld T %d: high rows", q4::type_name(t),
+                              (long long) n_in, T);
+                q4t::check_bits(what, z2.download(), z1.download());
+            }
+        }
+    }
+}
+#endif
 
 Q4T_CASE(launcher) {
     q4t::rng   r(0x6e3d0004);

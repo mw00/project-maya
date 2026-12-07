@@ -3,6 +3,7 @@
 // GGUF reader: see q4_gguf.h.
 
 #include "q4_gguf.h"
+#include "q4_exl3.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -237,6 +238,20 @@ const char * gv_name(gv t) {
 }
 
 const type_info * get_type_info(uint32_t type) {
+    // EXL3 (q4_exl3.h): a nominal block of 16 values in 2K bytes (row_bytes() special-cases the rings' scale)
+    static const type_info k_exl3[8]  = {{"exl3_k1", 16, 2},  {"exl3_k2", 16, 4},  {"exl3_k3", 16, 6},
+                                         {"exl3_k4", 16, 8},  {"exl3_k5", 16, 10}, {"exl3_k6", 16, 12},
+                                         {"exl3_k7", 16, 14}, {"exl3_k8", 16, 16}};
+    static const type_info k_rings[8] = {{"exl3_ring_k1", 16, 2},  {"exl3_ring_k2", 16, 4},
+                                         {"exl3_ring_k3", 16, 6},  {"exl3_ring_k4", 16, 8},
+                                         {"exl3_ring_k5", 16, 10}, {"exl3_ring_k6", 16, 12},
+                                         {"exl3_ring_k7", 16, 14}, {"exl3_ring_k8", 16, 16}};
+    if (is_exl3_type(type)) {
+        return &k_exl3[type - T_EXL3_BASE - 1];
+    }
+    if (is_exl3_ring_type(type)) {
+        return &k_rings[type - T_EXL3_RING - 1];
+    }
     if (type >= T_COUNT || k_types[type].name == nullptr) {
         return nullptr;
     }
@@ -255,6 +270,9 @@ uint64_t row_bytes(uint32_t type, int64_t ne0) {
     }
     if (ne0 < 0 || ne0 % ti->block != 0) {
         throw error(fmt("a row of %" PRId64 " elements is not a whole number of %s blocks", ne0, ti->name));
+    }
+    if (is_exl3_ring_type(type)) {
+        return 2 + (uint64_t) (ne0 / ti->block) * (uint64_t) ti->bytes;  // the FP16 scale, then the ring
     }
     return (uint64_t) (ne0 / ti->block) * (uint64_t) ti->bytes;
 }
@@ -615,6 +633,7 @@ parsed_file parse_file(const std::string & path) {
         if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
             throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
         }
+        ti.file_offset = data_off + ti.offset;
         ti.data = mf.data() + data_off + ti.offset;
     }
     return pf;
@@ -661,7 +680,32 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path)
     return open(std::vector<std::string>{path});
 }
 
+std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3(const std::string & dir) {
+    exl3_model                       m = exl3_read_dir(dir);
+    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
+    f->path_       = m.dir;
+    f->version_    = 3;
+    f->exl3_       = true;
+    f->file_bytes_ = m.file_bytes;
+    f->data_bytes_ = m.data_bytes;
+    f->part_paths_ = m.paths.empty() ? std::vector<std::string>{m.dir} : m.paths;
+    f->notes_      = m.notes;
+    for (gguf_kv & k : m.kvs) {
+        f->kv_index_[k.key] = f->kvs_.size();
+        f->kvs_.push_back(std::move(k));
+    }
+    for (gguf_tensor & t : m.tensors) {
+        f->tensor_index_[t.name] = f->tensors_.size();
+        f->tensors_.push_back(std::move(t));
+    }
+    f->keep_ = std::move(m.keep);
+    return f;
+}
+
 std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
+    if (is_exl3_model(path)) {
+        return open_exl3(path);
+    }
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());
     parsed_file pf = parse_file(path);
     f->path_    = path;
@@ -695,6 +739,12 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     }
     if (paths.empty()) {
         throw error("no model file was given");
+    }
+    if (is_exl3_model(paths[0])) {  // an EXL3 directory is the whole model: nothing joins it
+        if (paths.size() > 1) {
+            throw error(paths[0] + " is an EXL3 model directory: it takes no further files (" + paths[1] + ")");
+        }
+        return open_exl3(paths[0]);
     }
     if (paths.size() > 65535) {
         throw error("too many model files");
@@ -901,6 +951,21 @@ const gguf_kv * gguf_model_file::kv(const std::string & key) const {
 const gguf_tensor * gguf_model_file::tensor(const std::string & name) const {
     auto it = tensor_index_.find(name);
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
+}
+
+bool gguf_model_file::locate_expert(const gguf_tensor & t, uint64_t e, uint64_t eb,
+                                    uint32_t & part_out, uint64_t & file_off_out) const {
+    if (t.x3 != nullptr && e < t.x3->expert_part.size() && e < t.x3->expert_file_off.size()) {
+        part_out     = t.x3->expert_part[(size_t) e];
+        file_off_out = t.x3->expert_file_off[(size_t) e];
+        return part_out < part_paths_.size();
+    }
+    if (!exl3_ && t.part < part_paths_.size() && t.file_offset > 0) {
+        part_out     = t.part;
+        file_off_out = t.file_offset + e * eb;
+        return true;
+    }
+    return false;
 }
 
 bool gguf_model_file::get(const std::string & key, uint32_t & out) const {

@@ -438,6 +438,79 @@ Q4_DEV void q4k_gemm_f16(const q4_item & it, unsigned char * lds, const q4a_mm &
     }
 }
 
+// Fast thin-N F16/F32 prefill GEMM (T >= 16, n_out <= 32, n_in % 8 == 0, ldx % 4 == 0, epi == none):
+// Grid: (ceil(T / 8), n_out), NT = 256 (8 warps = 8 tokens sharing weight row r in L1).
+template <int NT, bool IS_F16>
+Q4_DEV void q4k_gemm_thin(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == 256, "q4k_gemm_thin: NT = 256");
+    const int tid = it.tid();
+    const int w32 = tid >> 5;
+    const int l32 = tid & 31;
+    const int t   = it.bx() * 8 + w32;
+    const int r   = it.by();
+    const int D8  = a.w.n_in >> 3;
+    float *   sh  = q4_lds_take<float>(lds, 16u);
+    float     acc = 0.0f;
+
+    if (t < a.T && r < a.w.n_out) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(a.x + (size_t) t * (size_t) a.ldx);
+        if constexpr (IS_F16) {
+            const uint4 * w8 = reinterpret_cast<const uint4 *>(a.w.data + (uint64_t) r * a.w.row_bytes);
+            for (int c = l32; c < D8; c += 32) {
+                const uint4  pk = q4_ldcs_u4(w8 + c);
+                const float2 f0 = q4_f16x2_to_f32x2(pk.x);
+                const float2 f1 = q4_f16x2_to_f32x2(pk.y);
+                const float2 f2 = q4_f16x2_to_f32x2(pk.z);
+                const float2 f3 = q4_f16x2_to_f32x2(pk.w);
+                const float4 x0 = x4[2 * c];
+                const float4 x1 = x4[2 * c + 1];
+                acc = q4_fma(x0.x, f0.x, acc);
+                acc = q4_fma(x0.y, f0.y, acc);
+                acc = q4_fma(x0.z, f1.x, acc);
+                acc = q4_fma(x0.w, f1.y, acc);
+                acc = q4_fma(x1.x, f2.x, acc);
+                acc = q4_fma(x1.y, f2.y, acc);
+                acc = q4_fma(x1.z, f3.x, acc);
+                acc = q4_fma(x1.w, f3.y, acc);
+            }
+        } else {
+            const float4 * w4 = reinterpret_cast<const float4 *>(a.w.data + (uint64_t) r * a.w.row_bytes);
+            for (int c = l32; c < D8; c += 32) {
+                const float4 w0 = w4[2 * c];
+                const float4 w1 = w4[2 * c + 1];
+                const float4 x0 = x4[2 * c];
+                const float4 x1 = x4[2 * c + 1];
+                acc = q4_fma(x0.x, w0.x, acc);
+                acc = q4_fma(x0.y, w0.y, acc);
+                acc = q4_fma(x0.z, w0.z, acc);
+                acc = q4_fma(x0.w, w0.w, acc);
+                acc = q4_fma(x1.x, w1.x, acc);
+                acc = q4_fma(x1.y, w1.y, acc);
+                acc = q4_fma(x1.z, w1.z, acc);
+                acc = q4_fma(x1.w, w1.w, acc);
+            }
+        }
+    }
+
+    float s = q4_sum16(it, acc);
+    if constexpr (Q4_WARP >= 32) {
+        (void) sh;
+        s += q4_shfl_xor(it, s, 16);
+    } else {
+        if ((l32 & 15) == 0) {
+            sh[w32 * 2 + (l32 >> 4)] = s;
+        }
+        q4_sync(it);
+        if (l32 == 0) {
+            s += sh[w32 * 2 + 1];
+        }
+        q4_sync(it);
+    }
+    if (t < a.T && r < a.w.n_out && l32 == 0) {
+        a.y[(size_t) t * (size_t) a.ldy + (size_t) r] = s;
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_gemm.cu, sycl/q4s_gemm.cpp)
 
@@ -506,6 +579,7 @@ void q4s_gemm_check(sycl::queue & q);
 void q4g_gemm(q4g_stream_t s, const q4a_mm & a);
 void q4g_gemm_f16(q4g_stream_t s, const q4a_mm & a);
 void q4g_gemm_mma(q4g_stream_t s, const q4a_mm & a);
+void q4g_gemm_thin(q4g_stream_t s, const q4a_mm & a);
 bool q4g_gemm_supported(uint32_t type);
 bool q4g_gemm_mma_supported();
 void q4g_gemm_check();

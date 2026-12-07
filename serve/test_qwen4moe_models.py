@@ -3,7 +3,8 @@
 setup writes it read back (the GGUF read in place, the trained context from its header, the settings shown, the
 drafting its file allows), the settings written back as the engine's own flags only, what the engine does not have yet
 said in plain words, the files it runs from and what deleting it deletes, and its catalog rows (the manifest read by
-the setup's own reader).  Tiny header-only GGUFs stand in for the model; no GPU, no network, no engine.
+the setup's own reader) - and the same for its EXL3 quant, read from its folder.  Tiny header-only GGUFs (and a stand-in
+EXL3 folder) stand in for the model; no GPU, no network, no engine.
 
     python -m unittest serve.test_qwen4moe_models -v
 """
@@ -356,6 +357,79 @@ class Files(Base):
         self.assertEqual((plan["gguf"], plan["pack"]), (2, True))            # (its parts, in the quant's folder)
 
 
+def exl3_setup(root: Path, models_dir: Path, gguf_too: bool = False) -> tuple:
+    """peasantsmith's EXL3 quant as the setup lays it out (<model folder>/EXL3-4.0bpw, read in place with --model
+    <its folder>) and its config, maya-qwen4-exl3-4.0bpw.json; gguf_too: UD-Q4_K_XL beside it, with its own config.
+    (its config's path, the config, the EXL3 folder)."""
+    model = models_dir / "Qwen4-35B-A3B"
+    home = model / "EXL3-4.0bpw"
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps(
+        {"model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 40, "num_experts": 256,
+                                                    "max_position_embeddings": 1048576},
+         "quantization_config": {"quant_method": "exl3", "bits": 4.0}}), encoding="utf-8")
+    for name in ("tokenizer.json", "tokenizer_config.json", "model-00001-of-00002.safetensors",
+                 "model-00002-of-00002.safetensors", "ngram_embedding.safetensors"):
+        (home / name).write_bytes(b"x" * 100)
+    if gguf_too:
+        quant_files(model)
+    gguf, cfg = setup_config(root, models_dir)         # (UD-Q4_K_XL's config; the EXL3's from it, below)
+    if not gguf_too:
+        gguf.unlink()
+    key = "exl3-4.0bpw"
+    cal = model / "maya-qwen4moe" / f"qwen4moe-calibration-{key}.txt"
+    cfg["args"][cfg["args"].index("--model") + 1] = str(home)
+    cfg["args"][cfg["args"].index("--cal-file") + 1] = str(cal)
+    cfg["installer"].update(quant="EXL3-4.0bpw", qwen4moe_quant=key, cal_file=str(cal))
+    path = root / f"{Q.config_stem(Q.QWEN4, key)}.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    return path, cfg, home
+
+
+@unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
+class Exl3(Base):
+    """peasantsmith's EXL3 quant on the Models page: its folder read in place (--model <folder>), the trained context
+    from its config.json, the files it runs from, what deleting it deletes, its fit."""
+
+    def test_reading_it(self):
+        path, cfg, home = exl3_setup(self.root, self.models)
+        self.assertEqual(path.name, "maya-qwen4-exl3-4.0bpw.json")
+        self.assertEqual(M.family(cfg), "qwen4moe")
+        self.assertEqual(M.pack_of(cfg), self.model / "maya-qwen4moe")
+        self.assertEqual(M.trained_context_of(cfg), 1048576)                # (its config.json, not the mmproj's header)
+        self.assertEqual(M.qwen4moe_gguf(cfg), home)
+        self.assertEqual(M.qwen4moe_files(cfg), S.model_files(cfg))
+        self.assertIn(home / "ngram_embedding.safetensors", M.qwen4moe_files(cfg))
+        found = set(M.runs_from(cfg))
+        for p in (home, home / "model-00002-of-00002.safetensors", self.model / "maya-qwen4moe"):
+            self.assertIn(p.resolve(), found, p)
+        self.assertEqual(Q.config_label(cfg), "Qwen4-35B-A3B · EXL3 4.0 bpw")
+        with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "V100", "vram_gb": 32.0}]), \
+                mock.patch.object(M, "hy4_ram_gb", return_value=64.0):
+            m = M.describe(path, None)
+        self.assertTrue(m["ok"], m)
+        fit = m["qwen4moe_fit"]["q8"]["131072"]                            # (the manifest's figures: 20.3 GB fits)
+        self.assertEqual((fit["mode"], fit["mode_name"]), ("gpu", "resident"))
+
+    def test_deleting_it_beside_a_gguf_quant(self):
+        path, cfg, home = exl3_setup(self.root, self.models, gguf_too=True)
+        cal = Path(cfg["installer"]["cal_file"])
+        cal.parent.mkdir(parents=True, exist_ok=True)
+        cal.write_text("measured\n", encoding="utf-8")
+        plan = M.delete_plan(self.root, path)
+        self.assertTrue(plan["ok"], plan["why"])
+        # (its own folder of the model's - the GGUF quant's config keeps the model folder - and its calibration)
+        self.assertEqual({(Path(it["path"]), it["what"]) for it in plan["items"]},
+                         {(home.resolve(), "folder"), (cal.resolve(), "calibration")})
+        self.assertTrue((self.model / "UD-Q4_K_XL" / PART1).is_file())
+
+    def test_deleting_the_only_quant_deletes_its_folder(self):
+        path, _cfg, _home = exl3_setup(self.root, self.models)
+        plan = M.delete_plan(self.root, path)
+        self.assertTrue(plan["ok"], plan["why"])
+        self.assertEqual([(Path(it["path"]), it["what"]) for it in plan["items"]], [(self.model.resolve(), "folder")])
+
+
 class Catalog(unittest.TestCase):
     ROWS = {"ud-iq1_s": {"name": "UD-IQ1_S", "download_gb": 21.27}, "ud-q4_k_xl": {"name": "UD-Q4_K_XL",
                                                                                   "download_gb": 36.24}}
@@ -434,13 +508,28 @@ class Catalog(unittest.TestCase):
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_22_offered_quants_of_the_manifest_in_the_tree(self):
-        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json, unsloth's repo at its commit)
-        self.assertEqual(list(got), [n.lower() for n in S.OFFERED])
+        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json, unsloth's repo at its commit,
+        self.assertEqual(list(got), [n.lower() for n in S.OFFERED] + ["exl3-4.0bpw"])   # and the EXL3 quant's)
         c = self.cat(rows=got)
-        self.assertEqual(len(c), 22)
+        self.assertEqual(len(c), 23)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22)
+        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["peasantsmith"])
+
+    @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
+    def test_the_exl3_quant(self):
+        """peasantsmith's EXL3 quant: its own row beside unsloth's, by its maker, its size the files the setup
+        downloads, its bits; where the setup runs Qwen4 at all (the same engine, the same backends)."""
+        r = self.cat(rows=model_pull._qwen4_downloads())["qwen4-exl3-4.0bpw"]
+        self.assertEqual((r["name"], r["group"], r["by"], r["size_gb"], r["installed"]),
+                         ("Qwen4-35B-A3B · EXL3 4.0 bpw", "other", "peasantsmith", 30.9, False))
+        self.assertIn("EXL3, 4.00 bits a weight; text only; one answer at a time", r["note"])
+        rows = dict(self.ROWS, **{"exl3-4.0bpw": {"name": "EXL3-4.0bpw", "download_gb": 30.95, "by": "peasantsmith"}})
+        self.assertIn("qwen4-exl3-4.0bpw", self.cat("hip", (), rows=rows))
+        self.assertEqual(self.cat(ccs=(61,), rows=rows), {})                # (Pascal: before V100, as the GGUFs)
+        self.assertEqual(self.cat("metal", (), rows=rows), {})
+        self.assertEqual(model_pull.setup_command("qwen4-exl3-4.0bpw", {"installer": {"models_dir": "/m"}})[
+            model_pull.setup_command("qwen4-exl3-4.0bpw", {"installer": {}}).index("--model") + 1], "qwen4-exl3-4.0bpw")
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_bf16_is_not_offered_but_its_files_still_load(self):
@@ -449,7 +538,8 @@ class Catalog(unittest.TestCase):
         with its name, its config found, and the model listed once it is installed."""
         c = self.cat(rows=model_pull._qwen4_downloads())   # (the rows the real manifest lists, not the fixture's)
         self.assertNotIn("qwen4-bf16", c)
-        self.assertEqual(len(c), len(S.OFFERED))           # (so BF16's absence is the offer's, and nothing is missing)
+        self.assertEqual(len(c), len(S.OFFERED) + 1)       # (so BF16's absence is the offer's, and nothing is missing:
+        self.assertIn("qwen4-exl3-4.0bpw", c)              #  unsloth's 22 and the EXL3 quant)
         self.assertNotIn("bf16", model_pull._qwen4_downloads())
         self.assertNotIn("BF16", S.listed(S.load_manifest()))
         self.assertEqual(Q.resolve("qwen4-bf16"), (Q.QWEN4, "bf16"))

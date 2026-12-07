@@ -301,11 +301,13 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
 }
 function Tiers({t, eng}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
-  // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
+  const q4Gpu = !!(eng && eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && +eng.experts > 0 &&
+                   (+eng.vram_slots > 0 || +eng.expert_slots > 0));
+  // (Hy4-Flash and GPU Qwen4: where their experts live is known at the start from INFO - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
+  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !q4Gpu && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
@@ -319,7 +321,7 @@ function Tiers({t, eng}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${age == null ? ((hy4 || q4Gpu) ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
@@ -328,8 +330,8 @@ function Tiers({t, eng}) {
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
+      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
+      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {

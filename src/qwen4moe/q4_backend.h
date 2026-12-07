@@ -71,25 +71,64 @@ struct backend_info {
     uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
     bool        embd_input    = false;  // append() takes embedding rows (pictures)
     bool        mtp           = false;  // draft() works
+    bool        kv_streaming  = false;  // sliding VRAM window + pinned RAM backing for older KV pages
+    int64_t     kv_resident   = 0;      // positions kept in VRAM per sequence when kv_streaming is true
+    uint64_t    kv_host_bytes = 0;      // pinned host RAM bytes backing streamed KV pages
+    bool        direct_io     = false;  // O_DIRECT / unbuffered SSD reads active for drive-tier experts
+    bool        hot_cache     = false;  // dynamic hot-cache runtime expert promotion active
+    bool        fast_offload  = false;  // zero-copy CPU RPC hides RAM-expert miss latency during decode
+    std::string host_gpu;               // GPU identity for calibration host key (empty on CPU)
+    std::string host_driver;            // GPU driver version for calibration host key (empty on CPU)
+    float       pcie_share    = 1.0f;   // fraction of non-VRAM experts fetched via PCIe (rest on CPU lane)
+    int         tp            = 1;      // tensor parallel world size (1: off, >1: sharded across tp GPUs)
     int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
 struct backend_memory {
-    uint64_t weights       = 0;  // model weights it reads (mapped file pages included)
-    uint64_t state_per_seq = 0;  // the uncuttable part of one sequence (fixed)
-    uint64_t kv_per_input  = 0;  // what one more input adds to a sequence (K/V, indexer keys, cells)
-    uint64_t sequences     = 0;  // every sequence's state as it is now
-    uint64_t restore_points = 0; // every restore point held
-    uint64_t vram_used     = 0;
-    uint64_t ram_used      = 0;
+    uint64_t weights            = 0;  // model weights it reads (mapped file pages included)
+    uint64_t state_per_seq      = 0;  // the uncuttable part of one sequence (fixed)
+    uint64_t kv_per_input       = 0;  // what one more input adds to a sequence (K/V, indexer keys, cells)
+    uint64_t sequences          = 0;  // every sequence's state as it is now
+    uint64_t restore_points     = 0;  // every restore point held
+    uint64_t vram_used          = 0;
+    uint64_t ram_used           = 0;
+    uint64_t experts_vram_bytes = 0;  // routed trunk experts in VRAM (including helper GPUs)
+    uint64_t experts_ram_bytes  = 0;  // routed trunk experts in pinned RAM
+    uint64_t experts_disk_bytes = 0;  // routed trunk experts on the SSD only
+};
+
+// Per-GPU memory breakdown at startup, for the Monitor's "What fills the GPU" map (serve/gpu_map.py: VRAM lines).
+struct backend_vram {
+    int         dev     = 0;
+    std::string pci;
+    uint64_t    total   = 0;
+    uint64_t    free    = 0;
+    uint64_t    weights = 0;  // dense trunk weights + head
+    uint64_t    kv      = 0;  // KV cache pages + recurrent state + restore points + indexer keys on device
+    uint64_t    kv_ram  = 0;  // KV cache pages pinned in host RAM
+    uint64_t    act     = 0;  // working activation buffers, step record, logits, scratch
+    uint64_t    drafter = 0;  // MTP block weights on device
+    uint64_t    pool    = 0;  // primary routed trunk expert pool in VRAM
+    uint64_t    helper  = 0;  // helper GPU routed expert pool
+    int64_t     slots   = 0;  // routed trunk experts held on this device
+    int64_t     ctx     = 0;  // max context length
+    int         l0      = -1; // first trunk layer on this device (half-open [l0, l1); -1: helper-only)
+    int         l1      = -1;
+    int         tp_n    = 0;  // tensor parallel world size (>1: this GPU is a TP rank)
 };
 
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
-    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
-    uint64_t expert_lookups = 0;  // expert-cache lookups
+    uint64_t expert_hits    = 0;  // drive-ring hits (0 without a drive tier)
+    uint64_t expert_lookups = 0;  // drive-ring lookups
     uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t routed_vram    = 0;  // routed trunk expert selections served from VRAM / helper GPU
+    uint64_t routed_ram     = 0;  // routed trunk expert selections served from pinned RAM
+    uint64_t routed_disk    = 0;  // routed trunk expert selections served from the model file (drive tier)
+    uint64_t routed_promo   = 0;  // routed expert promotions into VRAM
+    uint64_t routed_cpu     = 0;  // routed trunk expert selections computed on the CPU lane (hybrid split)
+    uint64_t routed_total() const { return routed_vram + routed_ram + routed_disk; }
 };
 
 enum class logits_mode : uint8_t {
@@ -148,12 +187,15 @@ struct steer_table {
 };
 
 struct append_options {
-    logits_mode          logits     = logits_mode::last;
-    std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
+    logits_mode            logits     = logits_mode::last;
+    std::vector<float> *   logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
+    std::vector<int32_t> * greedy_out = nullptr;  // optional GPU argmax ids (one per out row, -1 if non-finite)
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    float                pcie_frac     = -1.0f; // >= 0: override PCIe share for non-VRAM experts (0..1; < 0: default)
+    bool                 spec_verify   = false; // speculative verify call: backend saves per-token state for verify_commit
     bool                 verify_window = false; // keep intermediate device state for window_keep()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
@@ -181,9 +223,10 @@ class backend {
   public:
     virtual ~backend() = default;
 
-    virtual const backend_info & info() const = 0;
-    virtual backend_memory       memory() const = 0;
-    virtual backend_counters     counters() const = 0;
+    virtual const backend_info &      info() const     = 0;
+    virtual backend_memory            memory() const   = 0;
+    virtual backend_counters          counters() const = 0;
+    virtual std::vector<backend_vram> vram_report() const { return {}; }
 
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.
@@ -232,6 +275,9 @@ class backend {
     }
 
     // --- restore points -----------------------------------------------------------------------------------------
+    // Updates the default PCIe/CPU expert split fraction at runtime (used by startup GPU calibration).
+    virtual void set_pcie_share(float frac) { (void) frac; }
+
     // A restore point at seq's current length (> 0).
     virtual restore_point rp_take(int32_t seq) = 0;
     // Frees a restore point. An unknown id is ignored.
@@ -239,6 +285,15 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+    // Fast speculative verify: when true, append(..., spec_verify=true) saves recurrent snapshots so
+    // verify_commit(seq, keep) settles seq to len0 + keep without full-model rollback replay.
+    virtual bool          supports_fast_verify() const { return false; }
+    virtual void          verify_commit(int32_t seq, int32_t keep) {
+        (void) seq;
+        (void) keep;
+    }
+    // GPU argmax + finite check (append_options::greedy_out): avoids copying full n_vocab logits rows on pure greedy.
+    virtual bool          supports_greedy_out() const { return false; }
 
     // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
     // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
@@ -323,6 +378,33 @@ class backend {
                             std::vector<float> & p_out) {
         p_out.clear();
         return draft(seq, last, n_max, p_min, out);
+    }
+
+    // Same as draft_p(), except the first n_free drafts are kept regardless of p_min and later steps stop early on
+    // p < p_min (avoiding wasted MTP steps once confidence drops below p_min). When p_min_first >= 0, step 0 uses
+    // p_min_first as its keep floor while still stopping before step 1 if p < p_min.
+    virtual int32_t draft_p_free(int32_t seq, int32_t last, int32_t n_max, int32_t n_free, float p_min,
+                                 std::vector<int32_t> & out, std::vector<float> & p_out,
+                                 float p_min_first = -1.0f) {
+        const bool    soft0 = n_free == 0 && p_min_first >= 0.0f && p_min_first < p_min;
+        const float   ask   = n_free > 0 ? 0.0f : (soft0 ? p_min_first : p_min);
+        const int32_t n     = draft_p(seq, last, n_max, ask, out, p_out);
+        if ((n_free > 0 || soft0) && p_out.size() >= out.size()) {
+            const size_t start = n_free > 0 ? (size_t) n_free : 1u;
+            for (size_t i = start; i < out.size(); ++i) {
+                if (p_out[i] < p_min) {
+                    out.resize(i);
+                    p_out.resize(i);
+                    return (int32_t) i;
+                }
+            }
+            if (soft0 && out.size() > 1 && p_out[0] < p_min) {
+                out.resize(1);
+                p_out.resize(1);
+                return 1;
+            }
+        }
+        return n;
     }
 
     // The row a sampled drafter draws from, one head step at a time: the MTP block's logits for `last` (n_vocab

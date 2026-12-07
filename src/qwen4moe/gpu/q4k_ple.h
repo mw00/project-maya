@@ -116,6 +116,17 @@ Q4_DEV void q4k_ple_conv(const q4_item & it, unsigned char * lds, const q4a_ple 
             }
         }
     }
+    // optional per-token history snapshots after tokens 0..T-2 (before h is updated in place)
+    if (a.hist_snaps != nullptr && T > 1 && a.hist > 0) {
+        for (int32_t s = 0; s + 1 < T; ++s) {
+            float *       dst  = a.hist_snaps + ((int64_t) s * d + c) * a.hist;
+            const int32_t keep = s + 1;
+            for (int32_t j = 0; j < a.hist; ++j) {
+                const int32_t p = keep + j;
+                dst[j]          = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
+            }
+        }
+    }
     // history = the last hist values of padded; ascending j reads only entries it has not written yet (T >= 1)
     for (int32_t j = 0; j < a.hist; ++j) {
         const int32_t p = T + j;

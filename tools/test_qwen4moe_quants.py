@@ -210,7 +210,47 @@ class Names(unittest.TestCase):
         self.assertEqual(S.config_stem(None), Q.config_stem(Q.QWEN4, None))
         for text in S.MODEL_IDS:
             self.assertEqual(Q.resolve(text), (Q.QWEN4, None), text)
-        self.assertEqual(S.ids(), [i for _, _, _, i in Q.QWEN4_QUANTS])
+        self.assertEqual(S.ids(), [i for _, _, _, i in (*Q.QWEN4_QUANTS, *Q.QWEN4_EXL3_QUANTS)])
+
+    @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
+    def test_the_exl3_quant(self):
+        """peasantsmith's EXL3 quant: not one of unsloth's GGUFs (not in QWEN4_NAMES, QWEN4_QUANTS or the setup's
+        QUANT_NAMES), a table of its own with the same kind of names - setup id, full name, config, its name on screen
+        as every model's EXL3 quants are, its bits - and the setup knows it by the same names."""
+        self.assertEqual(Q.QWEN4_EXL3_QUANTS, ((Q.QWEN4, "exl3-4.0bpw", "EXL3-4.0bpw", "qwen4-exl3-4.0bpw"),))
+        self.assertEqual(tuple(Q.QWEN4_EXL3.values()), S.EXL3_QUANTS)
+        self.assertNotIn("exl3-4.0bpw", Q.QWEN4_NAMES)
+        self.assertNotIn("EXL3-4.0bpw", S.QUANT_NAMES)
+        key = "exl3-4.0bpw"
+        self.assertEqual(Q.setup_id(Q.QWEN4, key), "qwen4-exl3-4.0bpw")
+        self.assertEqual(Q.full_name(Q.QWEN4, key), "Qwen4-35B-A3B-EXL3-4.0bpw")
+        self.assertEqual(Q.shown(Q.QWEN4, key), "Qwen4-35B-A3B · EXL3 4.0 bpw")
+        self.assertEqual(Q.config_stem(Q.QWEN4, key), "maya-qwen4-exl3-4.0bpw")
+        self.assertEqual(Q.qwen4_bits(key), 4.0)
+        self.assertEqual(Q.qwen4_bits("EXL3-4.0bpw"), 4.0)
+        self.assertIsNone(Q.tier(Q.QWEN4, key))
+        self.assertEqual(Q.tier_of(config(quant="EXL3-4.0bpw", key=key)), "EXL3-4.0bpw")
+        self.assertEqual(Q.config_key(config(quant="EXL3-4.0bpw", key=key)), key)
+        self.assertEqual(Q.config_label(config(quant="EXL3-4.0bpw", key=key)), "Qwen4-35B-A3B · EXL3 4.0 bpw")
+        for text in ("qwen4-exl3-4.0bpw", "QWEN4-EXL3-4.0BPW", "qwen4moe-exl3-4.0bpw", "Qwen4-35B-A3B-EXL3-4.0bpw",
+                     "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw", "hf.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"):
+            self.assertEqual(Q.resolve(text), (Q.QWEN4, key), text)
+        # (not its names: the bare quant name - GLM's EXL3 downloads take that form - nor unsloth's repo with it)
+        for text in ("EXL3-4.0bpw", "unsloth/Qwen4-35B-A3B-GGUF:EXL3-4.0bpw", "qwen4-exl3-3.0bpw", "qwen4-exl3"):
+            self.assertIsNone(Q.resolve(text), text)
+        self.assertEqual(S.setup_id(key), Q.setup_id(Q.QWEN4, key))
+        self.assertEqual(S.config_stem(key), Q.config_stem(Q.QWEN4, key))
+        self.assertEqual(S.shown(key), Q.shown(Q.QWEN4, key))
+        self.assertEqual(S.resolve("qwen4-exl3-4.0bpw"), (Q.QWEN4, key))
+        for text in ("EXL3-4.0bpw", "exl3-4.0bpw", "qwen4-exl3-4.0bpw", "Qwen4-35B-A3B-EXL3-4.0bpw"):
+            self.assertEqual(S.key_of(text), key, text)       # (--qwen4moe-quant takes its bare name too)
+        self.assertEqual(S.name_of(key), "EXL3-4.0bpw")
+        self.assertTrue(S.is_exl3(key) and S.is_exl3("EXL3-4.0bpw"))
+        self.assertFalse(S.is_exl3("ud-q4_k_xl") or S.is_exl3(None))
+        man = S.load_manifest()                        # (the manifest in the tree pins it at its repo's commit)
+        self.assertEqual(S.exl3_entry(man, "EXL3-4.0bpw")["repo"], Q.QWEN4_EXL3_REPO)
+        self.assertEqual(S.exl3_listed(man), ["EXL3-4.0bpw"])
+        self.assertEqual(S.choices(man), [*S.listed(man), "EXL3-4.0bpw"])
 
     def test_qwen38_unchanged(self):
         """CYBER-FROST and unsloth's Qwen3.8 file keep family "qwen" and its names."""

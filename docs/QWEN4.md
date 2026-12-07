@@ -3,7 +3,8 @@
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35 B parameters, about 3 B active for a token,
 Apache-2.0) runs on its own engine, `maya-qwen4moe` (`src/qwen4moe/`), written from scratch for this model:
 llama.cpp's PR #33626 at commit `c1ba741d` is its specification, and [qwen4moe/SPEC.md](qwen4moe/SPEC.md) gives the
-maths in our words. It reads unsloth's GGUF quants in place - the files are not converted and no pack is built.
+maths in our words. It reads unsloth's GGUF quants in place - the files are not converted and no pack is built -
+and an EXL3 quant of the model the same way ([below](#the-exl3-quant)).
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
@@ -95,6 +96,7 @@ neither and the model reads text).
 | **Q8_0** | `qwen4-q8_0` | 38.2 GB | 21.8 GB | 60.0 GB |
 | **UD-Q8_K_XL** | `qwen4-ud-q8_k_xl` | 40.5 GB | 21.8 GB | 62.3 GB |
 | **BF16** | `qwen4-bf16` | 71.9 GB | 41.0 GB | 112.8 GB |
+| **EXL3-4.0bpw** (peasantsmith's EXL3, [below](#the-exl3-quant)) | `qwen4-exl3-4.0bpw` | 20.3 GB | 10.6 GB | 30.9 GB |
 
 The engram table is IQ4_NL up to UD-Q4_K_XL (11.5 GB), Q5_1 in the UD-Q5_K ones (15.4 GB), Q8_0 from UD-Q6_K up
 (21.8 GB) and BF16 in the BF16 quant (41.0 GB). Every file is pinned by size and sha256 in
@@ -103,6 +105,32 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 `mmproj-*.gguf`, and `maya-qwen4moe/` for the tokenizer and the calibration file - so a folder that
 `hf download --local-dir` filled is used in place.
 
+### The EXL3 quant
+
+peasantsmith's [EXL3 4.0 bpw quant](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw) (`49567496`,
+Apache-2.0) is an option beside the GGUFs: `--model qwen4-exl3-4.0bpw` (or `--qwen4moe-quant EXL3-4.0bpw`), or its
+row on the Models page. EXL3 is exllamav3's format: 4.0 bits a weight, the head at 8 bits. The setup mirrors its repo
+into `<model folder>/EXL3-4.0bpw/` (every file but the model card, each pinned by size and sha256 in
+`tools/qwen4/download.json`, under `exl3`), and the config gives the engine that folder: `--model <folder>`. The engine
+reads its three model files (20.3 GB, what goes to the GPUs), its own n-gram table `ngram_embedding.safetensors`
+(10.6 GB, kept in RAM like a GGUF's table) and the MTP block from the same folder, so the engram-table and MTP-file
+options do not apply to it. Pictures use the same `mmproj-F16.gguf` as the GGUFs. It runs where the GGUFs run: NVIDIA
+from V100, and AMD, or the CPU without a supported GPU. The setup never suggests it; pick it by name.
+`--model-dir` also takes a copy of that folder you already have (the folder itself, or the model folder holding it).
+The tokenizer is read from the folder's `tokenizer.json`; the chat template is the one the GGUFs carry
+(`tools/qwen4/chat_template.jinja`) unless you put one beside the model, because the folder's own
+`chat_template.jinja` is a different version of it.
+
+How the engine reads EXL3 (the tile format, the codebooks, the map to the GGUF's tensors, the GPU kernels) and what
+it was checked against is in [qwen4moe/EXL3.md](qwen4moe/EXL3.md). Against exllamav3's own run of the same quant
+(1,020 positions of code and prose): mean KL 0.021, the same top token 94 %, perplexity 5.48 to exllamav3's 5.50. On
+one RTX 5060 Ti 16 GB (about 18 % of the routed experts in RAM) it decodes at about 24 tokens/s, faster than
+UD-Q4_K_M on the same card (8.9), whose larger files leave twice as many experts in RAM. On two the layers split
+between the cards (the first half on the first, the rest and the head on the second, every expert in VRAM): about 58
+tokens/s, 70 with MTP drafting on code (exllamav3's own split of the same quant on the same cards: 105, and 124 with
+its MTP). When the model does not fit the cards together, the second card holds and computes the experts the first
+has no room for instead.
+
 ## Setting it up
 
 ```sh
@@ -110,6 +138,7 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 ./maya.sh --setup --model qwen4                                  # asks which quant and the context
 ./maya.sh --setup --model qwen4 --qwen4moe-quant UD-Q6_K         # a quant by name
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
+./maya.sh --setup --model qwen4-exl3-4.0bpw                      # the EXL3 4.0 bpw quant, 31 GB to download
 ```
 
 On Windows: `START-MAYA.bat --setup --model ...`, the same way. The setup checks the PC first, and it needs one of
@@ -137,7 +166,8 @@ With no quant named, the setup suggests the largest of the 23 (up to UD-Q8_K_XL;
 main file fits the GPUs with room kept for the context - 6.5 GB beside a 32K context, half a GB more for every
 further 32K. The engram table never goes to a GPU: it stays in RAM, where only 16 of its rows are read per token.
 If no main file fits the GPUs, it suggests UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it,
-else the largest one that fits (plan section 6, D7). The starting points until plan step 9 measures them:
+else the largest one that fits (plan section 6, D7). The EXL3 quant is never suggested. The starting points until
+plan step 9 measures them:
 
 | PC | The quant the setup suggests |
 | --- | --- |
@@ -157,9 +187,12 @@ measurements show that it drafts better, which they have not. The setup takes `-
 on this PC whether drafting pays and keep the answer in
 `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt`.
 
-Nothing drafts on this branch yet: the CPU backend drafts nothing, so whatever the flag, the start logs
+The CPU backend drafts nothing, so whatever the flag, a CPU start logs
 `drafting: off - the CPU backend drafts nothing (--drafting auto)`, `--cal-file` says "nothing to measure on the CPU
-backend", and INFO reports `spec=off mtp=0`.
+backend", and INFO reports `spec=off mtp=0`. A GPU start with `--drafting mtp` drafts with the MTP block, as many
+tokens a round as pay for their cost on that PC (`spec_adapt`, [PROTOCOL.md](qwen4moe/PROTOCOL.md)); the written
+tokens are the same as without. The EXL3 quant on two RTX 5060 Ti: 40 tokens/s on code against 32, 33 on prose
+against 32.
 
 ## Pictures
 

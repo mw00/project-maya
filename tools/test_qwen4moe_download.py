@@ -16,7 +16,9 @@
 #   e. the byte counts add up to the file sizes, and memory_gb, vram_gb, dense_gb and expert_bits follow from them;
 #   f. the cache figures follow from the model's shapes (file:line citations to llama.cpp at c1ba741d);
 #   g. the side files Maya's setup downloads from its own repo ("side") are unchanged copies of this repo's: the same
-#      path, size and sha256, both sources' repo and revision recorded.
+#      path, size and sha256, both sources' repo and revision recorded;
+#   h. the EXL3 quant ("exl3": peasantsmith's repo at its commit) pins every file of its repo, the setup downloads
+#      every file the engine reads, and its byte figures add up to its model files (the fit planner's numbers).
 """Checks the Qwen4-35B-A3B download manifest (tools/qwen4/download.json)."""
 
 from __future__ import annotations
@@ -39,6 +41,16 @@ SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"      # Maya's own copy of the
 SIDE_REVISION = "19701451adf39f4bdb364b020d4141dd9adc4d33"
 STEM = "Qwen4-35B-A3B"
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# peasantsmith's EXL3 quant ("exl3"): its repo, the commit, and its files there (Hugging Face's listing at it)
+EXL3_REPO = "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"
+EXL3_REVISION = "4956749692c274e9d4f11daa78948494be025420"
+EXL3_MAIN = {"model-00001-of-00003.safetensors": 8147658481, "model-00002-of-00003.safetensors": 8419702097,
+             "model-00003-of-00003.safetensors": 3743624573}
+EXL3_FILES = sorted(["LICENSE", "README-tokenizer.md", "README.md", "chat_template.jinja", "config.json",
+                     "configuration.json", "generation_config.json", "merges.txt", *EXL3_MAIN,
+                     "model.safetensors.index.json", "ngram_embedding.safetensors", "preprocessor_config.json",
+                     "processor_config.json", "quantization_config.json", "tokenizer.json", "tokenizer_config.json",
+                     "video_preprocessor_config.json", "vocab.json"])
 
 # unsloth's engram/README.md at the revision, "Which file is the table": the type of the table each quant bundles.
 # BF16 and Q8_0 are not in that table; their types are those of their own last part's header.
@@ -275,6 +287,51 @@ class Manifest(unittest.TestCase):
         for path in (f"engram/{STEM}-engram-BF16.gguf_file", "mmproj-F32.gguf"):
             self.assertIn(path, listed)
             self.assertNotIn(path, set(s["files"]))
+
+    # h.
+    def test_the_exl3_quant(self):
+        """peasantsmith's EXL3 quant: its repo pinned to a commit, every file of it with a size and a sha256, the
+        engine's files among those the setup downloads, its byte figures adding up to its model files' sizes and its
+        layers' to its trunk's - and none of it in unsloth's sections or the setup's map of them"""
+        sec = self.m["exl3"]
+        self.assertTrue(sec["_"].strip())
+        self.assertEqual(list(sec["quants"]), ["EXL3-4.0bpw"])
+        e = sec["quants"]["EXL3-4.0bpw"]
+        self.assertEqual((e["repo"], e["revision"], e["key"], e["folder"], e["bits"]),
+                         (EXL3_REPO, EXL3_REVISION, "exl3-4.0bpw", "EXL3-4.0bpw", 4.0))
+        self.assertIn("Apache 2.0", e["license"])
+        self.assertEqual(sorted(e["files"]), EXL3_FILES)
+        for path, v in e["files"].items():
+            with self.subTest(path=path):
+                self.assertIsInstance(v, list)
+                self.assertEqual(len(v), 2)
+                self.assertTrue(isinstance(v[0], int) and not isinstance(v[0], bool) and v[0] > 0)
+                self.assertRegex(v[1], SHA256)
+        self.assertEqual(e["main"], sorted(EXL3_MAIN))
+        self.assertEqual({n: e["files"][n][0] for n in e["main"]}, EXL3_MAIN)
+        self.assertEqual(e["ngram"], "ngram_embedding.safetensors")
+        self.assertEqual(e["files"]["ngram_embedding.safetensors"][0], 10560262040)
+        self.assertEqual(list(e["not_downloaded"]), ["README.md"])            # (the model card alone)
+        downloaded = set(e["files"]) - set(e["not_downloaded"])
+        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", *EXL3_MAIN,
+                     "ngram_embedding.safetensors"):                       # (what maya-qwen4moe reads in the folder)
+            self.assertIn(name, downloaded)
+        b, layers = e["bytes"], e["layers"]
+        self.assertTrue(all(isinstance(v, int) and v > 0 for v in b.values()), b)
+        self.assertEqual(sum(b.values()), sum(EXL3_MAIN.values()))           # (the three model files, headers included)
+        self.assertEqual(len(layers), 40)
+        self.assertEqual(sum(x for x, _ in layers), b["routed_experts"])
+        self.assertEqual(sum(o for _, o in layers), b["trunk_other"])
+        for il, (x, _o) in enumerate(layers):
+            self.assertEqual(x % 256, 0, il)                                 # (256 experts of the same size)
+        self.assertEqual(b["mtp_experts"] % 256, 0)
+        self.assertEqual(len({x for x, _ in layers}), 1)                     # (every layer's experts at 4.0 bpw)
+        self.assertEqual(b["token_embd"], 248320 * 2048 * 2)                 # (embed_tokens, BF16)
+        bits = b["routed_experts"] * 8 / EXPERT_VALUES                       # (4.0 bpw and the Hadamard scales)
+        self.assertTrue(4.0 <= bits < 4.1, bits)
+        listed = dict(self.all_files())                                      # (unsloth's sections and the setup's map)
+        self.assertFalse(set(e["files"]) & set(listed))
+        self.assertFalse([p for p in self.m["files"] if p.endswith(".safetensors")])
 
     def test_doc_names_every_quant(self):
         text = DOC.read_text(encoding="utf-8")

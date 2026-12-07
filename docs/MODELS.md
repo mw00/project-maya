@@ -11,6 +11,7 @@ special about it. Back to the [README](../README.md).
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
+- [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -368,6 +369,23 @@ IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setu
   a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'
   runs: H200 35 tok/s (Q4_K_XL) and 44.6 (Q3_K_XL), RTX PRO 6000 22 (two: 42). Its engine settings:
   [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## Qwen4-35B-A3B
+
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35 B, 8 of 256 experts a token, about 3 B active;
+Apache 2.0) runs on its own engine, `maya-qwen4moe`, which reads its files in place: `maya.py --setup --model qwen4`
+(the setup suggests a quant), a quant's setup id, or the Models page's list. [QWEN4.md](QWEN4.md) has every quant, the
+options and what is not in yet.
+
+| Files | Size | How | Runs on |
+| --- | ---: | --- | --- |
+| [unsloth's GGUF quants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 22 of them (UD-IQ1_S to UD-Q8_K_XL), each with its n-gram table | 21.3 to 62.3 GB | in the setup: `--model qwen4` (suggested for your PC) or e.g. `--model qwen4-ud-q4_k_xl` | NVIDIA from V100, and AMD; the CPU without a supported GPU |
+| [EXL3 4.0 bpw](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw) by peasantsmith, with its own n-gram table and MTP block | 30.9 GB | in the setup: `--model qwen4-exl3-4.0bpw` | NVIDIA from V100, and AMD |
+
+- **The EXL3 quant** is never suggested: pick it by name. Its 20.3 GB of model files go to the GPUs (two GPUs split the
+  layers when the files fit them together; else a second GPU holds and computes the experts the first has no room for,
+  and the rest stay in RAM, as with the GGUFs) and its 10.6 GB n-gram table stays in RAM; pictures use the GGUFs' vision
+  file, `mmproj-F16.gguf`. Details: [QWEN4.md](QWEN4.md#the-exl3-quant).
 
 ## Community quants of GLM-5.3-Flash
 

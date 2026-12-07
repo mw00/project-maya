@@ -294,7 +294,11 @@ if [ "$LINT" = 1 ]; then
         # exception: these files hold CUDA-only sm_80+ kernels (cp.async, ldmatrix, mma.sync) in the vendor spelling
         case "$b" in q4g_gemvx.cu | q4g_moefast.cu | q4k_gemm_tc.h) hits= ;; esac
         [ -z "$hits" ] || lint_report "$f" "breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points)" "$hits"
-        lint_numbers "$f"
+        # exception: q4k_route.h is CUDA/HIP-only (#if !defined(Q4_GPU_SYCL)) and uses IEEE FP64 for exact glibc expf parity
+        case "$b" in
+            q4k_route.h) ;;
+            *) lint_numbers "$f" ;;
+        esac
         # every entry point declares its work-group size, so the compilers budget registers for it (rule R4)
         hits=$(lint_code "$f" | grep -nE '\b__global__\b' | grep -v 'Q4_LAUNCH_BOUNDS(' || true)
         [ -z "$hits" ] || lint_report "$f" "has __global__ entry points without Q4_LAUNCH_BOUNDS(NT) on the same line" "$hits"

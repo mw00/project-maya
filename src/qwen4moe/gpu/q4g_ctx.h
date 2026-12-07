@@ -44,6 +44,7 @@ class q4g_ops_base : public q4_dev_ops {
 
     void copy(const q4_launch & l, void * dst, const void * src, size_t n) override;
     void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) override;
+    void copy_peer_on(const q4_launch & src, int dst_dev, void * dst, const void * p, size_t n) override;
     void fill(const q4_launch & l, void * dst, int byte, size_t n) override;
 
     int  event_record(const q4_launch & l) override;

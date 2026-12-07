@@ -58,9 +58,10 @@ struct q4_step {
     uint32_t off_ple       = 0;  // float [T][E]: PLE rows (4.10), or unused
     uint32_t off_out       = 0;  // int32 [n_out]: rows whose logits are wanted
     uint32_t off_mtp_h     = 0;  // float [D]: the MTP input of the step's first token (the previous step's last_h)
+    uint32_t tp_ar_base    = 0;  // monotonic base counter for graph-captured zero-copy TP=2 AllReduce
 };
 
-static_assert(sizeof(q4_step) == 60, "q4_step: the record header is 15 four-byte fields");
+static_assert(sizeof(q4_step) == 64, "q4_step: the record header is 16 four-byte fields");
 
 constexpr uint32_t q4_step_header_bytes = 64;  // the header's room at the start of a record
 
@@ -94,6 +95,16 @@ struct q4_step_layout {
 
 // Throws q4::error when a dimension is out of range or the record would not fit 32-bit offsets.
 q4_step_layout q4_step_plan(const q4_step_dims & d);
+
+// The bytes of a record of T inputs that hold its step, the ones a backend uploads: the header up to the embedding
+// area (tokens, positions, RoPE rows), the T rows of the embedding and PLE areas (they are sized for T_cap) and the
+// output and MTP areas. They depend only on the step's inputs; the build leaves the rows of the two areas past T as
+// they were.
+struct q4_step_range {
+    uint64_t off   = 0;
+    uint64_t bytes = 0;
+};
+std::vector<q4_step_range> q4_step_used(const q4_step_layout & L, int64_t T);
 
 // ================================================================================================================
 // RoPE rows (design 4.5)
@@ -211,8 +222,10 @@ struct q4_step_input {
     int32_t         n_out  = 0;        // logits rows wanted
     const int32_t * out    = nullptr;  // their inputs, ascending; nullptr: the last n_out inputs
     const float *   mtp_h  = nullptr;  // hc_dim floats for off_mtp_h (nullptr: zeros)
-    int32_t         slot   = 0;
-    int32_t         flags  = 0;        // q4_step_mtp, q4_step_repeatable; the builder sets embd and tok_rows
+    int32_t         slot     = 0;
+    int32_t         flags    = 0;        // q4_step_mtp, q4_step_repeatable; the builder sets embd and tok_rows
+    bool            skip_pad = false;    // skip zero-padding unused tail past T (short steps where put_rec uploads <= T)
+    bool            skip_ple = false;    // skip PLE n-gram hash and embedding gather (MTP draft steps)
 };
 
 struct q4_step_options {
@@ -221,6 +234,22 @@ struct q4_step_options {
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
     q4::thread_pool * pool         = nullptr;  // threads that read missed PLE rows (nullptr: the calling thread)
     int32_t           n_slots      = 0;        // sequence slots of the state block; > 0: build refuses slot >= it
+};
+
+struct q4_batch_item {
+    q4_cells * cells = nullptr;
+    int32_t    slot  = 0;
+    int32_t    token = 0;
+};
+
+struct q4_batch_record {
+    q4_step               step{};          // combined header (T = items.size(), n_out = T, pool0 = 0, n_pools = new pools)
+    std::vector<q4_step>  item_steps;      // per-item q4_step headers (T = 1, slot, n0, n_pools, pool0, adjusted off_*)
+    std::vector<int32_t>  slot;
+    std::vector<int32_t>  n0;
+    std::vector<int32_t>  n_pools;
+    std::vector<int32_t>  pool0;
+    std::vector<uint32_t> pool_rope_off;   // byte offset in rec for item t's completed pool RoPE row (or lay_.off_rope_pool)
 };
 
 class q4_step_builder {
@@ -234,7 +263,8 @@ class q4_step_builder {
     const q4_ple_params &  ple() const { return pp_; }
 
     // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned;
-    // areas the step does not use are zeroed, so a record depends only on its inputs). Returns the record's header.
+    // areas the step does not use are zeroed, but for the embedding and PLE rows past T: the bytes of q4_step_used
+    // depend only on its inputs). Returns the record's header.
     // Throws q4::error, before changing anything, for inputs it cannot place (T out of range, positions out of
     // order, a token outside the vocabulary, a negative slot or one past q4_step_options::n_slots, q4_step_mtp on a
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
@@ -242,11 +272,17 @@ class q4_step_builder {
     // checks it).
     q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec);
 
+    // Multi-sequence batched decode record (dev_backend::step_batch): appends one token to each distinct sequence in
+    // `items` and writes one combined record of T = items.size() rows (plus per-item q4_step headers with adjusted
+    // offsets into the same record). Throws q4::error without modifying any sequence on validation or PLE failure.
+    q4_batch_record build_batch(const std::vector<q4_batch_item> & items, int32_t flags, uint8_t * rec);
+
     // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
     // where the RoPE rows of the pools the token completes are taken). Writes the header, the token, its position,
     // its RoPE row at (pos, pos, pos, 0), the RoPE rows of the pools it completes at [t, y, x, t] of their first cell,
-    // and its logits row (n_out = 1, out = {0}); the areas the record does not use are zeroed. `tok`'s cell is
+    // and its logits row (n_out = 1, out = {0}); the areas the record does not use are zeroed (q4_step_used of T
+    // = 1: the embedding and PLE rows after the first are left as they were). `tok`'s cell is
     // appended to mtp_cells, which the next iteration's pool rows need; a throw before the append leaves it unchanged.
     // With q4_step_options::tok_rows the token's row is decoded from the MTP block's embedding on the host into
     // off_embd and q4_step_tok_rows is set (a table kept on the host, 3.3), as build does for the trunk.
@@ -318,10 +354,16 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
 // device: [n_slots][max_pages], -1 for no page.
 class q4_kv_pages {
   public:
-    q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages);
+    // vram_pages >= 0 && vram_pages < n_pages enables sliding-window KV streaming: pages [0, vram_pages) live in VRAM
+    // and [vram_pages, n_pages) live in pinned mapped host RAM, with at most vram_per_slot newest pages of a sequence
+    // kept in VRAM (older VRAM pages evicted into RAM on reserve()).
+    q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages,
+                int32_t vram_pages = -1, int32_t vram_per_slot = -1);
 
     // Pages for cells [0, n_cells) of the slot; false, changing nothing, when the pool or the table is short.
-    bool reserve(int32_t slot, int64_t n_cells);
+    // When KV streaming is active and evictions is non-null, appends (old_vram_page, new_ram_page) pairs that the
+    // caller must copy from VRAM to RAM before running the step that writes the reused VRAM page.
+    bool reserve(int32_t slot, int64_t n_cells, std::vector<std::pair<int32_t, int32_t>> * evictions = nullptr);
     // Returns the pages past the first n_cells cells to the pool.
     void truncate(int32_t slot, int64_t n_cells);
     // dst gets as many pages as src has (its old ones are returned first); the (src page, dst page) pairs are what the
@@ -331,12 +373,16 @@ class q4_kv_pages {
     const std::vector<int32_t> & table() const { return tab_; }
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none
     int32_t                      n_pages(int32_t slot) const;
-    int32_t                      n_free() const { return (int32_t) free_.size(); }
+    int32_t                      n_free() const { return (int32_t) (free_.size() + free_ram_.size()); }
     int32_t                      page_cells() const { return page_cells_; }
+    int32_t                      vram_pages() const { return vram_pages_; }
+    bool                         streaming() const { return streaming_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
-    std::vector<int32_t> tab_, count_, free_;
+    int32_t              vram_pages_ = 0, vram_limit_ = 0;
+    bool                 streaming_ = false;
+    std::vector<int32_t> tab_, count_, free_, free_ram_;
     uint64_t             version_ = 0;
 };

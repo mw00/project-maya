@@ -67,69 +67,166 @@ Q4_DEV void q4k_gemm_mma_nv(const q4_item & it, unsigned char * lds, const q4a_m
     float *    cs = q4_lds_take<float>(p, 64);                                    // 2^-e of each column of x
     float *    wr = q4_lds_take<float>(p, 64);                                    // 2^-e of each row of w
     float *    cb = q4_lds_take<float>(p, (size_t) 8 * Q4_MMA_NV_TILES * 256);    // the warps' 16 x 16 results
-    // the scales of the tile, as q4k_gemm_f16 computes them (cb is free until the epilogue: the partial maxima)
-    q4k_gemm_scales<TYPE>(it, a, base, cs, wr, cb);
     const int wrp = q4_warp_id(it);
     wm::fragment<wm::accumulator, 16, 16, 16, float> c[Q4_MMA_NV_TILES];
     Q4_UNROLL
     for (int j = 0; j < Q4_MMA_NV_TILES; ++j) {
         wm::fill_fragment(c[j], 0.0f);
     }
-    const int rt = (wrp & 3) * 16;         // this warp's first row of the tile
-    const int ct = (wrp >> 2) * 32;        // this warp's first column of the tile (two 16-wide tiles)
-    for (int k0 = 0; k0 < n; k0 += Q4_MMA_NV_RK) {
-        const int nr = (n - k0 < Q4_MMA_NV_RK) ? n - k0 : Q4_MMA_NV_RK;
-        // the weights: this thread stages row tid / 4, one quarter of the round
-        {
-            const int  r   = tid / 4;
-            const int  gr  = it.bx() * 64 + r;
-            const int  q   = tid % 4;
-            const int  per = nr / 4;
-            const int  r16 = (nr + 15) & ~15;  // the K steps go in 16s: [nr, r16) is zeroed, not left from the last round
-            uint16_t * dst = ws + (size_t) r * Q4_MMA_NV_STRIDE;
-            if (gr < a.w.n_out && base != nullptr) {
-                // k0 + q * per ..: the decoder indexes the row's blocks by the absolute element index
-                q4k_row_to_f16<TYPE>(base + (uint64_t) gr * a.w.row_bytes, k0 + q * per,
-                                     k0 + ((q == 3) ? nr : (q + 1) * per), wr[r], dst + q * per);
-            } else {
-                for (int k = q * per; k < ((q == 3) ? nr : (q + 1) * per); ++k) {
+    const int rt = (wrp & 3) * 16;   // this warp's first row of the tile
+    const int ct = (wrp >> 2) * 32;  // this warp's first column of the tile (two 16-wide tiles)
+    bool      used_fast_f16 = false;
+    if constexpr (TYPE == q4::T_F16) {
+        if ((n & 63) == 0 && (a.ldx & 3) == 0 && a.cols == nullptr && base != nullptr) {
+            used_fast_f16 = true;
+            // Fast F16 weight path: weights are already valid FP16 (wr = 1.0f, zero weight-scan pass); compute activation
+            // column power-of-two scales with coalesced float4 loads and stream weights/activations via uint4/float4.
+            {
+                const int j = tid >> 2;
+                const int q = tid & 3;
+                const int t = it.by() * 64 + j;
+                float     m = 0.0f;
+                if (t < a.T) {
+                    const float4 * x4 = reinterpret_cast<const float4 *>(a.x + (int64_t) t * a.ldx);
+                    const int      n4 = n >> 2;
+                    for (int k = q; k < n4; k += 4) {
+                        const float4 v = x4[k];
+                        m              = q4_max(m, q4_max(q4_max(q4_fabsf(v.x), q4_fabsf(v.y)),
+                                                          q4_max(q4_fabsf(v.z), q4_fabsf(v.w))));
+                    }
+                }
+                m = q4_max(m, q4_shfl_xor(it, m, 1));
+                m = q4_max(m, q4_shfl_xor(it, m, 2));
+                if (q == 0) {
+                    cs[j] = q4k_pow2(-q4k_f16_expo(m));
+                    wr[j] = 1.0f;
+                }
+            }
+            q4_sync(it);
+
+            const int        wr0 = tid >> 3;
+            const int        wr1 = (tid + NT) >> 3;
+            const int        wck = (tid & 7) << 3;
+            const int        gr0 = it.bx() * 64 + wr0;
+            const int        gr1 = it.bx() * 64 + wr1;
+            const uint16_t * wp0 =
+                gr0 < a.w.n_out ? (reinterpret_cast<const uint16_t *>(base + (uint64_t) gr0 * a.w.row_bytes) + wck)
+                                : nullptr;
+            const uint16_t * wp1 =
+                gr1 < a.w.n_out ? (reinterpret_cast<const uint16_t *>(base + (uint64_t) gr1 * a.w.row_bytes) + wck)
+                                : nullptr;
+
+            uint4 vw0 = wp0 != nullptr ? *reinterpret_cast<const uint4 *>(wp0) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vw1 = wp1 != nullptr ? *reinterpret_cast<const uint4 *>(wp1) : make_uint4(0u, 0u, 0u, 0u);
+
+            for (int k0 = 0; k0 < n; k0 += Q4_MMA_NV_RK) {
+                *reinterpret_cast<uint4 *>(ws + (size_t) wr0 * Q4_MMA_NV_STRIDE + wck) = vw0;
+                *reinterpret_cast<uint4 *>(ws + (size_t) wr1 * Q4_MMA_NV_STRIDE + wck) = vw1;
+
+                Q4_UNROLL
+                for (int u = 0; u < 4; ++u) {
+                    const int idx = tid + u * NT;
+                    const int col = idx >> 4;
+                    const int ck  = (idx & 15) << 2;
+                    const int t   = it.by() * 64 + col;
+                    uint2     vh  = make_uint2(0u, 0u);
+                    if (t < a.T) {
+                        const float  s  = cs[col];
+                        const float4 xv = *reinterpret_cast<const float4 *>(a.x + (int64_t) t * a.ldx + k0 + ck);
+                        vh              = make_uint2(q4_f32x2_to_f16x2(xv.x * s, xv.y * s),
+                                                     q4_f32x2_to_f16x2(xv.z * s, xv.w * s));
+                    }
+                    *reinterpret_cast<uint2 *>(xs + (size_t) col * Q4_MMA_NV_STRIDE + ck) = vh;
+                }
+                q4_sync(it);
+
+                uint4 nw0 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 nw1 = make_uint4(0u, 0u, 0u, 0u);
+                if (k0 + Q4_MMA_NV_RK < n) {
+                    if (wp0 != nullptr) {
+                        nw0 = *reinterpret_cast<const uint4 *>(wp0 + k0 + Q4_MMA_NV_RK);
+                    }
+                    if (wp1 != nullptr) {
+                        nw1 = *reinterpret_cast<const uint4 *>(wp1 + k0 + Q4_MMA_NV_RK);
+                    }
+                }
+                Q4_UNROLL
+                for (int k = 0; k < Q4_MMA_NV_RK; k += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> af;
+                    wm::load_matrix_sync(af, reinterpret_cast<const __half *>(ws + (size_t) rt * Q4_MMA_NV_STRIDE + k),
+                                         Q4_MMA_NV_STRIDE);
+                    Q4_UNROLL
+                    for (int j = 0; j < Q4_MMA_NV_TILES; ++j) {
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
+                        wm::load_matrix_sync(
+                            bf, reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * Q4_MMA_NV_STRIDE + k),
+                            Q4_MMA_NV_STRIDE);
+                        wm::mma_sync(c[j], af, bf, c[j]);
+                    }
+                }
+                vw0 = nw0;
+                vw1 = nw1;
+                q4_sync(it);
+            }
+        }
+    }
+    if (!used_fast_f16) {
+        // the scales of the tile, as q4k_gemm_f16 computes them (cb is free until the epilogue: the partial maxima)
+        q4k_gemm_scales<TYPE>(it, a, base, cs, wr, cb);
+        for (int k0 = 0; k0 < n; k0 += Q4_MMA_NV_RK) {
+            const int nr = (n - k0 < Q4_MMA_NV_RK) ? n - k0 : Q4_MMA_NV_RK;
+            // the weights: this thread stages row tid / 4, one quarter of the round
+            {
+                const int  r   = tid / 4;
+                const int  gr  = it.bx() * 64 + r;
+                const int  q   = tid % 4;
+                const int  per = nr / 4;
+                const int  r16 = (nr + 15) & ~15;  // the K steps go in 16s: [nr, r16) is zeroed, not left from the last round
+                uint16_t * dst = ws + (size_t) r * Q4_MMA_NV_STRIDE;
+                if (gr < a.w.n_out && base != nullptr) {
+                    // k0 + q * per ..: the decoder indexes the row's blocks by the absolute element index
+                    q4k_row_to_f16<TYPE>(base + (uint64_t) gr * a.w.row_bytes, k0 + q * per,
+                                         k0 + ((q == 3) ? nr : (q + 1) * per), wr[r], dst + q * per);
+                } else {
+                    for (int k = q * per; k < ((q == 3) ? nr : (q + 1) * per); ++k) {
+                        dst[k] = 0;
+                    }
+                }
+                for (int k = nr + q; k < r16; k += 4) {
                     dst[k] = 0;
                 }
             }
-            for (int k = nr + q; k < r16; k += 4) {
-                dst[k] = 0;
+            // the activations: this thread stages column tid / 4, its elements tid % 4, + 4, ...
+            {
+                const int     c   = tid / 4;
+                const int     t   = it.by() * 64 + c;
+                const float   s   = cs[c];
+                const int     r16 = (nr + 15) & ~15;
+                const float * src = a.x + (int64_t) q4k_mm_col(a, t) * a.ldx + k0;
+                uint16_t *    dst = xs + (size_t) c * Q4_MMA_NV_STRIDE;
+                for (int k = tid % 4; k < nr; k += 4) {
+                    dst[k] = q4_f32_to_f16(t < a.T ? src[k] * s : 0.0f);
+                }
+                for (int k = nr + (tid % 4); k < r16; k += 4) {
+                    dst[k] = 0;
+                }
             }
-        }
-        // the activations: this thread stages column tid / 4, its elements tid % 4, + 4, ...
-        {
-            const int     c   = tid / 4;
-            const int     t   = it.by() * 64 + c;
-            const float   s   = cs[c];
-            const int     r16 = (nr + 15) & ~15;
-            const float * src = a.x + (int64_t) q4k_mm_col(a, t) * a.ldx + k0;
-            uint16_t *    dst = xs + (size_t) c * Q4_MMA_NV_STRIDE;
-            for (int k = tid % 4; k < nr; k += 4) {
-                dst[k] = q4_f32_to_f16(t < a.T ? src[k] * s : 0.0f);
-            }
-            for (int k = nr + (tid % 4); k < r16; k += 4) {
-                dst[k] = 0;
-            }
-        }
-        q4_sync(it);
-        for (int k = 0; k < nr; k += 16) {
-            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> af;
-            wm::load_matrix_sync(af, reinterpret_cast<const __half *>(ws + (size_t) rt * Q4_MMA_NV_STRIDE + k),
-                                 Q4_MMA_NV_STRIDE);
-            Q4_UNROLL
-            for (int j = 0; j < Q4_MMA_NV_TILES; ++j) {
-                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
-                wm::load_matrix_sync(bf,
-                                     reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * Q4_MMA_NV_STRIDE + k),
+            q4_sync(it);
+            for (int k = 0; k < nr; k += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> af;
+                wm::load_matrix_sync(af, reinterpret_cast<const __half *>(ws + (size_t) rt * Q4_MMA_NV_STRIDE + k),
                                      Q4_MMA_NV_STRIDE);
-                wm::mma_sync(c[j], af, bf, c[j]);
+                Q4_UNROLL
+                for (int j = 0; j < Q4_MMA_NV_TILES; ++j) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> bf;
+                    wm::load_matrix_sync(
+                        bf, reinterpret_cast<const __half *>(xs + (size_t) (ct + 16 * j) * Q4_MMA_NV_STRIDE + k),
+                        Q4_MMA_NV_STRIDE);
+                    wm::mma_sync(c[j], af, bf, c[j]);
+                }
             }
+            q4_sync(it);  // the next round overwrites the tiles
         }
-        q4_sync(it);  // the next round overwrites the tiles
     }
     // each tile's 16 x 16 results through the epilogue: 8 outputs per lane, row major
     Q4_UNROLL

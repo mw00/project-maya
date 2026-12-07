@@ -39,6 +39,7 @@ struct q4_mem_knobs {
     int         experts_ram_pct  = -1;  // -1: as the pin budget allows
     int         kv_ram           = -1;  // -1: auto; 0 never; 1 always
     bool        expert_tables    = false;  // q4w_options::expert_tables
+    bool        direct_io        = false;  // MAYA_Q4_DIRECT_IO=1: O_DIRECT / unbuffered drive-tier reads
     std::string profile, profile_out;
 };
 q4_mem_knobs q4_mem_knobs_env();
@@ -66,6 +67,7 @@ struct q4_mem_split {
     uint64_t                 ring        = 0;  // of it, kept for the drive tier's ring (before the RAM tier)
     bool                     kv_ram      = false;
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
+    std::vector<uint64_t>    profile_counts;   // loaded profile routing counts (empty when no profile was read)
     std::vector<std::string> notes;            // INFO lines
 };
 
@@ -74,6 +76,8 @@ struct q4_mem_split {
 q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info & di, uint64_t vram_reserve,
                          uint64_t ram_experts_opt, const q4_mem_need & need, const q4_mem_knobs & k, q4w_plan & plan);
 
+// Reads a profile file into [n_planned * n_expert] routing counts; empty when path is empty.
+std::vector<uint64_t> q4_expert_profile_read(const std::string & path, uint32_t n_planned, uint32_t n_expert);
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The
 // order: count descending, ties by index order (expert-major). Throws q4::error for a file that does not fit.
@@ -91,7 +95,7 @@ class q4_expert_tiers {
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
     // past it fails as a refused pin does; tests).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, bool direct_io = false);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -109,9 +113,31 @@ class q4_expert_tiers {
     void * map_alloc(uint64_t bytes);
 
     bool     has_drive() const { return ring_slots_ > 0; }
+    bool     direct_io() const { return direct_active_; }
+    uint64_t direct_reads() const { return direct_reads_; }
+    uint64_t direct_bytes() const { return direct_bytes_; }
+    bool     can_promote() const;
+
+    struct swap_record {
+        int32_t  layer        = 0;
+        int32_t  promoted     = 0;
+        int32_t  demoted      = 0;
+        q4w_tier demoted_tier = q4w_tier::ram;
+    };
+    // Dynamic hot-cache runtime promotion: updates EWMA expert heat from host counts + optional device router count
+    // deltas, swaps up to max_swaps hot RAM/drive experts into cold VRAM slots of the same layer, and updates dtable.
+    // Returns number of experts promoted into VRAM.
+    size_t promote(const q4_launch & l, const std::vector<uint32_t> * dev_delta, int32_t max_swaps,
+                   const std::vector<std::vector<int8_t>> * helper_of = nullptr,
+                   std::vector<swap_record> * out_swaps = nullptr);
+
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
+    q4w_tier tier_of(int il, int e) const {
+        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        return (il >= 0 && e >= 0 && (uint32_t) e < n_expert_ && idx < tier_.size()) ? tier_[idx] : q4w_tier::vram;
+    }
     uint64_t ram_bytes() const { return ram_bytes_; }    // the RAM tier's pinned bytes
     uint64_t ring_bytes() const { return ring_bytes_; }  // the drive tier's ring
     uint64_t map_bytes() const { return map_bytes_; }    // map_alloc's
@@ -119,7 +145,16 @@ class q4_expert_tiers {
     uint64_t lookups() const { return lookups_; }        // drive-tier experts asked for
     uint64_t hits() const { return hits_; }              // of those, already in the ring
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
+    // routing counts kept elsewhere (the device router's), added to these ([n_planned * n_expert] at most)
+    void add_counts(const std::vector<uint32_t> & c) {
+        for (size_t i = 0; i < c.size() && i < counts_.size(); ++i) {
+            counts_[i] += c[i];
+        }
+    }
+    std::string profile_in;   // loaded profile path (when matching profile_out, prior counts are merged on close)
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
+    // Records prior profile counts (for non-destructive accumulation on close) and gently seeds hot-cache heat_.
+    void set_profile_prior(const std::string & in_path, const std::vector<uint64_t> & prior);
 
   private:
     struct table {
@@ -158,4 +193,15 @@ class q4_expert_tiers {
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
+    std::vector<uint64_t>                 prior_counts_;
+    bool                                  direct_req_    = false;
+    bool                                  direct_active_ = false;
+    uint64_t                              direct_reads_  = 0;
+    uint64_t                              direct_bytes_  = 0;
+    std::vector<std::unique_ptr<q4::os::direct_file>> direct_files_;
+    // dynamic hot-cache runtime promotion state
+    std::vector<float>                    heat_;
+    std::vector<uint64_t>                 prev_host_counts_;
+    uint8_t *                             promo_stage_       = nullptr;
+    uint64_t                              promo_stage_bytes_ = 0;
 };

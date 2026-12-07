@@ -39,6 +39,14 @@ struct q4_wdesc {
     uint32_t                type          = 0;        // ggml type id (q4_gguf.h T_*)
     int32_t                 n_in = 0, n_out = 0;      // values per row, rows
     float                   scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
+    // EXL3 matrices (type T_EXL3_BASE + K, q4_exl3.h; gpu/q4k_exl3.h): the FP16 sign-scale vectors of the input and
+    // output Hadamard transforms (expert 0 of a 3-D tensor: experts n_in / n_out values apart) and the codebook.
+    // data holds the trellis tiles; row_bytes * n_out is a matrix's trellis.
+    const uint16_t *        suh = nullptr;
+    const uint16_t *        svh = nullptr;
+    int32_t                 cb  = 2;  // 0 3INST, 1 MCG, 2 MUL1
+    uint8_t                 hc_i8 = 0;  // 1 when packed on device as group-64 INT8 + FP16 scales (HC fast path)
+    int32_t                 row_n_out = 0;  // EXL3 fast slice: full physical n_out for trellis row stride (0 -> n_out)
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t
@@ -64,10 +72,26 @@ struct q4a_mm {
     const int32_t * cols = nullptr;     // gather/scatter: column t reads x row cols[t] and writes y row cols[t]
     const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (<= 64)
     int32_t       n_tiles = 0;
+    // two matrices of one type and width in one canonical GEMV (q4_dev_ops::mm_split_built): rows r >= n_lo are row
+    // r - n_lo of w_hi (the HC down and inject projections of one input); each row's dot is a single matrix's
+    const uint8_t * w_hi = nullptr;
     // The activation columns' power-of-two scales, one per column, when the caller has already computed them (the AMD
     // prompt bodies' fast path): csx[t] scales column t of x (the column q4k_mm_col gives, the one the fast GEMV's
     // quantisation would use) so that its values fit an F16. A null pointer leaves each body computing its own.
     float * csx = nullptr;
+};
+
+// One matrix of a grouped EXL3 product (q4_dev_ops::mm_group, an MoE layer's experts at once): an expert's trellis
+// and sign-scale vectors, its columns (q4a_mm::cols: the rows of x it reads and of y it writes), their count and
+// its y. The group's other fields (shape, type, codebook, x, ldx, ldy, epilogue) are the base q4a_mm's.
+struct q4a_mm_gm {
+    const uint8_t *  data = nullptr;
+    const uint16_t * suh  = nullptr;
+    const uint16_t * svh  = nullptr;
+    const int32_t *  cols = nullptr;
+    float *          y    = nullptr;
+    int32_t          T    = 0;  // 1 .. 8
+    int32_t          pad_ = 0;
 };
 
 // The test launcher of the decoders (4.1): q4k_decode_rows decodes rows row0 .. row0 + n_rows - 1 of the experts

@@ -235,11 +235,14 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             set_caps(di, pr.major, pr.minor);
-#if defined(__linux__) && !defined(Q4_GPU_EMU)
-            char pci[64];
-            std::snprintf(pci, sizeof pci, "/sys/bus/pci/devices/%04x:%02x:%02x.0/", (unsigned) pr.pciDomainID,
+#if !defined(Q4_GPU_EMU)
+            char pci_id[32];
+            std::snprintf(pci_id, sizeof pci_id, "%04x:%02x:%02x.0", (unsigned) pr.pciDomainID,
                           (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
-            d.sysfs = pci;
+            di.pci = pci_id;
+#if defined(__linux__)
+            d.sysfs = std::string("/sys/bus/pci/devices/") + pci_id + "/";
+#endif
 #endif
             for (int k = 0; k < q4_n_queues; ++k) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
@@ -356,10 +359,23 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     }
     if (e != Q4G(Success) || p == nullptr) {
         (void) Q4G(GetLastError)();
+        uint64_t held = 0, n_held = 0;  // what this context holds of that kind there, and what is free
+        for (const auto & kv : p_->allocs) {
+            if (kv.second.dev == dev && kv.second.kind == kind) {
+                held += (uint64_t) (kv.second.end - kv.first);
+                ++n_held;
+            }
+        }
+        size_t fr = 0, tot = 0;
+        (void) Q4G(MemGetInfo)(&fr, &tot);
+        (void) Q4G(GetLastError)();
         throw q4::error("q4g_ctx: out of memory: " + std::to_string(bytes) + " bytes of " +
                         (kind == q4_mem::device ? "device" : kind == q4_mem::host_pinned ? "pinned" : "mapped") +
                         " memory on device " + std::to_string(dev) + " (" + p_->devs[(size_t) dev].info.name +
-                        "): " + Q4G(GetErrorString)(e));
+                        "): " + Q4G(GetErrorString)(e) + " (this backend holds " + std::to_string(held >> 20) +
+                        " MiB of it in " + std::to_string(n_held) + " allocations; the device has " +
+                        std::to_string((uint64_t) fr >> 20) + " of " + std::to_string((uint64_t) tot >> 20) +
+                        " MiB free)");
     }
     impl::alloc_entry a;
     a.end  = reinterpret_cast<uintptr_t>(p) + n;
@@ -400,12 +416,17 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
 }
 
 void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) {
+    copy_peer_on(q4_launch{ src_dev, q4_queue_compute }, dst_dev, dst, src, n);
+}
+
+void q4g_ops_base::copy_peer_on(const q4_launch & from, int dst_dev, void * dst, const void * src, size_t n) {
+    const int src_dev = from.dev;
     p_->check_dev(dst_dev);
     p_->check_dev(src_dev);
     if (n == 0) {
         return;
     }
-    const q4_launch    ls{ src_dev, q4_queue_compute };
+    const q4_launch    ls = from;
     const q4_launch    ld{ dst_dev, q4_queue_compute };
     const q4g_stream_t sd = p_->native(ld);
     const q4g_stream_t ss = p_->native(ls);  // the source device is the current one for the copy

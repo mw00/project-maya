@@ -7,7 +7,8 @@ bits, the same meaning for every model - XS ~1.6-1.7, S ~2-2.5, M ~3-3.5, L ~4+ 
     configs         maya-minimax-maya-xs.json                       config_stem(family, key)
 
 Qwen4-35B-A3B has no Maya quant: unsloth's 23 GGUFs keep unsloth's names, with no tier ("Qwen4-35B-A3B · UD-Q4_K_XL",
---model qwen4-ud-q4_k_xl, maya-qwen4-ud-q4_k_xl.json - QWEN4_QUANTS).
+--model qwen4-ud-q4_k_xl, maya-qwen4-ud-q4_k_xl.json - QWEN4_QUANTS), and peasantsmith's EXL3 quant is named as
+every model's EXL3 quants are ("Qwen4-35B-A3B · EXL3 4.0 bpw", --model qwen4-exl3-4.0bpw - QWEN4_EXL3_QUANTS).
 
 Every name a quant had before stays an alias, so nothing installed or typed before breaks: a GLM download's name
 (--model Maya-S24, Maya-S-v2-IQ2_XXS, EXL3-3.05bpw ...), --ds4-quant maya-xs, --mm3-quant gguf-xs, and the installer
@@ -172,8 +173,8 @@ def tier_of(cfg: dict) -> str:
     none of whose quants is Maya's: unsloth's name of its installer's qwen4moe_quant, "UD-Q4_K_XL")."""
     fam, quant = family_of(cfg), str((cfg.get("installer") or {}).get("quant") or "")
     if fam == QWEN4:                                   # (no Maya tier: unsloth's name, whichever of its names the
-        k = config_key(cfg) or qwen4_key(quant) or quant.lower()   # installer's "quant" holds)
-        return QWEN4_NAMES.get(k, quant)
+        k = config_key(cfg) or qwen4_key(quant) or quant.lower()   # installer's "quant" holds; the EXL3's own)
+        return QWEN4_NAMES.get(k) or QWEN4_EXL3.get(k, quant)
     for f, key, tier, _ in QUANTS:
         if f == fam and quant in (key, tier):
             return tier
@@ -308,7 +309,11 @@ QWEN4_MANIFEST = Path(__file__).resolve().parent / "qwen4" / "download.json"
 
 
 def qwen4_bits(name: str) -> float:
-    """A Qwen4 GGUF's routed-expert bits a weight, by unsloth's name or its key ("UD-Q4_K_XL": 5.31)."""
+    """A Qwen4 GGUF's routed-expert bits a weight, by unsloth's name or its key ("UD-Q4_K_XL": 5.31); an EXL3 quant's
+    bits a weight, the experts' as every other matrix's ("EXL3-4.0bpw": 4.0)."""
+    exl3 = QWEN4_EXL3.get(str(name).lower())
+    if exl3:
+        return float(re.match(r"EXL3-(\d+(?:\.\d+)?)bpw$", exl3).group(1))
     mix = QWEN4_EXPERT_TYPES[QWEN4_NAMES.get(str(name).lower(), name)]
     return sum(n * GGML_BLOCKS[t][1] * 8 / GGML_BLOCKS[t][0] for t, n in mix.items()) / sum(mix.values())
 
@@ -316,11 +321,15 @@ def qwen4_bits(name: str) -> float:
 def qwen4_key(name: str) -> str | None:
     """The key of unsloth's Qwen4 quant a name gives ("ud-q4_k_xl"), by unsloth's names for it - its file name
     (Qwen4-35B-A3B-UD-Q4_K_XL) or its Hugging Face name ([hf.co/]unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) - or by
-    qwen4-<key> / qwen4moe-<key>, any case; None otherwise.  (The setup id: QWEN4_QUANTS.)"""
+    qwen4-<key> / qwen4moe-<key>, any case; None otherwise.  (The setup id: QWEN4_QUANTS.)  The EXL3 quant's
+    ("exl3-4.0bpw") the same way, and by its own Hugging Face name ([hf.co/]peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw)."""
     low = (name or "").strip().lower().removeprefix("hf.co/")
+    if low in QWEN4_EXL3_REPOS:
+        return QWEN4_EXL3_REPOS[low]
     for prefix in ("qwen4-35b-a3b-", f"{QWEN4_REPO.lower()}:", "qwen4moe-", "qwen4-"):
-        if low.startswith(prefix) and low[len(prefix):] in QWEN4_NAMES:
-            return low[len(prefix):]
+        rest = low[len(prefix):]
+        if low.startswith(prefix) and (rest in QWEN4_NAMES or rest in QWEN4_EXL3 and not prefix.endswith(":")):
+            return rest
     return None
 
 
@@ -331,6 +340,21 @@ def qwen4_key(name: str) -> str | None:
 # of a user's own still resolves, is named, is shown and loads - it is just not offered by the setup or the Models page
 QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
                      if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {}))
+# peasantsmith's EXL3 quant of Qwen4-35B-A3B (exllamav3's format; QWEN4_EXL3_REPO at the commit tools/qwen4/
+# download.json pins, its "exl3"), read in place by maya-qwen4moe from its folder.  Not one of unsloth's GGUFs, so not
+# in QWEN4_NAMES / QWEN4_QUANTS: a table of its own, (family, key, name, setup id) as QWEN4_QUANTS - its key
+# "exl3-4.0bpw", its name "EXL3-4.0bpw" (--qwen4moe-quant; GLM's EXL3 downloads' form), setup id qwen4-exl3-4.0bpw,
+# config maya-qwen4-exl3-4.0bpw.json, full name Qwen4-35B-A3B-EXL3-4.0bpw, shown as every model's EXL3 quants are
+# ("Qwen4-35B-A3B · EXL3 4.0 bpw", OTHERS).  resolve also takes its Hugging Face name.
+QWEN4_EXL3_REPO = "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"
+QWEN4_EXL3 = {"exl3-4.0bpw": "EXL3-4.0bpw"}                    # key -> its name
+QWEN4_EXL3_REPOS = {QWEN4_EXL3_REPO.lower(): "exl3-4.0bpw"}    # its Hugging Face name -> key
+QWEN4_EXL3_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_EXL3.items())
+
+
+def qwen4_exl3_label(name: str) -> str:
+    """An EXL3 quant's name as Maya shows EXL3 quants ("EXL3-4.0bpw" -> "EXL3 4.0 bpw")."""
+    return re.sub(r"^EXL3-(\d+(?:\.\d+)?)bpw$", r"EXL3 \1 bpw", str(name))
 
 
 # Maya's own quants: (family, the setup's key for it, its tier, its setup id).  The key is what the setup and the
@@ -376,7 +400,8 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
           ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
           ("ik2", "iq1_s-mix"): "IQ1_S-mix",            # (its smaller GGUF, the same repo: 129.7 GB)
-          **{(QWEN4, n.lower()): n for n in QWEN4_EXPERT_TYPES}}   # (unsloth's 23 GGUFs: offered or a user's own)
+          **{(QWEN4, n.lower()): n for n in QWEN4_EXPERT_TYPES},   # (unsloth's 23 GGUFs: offered or a user's own)
+          **{(QWEN4, k): qwen4_exl3_label(n) for k, n in QWEN4_EXL3.items()}}   # (the EXL3 quant: "EXL3 4.0 bpw")
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
@@ -429,15 +454,17 @@ def tier(family: str, key: str | None) -> str | None:
 
 
 def setup_id(family: str, key: str | None) -> str | None:
-    """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl"), or None."""
-    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS) if f == family and k == key), None)
+    """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl", and the EXL3 one,
+    "qwen4-exl3-4.0bpw"), or None."""
+    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *QWEN4_EXL3_QUANTS) if f == family and k == key), None)
 
 
 def full_name(family: str, key: str | None) -> str | None:
     """A Maya quant's full name, model first ("MiniMax-M3.1-Flash-Maya-XS"; unsloth's Qwen4 quants by their files'
     own, "Qwen4-35B-A3B-UD-Q4_K_XL"), or None."""
-    if family == QWEN4:
-        return f"{MODEL[family]}-{QWEN4_NAMES[key]}" if key in QWEN4_NAMES else None
+    if family == QWEN4:                                # (and the EXL3 quant's: "Qwen4-35B-A3B-EXL3-4.0bpw")
+        name = QWEN4_NAMES.get(key) or QWEN4_EXL3.get(key)
+        return f"{MODEL[family]}-{name}" if name else None
     t = tier(family, key)
     return f"{MODEL[family]}-{t}" if t else None
 
@@ -464,7 +491,7 @@ def config_stem(family: str, key: str | None) -> str | None:
         return f"maya-{setup_id(family, key)}" if setup_id(family, key) else "maya-ling-3.2-air"
     if family == QWEN4:                                # (unsloth's quant by its key; a GGUF of the user's own: one -
         k = str(key or "").lower()                     #  never None: the setup writes f"{config_stem(...)}.json")
-        return f"maya-qwen4-{k}" if k in QWEN4_NAMES else "maya-qwen4"
+        return f"maya-qwen4-{k}" if k in QWEN4_NAMES or k in QWEN4_EXL3 else "maya-qwen4"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
 

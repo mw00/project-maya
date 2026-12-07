@@ -205,6 +205,10 @@ Q4_DEV bool q4k_top_before(float av, int32_t ai, float bv, int32_t bi) {
 
 // insert (av, ai) into the sorted list v[0..k) / id[0..k) when it belongs there (k <= Q4A_DRAFT_K)
 Q4_DEV void q4k_top_insert(float * v, int32_t * id, int k, float av, int32_t ai) {
+    // Fast reject: when neither is NaN and av < v[k-1], (av, ai) is strictly worse than the k-th entry.
+    if (id[k - 1] >= 0 && av < v[k - 1]) {
+        return;
+    }
     if (!q4k_top_before(av, ai, v[k - 1], id[k - 1])) {
         return;
     }
@@ -247,10 +251,10 @@ Q4_DEV void q4k_draft_pick(const q4_item & it, unsigned char * lds, const q4a_he
     // the merge below is a fixed tree over NT / 16 lists, so their number must be a power of two (NT = 512 in the
     // launchers); a ragged count would leave lists unmerged and silently answer from a subset of the row
     static_assert(((NT / 16) & (NT / 16 - 1)) == 0, "q4k_draft_pick: NT / 16 lists, a power of two");
-    if (a.stop == nullptr || *a.stop != 0) {
+    if (a.top_out == nullptr && (a.stop == nullptr || *a.stop != 0)) {
         return;  // an iteration after a stop: the whole work-group, before any barrier
     }
-    if (a.i < 0 || a.i >= a.n_max || a.logits == nullptr) {
+    if ((a.top_out == nullptr && (a.i < 0 || a.i >= a.n_max)) || a.logits == nullptr) {
         return;
     }
     const int k = a.k;
@@ -313,6 +317,13 @@ Q4_DEV void q4k_draft_pick(const q4_item & it, unsigned char * lds, const q4a_he
     }
 
     if (it.tid() == 0) {
+        if (a.top_out != nullptr) {
+            for (int j = 0; j < k; ++j) {
+                a.top_out[j] = j < cnt ? q4a_top{tab[j].v, tab[j].id >= 0 ? tab[j].id + a.id_off : -1}
+                                       : q4a_top{q4_neg_inf(), -1};
+            }
+            return;
+        }
         const float mx  = tab[0].v;
         float       sum = 0.0f;
         for (int j = 0; j < cnt; ++j) {
@@ -322,7 +333,201 @@ Q4_DEV void q4k_draft_pick(const q4_item & it, unsigned char * lds, const q4a_he
         if (p < a.p_min) {
             *a.stop = a.i + 1;  // stopped here: the host reads the count from it (count = stop - 1)
         } else {
-            a.tokens[a.i] = tab[0].id;
+            a.tokens[a.i] = tab[0].id + a.id_off;
+            a.p_top[a.i]  = p;
+        }
+    }
+}
+
+// Reduce one (val, id) pair across NT threads using the exact total order q4k_top_before.
+template <int NT>
+Q4_DEV q4a_top q4k_block_max_top(const q4_item & it, q4a_top * sh, float v, int32_t id) {
+    for (int mask = 1; mask < 16; mask <<= 1) {
+        const float   ov = q4_shfl_xor(it, v, mask);
+        const int32_t oi = q4_shfl_xor(it, id, mask);
+        if (q4k_top_before(ov, oi, v, id)) {
+            v  = ov;
+            id = oi;
+        }
+    }
+    constexpr int NG = NT / 16;
+    if (q4_lane16(it) == 0) {
+        sh[q4_group16(it)] = {v, id};
+    }
+    q4_sync(it);
+    if (it.tid() < Q4_WARP) {
+        float   bv = q4_neg_inf();
+        int32_t bi = -1;
+        if (it.tid() < 16) {
+            for (int g = it.tid(); g < NG; g += 16) {
+                const q4a_top e = sh[g];
+                if (q4k_top_before(e.v, e.id, bv, bi)) {
+                    bv = e.v;
+                    bi = e.id;
+                }
+            }
+        }
+        for (int mask = 1; mask < 16; mask <<= 1) {
+            const float   ov = q4_shfl_xor(it, bv, mask);
+            const int32_t oi = q4_shfl_xor(it, bi, mask);
+            if (q4k_top_before(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (it.tid() == 0) {
+            sh[0] = {bv, bi};
+        }
+    }
+    q4_sync(it);
+    return sh[0];
+}
+
+// 2-stage parallel draft_pick Stage 1: grid (n_part, 1, 1), NT = 256. Each block finds its exact top-k over a
+// coalesced strided slice of a.logits via k iterative block-max passes (each thread caches up to 16 elements in regs).
+template <int NT>
+Q4_DEV void q4k_draft_pick_part_p1(const q4_item & it, unsigned char * lds, const q4a_head & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_draft_pick_part_p1: 64 to Q4_NT_MAX threads");
+    static_assert(((NT / 16) & (NT / 16 - 1)) == 0, "q4k_draft_pick_part_p1: NT / 16 power of two");
+    if ((a.top_out == nullptr && (a.stop == nullptr || *a.stop != 0 || a.i < 0 || a.i >= a.n_max)) ||
+        a.logits == nullptr || a.part == nullptr) {
+        return;
+    }
+    const int k = a.k;
+    const int n = a.n_vocab;
+    if (k < 1 || k > Q4A_DRAFT_K || n < 1) {
+        return;
+    }
+    q4a_top * sh = q4_lds_take<q4a_top>(lds, (size_t) (NT / 16));
+    const int stride = a.n_part * NT;
+    const int base   = it.bx() * NT + it.tid();
+
+    // Fast cached path when each thread owns <= 16 elements (covers n_vocab <= 524,288 at n_part=128, NT=256).
+    const int max_per = (n + stride - 1) / stride;
+    if (max_per <= 16) {
+        float   vals[16];
+        int32_t ids[16];
+        int     cnt = 0;
+        for (int i = base; i < n; i += stride) {
+            vals[cnt] = a.logits[i];
+            ids[cnt]  = i;
+            ++cnt;
+        }
+        for (int r = 0; r < k; ++r) {
+            float   bv = q4_neg_inf();
+            int32_t bi = -1;
+            int     bj = -1;
+            for (int j = 0; j < cnt; ++j) {
+                if (ids[j] >= 0 && q4k_top_before(vals[j], ids[j], bv, bi)) {
+                    bv = vals[j];
+                    bi = ids[j];
+                    bj = j;
+                }
+            }
+            const q4a_top win = q4k_block_max_top<NT>(it, sh, bv, bi);
+            if (bj >= 0 && ids[bj] == win.id) {
+                ids[bj] = -1;
+            }
+            if (it.tid() == 0) {
+                a.part[(size_t) it.bx() * Q4A_DRAFT_K + (size_t) r] = win;
+            }
+        }
+        return;
+    }
+    // General fallback for huge vocabularies (> 524,288): k scans with previous-winner exclusion.
+    int32_t prev_ids[Q4A_DRAFT_K];
+    for (int r = 0; r < k; ++r) {
+        float   bv = q4_neg_inf();
+        int32_t bi = -1;
+        for (int i = base; i < n; i += stride) {
+            bool taken = false;
+            for (int p = 0; p < r; ++p) {
+                if (i == prev_ids[p]) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) {
+                const float v = a.logits[i];
+                if (q4k_top_before(v, i, bv, bi)) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+        }
+        const q4a_top win = q4k_block_max_top<NT>(it, sh, bv, bi);
+        prev_ids[r]       = win.id;
+        if (it.tid() == 0) {
+            a.part[(size_t) it.bx() * Q4A_DRAFT_K + (size_t) r] = win;
+        }
+    }
+}
+
+// 2-stage parallel draft_pick Stage 2: grid (1, 1, 1), NT = 256. Merges a.n_part * k entries from a.part via k
+// iterative block-max passes and writes *a.stop / a.tokens[a.i] / a.p_top[a.i].
+template <int NT>
+Q4_DEV void q4k_draft_pick_part_p2(const q4_item & it, unsigned char * lds, const q4a_head & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_draft_pick_part_p2: 64 to Q4_NT_MAX threads");
+    static_assert(((NT / 16) & (NT / 16 - 1)) == 0, "q4k_draft_pick_part_p2: NT / 16 power of two");
+    if ((a.top_out == nullptr && (a.stop == nullptr || *a.stop != 0 || a.i < 0 || a.i >= a.n_max)) ||
+        a.part == nullptr) {
+        return;
+    }
+    const int k   = a.k;
+    const int n   = a.n_vocab;
+    const int cnt = k < n ? k : n;
+    if (k < 1 || k > Q4A_DRAFT_K || cnt < 1) {
+        return;
+    }
+    q4a_top * sh    = q4_lds_take<q4a_top>(lds, (size_t) (NT / 16));
+    const int total = a.n_part * k;
+    float     vals[8];
+    int32_t   ids[8];
+    int       nc = 0;
+    for (int idx = it.tid(); idx < total && nc < 8; idx += NT) {
+        const int     b = idx / k;
+        const int     r = idx - b * k;
+        const q4a_top e = a.part[(size_t) b * Q4A_DRAFT_K + (size_t) r];
+        vals[nc]        = e.v;
+        ids[nc]         = e.id;
+        ++nc;
+    }
+    q4a_top top[Q4A_DRAFT_K];
+    for (int r = 0; r < cnt; ++r) {
+        float   bv = q4_neg_inf();
+        int32_t bi = -1;
+        int     bj = -1;
+        for (int j = 0; j < nc; ++j) {
+            if (ids[j] >= 0 && q4k_top_before(vals[j], ids[j], bv, bi)) {
+                bv = vals[j];
+                bi = ids[j];
+                bj = j;
+            }
+        }
+        const q4a_top win = q4k_block_max_top<NT>(it, sh, bv, bi);
+        if (bj >= 0 && ids[bj] == win.id) {
+            ids[bj] = -1;
+        }
+        top[r] = win;
+    }
+    if (it.tid() == 0) {
+        if (a.top_out != nullptr) {
+            for (int j = 0; j < k; ++j) {
+                a.top_out[j] = j < cnt ? q4a_top{top[j].v, top[j].id >= 0 ? top[j].id + a.id_off : -1}
+                                       : q4a_top{q4_neg_inf(), -1};
+            }
+            return;
+        }
+        const float mx  = top[0].v;
+        float       sum = 0.0f;
+        for (int j = 0; j < cnt; ++j) {
+            sum += q4x_expf(top[j].v - mx);
+        }
+        const float p = 1.0f / sum;
+        if (p < a.p_min) {
+            *a.stop = a.i + 1;
+        } else {
+            a.tokens[a.i] = top[0].id + a.id_off;
             a.p_top[a.i]  = p;
         }
     }
@@ -576,6 +781,95 @@ constexpr size_t q4k_draft_pick_p2_lds_bytes(int nt) {
     return (size_t) (nt / 16 + 1 + Q4A_DRAFT_K) * sizeof(q4a_top);
 }
 
+// 2-stage parallel greedy argmax + finite check for n_max rows of logits [n_max][n_vocab].
+// Stage 1: grid (n_part, n_max, 1), NT = 256. Writes per-block winner into a.part[row * n_part + bx] (id = -2 on NaN/Inf).
+inline size_t q4k_greedy_pick_lds_bytes(int nt) {
+    return ((((size_t) (nt / 16) * sizeof(q4a_top)) + 15u) & ~(size_t) 15u) + 16u;
+}
+
+template <int NT>
+Q4_DEV void q4k_greedy_pick_p1(const q4_item & it, unsigned char * lds, const q4a_head & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_greedy_pick_p1: 64 to Q4_NT_MAX threads");
+    static_assert(((NT / 16) & (NT / 16 - 1)) == 0, "q4k_greedy_pick_p1: NT / 16 power of two");
+    const int row = it.by();
+    if (row >= a.n_max || a.logits == nullptr || a.part == nullptr || a.n_vocab < 1) {
+        return;
+    }
+    q4a_top *     sh     = q4_lds_take<q4a_top>(lds, (size_t) (NT / 16));
+    int32_t *     sh_bad = q4_lds_take<int32_t>(lds, 1u);
+    const float * lg     = a.logits + (int64_t) row * (int64_t) a.n_vocab;
+    const int     stride = a.n_part * NT;
+    const int     n      = a.n_vocab;
+
+    float   bv  = q4_neg_inf();
+    int32_t bi  = -1;
+    int32_t bad = 0;
+    for (int i = it.bx() * NT + it.tid(); i < n; i += stride) {
+        const float v = lg[i];
+        if ((v != v) || ((v - v) != 0.0f)) {
+            bad = 1;
+        } else if (bi < 0 || v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    if (it.tid() == 0) {
+        sh_bad[0] = 0;
+    }
+    q4_sync(it);
+    if (bad != 0) {
+        sh_bad[0] = 1;
+    }
+    q4_sync(it);
+    const q4a_top win = q4k_block_max_top<NT>(it, sh, bv, bi);
+    if (it.tid() == 0) {
+        a.part[(size_t) row * (size_t) a.n_part + (size_t) it.bx()] = {win.v, sh_bad[0] != 0 ? -2 : win.id};
+    }
+}
+
+// Stage 2: grid (1, n_max, 1), NT = 256. Merges a.n_part partial winners per row into a.tokens[row] (-1 if non-finite).
+template <int NT>
+Q4_DEV void q4k_greedy_pick_p2(const q4_item & it, unsigned char * lds, const q4a_head & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_greedy_pick_p2: 64 to Q4_NT_MAX threads");
+    static_assert(((NT / 16) & (NT / 16 - 1)) == 0, "q4k_greedy_pick_p2: NT / 16 power of two");
+    const int row = it.by();
+    if (row >= a.n_max || a.part == nullptr || (a.tokens == nullptr && a.top_out == nullptr)) {
+        return;
+    }
+    q4a_top * sh     = q4_lds_take<q4a_top>(lds, (size_t) (NT / 16));
+    int32_t * sh_bad = q4_lds_take<int32_t>(lds, 1u);
+    float     bv     = q4_neg_inf();
+    int32_t   bi     = -1;
+    int32_t   bad    = 0;
+    for (int b = it.tid(); b < a.n_part; b += NT) {
+        const q4a_top e = a.part[(size_t) row * (size_t) a.n_part + (size_t) b];
+        if (e.id == -2) {
+            bad = 1;
+        } else if (e.id >= 0 && (bi < 0 || e.v > bv || (e.v == bv && e.id < bi))) {
+            bv = e.v;
+            bi = e.id;
+        }
+    }
+    if (it.tid() == 0) {
+        sh_bad[0] = 0;
+    }
+    q4_sync(it);
+    if (bad != 0) {
+        sh_bad[0] = 1;
+    }
+    q4_sync(it);
+    const q4a_top win = q4k_block_max_top<NT>(it, sh, bv, bi);
+    if (it.tid() == 0) {
+        const int32_t out_id = sh_bad[0] != 0 ? -1 : (win.id >= 0 ? win.id + a.id_off : -1);
+        if (a.top_out != nullptr) {
+            a.top_out[row] = {win.v, out_id};
+        }
+        if (a.tokens != nullptr) {
+            a.tokens[row] = out_id;
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // the checks of a launch (host side, before anything is queued): throws q4::error naming what is wrong
 
@@ -637,9 +931,9 @@ inline void q4a_check_mtp_in(const q4a_head & a) {
 
 inline void q4a_check_draft_pick(const q4a_head & a) {
     std::string why;
-    if (a.stop == nullptr || a.tokens == nullptr || a.p_top == nullptr) {
+    if (a.top_out == nullptr && (a.stop == nullptr || a.tokens == nullptr || a.p_top == nullptr)) {
         why = "missing stop flag, tokens or p_top";
-    } else if (a.n_max < 1 || a.i < 0 || a.i >= a.n_max) {
+    } else if (a.top_out == nullptr && (a.n_max < 1 || a.i < 0 || a.i >= a.n_max)) {
         why = "the iteration is outside 0 .. n_max - 1";
     } else if (a.n_vocab < 1) {
         why = "an empty logits row";
@@ -665,5 +959,6 @@ void q4s_head_check(sycl::queue & q);  // at context creation (rule R4)
 void q4g_embed(q4g_stream_t s, const q4a_head & a);
 void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);
 void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);
+void q4g_greedy_pick(q4g_stream_t s, const q4a_head & a);
 void q4g_head_check();  // at context creation (rule R4)
 #endif

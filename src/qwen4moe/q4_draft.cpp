@@ -3,6 +3,8 @@
 // The decode loop with speculative drafts, the draft sources and the sampler check (q4_draft.h).
 
 #include "q4_draft.h"
+#include "q4_model.h"
+#include "q4_quant.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <ostream>
 #include <set>
 #include <utility>
@@ -195,6 +198,12 @@ bool draft_key(const std::string & key, const std::string & value, draft_params 
                 p.lookup_min = (int32_t) v;
             }
         }
+    } else if (key == "spec_adapt") {
+        if (!to_whole(value, v) || v < 0 || v > 1) {
+            bad("0 or 1 is needed");
+        } else {
+            p.adapt = v == 1;
+        }
     } else if (key == "lookup_trust") {
         if (!to_whole(value, v) || v < 0 || v > 1) {
             bad("0 or 1 is needed");
@@ -241,7 +250,8 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 break;
             }
             rows = true;
-            if (i >= q.n_free && p_top < q.p_min) {
+            const float fl = (i < q.n_free) ? 0.0f : (i == 0 && q.p_min_first >= 0.0f ? q.p_min_first : q.p_min);
+            if (p_top < fl) {
                 break;
             }
             q.q_smp->distribution(row.data(), dist);
@@ -259,29 +269,22 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
             c *= std::min(1.0f, std::max(0.0f, qr[(size_t) d]));
             out.cum.push_back(c);
             tok = d;
+            if (i + 1 < q.n_max && i + 1 >= q.n_free && p_top < q.p_min) {
+                break;
+            }
         }
         if (rows) {
             return;  // the head gave its rows: the drafts are drawn from q
         }
         out.clear();  // no rows: the point-mass path below
     }
-    // the first n_free drafts come whatever their confidence: the head is then asked without a floor and the
-    // floor is applied here, from its confidences
-    const bool own_floor = q.n_free > 0;
-    q.be->draft_p(q.seq, last, q.n_max, own_floor ? 0.0f : q.p_min, out.tokens, p_);
+    // the first n_free drafts come whatever their confidence; later steps stop early inside the backend on p < p_min
+    q.be->draft_p_free(q.seq, last, q.n_max, q.n_free, q.p_min, out.tokens, p_, q.p_min_first);
     if (out.tokens.size() > (size_t) q.n_max) {
         out.tokens.resize((size_t) q.n_max);
     }
     const bool told = p_.size() >= out.tokens.size();
-    if (own_floor && told) {
-        for (size_t i = (size_t) q.n_free; i < out.tokens.size(); ++i) {
-            if (p_[i] < q.p_min) {
-                out.tokens.resize(i);
-                break;
-            }
-        }
-    }
-    float c = 1.0f;
+    float      c    = 1.0f;
     for (size_t i = 0; i < out.tokens.size(); ++i) {
         if (told) {
             c *= std::min(1.0f, std::max(0.0f, p_[i]));
@@ -392,6 +395,330 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
     }
 }
 
+// --- external drafters: model_drafter and tap_drafter ---------------------------------------------------------------
+
+namespace {
+
+void pick_draft_from_row(const float * row, size_t n_vocab, sampler * q_smp, rng256 * rng, int32_t & tok_out,
+                         float & p_out, std::vector<float> * q_dist_append) {
+    if (q_smp != nullptr && rng != nullptr) {
+        std::vector<std::pair<int32_t, double>> dist;
+        q_smp->distribution(row, dist);
+        if (dist.empty()) {
+            tok_out = 0;
+            p_out   = 0.0f;
+            return;
+        }
+        const double u = rng->uniform();
+        double       c = 0.0;
+        size_t       k = dist.size() - 1;
+        for (size_t i = 0; i < dist.size(); ++i) {
+            c += dist[i].second;
+            if (u < c) {
+                k = i;
+                break;
+            }
+        }
+        tok_out = dist[k].first;
+        p_out   = (float) dist[k].second;
+        if (q_dist_append != nullptr) {
+            const size_t base = q_dist_append->size();
+            q_dist_append->resize(base + n_vocab, 0.0f);
+            for (const auto & kv : dist) {
+                if (kv.first >= 0 && (size_t) kv.first < n_vocab) {
+                    (*q_dist_append)[base + (size_t) kv.first] = (float) kv.second;
+                }
+            }
+        }
+        return;
+    }
+    const size_t         k = std::min<size_t>(10, n_vocab);
+    std::vector<int32_t> ord(n_vocab);
+    std::iota(ord.begin(), ord.end(), 0);
+    std::partial_sort(ord.begin(), ord.begin() + (ptrdiff_t) k, ord.end(), [&](int32_t a, int32_t b) {
+        return row[(size_t) a] > row[(size_t) b] || (row[(size_t) a] == row[(size_t) b] && a < b);
+    });
+    const float mx  = row[(size_t) ord[0]];
+    double      sum = 0.0;
+    for (size_t j = 0; j < k; ++j) {
+        sum += std::exp((double) (row[(size_t) ord[j]] - mx));
+    }
+    tok_out = ord[0];
+    p_out   = (float) (1.0 / sum);
+}
+
+void matvec_gguf(const gguf_tensor & w, const float * x, int64_t n_in, float * y, int64_t n_out) {
+    const uint64_t     rb = row_bytes(w.type, n_in);
+    std::vector<float> row((size_t) n_in);
+    for (int64_t r = 0; r < n_out; ++r) {
+        dequantize_row(w.type, w.data + (uint64_t) r * rb, row.data(), n_in);
+        double acc = 0.0;
+        for (int64_t i = 0; i < n_in; ++i) {
+            acc += (double) row[(size_t) i] * (double) x[i];
+        }
+        y[r] = (float) acc;
+    }
+}
+
+}  // namespace
+
+model_drafter::model_drafter(std::unique_ptr<model> own_model, std::unique_ptr<backend> own_be, std::string label) :
+    own_m_(std::move(own_model)), own_be_(std::move(own_be)), be_(own_be_.get()), label_(std::move(label)) {
+    if (be_ == nullptr) {
+        throw error("model_drafter: null draft backend");
+    }
+    seq_ = be_->seq_new();
+}
+
+model_drafter::model_drafter(backend & borrowed_be, std::string label) : be_(&borrowed_be), label_(std::move(label)) {
+    seq_ = be_->seq_new();
+}
+
+model_drafter::~model_drafter() {
+    drop_rp();
+    if (be_ != nullptr && seq_ >= 0) {
+        try {
+            be_->seq_free(seq_);
+        } catch (...) {
+        }
+    }
+}
+
+void model_drafter::drop_rp() {
+    if (be_ != nullptr && rp_.id >= 0) {
+        try {
+            be_->rp_free(rp_.id);
+        } catch (...) {
+        }
+        rp_.id  = -1;
+        rp_len_ = 0;
+    }
+}
+
+void model_drafter::begin(const int32_t *, size_t) {}
+
+void model_drafter::wrote(int32_t) {}
+
+void model_drafter::propose(const draft_query & q, draft_proposal & out) {
+    out.clear();
+    if (be_ == nullptr || seq_ < 0 || q.hist == nullptr || q.n_hist == 0 || q.n_max <= 0) {
+        return;
+    }
+    const int64_t n_ctx = be_->info().n_ctx;
+    if ((int64_t) q.n_hist >= n_ctx) {
+        return;
+    }
+    size_t lcp = 0;
+    while (lcp < synced_.size() && lcp < q.n_hist && synced_[lcp] == q.hist[lcp]) {
+        ++lcp;
+    }
+    if (lcp < synced_.size()) {
+        if (rp_.id >= 0 && rp_len_ > 0 && (size_t) rp_len_ <= lcp && (size_t) rp_len_ <= q.n_hist) {
+            be_->seq_restore(seq_, rp_.id);
+            synced_.resize((size_t) rp_len_);
+        } else {
+            drop_rp();
+            be_->seq_clear(seq_);
+            synced_.clear();
+        }
+    }
+    if (synced_.size() == q.n_hist) {
+        if (rp_.id >= 0 && rp_len_ > 0 && (size_t) rp_len_ < q.n_hist) {
+            be_->seq_restore(seq_, rp_.id);
+            synced_.resize((size_t) rp_len_);
+        } else {
+            drop_rp();
+            be_->seq_clear(seq_);
+            synced_.clear();
+        }
+    }
+    const size_t miss = q.n_hist - synced_.size();
+    if (miss == 0) {
+        return;
+    }
+    seq_input in;
+    in.n      = (int64_t) miss;
+    in.tokens = q.hist + synced_.size();
+    append_options ao;
+    ao.logits     = logits_mode::last;
+    ao.logits_out = &logits_;
+    be_->append(seq_, in, ao);
+    synced_.insert(synced_.end(), q.hist + synced_.size(), q.hist + q.n_hist);
+    drop_rp();
+    if (!synced_.empty()) {
+        rp_     = be_->rp_take(seq_);
+        rp_len_ = (int64_t) synced_.size();
+    }
+    const uint32_t V = be_->info().n_vocab;
+    if (logits_.size() < (size_t) V) {
+        return;
+    }
+    float cum = 1.0f;
+    for (int32_t i = 0; i < q.n_max; ++i) {
+        int32_t tok = -1;
+        float   p   = 0.0f;
+        pick_draft_from_row(logits_.data(), V, q.q_smp, q.rng, tok, p, q.q_smp ? &out.q : nullptr);
+        if (tok < 0 || (uint32_t) tok >= V) {
+            break;
+        }
+        if (i >= q.n_free && p < q.p_min) {
+            if (q.q_smp != nullptr && out.q.size() >= (size_t) V) {
+                out.q.resize(out.q.size() - (size_t) V);
+            }
+            break;
+        }
+        cum *= p;
+        out.tokens.push_back(tok);
+        out.cum.push_back(cum);
+        if (i + 1 < q.n_max && (int64_t) synced_.size() + 1 < n_ctx) {
+            seq_input one;
+            one.n      = 1;
+            one.tokens = &tok;
+            be_->append(seq_, one, ao);
+            synced_.push_back(tok);
+            if (logits_.size() < (size_t) V) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+tap_drafter::tap_drafter(const std::string & path, const model & target_m, backend & target_be) :
+    target_be_(&target_be), target_m_(&target_m), label_("dflash") {
+    file_    = gguf_model_file::open_file(path);
+    n_embd_  = (int64_t) target_m.hp().n_embd;
+    n_vocab_ = (int64_t) target_m.hp().n_vocab;
+    std::string arch;
+    file_->get("general.architecture", arch);
+    if (!arch.empty()) {
+        label_ = arch;
+    }
+    if (!file_->get_arr("dflash.target_layers", tap_layers_)) {
+        file_->get_arr("drafter.tap_layers", tap_layers_);
+    }
+    if (tap_layers_.empty()) {
+        tap_layers_.push_back((int32_t) target_m.hp().n_layer - 1);
+    }
+    file_->get("dflash.rms_norm_eps", eps_);
+    fc_w_   = file_->tensor("fc.weight");
+    fc_b_   = file_->tensor("fc.bias");
+    norm_w_ = file_->tensor("norm.weight");
+    for (int k = 0; k < SPEC_MAX; ++k) {
+        if (const gguf_tensor * h = file_->tensor("head." + std::to_string(k) + ".weight")) {
+            heads_.push_back(h);
+        } else {
+            break;
+        }
+    }
+    if (heads_.empty()) {
+        if (const gguf_tensor * o = file_->tensor("output.weight")) {
+            heads_.push_back(o);
+        } else if (target_m.w().output != nullptr) {
+            heads_.push_back(target_m.w().output);
+        }
+    }
+    if (heads_.empty()) {
+        throw error("tap_drafter: " + path + " has no output head and target has none");
+    }
+    const int64_t expect_in = (int64_t) tap_layers_.size() * n_embd_;
+    if (fc_w_ != nullptr && (fc_w_->ne[0] != expect_in || fc_w_->ne[1] != n_embd_)) {
+        throw error("tap_drafter: fc.weight shape does not match tapped layers x n_embd");
+    }
+    if (!target_be_->tap_layers(tap_layers_)) {
+        throw error("tap_drafter: target backend does not support layer taps");
+    }
+}
+
+tap_drafter::~tap_drafter() {
+    if (target_be_ != nullptr) {
+        try {
+            target_be_->tap_layers({});
+        } catch (...) {
+        }
+    }
+}
+
+void tap_drafter::propose(const draft_query & q, draft_proposal & out) {
+    out.clear();
+    if (q.be == nullptr || q.seq < 0 || q.n_max <= 0 || heads_.empty()) {
+        return;
+    }
+    if (!q.be->tap_read(q.seq, tapped_) || tapped_.empty()) {
+        return;
+    }
+    const size_t n_taps = tap_layers_.size();
+    if (n_taps == 0 || tapped_.size() % (n_taps * (size_t) n_embd_) != 0) {
+        return;
+    }
+    const size_t T_tap = tapped_.size() / (n_taps * (size_t) n_embd_);
+    if (T_tap == 0) {
+        return;
+    }
+    h_in_.resize(n_taps * (size_t) n_embd_);
+    for (size_t k = 0; k < n_taps; ++k) {
+        const size_t off = (k * T_tap + (T_tap - 1)) * (size_t) n_embd_;
+        std::copy(tapped_.data() + off, tapped_.data() + off + (size_t) n_embd_, h_in_.data() + k * (size_t) n_embd_);
+    }
+    h_proj_.resize((size_t) n_embd_);
+    if (fc_w_ != nullptr) {
+        matvec_gguf(*fc_w_, h_in_.data(), (int64_t) h_in_.size(), h_proj_.data(), n_embd_);
+        if (fc_b_ != nullptr && fc_b_->ne[0] == n_embd_) {
+            std::vector<float> b((size_t) n_embd_);
+            dequantize_row(fc_b_->type, fc_b_->data, b.data(), n_embd_);
+            for (int64_t i = 0; i < n_embd_; ++i) {
+                h_proj_[(size_t) i] += b[(size_t) i];
+            }
+        }
+    } else {
+        std::fill(h_proj_.begin(), h_proj_.end(), 0.0f);
+        const float inv = 1.0f / (float) n_taps;
+        for (size_t k = 0; k < n_taps; ++k) {
+            for (int64_t i = 0; i < n_embd_; ++i) {
+                h_proj_[(size_t) i] += h_in_[k * (size_t) n_embd_ + (size_t) i] * inv;
+            }
+        }
+    }
+    if (norm_w_ != nullptr && norm_w_->ne[0] == n_embd_) {
+        double ss = 0.0;
+        for (int64_t i = 0; i < n_embd_; ++i) {
+            ss += (double) h_proj_[(size_t) i] * (double) h_proj_[(size_t) i];
+        }
+        const float        inv = 1.0f / std::sqrt((float) (ss / (double) n_embd_) + eps_);
+        std::vector<float> nw((size_t) n_embd_);
+        dequantize_row(norm_w_->type, norm_w_->data, nw.data(), n_embd_);
+        for (int64_t i = 0; i < n_embd_; ++i) {
+            h_proj_[(size_t) i] = h_proj_[(size_t) i] * inv * nw[(size_t) i];
+        }
+    }
+    logits_.resize((size_t) n_vocab_);
+    const int32_t n_run = std::min<int32_t>(q.n_max, (int32_t) heads_.size());
+    float         cum   = 1.0f;
+    for (int32_t k = 0; k < n_run; ++k) {
+        const gguf_tensor & hw = *heads_[(size_t) k];
+        if (hw.ne[0] != n_embd_ || hw.ne[1] != n_vocab_) {
+            break;
+        }
+        matvec_gguf(hw, h_proj_.data(), n_embd_, logits_.data(), n_vocab_);
+        int32_t tok = -1;
+        float   p   = 0.0f;
+        pick_draft_from_row(logits_.data(), (size_t) n_vocab_, q.q_smp, q.rng, tok, p, q.q_smp ? &out.q : nullptr);
+        if (tok < 0 || tok >= n_vocab_) {
+            break;
+        }
+        if (k >= q.n_free && p < q.p_min) {
+            if (q.q_smp != nullptr && out.q.size() >= (size_t) n_vocab_) {
+                out.q.resize(out.q.size() - (size_t) n_vocab_);
+            }
+            break;
+        }
+        cum *= p;
+        out.tokens.push_back(tok);
+        out.cum.push_back(cum);
+    }
+}
+
 // --- the figures -------------------------------------------------------------------------------------------------------
 
 uint64_t draft_stats::kept_all() const {
@@ -480,7 +807,7 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         // q is the request's own sampler on the head's row. So a copy of the sampler (its settings and the history
         // the prompt left) turns those rows into q, and a stream of its own draws the drafts, the acceptance tests
         // and the residuals (the request's seed picks it, so a seed repeats its answer).
-        if (dp_.mtp && !s_.smp->greedy()) {
+        if ((dp_.mtp || !s_.more.empty()) && !s_.smp->greedy()) {
             q_smp_.reset(new sampler(*s_.smp));
             d_rng_.seed(mix64(s_.smp->seed() ^ 0x51ed270bf7d1a1e5ull));
         }
@@ -554,6 +881,16 @@ bool spec_decoder::consume(const float * row, int64_t at) {
     return write_token(row, at, tok, /*lp_done=*/s_.want_lp);
 }
 
+bool spec_decoder::consume_greedy(int32_t tok, int64_t at) {
+    if (tok < 0 || (uint32_t) tok >= n_vocab_) {
+        throw error("the model produced a non-finite logit after " + std::to_string(at) + " inputs");
+    }
+    if (forced_now()) {
+        return write_token(nullptr, at, s_.think_end, /*lp_done=*/true);
+    }
+    return write_token(nullptr, at, tok, /*lp_done=*/true);
+}
+
 bool spec_decoder::forced_now() const {
     return think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
 }
@@ -600,10 +937,16 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
         const double ms = ms_since(t0_);
         buf_ += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) n_gen_ * 1000.0 / ms : 0.0, 2).c_str(),
                      num(ms / (double) n_gen_, 3).c_str());
-        if (dp_.window > 1) {  // the drafting of the interval since the last STAT
-            const uint64_t r = st_.rounds_all();
-            buf_ += strf(" draft_rounds=%llu draft_ms=%s verify_ms=%s", (unsigned long long) (r - stat_rounds0_),
+        if (dp_.window > 1) {  // live speculation stats (cumulative kept/offered since request start + interval times)
+            const uint64_t r   = st_.rounds_all();
+            const uint64_t acc = st_.kept_all();
+            const uint64_t off = st_.offered_all();
+            buf_ += strf(" draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%s verify_ms=%s",
+                         (unsigned long long) (r - stat_rounds0_), (unsigned long long) acc, (unsigned long long) off,
                          num(st_.draft_ms - stat_draft0_, 3).c_str(), num(st_.verify_ms - stat_verify0_, 3).c_str());
+            if (off > 0) {
+                buf_ += " drafts=" + num((double) acc / (double) off, 4);
+            }
             stat_rounds0_ = r;
             stat_draft0_  = st_.draft_ms;
             stat_verify0_ = st_.verify_ms;
@@ -667,10 +1010,13 @@ void spec_decoder::flush_carry() {
     ao.logits = logits_mode::none;
     ao.cvec   = s_.cvec;
     ao.ablate = s_.ablate;
+    ao.pcie_frac = s_.pcie_frac;
     in.pos    = first_positions((size_t) in.n);
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
-    st_.verify_ms += ms_since(t);
+    const double ms = ms_since(t);
+    st_.verify_ms += ms;
+    note_append(carry_.size(), ms);
     ++st_.appends;
     st_.replayed += carry_.size();
     s_.live->insert(s_.live->end(), carry_.begin(), carry_.end());
@@ -699,7 +1045,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
         n                  = (int32_t) std::max<int64_t>(0, std::min<int64_t>(n, cap));
     }
     if (n >= 1) {
-        const clk::time_point t = clk::now();
+        const clk::time_point t          = clk::now();
+        double                flushed_ms = 0.0;
         draft_query           q;
         q.be     = s_.be;
         q.seq    = s_.seq;
@@ -710,7 +1057,9 @@ const spec_decoder::plan & spec_decoder::prepare() {
         q.rng    = q_smp_ ? &d_rng_ : nullptr;
         for (drafter * d : s_.more) {
             if (d->reads_sequence()) {
+                const clk::time_point tf = clk::now();
                 flush_carry();
+                flushed_ms += ms_since(tf);
             }
             q.hist   = hist_.data();
             q.n_hist = hist_.size();
@@ -737,9 +1086,50 @@ const spec_decoder::plan & spec_decoder::prepare() {
             }
             const bool lk_first = have_lk && (dp_.lookup_trust || !dp_.mtp ||
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
-            if (!lk_first && dp_.mtp) {
+            // (spec_n_min drafts whatever their worth)
+            const int32_t n_mtp = !lk_first && dp_.mtp
+                                      ? (dp_.adapt ? std::max(std::min(n, dp_.n_min), mtp_len(n)) : n)
+                                      : 0;
+            mtp_rounds_ += !lk_first && dp_.mtp ? 1u : 0u;  // (mtp_len's probes count these)
+            if (n_mtp > 0) {
+                const clk::time_point tf = clk::now();
                 flush_carry();  // the head reads the sequence's last hidden state
-                mtp_.propose(q, prop_);
+                flushed_ms += ms_since(tf);
+                draft_query qm = q;
+                qm.n_max       = n_mtp;
+                qm.n_free      = std::min(dp_.n_min, n_mtp);
+                // On fast zero-replay GPU verify, step 0 is already computed before its confidence is known; when all
+                // experts fit in VRAM, keeping step 0 unconditionally beats discarding it; when experts spill to RAM/SSD,
+                // keep step 0 above a softer floor (0.22) so low-confidence drafts do not trigger extra PCIe misses.
+                if (qm.n_free == 0 && s_.be->supports_fast_verify() && dp_.adapt && dp_.min_p > 0.15f && n_mtp >= 1) {
+                    const auto & bi        = s_.be->info();
+                    const bool   high_vram = bi.experts_total <= bi.experts_vram || bi.fast_offload ||
+                                             (bi.experts_vram * 4u >= bi.experts_total * 3u);
+                    if (high_vram) {
+                        qm.n_free = 1;
+                        if (dp_.min_p > 0.32f) {
+                            qm.p_min = 0.32f;
+                        }
+                    } else {
+                        qm.p_min_first = std::min(dp_.min_p, 0.22f);
+                    }
+                }
+                const clk::time_point tm = clk::now();
+                mtp_.propose(qm, prop_);
+                // the head's steps: one a draft, and the one whose confidence ended the run short of n_mtp
+                const size_t steps = std::min<size_t>((size_t) n_mtp, prop_.tokens.size() + 1);
+                const double per   = ms_since(tm) / (double) steps;
+                if (per > 0.0) {
+                    if (draft_cnt_ == 0 || (draft_cnt_ == 1 && per < 0.55 * draft_step_ms_)) {
+                        draft_step_ms_ = per;
+                    } else if (draft_cnt_ < 4) {
+                        const double w = 1.0 / (double) (draft_cnt_ + 1);
+                        draft_step_ms_ = (1.0 - w) * draft_step_ms_ + w * std::min(per, 2.5 * draft_step_ms_);
+                    } else {
+                        draft_step_ms_ = 0.8 * draft_step_ms_ + 0.2 * std::min(per, 2.5 * draft_step_ms_);
+                    }
+                    ++draft_cnt_;
+                }
                 cut(prop_, false);
                 if (!prop_.tokens.empty()) {
                     src_ = draft_source::mtp;
@@ -759,7 +1149,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 prop_.q.resize((size_t) n * (size_t) n_vocab_);  // (the verify step wants one row per draft)
             }
         }
-        st_.draft_ms += ms_since(t);
+        st_.draft_ms += std::max(0.0, ms_since(t) - flushed_ms);
     }
     if (!carry_.empty() && carry_.size() + 1 + prop_.tokens.size() > (size_t) SPEC_MAX) {
         flush_carry();  // too many to ride along with this round
@@ -768,14 +1158,19 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input = carry_;
     plan_.input.push_back(pending_);
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
+    plan_.spec_verify = false;
     if (prop_.tokens.empty()) {
         plan_.logits        = logits_mode::last;
         plan_.verify_window = false;
     } else {
         plan_.logits = logits_mode::all;
-        const int32_t vw    = s_.be->info().verify_window;
-        plan_.verify_window = vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
-        if (plan_.verify_window) {
+        if (s_.be->supports_fast_verify() && carry_.empty() && plan_.input.size() >= 2 && plan_.input.size() <= 8) {
+            plan_.spec_verify   = true;
+            plan_.verify_window = false;
+            rp_drop();
+        } else if (const int32_t vw = s_.be->info().verify_window;
+                   vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw) {
+            plan_.verify_window = true;
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
             rp_drop();
@@ -867,9 +1262,22 @@ void spec_decoder::finish(const std::vector<float> & rows) {
         }
         ++j;
     }
+    if (src_ == draft_source::mtp) {  // the positions the verify reached: those kept and the first not kept
+        for (size_t i = 0; i < k && i <= kept && i < (size_t) SPEC_MAX; ++i) {
+            ++mtp_seen_[i];
+            mtp_kept_[i] += i < kept ? 1u : 0u;
+        }
+    }
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
     const size_t keep = base_ + 1 + j;
-    if (plan_.verify_window) {
+    if (plan_.spec_verify) {
+        s_.be->verify_commit(s_.seq, (int32_t) keep);
+        if (keep < n_in) {
+            s_.live->resize((size_t) len0 + keep);
+            ++st_.rollbacks;
+        }
+        carry_.clear();
+    } else if (plan_.verify_window) {
         s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
         s_.live->resize((size_t) (len0 + (int64_t) keep));
         carry_.clear();
@@ -890,6 +1298,179 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
 }
 
+void spec_decoder::finish_greedy(const std::vector<int32_t> & toks) {
+    const size_t k    = prop_.tokens.size();
+    const size_t n_in = plan_.input.size();
+    const size_t want = k > 0 ? n_in : 1;
+    if (toks.size() != want) {
+        throw error(strf("the backend gave %zu greedy tokens for %zu rows", toks.size(), want));
+    }
+    const int64_t len0 = (int64_t) s_.live->size();
+    s_.live->insert(s_.live->end(), plan_.input.begin(), plan_.input.end());
+    ++st_.appends;
+    st_.replayed += base_;
+    if (k == 0) {
+        carry_.clear();
+        rp_drop();
+        if (s_.held) {
+            s_.held(*s_.live);
+        }
+        consume_greedy(toks[0], len0 + (int64_t) n_in);
+        return;
+    }
+    const int si = (int) src_;
+    st_.offered[si] += k;
+    ++st_.rounds[si];
+    for (size_t i = 0; i < k && i < (size_t) SPEC_MAX; ++i) {
+        ++st_.pos_offered[i];
+    }
+    size_t j = 0, kept = 0;
+    for (;;) {
+        const int64_t at  = len0 + (int64_t) (base_ + 1 + j);
+        const bool    go  = consume_greedy(toks[base_ + j], at);
+        const bool    hit = j < k && last_tok_ == prop_.tokens[j];
+        if (hit) {
+            ++kept;
+            ++st_.kept[si];
+            if (j < (size_t) SPEC_MAX) {
+                ++st_.pos_kept[j];
+            }
+        }
+        if (!go || !hit) {
+            break;
+        }
+        ++j;
+    }
+    if (src_ == draft_source::mtp) {
+        for (size_t i = 0; i < k && i <= kept && i < (size_t) SPEC_MAX; ++i) {
+            ++mtp_seen_[i];
+            mtp_kept_[i] += i < kept ? 1u : 0u;
+        }
+    }
+    const size_t keep = base_ + 1 + j;
+    if (plan_.spec_verify) {
+        s_.be->verify_commit(s_.seq, (int32_t) keep);
+        if (keep < n_in) {
+            s_.live->resize((size_t) len0 + keep);
+            ++st_.rollbacks;
+        }
+        carry_.clear();
+    } else if (keep < n_in) {
+        s_.be->seq_restore(s_.seq, rp_.id);
+        s_.live->resize((size_t) rp_.pos);
+        carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+        ++st_.rollbacks;
+    } else {
+        carry_.clear();
+    }
+    if (s_.held) {
+        s_.held(*s_.live);
+    }
+    n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
+}
+
+void spec_decoder::note_append(size_t T, double ms) {
+    if (T >= 1 && T <= (size_t) SPEC_MAX && ms > 0.0) {
+        double &   a = append_ms_[T];
+        uint32_t & c = append_cnt_[T];
+        if (c == 0 || (c == 1 && ms < 0.70 * a)) {
+            a = ms;
+        } else if (c < 4) {
+            const double w = 1.0 / (double) (c + 1);
+            a              = (1.0 - w) * a + w * std::min(ms, 1.8 * a);
+        } else {
+            a = 0.8 * a + 0.2 * std::min(ms, 1.8 * a);
+        }
+        ++c;
+    }
+}
+
+// How many MTP drafts a round offers, of the n it may: picks k in [0..n] that minimizes expected ms/token
+// T_round(k) / E_tok(k), using the joint acceptance probability P(0..j all kept) = prod_{i<=j} p_i, actual
+// measured verify/draft times, and rollback cost (tiny for fast zero-replay verify, ~1 step otherwise).
+// Periodically probes one position past k_best so acceptance improvements (e.g. prose -> code) expand k.
+int32_t spec_decoder::mtp_len(int32_t n) const {
+    if (n <= 0) {
+        return 0;
+    }
+    const int32_t k_max       = std::min<int32_t>(n, SPEC_MAX - 1);
+    const bool    fast_v      = s_.be->supports_fast_verify();
+    const auto &  bi          = s_.be->info();
+    const bool    high_vram   = bi.experts_total <= bi.experts_vram || bi.fast_offload ||
+                                (bi.experts_vram * 4u >= bi.experts_total * 3u);
+    const bool    has_offload = !high_vram;
+    double        s = 0.0, m = -1.0;
+    size_t        t_lo = 0, t_hi = 0, any_t = 0;
+    for (size_t T = 1; T <= (size_t) SPEC_MAX; ++T) {
+        if (append_cnt_[T] > 0 && any_t == 0) {
+            any_t = T;
+        }
+        if (append_cnt_[T] >= 2) {
+            t_lo = t_lo == 0 ? T : t_lo;
+            t_hi = T;
+        }
+    }
+    const bool have_slope = t_lo > 0 && t_hi > t_lo;
+    if (have_slope) {
+        m = std::max(0.0, (append_ms_[t_hi] - append_ms_[t_lo]) / (double) (t_hi - t_lo));
+        if (append_cnt_[1] >= 2) {
+            s = append_ms_[1];
+            if (fast_v && !has_offload) {
+                m = std::min(m, 0.30 * s);
+            }
+        } else {
+            if (!has_offload) {
+                m = std::min(m, 0.30 * append_ms_[t_lo]);
+            }
+            s = std::max(0.65 * append_ms_[t_lo], append_ms_[t_lo] - m * (double) (t_lo - 1));
+        }
+    }
+    const double m_frac = fast_v ? (has_offload ? 0.30 : 0.14) : 0.25;
+    double       s_eff  = 1.0;
+    if (have_slope && s > 0.0) {
+        s_eff = s;
+    } else if (append_cnt_[1] >= 1) {
+        s_eff = append_ms_[1];
+    } else if (any_t > 0) {
+        s_eff = append_ms_[any_t] / (1.0 + m_frac * (double) (any_t - 1));
+    }
+    const double m_eff = have_slope ? m : (m_frac * s_eff);
+    const double d_eff = (draft_cnt_ > 0 && (have_slope || any_t > 0)) ? draft_step_ms_ : (0.10 * s_eff);
+
+    double     best_mpt = s_eff;
+    int32_t    k_best   = 0;
+    double     e_tok    = 1.0;
+    double     p_joint  = 1.0;
+    const bool conf_cut = fast_v && dp_.min_p > 0.0f;
+    for (int32_t k = 1; k <= k_max; ++k) {
+        const int32_t i     = k - 1;
+        const double  p_num = i == 0 ? 3.0 : (i == 1 ? (conf_cut ? 2.5 : 2.0) : (conf_cut ? 2.2 : 1.4));
+        const double  p_den = 4.0;
+        const double  p_i   = ((double) mtp_kept_[i] + p_num) / ((double) mtp_seen_[i] + p_den);
+        p_joint *= p_i;
+        e_tok += p_joint;
+        const double v_lin   = s_eff + (double) k * m_eff;
+        const bool   direct  = have_slope && append_cnt_[(size_t) (k + 1)] >= (fast_v ? (has_offload ? 2u : 4u) : 2u);
+        double       v_ms    = direct ? std::max(s_eff, append_ms_[(size_t) (k + 1)]) : v_lin;
+        if (fast_v && direct && !has_offload) {
+            v_ms = std::min(v_ms, s_eff * (1.0 + 0.35 * (double) k));
+        }
+        const double rb_ms   = (1.0 - p_joint) * (fast_v ? 0.04 * s_eff : s_eff);
+        const double t_round = v_ms + (double) k * d_eff + rb_ms;
+        const double mpt     = t_round / e_tok;
+        if (mpt < best_mpt) {
+            best_mpt = mpt;
+            k_best   = k;
+        }
+    }
+    const uint64_t period = k_best == 0 ? 8u : 12u;
+    const bool     probe  = (mtp_rounds_ == 3u && k_best == 1) || (mtp_rounds_ % period == (period - 1u));
+    if (probe && k_best < k_max) {
+        return k_best + 1;
+    }
+    return k_best;
+}
+
 void spec_decoder::round() {
     const plan &   p = prepare();
     seq_input      in;
@@ -898,15 +1479,31 @@ void spec_decoder::round() {
     in.pos    = first_positions((size_t) in.n);
     append_options ao;
     ao.logits        = p.logits;
-    ao.logits_out    = &rows_;
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
+    ao.pcie_frac     = s_.pcie_frac;
+    ao.spec_verify   = p.spec_verify;
     ao.verify_window = p.verify_window;
-    rows_.clear();
+    const bool use_gpu_greedy = s_.smp->pure_greedy() && !s_.want_lp && !s_.shape &&
+                                s_.be->supports_greedy_out() && p.input.size() <= 8;
+    if (use_gpu_greedy) {
+        ao.logits_out = nullptr;
+        ao.greedy_out = &greedy_toks_;
+        greedy_toks_.clear();
+    } else {
+        ao.logits_out = &rows_;
+        rows_.clear();
+    }
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
-    st_.verify_ms += ms_since(t);
-    finish(rows_);
+    const double ms = ms_since(t);
+    st_.verify_ms += ms;
+    note_append(p.input.size(), ms);
+    if (use_gpu_greedy) {
+        finish_greedy(greedy_toks_);
+    } else {
+        finish(rows_);
+    }
 }
 
 void spec_decoder::settle() {

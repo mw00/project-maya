@@ -5032,9 +5032,14 @@ def qwen4_family(where) -> str | None:
     """"qwen4moe" for a folder or GGUF (--model-dir / --gguf-dir) that holds a Qwen4 MoE model, by
     tools/qwen4moe_detect.py (qwen4_own: the folder, then its subfolders one level down); a dense Qwen4 there alone is
     refused with the detector's line.  None for anything else - a Qwen3.8 GGUF (it stays on the `maya` engine), another
-    model, no GGUF: the setup goes on as before."""
+    model, no GGUF: the setup goes on as before.  An EXL3 quant of it (Q4S.exl3_folder: the folder, or one a level
+    down) is Qwen4's too."""
     own = qwen4_own(where)
     if own is None:
+        exl3 = Q4S.exl3_folder(where)
+        if exl3 is not None:
+            ok(f"{exl3}: {QWEN4_SHOWN} in EXL3 ({Q4S.exl3_bits(exl3)} bpw)")
+            return QD.FAMILY[QD.QWEN4MOE]
         return None
     ok(own.line())
     return QD.FAMILY[QD.QWEN4MOE]
@@ -5062,9 +5067,11 @@ def qwen4_about() -> str:
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
              "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
+    exl3 = [f", and {Q4S.maker(man, n)}'s {Q.qwen4_exl3_label(n)} quant ({Q4S.download_gb(man, n):.0f} GB)"
+            for n in Q4S.exl3_listed(man)]
     got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
-           if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.OFFERED)} quants to "
-           "download come with Maya's download list)")
+           f"{''.join(exl3)}" if names else f"a GGUF of it you already have (--model-dir; unsloth's "
+           f"{len(Q4S.OFFERED)} quants to download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
             f"maya-qwen4moe: {got}; {where}; its reasoning efforts, tool calls, up to a 1M context; Apache-2.0.")
 
@@ -13739,10 +13746,10 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     if given:
         key = Q4S.key_of(given)
         if key is None:
-            fail(f"--qwen4moe-quant {given}: not one of unsloth's {QWEN4_SHOWN} quants",
-                 "one of: " + ", ".join(Q4S.OFFERED))
+            fail(f"--qwen4moe-quant {given}: not one of {QWEN4_SHOWN}'s quants",
+                 "one of: " + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS))
         return key
-    names = Q4S.listed(man)
+    names = Q4S.choices(man)                           # (unsloth's GGUFs, then the EXL3 quant: never suggested)
     if not Q4S.published(man) or not names:
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
@@ -13757,11 +13764,13 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         v = Q4S.fit_verdict(n, vrams, ram_gb, ctx, kv, unified=apu, ram_total_gb=ram_total)
         return (Q4S.shown(n.lower()), "suggested" if n == best else None,
                 f"main file {Q4S.main_gb(man, n):.1f} GB, its engram table "
-                f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); runs "
+                f"{Q4S.table_gb(man, n):.1f} GB (in RAM); runs "
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
-                "to download")
+                "to download" + (f" ({Q4S.made_by(man, n)})" if Q4S.is_exl3(n) else ""))
     rows = [row(n) for n in names]
-    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest "
+    exl3 = [Q4S.maker(man, n) for n in names if Q4S.is_exl3(n)]
+    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up" +
+                             (f" - or {exl3[0]}'s EXL3 quant" if exl3 else "") + " (suggested: the largest GGUF "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13796,7 +13805,7 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
                  f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
                  f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
                  (r"D:\Maya-models" if WIN else "/path/on/nvme"))
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in unsloth's GGUF quant {p['name']} ({Q4S.LICENSE})"):
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.made_by(man, key)} {p['name']} ({Q4S.LICENSE})"):
         roles = {w.role for w in p["wants"] if w.local in files}
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
@@ -13820,9 +13829,14 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
         if not sha256_checked(w.local, w.pin.sha256):
             fail(f"{w.local.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model")
-    det = QD.detect(p["first"])
-    if det.kind != QD.QWEN4MOE:
-        fail(det.line(), f"delete {p['first'].name} and run {ME} --setup --download-model")
+    if p.get("exl3"):                                  # (an EXL3 quant: its folder's config.json says the model)
+        why = Q4S.exl3_problem(p["first"])
+        if why:
+            fail(why, f"delete {p['first'] / 'config.json'} and run {ME} --setup --download-model")
+    else:
+        det = QD.detect(p["first"])
+        if det.kind != QD.QWEN4MOE:
+            fail(det.line(), f"delete {p['first'].name} and run {ME} --setup --download-model")
     gb = sum(w.pin.size for w in p["wants"]) / 1e9
     ok(f"{Q4S.shown(key)}: {len(p['wants'])} file(s), {gb:.1f} GB in {d}")
     if rotational(d):
@@ -13837,7 +13851,9 @@ def qwen4_tokenizer_step(a, d: Path, first: Path) -> Path:
     GGUF, the template or the tokenizer's code changed (--repack: always)."""
     step(6, "the tokenizer and the chat template")
     out = d / Q4S.DIR
-    own = next((f for f in (first.parent / "chat_template.jinja", d / "chat_template.jinja") if f.is_file()), None)
+    # (an EXL3 quant: first is its folder, and the template in it is its repo's, not one put beside the model)
+    own = next((f for f in (first.parent / "chat_template.jinja", d / "chat_template.jinja")
+                if f.is_file() and f.parent != first), None)
     if not os.access(existing(out), os.W_OK):
         fail(f"{d} is not writable: the tokenizer is written next to the model", "pass --model-dir with a writable folder")
     try:
@@ -13865,7 +13881,7 @@ def qwen4_check_preview(a, pc: dict) -> None:
         ok(f"{QWEN4_SHOWN}: suggested {Q4S.shown(best.lower(), Q4S.download_gb(man, best))} - its main file "
            f"{Q4S.main_gb(man, best):.1f} GB" + (f"; {v['mode_name']}, {v['speed']}" if v["mode"] else ""))
     named = Q4S.name_of(getattr(a, "qwen4moe_quant", None))
-    if named and named != best and named in Q4S.listed(man):   # (the one asked for: how it runs here)
+    if named and named != best and named in Q4S.choices(man):  # (the one asked for: how it runs here)
         v = Q4S.fit_verdict(named, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
         line = (f"{named} (asked for): its main file {Q4S.main_gb(man, named):.1f} GB; "
                 f"{v['line']} at {context_label(ctx)}")
@@ -13985,6 +14001,11 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             a.qwen4moe_quant = name.lower()
         elif not getattr(a, "qwen4moe_quant", None):
             own = qwen4_own(Path(given).expanduser().resolve())
+            exl3 = Q4S.exl3_folder(d) if own is None else None
+            if exl3 is not None:                       # (an EXL3 quant of it, not the one the download list pins)
+                fail(f"{exl3}: an EXL3 quant of {QWEN4_SHOWN} at {Q4S.exl3_bits(exl3)} bpw - the setup takes the EXL3 "
+                     f"quant its download list pins ({', '.join(Q4S.exl3_listed(man))}) or a GGUF",
+                     f"{ME} --setup --model {Q4S.setup_id(Q4S.EXL3_QUANTS[0].lower())} downloads it")
             if own is None:
                 fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
     else:
@@ -14001,8 +14022,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         ok(own.line())
     else:
         main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
-        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in unsloth's GGUF "
-           f"quant ({Q4S.LICENSE})")
+        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in "
+           f"{Q4S.made_by(man, key)} ({Q4S.LICENSE})")
     # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
     # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
@@ -14048,6 +14069,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             "its own type from the repo's engram/ folder (its last file where that is the same repo)",
             "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
+    if Q4S.is_exl3(key):                               # (an EXL3 quant: its own table and MTP block, in its folder)
+        said = (f"its own ({Q4S.EXL3_TABLE})", "the MTP block of its model files", said[2])
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
 
@@ -14125,8 +14148,8 @@ def model_option(a) -> str | None:
     if getattr(a, "qwen4moe_quant", None):             # (any name of one of unsloth's quants: "UD-Q4_K_XL" too)
         k = Q4S.key_of(a.qwen4moe_quant)
         if k is None:
-            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of unsloth's {QWEN4_SHOWN} quants - one of "
-                    + ", ".join(Q4S.OFFERED))
+            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of {QWEN4_SHOWN}'s quants - one of "
+                    + ", ".join(Q4S.OFFERED + Q4S.EXL3_QUANTS))
         a.qwen4moe_quant = k
     if not a.model:
         return None
@@ -14258,8 +14281,9 @@ def main() -> int:
     ap.add_argument("--qwen4moe-quant", metavar="QUANT",
                     help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
                          f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
-                         f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the largest whose main file fits this PC's "
-                         "GPUs with room for the context is suggested")
+                         f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}), or the EXL3 quant {Q4S.EXL3_QUANTS[0]} (--model "
+                         f"{Q4S.setup_id(Q4S.EXL3_QUANTS[0].lower())}); not given: the largest GGUF whose main file "
+                         "fits this PC's GPUs with room for the context is suggested")
     ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")

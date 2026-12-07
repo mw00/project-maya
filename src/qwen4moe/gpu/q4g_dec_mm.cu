@@ -29,6 +29,18 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
     q4k_dec_bf16_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
 }
 
+template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_f16_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_f16<G32, TC>(q4_item(), lds, a, 0);
+}
+
+template <int G32, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_dec_f16_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_f16_multi<G32, TC>(q4_item(), lds, a, b, c, s0, s1);
+}
+
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q5k_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_dec_q5k<G32, TC>(q4_item(), lds, a, 0);
@@ -91,6 +103,18 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
             case 2: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 2> : &q4k_dec_bf16_entry<4, 2>; break;
             case 4: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 4> : &q4k_dec_bf16_entry<4, 4>; break;
             default: k = g32 == 1 ? &q4k_dec_bf16_entry<1, 8> : &q4k_dec_bf16_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
+    } else if (a.w.type == q4::T_F16) {
+        const int g32  = a.w.n_out >= 2048 ? 1 : 4;
+        const int rpb  = 8 / g32;
+        const int grid = (a.w.n_out + rpb - 1) / rpb;
+        void (*k)(const q4a_mm) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_f16_entry<1, 1> : &q4k_dec_f16_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_f16_entry<1, 2> : &q4k_dec_f16_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_f16_entry<1, 4> : &q4k_dec_f16_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_f16_entry<1, 8> : &q4k_dec_f16_entry<4, 8>; break;
         }
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), lds, s, a);
     } else if (a.w.type == q4::T_Q4_K) {
@@ -184,6 +208,20 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
             default: k = g32 == 1 ? &q4k_dec_bf16_multi_entry<1, 8> : &q4k_dec_bf16_multi_entry<4, 8>; break;
         }
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
+    } else if (ty == q4::T_F16) {
+        const int g32 = tot_out >= 2048 ? 1 : 4;
+        const int rpb = 8 / g32;
+        const int s0  = (b[0].w.n_out + rpb - 1) / rpb;
+        const int s1  = (b[1].w.n_out + rpb - 1) / rpb;
+        const int s2  = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) = nullptr;
+        switch (tc) {
+            case 1: k = g32 == 1 ? &q4k_dec_f16_multi_entry<1, 1> : &q4k_dec_f16_multi_entry<4, 1>; break;
+            case 2: k = g32 == 1 ? &q4k_dec_f16_multi_entry<1, 2> : &q4k_dec_f16_multi_entry<4, 2>; break;
+            case 4: k = g32 == 1 ? &q4k_dec_f16_multi_entry<1, 4> : &q4k_dec_f16_multi_entry<4, 4>; break;
+            default: k = g32 == 1 ? &q4k_dec_f16_multi_entry<1, 8> : &q4k_dec_f16_multi_entry<4, 8>; break;
+        }
+        Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), lds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_Q4_K) {
         const int    nb   = a[0].w.n_in / 256;
         const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
@@ -264,6 +302,10 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_TC(q4k_dec_bf16_entry, 4, "q4k_dec_bf16")
     Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 1, "q4k_dec_bf16_multi")
     Q4_DEC_CHK_TC(q4k_dec_bf16_multi_entry, 4, "q4k_dec_bf16_multi")
+    Q4_DEC_CHK_TC(q4k_dec_f16_entry, 1, "q4k_dec_f16")
+    Q4_DEC_CHK_TC(q4k_dec_f16_entry, 4, "q4k_dec_f16")
+    Q4_DEC_CHK_TC(q4k_dec_f16_multi_entry, 1, "q4k_dec_f16_multi")
+    Q4_DEC_CHK_TC(q4k_dec_f16_multi_entry, 4, "q4k_dec_f16_multi")
     Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 1, "q4k_dec_q4k")
     Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 2, "q4k_dec_q4k")
     Q4_DEC_CHK_TC(q4k_dec_q4k_entry, 4, "q4k_dec_q4k")

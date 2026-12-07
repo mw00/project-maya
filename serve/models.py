@@ -320,6 +320,8 @@ def trained_context_of(cfg: dict) -> int | None:
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
+        if gp.is_dir():                                # (Qwen4's EXL3 quant: its folder's config.json says it)
+            key, read_it = ("exl3", str(gp)), Q4S.exl3_trained_context
     else:
         return None
     if key not in _trained:
@@ -2194,8 +2196,9 @@ def delete_plan(root: Path, path: Path) -> dict:
             #  its own folder of the model's where no other config has a file in it, and its calibration file)
             if family(cfg) == "qwen4moe":
                 q = _res(qwen4moe_gguf(cfg))
-                if q is not None and q.parent != folder and _within(q.parent, folder) and not users(q.parent):
-                    add(q.parent, "folder")
+                q = q.parent if q is not None and not q.is_dir() else q   # (an EXL3 quant: --model is its folder)
+                if q is not None and q != folder and _within(q, folder) and not users(q):
+                    add(q, "folder")
                 try:
                     import qwen4moe_setup as Q4S
                     cal = _res(Q4S.cal_file(cfg))

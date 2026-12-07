@@ -266,6 +266,7 @@ struct gen_req {
     bool                 cvec       = true;  // the control vector for this request (absent = on)
     bool                 ablate     = false; // the refusal direction: absent = --ablate-default (has_ablate)
     bool                 has_ablate = false; // the request carried ablate=0|1
+    float                pcie_frac  = -1.0f; // pcie_frac=0..1 override for hybrid CPU expert lane (< 0: default)
     convo_marks          marks;              // marks= tail= shared= (7.4)
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
@@ -292,6 +293,7 @@ struct gen_req {
         cvec       = true;
         ablate     = false;
         has_ablate = false;
+        pcie_frac  = -1.0f;
         marks      = convo_marks();
         cold       = false;
         starts.clear();
@@ -466,6 +468,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
             }
             r.ablate     = v == 1;
             r.has_ablate = true;
+        } else if (k == "pcie_frac") {  // 0..1: PCIe vs CPU expert split for this request
+            if (!real() || x < 0.0f || x > 1.0f) {
+                return bad("a number from 0 to 1 is needed");
+            }
+            r.pcie_frac = x;
         } else if (k == "logit_bias") {
             r.sp.logit_bias.clear();
             const char * p = val.data();
@@ -945,6 +952,30 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "qwen4moe" : "none",
                          token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+    if (!be.vram_report().empty() && bi.experts_total > 0) {
+        const backend_memory bm = be.memory();
+        constexpr double     gb = 1073741824.0;
+        l += strf(" vram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s pcie_share=%s",
+                  (unsigned long long) bi.experts_vram,
+                  num((double) bm.experts_vram_bytes / gb, 2).c_str(),
+                  num((double) bm.experts_ram_bytes / gb, 2).c_str(),
+                  num((double) bm.experts_disk_bytes / gb, 2).c_str(),
+                  num((double) bi.pcie_share, 2).c_str());
+    }
+    if (bi.kv_streaming && bi.kv_resident > 0) {
+        constexpr double gb = 1073741824.0;
+        l += strf(" kv_streaming=1 kv_resident=%lld kv_host_gb=%s", (long long) bi.kv_resident,
+                  num((double) bi.kv_host_bytes / gb, 2).c_str());
+    }
+    if (bi.direct_io) {
+        l += " direct_io=1";
+    }
+    if (bi.hot_cache) {
+        l += " hot_cache=1";
+    }
+    if (bi.tp > 1) {
+        l += strf(" tp=%d", bi.tp);
+    }
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
         l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
@@ -954,8 +985,11 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                       opt.image_end);
         }
     }
-    if (opt.mtp || opt.draft.lookup) {
+    if (opt.mtp || opt.draft.lookup || !opt.ext_drafters.empty()) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
+    }
+    if (!opt.ext_drafters.empty()) {
+        l += " dflash=1";
     }
     if (opt.logprobs_max > 0) {
         l += strf(" logprobs=%d", opt.logprobs_max);
@@ -1552,6 +1586,38 @@ struct serve_session::impl {
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
     }
 
+    // STAT's GPU expert-tier keys (PROTOCOL.md 10.3, serve/web/monitor.js TIER_SETS.qwen4moe): empty on CPU/fake
+    bool has_gpu_tiers() const {
+        return !be.vram_report().empty() && be.info().experts_total > 0;
+    }
+
+    std::string tier_stat(const backend_counters & c_now, const backend_counters & c_prev, int64_t tok_delta) const {
+        if (!has_gpu_tiers()) {
+            return {};
+        }
+        const backend_info & bi = be.info();
+        const backend_memory bm = be.memory();
+        const uint64_t       dv = c_now.routed_vram >= c_prev.routed_vram ? c_now.routed_vram - c_prev.routed_vram : 0;
+        const uint64_t       dr = c_now.routed_ram >= c_prev.routed_ram ? c_now.routed_ram - c_prev.routed_ram : 0;
+        const uint64_t       dd = c_now.routed_disk >= c_prev.routed_disk ? c_now.routed_disk - c_prev.routed_disk : 0;
+        const uint64_t       dp = c_now.routed_promo >= c_prev.routed_promo ? c_now.routed_promo - c_prev.routed_promo : 0;
+        const uint64_t       dc = c_now.routed_cpu >= c_prev.routed_cpu ? c_now.routed_cpu - c_prev.routed_cpu : 0;
+        const uint64_t       dt = dv + dr + dd;
+        const double         vh = dt > 0 ? (double) dv / (double) dt
+                                         : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
+        const double         pt = tok_delta > 0 ? 1.0 / (double) tok_delta : 0.0;
+        constexpr double     gb = 1073741824.0;
+        return strf(" vram_hit=%s ram_fetch=%s cpu=%s disk=%s promo=%s vram_used=%llu vram_slots=%llu ram_used=%llu "
+                    "ram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
+                    num(vh, 4).c_str(), num((double) dr * pt, 2).c_str(), num((double) dc * pt, 2).c_str(),
+                    num((double) dd * pt, 2).c_str(),
+                    num((double) dp * pt, 2).c_str(), (unsigned long long) bi.experts_vram,
+                    (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                    (unsigned long long) bi.experts_ram, num((double) bm.experts_vram_bytes / gb, 2).c_str(),
+                    num((double) bm.experts_ram_bytes / gb, 2).c_str(),
+                    num((double) bm.experts_disk_bytes / gb, 2).c_str());
+    }
+
     void say(const std::string & s) {
         log << s << '\n';
         log.flush();
@@ -1812,6 +1878,7 @@ struct serve_session::impl {
 
         const int64_t          n = (int64_t) r.ids.size();
         const backend_counters c0 = be.counters();
+        backend_counters       c_dec0 = c0;
         int64_t                n_gen = 0, reused = 0, read = 0;
         double                 prompt_ms = 0.0, decode_ms = 0.0;
         const char *           finish = "cancel";
@@ -1836,8 +1903,9 @@ struct serve_session::impl {
             if (stopped_by == halt::none) {
                 // where it goes on from, and the restore points to take while it is read (room made for them)
                 append_options ao;
-                ao.cvec   = cvec_on;
-                ao.ablate = ablate_on;
+                ao.cvec      = cvec_on;
+                ao.ablate    = ablate_on;
+                ao.pcie_frac = r.pcie_frac;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
                 // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
                 const bool pictures_differ = plan.has_pictures() && plan.signature != last_picture_sig;
@@ -1887,6 +1955,7 @@ struct serve_session::impl {
                 }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
+                c_dec0    = be.counters();
                 last_picture_sig = plan.signature;
 
                 if (stopped_by == halt::none && !out_broken && read == n - reused) {
@@ -1930,7 +1999,9 @@ struct serve_session::impl {
                     ds.want_lp      = want_lp;
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
+                    ds.pcie_frac    = r.pcie_frac;
                     ds.draft        = r.draft;
+                    ds.more         = opt.ext_drafters;
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -1939,9 +2010,11 @@ struct serve_session::impl {
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
                     ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
-                    ds.shape = [&](const float * row) -> const float * {
-                        return st_on ? starts_mask(r, row) : row;
-                    };
+                    if (st_on) {
+                        ds.shape = [&](const float * row) -> const float * {
+                            return st_on ? starts_mask(r, row) : row;
+                        };
+                    }
                     ds.wrote = [&](int32_t tok) {
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
@@ -1957,7 +2030,20 @@ struct serve_session::impl {
                             st_written.push_back(tok);
                         }
                     };
-                    ds.stat_extra = [&]() { return kv_stat(); };
+                    backend_counters c_stat0   = c_dec0;
+                    int64_t          stat_gen0 = 0;
+                    ds.stat_extra = [&]() {
+                        std::string extra;
+                        if (has_gpu_tiers()) {
+                            const backend_counters c_now   = be.counters();
+                            const int64_t          cur_gen = dec ? dec->generated() : stat_gen0;
+                            extra += tier_stat(c_now, c_stat0, cur_gen - stat_gen0);
+                            c_stat0   = c_now;
+                            stat_gen0 = cur_gen;
+                        }
+                        extra += kv_stat();
+                        return extra;
+                    };
                     // the conversation state follows what the sequence holds; its written-token points need the
                     // sequence at their own length, so no round holds past one of them but at its end
                     ds.sync_every = opt.snapshot_written;
@@ -2015,14 +2101,17 @@ struct serve_session::impl {
         } else if (stopped_by != halt::none && std::string(finish) == "cancel") {
             fin += strf(" (%s)", halt_name(stopped_by));
         }
-        const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
+        const bool drafted = (r.draft.window > 1) &&
+                             ((r.draft.on() && (opt.draft.mtp || opt.draft.lookup)) || !opt.ext_drafters.empty());
         if (drafted) {
-            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends",
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu, ext %llu/%llu), %llu appends",
                         (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                         (unsigned long long) dst.kept[(int) draft_source::mtp],
                         (unsigned long long) dst.offered[(int) draft_source::mtp],
                         (unsigned long long) dst.kept[(int) draft_source::lookup],
                         (unsigned long long) dst.offered[(int) draft_source::lookup],
+                        (unsigned long long) dst.kept[(int) draft_source::trained],
+                        (unsigned long long) dst.offered[(int) draft_source::trained],
                         (unsigned long long) dst.appends);
         }
         say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
@@ -2037,11 +2126,19 @@ struct serve_session::impl {
         } else if (drafted) {
             tail = dst.dp_line("") + "\n";  // what the drafting did (4.7), right before the DONE
         }
+        uint64_t done_hits    = c1.expert_hits - c0.expert_hits;
+        uint64_t done_lookups = c1.expert_lookups - c0.expert_lookups;
+        if (c1.routed_total() > c_dec0.routed_total()) {
+            done_hits    = c1.routed_vram - c_dec0.routed_vram;
+            done_lookups = c1.routed_total() - c_dec0.routed_total();
+        } else if (c1.routed_total() > c0.routed_total()) {
+            done_hits    = c1.routed_vram - c0.routed_vram;
+            done_lookups = c1.routed_total() - c0.routed_total();
+        }
         tail += strf("DONE %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) n_gen, (long long) n,
                      num(prompt_ms, 1).c_str(), num(decode_ms, 1).c_str(), finish,
                      (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(), (long long) reused,
-                     (unsigned long long) (c1.expert_hits - c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
+                     (unsigned long long) done_hits, (unsigned long long) done_lookups);
         emit(tail);
         ch->done(idx);
     }
@@ -2172,10 +2269,15 @@ struct serve_session::impl {
             say("maya-qwen4moe: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
         }
+        uint64_t done_hits    = c1.expert_hits - s.c0.expert_hits;
+        uint64_t done_lookups = c1.expert_lookups - s.c0.expert_lookups;
+        if (c1.routed_total() > s.c0.routed_total()) {
+            done_hits    = c1.routed_vram - s.c0.routed_vram;
+            done_lookups = c1.routed_total() - s.c0.routed_total();
+        }
         tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
-                     (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
+                     (long long) s.reused, (unsigned long long) done_hits, (unsigned long long) done_lookups);
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
@@ -2347,7 +2449,20 @@ struct serve_session::impl {
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str());
+            if (has_gpu_tiers()) {
+                b += tier_stat(be.counters(), s.c0, s.n_gen);
+                if (opt.parallel > 1) {
+                    int active = 0;
+                    for (const auto & sp : slots) {
+                        if (sp->rid >= 0) {
+                            ++active;
+                        }
+                    }
+                    b += strf(" active=%d", active);
+                }
+            }
+            b += kv_stat() + "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {
@@ -2608,6 +2723,22 @@ int serve_session::run() {
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
+    }
+    for (const backend_vram & r : P.be.vram_report()) {
+        std::string vl = strf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
+                              "drafter=%llu window=0 pool=%llu tail=0 borrow=0 vision=0 helper=%llu slots=%lld ctx=%lld",
+                              r.dev, r.pci.empty() ? "-" : r.pci.c_str(), (unsigned long long) r.total,
+                              (unsigned long long) r.free, (unsigned long long) r.weights, (unsigned long long) r.kv,
+                              (unsigned long long) r.kv_ram, (unsigned long long) r.act, (unsigned long long) r.drafter,
+                              (unsigned long long) r.pool, (unsigned long long) r.helper, (long long) r.slots,
+                              (long long) r.ctx);
+        if (r.l0 >= 0 && r.l1 > r.l0) {
+            vl += strf(" layers=%d-%d", r.l0, r.l1);
+        }
+        if (r.tp_n > 1) {
+            vl += strf(" tp_n=%d", r.tp_n);
+        }
+        s += vl + "\n";
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
     P.emit(s);

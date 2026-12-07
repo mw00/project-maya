@@ -35,6 +35,10 @@ class thread_pool;
 }  // namespace q4
 
 // The PLE table as the loader maps it.
+namespace q4 {
+struct gguf_tensor;  // q4_gguf.h
+}
+
 struct q4_ple_table {
     const uint8_t * data      = nullptr;  // row r at data + r * row_bytes
     uint64_t        n_rows    = 0;
@@ -43,6 +47,7 @@ struct q4_ple_table {
     int32_t         head_dim  = 0;        // values per row
     bool            has_scale = false;    // the file has the optional scale tensor
     float           scale     = 1.0f;
+    const q4::gguf_tensor * ring = nullptr;  // an EXL3 n-gram ring table (q4_exl3.h): rows decoded by exl3_ring_row
 };
 
 // Throws q4::error when the model has no PLE table or its type cannot be decoded.

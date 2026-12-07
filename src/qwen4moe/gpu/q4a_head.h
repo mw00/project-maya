@@ -70,4 +70,8 @@ struct q4a_head {
     int32_t *     tokens  = nullptr;      // [n_max]: the top id of each iteration
     float *       p_top   = nullptr;      // [n_max]: its probability among the top k
     q4a_top *     scratch = nullptr;      // optional [n_blocks * Q4A_DRAFT_K] scratch for 2-stage parallel pick
+    q4a_top *     part    = nullptr;      // optional [n_part * Q4A_DRAFT_K] scratch for 2-stage parallel draft_pick
+    int32_t       n_part  = 0;            // number of Stage-1 blocks (> 1 enables 2-stage parallel pick)
+    int32_t       id_off  = 0;            // added to output token ids (sharded lm_head vocab slice offset)
+    q4a_top *     top_out = nullptr;      // optional [k] (draft_pick) or [n_max] (greedy_pick) output with scores
 };

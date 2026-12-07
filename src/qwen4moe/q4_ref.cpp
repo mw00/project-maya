@@ -6,6 +6,7 @@
 // that each step reproduces; the code is written for this engine.
 
 #include "q4_ref.h"
+#include "q4_exl3.h"
 
 #include "q4_ablate_capture.h"
 #include "q4_quant.h"
@@ -112,6 +113,10 @@ struct wmat {
     int64_t         n_in  = 0;
     int64_t         n_out = 0;
     uint64_t        rb    = 0;
+    // an EXL3 matrix (q4_exl3.h): its tensor and slice, multiplied by exl3_matmul (its rows cannot be decoded alone);
+    // an n-gram ring table (T_EXL3_RING) keeps its tensor too, for exl3_ring_row
+    const gguf_tensor * x3t   = nullptr;
+    int64_t             slice = 0;
 
     explicit operator bool() const { return data != nullptr; }
     const uint8_t * row(int64_t o) const { return data + (uint64_t) o * rb; }
@@ -120,6 +125,16 @@ struct wmat {
 wmat view2d(const gguf_tensor * t, int64_t slice = 0) {
     wmat w;
     if (t == nullptr) {
+        return w;
+    }
+    if (is_exl3_type(t->type) || is_exl3_ring_type(t->type)) {
+        w.type  = t->type;
+        w.n_in  = t->ne[0];
+        w.n_out = t->ne[1];
+        w.rb    = row_bytes(t->type, t->ne[0]);
+        w.data  = t->data;
+        w.x3t   = t;
+        w.slice = slice;
         return w;
     }
     if (!quant_can_dequantize(t->type)) {
@@ -252,6 +267,7 @@ struct layer_w {
 
     // MTP block
     wmat eh_proj;
+    wmat eh_proj_e, eh_proj_h;  // eh_proj in two halves whose outputs add (an EXL3 model's: q4_model.h)
     vecf enorm, hnorm, head_norm;
     wmat head_down, head_up;
 };
@@ -673,6 +689,8 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
 
         if (il >= hp.n_layer) {
             L.eh_proj   = view2d(t.nextn_eh_proj);
+            L.eh_proj_e = view2d(t.nextn_eh_proj_embd);
+            L.eh_proj_h = view2d(t.nextn_eh_proj_hidden);
             L.enorm     = load_vec(t.nextn_enorm);
             L.hnorm     = load_vec(t.nextn_hnorm);
             L.head_norm = load_vec(t.nextn_hc_head_norm);
@@ -765,6 +783,13 @@ void ref_engine::impl::dump_i(const char * name, int il, const int32_t * data, i
 // y[t*ys + o] = row o of w . x[t*xs ...]: split over output rows; each output is one dot product in a fixed order
 void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
     if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    if (w.x3t != nullptr) {  // EXL3 (q4_exl3.h): the output tiles spread over the pool
+        // the kernel lane's vector level for the products (none: the scalar path, as the plain FP32 one)
+        exl3_matmul_parts(*w.x3t, w.slice, x, xs, T, y, ys,
+                          [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); },
+                          lane != nullptr ? (int) lane->level : 0);
         return;
     }
     if (lane != nullptr) {  // [cpu lane]
@@ -1802,7 +1827,8 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
 
     // [cpu lane] the experts and the shared expert through the kernel lane: the float operations below around the
     // lane's products (the dumps need the path below; a shared expert without its gate is scaled by sigmoid(0) there)
-    if (lane != nullptr && !dumping() && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
+    const bool exl3_ffn = L.down_e.empty() ? false : L.down_e[0].x3t != nullptr;
+    if (lane != nullptr && !dumping() && !exl3_ffn && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
         auto view = [](const wmat & w) { return cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}; };
         std::vector<cpu::wmat_view> v[4];  // gate_up, gate, up, down
         const std::vector<wmat> *   src[4] = {&L.gate_up_e, &L.gate_e, &L.up_e, &L.down_e};
@@ -1837,7 +1863,86 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
         gu.resize((size_t) (T * k0 * 2 * nff));
     }
     vecf act((size_t) (T * k0 * nff)), down((size_t) (T * k0 * n_embd));
-    {
+    // EXL3 experts (q4_exl3.h): every selected expert's gate and up products, and the shared expert's, as one batch
+    // on the pool, then every down product as another - two parallel jobs a layer instead of one a matrix
+    const bool exl3_e  = !merged && exl3_ffn && !dumping();  // (the dumps read every product: the per-expert path)
+    const bool exl3_sh = exl3_e && L.down_sh && L.up_sh.x3t && L.gate_sh.x3t && L.down_sh.x3t;
+    const int64_t nsh0 = exl3_sh ? L.up_sh.n_out : 0;
+    vecf sh_up((size_t) (T * nsh0)), sh_gt((size_t) (T * nsh0)), sh_dn((size_t) (exl3_sh ? T * n_embd : 0));
+    if (exl3_e) {
+        const int simd = lane != nullptr ? (int) lane->level : 0;
+        auto      par  = [this](int64_t n, const std::function<void(int64_t, int64_t)> & fn) { tp.parallel_for(n, fn); };
+        std::vector<std::vector<int64_t>> users((size_t) ne);  // slot = t*k0 + j
+        for (int64_t s = 0; s < T * k0; ++s) {
+            users[(size_t) sel[s]].push_back(s);
+        }
+        std::vector<int64_t> off((size_t) ne, -1);  // each used expert's first row in the packed buffers
+        int64_t              nrows = 0;
+        for (int64_t e = 0; e < ne; ++e) {
+            if (!users[(size_t) e].empty()) {
+                off[(size_t) e] = nrows;
+                nrows += (int64_t) users[(size_t) e].size();
+            }
+        }
+        vecf xp((size_t) (nrows * n_embd)), gp((size_t) (nrows * nff)), upk((size_t) (nrows * nff)),
+            dp((size_t) (nrows * n_embd));
+        std::vector<exl3_job> jobs;
+        for (int64_t e = 0; e < ne; ++e) {
+            const auto & us = users[(size_t) e];
+            if (us.empty()) {
+                continue;
+            }
+            const int64_t o = off[(size_t) e], m = (int64_t) us.size();
+            for (int64_t r = 0; r < m; ++r) {
+                const int64_t t = us[(size_t) r] / k0;
+                std::copy(cur + t * n_embd, cur + (t + 1) * n_embd, xp.begin() + (o + r) * n_embd);
+            }
+            const wmat & wg = L.gate_e[(size_t) e];
+            const wmat & wu = L.up_e[(size_t) e];
+            jobs.push_back({wg.x3t, wg.slice, xp.data() + o * n_embd, n_embd, m, gp.data() + o * nff, nff});
+            jobs.push_back({wu.x3t, wu.slice, xp.data() + o * n_embd, n_embd, m, upk.data() + o * nff, nff});
+        }
+        if (exl3_sh) {
+            jobs.push_back({L.gate_sh.x3t, 0, cur, n_embd, T, sh_gt.data(), nsh0});
+            jobs.push_back({L.up_sh.x3t, 0, cur, n_embd, T, sh_up.data(), nsh0});
+        }
+        exl3_matmul_batch(jobs, par, simd);
+        for (int64_t i = 0; i < nrows * nff; ++i) {  // swiglu: silu(gate) * up
+            gp[(size_t) i] = op_silu(gp[(size_t) i]) * upk[(size_t) i];
+        }
+        jobs.clear();
+        for (int64_t e = 0; e < ne; ++e) {
+            if (off[(size_t) e] < 0) {
+                continue;
+            }
+            const int64_t o = off[(size_t) e], m = (int64_t) users[(size_t) e].size();
+            const wmat &  wd = L.down_e[(size_t) e];
+            jobs.push_back({wd.x3t, wd.slice, gp.data() + o * nff, nff, m, dp.data() + o * n_embd, n_embd});
+        }
+        vecf sh_act;
+        if (exl3_sh) {
+            sh_act.resize(sh_gt.size());
+            for (size_t i = 0; i < sh_gt.size(); ++i) {
+                sh_act[i] = op_silu(sh_gt[i]) * sh_up[i];
+            }
+            jobs.push_back({L.down_sh.x3t, 0, sh_act.data(), nsh0, T, sh_dn.data(), n_embd});
+        }
+        exl3_matmul_batch(jobs, par, simd);
+        if (exl3_sh) {
+            sh_gt.swap(sh_act);  // (sh_gt now holds the swiglu, as the shared expert's code below keeps it)
+        }
+        // back into the slots' order (the arrays the dumps and the sums below read)
+        for (int64_t e = 0; e < ne; ++e) {
+            const auto & us = users[(size_t) e];
+            for (size_t r = 0; r < us.size(); ++r) {
+                const int64_t s = us[r], row = off[(size_t) e] + (int64_t) r;
+                std::copy(gp.begin() + row * nff, gp.begin() + (row + 1) * nff, act.begin() + s * nff);
+                std::copy(upk.begin() + row * nff, upk.begin() + (row + 1) * nff, upe.begin() + s * nff);
+                std::copy(dp.begin() + row * n_embd, dp.begin() + (row + 1) * n_embd, down.begin() + s * n_embd);
+            }
+        }
+        // (gte keeps zeros: only the dumps read the gate products, and a run that dumps takes the per-expert path)
+    } else {
         std::vector<std::vector<int64_t>> users((size_t) ne);  // slot = t*k0 + j
         for (int64_t s = 0; s < T * k0; ++s) {
             users[(size_t) sel[s]].push_back(s);
@@ -1922,19 +2027,25 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
     }
     dump("ffn_moe_out", il, moe.data(), n_embd, T);
 
-    // shared expert, scaled by a sigmoid gate of its own
+    // shared expert, scaled by a sigmoid gate of its own (an EXL3 one was computed with the routed experts above)
     const int64_t nsh = L.up_sh.n_out;
     vecf          up((size_t) (T * nsh)), gt((size_t) (T * nsh));
-    matmul(L.up_sh, cur, n_embd, T, up.data(), nsh);
-    dump("ffn_up", il, up.data(), nsh, T);
-    matmul(L.gate_sh, cur, n_embd, T, gt.data(), nsh);
-    dump("ffn_gate", il, gt.data(), nsh, T);
-    for (int64_t i = 0; i < T * nsh; ++i) {
-        gt[i] = op_silu(gt[i]) * up[i];
+    vecf          sh((size_t) (T * n_embd));
+    if (exl3_sh) {
+        up.swap(sh_up);
+        gt.swap(sh_gt);
+        sh.swap(sh_dn);
+    } else {
+        matmul(L.up_sh, cur, n_embd, T, up.data(), nsh);
+        dump("ffn_up", il, up.data(), nsh, T);
+        matmul(L.gate_sh, cur, n_embd, T, gt.data(), nsh);
+        dump("ffn_gate", il, gt.data(), nsh, T);
+        for (int64_t i = 0; i < T * nsh; ++i) {
+            gt[i] = op_silu(gt[i]) * up[i];
+        }
+        dump("ffn_swiglu", il, gt.data(), nsh, T);
+        matmul(L.down_sh, gt.data(), nsh, T, sh.data(), n_embd);
     }
-    dump("ffn_swiglu", il, gt.data(), nsh, T);
-    vecf sh((size_t) (T * n_embd));
-    matmul(L.down_sh, gt.data(), nsh, T, sh.data(), n_embd);
     dump("ffn_shexp", il, sh.data(), n_embd, T);
     vecf sg((size_t) T);
     matmul(L.shexp_gate_inp, cur, n_embd, T, sg.data(), 1);
@@ -2019,7 +2130,11 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
                 if (r < 0 || r >= ple_tab.n_out) {
                     throw error("ref_engine: PLE row out of range");
                 }
-                dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                if (ple_tab.x3t != nullptr) {  // an EXL3 n-gram ring table (q4_exl3.h)
+                    exl3_ring_row(*ple_tab.x3t, (uint64_t) r, buf.data());
+                } else {
+                    dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                }
                 float * dst = ple_emb.data() + t * n_embd + h * ple_hd;
                 for (int64_t i = 0; i < ple_hd; ++i) {
                     dst[i] = has_ple_scale ? buf[i] * ple_scale : buf[i];
@@ -2204,7 +2319,22 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
 
     // eh_proj([enorm(e); hnorm(h_s)]) for every stream s
     vecf res((size_t) (T * hc_dim));
-    matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    if (L.eh_proj) {
+        matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    } else {
+        // eh_proj_embd(enorm(e)) once a token, eh_proj_hidden(hnorm(h_s)) a stream, added
+        vecf pe((size_t) (T * n_embd));
+        matmul(L.eh_proj_e, en.data(), n_embd, T, pe.data(), n_embd);
+        matmul(L.eh_proj_h, hn.data(), n_embd, T * hc, res.data(), n_embd);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t s = 0; s < hc; ++s) {
+                float * r = res.data() + (t * hc + s) * n_embd;
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    r[i] += pe[(size_t) (t * n_embd + i)];
+                }
+            }
+        }
+    }
     dump("mtp_eh_proj", il, res.data(), n_embd, hc, T);
 
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));

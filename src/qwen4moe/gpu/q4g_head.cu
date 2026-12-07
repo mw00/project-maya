@@ -17,10 +17,11 @@
 
 #include <string>
 
-// the work-group sizes of the three launches (rule R4: the launchers launch exactly NT threads)
-constexpr int q4g_embed_nt      = 64;
-constexpr int q4g_mtp_in_nt     = 128;
-constexpr int q4g_draft_pick_nt    = 512;
+// the work-group sizes of the launches (rule R4: the launchers launch exactly NT threads)
+constexpr int q4g_embed_nt        = 64;
+constexpr int q4g_mtp_in_nt       = 128;
+constexpr int q4g_draft_pick_nt   = 512;
+constexpr int q4g_draft_pick_p_nt = 256;
 constexpr int q4g_draft_pick_p1_nt = 512;
 constexpr int q4g_draft_pick_p1_nb = 64;
 constexpr int q4g_draft_pick_p2_nt = 256;
@@ -50,12 +51,28 @@ template <int NT, int NB> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_draft_pick_p2
     q4k_draft_pick_p2<NT, NB>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_draft_pick_part_p1_entry(const q4a_head a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_draft_pick_part_p1<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_draft_pick_part_p2_entry(const q4a_head a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_draft_pick_part_p2<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_greedy_pick_p1_entry(const q4a_head a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_greedy_pick_p1<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_greedy_pick_p2_entry(const q4a_head a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_greedy_pick_p2<NT>(q4_item(), lds, a);
+}
+
 void q4g_embed(q4g_stream_t s, const q4a_head & a) {
     q4a_check_embed(a);
-    const int T = a.seq.step->T;
-    if (T <= 0) {
-        return;
-    }
     // Without a table on the device the record carries the rows and nothing is decoded; the F32 instance then only
     // copies (q4k_embed reads the record's flags first), so a type without a decoder is no refusal here.
     int            qk   = 0, bytes = 0;
@@ -77,10 +94,6 @@ void q4g_embed(q4g_stream_t s, const q4a_head & a) {
 
 void q4g_mtp_in(q4g_stream_t s, const q4a_head & a) {
     q4a_check_mtp_in(a);
-    const int T = a.seq.step->T;
-    if (T <= 0) {
-        return;
-    }
     void (*k)(const q4a_head) = &q4k_mtp_in_entry<q4g_mtp_in_nt>;
     Q4_LAUNCH(k, dim3((unsigned) ((a.seq.T_cap > 0 ? a.seq.T_cap : 1) * a.hc), 1u, 1u),
               dim3((unsigned) q4g_mtp_in_nt), (size_t) Q4_RED_FLOATS(q4g_mtp_in_nt) * sizeof(float), s, a);
@@ -89,7 +102,17 @@ void q4g_mtp_in(q4g_stream_t s, const q4a_head & a) {
 
 void q4g_draft_pick(q4g_stream_t s, const q4a_head & a) {
     q4a_check_draft_pick(a);
-    if (a.scratch != nullptr && a.n_vocab >= 4096) {
+    if (a.part != nullptr && a.n_part > 1 && a.n_vocab > 4096) {
+        const size_t lds = q4k_draft_pick_lds_bytes(q4g_draft_pick_p_nt);
+        void (*k1)(const q4a_head) = &q4k_draft_pick_part_p1_entry<q4g_draft_pick_p_nt>;
+        void (*k2)(const q4a_head) = &q4k_draft_pick_part_p2_entry<q4g_draft_pick_p_nt>;
+        Q4_LAUNCH(k1, dim3((unsigned) a.n_part, 1u, 1u), dim3((unsigned) q4g_draft_pick_p_nt), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        Q4_LAUNCH(k2, dim3(1u, 1u, 1u), dim3((unsigned) q4g_draft_pick_p_nt), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+    if (a.scratch != nullptr && a.top_out == nullptr && a.id_off == 0 && a.n_vocab >= 4096) {
         void (*k1)(const q4a_head) = &q4k_draft_pick_p1_entry<q4g_draft_pick_p1_nt>;
         Q4_LAUNCH(k1, dim3((unsigned) q4g_draft_pick_p1_nb, 1u, 1u), dim3((unsigned) q4g_draft_pick_p1_nt),
                   q4k_draft_pick_p1_lds_bytes(q4g_draft_pick_p1_nt), s, a);
@@ -106,6 +129,20 @@ void q4g_draft_pick(q4g_stream_t s, const q4a_head & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_greedy_pick(q4g_stream_t s, const q4a_head & a) {
+    if (a.logits == nullptr || (a.tokens == nullptr && a.top_out == nullptr) || a.part == nullptr || a.n_vocab < 1 ||
+        a.n_max < 1 || a.n_part < 1) {
+        throw q4::error("q4g_greedy_pick: bad arguments");
+    }
+    const size_t lds           = q4k_greedy_pick_lds_bytes(q4g_draft_pick_p_nt);
+    void (*k1)(const q4a_head) = &q4k_greedy_pick_p1_entry<q4g_draft_pick_p_nt>;
+    void (*k2)(const q4a_head) = &q4k_greedy_pick_p2_entry<q4g_draft_pick_p_nt>;
+    Q4_LAUNCH(k1, dim3((unsigned) a.n_part, (unsigned) a.n_max, 1u), dim3((unsigned) q4g_draft_pick_p_nt), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+    Q4_LAUNCH(k2, dim3(1u, (unsigned) a.n_max, 1u), dim3((unsigned) q4g_draft_pick_p_nt), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_head_check() {
 #define Q4_CASE(T)                                                                                     \
     q4g_check_kernel(&q4k_embed_entry<q4g_embed_nt, q4::T_##T>, q4g_embed_nt, "q4k_embed<" #T ">");
@@ -116,4 +153,8 @@ void q4g_head_check() {
     q4g_check_kernel(&q4k_draft_pick_p1_entry<q4g_draft_pick_p1_nt>, q4g_draft_pick_p1_nt, "q4k_draft_pick_p1");
     q4g_check_kernel(&q4k_draft_pick_p2_entry<q4g_draft_pick_p2_nt, q4g_draft_pick_p1_nb>, q4g_draft_pick_p2_nt,
                      "q4k_draft_pick_p2");
+    q4g_check_kernel(&q4k_draft_pick_part_p1_entry<q4g_draft_pick_p_nt>, q4g_draft_pick_p_nt, "q4k_draft_pick_part_p1");
+    q4g_check_kernel(&q4k_draft_pick_part_p2_entry<q4g_draft_pick_p_nt>, q4g_draft_pick_p_nt, "q4k_draft_pick_part_p2");
+    q4g_check_kernel(&q4k_greedy_pick_p1_entry<q4g_draft_pick_p_nt>, q4g_draft_pick_p_nt, "q4k_greedy_pick_p1");
+    q4g_check_kernel(&q4k_greedy_pick_p2_entry<q4g_draft_pick_p_nt>, q4g_draft_pick_p_nt, "q4k_greedy_pick_p2");
 }

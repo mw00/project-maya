@@ -22,20 +22,42 @@
 #include <vector>
 
 // The argument structs of the kernel families (plain structs, design 4.0 and 4.14), defined by their packages:
+struct q4_wdesc;    // gpu/q4a_mm.h: weight matrix descriptor
 struct q4a_mm;      // gpu/q4a_mm.h (G2): GEMV, GEMM, and the decoders' test launcher (decode_rows)
+struct q4a_mm_gm;   // gpu/q4a_mm.h: one matrix of mm_group
+struct q4a_route;   // gpu/q4a_moe.h: the exact router (route)
+struct q4a_route_merge;
+struct q4a_moe_exl3;  // gpu/q4a_moe_exl3.h: fast fused EXL3 MoE + router (repeatable off)
+struct q4a_moe_exl3_prefill;  // gpu/q4a_moe_exl3.h: batched Tensor-Core EXL3 MoE prefill
 struct q4a_norm;    // gpu/q4a_norm.h (G5): RMSNorm and its variants, RoPE inside the norm
 struct q4a_rope;    // gpu/q4a_norm.h (G5): a rotation without a norm (name chosen by G1; G5 defines it)
 struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (name chosen by G1; G5 defines it)
 struct q4a_steer;   // gpu/q4a_norm.h: the refusal-direction projection of a residual write (--ablate)
 struct q4a_hc;      // gpu/q4a_hc.h (G6)
+struct q4a_hc_repack;
+struct q4a_hc_fused;
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
 struct q4a_attn;    // gpu/q4a_attn.h (G8): attention, merge
 struct q4a_attn_prep;  // gpu/q4a_attn.h (G8): attention prep
 struct q4a_qsa;     // gpu/q4a_attn.h (G8): indexer pools, scores, top-k
+struct q4a_qsa_pool;
+struct q4a_qsa_sel;
 struct q4a_gdn;     // gpu/q4a_gdn.h (G9)
+struct q4a_gdn_fast;
 struct q4a_ple;     // gpu/q4a_ple.h (G10)
 struct q4a_head;    // gpu/q4a_head.h (G11): embedding, MTP input, draft pick
+struct q4_step;     // q4_dev_step.h: device step header
+struct q4a_tp_ar2 {
+    float *         local    = nullptr;  // [n_floats] device buffer to AllReduce in place
+    float *         data     = nullptr;  // host-mapped [2 banks][2 ranks][stride]
+    uint32_t *      flags    = nullptr;  // host-mapped [2 banks][2 ranks]
+    const q4_step * step     = nullptr;  // device q4_step header (reads tp_ar_base)
+    uint32_t        site     = 0;        // 0-based AllReduce site index within this step
+    int32_t         rank     = 0;        // 0 or 1
+    int32_t         n_floats = 0;        // T * E (multiple of 4)
+    uint32_t        stride   = 0;        // floats per (bank, rank) slot (>= n_floats)
+};
 struct q4a_selftest;  // gpu/q4a_selftest.h (G0): the self-test kernels of the portability layer
 
 // Where an allocation lives.
@@ -49,6 +71,7 @@ enum class q4_mem : uint8_t {
 struct q4_dev_info {
     int         index = 0;
     std::string backend, name, arch;  // "cuda" / "hip" / "sycl" / "emu"; "sm_70", "gfx1151", "bmg_g21", "emu32"
+    std::string pci;                  // "0000:bb:dd.0" when known (for Monitor GPU map)
     int         warp = 32, n_cu = 0;  // the sub-group width the kernels were built for (checked by the probe)
     uint64_t    mem_total = 0, mem_free = 0, max_alloc = 0;  // max_alloc: 4 GiB on Arc A, 2 GiB when not reported
     bool        integrated = false;                          // APU: host memory is device memory (sun)
@@ -95,6 +118,11 @@ class q4_dev_ops {
     // (an event inside the call), so the work queued there afterwards sees the bytes. Not while either compute queue
     // is being captured into a graph (throws q4::error): a split step copies between its devices' graphs.
     virtual void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) = 0;
+    // The same from the source device's queue src (its copy queue: the compute queue goes on meanwhile; the caller
+    // makes src wait for what the copy reads); the default takes the compute queue.
+    virtual void copy_peer_on(const q4_launch & src, int dst_dev, void * dst, const void * p, size_t n) {
+        copy_peer(dst_dev, dst, src.dev, p, n);
+    }
     // memset (seq_clear zeroes a state); into pageable host memory: synchronous, as copy
     virtual void fill(const q4_launch & l, void * dst, int byte, size_t n) = 0;
 
@@ -144,6 +172,106 @@ class q4_dev_ops {
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
+
+    // ---- optional: EXL3 matrices of one shape at once (an MoE layer's experts, gpu/q4k_exl3.h): mats (device
+    // memory, n_mat entries, each of T <= 8 columns, max_T the largest) with base's shape, type, codebook, x, ldx,
+    // ldy and epilogue (base.T, cols, y unused); each matrix's result is mm's of that matrix, bit for bit
+    virtual bool mm_group_built() const { return false; }
+    // whether mm honours q4a_mm::w_hi (two matrices of one type and width in one canonical GEMV)
+    virtual bool mm_split_built() const { return false; }
+    // n_dev: the count in device memory (the router's), n_mat its bound; nullptr: n_mat
+    virtual void mm_group(const q4_launch & l, const q4a_mm & base, const q4a_mm_gm * mats, int32_t n_mat,
+                          int32_t max_T, const int32_t * n_dev = nullptr) {
+        (void) l, (void) base, (void) mats, (void) n_mat, (void) max_T, (void) n_dev;
+        throw q4::error("mm_group: not built by this backend");
+    }
+    // ---- optional: the exact router of a step of at most 8 inputs and its expert tables (gpu/q4k_route.h), and the
+    // merge of a helper device's expert output rows
+    virtual bool route_built() const { return false; }
+    virtual void route(const q4_launch & l, const q4a_route & a) {
+        (void) l, (void) a;
+        throw q4::error("route: not built by this backend");
+    }
+    virtual void route_merge(const q4_launch & l, const q4a_route_merge & a) {
+        (void) l, (void) a;
+        throw q4::error("route_merge: not built by this backend");
+    }
+    // ---- optional: fused gated-residual hyper-connections (gpu/q4k_hc.h, repeatable off)
+    virtual bool hc_fused_built() const { return false; }
+    virtual void hc_repack_up(const q4_launch & l, const q4a_hc_repack & a) {
+        (void) l, (void) a;
+        throw q4::error("hc_repack_up: not built by this backend");
+    }
+    virtual void hc_fused(const q4_launch & l, const q4a_hc_fused & a) {
+        (void) l, (void) a;
+        throw q4::error("hc_fused: not built by this backend");
+    }
+    // ---- optional: fast EXL3 MUL1 (K <= 4) single/multi-matrix product (gpu/q4k_exl3.h, repeatable off)
+    virtual bool exl3_fast_built() const { return false; }
+    virtual void exl3_mm_multi(const q4_launch & l, const float * x, int32_t ldx, int32_t T, const q4_wdesc * ws,
+                               float * const * ys, const int32_t * ldys, int32_t n_mat) {
+        (void) l, (void) x, (void) ldx, (void) T, (void) ws, (void) ys, (void) ldys, (void) n_mat;
+        throw q4::error("exl3_mm_multi: not built by this backend");
+    }
+    // ---- optional: fast fused EXL3 MUL1 MoE + router pipeline (gpu/q4k_moe_exl3.h, repeatable off)
+    virtual bool moe_exl3_fast_built() const { return false; }
+    virtual void moe_exl3_fast(const q4_launch & l, const q4a_moe_exl3 & a) {
+        (void) l, (void) a;
+        throw q4::error("moe_exl3_fast: not built by this backend");
+    }
+    virtual bool moe_exl3_prefill_built() const { return false; }
+    virtual void moe_exl3_prefill(const q4_launch & l, const q4a_moe_exl3_prefill & a) {
+        (void) l, (void) a;
+        throw q4::error("moe_exl3_prefill: not built by this backend");
+    }
+    // ---- optional: fast fused GDN decode/verify pipeline (gpu/q4k_gdn.h, repeatable off)
+    virtual bool gdn_fast_built() const { return false; }
+    virtual void gdn_fast(const q4_launch & l, const q4a_gdn_fast & a) {
+        (void) l, (void) a;
+        throw q4::error("gdn_fast: not built by this backend");
+    }
+    virtual void gdn_scan_fast(const q4_launch & l, const q4a_gdn & a) {
+        (void) l, (void) a;
+        throw q4::error("gdn_scan_fast: not built by this backend");
+    }
+    // ---- optional: fast split-KV attention + graph-ready attn_prep and QSA (gpu/q4k_attn.h, gpu/q4k_qsa.h)
+    virtual bool attn_fast_built() const { return false; }
+    virtual void attn_prep_v2(const q4_launch & l, const q4a_attn_prep & a) {
+        (void) l, (void) a;
+        throw q4::error("attn_prep_v2: not built by this backend");
+    }
+    virtual void qsa_pool_v2(const q4_launch & l, const q4a_qsa_pool & a, int32_t pools_cap) {
+        (void) l, (void) a, (void) pools_cap;
+        throw q4::error("qsa_pool_v2: not built by this backend");
+    }
+    virtual void qsa_select_v2(const q4_launch & l, const q4a_qsa_sel & a, int32_t max_pools, int32_t ta) {
+        (void) l, (void) a, (void) max_pools, (void) ta;
+        throw q4::error("qsa_select_v2: not built by this backend");
+    }
+    virtual void attn_fast(const q4_launch & l, const q4a_attn & a) {
+        (void) l, (void) a;
+        throw q4::error("attn_fast: not built by this backend");
+    }
+    virtual bool attn_prefill_built() const { return false; }
+    virtual void attn_prefill(const q4_launch & l, const q4a_attn & a) {
+        (void) l, (void) a;
+        throw q4::error("attn_prefill: not built by this backend");
+    }
+    // ---- optional: graph-ready PLE (G10) and Head / MTP / Draft Pick (G11) kernels
+    virtual bool ple_built() const { return false; }
+    virtual bool head_built() const { return false; }
+    virtual void greedy_pick(const q4_launch & l, const q4a_head & a) {
+        (void) l, (void) a;
+        throw q4::error("greedy_pick: not built by this backend");
+    }
+    // ---- optional: graph-capturable zero-copy host-mapped 2-rank AllReduce (CUDA PHB/NUMA)
+    virtual bool tp_ar2_built() const { return false; }
+    virtual void tp_ar2(const q4_launch & l, const q4a_tp_ar2 & a) {
+        (void) l, (void) a;
+        throw q4::error("tp_ar2: not built by this backend");
+    }
+    // Incremented whenever internal device scratch buffers (x3_*, q8_*) reallocate; lets callers invalidate graphs.
+    virtual uint64_t scratch_gen() const { return 0; }
 };
 
 // The kernel families of q4_dev_ops with their argument structs, for code that must name every one of them (a test
@@ -304,6 +432,14 @@ struct gpu_backend_options {
     int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
     int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
+    std::string        kv_streaming  = "auto";        // "off", "on", "auto" (sliding VRAM window + pinned RAM pages)
+    int64_t            kv_resident   = 0;             // positions kept in VRAM per sequence when streaming (0: default)
+    bool               direct_io     = false;         // O_DIRECT / FILE_FLAG_NO_BUFFERING for drive-tier expert reads
+    int32_t            adapt_every   = 32;            // hot-cache promotion interval in decode inputs (0: off)
+    int32_t            adapt_swaps   = 8;             // max expert swaps into VRAM per adaptation cycle
+    float              pcie_share    = 1.0f;          // fraction of non-VRAM experts fetched via PCIe (rest on CPU lane)
+    int                tp            = 1;             // tensor parallel world size (1: off; >1: shard across tp GPUs)
+    std::string        profile;                       // expert hotness profile path (read on start if present, written on exit)
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

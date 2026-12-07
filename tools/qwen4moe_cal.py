@@ -137,10 +137,12 @@ def fnv1a(text: str) -> str:
 
 
 def model_key(path) -> str:
-    """A model file's part of the key: `name.gguf:<bytes>` with ' ', '=' and '|' as '_' (q4_cal.cpp's cal_model_key)."""
+    """A model file's part of the key: `name.gguf:<bytes>` with ' ', '=' and '|' as '_' (q4_cal.cpp's cal_model_key).
+    Bytes 0 for anything but a file, as std::filesystem::file_size reports there: an EXL3 model's folder is
+    `<folder name>:0`."""
     p = Path(path)
     try:
-        size = p.stat().st_size
+        size = p.stat().st_size if p.is_file() else 0
     except OSError:
         size = 0
     return f"{slug(p.name)}:{int(size)}"

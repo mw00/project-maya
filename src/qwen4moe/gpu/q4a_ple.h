@@ -46,4 +46,5 @@ struct q4a_ple {
     int32_t       ngram = 0;               // the n-gram size: the dilation
     int32_t       hist = 0;                // (kern - 1) * ngram: the history this layer keeps
     float         eps = 1e-6f;             // the model's RMS epsilon
+    float *       hist_snaps = nullptr;    // optional [T-1][hc_dim][hist] history snapshots after tokens 0..T-2
 };

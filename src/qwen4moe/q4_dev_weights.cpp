@@ -6,9 +6,11 @@
 #include "q4_dev_weights.h"
 
 #include "q4_dev.h"
+#include "q4_exl3.h"
 #include "q4_quant.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -38,6 +40,9 @@ std::string gb(uint64_t n) {
 }
 
 bool device_type(uint32_t type) {
+    if (q4::is_exl3_type(type)) {
+        return true;  // gpu/q4k_exl3.h
+    }
     switch (type) {
 #define Q4_CASE(T) case q4::T_##T:
         Q4_WTYPES(Q4_CASE)
@@ -53,9 +58,13 @@ struct builder {
     const q4::model &                         m;
     q4w_plan &                                p;
     std::unordered_map<const gguf_tensor *, size_t> index;  // tensor -> plan.tensors
+    std::unordered_map<const uint16_t *, bool>      sides;  // EXL3 suh / svh already planned
 
     // the reference's check (view2d, load_vec): the host can decode the type
     static void check_host(const gguf_tensor * t) {
+        if (q4::is_exl3_type(t->type) || q4::is_exl3_ring_type(t->type)) {
+            return;  // q4_exl3.h decodes them on the host
+        }
         if (!q4::quant_can_dequantize(t->type)) {
             throw error("tensor " + t->name + ": type " + q4::type_name(t->type) +
                         " cannot be decoded by the CPU reference");
@@ -102,7 +111,34 @@ struct builder {
             e.experts       = true;
             e.expert_bytes  = w.expert_stride;
         }
+        if (q4::is_exl3_type(t->type)) {  // its sign-scale vectors: small device tensors of their own, always resident
+            if (t->x3 == nullptr || t->x3->suh == nullptr || t->x3->svh == nullptr) {
+                throw error("tensor " + t->name + ": an EXL3 matrix without its suh / svh");
+            }
+            w.cb  = t->x3->cb;
+            w.suh = side(t, t->x3->suh, t->ne[0], layer);
+            w.svh = side(t, t->x3->svh, t->ne[1], layer);
+        }
         return w;
+    }
+
+    // an EXL3 vector of n FP16 values a slice (expert), for every slice of t, as a raw F16 tensor of the plan
+    const uint16_t * side(const gguf_tensor * t, const uint16_t * data, int64_t n, int layer) {
+        if (!sides.emplace(data, true).second) {
+            return data;
+        }
+        q4::gguf_tensor s;
+        s.name   = t->name + (data == t->x3->suh ? ".suh" : ".svh");
+        s.n_dims = 2;
+        s.ne[0]  = n;
+        s.ne[1]  = t->ne[2];
+        s.type   = q4::T_F16;
+        s.data   = reinterpret_cast<const uint8_t *>(data);
+        s.nbytes = (uint64_t) n * (uint64_t) t->ne[2] * 2;
+        p.side_tensors.push_back(s);
+        q4w_tensor & e = add(&p.side_tensors.back(), q4w_kind::raw, layer);
+        e.bytes        = s.nbytes;
+        return data;
     }
 
     // a matrix that stays on the host (the PLE table): its view, not uploaded
@@ -156,6 +192,66 @@ uint64_t alloc_bytes(const q4w_tensor & e) {
     return round_up(e.bytes, k_align);
 }
 
+uint64_t hc_i8_packed_bytes(int64_t n_out, int64_t n_in) {
+    const uint64_t q_bytes  = ((uint64_t) n_out * (uint64_t) n_in + 15ull) & ~15ull;
+    const uint64_t sc_bytes = (uint64_t) n_out * (uint64_t) (n_in / 64) * sizeof(uint16_t);
+    return q_bytes + sc_bytes;
+}
+
+void pack_hc_f16_to_i8_g64(const uint16_t * src, int64_t n_out, int64_t n_in, std::vector<uint8_t> & dst) {
+    const uint64_t q_bytes = ((uint64_t) n_out * (uint64_t) n_in + 15ull) & ~15ull;
+    const int64_t  ng      = n_in / 64;
+    dst.assign((size_t) (q_bytes + (uint64_t) n_out * (uint64_t) ng * sizeof(uint16_t)), 0);
+    int8_t *   qi = reinterpret_cast<int8_t *>(dst.data());
+    uint16_t * sc = reinterpret_cast<uint16_t *>(dst.data() + q_bytes);
+    auto       run_rows = [&](int64_t r0, int64_t r1) {
+        float vals[64];
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint16_t * sr = src + r * n_in;
+            int8_t *         qr = qi + r * n_in;
+            uint16_t *       cr = sc + r * ng;
+            for (int64_t g = 0; g < ng; ++g) {
+                float amax = 0.0f;
+                for (int j = 0; j < 64; ++j) {
+                    const float v = q4::fp16_to_fp32(sr[g * 64 + j]);
+                    vals[j]       = v;
+                    const float a = std::fabs(v);
+                    if (a > amax) {
+                        amax = a;
+                    }
+                }
+                const float scale = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                const float inv   = amax > 0.0f ? 127.0f / amax : 0.0f;
+                cr[g]             = q4::fp32_to_fp16(scale);
+                for (int j = 0; j < 64; ++j) {
+                    int q = (int) std::lrintf(vals[j] * inv);
+                    if (q < -127) {
+                        q = -127;
+                    } else if (q > 127) {
+                        q = 127;
+                    }
+                    qr[g * 64 + j] = (int8_t) q;
+                }
+            }
+        }
+    };
+    const int n_th = n_out >= 256 ? (int) std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1;
+    if (n_th <= 1) {
+        run_rows(0, n_out);
+        return;
+    }
+    std::vector<std::thread> th;
+    th.reserve((size_t) n_th);
+    for (int t = 0; t < n_th; ++t) {
+        const int64_t r0 = (n_out * t) / n_th;
+        const int64_t r1 = (n_out * (t + 1)) / n_th;
+        th.emplace_back(run_rows, r0, r1);
+    }
+    for (std::thread & t : th) {
+        t.join();
+    }
+}
+
 }  // namespace
 
 const char * q4w_tier_name(q4w_tier t) {
@@ -191,7 +287,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
     p.n_planned = opt.mtp ? hp.n_layer_all : hp.n_layer;
 
-    builder b{m, p, {}};
+    builder b{m, p, {}, {}};
 
     // ---- the layers (q4_ref.cpp, the layer loop of ref_engine::impl's constructor)
     p.host.layers.resize(p.n_planned);
@@ -281,6 +377,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
         if (L.mtp) {
             L.eh_proj   = b.mat(t.nextn_eh_proj, l);
+            L.eh_proj_e = b.mat(t.nextn_eh_proj_embd, l);
+            L.eh_proj_h = b.mat(t.nextn_eh_proj_hidden, l);
             L.enorm     = b.vec(t.nextn_enorm, l);
             L.hnorm     = b.vec(t.nextn_hnorm, l);
             L.head_norm = b.vec(t.nextn_hc_head_norm, l);
@@ -301,8 +399,12 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         p.ple_scale     = w.ple_scale;
     }
 
-    // ---- the types the device decoders read
+    // ---- the types the device decoders read (EXL3: the CUDA and HIP kernels, gpu/q4k_exl3.h; not SYCL's yet)
     for (const q4w_tensor & e : p.tensors) {
+        if (e.kind == q4w_kind::raw && q4::is_exl3_type(e.t->type) && opt.backend == "sycl") {
+            throw error("tensor " + e.t->name + ": EXL3 models run on the CUDA, HIP and CPU backends, not yet on the " +
+                        opt.backend + " backend (Intel GPUs)");
+        }
         if (e.kind == q4w_kind::raw && !device_type(e.t->type)) {
             if (e.t == w.tok_embd && !w.output_tied && opt.embd != 1) {
                 continue;  // the token embedding can stay on the host, where q4::dequantize_row reads it
@@ -310,6 +412,72 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             throw error("tensor " + e.t->name + ": type " + q4::type_name(e.t->type) + " is not supported by the " +
                         opt.backend + " backend");
         }
+    }
+
+    // ---- optional fast-mode group-64 INT8 packing of fusable F16 HC matrices (halves HC VRAM & bandwidth)
+    if (opt.pack_hc_i8 && hp.hc_mult == 4 && hp.n_embd > 0 && (hp.n_embd & 63) == 0) {
+        const int64_t D = (int64_t) hp.hc_mult * (int64_t) hp.n_embd;
+        std::unordered_map<const uint8_t *, size_t> raw_idx;
+        for (size_t i = 0; i < p.tensors.size(); ++i) {
+            if (p.tensors[i].kind == q4w_kind::raw && !p.tensors[i].experts && p.tensors[i].t != nullptr) {
+                raw_idx.emplace(p.tensors[i].t->data, i);
+            }
+        }
+        auto mark_mat = [&](const q4_wdesc & w) {
+            if (w.data == nullptr) {
+                return;
+            }
+            auto it = raw_idx.find(w.data);
+            if (it != raw_idx.end()) {
+                q4w_tensor & e = p.tensors[it->second];
+                if (!e.hc_i8) {
+                    e.hc_i8 = true;
+                    e.bytes = hc_i8_packed_bytes(w.n_out, w.n_in);
+                }
+            }
+        };
+        auto consider_site = [&](const q4_wdesc & down, const q4_wdesc & up, const q4_wdesc & inj,
+                                 const q4_wdesc & di, int32_t di_lo) {
+            if (up.data == nullptr || up.type != q4::T_F16 || up.n_out != D || up.experts != nullptr ||
+                up.expert_stride != 0) {
+                return;
+            }
+            const int64_t lr = di.data != nullptr ? (int64_t) di_lo : (int64_t) down.n_out;
+            if (lr <= 0 || (lr & 63) != 0 || up.n_in != lr || (lr + 5) * 4 > D) {
+                return;
+            }
+            if (di.data != nullptr) {
+                if (di.type != q4::T_F16 || di.n_in != D || di.experts != nullptr || di.expert_stride != 0 ||
+                    (di.n_out != lr && di.n_out != lr + (int32_t) hp.hc_mult)) {
+                    return;
+                }
+                mark_mat(di);
+                mark_mat(up);
+                return;
+            }
+            if (down.data == nullptr || down.type != q4::T_F16 || down.n_in != D || down.experts != nullptr ||
+                down.expert_stride != 0) {
+                return;
+            }
+            if (inj.data != nullptr &&
+                (inj.type != q4::T_F16 || inj.n_in != D || inj.n_out != (int32_t) hp.hc_mult ||
+                 inj.experts != nullptr || inj.expert_stride != 0)) {
+                return;
+            }
+            mark_mat(down);
+            mark_mat(up);
+            if (inj.data != nullptr) {
+                mark_mat(inj);
+            }
+        };
+        for (const q4w_layer & L : p.host.layers) {
+            consider_site(L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, L.hc_attn_n_lo);
+            consider_site(L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo);
+            if (L.mtp) {
+                consider_site(L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0);
+            }
+        }
+        consider_site(p.host.head_down, p.host.head_up, q4_wdesc{}, q4_wdesc{}, 0);
     }
 
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
@@ -696,6 +864,32 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
+        // the routed experts with VRAM slots and their address tables: one pool per device. An allocation each
+        // (tens of thousands of experts of a few hundred KiB) loses a share of every one to the allocator's
+        // granularity - on a 24 GB card about 4.7 GB, enough to fail a plan that fits.
+        uint64_t slot_pool = 0;
+        for (const q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && e.dev == d && e.experts && e.slots) {
+                const q4w_layer & L = p.host.layers[(size_t) e.layer];
+                for (q4w_tier t : L.expert_tier) {
+                    if (t == q4w_tier::vram) {
+                        slot_pool += round_up(e.expert_bytes, k_align);
+                    }
+                }
+                slot_pool += round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+            }
+        }
+        uint8_t * slot_base = slot_pool > 0 ? take(d, slot_pool) : nullptr;
+        uint64_t  slot_off  = 0;
+        auto      carve     = [&](uint64_t n) {
+            uint8_t * q = slot_base + slot_off;
+            slot_off += round_up(n, k_align);
+            if (slot_off > slot_pool) {
+                throw error("q4w_upload: the expert slot pool is short (" + std::to_string(slot_off) + " of " +
+                            std::to_string(slot_pool) + " bytes)");
+            }
+            return q;
+        };
         // the matrices: the file's bytes, unchanged
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
@@ -703,7 +897,13 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             if (!e.experts) {
                 e.dptr = take(d, e.bytes);
-                st.put(e.dptr, e.t->data, e.bytes);
+                if (e.hc_i8) {
+                    std::vector<uint8_t> packed;
+                    pack_hc_f16_to_i8_g64(reinterpret_cast<const uint16_t *>(e.t->data), e.t->ne[1], e.t->ne[0], packed);
+                    st.put(e.dptr, packed.data(), packed.size());
+                } else {
+                    st.put(e.dptr, e.t->data, e.bytes);
+                }
                 continue;
             }
             const q4w_layer & L        = p.host.layers[(size_t) e.layer];
@@ -716,7 +916,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             e.expert_ptrs.assign(n_expert, nullptr);
             for (size_t x = 0; x < n_expert; ++x) {
                 if (L.expert_tier[x] == q4w_tier::vram) {
-                    e.expert_ptrs[x] = take(d, e.expert_bytes);
+                    e.expert_ptrs[x] = carve(e.expert_bytes);
                     st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
                 }
             }
@@ -724,7 +924,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             for (size_t x = 0; x < n_expert; ++x) {
                 table[x] = (uint64_t) (uintptr_t) e.expert_ptrs[x];
             }
-            e.dtable = take(d, 8 * (uint64_t) n_expert);
+            e.dtable = carve(8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
         }
         st.finish();
@@ -750,6 +950,11 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
         }
+        v.hc_i8 = e->hc_i8 ? 1u : 0u;
+        if (h.suh != nullptr) {  // EXL3: the sign-scale vectors' device copies
+            v.suh = reinterpret_cast<const uint16_t *>(raw.at(reinterpret_cast<const uint8_t *>(h.suh))->dptr);
+            v.svh = reinterpret_cast<const uint16_t *>(raw.at(reinterpret_cast<const uint8_t *>(h.svh))->dptr);
+        }
         return v;
     };
     auto vec = [&](const q4w_vec & h) {
@@ -770,7 +975,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
               &q4w_layer::ssm_out, &q4w_layer::ple_key, &q4w_layer::ple_value, &q4w_layer::gate_inp,
               &q4w_layer::gate_up_exps, &q4w_layer::gate_exps, &q4w_layer::up_exps, &q4w_layer::down_exps,
               &q4w_layer::shexp_gate_inp, &q4w_layer::gate_sh, &q4w_layer::up_sh, &q4w_layer::down_sh,
-              &q4w_layer::eh_proj, &q4w_layer::head_down, &q4w_layer::head_up}) {
+              &q4w_layer::eh_proj, &q4w_layer::eh_proj_e, &q4w_layer::eh_proj_h, &q4w_layer::head_down,
+              &q4w_layer::head_up}) {
             L.*f = mat(h.*f);
         }
         for (q4w_vec q4w_layer::*f :

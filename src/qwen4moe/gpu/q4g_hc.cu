@@ -136,3 +136,350 @@ void q4g_hc_check() {
 #endif
     q4g_check_kernel(&q4k_hc_combine_entry<q4g_hc_combine_nt>, q4g_hc_combine_nt, "q4k_hc_combine<256>");
 }
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_repack_up_entry(const q4a_hc_repack a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_repack_up<NT>(q4_item(), lds, a);
+}
+
+template <int NT, int UNROLL, int RB, bool FOLD_APPLY>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_gr_dots_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_gr_dots<NT, UNROLL, RB, FOLD_APPLY>(q4_item(), lds, a);
+}
+
+template <int NT, int UNROLL, int RB, bool FOLD_APPLY>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_gr_fin_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_gr_finalize<NT, UNROLL, RB, FOLD_APPLY>(q4_item(), lds, a);
+}
+
+template <int NT, bool FOLD_APPLY>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_prefill_norm_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_prefill_norm<NT, FOLD_APPLY>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_prefill_down_tc_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_prefill_down_tc<NT>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_prefill_up_tc_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_prefill_up_tc<NT>(q4_item(), lds, a);
+}
+
+template <int NT, bool FOLD_APPLY>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_norm_i8_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_norm_i8<NT, FOLD_APPLY>(q4_item(), lds, a);
+}
+
+template <int NT, int RB>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_gr_dots_i8_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_gr_dots_i8<NT, RB>(q4_item(), lds, a);
+}
+
+template <int NT, int RB>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_gr_fin_i8_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_gr_fin_i8<NT, RB>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_prefill_down_i8_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_prefill_down_i8<NT>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_prefill_up_i8_entry(const q4a_hc_fused a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_prefill_up_i8<NT>(q4_item(), lds, a);
+}
+
+namespace {
+
+bool q4g_hc_tc_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (std::getenv("MAYA_Q4_NO_TC_PREFILL") != nullptr) {
+        return false;
+    }
+    int dev = 0, maj = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    if (Q4G(DeviceGetAttribute)(&maj, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
+        return false;
+    }
+    return maj >= 7;
+#else
+    return false;
+#endif
+}
+
+bool q4g_hc_imma_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (std::getenv("MAYA_Q4_NO_TC_PREFILL") != nullptr) {
+        return false;
+    }
+    int dev = 0, maj = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    if (Q4G(DeviceGetAttribute)(&maj, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
+        return false;
+    }
+    return maj >= 8;
+#else
+    return false;
+#endif
+}
+
+}  // namespace
+
+void q4g_hc_repack_up(q4g_stream_t s, const q4a_hc_repack & a) {
+    if (a.hc <= 0 || a.n_embd <= 0 || (a.n_embd & 3) != 0 || a.n_rank <= 0 || a.src == nullptr || a.dst == nullptr) {
+        throw q4::error("q4g_hc_repack_up: bad shape or null pointer");
+    }
+    const int64_t  total = (int64_t) a.hc * (int64_t) a.n_embd * (int64_t) a.n_rank;
+    const unsigned gx    = (unsigned) ((total + q4k_hc_repack_nt - 1) / q4k_hc_repack_nt);
+    auto *         k     = &q4k_hc_repack_up_entry<q4k_hc_repack_nt>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hc_repack_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_fused(q4g_stream_t s, const q4a_hc_fused & a) {
+    if (a.T <= 0) {
+        return;
+    }
+    if (a.n_embd <= 0 || (a.n_embd & 7) != 0 || a.n_rank <= 0 || (a.n_rank & 1) != 0 || a.res == nullptr ||
+        a.norm_w == nullptr || a.down == nullptr || a.up_t == nullptr || a.dots == nullptr || a.mixed == nullptr) {
+        throw q4::error("q4g_hc_fused: bad shape or null buffer");
+    }
+    const int M = a.n_rank + (a.has_inj ? 4 : 0);
+    if (a.is_i8 != 0) {
+        if ((a.n_embd & 63) != 0 || (a.n_rank & 63) != 0 || a.down_rows < a.n_rank) {
+            throw q4::error("q4g_hc_fused(i8): bad shape");
+        }
+        if (a.T >= 16 && a.n_rank <= 4 * a.n_embd && q4g_hc_imma_supported()) {
+            if (a.fold_apply) {
+                auto * kn = &q4k_hc_norm_i8_entry<q4k_hc_tc_nt, true>;
+                Q4_LAUNCH(kn, dim3(4u, (unsigned) a.T, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, a);
+            } else {
+                auto * kn = &q4k_hc_norm_i8_entry<q4k_hc_tc_nt, false>;
+                Q4_LAUNCH(kn, dim3(4u, (unsigned) a.T, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, a);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            auto * kd = &q4k_hc_prefill_down_i8_entry<q4k_hc_tc_nt>;
+            Q4_LAUNCH(kd, dim3((unsigned) ((a.n_rank + 127) / 128), (unsigned) ((a.T + 63) / 64), 1u),
+                      dim3((unsigned) q4k_hc_tc_nt), q4k_hc_i8_down_lds(), s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            auto * ku = &q4k_hc_prefill_up_i8_entry<q4k_hc_tc_nt>;
+            Q4_LAUNCH(ku, dim3((unsigned) (a.n_embd / 64), (unsigned) ((a.T + 63) / 64), 1u),
+                      dim3((unsigned) q4k_hc_tc_nt), q4k_hc_i8_up_lds(), s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+            const int32_t tn = a.T - t0 < 8 ? a.T - t0 : 8;
+            q4a_hc_fused  c  = a;
+            c.T              = tn;
+            c.res            = a.res + (size_t) t0 * 4u * (size_t) a.n_embd;
+            if (a.fold_apply) {
+                c.y_prev   = a.y_prev + (size_t) t0 * (size_t) a.n_embd;
+                c.inj_prev = a.inj_prev + (size_t) t0 * 4u;
+            }
+            if (a.inject != nullptr) {
+                c.inject = a.inject + (size_t) t0 * 4u;
+            }
+            c.mixed = a.mixed + (size_t) t0 * (size_t) a.n_embd;
+
+            if (a.fold_apply) {
+                auto * kn = &q4k_hc_norm_i8_entry<q4k_hc_tc_nt, true>;
+                Q4_LAUNCH(kn, dim3(4u, (unsigned) tn, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, c);
+            } else {
+                auto * kn = &q4k_hc_norm_i8_entry<q4k_hc_tc_nt, false>;
+                Q4_LAUNCH(kn, dim3(4u, (unsigned) tn, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, c);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+
+            const int      rb    = tn <= 1 ? 1 : tn <= 2 ? 2 : tn <= 3 ? 3 : tn <= 4 ? 4 : 8;
+            const unsigned gx_d  = (unsigned) ((M + q4k_hc_gr_dots_i8_jtile - 1) / q4k_hc_gr_dots_i8_jtile);
+            const unsigned gx_f  = (unsigned) (a.n_embd / 8);
+            const size_t   lds_d = q4k_hc_gr_dots_i8_lds(rb);
+            const size_t   lds_f = q4k_hc_gr_fin_i8_lds(rb, a.n_rank);
+            auto launch_pair     = [&](auto * kd, auto * kf) {
+                Q4_LAUNCH(kd, dim3(gx_d, 1u, 1u), dim3((unsigned) q4k_hc_gr_dots_i8_nt), lds_d, s, c);
+                Q4G_CHECK(Q4G(GetLastError)());
+                Q4_LAUNCH(kf, dim3(gx_f, 1u, 1u), dim3((unsigned) q4k_hc_gr_fin_i8_nt), lds_f, s, c);
+                Q4G_CHECK(Q4G(GetLastError)());
+            };
+            switch (rb) {
+                case 1:
+                    launch_pair(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 1>,
+                                &q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 1>);
+                    break;
+                case 2:
+                    launch_pair(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 2>,
+                                &q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 2>);
+                    break;
+                case 3:
+                    launch_pair(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 3>,
+                                &q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 3>);
+                    break;
+                case 4:
+                    launch_pair(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 4>,
+                                &q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 4>);
+                    break;
+                default:
+                    launch_pair(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 8>,
+                                &q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 8>);
+                    break;
+            }
+        }
+        return;
+    }
+    if (a.T >= 16 && (a.n_embd & 63) == 0 && (a.n_rank & 15) == 0 && a.n_rank <= 4 * a.n_embd &&
+        q4g_hc_tc_supported()) {
+        if (a.fold_apply) {
+            auto * kn = &q4k_hc_prefill_norm_entry<q4k_hc_tc_nt, true>;
+            Q4_LAUNCH(kn, dim3(4u, (unsigned) a.T, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, a);
+        } else {
+            auto * kn = &q4k_hc_prefill_norm_entry<q4k_hc_tc_nt, false>;
+            Q4_LAUNCH(kn, dim3(4u, (unsigned) a.T, 1u), dim3((unsigned) q4k_hc_tc_nt), 16u * sizeof(float), s, a);
+        }
+        Q4G_CHECK(Q4G(GetLastError)());
+        auto * kd = &q4k_hc_prefill_down_tc_entry<q4k_hc_tc_nt>;
+        Q4_LAUNCH(kd, dim3((unsigned) ((M + 31) / 32), (unsigned) ((a.T + 63) / 64), 1u),
+                  dim3((unsigned) q4k_hc_tc_nt), q4k_hc_tc_down_lds(), s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        auto * ku = &q4k_hc_prefill_up_tc_entry<q4k_hc_tc_nt>;
+        Q4_LAUNCH(ku, dim3((unsigned) (a.n_embd / 64), (unsigned) ((a.T + 63) / 64), 1u),
+                  dim3((unsigned) q4k_hc_tc_nt), q4k_hc_tc_up_lds(), s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+    for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+        const int32_t tn = a.T - t0 < 8 ? a.T - t0 : 8;
+        q4a_hc_fused  c  = a;
+        c.T              = tn;
+        c.res            = a.res + (size_t) t0 * 4u * (size_t) a.n_embd;
+        if (a.fold_apply) {
+            c.y_prev   = a.y_prev + (size_t) t0 * (size_t) a.n_embd;
+            c.inj_prev = a.inj_prev + (size_t) t0 * 4u;
+        }
+        if (a.inject != nullptr) {
+            c.inject = a.inject + (size_t) t0 * 4u;
+        }
+        c.mixed = a.mixed + (size_t) t0 * (size_t) a.n_embd;
+
+        const int      rb    = tn <= 1 ? 1 : tn <= 2 ? 2 : tn <= 3 ? 3 : tn <= 4 ? 4 : 8;
+        const unsigned gx_d  = (unsigned) (((M + q4k_hc_gr_jtile - 1) / q4k_hc_gr_jtile) * 4 + 4);
+        const unsigned gx_f  = (unsigned) (a.n_embd / (4 * q4k_hc_gr_ctile));
+        const size_t   lds_d = q4k_hc_gr_dots_lds(rb);
+        const size_t   lds_f = q4k_hc_gr_fin_lds(rb, a.n_rank);
+        auto launch_pair     = [&](auto * kd, auto * kf) {
+            Q4_LAUNCH(kd, dim3(gx_d, 1u, 1u), dim3((unsigned) q4k_hc_gr_dots_nt), lds_d, s, c);
+            Q4G_CHECK(Q4G(GetLastError)());
+            Q4_LAUNCH(kf, dim3(gx_f, 1u, 1u), dim3((unsigned) q4k_hc_gr_fin_nt), lds_f, s, c);
+            Q4G_CHECK(Q4G(GetLastError)());
+        };
+        if (a.fold_apply) {
+            switch (rb) {
+                case 1:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 1, true>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 1, true>);
+                    break;
+                case 2:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 2, true>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 2, true>);
+                    break;
+                case 3:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 3, true>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 3, true>);
+                    break;
+                case 4:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 4, true>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 4, true>);
+                    break;
+                default:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 1, 8, true>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 8, true>);
+                    break;
+            }
+        } else {
+            switch (rb) {
+                case 1:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 1, false>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 1, false>);
+                    break;
+                case 2:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 2, false>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 2, false>);
+                    break;
+                case 3:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 3, false>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 3, false>);
+                    break;
+                case 4:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 4, false>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 4, false>);
+                    break;
+                default:
+                    launch_pair(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 1, 8, false>,
+                                &q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 8, false>);
+                    break;
+            }
+        }
+    }
+}
+
+void q4g_hc_fused_check() {
+    q4g_check_kernel(&q4k_hc_repack_up_entry<q4k_hc_repack_nt>, q4k_hc_repack_nt, "q4k_hc_repack_up<256>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 1, false>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<1,0>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 2, false>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<2,0>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 3, false>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<3,0>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 4, false>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<4,0>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 1, 8, false>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<8,0>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 1, true>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<1,1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 2, true>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<2,1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 3, true>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<3,1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 2, 4, true>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<4,1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_entry<q4k_hc_gr_dots_nt, 1, 8, true>, q4k_hc_gr_dots_nt, "q4k_hc_gr_dots<8,1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 1, false>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<1,0>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 2, false>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<2,0>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 3, false>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<3,0>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 4, false>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<4,0>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 8, false>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<8,0>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 1, true>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<1,1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 2, true>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<2,1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 3, true>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<3,1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 4, true>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<4,1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_entry<q4k_hc_gr_fin_nt, 1, 8, true>, q4k_hc_gr_fin_nt, "q4k_hc_gr_fin<8,1>");
+    q4g_check_kernel(&q4k_hc_prefill_norm_entry<q4k_hc_tc_nt, false>, q4k_hc_tc_nt, "q4k_hc_prefill_norm<0>");
+    q4g_check_kernel(&q4k_hc_prefill_norm_entry<q4k_hc_tc_nt, true>, q4k_hc_tc_nt, "q4k_hc_prefill_norm<1>");
+    q4g_check_kernel(&q4k_hc_prefill_down_tc_entry<q4k_hc_tc_nt>, q4k_hc_tc_nt, "q4k_hc_prefill_down_tc");
+    q4g_check_kernel(&q4k_hc_prefill_up_tc_entry<q4k_hc_tc_nt>, q4k_hc_tc_nt, "q4k_hc_prefill_up_tc");
+    q4g_prefer_smem(&q4k_hc_prefill_up_tc_entry<q4k_hc_tc_nt>);
+    q4g_check_kernel(&q4k_hc_norm_i8_entry<q4k_hc_tc_nt, false>, q4k_hc_tc_nt, "q4k_hc_norm_i8<0>");
+    q4g_check_kernel(&q4k_hc_norm_i8_entry<q4k_hc_tc_nt, true>, q4k_hc_tc_nt, "q4k_hc_norm_i8<1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 1>, q4k_hc_gr_dots_i8_nt, "q4k_hc_gr_dots_i8<1>");
+    q4g_check_kernel(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 2>, q4k_hc_gr_dots_i8_nt, "q4k_hc_gr_dots_i8<2>");
+    q4g_check_kernel(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 3>, q4k_hc_gr_dots_i8_nt, "q4k_hc_gr_dots_i8<3>");
+    q4g_check_kernel(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 4>, q4k_hc_gr_dots_i8_nt, "q4k_hc_gr_dots_i8<4>");
+    q4g_check_kernel(&q4k_hc_gr_dots_i8_entry<q4k_hc_gr_dots_i8_nt, 8>, q4k_hc_gr_dots_i8_nt, "q4k_hc_gr_dots_i8<8>");
+    q4g_check_kernel(&q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 1>, q4k_hc_gr_fin_i8_nt, "q4k_hc_gr_fin_i8<1>");
+    q4g_check_kernel(&q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 2>, q4k_hc_gr_fin_i8_nt, "q4k_hc_gr_fin_i8<2>");
+    q4g_check_kernel(&q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 3>, q4k_hc_gr_fin_i8_nt, "q4k_hc_gr_fin_i8<3>");
+    q4g_check_kernel(&q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 4>, q4k_hc_gr_fin_i8_nt, "q4k_hc_gr_fin_i8<4>");
+    q4g_check_kernel(&q4k_hc_gr_fin_i8_entry<q4k_hc_gr_fin_i8_nt, 8>, q4k_hc_gr_fin_i8_nt, "q4k_hc_gr_fin_i8<8>");
+    q4g_check_kernel(&q4k_hc_prefill_down_i8_entry<q4k_hc_tc_nt>, q4k_hc_tc_nt, "q4k_hc_prefill_down_i8");
+    q4g_check_kernel(&q4k_hc_prefill_up_i8_entry<q4k_hc_tc_nt>, q4k_hc_tc_nt, "q4k_hc_prefill_up_i8");
+    q4g_prefer_smem(&q4k_hc_prefill_down_i8_entry<q4k_hc_tc_nt>);
+    q4g_prefer_smem(&q4k_hc_prefill_up_i8_entry<q4k_hc_tc_nt>);
+}

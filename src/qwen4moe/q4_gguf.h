@@ -46,6 +46,16 @@ enum ggml_type_id : uint32_t {
     T_COUNT = 44,
 };
 
+// EXL3 trellis weights (q4_exl3.h, docs/qwen4moe/EXL3.md): not GGUF types, so their ids lie above the GGUF range.
+// T_EXL3_BASE + K is a matrix of K bits a weight (1..8): every 16 inputs of an output cost 2K bytes, so row_bytes()
+// times the outputs is a slice's trellis. T_EXL3_RING + K is an n-gram table of trellis rings: a row of ne0 values is
+// an FP16 scale and ne0 * K bits.
+constexpr uint32_t T_EXL3_BASE = 0x100;
+constexpr uint32_t T_EXL3_RING = 0x110;
+inline bool is_exl3_type(uint32_t t) { return t > T_EXL3_BASE && t <= T_EXL3_BASE + 8; }
+inline bool is_exl3_ring_type(uint32_t t) { return t > T_EXL3_RING && t <= T_EXL3_RING + 8; }
+inline int  exl3_bits(uint32_t t) { return is_exl3_type(t) ? (int) (t - T_EXL3_BASE) : (int) (t - T_EXL3_RING); }
+
 struct type_info {
     const char * name;
     int64_t      block;  // elements per block
@@ -74,15 +84,19 @@ struct gguf_kv {
     std::vector<std::string> strs;  // string array
 };
 
+struct exl3_side;  // q4_exl3.h
+
 struct gguf_tensor {
     std::string     name;
     uint32_t        n_dims = 0;
     int64_t         ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
     uint32_t        type   = 0;             // ggml type id
     uint64_t        offset = 0;             // offset in its part's data section
+    uint64_t        file_offset = 0;        // byte offset from start of part_path(part) (GGUF; 0 if in-memory)
     uint32_t        part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t * data   = nullptr;       // mapped bytes
     uint64_t        nbytes = 0;
+    const exl3_side * x3 = nullptr;  // an EXL3 tensor's side data (q4_exl3.h), else null
 
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
@@ -112,6 +126,12 @@ public:
     static std::unique_ptr<gguf_model_file> open(const std::vector<std::string> & paths);
     // Opens one file on its own: split keys are not followed (a part of a split model reads as that part alone).
     static std::unique_ptr<gguf_model_file> open_file(const std::string & path);
+    // Opens an EXL3 model directory (exllamav3's safetensors; q4_exl3.h) as the qwen4exp GGUF it stands for: the
+    // metadata llama.cpp's converter would write, and the tensors under their GGUF names - those it stores
+    // unquantized as they are or converted to F32, the trellis matrices as EXL3 tensors. open() and open_file() take
+    // such a directory too (or its config.json). Throws q4::error.
+    static std::unique_ptr<gguf_model_file> open_exl3(const std::string & dir);
+    bool is_exl3() const { return exl3_; }  // a model directory read through open_exl3()
     ~gguf_model_file();
 
     gguf_model_file(const gguf_model_file &) = delete;
@@ -119,7 +139,8 @@ public:
 
     uint32_t            version() const { return version_; }
     const std::string & path() const { return path_; }
-    size_t              n_parts() const { return parts_.size(); }  // files read (a skipped part is not one)
+    size_t              n_parts() const { return exl3_ ? part_paths_.size() : parts_.size(); }  // files read (a
+                                                         // skipped part is not one; EXL3: its safetensors files)
     const std::string & part_path(size_t i) const { return part_paths_.at(i); }
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
@@ -156,6 +177,10 @@ public:
 
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
+    // Locates expert e (eb bytes) of a 3-D expert tensor on disk (part index for part_path() and byte offset), for
+    // O_DIRECT / unbuffered drive-tier reads. Works for both GGUF and EXL3 safetensors; returns false if not file-backed.
+    bool locate_expert(const gguf_tensor & t, uint64_t e, uint64_t eb,
+                       uint32_t & part_out, uint64_t & file_off_out) const;
 
 private:
     gguf_model_file() = default;
@@ -172,6 +197,8 @@ private:
     std::unordered_map<std::string, size_t>      kv_index_;
     std::vector<gguf_tensor>                     tensors_;
     std::unordered_map<std::string, size_t>      tensor_index_;
+    bool                                         exl3_ = false;
+    std::shared_ptr<void>                        keep_;  // what open_exl3's tensors point into (mappings, buffers)
 };
 
 // The names of the regular files in a directory (UTF-8 on every OS), sorted; empty when it cannot be read.

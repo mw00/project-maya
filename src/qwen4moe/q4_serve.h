@@ -135,7 +135,9 @@ struct serve_options {
     std::function<void(const std::string &)> on_hang;
     // Drafting (8; q4_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
-    draft_params         draft;
+    draft_params           draft;
+    std::vector<drafter *> ext_drafters;      // external drafters (--draft-model / --dflash) passed to spec_decoder::more
+    std::string            ext_drafter_name;  // non-empty: INFO dflash=1 (or external drafter label)
 
     // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
     // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,

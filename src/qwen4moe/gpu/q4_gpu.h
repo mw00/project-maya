@@ -712,6 +712,203 @@ Q4_DEV float q4_softplus(float x) {
     return x > 20.0f ? x : q4_log1pf(q4_expf(x));
 }
 
+// Fast-path intrinsics (non-canonical paths only, guarded so CUDA, HIP, SYCL and the emulation all build).
+Q4_DEV float q4_rsqrtf(float x) {
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+    return rsqrtf(x);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::rsqrt(x);
+#else
+    return 1.0f / q4_sqrtf(x);
+#endif
+}
+
+Q4_DEV float q4_fast_expf(float x) {
+#if defined(Q4_GPU_CUDA)
+    return __expf(x);
+#else
+    return q4_expf(x);
+#endif
+}
+
+Q4_DEV float q4_fast_sigmoid(float x) {
+    return 1.0f / (1.0f + q4_fast_expf(-x));
+}
+
+Q4_DEV float q4_fast_silu(float x) {
+    return x * q4_fast_sigmoid(x);
+}
+
+// Unsigned byte dot product: sum of the four uint8 products of a and b, plus c (fast EXL3 MUL1 decode).
+Q4_DEV uint32_t q4_dp4a_u32(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    uint32_t d;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    return c + (a & 0xffu) * (b & 0xffu) + ((a >> 8) & 0xffu) * ((b >> 8) & 0xffu) +
+           ((a >> 16) & 0xffu) * ((b >> 16) & 0xffu) + ((a >> 24) & 0xffu) * ((b >> 24) & 0xffu);
+#endif
+}
+
+// Right funnel shift of (hi : lo) by shift bits (0 <= shift < 32).
+Q4_DEV uint32_t q4_fshf_r(uint32_t lo, uint32_t hi, int shift) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __funnelshift_r(lo, hi, (unsigned) shift);
+#else
+    return shift == 0 ? lo : (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> shift);
+#endif
+}
+
+// Compile-time immediate right funnel shift of (hi : lo) by SHIFT bits (0 <= SHIFT < 32).
+template <int SHIFT>
+Q4_DEV uint32_t q4_fshf_imm(uint32_t lo, uint32_t hi) {
+    if constexpr (SHIFT == 0) {
+        return lo;
+    } else {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+        uint32_t r;
+        asm("shf.r.wrap.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(lo), "r"(hi), "n"(SHIFT));
+        return r;
+#else
+        return (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> SHIFT);
+#endif
+    }
+}
+
+// Unsigned 16-bit bitfield extract at bit position pos.
+template <int POS>
+Q4_DEV uint32_t q4_bfe16(uint32_t x) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    uint32_t r;
+    asm("bfe.u32 %0, %1, %2, 16;" : "=r"(r) : "r"(x), "n"(POS));
+    return r;
+#else
+    return (x >> POS) & 0xffffu;
+#endif
+}
+
+Q4_DEV uint32_t q4_shfl_u32(const q4_item & it, uint32_t v, int src) {
+    return (uint32_t) q4_shfl(it, (int) v, src);
+}
+
+Q4_DEV void q4_threadfence() {
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP) || defined(Q4_GPU_EMU)
+    __threadfence();
+#elif defined(Q4_GPU_SYCL)
+    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+#endif
+}
+
+Q4_DEV float q4_ldcg_f32(const float * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __ldcg(p);
+#else
+    return *p;
+#endif
+}
+
+#if !defined(Q4_GPU_SYCL)
+// Cache-streaming (evict-first) global loads for single-use weights.
+Q4_DEV uint32_t q4_ldcs_u32(const uint32_t * p) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __ldcs(p);
+#    else
+    return *p;
+#    endif
+}
+
+Q4_DEV uint2 q4_ldcs_u2(const uint2 * p) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __ldcs(p);
+#    else
+    return *p;
+#    endif
+}
+
+Q4_DEV uint4 q4_ldcs_u4(const uint4 * p) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+#    else
+    return *p;
+#    endif
+}
+
+// System-scope acquire/release and L1-bypassing loads for zero-copy host-mapped GPU<->CPU / peer synchronization.
+Q4_DEV void q4_st_rel_sys_u32(uint32_t * p, uint32_t v) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.sys;\n\t"
+                 "st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v)
+                 : "memory");
+#    else
+    *p = v;
+#    endif
+}
+
+Q4_DEV uint32_t q4_ld_acq_sys_u32(const uint32_t * p) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#    else
+    return *p;
+#    endif
+}
+
+Q4_DEV float4 q4_ld_cv_f4(const float4 * p) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+#    else
+    return *p;
+#    endif
+}
+
+// Unpack two packed IEEE FP16 values in one uint32 to float2.
+Q4_DEV float2 q4_f16x2_to_f32x2(uint32_t pk) {
+#    if defined(Q4_GPU_CUDA)
+    __half2 h;
+    memcpy(&h, &pk, 4);
+    return __half22float2(h);
+#    else
+    return make_float2(q4_f16_to_f32((uint16_t) (pk & 0xffffu)), q4_f16_to_f32((uint16_t) (pk >> 16)));
+#    endif
+}
+
+// Pack two float values as two IEEE FP16 values in one uint32 (round to nearest even).
+Q4_DEV uint32_t q4_f32x2_to_f16x2(float a, float b) {
+#    if defined(Q4_GPU_CUDA)
+    const __half2 h = __floats2half2_rn(a, b);
+    uint32_t      pk;
+    memcpy(&pk, &h, 4);
+    return pk;
+#    else
+    return (uint32_t) q4_f32_to_f16(a) | ((uint32_t) q4_f32_to_f16(b) << 16);
+#    endif
+}
+
+// Fused IEEE FP16x2 multiply-add on packed uint32_t half2 values: a * b + c (RN).
+Q4_DEV uint32_t q4_hfma2_u32(uint32_t a, uint32_t b, uint32_t c) {
+#    if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+    uint32_t r;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#    else
+    const float2 fa = q4_f16x2_to_f32x2(a);
+    const float2 fb = q4_f16x2_to_f32x2(b);
+    const float2 fc = q4_f16x2_to_f32x2(c);
+    return q4_f32x2_to_f16x2(fa.x * fb.x + fc.x, fa.y * fb.y + fc.y);
+#    endif
+}
+#endif
+
 // ----------------------------------------------------------------------------------------------------------------
 // host side (CUDA, HIP, emulation): the runtime API under one prefix, errors, device facts. The SYCL runtime side is
 // in src/qwen4moe/sycl/.
@@ -772,13 +969,13 @@ inline q4g_error_t q4g_free_host(void * p) {
 // hipHostMalloc with hipHostMallocMapped)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif
@@ -851,6 +1048,20 @@ inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
                                  std::to_string(a.maxThreadsPerBlock) + " threads per work-group on this device, not " +
                                  std::to_string(nt));
     }
+}
+
+// Hint CUDA devices with configurable L1/SMEM carveout (sm_70+) to favor shared memory for large-tile Tensor-Core
+// kernels so 2-3 work-groups can stay resident per SM instead of being capped to 1 at the default 64 KiB carveout.
+template <class Kernel>
+inline void q4g_prefer_smem(Kernel * kernel) {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (Q4G(FuncSetAttribute)((const void *) kernel, Q4G(FuncAttributePreferredSharedMemoryCarveout), 100) !=
+        Q4G(Success)) {
+        (void) Q4G(GetLastError)();
+    }
+#    else
+    (void) kernel;
+#    endif
 }
 
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
