@@ -792,6 +792,47 @@ Q4_DEV void q4k_gemvf(const q4_item & it, unsigned char * lds, const q4a_gemvf &
     }
 }
 
+#if defined(Q4_GPU_CUDA)
+// Direct-load 0-SMEM, 0-barrier T=1 fast GEMV for large-output quantized matrices (e.g. lm_head Q4_K / Q6_K).
+// Computes the exact same 16-lane u = l, l+16, ... integer dot chain and q4_sum16 reduction as q4k_gemvf (G = 1),
+// keeping bit-identical logits while avoiding the 18 KB staging buffer and CTA barriers.
+template <int NT, uint32_t TYPE, int P>
+Q4_DEV void q4k_gemvf_direct(const q4_item & it, const q4a_mm & a) {
+    using D = q4d<TYPE>;
+    using Q = q4fq<TYPE>;
+    static_assert(NT == 64, "q4k_gemvf_direct: NT is 64 (4 groups of 16)");
+    static_assert(P == 1 || P == 2, "q4k_gemvf_direct: P is 1 or 2");
+    static_assert(Q::ok, "q4k_gemvf_direct: integer decoder required");
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       r    = (NT / 16) * it.bx() + q4_group16(it);
+    if (base == nullptr || r >= a.w.n_out) {
+        return;
+    }
+    const int       l    = q4_lane16(it);
+    const int       n    = a.w.n_in;
+    const int       nb   = n / 32;
+    const int       xoff = P * (n / 4);
+    const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+    const float *   xr   = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx;
+    const float *   ds   = xr + xoff;
+    float           acc  = 0.0f;
+    for (int u = l; u < nb; u += 16) {
+        const int e0 = 32 * u;
+        int       c[8];
+        float     sc[Q::NS];
+        float     off = 0.0f;
+        Q::run(row + (uint64_t) (e0 / D::QK) * (uint32_t) D::BYTES, e0 % D::QK, c, sc, off);
+        const int * q = (const int *) xr + 8 * P * u;
+        const float v = q4f_unit_dot<Q, P>(c, sc, off, q, Q::OFF ? ds[nb + u] : 0.0f);
+        acc           = q4_fma(ds[u], v, acc);
+    }
+    const float sum = q4_sum16(it, acc);
+    if (l == 0) {
+        q4k_mm_store<TYPE>(a, r, 0, sum);
+    }
+}
+#endif
+
 // ----------------------------------------------------------------------------------------------------------------
 // the routed experts at T <= 8 (the decode MoE, 4.7): the integer body above, one work-group per 16-row tile of an
 // expert matrix and one token, the k_il slots of the token looped inside the work-group in slot order (no atomics,

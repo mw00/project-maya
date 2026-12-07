@@ -2705,7 +2705,19 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    gl = gpu_list(cfg)
+    if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
+        # child_env exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so the engine sees
+        # runtime ordinals 0..N-1.  Remap legacy configs that stored physical card ids (e.g. --gpus 1,2) and add
+        # --gpus when absent.
+        vis = ",".join(str(i) for i in range(len(gl)))
+        if "--gpus" in args:
+            idx = args.index("--gpus")
+            if idx + 1 < len(args):
+                args[idx + 1] = vis
+        else:
+            args += ["--gpus", vis]
+    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
@@ -8783,7 +8795,7 @@ def main() -> int:
                   if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
-        if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "qwen4moe"):
+        if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
             print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
         mixed = mixed_gpus.config_of(cfg)   # (opt-in: an NVIDIA card beside the AMD GPU runs the first layers)

@@ -11,7 +11,7 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_gu_swiglu_entry(const q4a_moevf g
     q4k_moevf_gu_swiglu<NT, TYPE, P>(q4_item(), lds, g, up);
 }
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
 template <int NT, uint32_t TYPE, int P>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_gu_swiglu_cu_entry(const q4a_moevf g, const q4_wdesc up) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -27,7 +27,7 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_down_cu_entry(const q4a_moevf g) 
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec) {
     q4f_moe_check(g, prec, "moevf_rows");
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     const bool align_ok = (g.mm.w.row_bytes & 1u) == 0u &&
                           (g.mm.w.type != q4::T_Q4_K || (g.mm.w.row_bytes & 3u) == 0u) &&
                           (g.mm.w.type != q4::T_IQ1_M || (g.mm.w.row_bytes & 3u) == 0u);
@@ -41,7 +41,7 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
         k = prec == 2 ? &q4k_moevf_gu_swiglu_cu_entry<q4k_moef_gu_cu_nt, q4::T_##T, 2>                                  \
                       : &q4k_moevf_gu_swiglu_cu_entry<q4k_moef_gu_cu_nt, q4::T_##T, 1>;                                 \
         break;
-            Q4_MOEF_TYPES(Q4_CASE)
+            Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
             default: throw q4::error("q4g_moef_gu_swiglu: unsupported type");
         }
@@ -56,7 +56,7 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
     void (*k)(const q4a_moevf, const q4_wdesc) = nullptr;
     switch (g.mm.w.type) {
 #define Q4_CASE(T)                                                                                                      case q4::T_##T:                                                                                                         k = prec == 2 ? &q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>                                                              : &q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>;                                               break;
-        Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_AMPERE_TYPES(Q4_CASE)
+        Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: throw q4::error("q4g_moef_gu_swiglu: unsupported type");
     }
@@ -66,7 +66,7 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
 
 
 bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     if ((row_bytes & 1u) != 0u) {
         return false;
     }
@@ -75,7 +75,7 @@ bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes) {
     }
     switch (type) {
 #define Q4_CASE(T) case q4::T_##T: return true;
-        Q4_MOEF_TYPES(Q4_CASE)
+        Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: return false;
     }
@@ -87,7 +87,7 @@ bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes) {
 }
 
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     q4f_moe_check(g, prec, "moevf_down");
     const unsigned gx = (unsigned) ((g.mm.w.n_out + 3) / 4);
     const unsigned gy = (unsigned) g.mm.T;
@@ -98,7 +98,7 @@ void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec) {
         k = prec == 2 ? &q4k_moevf_down_cu_entry<q4k_moef_down_cu_nt, q4::T_##T, 2>                                     \
                       : &q4k_moevf_down_cu_entry<q4k_moef_down_cu_nt, q4::T_##T, 1>;                                    \
         break;
-        Q4_MOEF_TYPES(Q4_CASE)
+        Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: throw q4::error("q4g_moef_down_cu: unsupported type");
     }
@@ -232,8 +232,12 @@ void q4g_moef_check() {
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_moe_iq4xs_up_entry, q4m_iq4xs_nt, "q4k_moe_iq4xs_up");
 #endif
-#define Q4_CASE(T)                                                                                                      q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 1>");                                                            q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>, Q4_GEMV_NT,                                                   "q4k_moevf_gu_swiglu<256, " #T ", 2>");
-    Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_AMPERE_TYPES(Q4_CASE)
+#define Q4_CASE(T)                                                                                                      \
+    q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 1>, Q4_GEMV_NT,                                  \
+                     "q4k_moevf_gu_swiglu<256, " #T ", 1>");                                                            \
+    q4g_check_kernel(&q4k_moevf_gu_swiglu_entry<Q4_GEMV_NT, q4::T_##T, 2>, Q4_GEMV_NT,                                  \
+                     "q4k_moevf_gu_swiglu<256, " #T ", 2>");
+    Q4_MOEF_TYPES(Q4_CASE) Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
     q4g_check_kernel(&q4k_moef_q4k_up_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_up<1>");
     q4g_check_kernel(&q4k_moef_q4k_up_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_up<2>");
@@ -241,7 +245,7 @@ void q4g_moef_check() {
     q4g_check_kernel(&q4k_moef_q4k_down_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_down<1>");
     q4g_check_kernel(&q4k_moef_q4k_down_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_down<2>");
     q4g_check_kernel(&q4k_moef_q4k_down_entry<4>, Q4_GEMV_NT, "q4k_moef_q4k_down<4>");
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
 #define Q4_CASE_CU(T)                                                                                                   \
     q4g_check_kernel(&q4k_moevf_gu_swiglu_cu_entry<q4k_moef_gu_cu_nt, q4::T_##T, 1>, q4k_moef_gu_cu_nt,                 \
                      "q4k_moevf_gu_swiglu_cu<128, " #T ", 1>");                                                         \
@@ -251,7 +255,7 @@ void q4g_moef_check() {
                      "q4k_moevf_down_cu<64, " #T ", 1>");                                                               \
     q4g_check_kernel(&q4k_moevf_down_cu_entry<q4k_moef_down_cu_nt, q4::T_##T, 2>, q4k_moef_down_cu_nt,                  \
                      "q4k_moevf_down_cu<64, " #T ", 2>");
-    Q4_MOEF_TYPES(Q4_CASE_CU)
+    Q4_MOEF_TYPES(Q4_CASE_CU) Q4_MOEF_EXTRA_TYPES(Q4_CASE_CU)
 #undef Q4_CASE_CU
 #endif
 }

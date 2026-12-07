@@ -9,6 +9,7 @@
 #include "q4_quant.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -170,16 +171,76 @@ const char * q4w_tier_name(q4w_tier t) {
     return "?";
 }
 
+bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    if (a->n_dims != b->n_dims || std::memcmp(a->ne, b->ne, sizeof(a->ne)) != 0) {
+        return false;
+    }
+    if (a->type == b->type && a->nbytes == b->nbytes && a->data && b->data && a->nbytes <= (64ull << 20)) {
+        return std::memcmp(a->data, b->data, (size_t) a->nbytes) == 0;
+    }
+    if (a->n_dims != 2 || !a->data || !b->data) {
+        return false;
+    }
+    const int64_t n_in  = a->ne[0];
+    const int64_t n_out = a->ne[1];
+    if (n_in <= 0 || n_out <= 0 || !q4::quant_can_dequantize(a->type) || !q4::quant_can_dequantize(b->type)) {
+        return false;
+    }
+    const size_t rb_a = q4::row_bytes(a->type, n_in);
+    const size_t rb_b = q4::row_bytes(b->type, n_in);
+    if (rb_a == 0 || rb_b == 0) {
+        return false;
+    }
+    std::vector<float> ra((size_t) n_in), rb((size_t) n_in);
+    const int64_t      samples = std::min<int64_t>(n_out, 32);
+    for (int64_t s = 0; s < samples; ++s) {
+        const int64_t row = (samples == 1) ? 0 : (s * (n_out - 1)) / (samples - 1);
+        q4::dequantize_row(a->type, a->data + (size_t) row * rb_a, ra.data(), n_in);
+        q4::dequantize_row(b->type, b->data + (size_t) row * rb_b, rb.data(), n_in);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int64_t j = 0; j < n_in; ++j) {
+            dot += (double) ra[(size_t) j] * (double) rb[(size_t) j];
+            na += (double) ra[(size_t) j] * (double) ra[(size_t) j];
+            nb += (double) rb[(size_t) j] * (double) rb[(size_t) j];
+        }
+        if (na == 0.0 && nb == 0.0) {
+            continue;
+        }
+        if (na == 0.0 || nb == 0.0) {
+            return false;
+        }
+        const double cos_sim    = dot / std::sqrt(na * nb);
+        const double norm_ratio = std::sqrt(na / nb);
+        if (cos_sim < 0.99 || norm_ratio < 0.95 || norm_ratio > 1.05) {
+            return false;
+        }
+    }
+    return true;
+}
+
 q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     const q4::hparams &       hp = m.hp();
     const q4::model_tensors & w  = m.w();
 
     q4w_plan p;
     p.m       = &m;
-    p.n_dev   = opt.budget.empty() ? 1 : (int) opt.budget.size();
+    p.n_dev   = !opt.budget.empty()       ? (int) opt.budget.size()
+                : !opt.layer_counts.empty() ? (int) opt.layer_counts.size()
+                : !opt.split.empty()        ? (int) opt.split.size()
+                                            : 1;
     p.n_layer = hp.n_layer;
     if (!opt.split.empty() && (int) opt.split.size() != p.n_dev) {
         throw error("q4w_make_plan: " + std::to_string(opt.split.size()) + " split proportions for " +
+                    std::to_string(p.n_dev) + " devices");
+    }
+    if (!opt.layer_counts.empty() && (int) opt.layer_counts.size() != p.n_dev) {
+        throw error("q4w_make_plan: " + std::to_string(opt.layer_counts.size()) + " layer counts for " +
                     std::to_string(p.n_dev) + " devices");
     }
     if (!opt.max_alloc.empty() && (int) opt.max_alloc.size() != p.n_dev) {
@@ -292,6 +353,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // ---- the globals (q4_ref.cpp:454-463)
     p.host.tok_embd  = b.mat(w.tok_embd, -1);
     p.host.output    = b.mat(w.output, -1);
+    if (opt.mtp) {
+        const q4::gguf_tensor * mo = w.mtp_output;
+        if (!mo || q4w_same_matrix(mo, w.output)) {
+            mo = w.output;
+        }
+        p.host.mtp_output = b.mat(mo, -1);
+    }
     p.host.head_norm = b.vec(w.hc_head_norm, -1);
     p.host.head_down = b.mat(w.hc_head_down, -1);
     p.host.head_up   = b.mat(w.hc_head_up, -1);
@@ -348,14 +416,38 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     const uint64_t embd_bytes = embd != nullptr && !w.output_tied ? alloc_bytes(*embd) : 0;
-    if (n_dev > 1) {
+    uint64_t       mtp_bytes  = 0;
+    for (uint32_t il = p.n_layer; il < p.n_planned; ++il) {
+        mtp_bytes += fixed[il] + routed[il];
+    }
+    if (!opt.layer_counts.empty()) {
+        uint64_t sum = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            if (opt.layer_counts[(size_t) d] < 0) {
+                throw error("q4w_make_plan: layer count for device " + std::to_string(d) + " is negative");
+            }
+            sum += (uint64_t) opt.layer_counts[(size_t) d];
+        }
+        if (sum != p.n_layer) {
+            throw error("q4w_make_plan: layer counts sum to " + std::to_string(sum) + ", the model has " +
+                        std::to_string(p.n_layer) + " layers");
+        }
+        uint32_t il = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            for (int c = 0; c < opt.layer_counts[(size_t) d]; ++c) {
+                p.layer_dev[il++] = d;
+            }
+        }
+    } else if (n_dev > 1) {
         std::vector<double> share((size_t) n_dev, 0.0);
         for (int d = 0; d < n_dev; ++d) {
             if (!opt.split.empty()) {
                 share[(size_t) d] = opt.split[(size_t) d] > 0.0f ? (double) opt.split[(size_t) d] : 0.0;
+            } else if (opt.budget.empty()) {
+                share[(size_t) d] = 1.0;
             } else {
-                uint64_t shared = d == p.head_dev ? head_bytes : 0;
-                if (d == 0) {
+                uint64_t shared = d == p.head_dev ? head_bytes + mtp_bytes : 0;
+                if (d == 0 && opt.embd != 0) {
                     shared += embd_bytes;
                 }
                 share[(size_t) d] = opt.budget[(size_t) d] > shared ? (double) (opt.budget[(size_t) d] - shared) : 0.0;
@@ -462,30 +554,35 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
-    uint64_t ram_left = opt.ram_experts;
-    for (int d = 0; d < n_dev; ++d) {
-        for (uint32_t x : order) {
-            {
-                const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
-                if (p.layer_dev[il] != d) {
-                    continue;
-                }
-                const uint64_t eb = eb_exact[il];
-                q4w_tier &     tr = p.host.layers[il].expert_tier[e];
-                if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
-                    tr = q4w_tier::vram;
-                    if (room[(size_t) d] != UINT64_MAX) {
-                        room[(size_t) d] -= eb_slot[il];
-                    }
-                } else if (eb <= ram_left) {
-                    tr = q4w_tier::ram;
-                    ram_left -= eb;
-                    p.ram_bytes += eb;
-                } else {
-                    tr = q4w_tier::file;
-                    p.file_bytes += eb;
-                }
+    // Pass 1: fill each device's VRAM room in hot order; Pass 2: fill the global RAM tier in hot order, rest to file.
+    for (uint32_t il = 0; il < p.n_planned; ++il) {
+        p.host.layers[il].expert_tier.assign((size_t) p.host.layers[il].n_expert, q4w_tier::file);
+    }
+    for (uint32_t x : order) {
+        const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+        const int      d  = p.layer_dev[il];
+        if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
+            p.host.layers[il].expert_tier[e] = q4w_tier::vram;
+            if (room[(size_t) d] != UINT64_MAX) {
+                room[(size_t) d] -= eb_slot[il];
             }
+        }
+    }
+    uint64_t ram_left = opt.ram_experts;
+    for (uint32_t x : order) {
+        const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+        q4w_tier &     tr = p.host.layers[il].expert_tier[e];
+        if (tr == q4w_tier::vram) {
+            continue;
+        }
+        const uint64_t eb = eb_exact[il];
+        if (eb <= ram_left) {
+            tr = q4w_tier::ram;
+            ram_left -= eb;
+            p.ram_bytes += eb;
+        } else {
+            tr = q4w_tier::file;
+            p.file_bytes += eb;
         }
     }
 
@@ -782,11 +879,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         }
         p.dev.layers.push_back(L);
     }
-    p.dev.tok_embd  = mat(p.host.tok_embd);
-    p.dev.output    = mat(p.host.output);
-    p.dev.head_down = mat(p.host.head_down);
-    p.dev.head_up   = mat(p.host.head_up);
-    p.dev.head_norm = vec(p.host.head_norm);
+    p.dev.tok_embd   = mat(p.host.tok_embd);
+    p.dev.output     = mat(p.host.output);
+    p.dev.mtp_output = mat(p.host.mtp_output);
+    p.dev.head_down  = mat(p.host.head_down);
+    p.dev.head_up    = mat(p.host.head_up);
+    p.dev.head_norm  = vec(p.host.head_norm);
     p.uploaded      = true;
 }
 

@@ -34,12 +34,20 @@
 #include <vector>
 
 struct q4_mem_knobs {
-    uint64_t    vram_cap         = 0;   // device bytes at most (0: no cap)
-    int         experts_vram_pct = -1;  // -1: as the budget allows
-    int         experts_ram_pct  = -1;  // -1: as the pin budget allows
-    int         kv_ram           = -1;  // -1: auto; 0 never; 1 always
-    bool        expert_tables    = false;  // q4w_options::expert_tables
-    std::string profile, profile_out;
+    uint64_t              vram_cap = 0;   // device bytes at most (0: no cap)
+    std::vector<uint64_t> vram_caps;      // per-device caps when MAYA_Q4_GPU_VRAM_MIB is comma-separated
+    int                   experts_vram_pct = -1;  // -1: as the budget allows
+    int                   experts_ram_pct  = -1;  // -1: as the pin budget allows
+    int                   kv_ram           = -1;  // -1: auto; 0 never; 1 always
+    bool                  expert_tables    = false;  // q4w_options::expert_tables
+    std::string           profile, profile_out;
+
+    uint64_t cap_for(int dev) const {
+        if (!vram_caps.empty()) {
+            return (size_t) dev < vram_caps.size() ? vram_caps[(size_t) dev] : vram_caps.back();
+        }
+        return vram_cap;
+    }
 };
 q4_mem_knobs q4_mem_knobs_env();
 
@@ -73,6 +81,22 @@ struct q4_mem_split {
 // set here). Throws q4::error when even the weights besides the routed experts do not fit.
 q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info & di, uint64_t vram_reserve,
                          uint64_t ram_experts_opt, const q4_mem_need & need, const q4_mem_knobs & k, q4w_plan & plan);
+
+// The memory plan of a multi-device backend (layer counts already chosen in wo.layer_counts).
+struct q4_mem_split_multi {
+    std::vector<uint64_t>    usable;
+    std::vector<uint64_t>    budget;
+    uint64_t                 ram_experts = 0;
+    uint64_t                 pin_budget  = 0;
+    uint64_t                 ring        = 0;
+    std::vector<bool>        kv_ram;
+    std::vector<uint32_t>    hot;
+    std::vector<std::string> notes;
+};
+
+q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const std::vector<q4_dev_info> & dis,
+                                     uint64_t vram_reserve, uint64_t ram_experts_opt,
+                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan);
 
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The
@@ -124,6 +148,7 @@ class q4_expert_tiers {
   private:
     struct table {
         const q4w_tensor *          t = nullptr;
+        int                         dev = 0;
         int                         layer = 0;
         uint64_t                    eb = 0;  // bytes of one expert
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert

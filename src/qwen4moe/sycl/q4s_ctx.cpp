@@ -350,9 +350,15 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
 
 q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
     try {
-        // the GPUs of the first platform that has one; else the first platform's devices
+        // Prefer the Level Zero platform when a GPU is available on it (supports SYCL command graphs, peer access,
+        // free_memory queries, and lower submission overhead than OpenCL); else the first platform with a GPU, else
+        // the first platform with any device.
         std::vector<sycl::device> cand;
-        for (const sycl::platform & pl : sycl::platform::get_platforms()) {
+        const std::vector<sycl::platform> plats = sycl::platform::get_platforms();
+        for (const sycl::platform & pl : plats) {
+            if (pl.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+                continue;
+            }
             std::vector<sycl::device> g = pl.get_devices(sycl::info::device_type::gpu);
             if (!g.empty()) {
                 cand = g;
@@ -360,7 +366,16 @@ q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
             }
         }
         if (cand.empty()) {
-            for (const sycl::platform & pl : sycl::platform::get_platforms()) {
+            for (const sycl::platform & pl : plats) {
+                std::vector<sycl::device> g = pl.get_devices(sycl::info::device_type::gpu);
+                if (!g.empty()) {
+                    cand = g;
+                    break;
+                }
+            }
+        }
+        if (cand.empty()) {
+            for (const sycl::platform & pl : plats) {
                 std::vector<sycl::device> a = pl.get_devices();
                 if (!a.empty()) {
                     cand = a;

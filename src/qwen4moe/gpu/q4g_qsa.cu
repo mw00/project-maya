@@ -108,21 +108,25 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
         return false;
     }
+    const bool   k_q8 = a.kv.kv_type == q4a_kv_q8_0;
+    const size_t lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+    return k_q8 ? q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 80, lds)
+                : q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 80, lds);
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
+        return false;
+    }
+    if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
+        return false;
+    }
     static int ok = -1;
     if (ok < 0) {
         ok      = 0;
         int dev = 0;
-        if (Q4G(GetDevice)(&dev) == Q4G(Success)) {
-            int major = 0;
-            if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) &&
-                major >= 8) {
-                Q4G(FuncAttributes) f{};
-                if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>) ==
-                        Q4G(Success) &&
-                    f.binaryVersion >= 80) {
-                    ok = 1;
-                }
-            }
+        q4g_device_prop_t p{};
+        if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+            q4k_wmma_amd_arch(p.gcnArchName)) {
+            ok = 1;
         }
     }
     return ok == 1;
@@ -135,8 +139,9 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
 void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {
     (void) q4k_qsa_sel_check(a0, max_pools, q4a_attn_ta);
     const unsigned gx = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
-    const int      ta = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
-    float * const  sb = score_buf != nullptr && ta_buf >= q4a_attn_ta ? score_buf : a0.score;
+    const int      ta_raw = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
+    const int      ta     = ta_raw & ~(Q4_QSA_TC_BM - 1);
+    float * const  sb     = score_buf != nullptr && ta_buf >= q4a_attn_ta ? score_buf : a0.score;
     for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
         q4a_qsa_sel a = a0;
         const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
@@ -174,5 +179,17 @@ void q4g_qsa_check() {
     q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, q4g_qsa_score_nt,
                      "q4k_qsa_score_tc<256, true, false>");
     q4g_check_kernel(&q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, q4g_qsa_topk_fast_nt, "q4k_qsa_topk_fast<256>");
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    q4g_device_prop_t p{};
+    if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+        q4k_wmma_amd_arch(p.gcnArchName)) {
+        q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, q4g_qsa_score_nt,
+                         "q4k_qsa_score_tc<256, true, true>");
+        q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, q4g_qsa_score_nt,
+                         "q4k_qsa_score_tc<256, true, false>");
+        q4g_check_kernel(&q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, q4g_qsa_topk_fast_nt,
+                         "q4k_qsa_topk_fast<256>");
+    }
 #endif
 }

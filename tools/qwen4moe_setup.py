@@ -14,8 +14,8 @@ test_setup_qwen4moe.py):
     (its last part holds only the engram table, per_layer_token_embd.weight), the four engram tables of the repo's
     engram/ folder, the MTP file, the vision files (mmproj);
   - the options: another engram table instead of the quant's own last file (loaded with --ple; the quant's own table
-    file is then not downloaded), the MTP block built into every main file (the default, plan D8) or the Q8_0 MTP
-    file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
+    file is then not downloaded), the updated Q8_0 MTP file from Maya's repo (default) or the MTP block built into
+    every main file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
   - the quant suggested for a PC (plan D7), how a quant runs there (the fit planner's verdict: resident, hybrid,
     unified memory or drive - a quant is never refused as too big, it runs from the drive, slower - with the cache's
     memory at each context of the menu, 8K to the native 1M at 128K by default), the Q8_0 cache by default with F16
@@ -96,11 +96,15 @@ BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's back
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
 KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split")
 
-# unsloth's quants at the pinned revision, the smallest main file first; each is the folder of the same name
+# unsloth's 22 offered quants (smallest first), ISTA-DASLab's 4 GSQ-RCO quants (smallest first, owner 7 Dec 2026),
+# and BF16 (NOT_OFFERED).
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
+SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gram table loaded via --ple from Maya's repo
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
-               "BF16")
+               *ISTA_QUANTS, "BF16")
 # The quants of the repo the setup does not offer, and why.  The owner's decision of 4 Dec 2026: BF16 (113 GB to
 # download, three parts) is not offered - the biggest quant Maya offers is UD-Q8_K_XL, and Q8_0 stays.  They stay in
 # QUANT_NAMES: a name still parses (key_of, name_of, --qwen4moe-quant BF16 by hand), and a BF16 GGUF of a user's own
@@ -110,12 +114,13 @@ NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant of
                        "113 GB to download and keeps nothing the Q8 files lose.  Not listed anywhere (no picker row, "
                        "no download offer); its files are still fetched when it is asked for by name"}
 OFFERED = tuple(n for n in QUANT_NAMES if n not in NOT_OFFERED)
-# the engram table each quant carries in its last part (the repo's engram/README.md)
+# the engram table each quant carries in its last part (unsloth: engram/README.md) or pairs with (ISTA-DASLab: Q8_0)
 TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
-                 "BF16": "BF16"}
-MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
+                 **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16"}
+MTP_CHOICES = ("builtin", "q8")           # the block inside the main file, or the updated Q8_0 MTP file (default)
+DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo for every quant
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 # Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
@@ -196,8 +201,13 @@ def key_of(text) -> str | None:
 
 
 def name_of(key) -> str | None:
-    """The quant's name in the repo ("UD-Q4_K_XL") for its key, or None."""
+    """The quant's name in the repo ("UD-Q4_K_XL", "GSQ-RCO-IQ2_S") for its key, or None."""
     return next((n for n in QUANT_NAMES if n.lower() == str(key or "").lower()), None)
+
+
+def maker_of(key) -> str:
+    """Who published a Qwen4 quant ("ISTA-DASLab" for GSQ-RCO-*, else "unsloth")."""
+    return "ISTA-DASLab" if name_of(key) in ISTA_QUANTS else "unsloth"
 
 
 MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
@@ -312,12 +322,21 @@ def pinned(man: dict) -> dict:
     side = man.get("side")
     if isinstance(side, dict) and re.fullmatch(r"[0-9a-f]{40}", str(side.get("revision") or "")):
         take(side.get("files"), "", str(side.get("repo") or repo), str(side["revision"]))
+    drafter = man.get("mtp_drafter")
+    if isinstance(drafter, dict) and re.fullmatch(r"[0-9a-f]{40}", str(drafter.get("revision") or "")):
+        take(drafter.get("files"), str(drafter.get("folder", "MTP")), str(drafter.get("repo") or repo),
+             str(drafter["revision"]))
     return out
 
 
 def quant_parts(pins: dict, name: str) -> list:
-    """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them)."""
-    mine = [p for p in pins if p.rpartition("/")[0] == name and p.endswith(".gguf")]
+    """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them).
+    Quants in SEPARATE_TABLE (ISTA-DASLab GSQ-RCO) ship only parts 1..count-1 at the repo root and pair with a separate
+    n-gram table in pins (from Maya's repo)."""
+    stem = f"{MODEL}-{name}"
+    mine = [p for p in pins if p.endswith(".gguf") and (
+        p.rpartition("/")[0] == name or
+        (not p.rpartition("/")[0] and (p == f"{stem}.gguf" or (p.startswith(f"{stem}-") and SPLIT_RX.search(p[len(stem):])))))]
     if len(mine) == 1 and not SPLIT_RX.search(mine[0]):
         return mine
     numbered = {}
@@ -329,21 +348,26 @@ def quant_parts(pins: dict, name: str) -> list:
     if len(counts) != 1:
         return []
     count = counts.pop()
-    if sorted(n for n, _ in numbered) != list(range(1, count + 1)):
-        return []
-    return [numbered[(i, count)] for i in range(1, count + 1)]
+    have = sorted(n for n, _ in numbered)
+    if have == list(range(1, count + 1)):
+        return [numbered[(i, count)] for i in range(1, count + 1)]
+    if name in SEPARATE_TABLE and count > 1 and have == list(range(1, count)):
+        if table_path(pins, BUNDLED_TABLE.get(name, "")) is None:
+            return []
+        return [numbered[(i, count)] for i in range(1, count)]
+    return []
 
 
 def listed(man: dict) -> list:
-    """The quants the setup offers whose files the manifest pins, the smallest first (NOT_OFFERED: none of those)."""
+    """The quants the setup offers whose files the manifest pins (NOT_OFFERED: none of those)."""
     pins = pinned(man)
     return [n for n in OFFERED if quant_parts(pins, n)]
 
 
 def bundled_table(man: dict, name: str) -> str | None:
-    """The engram table type a quant's last part carries (the manifest's "table", else the repo's README)."""
+    """The engram table type a quant's last part carries (or pairs with, for SEPARATE_TABLE)."""
     q = (man.get("quants") or {}).get(name) if isinstance(man.get("quants"), dict) else None
-    return (q or {}).get("table") or BUNDLED_TABLE.get(name)
+    return (q or {}).get("table") or (q or {}).get("ngram_type") or BUNDLED_TABLE.get(name)
 
 
 def table_path(pins: dict, table: str) -> str | None:
@@ -351,10 +375,29 @@ def table_path(pins: dict, table: str) -> str | None:
     return next((p for p in pins if (m := TABLE_RX.search(p.rpartition("/")[2])) and m.group(1) == table), None)
 
 
-def mtp_path(pins: dict) -> str | None:
-    """The MTP file in the repo (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), the Q8_0 one first, or None."""
+def mtp_drafter_pending(man: dict) -> bool:
+    """Whether the updated MTP drafter section has a file entry whose HF revision is still a placeholder."""
+    drafter = man.get("mtp_drafter") if isinstance(man, dict) else None
+    if not isinstance(drafter, dict) or not drafter.get("files"):
+        return False
+    return not re.fullmatch(r"[0-9a-f]{40}", str(drafter.get("revision") or ""))
+
+
+def mtp_path(pins: dict, man: dict | None = None) -> str | None:
+    """The MTP file to draft with: the updated drafter (MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf) first, then Q8_0."""
+    drafter = man.get("mtp_drafter") if isinstance(man, dict) else None
+    if isinstance(drafter, dict) and isinstance(drafter.get("files"), dict) and not mtp_drafter_pending(man):
+        folder = str(drafter.get("folder", "MTP"))
+        for name in drafter["files"]:
+            hub = name if "/" in name or not folder else f"{folder}/{name}"
+            if hub in pins:
+                return hub
     found = sorted(p for p in pins if p.rpartition("/")[2].startswith("mtp-") and p.endswith(".gguf"))
-    return next((p for p in found if "Q8_0" in p), found[0] if found else None)
+    for tag in ("20261207", "Q8_0"):
+        hit = next((p for p in found if tag in p), None)
+        if hit is not None:
+            return hit
+    return found[0] if found else None
 
 
 def mmproj_path(pins: dict, kind: str) -> str | None:
@@ -366,15 +409,26 @@ def main_gb(man: dict, name: str) -> float | None:
     """A quant's main files without its table (what sits in the GPUs), GB."""
     pins = pinned(man)
     parts = quant_parts(pins, name)
-    return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else \
-        (pins[parts[0]].size / 1e9 if parts else None)
+    if not parts:
+        return None
+    if name in SEPARATE_TABLE:
+        return sum(pins[p].size for p in parts) / 1e9
+    return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else pins[parts[0]].size / 1e9
 
 
 def download_gb(man: dict, name: str) -> float | None:
     """A quant's files, its table included, GB."""
     pins = pinned(man)
     parts = quant_parts(pins, name)
-    return sum(pins[p].size for p in parts) / 1e9 if parts else None
+    if not parts:
+        return None
+    total = sum(pins[p].size for p in parts)
+    if name in SEPARATE_TABLE:
+        hub = table_path(pins, bundled_table(man, name) or "")
+        if hub is None:
+            return None
+        total += pins[hub].size
+    return total / 1e9
 
 
 # ---------------------------------------------------------------------------------------------------- choices
@@ -424,15 +478,10 @@ def hw_of(vrams, ram_gb: float, unified: bool = False):
 
 
 def engine_cards(vrams) -> list:
-    """The graphics memory the engine's GPU backend really plans on: one card.  The backend computes on a single
-    device (src/qwen4moe/q4_dev_backend.cpp: "one device"; q4_main.cpp opens the first id of --gpus and nothing
-    else), so the fit counts that card alone - two 16 GB cards are 16 GB for every tensor of the model, not 32.
-    A model whose weights do not fit the card is not resident there: the plan keeps its hottest routed experts on the
-    GPU and the rest in RAM (q4_dev_tiers.cpp), which is the fit planner's gpu+ram mode.  The card is vrams[0]: the
-    engine's device 0, and maya.py starts the engine with CUDA_DEVICE_ORDER=PCI_BUS_ID, so that is the first card
-    the setup picked.  Integrated-memory PCs count one budget already (fit_verdict's unified branch)."""
-    cards = [float(v or 0) for v in (vrams or [])]
-    return cards[:1]
+    """The graphics memory the engine's GPU backend plans on: every selected card (src/qwen4moe/q4_dev_backend.cpp
+    splits the model's layers across 1..N cards and keeps any overflow experts in RAM).  Integrated-memory PCs count
+    one budget already (fit_verdict's unified branch)."""
+    return [float(v or 0) for v in (vrams or [])]
 
 
 def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parallel: int = 1, table=None) -> int:
@@ -453,8 +502,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
-    the disk).  The cards are engine_cards' - the one the engine's GPU backend computes on (a second card does not
-    make a bigger model resident: what does not fit the card goes to RAM, the "gpu+ram" mode; #1559).
+    the disk).  The cards are engine_cards' - every card the setup picked (the GPU backend splits layers across them).
     unified: an integrated-memory PC, whose budget is apu_budget_gb.  Returns {"mode", "mode_name",
     "speed", "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
     import qwen4moe_fit as QF
@@ -567,7 +615,7 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
     smallest the repo has (owner, 4 Dec 2026: a quant is never refused - it runs from the drive).  The engram table
     stays in RAM (16 of its rows are read a token).  unified: an integrated-memory PC - the budget is
     apu_budget_gb(the GPU's share, the RAM), one copy of the experts.  None: the manifest lists no quant."""
-    names = [n for n in listed(man) if QUANT_NAMES.index(n) <= QUANT_NAMES.index(SUGGESTED_TOP)]
+    names = listed(man)
     if not names:
         return None
     try:
@@ -596,13 +644,14 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
     else:
         gpu = sum(engine_cards(vrams)) - room_gb(ctx, kv)     # (one card: the engine's device 0)
         both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
-    fits = [n for n in names if main_gb(man, n) <= gpu]
+    by_size = sorted(names, key=lambda n: main_gb(man, n))
+    fits = [n for n in by_size if main_gb(man, n) <= gpu]
     if fits:
         return fits[-1]
     if DEFAULT_QUANT in names and main_gb(man, DEFAULT_QUANT) <= both:
         return DEFAULT_QUANT
-    held = [n for n in names if main_gb(man, n) <= both]
-    return held[-1] if held else names[0]
+    held = [n for n in by_size if main_gb(man, n) <= both]
+    return held[-1] if held else by_size[0]
 
 
 def drafting_of(how, prev_args: list) -> str:
@@ -702,12 +751,24 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
     pins = pinned(man)
     for n in reversed(QUANT_NAMES):
         parts = quant_parts(pins, n)
-        if parts and local_path(model_dir, parts[0]).is_file():
+        if parts and (local_path(model_dir, parts[0]).is_file() or
+                      ("/" not in parts[0] and (Path(model_dir) / n / parts[0]).is_file())):
             return n
     return None
 
 
-def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "builtin",
+def mtp_want(man: dict, model_dir: Path):
+    """The pinned updated Q8_0 MTP drafter Want for `model_dir`, or None when unpinned/placeholder."""
+    if mtp_drafter_pending(man):
+        return None
+    pins = pinned(man)
+    hub = mtp_path(pins, man)
+    if hub is None or hub not in pins:
+        return None
+    return Want("mtp", hub, local_path(Path(model_dir), hub), pins[hub])
+
+
+def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = DEFAULT_MTP,
          vision: str = DEFAULT_VISION, drafting: str = "auto", backend: str = "cuda",
          engine_flags=frozenset()) -> dict:
     """The files of a quant and its options:
@@ -732,13 +793,26 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
     if table and table not in TABLES and table != "own":
         raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
     bundled = bundled_table(man, name)
-    # The table the engine reads.  A split quant keeps it in its last part; the manifest may also give it as a file of
-    # its own from another repo than the weights' (the repo's engram/ folder as Maya's copy of it): that file is then
-    # downloaded instead of the part, and the engine reads it with --ple.  The part stays when the engram file holds
-    # the table the part already has and is of the same repo (a second download of the same bytes), and for an install
-    # from before, whose part is here already (nothing is downloaded again).  "own" asks for the part on a new install.
+    separate = name in SEPARATE_TABLE
+    # The table the engine reads.  A split quant with a bundled table keeps it in its last part; the manifest may also
+    # give it as a file of its own from another repo than the weights' (Maya's copy in engram/): that file is then
+    # downloaded instead of the part, and the engine reads it with --ple.  Quants in SEPARATE_TABLE (ISTA-DASLab
+    # GSQ-RCO) ship only the weight shard and always read the table via --ple from Maya's repo.
     use_table = None
-    if len(parts) > 1 and table != "own":
+    if separate:
+        if table == "own":
+            raise Refused(f"{name} has no bundled engram table part of its own",
+                          "omit --qwen4moe-engram (uses Q8_0 from Maya's repo) or pick one of: " + ", ".join(TABLES))
+        want = table or bundled or ""
+        hub = table_path(pins, want) if want else None
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no {want or 'default'} engram table",
+                          "pick another table: " + ", ".join(TABLES))
+        if PLE_FLAG not in engine_flags:
+            raise Refused(f"{name} needs {PLE_FLAG} to load its separate {want} engram table, and this {ENGINE} "
+                          f"does not take {PLE_FLAG} yet", "rebuild the engine from this tree")
+        use_table = want
+    elif len(parts) > 1 and table != "own":
         want = table or bundled or ""
         hub = table_path(pins, want) if want else None
         if hub is None:
@@ -746,20 +820,24 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
                 raise Refused(f"{MANIFEST.name} pins no {table} engram table", "pick another table, or the quant's own")
         elif want != bundled or (pins[hub].repo != pins[parts[-1]].repo and not part_here(pins, parts[-1], d)):
             use_table = want
-    if table and table != "own" and len(parts) < 2:
+    if not separate and table and table != "own" and len(parts) < 2:
         notes.append(f"the engram table {table}: {name} keeps its table in its one file - its own is used")
-    if use_table and PLE_FLAG not in engine_flags:
+    if use_table and not separate and PLE_FLAG not in engine_flags:
         notes.append(f"the engram table {use_table}: this {ENGINE} takes no {PLE_FLAG} yet - the quant's own "
                      f"{bundled} table is used")
         use_table = None
-    out = {"name": name, "key": name.lower(), "first": local_path(d, parts[0]), "table": None, "mtp": None,
+    first_local = local_path(d, parts[0])
+    if separate and not first_local.exists() and "/" not in parts[0] and (d / name / parts[0]).is_file():
+        first_local = d / name / parts[0]
+    out = {"name": name, "key": name.lower(), "first": first_local, "table": None, "mtp": None,
            "mmproj": None, "skipped": None, "notes": notes, "bundled": bundled, "table_type": use_table}
-    wants = [Want("part", p, local_path(d, p), pins[p]) for p in parts]
+    wants = [Want("part", p, first_local if i == 0 else local_path(d, p), pins[p]) for i, p in enumerate(parts)]
     if use_table:
         hub = table_path(pins, use_table)
         if hub is None:
             raise Refused(f"{MANIFEST.name} pins no {use_table} engram table", "pick another table, or the quant's own")
-        out["skipped"] = wants.pop()                   # (its own table: not downloaded, the engine takes the other)
+        if not separate:
+            out["skipped"] = wants.pop()               # (its own table: not downloaded, the engine takes the other)
         out["table"] = Want("table", hub, local_path(d, hub), pins[hub])
         wants.append(out["table"])
     if mtp == "q8" and drafting == "off":
@@ -768,8 +846,11 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
         notes.append("the MTP file: drafting is not on Intel GPUs yet - not downloaded")
     elif mtp == "q8" and MTP_FLAG not in engine_flags:
         notes.append(f"the MTP file: this {ENGINE} takes no {MTP_FLAG} yet - the MTP block in the main file drafts")
+    elif mtp == "q8" and mtp_drafter_pending(man):
+        notes.append(f"the MTP file: pending Hugging Face upload/pin (placeholder revision in {MANIFEST.name}) - "
+                     "the MTP block in the main file drafts")
     elif mtp == "q8":
-        hub = mtp_path(pins)
+        hub = mtp_path(pins, man)
         if hub is None:
             raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with the MTP block of the main file")
         out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
@@ -896,9 +977,9 @@ def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: P
                 reserve_gb: float | None = None, table: Path | None = None, mtp: Path | None = None,
                 mmproj: Path | None = None, backend: str = "cpu") -> list:
     """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
-    cache, the backend (none: the engine's default, the CPU), the GPU ids (the PC's own, which the engine opens with
-    CUDA_DEVICE_ORDER=PCI_BUS_ID - maya.py - so that --gpus 0 is the first card the setup picked; a count 0..N-1 is
-    taken as the ids), the reserve, drafting, the options' files, the calibration store, and the expert profile - the
+    cache, the backend (none: the engine's default, the CPU), the GPU ordinals (0..N-1 for CUDA/HIP because
+    serve/server.py exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES; raw ids for SYCL),
+    the reserve, drafting, the options' files, the calibration store, and the expert profile - the
     one a backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
             "--kv", kv_of(kv)]
@@ -908,7 +989,8 @@ def engine_args(first: Path, ctx: int, kv: str, gpus, drafting: str, cal_file: P
     if backend and backend != "cpu":
         args += ["--backend", backend]
     if len(gpus) > 1:
-        args += ["--gpus", ",".join(str(i) for i in gpus)]
+        dev_ids = gpus if backend in ("intel", "sycl") else list(range(len(gpus)))
+        args += ["--gpus", ",".join(str(i) for i in dev_ids)]
     if reserve_gb is not None:
         args += ["--reserve-gb", f"{reserve_gb:.1f}"]
     args += ["--drafting", drafting]
@@ -927,10 +1009,11 @@ def reserve_flag(mib: int) -> tuple:
     return "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
 
 
-def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str) -> dict:
+def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str,
+              mtp_explicit: bool = False) -> dict:
     """The config's installer record of the choices (maya.py adds the folders and the date)."""
     return {"family": FAMILY, "quant": quant, **({"qwen4moe_quant": key} if key else {}), "drafting": drafting,
-            "engram": table, "mtp": mtp, "vision": vision}
+            "engram": table, "mtp": mtp, **({"mtp_explicit": True} if mtp_explicit else {}), "vision": vision}
 
 
 def is_config(cfg: dict) -> bool:

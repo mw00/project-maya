@@ -33,10 +33,12 @@ except ImportError:  # pragma: no cover
 BPW = {"IQ1_S": 1.5625, "IQ1_M": 1.75, "IQ2_XXS": 2.0625, "IQ2_XS": 2.3125, "IQ2_S": 2.5625, "IQ3_XXS": 3.0625,
        "IQ3_S": 3.4375, "IQ4_XS": 4.25, "IQ4_NL": 4.5, "Q2_K": 2.625, "Q3_K": 3.4375, "Q4_K": 4.5, "Q5_K": 5.5,
        "Q6_K": 6.5625, "Q8_0": 8.5, "BF16": 16.0, "F16": 16.0}
-# unsloth's quants at the pinned revision, smallest first
-NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL", "UD-IQ3_XXS",
-         "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q5_K_S",
-         "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL", "BF16")
+# unsloth's 22 offered quants, ISTA-DASLab's 4 GSQ-RCO quants, and BF16 (NOT_OFFERED)
+UNSLOTH_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL", "UD-IQ3_XXS",
+                 "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q5_K_S",
+                 "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL", "BF16")
+ISTA_NAMES = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
+NAMES = (*UNSLOTH_NAMES[:-1], *ISTA_NAMES, "BF16")
 # the ones Maya offers: the same less the owner's decision of 4 Dec 2026 (BF16 is not offered; the biggest is
 # UD-Q8_K_XL), written out here so tools/qwen4moe_setup.py's NOT_OFFERED showing something else shows
 OFFERED = tuple(n for n in NAMES if n != "BF16")
@@ -81,9 +83,10 @@ class Bits(unittest.TestCase):
             self.assertAlmostEqual(quants[name]["expert_bits"], Q.qwen4_bits(name), delta=0.0006, msg=name)
 
     def test_the_order(self):
-        """Smallest first: a later quant never has fewer bits."""
-        bits = [Q.qwen4_bits(n) for n in NAMES]
-        self.assertEqual(bits, sorted(bits))
+        """Smallest first within each maker: a later quant never has fewer bits."""
+        for group in (UNSLOTH_NAMES, ISTA_NAMES):
+            bits = [Q.qwen4_bits(n) for n in group]
+            self.assertEqual(bits, sorted(bits), group)
 
     def test_none_is_a_maya_quant(self):
         """unsloth's files keep unsloth's names: no Maya tier, not in QUANTS (Maya's own), named as OTHERS are."""
@@ -135,10 +138,17 @@ class Names(unittest.TestCase):
                      "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:ud-q4_k_xl",
                      " qwen4-ud-q4_k_xl "):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, "ud-q4_k_xl"), text)
+        for text in ("qwen4-gsq-rco-iq2_s", "QWEN4-GSQ-RCO-IQ2_S", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S",
+                     "hf.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:iq2_s"):
+            self.assertEqual(Q.resolve(text), (Q.QWEN4, "gsq-rco-iq2_s"), text)
+        self.assertEqual(Q.qwen4_by("gsq-rco-iq2_s"), "ISTA-DASLab")
+        self.assertEqual(Q.qwen4_by("ud-q4_k_xl"), "unsloth")
         self.assertEqual(Q.resolve("qwen4-bf16"), (Q.QWEN4, "bf16"))
         self.assertEqual(Q.resolve("Qwen4-35B-A3B-Q8_0"), (Q.QWEN4, "q8_0"))
         for text in ("qwen4", "Qwen4", "qwen4moe", "Qwen4-35B-A3B", "qwen4-35b", "qwen4-a3b", "Qwen/Qwen4-35B-A3B",
-                     "unsloth/Qwen4-35B-A3B-GGUF"):
+                     "unsloth/Qwen4-35B-A3B-GGUF", "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, None), text)
         # (not names of it: a tier alone, the architecture, a bare quant name another model has too, a typo)
         for text in ("qwen4-maya-l", "qwen4exp", "UD-Q4_K_XL", "qwen4-ud-q4_k_xxl", "qwen4-35b-a3b-maya-l", "qwen",
@@ -163,29 +173,35 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.tier_of(config(quant="BF16", key="bf16")), "BF16")   # (its config still read)
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_the_manifest_in_the_tree_pins_all_23_quants_and_the_setup_offers_22(self):
+    def test_the_manifest_in_the_tree_pins_all_27_quants_and_the_setup_offers_26(self):
         man = S.load_manifest()                        # (Q.QWEN4_MANIFEST: what the setup and the catalog read)
         self.assertTrue(S.published(man))
         self.assertEqual(man["revision"], "85a51187d937d87d799be9a10fa30732ee31432c")
         self.assertEqual(S.listed(man), list(S.OFFERED))                     # (BF16: pinned, not offered)
         self.assertNotIn("BF16", S.listed(man))
-        self.assertEqual(len(S.listed(man)), 22)
+        self.assertEqual(len(S.listed(man)), 26)
         self.assertEqual([n for n in S.QUANT_NAMES if S.quant_parts(S.pinned(man), n)],
-                         [*OFFERED[:OFFERED.index("UD-Q8_K_XL") + 1], "BF16"])   # (the manifest pins BF16: by name)
+                         [*OFFERED, "BF16"])                                 # (the manifest pins BF16: by name)
         pins = S.pinned(man)
         parts = [p for n in S.QUANT_NAMES for p in S.quant_parts(pins, n)]
         tables = [S.table_path(pins, t) for t in S.TABLES]
         vision = [S.mmproj_path(pins, v) for v in S.VISION_CHOICES if v != "off"]
-        self.assertEqual(len(parts), 47)               # (two a quant, BF16 three)
+        self.assertEqual(len(parts), 47 + 4)           # (22*2 + 3 unsloth + 4 ISTA weight shards)
         self.assertTrue(all(tables) and all(vision) and S.mtp_path(pins))   # (4 tables, 3 mmproj, the MTP file)
-        self.assertEqual(len(set(parts + tables + vision + [S.mtp_path(pins)])), 55)   # (other pins may follow)
+        self.assertEqual(len(set(parts + tables + vision + [S.mtp_path(pins)])), 59)   # (other pins may follow)
         for name in S.QUANT_NAMES:
             parts = S.quant_parts(pins, name)
+            if name in S.SEPARATE_TABLE:
+                self.assertEqual(len(parts), 1, name)
+                self.assertEqual(pins[parts[0]].repo, Q.QWEN4_ISTA_REPO, name)
+                self.assertEqual(pins[parts[0]].revision, Q.QWEN4_ISTA_REVISION, name)
+                continue
             self.assertEqual(len(parts), 3 if name == "BF16" else 2, name)
             table = S.table_path(pins, S.bundled_table(man, name))   # (its last part: that table, the same size)
             self.assertEqual(pins[parts[-1]].size, pins[table].size, name)
-        self.assertEqual([S.main_gb(man, n) < S.main_gb(man, m) for n, m in zip(S.QUANT_NAMES, S.QUANT_NAMES[1:])],
-                         [True] * 22)                  # (the smallest main file first)
+        for group in (UNSLOTH_NAMES, ISTA_NAMES):
+            self.assertEqual([S.main_gb(man, n) < S.main_gb(man, m) for n, m in zip(group, group[1:])],
+                             [True] * (len(group) - 1), group)               # (the smallest main file first per maker)
         self.assertTrue(S.mtp_path(pins) and S.mmproj_path(pins, S.DEFAULT_VISION))
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")

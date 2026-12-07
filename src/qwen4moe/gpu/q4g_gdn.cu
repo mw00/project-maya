@@ -133,26 +133,18 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a) {
     if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
         return false;
     }
-    static int ok = -1;
-    if (ok < 0) {
-        ok      = 0;
-        int dev = 0;
-        if (Q4G(GetDevice)(&dev) == Q4G(Success)) {
-            int major = 0;
-            if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) &&
-                major >= 8) {
-                Q4G(FuncAttributes) fm{}, fs{};
-                if (Q4G(FuncGetAttributes)(&fm, (const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>) ==
-                        Q4G(Success) &&
-                    Q4G(FuncGetAttributes)(&fs, (const void *) &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>) ==
-                        Q4G(Success) &&
-                    fm.binaryVersion >= 80 && fs.binaryVersion >= 80) {
-                    ok = 1;
-                }
-            }
-        }
+    return q4g_cuda_kernel_capable(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_mat_tc_lds()) &&
+           q4g_cuda_kernel_capable(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_state_tc_lds());
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
+        return false;
     }
-    return ok == 1;
+    int               dev = 0;
+    q4g_device_prop_t p{};
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || Q4G(GetDeviceProperties)(&p, dev) != Q4G(Success)) {
+        return false;
+    }
+    return q4k_wmma_amd_arch(p.gcnArchName);
 #else
     (void) a;
     return false;
@@ -166,7 +158,14 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
         throw q4::error("gdn_wy_tc: invalid scratch or shape");
     }
     const int nch_tot = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
-    const int max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
+    int       max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
+#if defined(Q4_GPU_HIP)
+    // Keep the chunk scratch (max_ch * per_ch * 4 B) inside on-chip MALL (~16-24 MiB) so wy_state_tc reads hot cache.
+    const int mall_ch = (int) std::max<uint64_t>(1u, (24ULL << 20) / (per_ch * sizeof(float)));
+    if (max_ch > mall_ch) {
+        max_ch = mall_ch;
+    }
+#endif
     q4a_gdn   aw      = a;
     aw.wy             = wy_buf;
     aw.wy_floats      = wy_floats;
@@ -204,6 +203,9 @@ void q4g_gdn_check() {
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
     (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_state_tc<256, 64>");
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_state_tc<256, 64>");
 #endif

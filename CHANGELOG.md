@@ -4,6 +4,42 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.6 - 2026-12-07
+
+Qwen4-35B-A3B (`maya-qwen4moe`) gets faster prompt reading and decode across NVIDIA, AMD Radeon and Intel Arc, gains automatic multi-GPU layer splitting, an updated Q8_0 MTP drafter, support for four ISTA-DASLab GSQ-RCO quants, GPU picture support, faster local CUDA builds and Windows Intel runtime bundling.
+
+### Qwen4-35B-A3B: speed on NVIDIA, AMD Radeon and Intel Arc
+Measured with `./maya.sh --bench` on `UD-IQ1_S` (32K context, 8-bit KV) against v1.2.5 on the same machine. "Drafting on" compares v1.2.6 with the updated Q8_0 `--mtp` drafter (draft window 4) against v1.2.5's built-in MTP drafter (window 8).
+
+| Hardware | Layout | Drafting | 2K prompt (tok/s) | 8K prompt (tok/s) | Decode (tok/s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| **Tesla V100 32 GB** (CUDA, Linux) | 1 card | off | **1,926** (+13.6%) | **1,655** (+11.3%) | **94.6** (+4.8%) |
+| **Tesla V100 32 GB** (CUDA, Linux) | 1 card | on (`--mtp`) | **1,860** (+14.7%) | **1,586** (+12.4%) | **124.1** (+22.0%) |
+| **2x Tesla V100 32 GB** (CUDA, Linux; vs 1 card in v1.2.5) | 2 cards (`auto`) | off | **2,073** (+22.2%) | **2,138** (+43.7%) | **94.0** (+4.1%) |
+| **2x Tesla V100 32 GB** (CUDA, Linux; vs 1 card in v1.2.5) | 2 cards (`auto`) | on (`--mtp`) | **1,979** (+22.0%) | **2,054** (+45.6%) | **124.1** (+22.0%) |
+| **3x Tesla V100 32 GB** (CUDA, Linux; vs 1 card in v1.2.5) | 3 cards (`auto`) | off | **2,324** (+37.0%) | **2,633** (+76.9%) | **92.7** (+2.7%) |
+| **3x Tesla V100 32 GB** (CUDA, Linux; vs 1 card in v1.2.5) | 3 cards (`auto`) | on (`--mtp`) | **2,256** (+39.1%) | **2,569** (+82.1%) | **123.7** (+21.6%) |
+| **AMD Radeon 8065S** (Gorgon Halo, 192 GB unified, HIP, Linux) | 1 GPU | off | **1,907** (+79.3%) | **1,777** (+92.7%) | **70.7** (+25.0%) |
+| **AMD Radeon 8065S** (Gorgon Halo, 192 GB unified, HIP, Linux) | 1 GPU | on (`--mtp`) | **1,809** (+76.7%) | **1,677** (+89.8%) | **106.0** (+38.8%) |
+| **Intel Arc B580 12 GB** (SYCL, Windows 11) | 1 card | off (default) | **1,243** (+78.0%) | **1,123** (+118.2%) | **74.2** (+38.2%) |
+
+- **NVIDIA:** faster prompt reading and decode on V100 (`sm_70`), with identical greedy token IDs to v1.2.5. Fast CUDA kernels are now chosen by what each card supports (compute capability and shared memory) instead of a fixed architecture check (#1567), which should bring the fast prompt and decode paths to A100 and CMP 170HX (`sm_80`) class cards and newer architectures as well (compiled across architectures and checked on V100; not run on an A100 or 170HX here).
+- **AMD Radeon (Linux, HIP):** faster prompt reading and decode kernels enabled by default on Radeon GPUs.
+- **Intel Arc (SYCL):** faster prompt reading and decode on Arc Battlemage (`bmg_g21`) with Level Zero as the default runtime, plus multi-Arc kernel support covering Battlemage (`Xe2+`) and Alchemist (`Xe1`, compiled and linked; not run on Alchemist hardware here).
+
+### Qwen4-35B-A3B: multi-GPU, drafting, quants and pictures
+- **Several GPUs via layer split (#1595):** `maya-qwen4moe` now splits layers across multiple NVIDIA GPUs (`--gpus`, `--layer-split auto` by default; the same split is built for AMD cards, where it is compiled and tested in emulation but not yet run on a multi-Radeon machine here) with pipelined prompt reading across cards. Setup automatically selects multiple GPUs whenever a quant does not fit on one card, fixing #1595 where multi-GPU setups ran on one card.
+- **Updated Q8_0 MTP drafter (`--mtp`):** `maya-qwen4moe` now supports loading a separate MTP drafter file (`--mtp`), sharing matching embedding and output weights with the main model to save VRAM. Setup and existing installs pick up the updated 2.0 GB Q8_0 drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`) from Maya's repo once without re-downloading model files (unless `--qwen4moe-mtp builtin` was chosen). Default draft window is now `4` (up to 3 drafted tokens per step, with per-PC window selection under `--drafting auto`), lifting draft acceptance and decode speed with identical greedy answers.
+- **Four ISTA-DASLab GSQ-RCO quants:** added support in the engine, setup picker and Models page for `GSQ-RCO-IQ2_S`, `GSQ-RCO-Q2_K_XL`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`), paired with Maya's Q8_0 n-gram table (`peasantsmith/Qwen4-35B-A3B-Maya-GGUF`) loaded lazily via `--ple`.
+- **Pictures on GPU backends (#1586):** image inputs (`--mmproj`) now run on GPU backends (NVIDIA CUDA, AMD HIP and Intel Arc SYCL).
+
+### Build and Windows Intel packaging
+- **Faster local CUDA builds (#1597):** `maya-qwen4moe` CUDA builds now target the machine's present GPUs by default and compile architectures in parallel (`Q4_CUDA_ARCHITECTURES=all` still builds the full release set).
+- **Windows Intel runtime files:** Windows Intel SYCL builds now bundle the Level Zero runtime DLLs (`umf.dll`, `libhwloc-*.dll`, `ur_loader_shared.dll`, `ur_adapter_level_zero_v2.dll`) beside the engine so `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` works out of the box.
+
+### Issues addressed
+#1595, #1567, #1597, #1586.
+
 ## v1.2.5 - 2026-12-07
 
 Qwen4-35B-A3B gains per-request refusal ablation on CPU and GPU (NVIDIA, AMD and Intel Arc), together with fixes
