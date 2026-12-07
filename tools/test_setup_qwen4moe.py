@@ -1421,7 +1421,8 @@ class FakeInstall(TempDir):
         self.man = {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
         self.d = d
 
-    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda", direction=None):
+    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda", direction=None,
+                  prev=None):
         repo = self.root / "repo"
         fetched = self.fetched = []
 
@@ -1455,7 +1456,7 @@ class FakeInstall(TempDir):
                 mock.patch.object(maya, "offer_download", offer or mock.Mock(side_effect=AssertionError("download"))), \
                 mock.patch.object(maya, "rotational", return_value=False), \
                 mock.patch.object(maya, "fetch_ablate_direction", fetch):
-            got, out = said(maya.set_up_qwen4moe, a, {})
+            got, out = said(maya.set_up_qwen4moe, a, prev or {})
         return got, out, built
 
     def test_the_refusal_direction(self):
@@ -1525,9 +1526,72 @@ class FakeInstall(TempDir):
                                            flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
         cfg_bi = json.loads(got_bi.read_text(encoding="utf-8"))
         self.assertEqual(cfg_bi["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi["installer"].get("mtp_explicit"))
         self.assertNotIn("--mtp", cfg_bi["args"])
         self.assertIn("fit: resident", out_bi)
         self.assertTrue((self.d / "UD-Q4_K_XL" / maya.VERIFIED).is_file())   # (every file's sha256 checked)
+
+    def test_existing_install_upgrades_to_updated_mtp_and_respects_builtin_opt_out(self):
+        """A pre-v1.2.6 config (installer.mtp='builtin' without mtp_explicit) upgrades to the updated Q8_0 drafter
+        without re-downloading model shards on re-setup or start; explicit --qwen4moe-mtp builtin stays builtin."""
+        mtp_file = self.d / NEW_MTP
+        mtp_bytes = b"u" * 32
+        self.man["mtp_drafter"] = {
+            "repo": SIDE_REPO, "revision": DRAFTER_REV, "folder": "MTP",
+            "files": {NEW_MTP_FILE: [len(mtp_bytes), hashlib.sha256(mtp_bytes).hexdigest()]},
+        }
+        # 1) Pre-v1.2.6 config on re-setup: offers ONLY the MTP file (no model shards) and writes --mtp
+        pre_v126 = {
+            "exe": str(self.root / "repo" / "build" / "maya-qwen4moe"), "backend": "cuda", "gpu": [0],
+            "args": ["--serve", "--model", str(self.first), "--max-context", "131072", "--kv", "q8",
+                     "--drafting", "auto"],
+            "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl",
+                          "drafting": "auto", "engram": None, "mtp": "builtin", "vision": "F16",
+                          "model_dir": str(self.d), "models_dir": str(self.models)},
+        }
+        offers = []
+
+        def dl_mtp(a, what, folder, files, m):
+            offers.append([f.name for f in files])
+            for f in files:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(mtp_bytes)
+            return True
+
+        got, _, _ = self.run_setup(args(models_dir=str(self.models)), prev=pre_v126, offer=dl_mtp,
+                                   flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(offers, [[NEW_MTP_FILE]])   # (only the MTP drafter, never the model shards)
+        self.assertEqual(cfg["installer"]["mtp"], "q8")
+        self.assertNotIn("mtp_explicit", cfg["installer"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(mtp_file))
+
+        # 2) Explicit --qwen4moe-mtp builtin persists across subsequent re-setups without --qwen4moe-mtp
+        got_bi, _, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_mtp="builtin"), prev=cfg,
+                                      flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi = json.loads(got_bi.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi["installer"].get("mtp_explicit"))
+        self.assertNotIn("--mtp", cfg_bi["args"])
+        got_bi2, _, _ = self.run_setup(args(models_dir=str(self.models)), prev=cfg_bi,
+                                       flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi2 = json.loads(got_bi2.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi2["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi2["installer"].get("mtp_explicit"))
+        self.assertNotIn("--mtp", cfg_bi2["args"])
+
+        # 3) On start (update without re-setup): qwen4_mtp_migrate wires --mtp when file is on disk,
+        #    and leaves explicit-builtin configs untouched.
+        cfg_path = self.root / "repo" / "maya-qwen4-ud-q4_k_xl.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(pre_v126), encoding="utf-8")
+        with mock.patch.object(Q4S, "load_manifest", return_value=self.man), \
+                mock.patch.object(maya, "qwen4_engine_flags", return_value=frozenset({Q4S.MTP_FLAG})):
+            migrated, _ = said(maya.qwen4_mtp_migrate, cfg_path, pre_v126, args(), False)
+            self.assertEqual(migrated["installer"]["mtp"], "q8")
+            self.assertEqual(migrated["args"][migrated["args"].index("--mtp") + 1], str(mtp_file))
+            kept_bi, _ = said(maya.qwen4_mtp_migrate, cfg_path, cfg_bi, args(), False)
+            self.assertNotIn("--mtp", kept_bi["args"])
 
     def test_a_pc_with_no_gpu_sets_it_up_on_the_cpu(self):
         # (check_pc's cpu backend: its engine built with no GPU backend, MAYA_QWEN4MOE_ONLY)

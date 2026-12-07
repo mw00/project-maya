@@ -763,6 +763,17 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
     return None
 
 
+def mtp_want(man: dict, model_dir: Path):
+    """The pinned updated Q8_0 MTP drafter Want for `model_dir`, or None when unpinned/placeholder."""
+    if mtp_drafter_pending(man):
+        return None
+    pins = pinned(man)
+    hub = mtp_path(pins, man)
+    if hub is None or hub not in pins:
+        return None
+    return Want("mtp", hub, local_path(Path(model_dir), hub), pins[hub])
+
+
 def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = DEFAULT_MTP,
          vision: str = DEFAULT_VISION, drafting: str = "auto", backend: str = "cuda",
          engine_flags=frozenset()) -> dict:
@@ -1003,10 +1014,11 @@ def reserve_flag(mib: int) -> tuple:
     return "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
 
 
-def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str) -> dict:
+def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str,
+              mtp_explicit: bool = False) -> dict:
     """The config's installer record of the choices (maya.py adds the folders and the date)."""
     return {"family": FAMILY, "quant": quant, **({"qwen4moe_quant": key} if key else {}), "drafting": drafting,
-            "engram": table, "mtp": mtp, "vision": vision}
+            "engram": table, "mtp": mtp, **({"mtp_explicit": True} if mtp_explicit else {}), "vision": vision}
 
 
 def is_config(cfg: dict) -> bool:
