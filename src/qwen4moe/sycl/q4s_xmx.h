@@ -52,14 +52,16 @@
 bool   q4s_xmx_ready(sycl::queue & q);
 void   q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a);
 void   q4s_xmx_pf_gemm(sycl::queue & q, const q4a_mm & a);
-size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22);
-void   q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x = false);
-size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint = 0);
+size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22, size_t l2_bytes = 0);
+void   q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22,
+                       bool reuse_x = false, size_t l2_bytes = 0);
+size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint = 0, size_t l2_bytes = 0);
 size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm & a, int32_t n_exp_hint = 0);
 void   q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool reuse_x = false,
-                     int32_t n_exp_hint = 0);
-size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a);
-void   q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes);
+                     int32_t n_exp_hint = 0, size_t l2_bytes = 0);
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a, size_t l2_bytes = 0);
+void   q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes,
+                         size_t l2_bytes = 0);
 bool   q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a);
 void   q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a);
 void   q4s_xmx_check(sycl::queue & q);
@@ -67,17 +69,17 @@ void   q4s_xmx_check(sycl::queue & q);
 inline bool   q4s_xmx_ready(sycl::queue &) { return false; }
 inline void   q4s_xmx_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_gemm: not built"); }
 inline void   q4s_xmx_pf_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_pf_gemm: not built"); }
-inline size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool) { return 0; }
-inline void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool = false) {
+inline size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool, size_t = 0) { return 0; }
+inline void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool = false, size_t = 0) {
     throw q4::error("q4s_xmx_gemm_tc: not built");
 }
-inline size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t = 0) { return 0; }
+inline size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t = 0, size_t = 0) { return 0; }
 inline size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm &, int32_t = 0) { return 0; }
-inline void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool = false, int32_t = 0) {
+inline void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool = false, int32_t = 0, size_t = 0) {
     throw q4::error("q4s_xmx_pf_tc: not built");
 }
-inline size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
-inline void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
+inline size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &, size_t = 0) { return 0; }
+inline void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t, size_t = 0) {
     throw q4::error("q4s_xmx_hc_mix_tc: not built");
 }
 inline bool   q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }

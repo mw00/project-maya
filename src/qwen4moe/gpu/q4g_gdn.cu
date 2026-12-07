@@ -153,7 +153,7 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a) {
 #endif
 }
 
-void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats) {
+void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats, size_t l2_bytes) {
     q4a_check_gdn(a, "scan");
     const uint64_t per_ch = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
     if (wy_buf == nullptr || wy_floats < per_ch || !q4k_gdn_wy_s_ok(a.S) || a.Hv > 65535) {
@@ -162,11 +162,16 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     const int nch_tot = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
     int       max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
 #if defined(Q4_GPU_HIP)
-    // Keep the chunk scratch (max_ch * per_ch * 4 B) inside on-chip MALL (~16-24 MiB) so wy_state_tc reads hot cache.
-    const int mall_ch = (int) std::max<uint64_t>(1u, (24ULL << 20) / (per_ch * sizeof(float)));
+    // Keep the chunk scratch (max_ch * per_ch * 4 B) inside on-chip MALL / LLC so wy_state_tc reads hot cache.
+    // ROCm l2CacheSize reports L2 (2 MiB on gfx1151) rather than the 32 MiB MALL, while large-LLC parts can
+    // report > 32 MiB; take 3/4 of l2_bytes when reported > 32 MiB, falling back to 24 MiB otherwise.
+    const uint64_t mall_budget = l2_bytes > (32ULL << 20) ? ((uint64_t) l2_bytes * 3ULL) / 4ULL : (24ULL << 20);
+    const int      mall_ch     = (int) std::max<uint64_t>(1u, mall_budget / (per_ch * sizeof(float)));
     if (max_ch > mall_ch) {
         max_ch = mall_ch;
     }
+#else
+    (void) l2_bytes;
 #endif
     q4a_gdn   aw      = a;
     aw.wy             = wy_buf;
