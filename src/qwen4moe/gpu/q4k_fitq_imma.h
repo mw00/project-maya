@@ -12,15 +12,19 @@
 
 #include "q4k_fitq.h"
 
-constexpr int q4kf_imma_nt        = 128;   // 4 warps per CTA for MV and GEMM
+constexpr int q4kf_imma_nt        = 128;   // 4 warps per CTA for MV and 128x64 GEMM
+constexpr int q4kf_imma_nt256     = 256;   // 8 warps per CTA for 128x128 dense prompt GEMM
 constexpr int q4kf_imma_wpc       = 4;
 constexpr int q4kf_imma_rstr      = 128;
-constexpr int q4kf_imma_ck        = 128;   // prompt GEMM K-chunk (4 warps: 128 cols)
-constexpr int q4kf_imma_tok       = 64;    // prompt GEMM token tile (4 warps: 64 tokens)
-constexpr int q4kf_imma_kc        = q4kf_imma_ck / 32;
-constexpr int q4kf_imma_a_bytes   = 128 * q4kf_imma_ck;               // 16384 B
-constexpr int q4kf_imma_b_bytes   = q4kf_imma_tok * q4kf_imma_ck;     //  8192 B
-constexpr size_t q4kf_imma_gemm_lds = (size_t) (2 * q4kf_imma_a_bytes + 2 * q4kf_imma_b_bytes);  // 49152 B = 48 KiB
+constexpr int q4kf_imma_ck        = 64;    // prompt GEMM K-chunk (1 warp-tile = 64 cols)
+constexpr int q4kf_imma_tok       = 64;    // 4-warp prompt GEMM token tile
+constexpr int q4kf_imma_tok256    = 128;   // 8-warp dense prompt GEMM token tile
+constexpr int q4kf_imma_kc        = q4kf_imma_ck / 32;  // 2
+constexpr int q4kf_imma_a_bytes   = 128 * q4kf_imma_ck;                    //  8192 B
+constexpr int q4kf_imma_b_bytes   = q4kf_imma_tok * q4kf_imma_ck;          //  4096 B
+constexpr int q4kf_imma_b256_bytes = q4kf_imma_tok256 * q4kf_imma_ck;      //  8192 B
+constexpr size_t q4kf_imma_gemm_lds    = (size_t) (2 * q4kf_imma_a_bytes + 2 * q4kf_imma_b_bytes);     // 24576 B = 24 KiB
+constexpr size_t q4kf_imma_gemm256_lds = (size_t) (2 * q4kf_imma_a_bytes + 2 * q4kf_imma_b256_bytes);  // 32768 B = 32 KiB
 
 constexpr size_t q4kf_imma_mv_lds(int nt_tiles) {
     return (size_t) q4kf_imma_wpc * 8u * (size_t) nt_tiles * (size_t) q4kf_imma_rstr * sizeof(int) + 16u;
@@ -719,6 +723,94 @@ Q4_DEV void q4kf_tile_regs(const uint32_t * w, int j, int f, uint32_t (&a)[4]) {
     }
 }
 
+// Streaming decoder for split-trellis codes 4, 5, 6 (kSc == 8, W_C == 16): decodes a single step s in [0..7]
+// of band j using only the 3 coarse words (c0, c1, c2) and the 2..4 fine words (f0..f3) of that band.
+template <int CODE>
+Q4_DEV uint32_t q4kf_sreg_c456(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t f0, uint32_t f1, uint32_t f2,
+                               uint32_t f3, int s) {
+    using C = q4k_fitq_code<CODE>;
+    uint32_t x;
+    if (s == 0) {
+        x = q4_byte_perm(c1, c0, 0x6543u);
+    } else if (s == 1) {
+        x = q4_byte_perm(c1, c0, 0x5432u);
+    } else if (s == 2) {
+        x = q4_byte_perm(c1, c0, 0x4321u);
+    } else if (s == 3) {
+        x = c1;
+    } else if (s == 4) {
+        x = q4_byte_perm(c2, c1, 0x6543u);
+    } else if (s == 5) {
+        x = q4_byte_perm(c2, c1, 0x5432u);
+    } else if (s == 6) {
+        x = q4_byte_perm(c2, c1, 0x4321u);
+    } else {
+        x = c2;
+    }
+    const uint32_t A  = x * q4kf_k0(s & 3);
+    const uint32_t B  = x * q4kf_k1(s & 3);
+    const uint32_t cv = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+    uint32_t       fv;
+    if constexpr (C::f == 2) {
+        const uint32_t wf = (s < 4) ? f0 : f1;
+        const int      ss = s & 3;
+        fv                = ss == 0 ? (wf & 0x03030303u) : ((wf >> (2 * ss)) & 0x03030303u);
+    } else if constexpr (C::f == 4) {
+        const uint32_t wf = (s < 2) ? f0 : (s < 4) ? f1 : (s < 6) ? f2 : f3;
+        fv                = (s & 1) ? ((wf >> 4) & 0x0F0F0F0Fu) : (wf & 0x0F0F0F0Fu);
+    } else {  // C::f == 3
+        fv = s == 0 ? (f0 & 0x07070707u)
+           : s == 1 ? ((f0 >> 3) & 0x07070707u)
+           : s == 2 ? (f1 & 0x07070707u)
+           : s == 3 ? ((f1 >> 3) & 0x07070707u)
+           : s == 4 ? (f2 & 0x07070707u)
+           : s == 5 ? ((f2 >> 3) & 0x07070707u)
+           : s == 6 ? (((f0 >> 6) & 0x03030303u) | ((f1 >> 4) & 0x04040404u))
+                    : (((f1 >> 7) & 0x01010101u) | ((f2 >> 5) & 0x06060606u));
+    }
+    if constexpr (C::sc == 1) {
+        return cv + (uint32_t) C::dl * fv;
+    } else {
+        return (uint32_t) C::sc * cv + (uint32_t) C::dl * fv;
+    }
+}
+
+template <int CODE>
+Q4_DEV void q4kf_tile_regs_c456(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t f0, uint32_t f1, uint32_t f2,
+                                uint32_t f3, uint32_t (&av0)[4], uint32_t (&av1)[4]) {
+    av0[0] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 0);
+    av0[1] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 4);
+    av0[2] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 1);
+    av0[3] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 5);
+    av1[0] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 2);
+    av1[1] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 6);
+    av1[2] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 3);
+    av1[3] = q4kf_sreg_c456<CODE>(c0, c1, c2, f0, f1, f2, f3, 7);
+}
+
+// Streaming decoder for code 3 (kSc == 6, W_C == 12, L == 24, f == 2): uses wc[12] + 2 fine words (f0, f1).
+Q4_DEV uint32_t q4kf_sreg_c3(const uint32_t * wc, uint32_t f0, uint32_t f1, int t) {
+    const uint32_t x  = q4kf_win_c<24, 12, 6>(wc, (t + 1) * 6);
+    const uint32_t A  = x * q4kf_k0(t & 3);
+    const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    const uint32_t wf = (t & 4) ? f1 : f0;
+    const int      ss = t & 3;
+    const uint32_t fv = ss == 0 ? (wf & 0x03030303u) : ((wf >> (2 * ss)) & 0x03030303u);
+    return cv + 4u * fv;
+}
+
+Q4_DEV void q4kf_tile_regs_c3(const uint32_t * wc, uint32_t f0, uint32_t f1, int j, uint32_t (&av0)[4],
+                              uint32_t (&av1)[4]) {
+    av0[0] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 0);
+    av0[1] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 4);
+    av0[2] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 1);
+    av0[3] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 5);
+    av1[0] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 2);
+    av1[1] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 6);
+    av1[2] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 3);
+    av1[3] = q4kf_sreg_c3(wc, f0, f1, 8 * j + 7);
+}
+
 // ================================================================================================================
 // 4. Shared fused A8 epilogue: dequant + in-warp inverse FWHT + output signs + q4k_mm_store
 
@@ -960,6 +1052,147 @@ Q4_DEV void q4kf_imma_warp(const q4a_fitq_imma & a, int nt, int sb, int kt0, int
                 }
             }
         }
+    } else if constexpr (CODE == 6) {
+        // Streaming fine pipeline for code 6 (W = 48 -> 16 coarse + 8 fine regs): lifts decode/verify occupancy.
+        for (int kt = kt0; kt < kt1; kt += kstep) {
+            const uint32_t * p = wbase + (uint64_t) kt * (uint64_t) WCH * 32u * 4u;
+            uint32_t         wc[16];
+            Q4_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                const q4_u4 x = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+                wc[4 * c] = x.x; wc[4 * c + 1] = x.y; wc[4 * c + 2] = x.z; wc[4 * c + 3] = x.w;
+            }
+            q4_u4 bq[NT_TILES];
+            Q4_UNROLL
+            for (int n = 0; n < NT_TILES; ++n) {
+                bq[n] = q4_ldg_u4(xp[n] + kt * 64);
+            }
+            q4_u4 fv[2];
+            fv[0] = q4_ldg_stream_u4(p + (uint64_t) 4u * 32u * 4u);
+            Q4_UNROLL
+            for (int j = 0; j < 8; ++j) {
+                const int cur = j & 1;
+                const int nxt = cur ^ 1;
+                if (j + 1 < 8) {
+                    fv[nxt] = q4_ldg_stream_u4(p + (uint64_t) (4 + j + 1) * 32u * 4u);
+                }
+                uint32_t av0[4], av1[4];
+                q4kf_tile_regs_c456<6>(wc[(2 * j - 1) & 15], wc[2 * j], wc[2 * j + 1], fv[cur].x, fv[cur].y, fv[cur].z,
+                                       fv[cur].w, av0, av1);
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j][n], av1, bq[n].z, bq[n].w);
+                }
+            }
+        }
+    } else if constexpr (CODE == 5) {
+        // Streaming half-tile fine pipeline for code 5 (W = 40 -> 16 coarse + 12 fine regs).
+        for (int kt = kt0; kt < kt1; kt += kstep) {
+            const uint32_t * p = wbase + (uint64_t) kt * (uint64_t) WCH * 32u * 4u;
+            uint32_t         wc[16];
+            Q4_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                const q4_u4 x = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+                wc[4 * c] = x.x; wc[4 * c + 1] = x.y; wc[4 * c + 2] = x.z; wc[4 * c + 3] = x.w;
+            }
+            q4_u4 bq[NT_TILES];
+            Q4_UNROLL
+            for (int n = 0; n < NT_TILES; ++n) {
+                bq[n] = q4_ldg_u4(xp[n] + kt * 64);
+            }
+            Q4_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                uint32_t fw[12];
+                Q4_UNROLL
+                for (int c = 0; c < 3; ++c) {
+                    const q4_u4 x = q4_ldg_stream_u4(p + (uint64_t) (4 + 3 * h + c) * 32u * 4u);
+                    fw[4 * c] = x.x; fw[4 * c + 1] = x.y; fw[4 * c + 2] = x.z; fw[4 * c + 3] = x.w;
+                }
+                Q4_UNROLL
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int j = 4 * h + jj;
+                    uint32_t  av0[4], av1[4];
+                    q4kf_tile_regs_c456<5>(wc[(2 * j - 1) & 15], wc[2 * j], wc[2 * j + 1], fw[3 * jj], fw[3 * jj + 1],
+                                           fw[3 * jj + 2], 0u, av0, av1);
+                    Q4_UNROLL
+                    for (int n = 0; n < NT_TILES; ++n) {
+                        q4_mma_u8s8_m16n8k32(acc[j][n], av0, bq[n].x, bq[n].y);
+                        q4_mma_u8s8_m16n8k32(acc[j][n], av1, bq[n].z, bq[n].w);
+                    }
+                }
+            }
+        }
+    } else if constexpr (CODE == 4) {
+        // Streaming pair-wise fine pipeline for code 4 (W = 32 -> 16 coarse + 4 fine regs).
+        for (int kt = kt0; kt < kt1; kt += kstep) {
+            const uint32_t * p = wbase + (uint64_t) kt * (uint64_t) WCH * 32u * 4u;
+            uint32_t         wc[16];
+            Q4_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                const q4_u4 x = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+                wc[4 * c] = x.x; wc[4 * c + 1] = x.y; wc[4 * c + 2] = x.z; wc[4 * c + 3] = x.w;
+            }
+            q4_u4 bq[NT_TILES];
+            Q4_UNROLL
+            for (int n = 0; n < NT_TILES; ++n) {
+                bq[n] = q4_ldg_u4(xp[n] + kt * 64);
+            }
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (4 + k) * 32u * 4u);
+                const int   j0 = 2 * k;
+                const int   j1 = 2 * k + 1;
+                uint32_t    av0[4], av1[4];
+                q4kf_tile_regs_c456<4>(wc[(2 * j0 - 1) & 15], wc[2 * j0], wc[2 * j0 + 1], fv.x, fv.y, 0u, 0u, av0, av1);
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j0][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j0][n], av1, bq[n].z, bq[n].w);
+                }
+                q4kf_tile_regs_c456<4>(wc[(2 * j1 - 1) & 15], wc[2 * j1], wc[2 * j1 + 1], fv.z, fv.w, 0u, 0u, av0, av1);
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j1][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j1][n], av1, bq[n].z, bq[n].w);
+                }
+            }
+        }
+    } else if constexpr (CODE == 3) {
+        // Streaming pair-wise fine pipeline for code 3 (W = 28 -> 12 coarse + 4 fine regs).
+        for (int kt = kt0; kt < kt1; kt += kstep) {
+            const uint32_t * p = wbase + (uint64_t) kt * (uint64_t) WCH * 32u * 4u;
+            uint32_t         wc[12];
+            Q4_UNROLL
+            for (int c = 0; c < 3; ++c) {
+                const q4_u4 x = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+                wc[4 * c] = x.x; wc[4 * c + 1] = x.y; wc[4 * c + 2] = x.z; wc[4 * c + 3] = x.w;
+            }
+            q4_u4 bq[NT_TILES];
+            Q4_UNROLL
+            for (int n = 0; n < NT_TILES; ++n) {
+                bq[n] = q4_ldg_u4(xp[n] + kt * 64);
+            }
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (3 + k) * 32u * 4u);
+                const int   j0 = 2 * k;
+                const int   j1 = 2 * k + 1;
+                uint32_t    av0[4], av1[4];
+                q4kf_tile_regs_c3(wc, fv.x, fv.y, j0, av0, av1);
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j0][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j0][n], av1, bq[n].z, bq[n].w);
+                }
+                q4kf_tile_regs_c3(wc, fv.z, fv.w, j1, av0, av1);
+                Q4_UNROLL
+                for (int n = 0; n < NT_TILES; ++n) {
+                    q4_mma_u8s8_m16n8k32(acc[j1][n], av0, bq[n].x, bq[n].y);
+                    q4_mma_u8s8_m16n8k32(acc[j1][n], av1, bq[n].z, bq[n].w);
+                }
+            }
+        }
     } else if constexpr (W <= 20 && NT_TILES == 1) {
         uint32_t wd[2][W];
         q4_u4    bq[2][NT_TILES];
@@ -992,11 +1225,13 @@ Q4_DEV void q4kf_imma_warp(const q4a_fitq_imma & a, int nt, int sb, int kt0, int
         Q4_UNROLL
         for (int c = 0; c < 2; ++c) {
             const int col = 8 * n + 2 * t + c;
-            Q4_UNROLL
-            for (int q = 0; q < 4; ++q) {
-                q4_st_i4(red + col * q4kf_imma_rstr + ((16 * g + 4 * q) ^ q4kf_rsw(col)),
-                         q4_i4{ acc[2 * q][n][c], acc[2 * q][n][2 + c], acc[2 * q + 1][n][c],
-                                acc[2 * q + 1][n][2 + c] });
+            if (col < nt) {
+                Q4_UNROLL
+                for (int q = 0; q < 4; ++q) {
+                    q4_st_i4(red + col * q4kf_imma_rstr + ((16 * g + 4 * q) ^ q4kf_rsw(col)),
+                             q4_i4{ acc[2 * q][n][c], acc[2 * q][n][2 + c], acc[2 * q + 1][n][c],
+                                    acc[2 * q + 1][n][2 + c] });
+                }
             }
         }
     }
@@ -1095,17 +1330,86 @@ Q4_DEV void q4k_fitq_imma_mv(const q4_item & it, unsigned char * lds, const q4a_
 }
 
 // ================================================================================================================
-// 6. IMMA A8 Prompt GEMM (128 rows x 64 tokens, 4 warps = 128 threads, CK = 128, double-buffered cp.async, 48 KiB)
+// 6. IMMA A8 Prompt GEMM:
+//    - q4k_fitq_imma_gemm_tile<CODE> : 128 rows x 64 tokens, 4 warps (128 threads), CK = 64, 24 KiB smem (grouped/small T)
+//    - q4k_fitq_imma_gemm256<CODE>   : 128 rows x 128 tokens, 8 warps (256 threads), CK = 64, 32 KiB smem (dense T >= 64)
 
-template <int CODE, int Q0>
-Q4_DEV void q4kf_pre_decode_q(int tc, int lane, const uint32_t * wd, uint32_t * sA) {
-    Q4_UNROLL
-    for (int q = 0; q < 8; ++q) {
-        const int j = (Q0 + q) >> 1;
-        const int f = (Q0 + q) & 1;
-        uint32_t  av[4];
-        q4kf_tile_regs<CODE>(wd, j, f, av);
-        q4_st_u4(sA + ((j * q4kf_imma_kc + 2 * tc + f) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+template <int CODE>
+Q4_DEV void q4kf_decode_pair_a(const uint32_t * wbase, int tile, int w, int lane, uint32_t * dstA) {
+    constexpr int    W   = q4kf_code_words<CODE>::W;
+    constexpr int    WCH = W / 4;
+    const uint32_t * p   = wbase + (uint64_t) tile * (uint64_t) WCH * 32u * 4u;
+    const int        j0  = 2 * w;
+    const int        j1  = 2 * w + 1;
+    if constexpr (CODE < 0) {
+        const q4_u4 u0 = q4_ldg_stream_u4(p + (uint64_t) (4 * w + 0) * 32u * 4u);
+        const q4_u4 u1 = q4_ldg_stream_u4(p + (uint64_t) (4 * w + 1) * 32u * 4u);
+        const q4_u4 u2 = q4_ldg_stream_u4(p + (uint64_t) (4 * w + 2) * 32u * 4u);
+        const q4_u4 u3 = q4_ldg_stream_u4(p + (uint64_t) (4 * w + 3) * 32u * 4u);
+        q4_st_u4(dstA + ((j0 * 2 + 0) * 32 + lane) * 4, q4_u4{ u0.x, u1.x, u0.y, u1.y });
+        q4_st_u4(dstA + ((j0 * 2 + 1) * 32 + lane) * 4, q4_u4{ u0.z, u1.z, u0.w, u1.w });
+        q4_st_u4(dstA + ((j1 * 2 + 0) * 32 + lane) * 4, q4_u4{ u2.x, u3.x, u2.y, u3.y });
+        q4_st_u4(dstA + ((j1 * 2 + 1) * 32 + lane) * 4, q4_u4{ u2.z, u3.z, u2.w, u3.w });
+    } else if constexpr (CODE >= 4 && CODE <= 6) {
+        const uint32_t c_prev = p[(uint64_t) ((w - 1) & 3) * 32u * 4u + 3u];
+        const q4_u4    c_cur  = q4_ldg_stream_u4(p + (uint64_t) w * 32u * 4u);
+        uint32_t       a0[4], a1[4], b0[4], b1[4];
+        if constexpr (CODE == 4) {
+            const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (4 + w) * 32u * 4u);
+            q4kf_tile_regs_c456<4>(c_prev, c_cur.x, c_cur.y, fv.x, fv.y, 0u, 0u, a0, a1);
+            q4kf_tile_regs_c456<4>(c_cur.y, c_cur.z, c_cur.w, fv.z, fv.w, 0u, 0u, b0, b1);
+        } else if constexpr (CODE == 5) {
+            const int   ch0 = 4 + 3 * (w >> 1) + (w & 1);
+            const q4_u4 fa  = q4_ldg_stream_u4(p + (uint64_t) ch0 * 32u * 4u);
+            const q4_u4 fb  = q4_ldg_stream_u4(p + (uint64_t) (ch0 + 1) * 32u * 4u);
+            if ((w & 1) == 0) {
+                q4kf_tile_regs_c456<5>(c_prev, c_cur.x, c_cur.y, fa.x, fa.y, fa.z, 0u, a0, a1);
+                q4kf_tile_regs_c456<5>(c_cur.y, c_cur.z, c_cur.w, fa.w, fb.x, fb.y, 0u, b0, b1);
+            } else {
+                q4kf_tile_regs_c456<5>(c_prev, c_cur.x, c_cur.y, fa.z, fa.w, fb.x, 0u, a0, a1);
+                q4kf_tile_regs_c456<5>(c_cur.y, c_cur.z, c_cur.w, fb.y, fb.z, fb.w, 0u, b0, b1);
+            }
+        } else {  // CODE == 6
+            const q4_u4 fa = q4_ldg_stream_u4(p + (uint64_t) (4 + 2 * w) * 32u * 4u);
+            const q4_u4 fb = q4_ldg_stream_u4(p + (uint64_t) (5 + 2 * w) * 32u * 4u);
+            q4kf_tile_regs_c456<6>(c_prev, c_cur.x, c_cur.y, fa.x, fa.y, fa.z, fa.w, a0, a1);
+            q4kf_tile_regs_c456<6>(c_cur.y, c_cur.z, c_cur.w, fb.x, fb.y, fb.z, fb.w, b0, b1);
+        }
+        q4_st_u4(dstA + ((j0 * 2 + 0) * 32 + lane) * 4, q4_u4{ a0[0], a0[1], a0[2], a0[3] });
+        q4_st_u4(dstA + ((j0 * 2 + 1) * 32 + lane) * 4, q4_u4{ a1[0], a1[1], a1[2], a1[3] });
+        q4_st_u4(dstA + ((j1 * 2 + 0) * 32 + lane) * 4, q4_u4{ b0[0], b0[1], b0[2], b0[3] });
+        q4_st_u4(dstA + ((j1 * 2 + 1) * 32 + lane) * 4, q4_u4{ b1[0], b1[1], b1[2], b1[3] });
+    } else if constexpr (CODE == 3) {
+        uint32_t wc[12];
+        Q4_UNROLL
+        for (int c = 0; c < 3; ++c) {
+            const q4_u4 v = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+            wc[4 * c] = v.x; wc[4 * c + 1] = v.y; wc[4 * c + 2] = v.z; wc[4 * c + 3] = v.w;
+        }
+        const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (3 + w) * 32u * 4u);
+        uint32_t    a0[4], a1[4], b0[4], b1[4];
+        q4kf_tile_regs_c3(wc, fv.x, fv.y, j0, a0, a1);
+        q4kf_tile_regs_c3(wc, fv.z, fv.w, j1, b0, b1);
+        q4_st_u4(dstA + ((j0 * 2 + 0) * 32 + lane) * 4, q4_u4{ a0[0], a0[1], a0[2], a0[3] });
+        q4_st_u4(dstA + ((j0 * 2 + 1) * 32 + lane) * 4, q4_u4{ a1[0], a1[1], a1[2], a1[3] });
+        q4_st_u4(dstA + ((j1 * 2 + 0) * 32 + lane) * 4, q4_u4{ b0[0], b0[1], b0[2], b0[3] });
+        q4_st_u4(dstA + ((j1 * 2 + 1) * 32 + lane) * 4, q4_u4{ b1[0], b1[1], b1[2], b1[3] });
+    } else {  // CODE == 0, 1, 2
+        uint32_t wd[W];
+        Q4_UNROLL
+        for (int c = 0; c < WCH; ++c) {
+            const q4_u4 v = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+            wd[4 * c] = v.x; wd[4 * c + 1] = v.y; wd[4 * c + 2] = v.z; wd[4 * c + 3] = v.w;
+        }
+        uint32_t av[4];
+        q4kf_tile_regs<CODE>(wd, j0, 0, av);
+        q4_st_u4(dstA + ((j0 * 2 + 0) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+        q4kf_tile_regs<CODE>(wd, j0, 1, av);
+        q4_st_u4(dstA + ((j0 * 2 + 1) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+        q4kf_tile_regs<CODE>(wd, j1, 0, av);
+        q4_st_u4(dstA + ((j1 * 2 + 0) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+        q4kf_tile_regs<CODE>(wd, j1, 1, av);
+        q4_st_u4(dstA + ((j1 * 2 + 1) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
     }
 }
 
@@ -1117,8 +1421,8 @@ Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, con
     }
     constexpr int W    = q4kf_code_words<CODE>::W;
     constexpr int WCH  = W / 4;
-    constexpr int CPR  = q4kf_imma_ck / 16;   // 8
-    constexpr int M8   = q4kf_imma_tok / 16;  // 4
+    constexpr int CPR  = q4kf_imma_ck / 16;   // 4
+    constexpr int M8   = q4kf_imma_tok / 32;  // 2
     const int     tid  = it.tid();
     const int     lane = q4_lane(it);
     const int     w    = q4_warp_id(it);
@@ -1127,22 +1431,20 @@ Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, con
     const int     wr   = w & 1;   // row tiles 4*wr .. 4*wr + 3
     const int     wc   = w >> 1;  // token cols 32*wc .. 32*wc + 31
     const int     sb   = a.rows_map != nullptr ? a.rows_map[ob] : ob;
-    const int     kt   = a.K / 64;
-    const int     Kw   = a.K;
-    const int     nch  = (Kw + q4kf_imma_ck - 1) / q4kf_imma_ck;
+    const int     nch  = a.K / 64;
     const bool    wact = (32 * wc < nth);
 
     auto sA = [&](int c) -> uint32_t * { return reinterpret_cast<uint32_t *>(lds + (c & 1) * q4kf_imma_a_bytes); };
     auto sB = [&](int c) -> uint8_t * {
         return lds + 2 * q4kf_imma_a_bytes + (c & 1) * q4kf_imma_b_bytes;
     };
-    auto cw_of = [&](int c) -> int {
-        const int rem = Kw - q4kf_imma_ck * c;
-        return rem < q4kf_imma_ck ? rem : q4kf_imma_ck;
+    auto swiz = [](int r, int c4) -> int { return c4 ^ (r & 3); };
+    auto xrow = [&](int tok) -> int {
+        const int s = tb0 + tok;
+        return a.tok_in != nullptr ? a.tok_in[s] : (a.tok_div > 0 ? (a.mm.cols[s] / a.tok_div) : s);
     };
-    auto swiz = [](int r, int c) -> int { return c ^ ((r & 1) << 2); };
 
-    // Preload epilogue scales/signs/per-token stats into registers
+    // Preload epilogue scales/signs/per-token stats (2 half-passes: lane 0..7 -> pass 0, lane 8..15 -> pass 1)
     const int        srow0 = sb * 128 + 4 * lane;
     const uint32_t * srp   = reinterpret_cast<const uint32_t *>(a.span + a.off_s_row + (uint64_t) srow0 * 2u);
     const uint32_t   sv0   = srp[0];
@@ -1151,59 +1453,36 @@ Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, con
     const uint32_t   sbits = osg != nullptr ? ((osg[srow0 >> 5] >> (srow0 & 31)) & 15u) : 0u;
     float            tcx   = 0.0f;
     float            tmg   = 0.0f;
-    {
-        const int tok = 16 * w + lane;
-        if (lane < 16 && tok < nth) {
-            const int xr = a.tok_in != nullptr ? a.tok_in[tb0 + tok] : (tb0 + tok);
+    if (lane < 16) {
+        const int tok = (lane < 8) ? (8 * w + lane) : (32 + 8 * w + (lane - 8));
+        if (tok < nth) {
+            const int xr = xrow(tok);
             tcx          = a.centre * (float) a.xsum[xr];
             tmg          = a.xamax[xr] * a.g_scale;
         }
     }
 
     const uint32_t * wbase = reinterpret_cast<const uint32_t *>(a.span + a.off_payload) +
-                             (uint64_t) sb * (uint64_t) kt * (uint64_t) WCH * 32u * 4u + (uint64_t) lane * 4u;
-    auto pre_load = [&](int kp, int cw, uint32_t (&wd)[W]) {
-        if (w >= cw / 32) {
-            return;
-        }
-        const uint64_t tile = (uint64_t) (kp / 64 + (w >> 1));
-        const uint32_t * p  = wbase + tile * (uint64_t) WCH * 32u * 4u;
-        Q4_UNROLL
-        for (int c = 0; c < WCH; ++c) {
-            const q4_u4 v = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
-            wd[4 * c] = v.x; wd[4 * c + 1] = v.y; wd[4 * c + 2] = v.z; wd[4 * c + 3] = v.w;
-        }
-    };
-    auto pre_decode = [&](int cw, const uint32_t (&wd)[W], uint32_t * dstA) {
-        if (w >= cw / 32) {
-            return;
-        }
-        if (w & 1) {
-            q4kf_pre_decode_q<CODE, 8>(w >> 1, lane, wd, dstA);
-        } else {
-            q4kf_pre_decode_q<CODE, 0>(w >> 1, lane, wd, dstA);
-        }
-    };
+                             (uint64_t) sb * (uint64_t) nch * (uint64_t) WCH * 32u * 4u + (uint64_t) lane * 4u;
 
-    const int       r0  = tid / CPR;
-    const int       c16 = tid % CPR;
+    const int       r0  = tid / CPR;  // 0..31
+    const int       c16 = tid % CPR;  // 0..3
     const uint8_t * gsrc[M8];
     uint32_t        rv = 0u;
     Q4_UNROLL
     for (int m = 0; m < M8; ++m) {
-        const int row = r0 + 16 * m;
-        const int xr  = row < nth ? (a.tok_in != nullptr ? a.tok_in[tb0 + row] : (tb0 + row)) : 0;
+        const int row = r0 + 32 * m;
+        const int xr  = row < nth ? xrow(row) : 0;
         gsrc[m]       = reinterpret_cast<const uint8_t *>(a.xq) + (int64_t) xr * a.K + 16 * c16;
         rv |= (row < nth ? 1u : 0u) << m;
     }
     auto stage_b = [&](int c) {
-        const bool cv = (16 * c16 < cw_of(c));
-        uint8_t *  b  = sB(c);
+        uint8_t * b = sB(c);
         Q4_UNROLL
         for (int m = 0; m < M8; ++m) {
-            const int r = r0 + 16 * m;
-            q4_cp_async16(b + r * q4kf_imma_ck + 16 * swiz(r, c16), gsrc[m] + (cv ? q4kf_imma_ck * c : 0),
-                          (cv && ((rv >> m) & 1u)) ? 16 : 0);
+            const int r = r0 + 32 * m;
+            q4_cp_async16(b + r * q4kf_imma_ck + 16 * swiz(r, c16), gsrc[m] + q4kf_imma_ck * c,
+                          ((rv >> m) & 1u) ? 16 : 0);
         }
         q4_cp_async_commit();
     };
@@ -1220,12 +1499,259 @@ Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, con
         }
     }
 
-    uint32_t wd[W];
-    pre_load(0, cw_of(0), wd);
     stage_b(0);
-    pre_decode(cw_of(0), wd, sA(0));
+    q4kf_decode_pair_a<CODE>(wbase, 0, w, lane, sA(0));
+
+    for (int c = 0; c < nch; ++c) {
+        q4_cp_async_wait0();
+        q4_sync(it);
+        if (c + 1 < nch) {
+            stage_b(c + 1);
+        }
+        if (wact) {
+            const uint32_t * a4 = sA(c) + ((4 * wr) * q4kf_imma_kc * 32 + lane) * 4;
+            q4_u4            bb[4];
+            Q4_UNROLL
+            for (int n = 0; n < 4; ++n) {
+                const int r = 32 * wc + 8 * n + g;
+                bb[n]       = q4_ld_u4(sB(c) + r * q4kf_imma_ck + 16 * swiz(r, t));
+            }
+            Q4_UNROLL
+            for (int f = 0; f < 2; ++f) {
+                Q4_UNROLL
+                for (int i = 0; i < 4; ++i) {
+                    const q4_u4    av    = q4_ld_u4(a4 + (i * q4kf_imma_kc + f) * 32 * 4);
+                    const uint32_t ar[4] = { av.x, av.y, av.z, av.w };
+                    Q4_UNROLL
+                    for (int n = 0; n < 4; ++n) {
+                        q4_mma_u8s8_m16n8k32(acc[i][n], ar, f ? bb[n].z : bb[n].x, f ? bb[n].w : bb[n].y);
+                    }
+                }
+            }
+        }
+        if (c + 1 < nch) {
+            q4kf_decode_pair_a<CODE>(wbase, c + 1, w, lane, sA(c + 1));
+        }
+    }
+
+    // 2-pass 32-token epilogue: sI[32][132] = 16896 B <= 24576 B (24 KiB smem total)
+    int *     sI      = reinterpret_cast<int *>(lds);
+    const int n_pass  = nth > 32 ? 2 : 1;
+    for (int pass = 0; pass < n_pass; ++pass) {
+        q4_sync(it);
+        if (wc == pass && wact) {
+            const int t_base = 32 * pass;
+            Q4_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                Q4_UNROLL
+                for (int n = 0; n < 4; ++n) {
+                    Q4_UNROLL
+                    for (int r = 0; r < 4; ++r) {
+                        const int R   = q4kf_mrow(4 * wr + i, g, r >> 1);
+                        const int tok = t_base + 8 * n + 2 * t + (r & 1);
+                        if (tok < nth) {
+                            sI[(tok - t_base) * 132 + R] = acc[i][n][r];
+                        }
+                    }
+                }
+            }
+        }
+        q4_sync(it);
+        for (int tt = 0; tt < 8; ++tt) {
+            const int tok = 32 * pass + 8 * w + tt;
+            if (tok >= nth) {
+                break;
+            }
+            const q4_i4 v  = q4_ld_i4(sI + (8 * w + tt) * 132 + 4 * lane);
+            const float cx = q4_shfl(it, tcx, pass * 8 + tt);
+            const float mg = q4_shfl(it, tmg, pass * 8 + tt);
+            q4kf_epi_store(it, a.mm, ob, tb0 + tok, lane, a.rot_out, sv0, sv1, sbits, cx, mg, v);
+        }
+    }
+}
+
+// 8-warp (256-thread) 128 rows x 128 tokens x 64 K-step dense prompt GEMM (32 KiB smem, <= 128 regs/thread).
+// Each warp w in [0..7] decodes 1/8th of the tile (band j = w) with only 5..8 registers of prefetched raw weights.
+template <int CODE>
+struct q4kf_raw_j {
+    uint32_t v[8];
+};
+
+template <int CODE>
+Q4_DEV void q4kf_load_j_a(const uint32_t * wbase, int tile, int j, q4kf_raw_j<CODE> & out) {
+    constexpr int    W   = q4kf_code_words<CODE>::W;
+    constexpr int    WCH = W / 4;
+    const uint32_t * p   = wbase + (uint64_t) tile * (uint64_t) WCH * 32u * 4u;
+    if constexpr (CODE < 0) {
+        const q4_u4 u0 = q4_ldg_stream_u4(p + (uint64_t) (2 * j) * 32u * 4u);
+        const q4_u4 u1 = q4_ldg_stream_u4(p + (uint64_t) (2 * j + 1) * 32u * 4u);
+        out.v[0] = u0.x; out.v[1] = u0.y; out.v[2] = u0.z; out.v[3] = u0.w;
+        out.v[4] = u1.x; out.v[5] = u1.y; out.v[6] = u1.z; out.v[7] = u1.w;
+    } else if constexpr (CODE >= 4 && CODE <= 6) {
+        const int   k     = j >> 1;
+        const q4_u4 c_cur = q4_ldg_stream_u4(p + (uint64_t) k * 32u * 4u);
+        if ((j & 1) == 0) {
+            out.v[0] = p[(uint64_t) ((k - 1) & 3) * 32u * 4u + 3u];
+            out.v[1] = c_cur.x;
+            out.v[2] = c_cur.y;
+        } else {
+            out.v[0] = c_cur.y;
+            out.v[1] = c_cur.z;
+            out.v[2] = c_cur.w;
+        }
+        if constexpr (CODE == 4) {
+            const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (4 + k) * 32u * 4u);
+            out.v[3]       = (j & 1) ? fv.z : fv.x;
+            out.v[4]       = (j & 1) ? fv.w : fv.y;
+        } else if constexpr (CODE == 5) {
+            const int bch = 4 + 3 * (j >> 2);
+            const int r   = j & 3;
+            if (r == 0) {
+                const q4_u4 fa = q4_ldg_stream_u4(p + (uint64_t) bch * 32u * 4u);
+                out.v[3] = fa.x; out.v[4] = fa.y; out.v[5] = fa.z;
+            } else if (r == 1) {
+                const q4_u4 fa = q4_ldg_stream_u4(p + (uint64_t) bch * 32u * 4u);
+                const q4_u4 fb = q4_ldg_stream_u4(p + (uint64_t) (bch + 1) * 32u * 4u);
+                out.v[3] = fa.w; out.v[4] = fb.x; out.v[5] = fb.y;
+            } else if (r == 2) {
+                const q4_u4 fa = q4_ldg_stream_u4(p + (uint64_t) (bch + 1) * 32u * 4u);
+                const q4_u4 fb = q4_ldg_stream_u4(p + (uint64_t) (bch + 2) * 32u * 4u);
+                out.v[3] = fa.z; out.v[4] = fa.w; out.v[5] = fb.x;
+            } else {
+                const q4_u4 fb = q4_ldg_stream_u4(p + (uint64_t) (bch + 2) * 32u * 4u);
+                out.v[3] = fb.y; out.v[4] = fb.z; out.v[5] = fb.w;
+            }
+        } else {  // CODE == 6
+            const q4_u4 fv = q4_ldg_stream_u4(p + (uint64_t) (4 + j) * 32u * 4u);
+            out.v[3] = fv.x; out.v[4] = fv.y; out.v[5] = fv.z; out.v[6] = fv.w;
+        }
+    } else {
+        (void) p;
+        (void) j;
+        (void) out;
+    }
+}
+
+template <int CODE>
+Q4_DEV void q4kf_decode_j_a(const uint32_t * wbase, int tile, int j, int lane, const q4kf_raw_j<CODE> & raw,
+                            uint32_t * dstA) {
+    if constexpr (CODE < 0) {
+        q4_st_u4(dstA + ((j * 2 + 0) * 32 + lane) * 4, q4_u4{ raw.v[0], raw.v[4], raw.v[1], raw.v[5] });
+        q4_st_u4(dstA + ((j * 2 + 1) * 32 + lane) * 4, q4_u4{ raw.v[2], raw.v[6], raw.v[3], raw.v[7] });
+    } else if constexpr (CODE >= 4 && CODE <= 6) {
+        uint32_t av0[4], av1[4];
+        q4kf_tile_regs_c456<CODE>(raw.v[0], raw.v[1], raw.v[2], raw.v[3], raw.v[4], raw.v[5], raw.v[6], av0, av1);
+        q4_st_u4(dstA + ((j * 2 + 0) * 32 + lane) * 4, q4_u4{ av0[0], av0[1], av0[2], av0[3] });
+        q4_st_u4(dstA + ((j * 2 + 1) * 32 + lane) * 4, q4_u4{ av1[0], av1[1], av1[2], av1[3] });
+    } else {
+        constexpr int    W   = q4kf_code_words<CODE>::W;
+        constexpr int    WCH = W / 4;
+        const uint32_t * p   = wbase + (uint64_t) tile * (uint64_t) WCH * 32u * 4u;
+        uint32_t         wd[W];
+        Q4_UNROLL
+        for (int c = 0; c < WCH; ++c) {
+            const q4_u4 v = q4_ldg_stream_u4(p + (uint64_t) c * 32u * 4u);
+            wd[4 * c] = v.x; wd[4 * c + 1] = v.y; wd[4 * c + 2] = v.z; wd[4 * c + 3] = v.w;
+        }
+        uint32_t av[4];
+        q4kf_tile_regs<CODE>(wd, j, 0, av);
+        q4_st_u4(dstA + ((j * 2 + 0) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+        q4kf_tile_regs<CODE>(wd, j, 1, av);
+        q4_st_u4(dstA + ((j * 2 + 1) * 32 + lane) * 4, q4_u4{ av[0], av[1], av[2], av[3] });
+    }
+}
+
+template <int CODE>
+Q4_DEV void q4k_fitq_imma_gemm256(const q4_item & it, unsigned char * lds, const q4a_fitq_imma & a, int ob, int tb0,
+                                  int nth) {
+    if (a.span == nullptr || nth <= 0) {
+        return;
+    }
+    constexpr int W    = q4kf_code_words<CODE>::W;
+    constexpr int WCH  = W / 4;
+    constexpr int CPR  = q4kf_imma_ck / 16;      // 4
+    constexpr int M8   = q4kf_imma_tok256 / 64;  // 2
+    const int     tid  = it.tid();
+    const int     lane = q4_lane(it);
+    const int     w    = q4_warp_id(it);  // 0..7
+    const int     g    = lane >> 2;
+    const int     t    = lane & 3;
+    const int     wr   = w & 1;   // row tiles 4*wr .. 4*wr + 3
+    const int     wc   = w >> 1;  // token cols 32*wc .. 32*wc + 31 (0..3)
+    const int     sb   = a.rows_map != nullptr ? a.rows_map[ob] : ob;
+    const int     nch  = a.K / 64;
+    const bool    wact = (32 * wc < nth);
+
+    auto sA = [&](int c) -> uint32_t * { return reinterpret_cast<uint32_t *>(lds + (c & 1) * q4kf_imma_a_bytes); };
+    auto sB = [&](int c) -> uint8_t * {
+        return lds + 2 * q4kf_imma_a_bytes + (c & 1) * q4kf_imma_b256_bytes;
+    };
+    auto swiz = [](int r, int c4) -> int { return c4 ^ (r & 3); };
+    auto xrow = [&](int tok) -> int {
+        const int s = tb0 + tok;
+        return a.tok_in != nullptr ? a.tok_in[s] : (a.tok_div > 0 ? (a.mm.cols[s] / a.tok_div) : s);
+    };
+
+    const int        srow0 = sb * 128 + 4 * lane;
+    const uint32_t * srp   = reinterpret_cast<const uint32_t *>(a.span + a.off_s_row + (uint64_t) srow0 * 2u);
+    const uint32_t   sv0   = srp[0];
+    const uint32_t   sv1   = srp[1];
+    const uint32_t * osg   = a.rot_out > 1 ? reinterpret_cast<const uint32_t *>(a.span + a.off_out_signs) : nullptr;
+    const uint32_t   sbits = osg != nullptr ? ((osg[srow0 >> 5] >> (srow0 & 31)) & 15u) : 0u;
+    float            tcx   = 0.0f;
+    float            tmg   = 0.0f;
+    if (lane < 16) {
+        const int tok = (lane < 8) ? (8 * w + lane) : (64 + 8 * w + (lane - 8));
+        if (tok < nth) {
+            const int xr = xrow(tok);
+            tcx          = a.centre * (float) a.xsum[xr];
+            tmg          = a.xamax[xr] * a.g_scale;
+        }
+    }
+
+    const uint32_t * wbase = reinterpret_cast<const uint32_t *>(a.span + a.off_payload) +
+                             (uint64_t) sb * (uint64_t) nch * (uint64_t) WCH * 32u * 4u + (uint64_t) lane * 4u;
+
+    const int       r0  = tid / CPR;  // 0..63
+    const int       c16 = tid % CPR;  // 0..3
+    const uint8_t * gsrc[M8];
+    uint32_t        rv = 0u;
+    Q4_UNROLL
+    for (int m = 0; m < M8; ++m) {
+        const int row = r0 + 64 * m;
+        const int xr  = row < nth ? xrow(row) : 0;
+        gsrc[m]       = reinterpret_cast<const uint8_t *>(a.xq) + (int64_t) xr * a.K + 16 * c16;
+        rv |= (row < nth ? 1u : 0u) << m;
+    }
+    auto stage_b = [&](int c) {
+        uint8_t * b = sB(c);
+        Q4_UNROLL
+        for (int m = 0; m < M8; ++m) {
+            const int r = r0 + 64 * m;
+            q4_cp_async16(b + r * q4kf_imma_ck + 16 * swiz(r, c16), gsrc[m] + q4kf_imma_ck * c,
+                          ((rv >> m) & 1u) ? 16 : 0);
+        }
+        q4_cp_async_commit();
+    };
+
+    int acc[4][4][4];
+    Q4_UNROLL
+    for (int i = 0; i < 4; ++i) {
+        Q4_UNROLL
+        for (int n = 0; n < 4; ++n) {
+            Q4_UNROLL
+            for (int r = 0; r < 4; ++r) {
+                acc[i][n][r] = 0;
+            }
+        }
+    }
+
+    q4kf_raw_j<CODE> raw{};
+    q4kf_load_j_a<CODE>(wbase, 0, w, raw);
+    stage_b(0);
+    q4kf_decode_j_a<CODE>(wbase, 0, w, lane, raw, sA(0));
     if (nch > 1) {
-        pre_load(q4kf_imma_ck, cw_of(1), wd);
+        q4kf_load_j_a<CODE>(wbase, 1, w, raw);
     }
 
     for (int c = 0; c < nch; ++c) {
@@ -1235,82 +1761,76 @@ Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, con
             stage_b(c + 1);
         }
         if (wact) {
-            const uint32_t * a4  = sA(c) + ((4 * wr) * q4kf_imma_kc * 32 + lane) * 4;
-            const int        nk2 = cw_of(c) >> 6;
-            for (int k2 = 0; k2 < nk2; ++k2) {
-                q4_u4 bb[4];
+            const uint32_t * a4 = sA(c) + ((4 * wr) * q4kf_imma_kc * 32 + lane) * 4;
+            q4_u4            bb[4];
+            Q4_UNROLL
+            for (int n = 0; n < 4; ++n) {
+                const int r = 32 * wc + 8 * n + g;
+                bb[n]       = q4_ld_u4(sB(c) + r * q4kf_imma_ck + 16 * swiz(r, t));
+            }
+            Q4_UNROLL
+            for (int f = 0; f < 2; ++f) {
                 Q4_UNROLL
-                for (int n = 0; n < 4; ++n) {
-                    const int r = 32 * wc + 8 * n + g;
-                    bb[n]       = q4_ld_u4(sB(c) + r * q4kf_imma_ck + 16 * swiz(r, 4 * k2 + t));
-                }
-                Q4_UNROLL
-                for (int f = 0; f < 2; ++f) {
+                for (int i = 0; i < 4; ++i) {
+                    const q4_u4    av    = q4_ld_u4(a4 + (i * q4kf_imma_kc + f) * 32 * 4);
+                    const uint32_t ar[4] = { av.x, av.y, av.z, av.w };
                     Q4_UNROLL
-                    for (int i = 0; i < 4; ++i) {
-                        const q4_u4    av = q4_ld_u4(a4 + (i * q4kf_imma_kc + 2 * k2 + f) * 32 * 4);
-                        const uint32_t ar[4] = { av.x, av.y, av.z, av.w };
-                        Q4_UNROLL
-                        for (int n = 0; n < 4; ++n) {
-                            q4_mma_u8s8_m16n8k32(acc[i][n], ar, f ? bb[n].z : bb[n].x, f ? bb[n].w : bb[n].y);
-                        }
+                    for (int n = 0; n < 4; ++n) {
+                        q4_mma_u8s8_m16n8k32(acc[i][n], ar, f ? bb[n].z : bb[n].x, f ? bb[n].w : bb[n].y);
                     }
                 }
             }
         }
         if (c + 1 < nch) {
-            pre_decode(cw_of(c + 1), wd, sA(c + 1));
+            q4kf_decode_j_a<CODE>(wbase, c + 1, w, lane, raw, sA(c + 1));
             if (c + 2 < nch) {
-                pre_load(q4kf_imma_ck * (c + 2), cw_of(c + 2), wd);
+                q4kf_load_j_a<CODE>(wbase, c + 2, w, raw);
             }
         }
     }
-    q4_sync(it);
 
-    // Epilogue: spill int32 accumulators to sI[64][132] (33792 B <= 49152 B), then fused warp FWHT + store
-    int * sI = reinterpret_cast<int *>(lds);
-    if (wact) {
-        Q4_UNROLL
-        for (int i = 0; i < 4; ++i) {
+    // 2-pass 64-token swizzled epilogue: sI[64][128] = 32768 B == 32 KiB exact
+    int *     sI     = reinterpret_cast<int *>(lds);
+    const int n_pass = nth > 64 ? 2 : 1;
+    for (int pass = 0; pass < n_pass; ++pass) {
+        q4_sync(it);
+        if ((wc >> 1) == pass && wact) {
+            const int t_base = 64 * pass;
             Q4_UNROLL
-            for (int n = 0; n < 4; ++n) {
+            for (int i = 0; i < 4; ++i) {
                 Q4_UNROLL
-                for (int r = 0; r < 4; ++r) {
-                    const int R   = q4kf_mrow(4 * wr + i, g, r >> 1);
-                    const int tok = 32 * wc + 8 * n + 2 * t + (r & 1);
-                    if (tok < nth) {
-                        sI[tok * 132 + R] = acc[i][n][r];
+                for (int n = 0; n < 4; ++n) {
+                    Q4_UNROLL
+                    for (int r = 0; r < 4; ++r) {
+                        const int R   = q4kf_mrow(4 * wr + i, g, r >> 1);
+                        const int tok = 32 * wc + 8 * n + 2 * t + (r & 1);
+                        if (tok < nth) {
+                            const int lt             = tok - t_base;
+                            sI[lt * 128 + (R ^ q4kf_rsw(lt))] = acc[i][n][r];
+                        }
                     }
                 }
             }
         }
-    }
-    q4_sync(it);
-    for (int tt = 0; tt < 16; ++tt) {
-        const int tok = 16 * w + tt;
-        if (tok >= nth) {
-            break;
+        q4_sync(it);
+        for (int tt = 0; tt < 8; ++tt) {
+            const int lt  = 8 * w + tt;
+            const int tok = 64 * pass + lt;
+            if (tok >= nth) {
+                break;
+            }
+            const q4_i4 v  = q4_ld_i4(sI + lt * 128 + ((4 * lane) ^ q4kf_rsw(lt)));
+            const float cx = q4_shfl(it, tcx, pass * 8 + tt);
+            const float mg = q4_shfl(it, tmg, pass * 8 + tt);
+            q4kf_epi_store(it, a.mm, ob, tb0 + tok, lane, a.rot_out, sv0, sv1, sbits, cx, mg, v);
         }
-        const q4_i4 v  = q4_ld_i4(sI + tok * 132 + 4 * lane);
-        const float cx = q4_shfl(it, tcx, tt);
-        const float mg = q4_shfl(it, tmg, tt);
-        q4kf_epi_store(it, a.mm, ob, tb0 + tok, lane, a.rot_out, sv0, sv1, sbits, cx, mg, v);
     }
 }
 
-// Grouped prompt dispatcher: one 128-thread CTA handles any tile size 1..64 cleanly:
-//   nc <= 8  -> register-only IMMA MV (NT_TILES = 1)
-//   9..16    -> register-only IMMA MV (NT_TILES = 2)
-//   17..64   -> double-buffered cp.async 128x64 IMMA GEMM
+// Grouped prompt dispatcher: handles any tile size 1..64 via the register-lean 24 KiB 128x64 GEMM tile.
 template <int CODE>
 Q4_DEV void q4k_fitq_imma_gpre_code(const q4_item & it, unsigned char * lds, const q4a_fitq_imma & r, int ob) {
-    if (r.mm.T <= 8) {
-        q4k_fitq_imma_mv<CODE, 1>(it, lds, r, ob, 0);
-    } else if (r.mm.T <= 16) {
-        q4k_fitq_imma_mv<CODE, 2>(it, lds, r, ob, 0);
-    } else {
-        q4k_fitq_imma_gemm_tile<CODE>(it, lds, r, ob, 0, r.mm.T);
-    }
+    q4k_fitq_imma_gemm_tile<CODE>(it, lds, r, ob, 0, r.mm.T);
 }
 
 #else
@@ -1323,6 +1843,12 @@ Q4_DEV void q4k_fitq_imma_mv(const q4_item & it, unsigned char * lds, const q4a_
 template <int CODE>
 Q4_DEV void q4k_fitq_imma_gemm_tile(const q4_item & it, unsigned char * lds, const q4a_fitq_imma & a, int ob, int tb0,
                                     int nth) {
+    (void) it; (void) lds; (void) a; (void) ob; (void) tb0; (void) nth;
+}
+
+template <int CODE>
+Q4_DEV void q4k_fitq_imma_gemm256(const q4_item & it, unsigned char * lds, const q4a_fitq_imma & a, int ob, int tb0,
+                                  int nth) {
     (void) it; (void) lds; (void) a; (void) ob; (void) tb0; (void) nth;
 }
 

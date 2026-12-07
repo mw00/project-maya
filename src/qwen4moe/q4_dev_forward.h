@@ -153,6 +153,7 @@ struct q4a_fb {
     const q4_step * step = nullptr;        // optional device step header (for graph-safe n0/slot/n_pools/pool0)
     uint8_t *     snap_base   = nullptr;   // optional per-token snapshots [T-1] (ple_conv)
     uint64_t      snap_stride = 0u;
+    uint32_t      snap_bf16   = 0u;
 };
 
 // Coarse KV split bucket for graph-stable FlashDecoding dispatch (T <= 8): keeps 1..2048 in a single bucket so
@@ -239,6 +240,37 @@ class q4_dev_fb {
     virtual void norm_bf16(const q4_launch & l, const q4a_norm & a) {
         (void) l;
         (void) a;
+    }
+    virtual void hc_combine_norm_bf16(const q4_launch & l, const float * blk, const float * inj, float * res,
+                                      const q4a_norm & na, int32_t hc, const q4_wdesc * next_inj = nullptr,
+                                      float * next_inj_out = nullptr, float next_inj_alpha = 0.0f,
+                                      int32_t out_mode = 0) {
+        (void) l; (void) blk; (void) inj; (void) res; (void) na; (void) hc;
+        (void) next_inj; (void) next_inj_out; (void) next_inj_alpha; (void) out_mode;
+    }
+    virtual void mm_x_i8g128(const q4_launch & l, const q4a_mm & a) {
+        (void) l; (void) a;
+    }
+    virtual void mm_x_i8g128_multi(const q4_launch & l, const q4a_mm * a, int n) {
+        (void) l; (void) a; (void) n;
+    }
+    virtual void down_sh_swiglu_i8(const q4_launch & l, const q4a_mm & a) {
+        (void) l; (void) a;
+    }
+    virtual void mm_pair_bf16(const q4_launch & l, const q4a_mm & a0, const q4a_mm & a1) {
+        (void) l; (void) a0; (void) a1;
+    }
+    virtual void gdn_conv_prep_fast(const q4_launch & l, const q4a_gdn & a) {
+        (void) l; (void) a;
+    }
+    virtual void gdn_conv_prep_dec(const q4_launch & l, const q4a_gdn & a) {
+        (void) l; (void) a;
+    }
+    virtual void gdn_scan_out_dec(const q4_launch & l, const q4a_gdn & a) {
+        (void) l; (void) a;
+    }
+    virtual void bf16_to_f32(const q4_launch & l, float * dst, const uint16_t * src, uint64_t n) {
+        (void) l; (void) dst; (void) src; (void) n;
     }
     virtual void mm_x_bf16(const q4_launch & l, const q4a_mm & a) {
         (void) l;
@@ -419,6 +451,7 @@ struct q4_fwd {
     std::vector<float *> sym_buf;
     // in-pass speculative verify state snapshots [0 .. spec_snap_max - 2] (for zero-replay seq_cut)
     bool                   spec_snap_on          = false;
+    bool                   spec_snap_bf16        = false;
     int32_t                spec_snap_max         = 0;
     uint8_t *              spec_snap_main        = nullptr;  // [K][sl->slot_bytes] (non-HTP)
     uint8_t *              spec_snap_ple0        = nullptr;  // [K][ple_bytes] (HTP dev 0)
@@ -448,6 +481,7 @@ struct q4_fwd {
     bool                 cpu_lane         = false;
     bool                 cpu_lane_force   = false;  // explicit --cpu-lane on (allows deterministic FITQ/EXL3 under repeatable)
     bool                 cpu_lane_prefill = false;  // allow hybrid FITQ CPU lane up to T_cap during prefill
+    int32_t              cpu_lane_min_t   = 1;
     int32_t              cpu_lane_max_t   = 8;
     q4::thread_pool *    lane_pool        = nullptr;
     q4::thread_pool *    prefill_pool     = nullptr;  // wider core-pinned pool used for T > 8 prefill
@@ -462,11 +496,18 @@ struct q4_fwd {
     // Prefill DMA-staging buffer in VRAM for hot RAM experts (eliminates slow zero-copy PCIe reads & CPU stragglers)
     uint8_t *            stage_buf        = nullptr;  // device [stage_bytes]
     size_t               stage_bytes      = 0;
-    const uint8_t **     stage_d_gu       = nullptr;  // device [ne] expert pointer table for staged gate_up
-    const uint8_t **     stage_d_dn       = nullptr;  // device [ne] expert pointer table for staged down
+    const uint8_t **     stage_d_gu       = nullptr;  // device [ne] expert pointer table for staged gate_up (slot 0)
+    const uint8_t **     stage_d_dn       = nullptr;  // device [ne] expert pointer table for staged down (slot 0)
     const uint8_t **     stage_h_gu       = nullptr;  // pinned host [ne]
     const uint8_t **     stage_h_dn       = nullptr;  // pinned host [ne]
     int                  stage_free_ev    = -1;       // compute-stream event when stage_buf is safe to overwrite
+    // Double-buffered async prefill DMA ring for moe_fast_gpu (2 slots, 100% overlapped with compute)
+    const uint8_t **     stage_d_gu2[2]   = { nullptr, nullptr };  // device [ne] per ring slot
+    const uint8_t **     stage_d_dn2[2]   = { nullptr, nullptr };  // device [ne] per ring slot
+    uint8_t *            stage_mask_d[2]  = { nullptr, nullptr };  // device [ne] batch mask per ring slot
+    uint8_t *            vram_mask_d      = nullptr;               // device [n_layer * ne] VRAM-only expert mask
+    uint8_t *            stage_meta_h     = nullptr;               // pinned host staging metadata arena
+    size_t               stage_meta_bytes = 0;
     // Per-layer static CUDA graphs & coalesced H2D routing pack for hybrid CPU+GPU decode (T <= 8)
     q4_layer_graphs *    layer_graphs     = nullptr;
     uint8_t *            moe_pack_d       = nullptr;  // device [moe_pack_bytes]
@@ -476,6 +517,14 @@ struct q4_fwd {
     uint32_t *           pre_flag_h       = nullptr;  // zero-copy pinned host flag signaled inside g_pre[il]
     uint32_t *           pre_flag_d       = nullptr;  // device-accessible pointer to pre_flag_h
 };
+
+// Lifetime-aliased scratch arena layout (float offsets per q4_fwd::buf entry, 256-byte aligned).
+struct q4_fwd_arena_layout {
+    uint64_t              total_floats = 0;
+    std::vector<uint64_t> offsets;
+};
+q4_fwd_arena_layout q4_dev_forward_arena(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                         bool compact_moe = false);
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
 // allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers.

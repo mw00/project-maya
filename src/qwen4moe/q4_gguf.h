@@ -52,8 +52,15 @@ enum ggml_type_id : uint32_t {
 // their bytes are reached through gguf_tensor::fq.
 constexpr uint32_t T_FITQ       = 0x120;
 constexpr uint32_t T_FITQ_TABLE = 0x121;
-inline bool is_fitq_type(uint32_t t) { return t == T_FITQ; }
-inline bool is_fitq_table_type(uint32_t t) { return t == T_FITQ_TABLE; }
+// Fast-mode device-only group-128 symmetric INT8 weight layout (quantized from BF16 at VRAM upload when
+// repeatable is off): per row of n_in elements (n_in % 128 == 0), n_in contiguous int8 weights followed by
+// (n_in / 128) FP32 scales, padded up to 16-byte alignment.
+constexpr uint32_t T_I8G128     = 0x122;
+inline bool     is_fitq_type(uint32_t t) { return t == T_FITQ; }
+inline bool     is_fitq_table_type(uint32_t t) { return t == T_FITQ_TABLE; }
+inline uint64_t i8g128_row_bytes(int64_t n_in) {
+    return (uint64_t) (((n_in + (n_in / 128) * 4) + 15) & ~int64_t(15));
+}
 // EXL3 trellis weights (q4_exl3.h, docs/qwen4moe/EXL3.md): not GGUF types, so their ids lie above the GGUF range.
 // T_EXL3_BASE + K is a matrix of K bits a weight (1..8): every 16 inputs of an output cost 2K bytes, so row_bytes()
 // times the outputs is a slice's trellis. T_EXL3_RING + K is an n-gram table of trellis rings: a row of ne0 values is

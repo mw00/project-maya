@@ -142,6 +142,8 @@ struct q4w_tensor {
     const q4_tp_split *     tp_split = nullptr;  // (q4w_upload) the device views' split, over tp_parts
     bool                    head_split = false;  // tensor parallel by heads: each device holds its heads' rows
                                                  // (q4w_plan::heads_dev), the whole tensor is not uploaded
+    bool                    i8_dense   = false;  // fast-mode device-only BF16 -> T_I8G128 quantized dense matrix
+    bool                    bf16_dense = false;  // fast-mode device-only F32 -> T_BF16 packed dense matrix
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
     // a FITQ tensor (q4_fitq.h): its side data; its experts are records of their own sizes (expert_bytes: the
     // largest, a slot's size), always in per-expert slots and a table
@@ -184,6 +186,7 @@ struct q4w_options {
     // head only, 2 every one (with the heads split 1 decodes faster without peer access between the GPUs)
     bool                  tp_heads = true;
     int                   tp_rows  = 2;
+    bool                  fast_i8_dense = false;  // quantize eligible BF16 dense matrices to T_I8G128 on VRAM upload (fast mode only)
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };

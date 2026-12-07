@@ -405,12 +405,20 @@ template <int CODE, int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq
     q4k_fitq_imma_mv<CODE, NT_TILES>(it, lds, a, it.bx(), it.by());
 }
 
-template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gemm_entry(const q4a_fitq_imma a) {
+template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gemm_entry(const q4a_fitq_imma a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
     const int     tb0 = it.by() * q4kf_imma_tok;
     const int     nth = a.mm.T - tb0 < q4kf_imma_tok ? a.mm.T - tb0 : q4kf_imma_tok;
     q4k_fitq_imma_gemm_tile<CODE>(it, lds, a, it.bx(), tb0, nth);
+}
+
+template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gemm256_entry(const q4a_fitq_imma a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     tb0 = it.by() * q4kf_imma_tok256;
+    const int     nth = a.mm.T - tb0 < q4kf_imma_tok256 ? a.mm.T - tb0 : q4kf_imma_tok256;
+    q4k_fitq_imma_gemm256<CODE>(it, lds, a, it.bx(), tb0, nth);
 }
 
 template <int CODE, int NT_TILES>
@@ -462,7 +470,37 @@ template <int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gmv_
     }
 }
 
-__global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gpre_entry(const q4a_fitq_imma_group g) {
+template <int CODE>
+__global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gpre_code_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
+    for (int z = it.by(); z < n_tiles; z += it.nby()) {
+        const q4a_fitq_imma r = q4kf_imma_group_item(g, z);
+        q4k_fitq_imma_gpre_code<CODE>(it, lds, r, it.bx());
+        q4_sync(it);
+    }
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gpre_c26_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
+    for (int z = it.by(); z < n_tiles; z += it.nby()) {
+        const int           e = g.mm.tiles[3 * z];
+        const q4a_fitq_imma r = q4kf_imma_group_item(g, z);
+        switch (g.codes[e]) {
+            case 2: q4k_fitq_imma_gpre_code<2>(it, lds, r, it.bx()); break;
+            case 3: q4k_fitq_imma_gpre_code<3>(it, lds, r, it.bx()); break;
+            case 4: q4k_fitq_imma_gpre_code<4>(it, lds, r, it.bx()); break;
+            case 5: q4k_fitq_imma_gpre_code<5>(it, lds, r, it.bx()); break;
+            default: q4k_fitq_imma_gpre_code<6>(it, lds, r, it.bx()); break;
+        }
+        q4_sync(it);
+    }
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gpre_entry(const q4a_fitq_imma_group g) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
     const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
@@ -519,6 +557,25 @@ template <int NT_TILES> static q4k_fitq_imma_fn q4k_fitq_imma_mv_kernel(int code
     throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
 }
 
+static q4k_fitq_imma_gmv_fn q4k_fitq_imma_gpre_kernel(const q4_fitq_desc & d) {
+    if (d.uniform_code >= -1 && d.uniform_code <= 6) {
+        switch (d.uniform_code) {
+            case -1: return &q4k_fitq_imma_gpre_code_entry<-1>;
+            case 0: return &q4k_fitq_imma_gpre_code_entry<0>;
+            case 1: return &q4k_fitq_imma_gpre_code_entry<1>;
+            case 2: return &q4k_fitq_imma_gpre_code_entry<2>;
+            case 3: return &q4k_fitq_imma_gpre_code_entry<3>;
+            case 4: return &q4k_fitq_imma_gpre_code_entry<4>;
+            case 5: return &q4k_fitq_imma_gpre_code_entry<5>;
+            case 6: return &q4k_fitq_imma_gpre_code_entry<6>;
+        }
+    }
+    if (d.code_mask != 0u && (d.code_mask & 0x07u) == 0u) {
+        return &q4k_fitq_imma_gpre_c26_entry;
+    }
+    return &q4k_fitq_imma_gpre_entry;
+}
+
 static q4k_fitq_imma_fn q4k_fitq_imma_gemm_kernel(int code) {
     switch (code) {
         case -1: return &q4k_fitq_imma_gemm_entry<-1>;
@@ -529,6 +586,20 @@ static q4k_fitq_imma_fn q4k_fitq_imma_gemm_kernel(int code) {
         case 4: return &q4k_fitq_imma_gemm_entry<4>;
         case 5: return &q4k_fitq_imma_gemm_entry<5>;
         case 6: return &q4k_fitq_imma_gemm_entry<6>;
+    }
+    throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
+}
+
+static q4k_fitq_imma_fn q4k_fitq_imma_gemm256_kernel(int code) {
+    switch (code) {
+        case -1: return &q4k_fitq_imma_gemm256_entry<-1>;
+        case 0: return &q4k_fitq_imma_gemm256_entry<0>;
+        case 1: return &q4k_fitq_imma_gemm256_entry<1>;
+        case 2: return &q4k_fitq_imma_gemm256_entry<2>;
+        case 3: return &q4k_fitq_imma_gemm256_entry<3>;
+        case 4: return &q4k_fitq_imma_gemm256_entry<4>;
+        case 5: return &q4k_fitq_imma_gemm256_entry<5>;
+        case 6: return &q4k_fitq_imma_gemm256_entry<6>;
     }
     throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
 }
@@ -629,7 +700,7 @@ int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
         const int nt   = a.ks_tiles > 0 ? a.ks_tiles : a.n_tiles;
         const int nb   = std::max(1, (rows / 128) * std::max(1, nt));
         const int kt   = a.w.n_in / 64;
-        const int want = 6 * (n_cu > 0 ? n_cu : 32);
+        const int want = 8 * (n_cu > 0 ? n_cu : 32);
         const int ks   = (want + nb - 1) / nb;
         return q4g_fitq_clean_ks(ks, kt);
     }
@@ -639,7 +710,7 @@ int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
     const int rows = a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out;
     const int nb   = std::max(1, rows / 128);
     const int kt   = a.w.n_in / 64;
-    const int want = 4 * (n_cu > 0 ? n_cu : 32);
+    const int want = 6 * (n_cu > 0 ? n_cu : 32);
     const int ks   = (want + nb - 1) / nb;
     return q4g_fitq_clean_ks(ks, kt);
 }
@@ -773,7 +844,7 @@ void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, f
             Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) g.ks, (unsigned) a.n_tiles), dim3(128u),
                       q4kf_imma_mv_lds(2), s, g);
         } else {
-            auto * kp = &q4k_fitq_imma_gpre_entry;
+            auto * kp = q4k_fitq_imma_gpre_kernel(d);
             Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), (unsigned) a.n_tiles, 1u), dim3(128u), q4kf_imma_gemm_lds,
                       s, g);
         }
@@ -830,6 +901,10 @@ void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, f
     } else if (a.T <= 16) {
         auto * km = q4k_fitq_imma_mv_kernel<2>(sl.code);
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) m.ks, 1u), dim3(128u), q4kf_imma_mv_lds(2), s, m);
+    } else if (a.T >= 64) {
+        auto * kg = q4k_fitq_imma_gemm256_kernel(sl.code);
+        Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4kf_imma_tok256 - 1) / q4kf_imma_tok256), 1u),
+                  dim3(256u), q4kf_imma_gemm256_lds, s, m);
     } else {
         auto * kg = q4k_fitq_imma_gemm_kernel(sl.code);
         Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4kf_imma_tok - 1) / q4kf_imma_tok), 1u),
@@ -881,10 +956,11 @@ void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok
     h.xq       = xq;
     h.xamax    = xamax;
     h.xsum     = xsum;
-    h.K        = sl.K;
-    h.rot      = sl.rot_in;
-    h.T        = x_rows;
-    h.d_n_rows = tok_in == nullptr ? d_meta : nullptr;
+    h.K         = sl.K;
+    h.rot       = sl.rot_in;
+    h.T         = x_rows;
+    h.d_n_rows  = tok_in == nullptr ? d_meta : nullptr;
+    h.swiglu_in = a.swiglu_in && sl.K == 512 && sl.rot_in == 512 && d.in_perm == nullptr;
     q4g_fitq_launch_rot_a8(s, h);
 
     const int           t_pad = a.tile_max <= 8 ? 8 : 16;
@@ -924,7 +1000,7 @@ void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) eff_k, (unsigned) max_tiles), dim3(128u),
                   q4kf_imma_mv_lds(2), s, g);
     } else {
-        auto *         kp = &q4k_fitq_imma_gpre_entry;
+        auto *         kp = q4k_fitq_imma_gpre_kernel(d);
         const unsigned gy = (unsigned) std::min(256, std::max(1, max_tiles));
         Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), gy, 1u), dim3(128u), q4kf_imma_gemm_lds, s, g);
     }
@@ -943,12 +1019,15 @@ static void q4g_fitq_imma_check() {
         q4g_check_kernel(q4k_fitq_imma_mv_kernel<1>(c), 128, "q4k_fitq_imma_mv<CODE, 1>");
         q4g_check_kernel(q4k_fitq_imma_mv_kernel<2>(c), 128, "q4k_fitq_imma_mv<CODE, 2>");
         q4g_check_kernel(q4k_fitq_imma_gemm_kernel(c), 128, "q4k_fitq_imma_gemm<CODE>");
+        q4g_check_kernel(q4k_fitq_imma_gemm256_kernel(c), 256, "q4k_fitq_imma_gemm256<CODE>");
     }
     q4g_check_kernel(&q4k_fitq_imma_gmv_entry<1>, 128, "q4k_fitq_imma_gmv<1>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_entry<2>, 128, "q4k_fitq_imma_gmv<2>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_c26_entry<1>, 128, "q4k_fitq_imma_gmv_c26<1>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_c26_entry<2>, 128, "q4k_fitq_imma_gmv_c26<2>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_code_entry<4, 1>, 128, "q4k_fitq_imma_gmv_code<4,1>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre_code_entry<4>, 128, "q4k_fitq_imma_gpre_code<4>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre_c26_entry, 128, "q4k_fitq_imma_gpre_c26");
     q4g_check_kernel(&q4k_fitq_imma_gpre_entry, 128, "q4k_fitq_imma_gpre");
 }
 

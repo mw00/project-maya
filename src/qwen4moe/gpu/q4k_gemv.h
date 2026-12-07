@@ -81,6 +81,8 @@ Q4_DEV void q4k_mm_store(const q4a_mm & a, int r, int t, float v) {
             a.y2[(int64_t) ct * a.ldy2 + (r - a.n_lo)] = v;
             return;
         }
+    } else if (a.epi == q4_epi_sigmoid) {
+        v = q4x_sigmoid(v);
     }
     a.y[(int64_t) ct * a.ldy + r] = v;
 }
@@ -581,7 +583,7 @@ inline void q4a_check_mm(const q4a_mm & a, const char * what) {
         why = "ldy is smaller than a q8 row (q4_q8_row_floats)";
     } else if (q8 && a.w.data != nullptr && ((uintptr_t) a.w.data & 3u) != 0u) {
         why = "the fast path needs a 4-byte aligned weight";
-    } else if (!quant && (a.epi < q4_epi_none || a.epi > q4_epi_scale_silu_lo)) {
+    } else if (!quant && (a.epi < q4_epi_none || a.epi > q4_epi_sigmoid)) {
         why = "unknown epilogue";
     } else if (!quant && a.epi == q4_epi_col && a.col_scale == nullptr) {
         why = "q4_epi_col needs col_scale";

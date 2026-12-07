@@ -1276,8 +1276,11 @@ int run(int argc, char ** argv) {
         if (a.backend == gpu_name) {
             q4::gpu_backend_options g;
             g.n_ctx         = n_ctx;
-            if (a.prefill_chunk_given && a.prefill_chunk > 0) {
-                g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
+            if (!a.prefill_chunk_given && cal_chunk == 0 && mm.file().is_fitq() && !a.repeatable) {
+                a.prefill_chunk = 2048;
+            }
+            if (a.prefill_chunk > 0) {
+                g.n_ubatch = (uint32_t) std::min<int64_t>(std::max<int64_t>(a.prefill_chunk, 512), 4096);
             }
             g.n_seq_max     = std::max(1, a.parallel);
             g.kv_type       = a.kv;  // (the backend refuses a KV type it does not build yet)

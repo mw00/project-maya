@@ -287,12 +287,26 @@ gpu_lane_cal_result calibrate_gpu_lane(backend & be, const gpu_lane_cal_request 
         rp_id                        = rp.id;
         const int32_t base_tok       = tok;
 
+        // Pre-warm the expert hot-cache across the exact benchmark trajectory once before timing any candidate so the
+        // first candidate (`off`) does not pay cold-start expert swaps and hand a warmed VRAM cache to later `on` runs.
+        {
+            be.set_cpu_lane(false, 0);
+            int32_t cur = base_tok;
+            for (int64_t w = 0; w < n_bench + 3; ++w) {
+                seq_input one;
+                one.n      = 1;
+                one.tokens = &cur;
+                be.append(seq, one, ao);
+                cur = greedy_token(row, n_vocab);
+            }
+        }
+
         for (cand & c : cs) {
             be.seq_restore(seq, rp_id);
             be.set_cpu_lane(c.on, c.on ? c.threads : 0);
             int32_t cur = base_tok;
-            // Warm up the candidate's thread pool / staging buffers
-            for (int w = 0; w < 2; ++w) {
+            // Warm up the candidate's thread pool / staging buffers / CUDA graph capture before timing.
+            for (int w = 0; w < 3; ++w) {
                 seq_input one;
                 one.n      = 1;
                 one.tokens = &cur;
@@ -331,7 +345,10 @@ gpu_lane_cal_result calibrate_gpu_lane(backend & be, const gpu_lane_cal_request 
     }
     const double off_rate = cs[0].tok_s;
     const double on_rate  = cs[best_on].tok_s;
-    const bool   win_on   = on_rate > off_rate * 1.03;
+    // When >= 67% of experts fit in VRAM (>90% runtime hit), `off` runs whole-step CUDA graphs without 40-layer host
+    // syncs (a big win on MTP verify); require a clear >12% T=1 margin before enabling cpu_lane automatically.
+    const double win_mult = (bi0.experts_vram >= bi0.experts_ram * 2) ? 1.12 : 1.03;
+    const bool   win_on   = on_rate > off_rate * win_mult;
     const int    win_th   = win_on ? cs[best_on].threads : 0;
 
     be.set_cpu_lane(win_on, win_th);

@@ -468,7 +468,7 @@ inline void q4a_check_gemm(const q4a_mm & a, const char * what) {
         why = "missing x, y or weight";
     } else if (a.ldx < a.w.n_in) {
         why = "ldx is smaller than a row of x";
-    } else if (a.epi < q4_epi_none || a.epi > q4_epi_scale_silu_lo) {
+    } else if (a.epi < q4_epi_none || a.epi > q4_epi_sigmoid) {
         why = "unknown epilogue";
     } else if (a.epi == q4_epi_col && a.col_scale == nullptr) {
         why = "q4_epi_col needs col_scale";

@@ -106,6 +106,7 @@ enum : int32_t {
     q4_epi_scale         = 1,  // y = v * alpha
     q4_epi_col           = 2,  // y = v * col_scale[t] (the shared expert's sigmoid gate)
     q4_epi_scale_silu_lo = 3,  // rows < n_lo: y = silu(v * alpha); rows >= n_lo: v * alpha, into y2 when it is set
+    q4_epi_sigmoid       = 4,  // y = sigmoid(v) (the shared expert's scalar gate)
 };
 
 // GEMV (T = 1 to 8, gpu/q4k_gemv.h) and GEMM (T > 8, gpu/q4k_gemm.h): y[t][r] = epilogue(row r of w . x[t]).

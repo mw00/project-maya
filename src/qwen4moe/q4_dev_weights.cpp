@@ -617,6 +617,23 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     };
     std::vector<uint64_t> tp_need((size_t) p.n_dev, 0);
 
+    // ---- fast-mode BF16 -> T_I8G128 quantization for large non-expert dense matrices (never when repeatable)
+    if (opt.fast_i8_dense && p.n_dev == 1 && opt.tp == 1) {
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || e.experts || e.t == w.tok_embd || e.t == w.output ||
+                e.t == w.mtp_output || !e.tp_parts.empty() || e.head_split || e.ep_sh != 0 || e.ep_sym) {
+                continue;
+            }
+            if (e.t->type == q4::T_BF16 && e.t->n_dims == 2 && (e.t->ne[0] % 128) == 0 && e.t->ne[1] >= 1) {
+                e.i8_dense = true;
+                e.bytes    = (uint64_t) e.t->ne[1] * q4::i8g128_row_bytes(e.t->ne[0]);
+            } else if (e.t->type == q4::T_F32 && e.t->n_dims == 2 && (e.t->ne[0] % 128) == 0 && e.t->ne[1] >= 16) {
+                e.bf16_dense = true;
+                e.bytes      = (uint64_t) e.t->ne[1] * (uint64_t) e.t->ne[0] * 2u;
+            }
+        }
+    }
+
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
     const int n_dev  = p.n_dev;
     const int n_ldev = p.n_layer_dev;  // the layers' devices (the rest hold routed experts only)
@@ -1633,12 +1650,99 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 pt.w.fq   = &p.fq_descs.back();
             }
         }
-        // the matrices: the file's bytes, unchanged
+        uint64_t i8_pool = 0;
+        std::vector<q4w_tensor *> i8_list;
+        std::vector<uint64_t>     i8_offs;
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && e.dev == d && !e.experts && e.tp_parts.empty() && !e.head_split &&
+                (e.i8_dense || e.bf16_dense)) {
+                i8_list.push_back(&e);
+                i8_offs.push_back(i8_pool);
+                i8_pool += round_up(e.bytes, k_align);
+            }
+        }
+        if (i8_pool > 0) {
+            std::vector<uint8_t> i8_img((size_t) i8_pool, 0u);
+            uint8_t *            i8_base = take(d, i8_pool);
+            for (size_t idx = 0; idx < i8_list.size(); ++idx) {
+                i8_list[idx]->dptr = i8_base + i8_offs[idx];
+            }
+            const unsigned n_thr = std::min<unsigned>(
+                (unsigned) i8_list.size(),
+                std::max<unsigned>(1u, std::min<unsigned>(12u, std::thread::hardware_concurrency())));
+            auto worker = [&](unsigned tid) {
+                for (size_t idx = tid; idx < i8_list.size(); idx += n_thr) {
+                    const q4w_tensor & e     = *i8_list[idx];
+                    const int64_t      n_in  = e.t->ne[0];
+                    const int64_t      n_out = e.t->ne[1];
+                    uint8_t *          dbase = i8_img.data() + i8_offs[idx];
+                    if (e.bf16_dense) {
+                        const uint32_t * src = reinterpret_cast<const uint32_t *>(e.t->data);
+                        uint16_t *       dst = reinterpret_cast<uint16_t *>(dbase);
+                        const int64_t    tot = n_in * n_out;
+                        for (int64_t i = 0; i < tot; ++i) {
+                            const uint32_t u = src[i];
+                            const uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+                            dst[i]           = (uint16_t) (r >> 16);
+                        }
+                        continue;
+                    }
+                    const int64_t      ng    = n_in / 128;
+                    const uint64_t     rb    = q4::i8g128_row_bytes(n_in);
+                    const uint16_t *   src   = reinterpret_cast<const uint16_t *>(e.t->data);
+                    for (int64_t r = 0; r < n_out; ++r) {
+                        const uint16_t * srow = src + r * n_in;
+                        uint8_t *        drow = dbase + (uint64_t) r * rb;
+                        int8_t *         qw   = reinterpret_cast<int8_t *>(drow);
+                        float *          sw   = reinterpret_cast<float *>(drow + n_in);
+                        for (int64_t g = 0; g < ng; ++g) {
+                            const uint16_t * sg = srow + g * 128;
+                            float            fv[128];
+                            float            amax = 0.0f;
+                            for (int j = 0; j < 128; ++j) {
+                                const uint32_t u = (uint32_t) sg[j] << 16;
+                                float          v = 0.0f;
+                                std::memcpy(&v, &u, sizeof(v));
+                                fv[j]          = v;
+                                const float av = v < 0.0f ? -v : v;
+                                if (av > amax) {
+                                    amax = av;
+                                }
+                            }
+                            const float sc  = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                            const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                            sw[g]           = sc;
+                            int8_t * qg     = qw + g * 128;
+                            for (int j = 0; j < 128; ++j) {
+                                const float x = fv[j] * inv;
+                                int         q = (int) (x >= 0.0f ? (x + 0.5f) : (x - 0.5f));
+                                if (q > 127) q = 127;
+                                if (q < -127) q = -127;
+                                qg[j] = (int8_t) q;
+                            }
+                        }
+                    }
+                }
+            };
+            std::vector<std::thread> ths;
+            for (unsigned t = 1; t < n_thr; ++t) {
+                ths.emplace_back(worker, t);
+            }
+            worker(0);
+            for (std::thread & th : ths) {
+                th.join();
+            }
+            st.put(i8_base, i8_img.data(), i8_pool);
+        }
+        // the matrices: the file's bytes, unchanged (or packed T_I8G128 in fast mode)
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d || !e.tp_parts.empty() || e.head_split) {
                 continue;
             }
             if (!e.experts) {
+                if (e.i8_dense || e.bf16_dense) {
+                    continue;  // already quantized/packed and uploaded in i8_pool above
+                }
                 e.dptr = take(d, e.bytes);
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
@@ -1822,6 +1926,13 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             v.data = e->dptr;
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
+        }
+        if (e->i8_dense) {
+            v.type      = q4::T_I8G128;
+            v.row_bytes = q4::i8g128_row_bytes(v.n_in);
+        } else if (e->bf16_dense) {
+            v.type      = q4::T_BF16;
+            v.row_bytes = (uint64_t) v.n_in * 2u;
         }
         if (e->fq_host != nullptr) {
             v.fq = e->dev >= 0 && (size_t) e->dev < e->fq_dev.size() ? e->fq_dev[(size_t) e->dev] : nullptr;

@@ -34,6 +34,7 @@ struct q4a_moe_accum {
     int32_t         E        = 0;
     int32_t         k0       = 0;
     int32_t         k_il     = 0;
+    uint32_t        add_to_y = 0u;  // when non-zero, accumulate (+=) into existing y instead of overwriting
 };
 
 struct q4a_fitq_moe_dyn {

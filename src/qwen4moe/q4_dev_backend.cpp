@@ -374,7 +374,7 @@ class dev_backend final : public q4::backend {
         // Keep verify_window compact on large MoE models (sl_.slot_bytes >= 8 MiB) for FITQ or <=16 GiB GPUs so
         // it shares the 2-slot speculative snapshot buffer with zero extra VRAM (while q4tiny-* and 24 GiB+ GGUF
         // keep the full 8-input window, and explicit MAYA_Q4_GPU_WINDOW is always honored).
-        if (htp_n_ > 1) {
+        if (htp_n_ > 1 || (!win_cap_env && mtp_ && m.file().is_fitq() && !opt.repeatable && sl_.slot_bytes >= (8ull << 20))) {
             win_cap_ = 0;
         } else if (!win_cap_env && sl_.slot_bytes >= (8ull << 20) &&
                    (m.file().is_fitq() || di.mem_total < (20ull << 30))) {
@@ -565,7 +565,7 @@ class dev_backend final : public q4::backend {
         info_.gpus          = ops_->n_devices();
         info_.tp            = std::max(1, opt.tp);
         info_.tp_heads      = htp_n_ > 1;
-        info_.graphs        = graphs_ || graphs_up_ || fast_graphs_ || mtp_graphs_;
+        info_.graphs        = graphs_ || graphs_up_ || fast_graphs_ || mtp_graphs_ || (fast_graphs_ok_ && f_.cpu_lane_min_t > 1);
         info_.hot_cache     = opt.adapt_every > 0 && opt.adapt_swaps > 0 && tiers_->n_ram() + tiers_->n_file() > 0;
         info_.cpu_lane      = f_.cpu_lane;
         info_.direct_io     = tiers_->direct_io_active();
@@ -666,7 +666,8 @@ class dev_backend final : public q4::backend {
                          static_cast<void *>(pin_moe_counts_), static_cast<void *>(lane_h_cur_),
                          static_cast<void *>(lane_h_y_), static_cast<void *>(lane_h_out_),
                          static_cast<void *>(lane_h_idx_), static_cast<void *>(stage_h_gu_),
-                         static_cast<void *>(stage_h_dn_), static_cast<void *>(moe_pack_h_)}) {
+                         static_cast<void *>(stage_h_dn_), static_cast<void *>(stage_meta_h_),
+                         static_cast<void *>(moe_pack_h_)}) {
             if (p != nullptr) {
                 try {
                     ops_->release(0, p, q4_mem::host_pinned);
@@ -686,6 +687,7 @@ class dev_backend final : public q4::backend {
         lane_h_idx_     = nullptr;
         stage_h_gu_     = nullptr;
         stage_h_dn_     = nullptr;
+        stage_meta_h_   = nullptr;
         moe_pack_h_     = nullptr;
         try {
             tiers_.reset();  // the RAM tier, the ring, the KV pages in RAM (and the profile when asked)
@@ -728,6 +730,7 @@ class dev_backend final : public q4::backend {
         fast_graphs_    = fast_graphs_ok_ && !on;
         clear_wg_cache();
         info_.cpu_lane  = on;
+        info_.graphs    = graphs_ || graphs_up_ || fast_graphs_ || mtp_graphs_ || (fast_graphs_ok_ && f_.cpu_lane && f_.cpu_lane_min_t > 1);
         info_.n_threads = on ? lane_threads_ : 1;
         refresh_description();
     }
@@ -1526,6 +1529,11 @@ class dev_backend final : public q4::backend {
                            f_.spec_snap_ple0 + (uint64_t) idx * f_.spec_snap_ple0_stride,
                            (size_t) f_.spec_snap_ple0_stride);
             }
+        } else if (spec_snap_bf16_) {
+            const uint64_t half_sb = sl_.slot_bytes >> 1;
+            fb_->bf16_to_f32(L_, reinterpret_cast<float *>(slot_ptr(seq)),
+                             reinterpret_cast<const uint16_t *>(f_.spec_snap_main + (uint64_t) idx * half_sb),
+                             sl_.slot_bytes >> 2);
         } else {
             ops_->copy(L_, slot_ptr(seq), f_.spec_snap_main + (uint64_t) idx * sl_.slot_bytes, (size_t) sl_.slot_bytes);
         }
@@ -1824,7 +1832,7 @@ class dev_backend final : public q4::backend {
                 if (const char * ev = std::getenv("MAYA_Q4_DRAFT_CUM_NEXT")) {
                     return std::max(0.0f, std::min(1.0f, std::strtof(ev, nullptr)));
                 }
-                return 0.30f;
+                return 0.20f;
             }();
             // Adaptive BPE-prefix draft shortlist for large FITQ plain8 vocabularies (e.g. Qwen4 248,320 -> 98,304
             // or 147,456 rows): lossless because every draft token is verified against the full exact trunk lm_head,
@@ -1846,11 +1854,15 @@ class dev_backend final : public q4::backend {
                     const int64_t n_scan    = std::min<int64_t>(len, 64);
                     const int32_t spec_cut  = (int32_t) std::max<int64_t>(0, V - 512);
                     int32_t       n_tok     = 0;
+                    int32_t       n_hi_48k  = 0;
+                    int32_t       n_hi_64k  = 0;
                     int32_t       n_hi_96k  = 0;
                     int32_t       n_hi_144k = 0;
                     auto          note_tok  = [&](int32_t id) {
                         if (id >= 0 && id < spec_cut) {
                             ++n_tok;
+                            if (id >= 49152) ++n_hi_48k;
+                            if (id >= 65536) ++n_hi_64k;
                             if (id >= 98304) ++n_hi_96k;
                             if (id >= 147456) ++n_hi_144k;
                         }
@@ -1859,7 +1871,11 @@ class dev_backend final : public q4::backend {
                         note_tok(S.cells[k].tok);
                     }
                     note_tok(last);
-                    if (n_tok == 0 || n_hi_96k * 50 <= n_tok) {
+                    if (n_tok == 0 || n_hi_48k * 50 <= n_tok) {
+                        draft_vocab = 49152;
+                    } else if (n_hi_64k * 50 <= n_tok) {
+                        draft_vocab = 65536;
+                    } else if (n_hi_96k * 50 <= n_tok) {
                         draft_vocab = 98304;
                     } else if (n_hi_144k * 50 <= n_tok) {
                         draft_vocab = 147456;
@@ -2031,14 +2047,12 @@ class dev_backend final : public q4::backend {
         n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
                   4 * n_i32 + 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx + 4 * T * (k0 + 1) +
                   4 * (uint64_t) out_cap_ * hp.n_vocab;
-        for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
-            n.fixed += 4 * x + 256;
-        }
+        n.fixed += 4 * q4_dev_forward_arena(m, Tc_, opt_.n_ctx, mtp_, compact_moe_).total_floats + 256;
         n.kraw = kraw_need_;  // QSA raw indexer keys (in VRAM unless KV streaming pins them in RAM)
         if (fast_mask_ != 0u) {  // the fast GEMV's quantised-input scratch, taken at creation (reserve_fast)
             n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
-        n.fixed += (64ull << 20);  // the taps, the alignment of every allocation, the runtime's own
+        n.fixed += (32ull << 20);  // the taps, the alignment of every allocation, the runtime's own
         return n;
     }
 
@@ -2852,12 +2866,12 @@ class dev_backend final : public q4::backend {
     }
 
     void run_adapt() {
-        if (f_.cpu_lane && tiers_->n_file() == 0 && !opt_.repeatable) {
+        if (ops_->n_devices() == 1 && tiers_->n_file() == 0 && !opt_.repeatable) {
             const q4_launch Lc{0, q4_queue_copy};
             const int       ev_done = ops_->event_record(L_);
             ops_->event_wait(Lc, ev_done);
             ops_->event_free(ev_done);
-            tiers_->adapt(Lc, opt_.adapt_swaps, (int) m_.hp().n_layer, true);
+            tiers_->adapt(Lc, opt_.adapt_swaps, (int) m_.hp().n_layer, f_.cpu_lane);
             if (adapt_ev_ >= 0) {
                 ops_->event_free(adapt_ev_);
             }
@@ -2870,9 +2884,10 @@ class dev_backend final : public q4::backend {
     // A step of T inputs: whole-step concurrent CUDA graphs (1 or 2 GPUs) in fast mode with GPU MoE + mailbox,
     // else segmented decode graphs when enabled, else eager. kind: 0 trunk, 1/2 MTP draft (h0->h1 / h1->h0).
     template <class F> void graph_step(const q4_step & st, int kind, F && run, int32_t draft_v = 0) {
-        const int64_t T       = st.T;
-        const bool    want_wg = (kind == 0 ? fast_graphs_ : mtp_graphs_) && T >= 1 && T <= 8 && !f_.steer[0].on &&
-                             !f_.steer[1].on && f_.tap_layers.empty();
+        const int64_t T         = st.T;
+        const bool    use_wg_t1 = (kind == 0 && fast_graphs_ok_ && f_.cpu_lane && T == 1 && f_.cpu_lane_min_t > 1);
+        const bool    want_wg   = (kind == 0 ? (fast_graphs_ || use_wg_t1) : mtp_graphs_) && T >= 1 && T <= 8 &&
+                                  !f_.steer[0].on && !f_.steer[1].on && f_.tap_layers.empty();
         const uint64_t sgen0 = fb_->scratch_gen();
         if (sgen0 != wg_scratch_gen_) {
             clear_wg_cache();
@@ -3158,7 +3173,17 @@ class dev_backend final : public q4::backend {
         const uint64_t cpos    = sizeof(int32_t) * 3u * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx;
         const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * (k0 + 1));
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
-        const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, mtp_);
+        const bool compact_moe_plan =
+            fast_mode && m_.file().is_fitq() && !opt_.repeatable && ops_->n_devices() == 1 && hp.n_expert > 0 &&
+            fb_->fitq_rot_a8_supported(0) && [&]() {
+                if (hp.n_ff_exp.empty()) return false;
+                for (uint32_t x : hp.n_ff_exp) {
+                    if (x != 512u) return false;
+                }
+                return true;
+            }() && (q4::cpu::default_lane().level != q4::cpu::isa::avx512);
+        const q4_fwd_arena_layout arena_lay = q4_dev_forward_arena(m_, Tc_, opt_.n_ctx, mtp_, compact_moe_plan);
+        compact_moe_                        = compact_moe_plan;
         const uint64_t b_pages_loc = htp_n_ > 1 ? htp_kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
 
         q4w_options wo;
@@ -3194,6 +3219,12 @@ class dev_backend final : public q4::backend {
         wo.tp       = opt_.tp;
         wo.tp_heads = htp_n_ > 1;
         wo.tp_rows  = tp_rows_;
+        {
+            const char * i8e = std::getenv("MAYA_Q4_I8_DENSE");
+            const bool   off = i8e != nullptr && std::string(i8e) == "0";
+            wo.fast_i8_dense = !off && fast_mode && !opt_.repeatable && n_ep == 0 && opt_.tp == 1 && fb_ != nullptr &&
+                               fb_->hc_fast_supported(0);
+        }
         const uint64_t ep_rows = (uint64_t) Tc_ * (uint64_t) k0;
         int64_t        nff_max = 1;
         for (uint32_t x : hp.n_ff_exp) {
@@ -3211,23 +3242,32 @@ class dev_backend final : public q4::backend {
                                       16 * (ep_rows + hp.n_expert) + 8 * (uint64_t) Tc_ * (uint64_t) hp.n_embd +
                                       4 * (uint64_t) Tc_ + sym_buf_bytes + (4u << 10) + tp_bytes;
         q4_mem_need need = dev_need(m_, lay.bytes, kv_bytes);
-        int32_t k_spec_plan = 0;
+        int32_t  k_spec_plan     = 0;
         uint64_t spec_plan_bytes = 0;
+        const bool snap_bf16_plan =
+            fast_mode && !opt_.repeatable && htp_n_ <= 1 && fb_ != nullptr && fb_->hc_fast_supported(0) &&
+            hp.ssm_d_state == 128 && hp.ssm_d_conv == 4 && hp.ssm_dt_rank > 0 && hp.ssm_dt_rank <= 128;
         {
             const char * cv = std::getenv("MAYA_Q4_SPEC_CUT");
             if (mtp_ && !(cv != nullptr && std::string(cv) == "0") && sl_.last_h != q4_none) {
-                const int32_t k_lim  = (n_ep == 0 && hp.n_expert > 0) ? 2 : 3;
+                int32_t k_lim = (n_ep == 0 && hp.n_expert > 0) ? (snap_bf16_plan ? 3 : 2) : 3;
+                if (const char * sk = std::getenv("MAYA_Q4_SPEC_K")) {
+                    const int v = std::atoi(sk);
+                    if (v >= 1 && v <= 7) {
+                        k_lim = v;
+                    }
+                }
                 k_spec_plan          = std::min<int32_t>(k_lim, std::max<int32_t>(0, Tc_ - 1));
                 const uint64_t ple_b = (htp_n_ > 1 && hp.has_ple()) ? hp.ple_state_floats() * sizeof(float) : 0u;
                 const uint64_t lh_b  = (uint64_t) hp.hc_dim() * sizeof(float);
-                spec_plan_bytes =
-                    (uint64_t) k_spec_plan * ((htp_n_ > 1 ? htp_sl_.slot_bytes : sl_.slot_bytes) + ple_b + lh_b + 512u);
+                const uint64_t sb_b  = htp_n_ > 1 ? htp_sl_.slot_bytes : (snap_bf16_plan ? (sl_.slot_bytes >> 1) : sl_.slot_bytes);
+                spec_plan_bytes      = (uint64_t) k_spec_plan * (sb_b + ple_b + lh_b + 512u);
             }
         }
         const uint64_t win_plan_bytes =
             (htp_n_ == 1 && win_cap_ >= 2) ? sl_.slot_bytes * (uint64_t) (win_cap_ - 1) : 0u;
         need.fixed += std::max<uint64_t>(spec_plan_bytes, win_plan_bytes);
-        const int n_rpd_plan = k_spec_plan >= 2 ? std::min<int>(n_s_, 2) : std::min<int>(2 * n_s_, mtp_ ? 4 : 2);
+        const int n_rpd_plan = k_spec_plan >= 2 ? 0 : std::min<int>(2 * n_s_, mtp_ ? 4 : 2);
         need.fixed += (uint64_t) n_rpd_plan * (sl_.slot_bytes + (htp_n_ > 1 ? htp_sl_.slot_bytes : 0) + 512);  // (rpd)
         need.fixed += htp_bytes + (htp_n_ > 1 ? 4 * (uint64_t) Tc_ * std::max(htp_buf_, htp_gbuf_) *
                                                     (uint64_t) (htp_n_ - 1) : 0);
@@ -3269,14 +3309,18 @@ class dev_backend final : public q4::backend {
             if (!(m_.file().is_fitq() && fast_mode && n_ep == 0 && hp.n_expert > 0 && Tc_ > 8)) {
                 return 0u;
             }
-            uint64_t mb = 32u;
+            uint64_t mb = Tc_ > 16 ? 64u : 32u;
             if (const char * ev = std::getenv("MAYA_Q4_STAGE_MB")) {
                 const int v = std::atoi(ev);
-                mb          = v <= 0 ? 0u : (uint64_t) std::min(v, 128);
+                mb          = v <= 0 ? 0u : (uint64_t) std::min(v, 192);
             }
             return mb << 20;
         }();
-        need.fixed += stage_plan_bytes + (stage_plan_bytes > 0 ? 2u * (uint64_t) hp.n_expert * sizeof(void *) + 512u : 0u);
+        need.fixed += stage_plan_bytes +
+                      (stage_plan_bytes > 0
+                           ? 4u * (uint64_t) hp.n_expert * sizeof(void *) +
+                                 (uint64_t) (hp.n_layer + 2u) * (uint64_t) hp.n_expert + 2048u
+                           : 0u);
         const q4_mem_split ms = q4_mem_plan(m_, wo, di, opt_.vram_reserve + extra, opt_.ram_experts, need, knobs, plan_);
         try {
             q4w_upload(*ops_, plan_);
@@ -3457,12 +3501,15 @@ class dev_backend final : public q4::backend {
                     f_.lane_h_idx = lane_h_idx_;
                 } catch (const std::exception &) {
                 }
-                const bool fitq_avx512 = m_.file().is_fitq() &&
-                                         q4::cpu::default_lane().level == q4::cpu::isa::avx512 &&
+                const bool fitq_simd   = m_.file().is_fitq() &&
+                                         q4::cpu::default_lane().k.fitq_imma_slab != nullptr &&
                                          lane_threads_ >= 8 && tiers_->n_ram() > 0 && n_ep == 0;
+                const bool fitq_avx512 = fitq_simd && q4::cpu::default_lane().level == q4::cpu::isa::avx512;
+                const bool high_vram   = tiers_->n_vram() >= tiers_->n_ram() * 2;
+                const bool fitq_auto   = fitq_avx512 || (fitq_simd && !high_vram);
                 const bool trellis     = m_.file().is_fitq() || m_.file().is_exl3();
                 const bool want_on =
-                    (cl_mode == 1) || (cl_mode < 0 && !opt_.repeatable && ((!trellis && lane_threads_ >= 2) || fitq_avx512));
+                    (cl_mode == 1) || (cl_mode < 0 && !opt_.repeatable && ((!trellis && lane_threads_ >= 2) || fitq_auto));
                 if (want_on) {
                     if (lane_threads_ > 1) {
                         lane_pool_.reset(new q4::thread_pool(lane_threads_, q4::numa::mode::cores, false));
@@ -3498,15 +3545,33 @@ class dev_backend final : public q4::backend {
                     stage_h_dn_       = static_cast<const uint8_t **>(ops_->alloc(0, pt_b, q4_mem::host_pinned));
                     std::memset(stage_h_gu_, 0, pt_b);
                     std::memset(stage_h_dn_, 0, pt_b);
-                    f_.stage_h_gu = stage_h_gu_;
-                    f_.stage_h_dn = stage_h_dn_;
+                    f_.stage_h_gu      = stage_h_gu_;
+                    f_.stage_h_dn      = stage_h_dn_;
+                    f_.stage_d_gu2[0]  = f_.stage_d_gu;
+                    f_.stage_d_dn2[0]  = f_.stage_d_dn;
+                    f_.stage_d_gu2[1]  = static_cast<const uint8_t **>(take(pt_b, "the expert stage table"));
+                    f_.stage_d_dn2[1]  = static_cast<const uint8_t **>(take(pt_b, "the expert stage table"));
+                    f_.stage_mask_d[0] = static_cast<uint8_t *>(take((size_t) hp.n_expert, "the expert stage mask"));
+                    f_.stage_mask_d[1] = static_cast<uint8_t *>(take((size_t) hp.n_expert, "the expert stage mask"));
+                    f_.vram_mask_d     = static_cast<uint8_t *>(take((size_t) hp.n_layer * (size_t) hp.n_expert, "the expert vram mask"));
+                    const size_t mb_h  = 2u << 20;
+                    stage_meta_h_      = static_cast<uint8_t *>(ops_->alloc(0, mb_h, q4_mem::host_pinned));
+                    std::memset(stage_meta_h_, 0, mb_h);
+                    f_.stage_meta_h     = stage_meta_h_;
+                    f_.stage_meta_bytes = mb_h;
                 } catch (const std::exception &) {
-                    f_.stage_buf   = nullptr;
-                    f_.stage_bytes = 0;
-                    f_.stage_d_gu  = nullptr;
-                    f_.stage_d_dn  = nullptr;
-                    f_.stage_h_gu  = nullptr;
-                    f_.stage_h_dn  = nullptr;
+                    f_.stage_buf        = nullptr;
+                    f_.stage_bytes      = 0;
+                    f_.stage_d_gu       = nullptr;
+                    f_.stage_d_dn       = nullptr;
+                    f_.stage_h_gu       = nullptr;
+                    f_.stage_h_dn       = nullptr;
+                    f_.stage_d_gu2[0]   = f_.stage_d_gu2[1] = nullptr;
+                    f_.stage_d_dn2[0]   = f_.stage_d_dn2[1] = nullptr;
+                    f_.stage_mask_d[0]  = f_.stage_mask_d[1] = nullptr;
+                    f_.vram_mask_d      = nullptr;
+                    f_.stage_meta_h     = nullptr;
+                    f_.stage_meta_bytes = 0;
                 }
             }
             try {
@@ -3697,6 +3762,8 @@ class dev_backend final : public q4::backend {
             const bool dev_ok = ops_->n_devices() == 1 || (ops_->n_devices() == 2 && f_.tp_mb);
             fast_graphs_ok_   = fast_mode && !off && di.graphs && all_step_gpu && dev_ok;
             fast_graphs_      = fast_graphs_ok_ && !f_.cpu_lane;
+            f_.cpu_lane_min_t =
+                (fast_graphs_ok_ && f_.cpu_lane && opt_.cpu_lane != 1 && std::getenv("MAYA_Q4_CPU_LANE") == nullptr) ? 2 : 1;
             mtp_graphs_       = fast_mode && !off && di.graphs && mtp_only_gpu && dev_ok;
             bool lg_layers_ok = fast_mode && !off && di.graphs && ops_->n_devices() == 1 && f_.pin != nullptr &&
                                 f_.lane_h_cur != nullptr && (!mtp_ || mtp_graphs_) && hp.n_layer > 0;
@@ -3836,8 +3903,10 @@ class dev_backend final : public q4::backend {
             tp_note_ = ", tensor parallel over " + std::to_string(opt_.tp) + " GPUs (" + std::to_string(n_split) +
                        (n_split == 1 ? " matrix" : " matrices") + " split by rows)" + tp_note_;
         }
-        for (uint64_t n : b_bufs) {
-            f_.buf.push_back(static_cast<float *>(take(n * sizeof(float), "the step's scratch")));
+        float * arena_base = static_cast<float *>(take(arena_lay.total_floats * sizeof(float), "the step's scratch"));
+        f_.buf.reserve(arena_lay.offsets.size());
+        for (uint64_t off : arena_lay.offsets) {
+            f_.buf.push_back(arena_base + off);
         }
         {
             const char * sv  = std::getenv("MAYA_Q4_SYM_TP2");
@@ -3942,30 +4011,39 @@ class dev_backend final : public q4::backend {
                     }
                 }
             } else {
-                const int32_t n_win = win_cap_ >= 2 ? (win_cap_ - 1) : 0;
-                int32_t       k_use = 0;
+                const bool     use_bf16 = snap_bf16_plan;
+                const uint64_t snap_sb  = use_bf16 ? (sl_.slot_bytes >> 1) : sl_.slot_bytes;
+                const uint64_t rsv_snap = use_bf16 ? (192ull << 20) : reserve;
+                const int32_t  n_win    = win_cap_ >= 2 ? (win_cap_ - 1) : 0;
+                const uint64_t win_b    = (uint64_t) n_win * sl_.slot_bytes;
+                int32_t        k_use    = 0;
                 if (!off && qsa_ok && sl_.last_h != q4_none) {
-                    const int32_t k_want =
-                        tiers_->n_ram() > 0 ? std::min<int32_t>(2, std::max<int32_t>(0, Tc_ - 1))
+                    int32_t k_want =
+                        tiers_->n_ram() > 0 ? std::min<int32_t>(use_bf16 ? 3 : 2, std::max<int32_t>(0, Tc_ - 1))
                                             : std::min<int32_t>(7, std::max<int32_t>(0, Tc_ - 1));
-                    if (n_win >= k_want) {
+                    if (const char * sk = std::getenv("MAYA_Q4_SPEC_K")) {
+                        const int v = std::atoi(sk);
+                        if (v >= 1 && v <= 7) {
+                            k_want = std::min<int32_t>(v, std::max<int32_t>(0, Tc_ - 1));
+                        }
+                    }
+                    const int32_t k_in_win = snap_sb > 0 ? (int32_t) (win_b / snap_sb) : 0;
+                    if (k_in_win >= k_want) {
                         k_use = k_want;
                     } else {
                         const uint64_t free0 = ops_->info(0).mem_free;
-                        const uint64_t per_k = sl_.slot_bytes + lh_b;
-                        if (per_k > 0 && free0 > reserve + (uint64_t) n_win * sl_.slot_bytes + per_k) {
-                            const int32_t extra_k =
-                                (int32_t) ((free0 - reserve - (uint64_t) n_win * sl_.slot_bytes) / per_k);
-                            k_use = std::min<int32_t>(k_want, n_win + extra_k);
+                        const uint64_t per_k = snap_sb + lh_b;
+                        if (per_k > 0 && free0 > rsv_snap + win_b + per_k) {
+                            const int32_t extra_k = (int32_t) ((free0 - rsv_snap - win_b) / per_k);
+                            k_use                 = std::min<int32_t>(k_want, k_in_win + extra_k);
                         } else {
-                            k_use = std::min<int32_t>(k_want, n_win);
+                            k_use = std::min<int32_t>(k_want, k_in_win);
                         }
                     }
                 }
-                const int32_t n_alloc = std::max<int32_t>(n_win, k_use);
-                if (n_alloc > 0) {
-                    const uint64_t b_snap = (uint64_t) n_alloc * sl_.slot_bytes;
-                    uint8_t *      snap   = static_cast<uint8_t *>(take(b_snap, "the verify window snapshots"));
+                const uint64_t b_snap = std::max<uint64_t>(win_b, (uint64_t) k_use * snap_sb);
+                if (b_snap > 0) {
+                    uint8_t * snap = static_cast<uint8_t *>(take(b_snap, "the verify window snapshots"));
                     ops_->fill(L_, snap, 0, (size_t) b_snap);
                     dev_kv_bytes[0] += b_snap;
                     if (n_win > 0) {
@@ -3976,11 +4054,15 @@ class dev_backend final : public q4::backend {
                             f_.spec_snap_last_h =
                                 static_cast<float *>(take((uint64_t) k_use * lh_b, "the speculative snapshots"));
                             f_.spec_snap_main = snap;
+                            spec_snap_bf16_   = use_bf16;
+                            f_.spec_snap_bf16 = use_bf16;
                             spec_cut_max_     = k_use + 1;
                             f_.spec_snap_max  = spec_cut_max_;
                         } catch (const std::exception &) {
-                            spec_cut_max_    = 0;
-                            f_.spec_snap_max = 0;
+                            spec_cut_max_     = 0;
+                            f_.spec_snap_max  = 0;
+                            spec_snap_bf16_   = false;
+                            f_.spec_snap_bf16 = false;
                         }
                     }
                 }
@@ -4014,7 +4096,8 @@ class dev_backend final : public q4::backend {
                          static_cast<void *>(pin_moe_counts_), static_cast<void *>(lane_h_cur_),
                          static_cast<void *>(lane_h_y_), static_cast<void *>(lane_h_out_),
                          static_cast<void *>(lane_h_idx_), static_cast<void *>(stage_h_gu_),
-                         static_cast<void *>(stage_h_dn_), static_cast<void *>(moe_pack_h_)}) {
+                         static_cast<void *>(stage_h_dn_), static_cast<void *>(stage_meta_h_),
+                         static_cast<void *>(moe_pack_h_)}) {
             if (p != nullptr) {
                 try {
                     ops_->release(0, p, q4_mem::host_pinned);
@@ -4032,6 +4115,7 @@ class dev_backend final : public q4::backend {
         lane_h_idx_     = nullptr;
         stage_h_gu_     = nullptr;
         stage_h_dn_     = nullptr;
+        stage_meta_h_   = nullptr;
         moe_pack_h_     = nullptr;
         lane_async_.reset();
         lane_pool_.reset();
@@ -4066,6 +4150,7 @@ class dev_backend final : public q4::backend {
         mtp_pool_save_   = nullptr;
         mtp_pool_bytes_  = 0;
         spec_cut_max_    = 0;
+        spec_snap_bf16_  = false;
         cpu_lane_ready_  = false;
         fast_graphs_ok_  = false;
         fast_graphs_     = false;
@@ -4250,7 +4335,9 @@ class dev_backend final : public q4::backend {
     int32_t *                        lane_h_idx_     = nullptr;
     const uint8_t **                 stage_h_gu_     = nullptr;
     const uint8_t **                 stage_h_dn_     = nullptr;
+    uint8_t *                        stage_meta_h_   = nullptr;
     uint8_t *                        moe_pack_h_     = nullptr;
+    bool                             compact_moe_    = false;
     int                              adapt_ev_       = -1;
     bool                             layer_graphs_ok_ = false;
     std::vector<lg_pre_entry>        lg_pre_cache_;
@@ -4303,6 +4390,7 @@ class dev_backend final : public q4::backend {
     std::vector<wg_entry>            wg_cache_;
     uint64_t                         wg_scratch_gen_ = 0u;
     int32_t                          spec_cut_max_   = 0;
+    bool                             spec_snap_bf16_ = false;
     int32_t                          spec_cut_seq_   = -1;
     int64_t                          spec_cut_len0_  = 0;
     int64_t                          spec_cut_len1_  = 0;

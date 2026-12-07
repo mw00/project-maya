@@ -721,6 +721,27 @@ Q4_DEV q4_u4 q4_ldg_u4(const void * p) {
 #endif
 }
 
+struct q4_u2 { uint32_t x, y; };
+
+Q4_DEV q4_u2 q4_ldg_u2(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint2 v = __ldg(reinterpret_cast<const uint2 *>(p));
+    return q4_u2{ v.x, v.y };
+#else
+    q4_u2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV float q4_ldg_f32(const float * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
 Q4_DEV void q4_st_u4(void * p, q4_u4 v) {
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
     *reinterpret_cast<uint4 *>(p) = make_uint4(v.x, v.y, v.z, v.w);
@@ -917,6 +938,13 @@ Q4_DEV void q4_ldmatrix4_trans(uint32_t (&r)[4], const void * p) {
 
 Q4_DEV void q4_mma_u8s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));

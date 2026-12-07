@@ -25,7 +25,9 @@
 #include "q4_model.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -127,6 +129,215 @@ struct runner {
     float * const *       cur_buf = nullptr;
     const q4_batch_item * batch   = nullptr;
     int32_t               n_batch = 0;
+
+    // Double-buffered async prefill DMA staging pipeline for RAM-tier experts in moe_fast_gpu (T > 16).
+    struct prefill_stage_pipe {
+        q4_fwd * f           = nullptr;
+        bool     active      = false;
+        size_t   slot_cap    = 0;
+        int32_t  ne          = 0;
+        int      ev_ready[2] = { -1, -1 };
+        int      ev_done[2]  = { -1, -1 };
+        int      cur_slot    = 0;
+        int      next_enq    = 0;
+        struct item {
+            int32_t         e;
+            const uint8_t * h_gu;
+            const uint8_t * h_dn;
+            size_t          gu_raw, dn_raw;
+            size_t          off_gu, off_dn;
+        };
+        struct batch_desc {
+            int               il = 0;
+            std::vector<item> items;
+            uint8_t *         h_mask = nullptr;
+            const uint8_t **  h_gu   = nullptr;
+            const uint8_t **  h_dn   = nullptr;
+        };
+        std::vector<batch_desc> batches;
+        std::vector<int>        lay_b0;
+        std::vector<int>        lay_bn;
+        std::vector<uint8_t>    lay_ok;
+
+        ~prefill_stage_pipe() { cleanup(); }
+
+        void cleanup() {
+            if (f == nullptr || f->ops == nullptr) return;
+            for (int s = 0; s < 2; ++s) {
+                if (ev_ready[s] >= 0) {
+                    try { f->ops->event_free(ev_ready[s]); } catch (...) {}
+                    ev_ready[s] = -1;
+                }
+                if (ev_done[s] >= 0) {
+                    try { f->ops->event_free(ev_done[s]); } catch (...) {}
+                    ev_done[s] = -1;
+                }
+            }
+            active = false;
+        }
+
+        void enqueue(int bi, int slot) {
+            const q4_launch Lc{ f->L.dev, q4_queue_copy };
+            if (f->stage_free_ev >= 0) {
+                f->ops->event_wait(Lc, f->stage_free_ev);
+                f->ops->event_free(f->stage_free_ev);
+                f->stage_free_ev = -1;
+            }
+            if (ev_done[slot] >= 0) {
+                f->ops->event_wait(Lc, ev_done[slot]);
+                f->ops->event_free(ev_done[slot]);
+                ev_done[slot] = -1;
+            }
+            const batch_desc & bd     = batches[(size_t) bi];
+            uint8_t *          base_d = f->stage_buf + (size_t) slot * slot_cap;
+            std::memset(bd.h_mask, 0, (size_t) ne);
+            std::memset(bd.h_gu, 0, (size_t) ne * sizeof(const uint8_t *));
+            std::memset(bd.h_dn, 0, (size_t) ne * sizeof(const uint8_t *));
+            for (const item & it : bd.items) {
+                bd.h_mask[it.e] = 1u;
+                bd.h_gu[it.e]   = base_d + it.off_gu;
+                bd.h_dn[it.e]   = base_d + it.off_dn;
+                f->ops->copy(Lc, base_d + it.off_gu, it.h_gu, it.gu_raw);
+                f->ops->copy(Lc, base_d + it.off_dn, it.h_dn, it.dn_raw);
+            }
+            f->ops->copy(Lc, f->stage_d_gu2[slot], bd.h_gu, (size_t) ne * sizeof(const uint8_t *));
+            f->ops->copy(Lc, f->stage_d_dn2[slot], bd.h_dn, (size_t) ne * sizeof(const uint8_t *));
+            f->ops->copy(Lc, f->stage_mask_d[slot], bd.h_mask, (size_t) ne);
+            ev_ready[slot] = f->ops->event_record(Lc);
+        }
+
+        void init(q4_fwd & fwd, const q4::hparams & hp, int64_t T) {
+            f      = &fwd;
+            active = false;
+            static const bool env_off = []() {
+                const char * e = std::getenv("MAYA_Q4_PREFILL_STAGE");
+                return e != nullptr && std::string(e) == "0";
+            }();
+            if (env_off || T <= 16 || !fwd.fast || !fwd.ep.empty() || fwd.cpu_lane_prefill || fwd.tiers == nullptr ||
+                fwd.tiers->n_ram() == 0 || fwd.stage_buf == nullptr || fwd.stage_bytes < (8u << 20) ||
+                fwd.stage_d_gu2[0] == nullptr || fwd.stage_d_gu2[1] == nullptr || fwd.stage_d_dn2[0] == nullptr ||
+                fwd.stage_d_dn2[1] == nullptr || fwd.stage_mask_d[0] == nullptr || fwd.stage_mask_d[1] == nullptr ||
+                fwd.vram_mask_d == nullptr || fwd.stage_meta_h == nullptr) {
+                return;
+            }
+            ne            = (int32_t) hp.n_expert;
+            slot_cap      = (fwd.stage_bytes / 2u) & ~size_t(255u);
+            const int nl  = (int) hp.n_layer;
+            const size_t vm_b = ((size_t) nl * (size_t) ne + 63u) & ~size_t(63u);
+            if (vm_b >= fwd.stage_meta_bytes) {
+                return;
+            }
+            uint8_t * vm_h = fwd.stage_meta_h;
+            std::memset(vm_h, 0, vm_b);
+            lay_b0.assign((size_t) nl, 0);
+            lay_bn.assign((size_t) nl, 0);
+            lay_ok.assign((size_t) nl, 0);
+            batches.clear();
+            auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+            size_t meta_off = vm_b;
+            const size_t ptr_b  = ((size_t) ne * sizeof(const uint8_t *) + 63u) & ~size_t(63u);
+            const size_t mask_b = ((size_t) ne + 63u) & ~size_t(63u);
+            const size_t per_b  = 2u * ptr_b + mask_b;
+
+            const q4w_views & V = fwd.plan->dev;
+            for (int il = 0; il < nl; ++il) {
+                const q4w_layer & L = V.layers[(size_t) il];
+                if (L.gate_up_exps.fq == nullptr || !L.gate_up_exps.fq->repacked || L.gate_up_exps.experts == nullptr ||
+                    L.down_exps.fq == nullptr || !L.down_exps.fq->repacked || L.down_exps.experts == nullptr ||
+                    L.gate_up_exps.fq->n_signs > 1 || (size_t) il >= fwd.moe_mask.size() ||
+                    fwd.moe_mask[(size_t) il] == nullptr) {
+                    continue;
+                }
+                bool   ok_l    = true;
+                int    b0      = (int) batches.size();
+                size_t cur_use = 0;
+                batch_desc cur{};
+                cur.il = il;
+                auto flush_cur = [&]() -> bool {
+                    if (cur.items.empty()) return true;
+                    if (meta_off + per_b > fwd.stage_meta_bytes) return false;
+                    cur.h_gu   = reinterpret_cast<const uint8_t **>(fwd.stage_meta_h + meta_off);
+                    cur.h_dn   = reinterpret_cast<const uint8_t **>(fwd.stage_meta_h + meta_off + ptr_b);
+                    cur.h_mask = fwd.stage_meta_h + meta_off + 2u * ptr_b;
+                    meta_off += per_b;
+                    batches.push_back(std::move(cur));
+                    cur     = batch_desc{};
+                    cur.il  = il;
+                    cur_use = 0;
+                    return true;
+                };
+                for (int32_t e = 0; e < ne; ++e) {
+                    const q4w_tier tr = fwd.tiers->expert_tier(il, e);
+                    if (tr == q4w_tier::vram) {
+                        vm_h[(size_t) il * (size_t) ne + (size_t) e] = 1u;
+                    } else if (tr == q4w_tier::ram) {
+                        if (e >= L.gate_up_exps.fq->n_slices || e >= L.down_exps.fq->n_slices) {
+                            ok_l = false;
+                            break;
+                        }
+                        const size_t gu_raw = (size_t) L.gate_up_exps.fq->slices[e].span_bytes;
+                        const size_t dn_raw = (size_t) L.down_exps.fq->slices[e].span_bytes;
+                        const size_t gu_al  = align256(gu_raw);
+                        const size_t dn_al  = align256(dn_raw);
+                        if (gu_al + dn_al > slot_cap) {
+                            ok_l = false;
+                            break;
+                        }
+                        if (cur_use + gu_al + dn_al > slot_cap) {
+                            if (!flush_cur()) {
+                                ok_l = false;
+                                break;
+                            }
+                        }
+                        item it{};
+                        it.e      = e;
+                        it.h_gu   = fwd.tiers->expert(L.gate_up_exps.experts, e);
+                        it.h_dn   = fwd.tiers->expert(L.down_exps.experts, e);
+                        it.gu_raw = gu_raw;
+                        it.dn_raw = dn_raw;
+                        it.off_gu = cur_use;
+                        it.off_dn = cur_use + gu_al;
+                        cur_use += gu_al + dn_al;
+                        cur.items.push_back(it);
+                    } else {
+                        ok_l = false;
+                        break;
+                    }
+                }
+                if (ok_l && !flush_cur()) {
+                    ok_l = false;
+                }
+                if (!ok_l) {
+                    batches.resize((size_t) b0);
+                    continue;
+                }
+                lay_b0[(size_t) il] = b0;
+                lay_bn[(size_t) il] = (int) batches.size() - b0;
+                lay_ok[(size_t) il] = 1u;
+            }
+            if (batches.empty()) {
+                return;
+            }
+            fwd.ops->copy(fwd.L, fwd.vram_mask_d, vm_h, (size_t) nl * (size_t) ne);
+            cur_slot = 0;
+            next_enq = 0;
+            const int n_prime = std::min<int>(2, (int) batches.size());
+            for (int s = 0; s < n_prime; ++s) {
+                enqueue(next_enq++, s);
+            }
+            active = true;
+        }
+
+        void finish() {
+            if (active && f != nullptr && f->ops != nullptr) {
+                if (f->stage_free_ev >= 0) {
+                    f->ops->event_free(f->stage_free_ev);
+                }
+                f->stage_free_ev = f->ops->event_record(f->L);
+            }
+            cleanup();
+        }
+    } stage_pipe{};
 
     float * B(int i) const { return (cur_buf != nullptr ? cur_buf : f.buf.data())[(size_t) i]; }
 
@@ -550,33 +761,152 @@ struct runner {
     int32_t groups_of(const q4w_vec & w) const { return w.n >= d.hc * d.E ? (int32_t) d.hc : 1; }
 
     // the stream mixer (q4_ref.cpp hc_mix): grouped norm, low-rank down (+ inject), up, sigmoid-gated stream mean
+    bool can_hc_bf16_fast(int64_t Tn, const q4_wdesc & down, const q4_wdesc & up, const q4_wdesc & inj,
+                          const q4_wdesc & di, bool inj_here) const {
+        const bool hc_fast = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+        return hc_fast && Tn > 8 && di.data == nullptr && d.hc == 4 && (d.E & 7) == 0 && down.data != nullptr &&
+               down.tp == nullptr && (down.type == q4::T_BF16 || down.type == q4::T_I8G128) && down.n_out > 0 &&
+               down.n_out <= 256 && (down.n_out & 7) == 0 && up.data != nullptr && up.tp == nullptr &&
+               (up.type == q4::T_BF16 || up.type == q4::T_I8G128) &&
+               (!inj_here || (inj.tp == nullptr && (inj.type == q4::T_BF16 || inj.type == q4::T_I8G128) && inj.n_out <= 4));
+    }
+
+    bool can_hc_i8_dec(int64_t Tn, const q4_wdesc & down, const q4_wdesc & up, const q4_wdesc & inj,
+                       const q4_wdesc & di, bool inj_here) const {
+        const bool hc_fast = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+        return hc_fast && Tn > 0 && Tn <= 8 && di.data == nullptr && d.hc == 4 && d.E == 2048 &&
+               down.data != nullptr && down.tp == nullptr && down.type == q4::T_I8G128 && down.n_out == 256 &&
+               up.data != nullptr && up.tp == nullptr && up.type == q4::T_I8G128 &&
+               (!inj_here || (inj.tp == nullptr && (inj.type == q4::T_BF16 || inj.type == q4::T_I8G128) && inj.n_out == 4));
+    }
+
+    bool can_hc_dec_fuse(int64_t Tn, const q4_wdesc & down, const q4_wdesc & inj, const q4_wdesc & di,
+                         bool inj_here) const {
+        const bool hc_fast = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+        return hc_fast && Tn > 0 && Tn <= 8 && di.data == nullptr && d.hc == 4 && d.E == 2048 &&
+               down.data != nullptr &&
+               (!inj_here || (inj.tp == nullptr && (inj.type == q4::T_BF16 || inj.type == q4::T_I8G128) && inj.n_out == 4));
+    }
+
+    void down_sh_swiglu(const q4w_layer & L, int64_t nsh) {
+        if (T <= 8 && f.fast && f.fb != nullptr && nsh == 512 && L.down_sh.type == q4::T_I8G128 &&
+            L.down_sh.tp == nullptr) {
+            q4a_mm da{};
+            da.w   = L.down_sh;
+            da.x   = B(B_SHGU);
+            da.ldx = (int32_t) (2 * nsh);
+            da.y   = B(B_SH);
+            da.ldy = (int32_t) d.E;
+            da.T   = (int32_t) T;
+            f.fb->down_sh_swiglu_i8(f.L, da);
+            return;
+        }
+        elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+        mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+    }
+
     void hc_mix(const float * res, int64_t Tn, const q4w_vec & nw, const q4_wdesc & down, const q4_wdesc & up,
                 const q4_wdesc & inj, const q4_wdesc & di, int32_t di_lo, float * mixed, float * inject,
-                bool normed = false) {
-        const float   inv_hc   = 1.0f / (float) d.hc;
-        const bool    inj_here = inj.data != nullptr && inject != nullptr;
-        const bool    hc_fast  = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
-        const int64_t n_lo     = di.data != nullptr ? (int64_t) di_lo : (int64_t) down.n_out;
-        if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
-            throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
+                bool skip_norm = false, bool skip_inj = false) {
+        const float inv_hc   = 1.0f / (float) d.hc;
+        const bool  inj_here = inj.data != nullptr && inject != nullptr;
+        const bool  hc_fast  = f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+        // Decode dp4a fast path (T <= 8): T_I8G128 B_XN + dp4a hc_down + smem-quantized dp4a hc_up_mix.
+        if (can_hc_i8_dec(Tn, down, up, inj, di, inj_here)) {
+            const int64_t n_lo = down.n_out;
+            if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
+                throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
+            }
+            if (!skip_norm) {
+                q4a_norm na{};
+                na.x        = res;
+                na.ldx      = (int32_t) d.E;
+                na.y        = B(B_XN);
+                na.ldy      = (int32_t) d.E;
+                na.rows     = (int32_t) (Tn * d.hc);
+                na.n        = (int32_t) d.E;
+                na.eps      = hp.f_norm_rms_eps;
+                na.w        = nw.data;
+                na.w_groups = groups_of(nw);
+                const bool fuse_i = inj_here && !skip_inj && inj.type == q4::T_BF16 && inj.n_out == 4;
+                f.fb->hc_combine_norm_bf16(f.L, nullptr, nullptr, const_cast<float *>(res), na, (int32_t) d.hc,
+                                           fuse_i ? &inj : nullptr, fuse_i ? inject : nullptr, inv_hc, 1);
+                if (fuse_i) {
+                    skip_inj = true;
+                }
+            }
+            q4a_mm da{};
+            da.w     = down;
+            da.x     = B(B_XN);
+            da.ldx   = (int32_t) d.D;
+            da.y     = B(B_LO);
+            da.ldy   = (int32_t) n_lo;
+            da.T     = (int32_t) Tn;
+            da.epi   = q4_epi_scale_silu_lo;
+            da.alpha = inv_hc;
+            da.n_lo  = (int32_t) n_lo;
+            if (inj_here && !skip_inj && inj.type == q4::T_I8G128) {
+                q4a_mm ia{};
+                ia.w     = inj;
+                ia.x     = B(B_XN);
+                ia.ldx   = (int32_t) d.D;
+                ia.y     = inject;
+                ia.ldy   = (int32_t) d.hc;
+                ia.T     = (int32_t) Tn;
+                ia.epi   = q4_epi_scale;
+                ia.alpha = inv_hc;
+                q4a_mm jobs[2] = { da, ia };
+                f.fb->mm_x_i8g128_multi(f.L, jobs, 2);
+                skip_inj = true;
+            } else {
+                f.fb->mm_x_i8g128(f.L, da);
+            }
+            if (inj_here && !skip_inj) {
+                mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc);
+            }
+            q4a_hc_up_mix um{};
+            um.up      = up;
+            um.lo      = B(B_LO);
+            um.xn      = B(B_XN);
+            um.y       = mixed;
+            um.T       = (int32_t) Tn;
+            um.E       = (int32_t) d.E;
+            um.hc      = (int32_t) d.hc;
+            um.n_lo    = (int32_t) n_lo;
+            um.alpha   = inv_hc;
+            um.xn_bf16 = 2u;
+            f.fb->hc_up_mix(f.L, um);
+            return;
         }
-        // Prompt fast path (T > 8): write BF16 B_XN (halves norm/down/inj/mix bandwidth and enables cp.async16 X),
-        // then fuse hc_up + hc_mix to eliminate writing/reading B_GATE [T][hc * E].
-        if (!normed && hc_fast && Tn > 8 && di.data == nullptr && d.hc == 4 && (d.E & 7) == 0 &&
-            down.data != nullptr && down.tp == nullptr && down.type == q4::T_BF16 && n_lo > 0 && n_lo <= 256 &&
-            (n_lo & 7) == 0 && up.data != nullptr && up.tp == nullptr && up.type == q4::T_BF16 &&
-            (!inj_here || (inj.tp == nullptr && inj.type == q4::T_BF16 && inj.n_out <= 4))) {
-            q4a_norm na{};
-            na.x        = res;
-            na.ldx      = (int32_t) d.E;
-            na.y        = B(B_XN);
-            na.ldy      = (int32_t) d.E;
-            na.rows     = (int32_t) (Tn * d.hc);
-            na.n        = (int32_t) d.E;
-            na.eps      = hp.f_norm_rms_eps;
-            na.w        = nw.data;
-            na.w_groups = groups_of(nw);
-            f.fb->norm_bf16(f.L, na);
+        // Prompt fast path (T > 8): write BF16/I8G128 B_XN, then fuse hc_up + hc_mix to eliminate B_GATE [T][hc * E].
+        if (can_hc_bf16_fast(Tn, down, up, inj, di, inj_here)) {
+            const int64_t n_lo = down.n_out;
+            if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
+                throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
+            }
+            const bool use_xn_i8 = (down.type == q4::T_I8G128 && up.type == q4::T_I8G128 && d.E == 2048 && d.hc == 4);
+            if (!skip_norm) {
+                q4a_norm na{};
+                na.x        = res;
+                na.ldx      = (int32_t) d.E;
+                na.y        = B(B_XN);
+                na.ldy      = (int32_t) d.E;
+                na.rows     = (int32_t) (Tn * d.hc);
+                na.n        = (int32_t) d.E;
+                na.eps      = hp.f_norm_rms_eps;
+                na.w        = nw.data;
+                na.w_groups = groups_of(nw);
+                if (use_xn_i8) {
+                    const bool fuse_i = inj_here && !skip_inj && inj.n_out == 4;
+                    f.fb->hc_combine_norm_bf16(f.L, nullptr, nullptr, const_cast<float *>(res), na, (int32_t) d.hc,
+                                               fuse_i ? &inj : nullptr, fuse_i ? inject : nullptr, inv_hc, 1);
+                    if (fuse_i) {
+                        skip_inj = true;
+                    }
+                } else {
+                    f.fb->norm_bf16(f.L, na);
+                }
+            }
 
             q4a_mm da{};
             da.w     = down;
@@ -588,9 +918,13 @@ struct runner {
             da.epi   = q4_epi_scale_silu_lo;
             da.alpha = inv_hc;
             da.n_lo  = (int32_t) n_lo;
-            f.fb->mm_x_bf16(f.L, da);
+            if (use_xn_i8) {
+                f.fb->mm_x_i8g128(f.L, da);
+            } else {
+                f.fb->mm_x_bf16(f.L, da);
+            }
 
-            if (inj_here) {
+            if (inj_here && !skip_inj) {
                 q4a_mm ia{};
                 ia.w     = inj;
                 ia.x     = B(B_XN);
@@ -613,12 +947,16 @@ struct runner {
             um.hc      = (int32_t) d.hc;
             um.n_lo    = (int32_t) n_lo;
             um.alpha   = inv_hc;
-            um.xn_bf16 = 1u;
+            um.xn_bf16 = use_xn_i8 ? 2u : 1u;
             f.fb->hc_up_mix(f.L, um);
             return;
         }
-        if (!normed) {
+        if (!skip_norm) {
             norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
+        }
+        const int64_t n_lo = di.data != nullptr ? (int64_t) di_lo : (int64_t) down.n_out;
+        if (n_lo > std::max<int64_t>(d.lo_max, 64)) {
+            throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
         }
         if (di.data != nullptr) {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc, nullptr,
@@ -627,18 +965,18 @@ struct runner {
                    (inj.type == q4::T_BF16 || inj.type == q4::T_F32)) {
             mm_fused(B(B_XN), d.D, Tn,
                      {mm_job{&down, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo},
-                      mm_job{&inj, inject, d.hc, q4_epi_scale, inv_hc, 0}},
+                      mm_job{(inj_here && !skip_inj) ? &inj : &k_none_, inject, d.hc, q4_epi_scale, inv_hc, 0}},
                      q4fast_hc);
         } else {
             mm(down, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, nullptr, 0, nullptr,
                q4fast_hc);
-            if (inj_here) {
+            if (inj_here && !skip_inj) {
                 mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc, 0, nullptr, 0, nullptr, q4fast_hc);
             }
         }
         if (hc_fast && up.data != nullptr && up.tp == nullptr &&
-            ((Tn <= 8 && (up.type == q4::T_BF16 || up.type == q4::T_F32)) ||
-             (Tn > 8 && up.type == q4::T_BF16 && n_lo <= 256 && (n_lo & 7) == 0))) {
+            ((Tn <= 8 && (up.type == q4::T_BF16 || up.type == q4::T_F32 || up.type == q4::T_I8G128)) ||
+             (Tn > 8 && (up.type == q4::T_BF16 || up.type == q4::T_I8G128) && n_lo <= 256 && (n_lo & 7) == 0))) {
             q4a_hc_up_mix um{};
             um.up      = up;
             um.lo      = B(B_LO);
@@ -818,8 +1156,9 @@ struct runner {
                     c.snap_stride = f.spec_snap_ple0_stride;
                 }
             } else if (f.spec_snap_main != nullptr && f.sl->ple_hist != q4_none) {
-                c.snap_base   = f.spec_snap_main + f.sl->ple_hist;
-                c.snap_stride = f.sl->slot_bytes;
+                c.snap_base   = f.spec_snap_main + (f.spec_snap_bf16 ? (f.sl->ple_hist >> 1) : f.sl->ple_hist);
+                c.snap_stride = f.spec_snap_bf16 ? (f.sl->slot_bytes >> 1) : f.sl->slot_bytes;
+                c.snap_bf16   = f.spec_snap_bf16 ? 1u : 0u;
             }
         }
         f.fb->fb(f.L, c);
@@ -989,11 +1328,16 @@ struct runner {
                     if (f.fast && T >= 32 && ga.S <= 128) {
                         q4a_gdn gw     = ga;
                         gw.seq.T_cap   = (int32_t) T;
+                        const bool fo  = ga.S == 128 && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+                        gw.fuse_out    = fo ? 1u : 0u;
                         f.ops->gdn_wy(f.L, gw);
+                        if (!fo) {
+                            f.ops->gdn_out(f.L, ga);
+                        }
                     } else {
                         f.ops->gdn_scan(f.L, ga);
+                        f.ops->gdn_out(f.L, ga);
                     }
-                    f.ops->gdn_out(f.L, ga);
                 }
             }
             if (use_mb && k == 1) {
@@ -1193,6 +1537,15 @@ struct runner {
         } else if (T <= 8) {
             mm_fused(B(B_CUR), d.E, T,
                      {mm_job{&L.beta, B(B_BA), ldb}, mm_job{&L.alpha, B(B_BA) + d.Hv, ldb}}, q4fast_gdn);
+        } else if (f.fast && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev) &&
+                   L.beta.data != nullptr && L.alpha.data != nullptr && L.beta.tp == nullptr && L.alpha.tp == nullptr &&
+                   L.beta.type == L.alpha.type &&
+                   (L.beta.type == q4::T_BF16 || L.beta.type == q4::T_F32) &&
+                   L.beta.n_out <= 32 && L.alpha.n_out <= 32) {
+            q4a_mm a0{}, a1{};
+            a0.w = L.beta;  a0.x = B(B_CUR); a0.ldx = (int32_t) d.E; a0.y = B(B_BA);        a0.ldy = (int32_t) ldb; a0.T = (int32_t) T;
+            a1.w = L.alpha; a1.x = B(B_CUR); a1.ldx = (int32_t) d.E; a1.y = B(B_BA) + d.Hv; a1.ldy = (int32_t) ldb; a1.T = (int32_t) T;
+            f.fb->mm_pair_bf16(f.L, a0, a1);
         } else {
             mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
             mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
@@ -1251,19 +1604,38 @@ struct runner {
         } else {
             if (f.spec_snap_on && T > 1 && T <= f.spec_snap_max && f.spec_snap_main != nullptr) {
                 g.snap_base   = f.spec_snap_main;
-                g.snap_stride = f.sl->slot_bytes;
+                g.snap_stride = f.spec_snap_bf16 ? (f.sl->slot_bytes >> 1) : f.sl->slot_bytes;
+                g.snap_bf16   = f.spec_snap_bf16 ? 1u : 0u;
             }
-            if (!(T == 1 && !f.spec_snap_on && q4_dev_gdn_step_t1(*f.ops, f.L, g))) {
-                f.ops->gdn_conv(f.L, g);
-                f.ops->gdn_prep(f.L, g);
-                if (f.fast && T >= 32 && g.S <= 128 && (st.flags & q4_step_window) == 0) {
-                    q4a_gdn gw   = g;
-                    gw.seq.T_cap = (int32_t) T;
+            const bool no_win       = (st.flags & q4_step_window) == 0;
+            const bool dec_gdn_fast = f.fast && no_win && T <= 8 && g.S == 128 && g.dc == 4 && g.Hv > 0 && g.Hv <= 128 &&
+                                      g.x_raw == nullptr && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+            if (dec_gdn_fast) {
+                f.fb->gdn_conv_prep_dec(f.L, g);
+                f.fb->gdn_scan_out_dec(f.L, g);
+            } else if (!(T == 1 && !f.spec_snap_on && q4_dev_gdn_step_t1(*f.ops, f.L, g))) {
+                if (f.fast && no_win && T >= 16 && g.S == 128 && g.dc == 4 && g.Hv > 0 && g.Hv <= 128 &&
+                    g.snap_base == nullptr && g.x_raw == nullptr && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev)) {
+                    q4a_gdn gcp   = g;
+                    gcp.seq.T_cap = (int32_t) T;
+                    f.fb->gdn_conv_prep_fast(f.L, gcp);
+                } else {
+                    f.ops->gdn_conv(f.L, g);
+                    f.ops->gdn_prep(f.L, g);
+                }
+                if (f.fast && no_win && T >= 32 && g.S <= 128) {
+                    q4a_gdn gw    = g;
+                    gw.seq.T_cap  = (int32_t) T;
+                    const bool fo = g.S == 128 && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+                    gw.fuse_out   = fo ? 1u : 0u;
                     f.ops->gdn_wy(f.L, gw);
+                    if (!fo) {
+                        f.ops->gdn_out(f.L, g);
+                    }
                 } else {
                     f.ops->gdn_scan(f.L, g);
+                    f.ops->gdn_out(f.L, g);
                 }
-                f.ops->gdn_out(f.L, g);
             }
         }
         mmc(q4fast_gdn, L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
@@ -1692,7 +2064,14 @@ struct runner {
         const int64_t nsh  = sh ? L.up_sh.n_out : 0;
 
         // 1. Router logits and shared gate logit (fuse BF16/F32 GEMVs when T <= 8; overlap remote GPUs before sh)
-        if (T <= 8 && sh) {
+        const bool sh_tp_early =
+            sh && (L.gate_sh.tp != nullptr || L.up_sh.tp != nullptr || L.down_sh.tp != nullptr);
+        const bool fuse_rtr_sh = T <= 8 && sh && !sh_tp_early && f.ep.empty();
+        if (fuse_rtr_sh) {
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{&L.gate_sh, B(B_SHGU), 2 * nsh},
+                      mm_job{&L.up_sh, B(B_SHGU) + nsh, 2 * nsh}, mm_job{&L.shexp_gate_inp, B(B_SG), 1}});
+        } else if (T <= 8 && sh) {
             mm_fused(B(B_CUR), d.E, T,
                      {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{&L.shexp_gate_inp, B(B_SG), 1}});
         } else {
@@ -1867,7 +2246,9 @@ struct runner {
 
         // 4. Device 0: shared expert (half on T<=8 when sh_split, full on prompt T>8 hidden behind GPU 1 recv) + routed
         if (sh && !sh_tp) {
-            if (sh_split) {
+            if (fuse_rtr_sh) {
+                down_sh_swiglu(L, nsh);
+            } else if (sh_split) {
                 q4_wdesc g0 = L.gate_sh;
                 q4_wdesc u0 = L.up_sh;
                 g0.n_out    = (int32_t) nsh_half;
@@ -1885,73 +2266,110 @@ struct runner {
             }
         }
 
+        const bool fuse_swiglu =
+            nff == 512 && L.down_exps.fq != nullptr && L.down_exps.fq->n_slices > 0 &&
+            L.down_exps.fq->slices[0].K == 512 && L.down_exps.fq->slices[0].rot_in == 512 &&
+            L.down_exps.fq->in_perm == nullptr && f.fb->fitq_rot_a8_supported(f.L.dev);
+        const bool use_stage = stage_pipe.active && (size_t) il < stage_pipe.lay_ok.size() &&
+                               stage_pipe.lay_ok[(size_t) il] != 0u;
+
         int32_t * g_tiles0 = f.dev_grp;
         int32_t * g_cexp0  = f.dev_grp + cexp_off;
-        q4a_moe_plan pl0{};
-        pl0.sel      = f.dev_i32;
-        pl0.dev_mask = f.moe_mask[(size_t) il];
-        pl0.tok_in   = f.moe_tok_in;
-        pl0.cexp     = g_cexp0;
-        pl0.slot_pos = f.moe_slot_pos;
-        pl0.tiles    = g_tiles0;
-        pl0.meta     = f.moe_meta;
-        pl0.T        = (int32_t) T;
-        pl0.k0       = (int32_t) k0;
-        pl0.k_il     = (int32_t) k_il;
-        pl0.ne       = (int32_t) ne;
-        pl0.tw       = tw;
-        f.fb->moe_plan(f.L, pl0);
+        auto run_moe_pass = [&](const uint8_t * mask, const uint8_t * const * gu_exps, const uint8_t * const * dn_exps,
+                                bool first_pass) {
+            q4a_moe_plan pl0{};
+            pl0.sel      = f.dev_i32;
+            pl0.dev_mask = mask;
+            pl0.tok_in   = f.moe_tok_in;
+            pl0.cexp     = g_cexp0;
+            pl0.slot_pos = f.moe_slot_pos;
+            pl0.tiles    = g_tiles0;
+            pl0.meta     = f.moe_meta;
+            pl0.T        = (int32_t) T;
+            pl0.k0       = (int32_t) k0;
+            pl0.k_il     = (int32_t) k_il;
+            pl0.ne       = (int32_t) ne;
+            pl0.tw       = tw;
+            f.fb->moe_plan(f.L, pl0);
 
-        q4a_fitq_moe_dyn gu0{};
-        gu0.mm.w          = L.gate_up_exps;
-        gu0.mm.x          = B(B_CUR);
-        gu0.mm.ldx        = (int32_t) d.E;
-        gu0.mm.y          = B(B_GU);
-        gu0.mm.ldy        = (int32_t) (2 * nff);
-        gu0.mm.T          = n_slots;
-        gu0.mm.tiles      = g_tiles0;
-        gu0.mm.n_tiles    = max_tiles;
-        gu0.mm.col_expert = g_cexp0;
-        gu0.mm.tile_max   = tw;
-        gu0.tok_in        = f.moe_tok_in;
-        gu0.d_meta        = f.moe_meta;
-        gu0.x_rows        = (int32_t) T;
-        gu0.max_tiles     = max_tiles;
-        gu0.est_tiles     = est_tiles;
-        f.fb->fitq_moe_dyn(f.L, gu0);
+            q4a_fitq_moe_dyn gu0{};
+            gu0.mm.w          = L.gate_up_exps;
+            if (gu_exps != nullptr) gu0.mm.w.experts = gu_exps;
+            gu0.mm.x          = B(B_CUR);
+            gu0.mm.ldx        = (int32_t) d.E;
+            gu0.mm.y          = B(B_GU);
+            gu0.mm.ldy        = (int32_t) (2 * nff);
+            gu0.mm.T          = n_slots;
+            gu0.mm.tiles      = g_tiles0;
+            gu0.mm.n_tiles    = max_tiles;
+            gu0.mm.col_expert = g_cexp0;
+            gu0.mm.tile_max   = tw;
+            gu0.tok_in        = f.moe_tok_in;
+            gu0.d_meta        = f.moe_meta;
+            gu0.x_rows        = (int32_t) T;
+            gu0.max_tiles     = max_tiles;
+            gu0.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(f.L, gu0);
 
-        f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+            if (!fuse_swiglu) {
+                f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+            }
 
-        q4a_fitq_moe_dyn dn0{};
-        dn0.mm.w          = L.down_exps;
-        dn0.mm.x          = B(B_ACT);
-        dn0.mm.ldx        = (int32_t) nff;
-        dn0.mm.y          = B(B_DOWN);
-        dn0.mm.ldy        = (int32_t) d.E;
-        dn0.mm.T          = n_slots;
-        dn0.mm.tiles      = g_tiles0;
-        dn0.mm.n_tiles    = max_tiles;
-        dn0.mm.col_expert = g_cexp0;
-        dn0.mm.tile_max   = tw;
-        dn0.tok_in        = nullptr;
-        dn0.d_meta        = f.moe_meta;
-        dn0.x_rows        = n_slots;
-        dn0.max_tiles     = max_tiles;
-        dn0.est_tiles     = est_tiles;
-        f.fb->fitq_moe_dyn(f.L, dn0);
+            q4a_fitq_moe_dyn dn0{};
+            dn0.mm.w          = L.down_exps;
+            if (dn_exps != nullptr) dn0.mm.w.experts = dn_exps;
+            dn0.mm.x          = fuse_swiglu ? B(B_GU) : B(B_ACT);
+            dn0.mm.ldx        = (int32_t) (fuse_swiglu ? (2 * nff) : nff);
+            dn0.mm.swiglu_in  = fuse_swiglu;
+            dn0.mm.y          = B(B_DOWN);
+            dn0.mm.ldy        = (int32_t) d.E;
+            dn0.mm.T          = n_slots;
+            dn0.mm.tiles      = g_tiles0;
+            dn0.mm.n_tiles    = max_tiles;
+            dn0.mm.col_expert = g_cexp0;
+            dn0.mm.tile_max   = tw;
+            dn0.tok_in        = nullptr;
+            dn0.d_meta        = f.moe_meta;
+            dn0.x_rows        = n_slots;
+            dn0.max_tiles     = max_tiles;
+            dn0.est_tiles     = est_tiles;
+            f.fb->fitq_moe_dyn(f.L, dn0);
 
-        q4a_moe_accum ac0{};
-        ac0.down     = B(B_DOWN);
-        ac0.slot_pos = f.moe_slot_pos;
-        ac0.wts      = f.dev_f32;
-        ac0.sh       = sh ? B(B_SH) : nullptr;
-        ac0.sg       = sh ? (sh_split ? (f.dev_f32 + n_slots) : B(B_SG)) : nullptr;
-        ac0.y        = B(B_BLK);
-        ac0.T        = (int32_t) T;
-        ac0.E        = (int32_t) d.E;
-        ac0.k0       = (int32_t) k0;
-        ac0.k_il     = (int32_t) k_il;
-        f.fb->moe_accum_local(f.L, ac0);
+            q4a_moe_accum ac0{};
+            ac0.down     = B(B_DOWN);
+            ac0.slot_pos = f.moe_slot_pos;
+            ac0.wts      = f.dev_f32;
+            ac0.sh       = (first_pass && sh) ? B(B_SH) : nullptr;
+            ac0.sg       = (first_pass && sh) ? (sh_split ? (f.dev_f32 + n_slots) : B(B_SG)) : nullptr;
+            ac0.y        = B(B_BLK);
+            ac0.T        = (int32_t) T;
+            ac0.E        = (int32_t) d.E;
+            ac0.k0       = (int32_t) k0;
+            ac0.k_il     = (int32_t) k_il;
+            ac0.add_to_y = first_pass ? 0u : 1u;
+            f.fb->moe_accum_local(f.L, ac0);
+        };
+
+        if (use_stage) {
+            run_moe_pass(f.vram_mask_d + (size_t) il * (size_t) ne, nullptr, nullptr, true);
+            const int bn = stage_pipe.lay_bn[(size_t) il];
+            for (int b = 0; b < bn; ++b) {
+                const int sl = stage_pipe.cur_slot;
+                if (stage_pipe.ev_ready[sl] >= 0) {
+                    f.ops->event_wait(f.L, stage_pipe.ev_ready[sl]);
+                    f.ops->event_free(stage_pipe.ev_ready[sl]);
+                    stage_pipe.ev_ready[sl] = -1;
+                }
+                run_moe_pass(f.stage_mask_d[sl], f.stage_d_gu2[sl], f.stage_d_dn2[sl], false);
+                stage_pipe.ev_done[sl] = f.ops->event_record(f.L);
+                stage_pipe.cur_slot ^= 1;
+                if (stage_pipe.next_enq < (int) stage_pipe.batches.size()) {
+                    stage_pipe.enqueue(stage_pipe.next_enq++, sl);
+                }
+            }
+        } else {
+            run_moe_pass(f.moe_mask[(size_t) il], nullptr, nullptr, true);
+        }
 
         // 5. Gather remote [T][E] partial sums and accumulate into B(B_BLK)
         if (use_mb) {
@@ -1980,7 +2398,7 @@ struct runner {
         const bool fitq_repacked = (L.gate_up_exps.fq != nullptr && L.gate_up_exps.fq->repacked) &&
                                    (L.down_exps.fq != nullptr && L.down_exps.fq->repacked);
         const bool cpu_t_ok =
-            (T <= f.cpu_lane_max_t) ||
+            (T >= f.cpu_lane_min_t && T <= f.cpu_lane_max_t) ||
             (f.cpu_lane_prefill && fitq_repacked && lane_fast && f.lane_h_y != nullptr && T <= f.T_cap);
         const bool cpu_take_layer =
             f.cpu_lane && f.tiers != nullptr && (f.tiers->n_ram() + f.tiers->n_file() > 0) &&
@@ -2045,12 +2463,14 @@ struct runner {
             }
             // a small step: the router and the shared expert's three products of the layer's input in one launch (they
             // fuse); a prompt's step: the router alone, the shared expert's products after it while the host routes
-            const bool fuse_sh = T <= 8;
+            const bool fuse_sh     = T <= 8;
+            const bool fuse_sg_sig = fuse_sh && sh && f.fast && L.shexp_gate_inp.type == q4::T_I8G128;
             if (fuse_sh) {
                 mm_fused(B(B_CUR), d.E, T,
                          {mm_job{&L.gate_inp, B(B_RL), ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
                           mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
-                          mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+                          mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1,
+                                 fuse_sg_sig ? q4_epi_sigmoid : q4_epi_none}});
             } else {
                 mm(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
             }
@@ -2070,9 +2490,10 @@ struct runner {
                     mm(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
                     mm(L.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
                 }
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-                mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-                elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                down_sh_swiglu(L, nsh);
+                if (!fuse_sg_sig) {
+                    elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                }
             }
         }
         const float * h_cur_ptr = nullptr;
@@ -4282,26 +4703,80 @@ struct runner {
                         if (f.cell_pos != nullptr) {
                             cell_pos();
                         }
+                        if (L.ple) {
+                            ple(L);
+                        }
+                        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
+                               L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+                    } else if (!L.ple && can_hc_dec_fuse(T, L.hc_attn_down, L.hc_attn_inj, L.hc_attn_di,
+                                                         L.hc_attn_inj.data != nullptr)) {
+                        q4a_norm na{};
+                        na.x        = B(B_RES);
+                        na.ldx      = (int32_t) d.E;
+                        na.y        = B(B_XN);
+                        na.ldy      = (int32_t) d.E;
+                        na.rows     = (int32_t) (T * d.hc);
+                        na.n        = (int32_t) d.E;
+                        na.eps      = hp.f_norm_rms_eps;
+                        na.w        = L.hc_attn_norm.data;
+                        na.w_groups = groups_of(L.hc_attn_norm);
+                        const int32_t out_mode = can_hc_i8_dec(T, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj,
+                                                               L.hc_attn_di, L.hc_attn_inj.data != nullptr)
+                                                     ? 1
+                                                     : 2;
+                        const bool    fuse_i   = (out_mode != 1 || L.hc_attn_inj.type != q4::T_I8G128) &&
+                                                 L.hc_attn_inj.data != nullptr && L.hc_attn_inj.n_out == 4;
+                        f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                                   fuse_i ? &L.hc_attn_inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                                   1.0f / (float) d.hc, out_mode);
+                        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
+                               L.hc_attn_n_lo, B(B_CUR), B(B_INJ), true, fuse_i);
                     } else {
                         hc_combine();
+                        if (L.ple) {
+                            ple(L);
+                        }
+                        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
+                               L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
                     }
-                    if (L.ple) {
-                        ple(L);
-                    }
-                    hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-                           L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
                     if (L.recr) {
                         gdn((int) il, L);
                     } else {
                         attn((int) il, L);
                     }
-                    hc_combine();
-                    hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
-                           L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+                    if (can_hc_dec_fuse(T, L.hc_ffn_down, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_inj.data != nullptr)) {
+                        q4a_norm na{};
+                        na.x        = B(B_RES);
+                        na.ldx      = (int32_t) d.E;
+                        na.y        = B(B_XN);
+                        na.ldy      = (int32_t) d.E;
+                        na.rows     = (int32_t) (T * d.hc);
+                        na.n        = (int32_t) d.E;
+                        na.eps      = hp.f_norm_rms_eps;
+                        na.w        = L.hc_ffn_norm.data;
+                        na.w_groups = groups_of(L.hc_ffn_norm);
+                        const int32_t out_mode = can_hc_i8_dec(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj,
+                                                               L.hc_ffn_di, L.hc_ffn_inj.data != nullptr)
+                                                     ? 1
+                                                     : 2;
+                        const bool    fuse_i   = (out_mode != 1 || L.hc_ffn_inj.type != q4::T_I8G128) &&
+                                                 L.hc_ffn_inj.data != nullptr && L.hc_ffn_inj.n_out == 4;
+                        f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                                   fuse_i ? &L.hc_ffn_inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                                   1.0f / (float) d.hc, out_mode);
+                        hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+                               L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true, fuse_i);
+                    } else {
+                        hc_combine();
+                        hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+                               L.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+                    }
+                    const bool fuse_sg_sig = sh && f.fast && L.shexp_gate_inp.type == q4::T_I8G128;
                     mm_fused(B(B_CUR), d.E, T,
                              {mm_job{&L.gate_inp, B(B_RL), d.ne}, mm_job{sh ? &L.gate_sh : &k_none_, B(B_SHGU), 2 * nsh},
                               mm_job{sh ? &L.up_sh : &k_none_, B(B_SHGU) + nsh, 2 * nsh},
-                              mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1}});
+                              mm_job{sh ? &L.shexp_gate_inp : &k_none_, B(B_SG), 1,
+                                     fuse_sg_sig ? q4_epi_sigmoid : q4_epi_none}});
                     f.ops->copy(f.L, f.pin, B(B_RL), n_rl * sizeof(float));
                     f.ops->copy(f.L, f.lane_h_cur, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
                     if (use_sig) {
@@ -4309,9 +4784,10 @@ struct runner {
                         // CPU lane start, and moe_pack upload overlap completely with shared-expert + rot_a8 inside g_pre.
                         f.fb->host_signal(f.L, f.pre_flag_d, 1u);
                         if (sh) {
-                            elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-                            mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-                            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                            down_sh_swiglu(L, nsh);
+                            if (!fuse_sg_sig) {
+                                elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                            }
                         }
                     }
                     if (want_pre_xq) {
@@ -4324,12 +4800,14 @@ struct runner {
                     f.ops->graph_launch(f.L, pre_vec[il]);
                     moe((int) il, L, -2, want_pre_xq);
                 } else {
+                    const bool fuse_sg_sig = sh && f.fast && L.shexp_gate_inp.type == q4::T_I8G128;
                     f.ops->graph_launch(f.L, pre_vec[il]);
                     const int ev_rl = f.ops->event_record(f.L);
                     if (sh) {
-                        elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-                        mm(L.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-                        elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                        down_sh_swiglu(L, nsh);
+                        if (!fuse_sg_sig) {
+                            elem(q4_elem_sigmoid, B(B_SG), 1, nullptr, 0, B(B_SG), 1, T, 1);
+                        }
                     }
                     moe((int) il, L, ev_rl, want_pre_xq);
                 }
@@ -4379,6 +4857,9 @@ struct runner {
             f.ops->graph_launch(f.L, *lg.tail);
             return;
         }
+        if (batch == nullptr && !(st.flags & q4_step_repeatable)) {
+            stage_pipe.init(f, hp, T);
+        }
         q4a_fb e = fb0(q4fb_embed);
         e.n      = (int32_t) d.E;
         e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
@@ -4387,7 +4868,9 @@ struct runner {
         if (batch == nullptr && f.cell_pos != nullptr) {
             cell_pos();
         }
-        bool pre_normed = false;
+        const bool can_fuse_comb  = (batch == nullptr && !f.steer[0].on && !f.steer[1].on && f.tap_layers.empty());
+        bool       attn_norm_done = false;
+        bool       attn_inj_done  = false;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
@@ -4404,45 +4887,105 @@ struct runner {
                 ple(L);
             }
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-                   L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
-            pre_normed = false;
+                   L.hc_attn_n_lo, B(B_CUR), B(B_INJ), attn_norm_done, attn_inj_done);
+            attn_norm_done = false;
+            attn_inj_done  = false;
             if (L.recr) {
                 gdn((int) il, L);
             } else {
                 attn((int) il, L);
             }
             steer(1, (int) il, B(B_BLK), T, d.E);  // the refusal direction out of the attention's write
-            const bool fuse_ffn = !(f.fast && T > 8 && L.hc_ffn_di.data == nullptr && d.hc == 4 &&
-                                    L.hc_ffn_down.type == q4::T_BF16 && L.hc_ffn_up.type == q4::T_BF16 &&
-                                    f.fb->hc_fast_supported(f.L.dev));
-            if (fuse_ffn) {
-                hc_combine_norm(L.hc_ffn_norm);
+            const bool ffn_inj_here = L.hc_ffn_inj.data != nullptr;
+            const bool ffn_pp_fuse =
+                can_fuse_comb &&
+                can_hc_bf16_fast(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, ffn_inj_here);
+            const bool ffn_dec_fuse =
+                can_fuse_comb && !ffn_pp_fuse &&
+                can_hc_dec_fuse(T, L.hc_ffn_down, L.hc_ffn_inj, L.hc_ffn_di, ffn_inj_here);
+            if (ffn_pp_fuse || ffn_dec_fuse) {
+                q4a_norm na{};
+                na.x        = B(B_RES);
+                na.ldx      = (int32_t) d.E;
+                na.y        = B(B_XN);
+                na.ldy      = (int32_t) d.E;
+                na.rows     = (int32_t) (T * d.hc);
+                na.n        = (int32_t) d.E;
+                na.eps      = hp.f_norm_rms_eps;
+                na.w        = L.hc_ffn_norm.data;
+                na.w_groups = groups_of(L.hc_ffn_norm);
+                const int32_t out_mode =
+                    ffn_dec_fuse
+                        ? (can_hc_i8_dec(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, ffn_inj_here) ? 1 : 2)
+                        : ((L.hc_ffn_down.type == q4::T_I8G128 && L.hc_ffn_up.type == q4::T_I8G128 &&
+                            d.E == 2048 && d.hc == 4)
+                               ? 1
+                               : 0);
+                const bool fuse_i = (!ffn_dec_fuse || out_mode != 1 || L.hc_ffn_inj.type != q4::T_I8G128) &&
+                                    ffn_inj_here && L.hc_ffn_inj.n_out == 4;
+                f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                           fuse_i ? &L.hc_ffn_inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                           1.0f / (float) d.hc, out_mode);
+                hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+                       L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true, fuse_i);
             } else {
-                hc_combine();
+                const bool fuse_ffn = !can_hc_bf16_fast(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, ffn_inj_here) &&
+                                      !can_hc_i8_dec(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, ffn_inj_here);
+                if (fuse_ffn) {
+                    hc_combine_norm(L.hc_ffn_norm);
+                } else {
+                    hc_combine();
+                }
+                hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+                       L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), fuse_ffn);
             }
-            hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
-                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), fuse_ffn);
             moe((int) il, L);
             steer(1, (int) il, B(B_BLK), T, d.E);  // ... and out of the FFN's
-            bool fuse_next = (il + 1 < hp.n_layer) && !V.layers[il + 1].ple && !f.steer[0].on &&
-                             !(f.fast && T > 8 && V.layers[il + 1].hc_attn_di.data == nullptr && d.hc == 4 &&
-                               V.layers[il + 1].hc_attn_down.type == q4::T_BF16 &&
-                               V.layers[il + 1].hc_attn_up.type == q4::T_BF16 && f.fb->hc_fast_supported(f.L.dev));
-            if (fuse_next) {
-                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
-                        fuse_next = false;
-                    }
+            if (can_fuse_comb && il + 1 < hp.n_layer && !V.layers[il + 1].ple) {
+                const q4w_layer & N       = V.layers[il + 1];
+                const bool        nxt_inj = N.hc_attn_inj.data != nullptr;
+                const bool        nxt_pp =
+                    can_hc_bf16_fast(T, N.hc_attn_down, N.hc_attn_up, N.hc_attn_inj, N.hc_attn_di, nxt_inj);
+                const bool nxt_dec =
+                    !nxt_pp && can_hc_dec_fuse(T, N.hc_attn_down, N.hc_attn_inj, N.hc_attn_di, nxt_inj);
+                if (nxt_pp || nxt_dec) {
+                    q4a_norm na{};
+                    na.x        = B(B_RES);
+                    na.ldx      = (int32_t) d.E;
+                    na.y        = B(B_XN);
+                    na.ldy      = (int32_t) d.E;
+                    na.rows     = (int32_t) (T * d.hc);
+                    na.n        = (int32_t) d.E;
+                    na.eps      = hp.f_norm_rms_eps;
+                    na.w        = N.hc_attn_norm.data;
+                    na.w_groups = groups_of(N.hc_attn_norm);
+                    const int32_t out_mode =
+                        nxt_dec
+                            ? (can_hc_i8_dec(T, N.hc_attn_down, N.hc_attn_up, N.hc_attn_inj, N.hc_attn_di, nxt_inj) ? 1
+                                                                                                                    : 2)
+                            : ((N.hc_attn_down.type == q4::T_I8G128 && N.hc_attn_up.type == q4::T_I8G128 &&
+                                d.E == 2048 && d.hc == 4)
+                                   ? 1
+                                   : 0);
+                    const bool fuse_i = (!nxt_dec || out_mode != 1 || N.hc_attn_inj.type != q4::T_I8G128) &&
+                                        nxt_inj && N.hc_attn_inj.n_out == 4;
+                    f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                               fuse_i ? &N.hc_attn_inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                               1.0f / (float) d.hc, out_mode);
+                    attn_norm_done = true;
+                    attn_inj_done  = fuse_i;
+                } else if (!can_hc_i8_dec(T, N.hc_attn_down, N.hc_attn_up, N.hc_attn_inj, N.hc_attn_di, nxt_inj)) {
+                    hc_combine_norm(N.hc_attn_norm);
+                    attn_norm_done = true;
+                } else {
+                    hc_combine();
                 }
-            }
-            if (fuse_next) {
-                hc_combine_norm(V.layers[il + 1].hc_attn_norm);
-                pre_normed = true;
             } else {
                 hc_combine();
-                steer(0, (int) il, B(B_RES), T * d.hc, d.E);  // the control vector on every residual stream
             }
+            steer(0, (int) il, B(B_RES), T * d.hc, d.E);  // the control vector on every residual stream
         }
+        stage_pipe.finish();
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
         if (batch != nullptr) {
@@ -4532,15 +5075,54 @@ struct runner {
         hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
         attn((int) il, L);
-        hc_combine();
-        hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
-               B(B_CUR), B(B_INJ));
+        if (can_hc_i8_dec(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_inj.data != nullptr)) {
+            q4a_norm na{};
+            na.x        = B(B_RES);
+            na.ldx      = (int32_t) d.E;
+            na.y        = B(B_XN);
+            na.ldy      = (int32_t) d.E;
+            na.rows     = (int32_t) (T * d.hc);
+            na.n        = (int32_t) d.E;
+            na.eps      = hp.f_norm_rms_eps;
+            na.w        = L.hc_ffn_norm.data;
+            na.w_groups = groups_of(L.hc_ffn_norm);
+            const bool fuse_i = L.hc_ffn_inj.type == q4::T_BF16 && L.hc_ffn_inj.data != nullptr && L.hc_ffn_inj.n_out == 4;
+            f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                       fuse_i ? &L.hc_ffn_inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                       1.0f / (float) d.hc, 1);
+            hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
+                   B(B_CUR), B(B_INJ), true, fuse_i);
+        } else {
+            hc_combine();
+            hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
+                   B(B_CUR), B(B_INJ));
+        }
         moe((int) il, L);
-        hc_combine();
+        if (h_out != nullptr && T == 1 &&
+            can_hc_i8_dec(1, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, false)) {
+            q4a_norm na{};
+            na.x        = B(B_RES);
+            na.ldx      = (int32_t) d.E;
+            na.y        = B(B_XN);
+            na.ldy      = (int32_t) d.E;
+            na.rows     = (int32_t) d.hc;
+            na.n        = (int32_t) d.E;
+            na.eps      = hp.f_norm_rms_eps;
+            na.w        = L.head_norm.data;
+            na.w_groups = groups_of(L.head_norm);
+            f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc, nullptr, nullptr, 0.0f, 1);
+            f.ops->copy(f.L, h_out, B(B_RES), (size_t) d.D * sizeof(float));
+            hc_mix(B(B_RES), 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr, true,
+                   false);
+        } else {
+            hc_combine();
+            if (h_out != nullptr) {
+                const float * row = B(B_RES) + (T - 1) * d.D;
+                f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
+                hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
+            }
+        }
         if (h_out != nullptr) {
-            const float * row = B(B_RES) + (T - 1) * d.D;
-            f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
-            hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
             const q4_wdesc & W = f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
             if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(0)) {
                 if (W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 && W.tp->parts[1].dev == 1 &&
@@ -4584,6 +5166,116 @@ struct runner {
 };
 
 }  // namespace
+
+q4_fwd_arena_layout q4_dev_forward_arena(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                         bool compact_moe) {
+    const std::vector<uint64_t> sz = q4_dev_forward_bufs(m, T_cap, n_ctx, mtp);
+    const dims                  d  = dims_of(m, T_cap, n_ctx);
+    auto                        al = [](uint64_t x) -> uint64_t { return (x + 63u) & ~uint64_t(63u); };
+
+    q4_fwd_arena_layout out;
+    out.offsets.assign((size_t) B_N, 0u);
+    uint64_t base = 0u;
+    auto     ded  = [&](int idx) {
+        out.offsets[(size_t) idx] = base;
+        base += al(sz[(size_t) idx]);
+    };
+    ded(B_RES);
+    ded(B_CUR);
+    ded(B_BLK);
+    ded(B_INJ);
+    ded(B_HD);
+
+    uint64_t arena_end = base;
+    auto     finish_g  = [&](uint64_t cur) {
+        if (cur > arena_end) arena_end = cur;
+    };
+
+    // Group 1: PLE (in-place PKEYN=PKEY, PGATED=PQ, PNORM=PKEY)
+    {
+        uint64_t cur              = base;
+        out.offsets[B_PKEY]       = cur;
+        out.offsets[B_PKEYN]      = cur;
+        out.offsets[B_PNORM]      = cur;
+        cur += al(sz[B_PKEY]);
+        out.offsets[B_PQ]         = cur;
+        out.offsets[B_PGATED]     = cur;
+        cur += al(sz[B_PQ]);
+        out.offsets[B_PVAL]       = cur;
+        cur += al(sz[B_PVAL]);
+        out.offsets[B_PGATE]      = cur;
+        cur += al(sz[B_PGATE]);
+        finish_g(cur);
+    }
+
+    // Group 2: HC + MTP (V.head_norm hc_mix uses <= 16 rows of B_GATE while B_HIN is live; B_CAT is dead before layer 40 hc_mix)
+    {
+        uint64_t cur         = base;
+        out.offsets[B_XN]    = cur;
+        cur += al(sz[B_XN]);
+        out.offsets[B_LO]    = cur;
+        cur += al(sz[B_LO]);
+        out.offsets[B_GATE]  = cur;
+        const uint64_t g_end = cur + al(sz[B_GATE]);
+        finish_g(g_end);
+        const uint64_t head_gate = al((uint64_t) std::min<int64_t>(T_cap, 16) * (uint64_t) d.D);
+        uint64_t       mcur      = cur + (mtp ? head_gate : 0u);
+        out.offsets[B_HIN]       = mcur;
+        mcur += al(sz[B_HIN]);
+        out.offsets[B_CAT]       = mcur;
+        mcur += al(sz[B_CAT]);
+        finish_g(mcur);
+    }
+
+    // Group 3: GDN
+    {
+        uint64_t cur = base;
+        for (int idx : { B_QKVZ, B_BA, B_X, B_BETA, B_G, B_O, B_Y }) {
+            out.offsets[(size_t) idx] = cur;
+            cur += al(sz[(size_t) idx]);
+        }
+        finish_g(cur);
+    }
+
+    // Group 4: ATTN
+    {
+        uint64_t cur = base;
+        for (int idx : { B_QF, B_Q, B_K, B_V, B_ATT, B_KRAW, B_QI, B_SCORE }) {
+            out.offsets[(size_t) idx] = cur;
+            cur += al(sz[(size_t) idx]);
+        }
+        finish_g(cur);
+    }
+
+    // Group 5: MoE (in compact_moe, fused swiglu reads B_GU into internal x_buf before down writes B_DOWN)
+    {
+        uint64_t cur = base;
+        for (int idx : { B_RL, B_SHGU, B_SHACT, B_SH, B_SG }) {
+            out.offsets[(size_t) idx] = cur;
+            cur += al(sz[(size_t) idx]);
+        }
+        if (compact_moe) {
+            out.offsets[B_DOWN] = cur;
+            out.offsets[B_GU]   = cur;
+            cur += al(std::max(sz[B_DOWN], sz[B_GU]));
+            const int64_t t_small = std::min<int64_t>(T_cap, 16);
+            const int64_t s_small = t_small * std::max<int64_t>(d.k0, 1);
+            out.offsets[B_ACT]    = cur;
+            cur += al((uint64_t) std::max<int64_t>(s_small * d.nff_max, 1));
+            out.offsets[B_XS]     = cur;
+            cur += al((uint64_t) std::max<int64_t>(s_small * d.E, 1));
+        } else {
+            for (int idx : { B_XS, B_GU, B_ACT, B_DOWN }) {
+                out.offsets[(size_t) idx] = cur;
+                cur += al(sz[(size_t) idx]);
+            }
+        }
+        finish_g(cur);
+    }
+
+    out.total_floats = arena_end;
+    return out;
+}
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp) {
     const dims    d = dims_of(m, T_cap, n_ctx);

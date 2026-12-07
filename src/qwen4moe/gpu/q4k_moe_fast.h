@@ -326,14 +326,16 @@ Q4_DEV void q4k_moe_accum_local(const q4_item & it, const q4a_moe_accum & a) {
     if (tok >= a.T || c >= a.E) {
         return;
     }
+    const int     base = tok * a.k0;
     float         s0   = 0.0f;
     float         s1   = 0.0f;
     float         s2   = 0.0f;
     float         s3   = 0.0f;
-    const int     base = tok * a.k0;
+    bool          hit  = (a.sh != nullptr);
     for (int j = 0; j < a.k_il; ++j) {
         const int pos = a.slot_pos[base + j];
         if (pos >= 0) {
+            hit           = true;
             const float w = a.wts[base + j];
             const q4_f4 v = q4_ld_f4(a.down + (int64_t) pos * a.E + c);
             s0 += v.x * w;
@@ -341,6 +343,16 @@ Q4_DEV void q4k_moe_accum_local(const q4_item & it, const q4a_moe_accum & a) {
             s2 += v.z * w;
             s3 += v.w * w;
         }
+    }
+    if (a.add_to_y != 0u) {
+        if (!hit) {
+            return;
+        }
+        const q4_f4 prev = q4_ld_f4(a.y + (int64_t) tok * a.E + c);
+        s0 += prev.x;
+        s1 += prev.y;
+        s2 += prev.z;
+        s3 += prev.w;
     }
     if (a.sh != nullptr) {
         const float g = a.sg[tok];
