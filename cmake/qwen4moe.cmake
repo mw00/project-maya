@@ -14,7 +14,7 @@
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
 # gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
-# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_lnl_m;intel_gpu_acm_g10;intel_gpu_acm_g11;intel_gpu_acm_g12), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
 # in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
@@ -54,8 +54,8 @@ if(MAYA_QWEN4MOE)
     endif()
     set(_q4_fp_device_link -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
   endif()
-  set(Q4_SYCL_TARGETS "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10" CACHE STRING
-      "SYCL targets of the qwen4moe kernels and their tests (-fsycl-targets)")
+  set(Q4_SYCL_TARGETS "spir64;intel_gpu_bmg_g21;intel_gpu_lnl_m;intel_gpu_acm_g10;intel_gpu_acm_g11;intel_gpu_acm_g12"
+      CACHE STRING "SYCL targets of the qwen4moe kernels and their tests (-fsycl-targets)")
   string(REPLACE ";" "," _q4_sycl_targets "${Q4_SYCL_TARGETS}")
 
   # engine core: every .cpp directly in src/qwen4moe except the program's entry point
@@ -394,9 +394,9 @@ if(MAYA_QWEN4MOE)
     set(_q4_sycl_xe2_list "")
     set(_q4_sycl_xe1_list "")
     foreach(_t ${Q4_SYCL_TARGETS})
-      if(_t MATCHES "^intel_gpu_(bmg_|lnl_|pvc)")
+      if(_t MATCHES "^intel_gpu_(bmg_|lnl_|pvc|ptl_|wcl|nvl_|cri|20_|30_|35_)")
         list(APPEND _q4_sycl_xe2_list "${_t}")
-      elseif(_t MATCHES "^intel_gpu_acm_")
+      elseif(_t MATCHES "^intel_gpu_(acm_|dg2_|12_55_|12_56_|12_57_)")
         list(APPEND _q4_sycl_xe1_list "${_t}")
       endif()
     endforeach()
@@ -431,11 +431,12 @@ if(MAYA_QWEN4MOE)
       if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_xe2_csv)
         set(_q4_xe2_defs Q4_SYCL_XMX=1 Q4_SYCL_XMX_EXPLICIT_ARCHS=1)
         foreach(_t ${_q4_sycl_xe2_list})
-          if(_t STREQUAL "intel_gpu_bmg_g21")
+          if(_t STREQUAL "intel_gpu_bmg_g21" OR _t STREQUAL "intel_gpu_20_1_4")
             list(APPEND _q4_xe2_defs Q4_SYCL_XMX_BMG_G21=1)
-          elseif(_t STREQUAL "intel_gpu_lnl_m")
+          elseif(_t STREQUAL "intel_gpu_lnl_m" OR _t STREQUAL "intel_gpu_20_4_4")
             list(APPEND _q4_xe2_defs Q4_SYCL_XMX_LNL_M=1)
-          elseif(_t STREQUAL "intel_gpu_pvc")
+          elseif(_t STREQUAL "intel_gpu_pvc" OR _t STREQUAL "intel_gpu_pvc_vg" OR
+                 _t STREQUAL "intel_gpu_12_60_7" OR _t STREQUAL "intel_gpu_12_61_7")
             list(APPEND _q4_xe2_defs Q4_SYCL_XMX_PVC=1)
           else()
             list(APPEND _q4_xe2_defs Q4_SYCL_XMX_XE2_OTHER=1)
@@ -448,11 +449,11 @@ if(MAYA_QWEN4MOE)
       if(EXISTS "${_q4_sycl_xmx_xe1}" AND _q4_sycl_xe1_csv)
         set(_q4_xe1_defs Q4_SYCL_XMX_XE1=1 Q4_SYCL_XMX_XE1_EXPLICIT_ARCHS=1)
         foreach(_t ${_q4_sycl_xe1_list})
-          if(_t STREQUAL "intel_gpu_acm_g10")
+          if(_t STREQUAL "intel_gpu_acm_g10" OR _t STREQUAL "intel_gpu_dg2_g10" OR _t STREQUAL "intel_gpu_12_55_8")
             list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G10=1)
-          elseif(_t STREQUAL "intel_gpu_acm_g11")
+          elseif(_t STREQUAL "intel_gpu_acm_g11" OR _t STREQUAL "intel_gpu_dg2_g11" OR _t STREQUAL "intel_gpu_12_56_5")
             list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G11=1)
-          elseif(_t STREQUAL "intel_gpu_acm_g12")
+          elseif(_t STREQUAL "intel_gpu_acm_g12" OR _t STREQUAL "intel_gpu_dg2_g12" OR _t STREQUAL "intel_gpu_12_57_0")
             list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G12=1)
           endif()
         endforeach()

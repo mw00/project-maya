@@ -217,7 +217,7 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
 #        if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
     namespace ex = sycl::ext::oneapi::experimental;
     try {
-        const sycl::device d = q.get_device();
+        sycl::device d = q.get_device();
         if (!d.is_gpu()) {
             return false;
         }
@@ -241,6 +241,17 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
 #            else
                 return false;
 #            endif
+            case ex::architecture::intel_gpu_bdw:
+            case ex::architecture::intel_gpu_skl:
+            case ex::architecture::intel_gpu_kbl:
+            case ex::architecture::intel_gpu_cfl:
+            case ex::architecture::intel_gpu_apl:
+            case ex::architecture::intel_gpu_glk:
+            case ex::architecture::intel_gpu_whl:
+            case ex::architecture::intel_gpu_aml:
+            case ex::architecture::intel_gpu_cml:
+            case ex::architecture::intel_gpu_icllp:
+            case ex::architecture::intel_gpu_ehl:
             case ex::architecture::intel_gpu_acm_g10:
             case ex::architecture::intel_gpu_acm_g11:
             case ex::architecture::intel_gpu_acm_g12:
@@ -257,8 +268,9 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
             case ex::architecture::intel_cpu_gnr:
             case ex::architecture::unknown: return false;
             default:
-#            if defined(Q4_SYCL_XMX_XE2_OTHER)
-                return true;
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_XE2_OTHER)
+                return d.ext_oneapi_architecture_is(ex::arch_category::intel_gpu) &&
+                       (uint64_t) a >= (uint64_t) ex::architecture::intel_gpu_bmg_g21;
 #            else
                 return false;
 #            endif
