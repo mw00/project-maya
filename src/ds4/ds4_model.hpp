@@ -391,6 +391,12 @@ public:
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
 
+    /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
+    /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
+    /// replaying, the two token streams must be one.  The environment's switch stays what it was: arming here only
+    /// opens what it allowed.
+    void graphs_arm(bool on);
+
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
     /// An image's pixels (RGB rows, width x height, both multiples of the patch size: the server's resize) -> the

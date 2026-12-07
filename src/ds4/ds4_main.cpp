@@ -2,6 +2,7 @@
 //
 //   maya-ds4 --pack <model>/maya-ds4 --ids 0,128803,... --n 16          greedy tokens after the ids
 //   maya-ds4 --pack ... --ids ... --dump-logits out.f32                every position's logits (the oracle's check)
+//   maya-ds4 --pack ... --ids ... --graphs-check 64 [--n 0]            the same-state graphs check (MAYA_DS4_GRAPHS)
 //   maya-ds4 --pack ... --serve                                       Maya's engine protocol on stdin / stdout
 //
 // --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
@@ -4164,6 +4165,7 @@ int main(int argc, char** argv) {
     maya::ds4::Options o;
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
+    int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
@@ -4273,6 +4275,7 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = std::atoi(val("--n").c_str());
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
+        else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
@@ -4406,6 +4409,11 @@ int main(int argc, char** argv) {
         setenv("DS4_LANE_CAL", "none", 1);
 #endif
     }
+    // (--graphs-check: the expert cache holds still for the check's length - a swap landing in or between the
+    //  two stretches changes the arithmetic an expert runs in (measured, TP2, eager against eager: with swaps
+    //  free the two stretches of one state diverge ~3 of 8 times, with the swap rule beyond every expert's heat
+    //  0 of 8) - the check compares engines, not placements.  Set here, before the engine reads the rule)
+    if (graphs_check > 0) setenv("DS4_CACHE_MARGIN", "1e9", 1);
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
@@ -4614,6 +4622,101 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
+    if (graphs_check > 0) {
+        // (--graphs-check N, the same-state graphs check: this base's prompt path is not deterministic across runs
+        // - measured, eager against eager, the FP16 GEMM experts of a multi-row prompt - so a replay is proven
+        // against a reference decoded from the very state it starts from: N greedy steps eager, the state
+        // slot_load'ed back, the same N steps with the graphs on, the two token streams one.  With
+        // MAYA_DS4_GRAPHS unset the second stretch runs eager too, and the check proves only itself; the first
+        // divergence, if any, says where)
+        std::vector<uint8_t> slot;
+        std::string cerr_;
+        // the expert cache settles first: its swaps move experts between the lane and the GPU as the heat builds,
+        // and a stretch whose cache moves under it compares placements, not engines - the warmup runs the check's
+        // own length once, discarded and eager, before the state is taken (so the replayed stretch captures its
+        // buckets fresh, too)
+        m.graphs_arm(false);
+        int wtok = -1;
+        for (int i = 0; i < graphs_check; ++i) {
+            if (wtok < 0) wtok = m.sample(0.0f, 1.0f, 1, 0.0f, cli_seed, 0);
+            if (wtok < 0 || !m.step(wtok, true, cerr_)) {
+                std::fprintf(stderr, "maya-ds4: graphs check: the warmup failed: %s\n", cerr_.c_str());
+                return 1;
+            }
+            wtok = m.sample(0.0f, 1.0f, 1, 0.0f, cli_seed, 0);
+            if (wtok < 0) return 1;
+        }
+        const int64_t spos = m.pos();
+        if (m.slot_save(slot, cerr_) == 0) {
+            std::fprintf(stderr, "maya-ds4: graphs check: the state would not save: %s\n", cerr_.c_str());
+            return 1;
+        }
+        // the state's own next token: the logits of its last position, taken now (a slot restores the conversation,
+        // not the logits buffer - sampling it after the load would read whatever the stretch before left there, and
+        // the two stretches would compare that staleness, not the engines).  Greedy's own rule, the largest score
+        // then the lowest index
+        std::vector<float> lg;
+        int tok0 = -1;
+        if (m.logits(lg)) {
+            float best = -1e30f;
+            for (size_t i = 0; i < lg.size(); ++i)
+                if (lg[i] > best) {
+                    best = lg[i];
+                    tok0 = (int) i;
+                }
+        }
+        if (tok0 < 0) {
+            std::fprintf(stderr, "maya-ds4: graphs check: the state's logits would not read\n");
+            return 1;
+        }
+        unsigned long long sc = 0;
+        auto stretch = [&](std::vector<int>& toks_out) {
+            // the decode loop the run itself runs - the prompt lookup's rounds with their verify windows (a
+            // T=3 window's every replay), the resting steps (a T=1 window's), one after another: both stretches
+            // see the same proposals from the same state, and every kind of window the replay will ever meet
+            toks_out.clear();
+            int tok = tok0;   // (both stretches start from the state's own next token, not a sample)
+            if (tok < 0) return false;
+            std::vector<int> got;
+            for (;;) {
+                toks_out.push_back(tok);
+                if (tok == 1 || (int) toks_out.size() >= graphs_check) break;
+                if (got.empty()) {
+                    int off = 0, acc = 0;
+                    if (!round(m, tok, graphs_check - (int) toks_out.size(), true, o.dspark_conf, 0.0f, 1.0f, 1,
+                               0.0f, cli_seed, sc, got, off, acc, cerr_, -1.0f, lk.get(), nullptr)) {
+                        std::fprintf(stderr, "maya-ds4: graphs check: a round failed: %s\n", cerr_.c_str());
+                        return false;
+                    }
+                    std::reverse(got.begin(), got.end());
+                }
+                tok = got.back();
+                got.pop_back();
+            }
+            return true;
+        };
+        m.graphs_arm(false);
+        std::vector<int> eager_toks;
+        if (!stretch(eager_toks)) return 1;
+        if (!m.slot_load(slot.data(), slot.size(), spos, cerr_)) {
+            std::fprintf(stderr, "maya-ds4: graphs check: the state would not load back: %s\n", cerr_.c_str());
+            return 1;
+        }
+        m.graphs_arm(true);
+        std::vector<int> replayed_toks;
+        if (!stretch(replayed_toks)) return 1;
+        m.graphs_arm(false);
+        size_t at = 0;
+        while (at < eager_toks.size() && at < replayed_toks.size() && eager_toks[at] == replayed_toks[at]) ++at;
+        const bool same = at == eager_toks.size() && at == replayed_toks.size();
+        std::string verdict = same ? std::string("eager and replayed identical")
+                                   : "DIVERGED: first at " + std::to_string(at) + ", eager " +
+                                         std::to_string(at < eager_toks.size() ? eager_toks[at] : -1) + ", replayed " +
+                                         std::to_string(at < replayed_toks.size() ? replayed_toks[at] : -1);
+        std::fprintf(stderr, "graphs check: %s (%zu tokens)\n", verdict.c_str(), at);
+        std::printf("GC %s %zu %zu\n", same ? "IDENTICAL" : "DIVERGED", eager_toks.size(), replayed_toks.size());
+        std::fflush(stdout);
+    }
     const bool prof = std::getenv("DS4_PROFILE") != nullptr;   // (nsys --capture-range=cudaProfilerApi: the decode alone)
     if (prof && rep == reps - 1) cudaProfilerStart();   // (the last pass)
     std::vector<int> out;
