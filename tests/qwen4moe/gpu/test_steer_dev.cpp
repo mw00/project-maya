@@ -64,10 +64,12 @@
 #include "q4_model.h"
 #include "q4t_steer.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
 
 int main(int argc, char ** argv) {
@@ -100,8 +102,18 @@ int main(int argc, char ** argv) {
             co.n_threads = 2;
             auto cpu     = q4::make_cpu_backend(*m, co);
             auto gpu     = q4::make_gpu_backend(*m, go);
-            const std::filesystem::path tmp = std::filesystem::path("build-q4") / "test_steer_dev";
+            const auto now = (long long) std::chrono::steady_clock::now().time_since_epoch().count();
+            std::random_device rd;
+            const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec) /
+                                              ("q4_test_steer_dev_" + std::to_string(rd()) + "_" + std::to_string(now));
             std::filesystem::create_directories(tmp, ec);
+            struct dir_guard {
+                std::filesystem::path p;
+                ~dir_guard() {
+                    std::error_code e;
+                    std::filesystem::remove_all(p, e);
+                }
+            } guard{tmp};
             q4t::steer_e2e_opts eo;
             eo.n_prompt = 12;
             eo.n_dec    = 3;
