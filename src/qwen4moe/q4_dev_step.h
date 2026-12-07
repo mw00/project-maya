@@ -213,6 +213,7 @@ struct q4_step_input {
     const float *   mtp_h  = nullptr;  // hc_dim floats for off_mtp_h (nullptr: zeros)
     int32_t         slot   = 0;
     int32_t         flags  = 0;        // q4_step_mtp, q4_step_repeatable; the builder sets embd and tok_rows
+    bool            mtp_embd = false;  // decode tokens from m.w().mtp_tok_embd (separate-file MTP draft step)
 };
 
 struct q4_step_options {

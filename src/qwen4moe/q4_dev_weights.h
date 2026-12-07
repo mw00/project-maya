@@ -108,7 +108,7 @@ struct q4w_layer {
 // Every descriptor of the model: once over the mapped file (host pointers), once over the devices.
 struct q4w_views {
     std::vector<q4w_layer> layers;  // the planned layers, in order
-    q4_wdesc               tok_embd, output, head_down, head_up;
+    q4_wdesc               tok_embd, output, mtp_output, head_down, head_up;
     q4w_vec                head_norm;
 };
 

@@ -830,7 +830,9 @@ struct runner {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
-            mmc(q4fast_head, f.plan->dev.output, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            const q4_wdesc & mout =
+                f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
+            mmc(q4fast_head, mout, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
         }
     }
 };

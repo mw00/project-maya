@@ -233,9 +233,6 @@ class dev_backend final : public q4::backend {
         if (mtp_ && !m.has_mtp()) {
             throw error("GPU backend: MTP was requested, but " + m.mtp_note());
         }
-        if (mtp_ && (m.w().mtp_tok_embd != m.w().tok_embd || m.w().mtp_output != m.w().output)) {
-            throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
-        }
 
         // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave
         sl_       = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
@@ -972,6 +969,7 @@ class dev_backend final : public q4::backend {
                 si.n_out      = 1;
                 si.slot       = seq;
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
+                si.mtp_embd   = true;
                 uint8_t *     rec = align16(rec_pin_ != nullptr ? rec_pin_ : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_step_record(st, rec);

@@ -567,7 +567,9 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             n = (size_t) (T * E) * 4;
             std::memcpy(dst, in.embd, n);
         } else if (opt_.tok_rows) {
-            const q4::gguf_tensor * te = m_.w().tok_embd;
+            const q4::gguf_tensor * te = (in.mtp_embd && m_.w().mtp_tok_embd != nullptr)
+                                             ? m_.w().mtp_tok_embd
+                                             : m_.w().tok_embd;
             const uint64_t          rb = q4::row_bytes(te->type, E);
             for (int64_t i = 0; i < T; ++i) {
                 q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);

@@ -292,6 +292,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // ---- the globals (q4_ref.cpp:454-463)
     p.host.tok_embd  = b.mat(w.tok_embd, -1);
     p.host.output    = b.mat(w.output, -1);
+    if (opt.mtp && w.mtp_output != nullptr && w.mtp_output != w.output) {
+        p.host.mtp_output = b.mat(w.mtp_output, -1);
+    }
     p.host.head_norm = b.vec(w.hc_head_norm, -1);
     p.host.head_down = b.mat(w.hc_head_down, -1);
     p.host.head_up   = b.mat(w.hc_head_up, -1);
@@ -782,8 +785,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         }
         p.dev.layers.push_back(L);
     }
-    p.dev.tok_embd  = mat(p.host.tok_embd);
-    p.dev.output    = mat(p.host.output);
+    p.dev.tok_embd   = mat(p.host.tok_embd);
+    p.dev.output     = mat(p.host.output);
+    p.dev.mtp_output = mat(p.host.mtp_output);
     p.dev.head_down = mat(p.host.head_down);
     p.dev.head_up   = mat(p.host.head_up);
     p.dev.head_norm = vec(p.host.head_norm);
