@@ -40,6 +40,12 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_hip_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_gemvx_q4k_hip<NT, G32, TC, MR>(q4_item(), lds, a);
 }
+#elif defined(Q4_GPU_CUDA)
+template <int NT, int G16, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_hw16_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q4k_hw16<NT, G16, TC>(q4_item(), lds, a);
+}
 #endif
 
 template <int NT, int G32, int TC>
@@ -303,6 +309,41 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
         Q4G_CHECK(Q4G(GetLastError)());
         return;
+#elif defined(Q4_GPU_CUDA)
+        const int tc = q4_gemv_tc(a.T);
+        if (tc == 1) {
+            const int    nb   = a.w.n_in / 256;
+            const int    g16  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    nt   = g16 == 1 ? 64 : 128;
+            const int    rpb  = (nt / 16) / g16;
+            const int    grid = (a.w.n_out + rpb - 1) / rpb;
+            const size_t lds  = g16 == 1 ? 0u : 16u * sizeof(float);
+            void (*k)(const q4a_mm) = g16 == 1 ? &q4k_gemvx_q4k_hw16_entry<64, 1, 1>
+                                    : g16 == 2 ? &q4k_gemvx_q4k_hw16_entry<128, 2, 1>
+                                               : &q4k_gemvx_q4k_hw16_entry<128, 4, 1>;
+            Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), lds, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+        const int    nb   = a.w.n_in / 256;
+        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb  = 8 / g32;
+        const int    grid = (a.w.n_out + rpb - 1) / rpb;
+        const size_t lds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        void (*k)(const q4a_mm) = nullptr;
+#define Q4_PICK_Q4K_CU(TC)                                                          \
+    k = g32 == 1 ? &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 1, TC>                          \
+      : g32 == 2 ? &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 2, TC>                          \
+                 : &q4k_gemvx_q4k_entry<Q4_GEMV_NT, 4, TC>;
+        switch (tc) {
+            case 2: Q4_PICK_Q4K_CU(2); break;
+            case 4: Q4_PICK_Q4K_CU(4); break;
+            default: Q4_PICK_Q4K_CU(8); break;
+        }
+#undef Q4_PICK_Q4K_CU
+        Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
 #else
         const int    tc   = q4_gemv_tc(a.T);
         const int    nb   = a.w.n_in / 256;
@@ -387,6 +428,10 @@ void q4g_gemv_exact_check() {
     q4g_check_kernel(&q4k_gemvx_q4k_hip_entry<Q4_GEMV_NT, G, 8, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k_hip<256," #G ",8,2>");
     Q4_CHK_Q4K_HIP(1) Q4_CHK_Q4K_HIP(2) Q4_CHK_Q4K_HIP(4)
 #undef Q4_CHK_Q4K_HIP
+#elif defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_gemvx_q4k_hw16_entry<64, 1, 1>, 64, "q4k_gemvx_q4k_hw16<64,1,1>");
+    q4g_check_kernel(&q4k_gemvx_q4k_hw16_entry<128, 2, 1>, 128, "q4k_gemvx_q4k_hw16<128,2,1>");
+    q4g_check_kernel(&q4k_gemvx_q4k_hw16_entry<128, 4, 1>, 128, "q4k_gemvx_q4k_hw16<128,4,1>");
 #endif
 #define Q4_CHK_Q8(G)                                                                                        q4g_check_kernel(&q4k_gemvx_q8_0_entry<Q4_GEMV_NT, G, 1>, Q4_GEMV_NT, "q4k_gemvx_q8_0<256, " #G ", 1>");     q4g_check_kernel(&q4k_gemvx_q8_0_entry<Q4_GEMV_NT, G, 2>, Q4_GEMV_NT, "q4k_gemvx_q8_0<256, " #G ", 2>");     q4g_check_kernel(&q4k_gemvx_q8_0_entry<Q4_GEMV_NT, G, 4>, Q4_GEMV_NT, "q4k_gemvx_q8_0<256, " #G ", 4>");     q4g_check_kernel(&q4k_gemvx_q8_0_entry<Q4_GEMV_NT, G, 8>, Q4_GEMV_NT, "q4k_gemvx_q8_0<256, " #G ", 8>");
     Q4_CHK_Q8(1) Q4_CHK_Q8(4) Q4_CHK_Q8(8)
