@@ -538,6 +538,9 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             tb.addr[x] = t.expert_ptrs[x];
             if (t.expert_ptrs[x] != nullptr) {
                 tb.cap[x] = t.expert_size(x);
+            } else if (tier_[(size_t) t.layer * n_expert_ + x] == q4w_tier::vram) {
+                // VRAM expert resident on an EP peer device (dev > 0): no slot on dev 0.
+                tb.cap[x] = 0;
             }
         }
         layer_bytes_[(size_t) t.layer] += rup(t.expert_bytes, k_al);
@@ -697,7 +700,15 @@ void q4_expert_tiers::sync_tiers_to_plan() {
             if (il < v->layers.size()) {
                 q4w_layer & L = v->layers[il];
                 for (size_t e = 0; e < L.expert_tier.size() && e < n_expert_; ++e) {
-                    L.expert_tier[e] = tier_[il * n_expert_ + e];
+                    const q4w_tier tr = tier_[il * n_expert_ + e];
+                    L.expert_tier[e]  = tr;
+                    if (e < L.expert_dev.size()) {
+                        if (tr != q4w_tier::vram) {
+                            L.expert_dev[e] = -1;
+                        } else if (L.expert_dev[e] < 0) {
+                            L.expert_dev[e] = 0;
+                        }
+                    }
                 }
             }
         }
@@ -797,8 +808,16 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps, int max_layer, bo
             for (uint32_t e = 0; e < n_expert_; ++e) {
                 const q4w_tier t = tier_[(size_t) il * n_expert_ + e];
                 if (t == from) {
+                    if (pass == 0 && tabs_[ltabs[0]].addr[e] == nullptr) {
+                        continue;
+                    }
                     lo.push_back(e);
                 } else if (t == to) {
+                    // Only experts with a live dev-0 / pinned slot (addr != nullptr) can be evicted on dev 0;
+                    // EP peer-device VRAM experts (dev > 0) have addr == nullptr in dev-0 tables.
+                    if (tabs_[ltabs[0]].addr[e] == nullptr) {
+                        continue;
+                    }
                     hi.push_back(e);
                     if (h[e] < hi_min) {
                         hi_min = h[e];
@@ -904,7 +923,13 @@ int q4_expert_tiers::adapt(const q4_launch & l, int max_swaps, int max_layer, bo
         }
         bool fits = true;  // up's bytes fit down's place in every tensor of the layer
         for (size_t ti : layer_tabs_[s.il]) {
-            fits = fits && tabs_[ti].t->expert_size(s.up) <= tabs_[ti].cap[s.down];
+            const table & tb = tabs_[ti];
+            if (tb.addr[s.down] == nullptr || (s.vram && tb.addr[s.up] == nullptr)) {
+                fits = false;
+                break;
+            }
+            fits = fits && tb.t->expert_size(s.up) <= tb.cap[s.down] &&
+                   (!s.vram || tb.t->expert_size(s.down) <= tb.cap[s.up]);
         }
         if (!fits) {
             continue;
