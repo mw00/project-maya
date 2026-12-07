@@ -784,15 +784,6 @@ inline bool valid_hash16(const std::string& s) {
     return true;
 }
 
-// Content id of a segment: 16 lowercase hex of FNV-1a(payload). Use it both as
-// the .seg file name and inside checkpoint SegRef entries.
-inline std::string segment_hash(const void* data, size_t bytes) {
-    return hex16(paging_hash(data, bytes));
-}
-inline std::string segment_hash(const std::vector<uint8_t>& d) {
-    return segment_hash(d.data(), d.size());
-}
-
 inline std::string segments_dir(const std::string& dir) {
     return (std::filesystem::path(dir) / "segments").string();
 }
@@ -970,9 +961,9 @@ inline bool unpack_segment_payload(const RestoreExpect& ex, const std::vector<ui
 
 // ---- segment files -----------------------------------------------------------
 
-// Writes <dir>/segments/<hash16>.seg atomically.  `hash16` MUST equal
-// segment_hash(payload) (content addressing is enforced here).  If the file
-// already exists the write is skipped = natural deduplication.
+// Writes <dir>/segments/<hash16>.seg atomically.  `hash16` is the caller's
+// content id; the payload integrity is the header checksum verified on read.
+// If the file already exists the write is skipped = natural deduplication.
 
 inline std::string unique_tmp(const std::filesystem::path& final_p) {
     static std::atomic<uint64_t> seq{0};
@@ -982,7 +973,7 @@ inline std::string unique_tmp(const std::filesystem::path& final_p) {
 inline bool save_segment_file(const std::string& dir, const std::string& hash16,
                               const RestoreExpect& ex, uint32_t n_tokens,
                               const std::vector<uint8_t>& payload, std::string& err,
-                              uint64_t max_dir_bytes = 0, bool content_addressed = true) {
+                              uint64_t max_dir_bytes = 0) {
     if (dir.empty()) {
         err = "paging directory not configured";
         return false;
@@ -993,13 +984,6 @@ inline bool save_segment_file(const std::string& dir, const std::string& hash16,
     }
     if (n_tokens == 0) {
         err = "segment token count is zero";
-        return false;
-    }
-    // Content-addressed blocks enforce hash16 == FNV(payload).  UUID blocks
-    // use hash16 as an opaque 16-hex identifier; their integrity is the
-    // header checksum, verified while reading (load_segment_file).
-    if (content_addressed && segment_hash(payload) != hash16) {
-        err = "segment hash mismatch (hash16 must equal FNV-1a of payload)";
         return false;
     }
     uint64_t lat_b = 0, kpe_b = 0, one = 0, expect = 0;
@@ -1145,89 +1129,6 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
     }
     if (paging_hash(out.data(), out.size()) != checksum) {
         out.clear();
-        err = "segment checksum mismatch";
-        return false;
-    }
-    return true;
-}
-
-// Stream-verify a segment file without materialising its payload: header, version, hash
-// field, size and FNV-1a checksum.  Returns false on any mismatch, so the GC can expire
-// every checkpoint that references this segment and, transitively, all of its children.
-inline bool verify_segment_file(const std::string& dir, const std::string& hash16, std::string& err) {
-    if (!valid_hash16(hash16)) {
-        err = "bad segment hash";
-        return false;
-    }
-    const auto p = seg_file(dir, hash16);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec) || ec) {
-        err = "segment missing";
-        return false;
-    }
-    const uint64_t fsz = std::filesystem::file_size(p, ec);
-    if (ec || fsz < kSegFixedHeaderBytes) {
-        err = "segment truncated";
-        return false;
-    }
-    std::ifstream f(p, std::ios::binary);
-    if (!f) {
-        err = "cannot open segment";
-        return false;
-    }
-    char magic[4] = {}, h[32] = {};
-    uint32_t ver = 0, nl = 0, nt = 0, kvq8 = 0;
-    uint64_t pbytes = 0, checksum = 0;
-    f.read(magic, 4);
-    f.read((char*) &ver, 4);
-    f.read(h, 32);
-    f.read((char*) &nl, 4);
-    f.read((char*) &nt, 4);
-    f.read((char*) &kvq8, 4);
-    f.read((char*) &pbytes, 8);
-    f.read((char*) &checksum, 8);
-    if (!f) {
-        err = "short segment header";
-        return false;
-    }
-    if (std::memcmp(magic, kSegMagic, 4) != 0) {
-        err = "bad segment magic";
-        return false;
-    }
-    if (ver != kSegFormatVersion) {
-        err = "segment version mismatch";
-        return false;
-    }
-    size_t hl = 0;
-    while (hl < 32 && h[hl] != '\0') ++hl;
-    if (std::string(h, hl) != hash16) {
-        err = "segment hash field mismatch";
-        return false;
-    }
-    if (kvq8 > 3 || nl == 0 || nt == 0) {
-        err = "invalid segment header counts";
-        return false;
-    }
-    uint64_t expect = 0;
-    if (!checked_add_u64(kSegFixedHeaderBytes, pbytes, expect) || expect != fsz) {
-        err = "segment size mismatch";
-        return false;
-    }
-    std::vector<char> buf(1 << 16);
-    uint64_t hh = 1469598103934665603ULL;
-    uint64_t left = pbytes;
-    while (left > 0) {
-        const size_t n = (size_t) std::min<uint64_t>(left, (uint64_t) buf.size());
-        f.read(buf.data(), (std::streamsize) n);
-        if ((size_t) f.gcount() != n) {
-            err = "short segment payload";
-            return false;
-        }
-        const auto* b = (const uint8_t*) buf.data();
-        for (size_t i = 0; i < n; ++i) hh = (hh ^ b[i]) * 1099511628211ULL;
-        left -= n;
-    }
-    if (hh != checksum) {
         err = "segment checksum mismatch";
         return false;
     }

@@ -1342,7 +1342,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             return false;
         }
         const std::string id = ling::kv_store::content_segment_id(payload, one, b.n_tokens);
-        if (!ling::paging_restore::save_segment_file(ram_flush_dir, id, one, b.n_tokens, payload, err, 0, false)) {
+        if (!ling::paging_restore::save_segment_file(ram_flush_dir, id, one, b.n_tokens, payload, err, 0)) {
             std::fprintf(stderr, "ling ram: block flush failed: %s\n", err.c_str());
             return false;
         }

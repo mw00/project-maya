@@ -239,7 +239,7 @@ int main() {
             std::cerr << "flat pack failed: " << err << "\n";
             return 1;
         }
-        const std::string h = ling::paging_restore::segment_hash(payload);
+        const std::string h = ling::kv_store::content_segment_id(payload, ex, 5);
         if (!ling::paging_restore::save_segment_file(flat_root.string(), h, ex, 5, payload, err, 1ULL << 20)) {
             std::cerr << "flat segment save failed: " << err << "\n";
             return 1;

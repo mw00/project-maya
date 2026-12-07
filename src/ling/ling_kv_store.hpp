@@ -18,7 +18,6 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -30,35 +29,9 @@
 
 namespace ling::kv_store {
 
-// Block ids are 128-bit random UUID-like values rendered as 32 lowercase hex
-// chars.  Content is not hashed for indexing: the id is the index, and the
-// segment header checksum is the integrity value written when the block is
-// flushed to disk.
-inline std::string new_block_id(const std::string& root) {
-    static std::mutex mu;
-    static std::mt19937_64 rng(
-        (uint64_t) std::random_device{}() ^
-        (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    char b[33];
-    for (;;) {
-        uint64_t a = 0, c = 0;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            a = rng();
-            c = rng();
-        }
-        std::snprintf(b, sizeof b, "%016llx%016llx",
-                      (unsigned long long) a, (unsigned long long) c);
-        std::error_code ec;
-        if (!std::filesystem::exists(paging_restore::seg_file(root, std::string(b, 32)), ec) || ec)
-            return std::string(b, 32);
-    }
-}
-
 // Deterministic content id for a packed segment.  The id is two seeded XXH3
 // digests (128-bit) over the payload plus the layout that produced it, so an
-// unchanged prefix block resolves to the same .seg file.  new_block_id() is
-// still kept for callers that need an opaque unique id; the segment header
+// unchanged prefix block resolves to the same .seg file.  The segment header
 // checksum remains the integrity check on read.
 inline std::string content_segment_id(const std::vector<uint8_t>& payload,
                                       const sys::RestoreExpect& ex,
@@ -326,7 +299,7 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
             std::error_code already;
             if (std::filesystem::exists(paging_restore::seg_file(opt.root, h), already) && !already)
                 continue;
-            if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, lerr, 0, false)) {
+            if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, lerr, 0)) {
                 std::lock_guard<std::mutex> lock(err_mu);
                 if (first_err.empty()) first_err = lerr;
                 failed.store(true, std::memory_order_relaxed);
