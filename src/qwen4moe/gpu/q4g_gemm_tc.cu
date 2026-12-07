@@ -72,6 +72,11 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_entry(const q4a_tc_gemm a
     q4k_tc_ampere<128, 64, true>(q4_item(), lds, a, xn, ldx);
 #endif
 }
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+__global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_amd_entry(const q4a_tc_gemm a, const float * xn, int ldx) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tc_mix4_amd(q4_item(), lds, a, xn, ldx);
+}
 #endif
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_tc_hcmix_entry(const q4a_tc_hcmix a) {
@@ -181,7 +186,7 @@ void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
         auto *       k = &q4k_tc_hgemm_entry<128, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
 #if defined(Q4_GPU_HIP)
-        const size_t sm = q4k_tc_hgemm_1p_lds<128, 128>();
+        const size_t sm = q4k_tc_hgemm_amd_lds<128, 128>();
 #else
         const size_t sm = q4k_tc_hgemm_lds<128, 128>();
 #endif
@@ -190,7 +195,7 @@ void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
         auto *       k = &q4k_tc_hgemm_entry<128, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
 #if defined(Q4_GPU_HIP)
-        const size_t sm = q4k_tc_hgemm_1p_lds<128, 64>();
+        const size_t sm = q4k_tc_hgemm_amd_lds<128, 64>();
 #else
         const size_t sm = q4k_tc_hgemm_lds<128, 64>();
 #endif
@@ -199,7 +204,7 @@ void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
         auto *       k = &q4k_tc_hgemm_entry<64, 128>;
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
 #if defined(Q4_GPU_HIP)
-        const size_t sm = q4k_tc_hgemm_1p_lds<64, 128>();
+        const size_t sm = q4k_tc_hgemm_amd_lds<64, 128>();
 #else
         const size_t sm = q4k_tc_hgemm_lds<64, 128>();
 #endif
@@ -208,7 +213,7 @@ void q4g_tc_launch_hgemm(q4g_stream_t s, const q4a_tc_gemm & g) {
         auto *       k = &q4k_tc_hgemm_entry<64, 64>;
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
 #if defined(Q4_GPU_HIP)
-        const size_t sm = q4k_tc_hgemm_1p_lds<64, 64>();
+        const size_t sm = q4k_tc_hgemm_amd_lds<64, 64>();
 #else
         const size_t sm = q4k_tc_hgemm_lds<64, 64>();
 #endif
@@ -282,7 +287,7 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
     if (a.T <= 0 || a.w.n_out <= 0) {
         return;
     }
-    const int32_t ldk = (a.w.n_in + 31) & ~31;
+    const int32_t ldk = q4k_tc_ldk(a.w.n_in);
     if (!reuse_x) {
         q4a_tc_x xa{};
         xa.x      = a.x;
@@ -383,6 +388,8 @@ void q4g_hc_down_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b) {
 bool q4g_hc_mix4_supported(const q4a_hc_mix & a) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     return a.hc == 4 && a.n_embd % 32 == 0 && q4g_tc_ampere_supported();
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    return a.hc == 4 && a.n_embd % 32 == 0 && q4g_gemm_tc_supported();
 #else
     (void) a;
     return false;
@@ -394,7 +401,7 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
         return;
     }
     const int32_t D   = a.hc * a.n_embd;
-    const int32_t ldk = (a.w_up.n_in + 31) & ~31;
+    const int32_t ldk = q4k_tc_ldk(a.w_up.n_in);
     q4a_tc_w      wa{};
     wa.w       = a.w_up;
     wa.row_off = 0;
@@ -455,6 +462,18 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
             Q4G_CHECK(Q4G(GetLastError)());
             continue;
         }
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (mix4) {
+            const float * xn = a.xn + (int64_t) t0 * a.ldx;
+            ga.mm.y    = a.mixed + (int64_t) t0 * a.ldm;
+            ga.mm.ldy  = a.ldm;
+            const dim3 grid((unsigned) a.n_embd / 32, (unsigned) (ts + 63) / 64);
+            constexpr size_t sm = q4k_tc_hgemm_amd_lds<128, 64>();
+            auto * k = &q4k_tc_mix4_amd_entry;
+            Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, xn, a.ldx);
+            Q4G_CHECK(Q4G(GetLastError)());
+            continue;
+        }
 #endif
         q4g_tc_launch_hgemm(s, ga);
 
@@ -508,6 +527,8 @@ void q4g_gemm_tc_check() {
         q4g_check_kernel(&q4k_tc_hgemm_x22_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_x22<128,128>");
         q4g_check_kernel(&q4k_tc_hgemm_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm<128,128>");
         q4g_check_kernel(&q4k_tc_hgemm_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm<128,64>");
+        q4g_check_kernel(&q4k_tc_hgemm_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm<64,64>");
+        q4g_check_kernel(&q4k_tc_mix4_amd_entry, Q4_TC_NT, "q4k_tc_mix4_amd");
     }
 #endif
 }

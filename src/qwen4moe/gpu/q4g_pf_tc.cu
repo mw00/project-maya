@@ -100,38 +100,39 @@ bool q4g_pf_tc_supported() {
 #endif
 }
 
-void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b) {
+void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x, int32_t x_div, bool fuse_swiglu) {
     q4a_check_pf_gemm(a, "gemm_pf_tc");
     if (a.w.n_out <= 0) {
         return;
     }
-    const int32_t ldk = (a.w.n_in + 31) & ~31;
-    // Stage 1: pre-convert X[a.T, n_in] -> X_f16[a.T, ldk] + inv_cs[a.T] ONCE
-    {
+    const int32_t ldk = q4k_tc_ldk(a.w.n_in);
+    const int32_t x_rows = (x_div > 1) ? ((a.T + x_div - 1) / x_div) : a.T;
+    // Stage 1: pre-convert X[x_rows, n_in] -> X_f16[x_rows, ldk] + inv_cs[x_rows] ONCE
+    if (!reuse_x) {
         q4a_tc_x xa{};
         xa.x      = a.x;
         xa.ldx    = a.ldx;
         xa.n_in   = a.w.n_in;
         xa.ldk    = ldk;
-        xa.T      = a.T;
+        xa.T      = x_rows;
         xa.x16    = b.x16;
         xa.x16_lo = nullptr;
         xa.inv_cs = b.inv_cs;
         auto *   kx  = &q4k_pftc_x_entry<Q4_TC_NT>;
-        unsigned gx  = (unsigned) a.T;
+        unsigned gx  = (unsigned) x_rows;
         size_t   lds = 16 * sizeof(float);
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
         if ((a.w.n_in & 7) == 0 && (ldk & 7) == 0) {
             if (a.w.n_in <= 512) {
                 kx  = &q4k_pftc_x_512_entry<Q4_TC_NT>;
-                gx  = (unsigned) ((a.T + 7) / 8);
+                gx  = (unsigned) ((x_rows + 7) / 8);
                 lds = 0;
             } else if (a.w.n_in <= 2048) {
                 kx = &q4k_pftc_x_2048_entry<Q4_TC_NT>;
-                gx = (unsigned) ((a.T + 1) / 2);
+                gx = (unsigned) ((x_rows + 1) / 2);
             } else if (a.w.n_in <= 8192) {
                 kx = &q4k_pftc_x_8192_entry<Q4_TC_NT>;
-                gx = (unsigned) a.T;
+                gx = (unsigned) x_rows;
             }
         }
 #endif
@@ -140,16 +141,22 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b) {
     }
     // Stage 2: grouped MoE Tensor Core GEMM
     q4a_pf_tc pa{};
-    pa.mm     = a;
-    pa.x16    = b.x16;
-    pa.inv_cs = b.inv_cs;
-    pa.ldk    = ldk;
-    pa.is_f8  = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.mm          = a;
+    pa.x16         = b.x16;
+    pa.inv_cs      = b.inv_cs;
+    pa.ldk         = ldk;
+    pa.is_f8       = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+    pa.x_div       = x_div > 1 ? x_div : 1;
+    pa.fuse_swiglu = fuse_swiglu ? 1 : 0;
 
     void (*k)(const q4a_pf_tc) = nullptr;
     int    nt  = Q4_PFTC_NT;
     int    bm  = Q4_PFTC_BM;
+#if defined(Q4_GPU_HIP)
+    size_t lds = q4k_pf_tc_amd_lds();
+#else
     size_t lds = q4k_pf_tc_lds();
+#endif
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     static const bool use_ampere = q4g_pf_tc_ampere_ready();
@@ -204,7 +211,7 @@ void q4g_pf_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b) {
 
 void q4g_pf_tc_check() {
     q4g_check_kernel(&q4k_pftc_x_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_pftc_x_to_f16<256>");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_pftc_x_512_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_pftc_x_512<256>");
     q4g_check_kernel(&q4k_pftc_x_2048_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_pftc_x_2048<256>");
     q4g_check_kernel(&q4k_pftc_x_8192_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_pftc_x_8192<256>");
