@@ -8,6 +8,7 @@
 #include "q4_ref.h"
 
 #include "q4_ablate_capture.h"
+#include "q4_fitq.h"
 #include "q4_quant.h"
 #include "q4_rope_math.h"
 #include "q4_steer.h"
@@ -107,19 +108,42 @@ void softmax_inplace(float * x, int64_t n, float scale) {
 
 // A 2-D view of a weight: n_out rows of n_in values (ggml ne0 = n_in, ne1 = n_out), one expert slice of a 3-D one.
 struct wmat {
-    const uint8_t * data  = nullptr;
-    uint32_t        type  = T_F32;
-    int64_t         n_in  = 0;
-    int64_t         n_out = 0;
-    uint64_t        rb    = 0;
+    const uint8_t *          data  = nullptr;
+    uint32_t                 type  = T_F32;
+    int64_t                  n_in  = 0;
+    int64_t                  n_out = 0;
+    uint64_t                 rb    = 0;
+    const fitq_matrix_desc * fq    = nullptr;
+    const fitq_table_desc *  fqt   = nullptr;
 
-    explicit operator bool() const { return data != nullptr; }
+    explicit operator bool() const { return data != nullptr || fq != nullptr || fqt != nullptr; }
     const uint8_t * row(int64_t o) const { return data + (uint64_t) o * rb; }
 };
 
 wmat view2d(const gguf_tensor * t, int64_t slice = 0) {
     wmat w;
     if (t == nullptr) {
+        return w;
+    }
+    if (t->type == T_FITQ) {
+        if (t->fq == nullptr || slice < 0 || slice >= t->fq->n_slices()) {
+            throw error("tensor " + t->name + ": missing or out-of-range FITQ slice");
+        }
+        w.type  = T_FITQ;
+        w.n_in  = t->ne[0];
+        w.n_out = t->ne[1];
+        w.fq    = &t->fq->slice(slice);
+        w.data  = w.fq->streams;
+        return w;
+    }
+    if (t->type == T_FITQ_TABLE) {
+        if (t->fqt == nullptr) {
+            throw error("tensor " + t->name + ": missing FITQ table descriptor");
+        }
+        w.type  = T_FITQ_TABLE;
+        w.n_in  = t->ne[0];
+        w.n_out = t->ne[1];
+        w.fqt   = t->fqt;
         return w;
     }
     if (!quant_can_dequantize(t->type)) {
@@ -251,7 +275,7 @@ struct layer_w {
     wmat              shexp_gate_inp, gate_sh, up_sh, down_sh;
 
     // MTP block
-    wmat eh_proj;
+    wmat eh_proj, eh_proj_embd, eh_proj_hidden;
     vecf enorm, hnorm, head_norm;
     wmat head_down, head_up;
 };
@@ -672,8 +696,10 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
         L.down_sh        = view2d(t.ffn_down_shexp);
 
         if (il >= hp.n_layer) {
-            L.eh_proj   = view2d(t.nextn_eh_proj);
-            L.enorm     = load_vec(t.nextn_enorm);
+            L.eh_proj        = view2d(t.nextn_eh_proj);
+            L.eh_proj_embd   = view2d(t.nextn_eh_proj_embd);
+            L.eh_proj_hidden = view2d(t.nextn_eh_proj_hidden);
+            L.enorm          = load_vec(t.nextn_enorm);
             L.hnorm     = load_vec(t.nextn_hnorm);
             L.head_norm = load_vec(t.nextn_hc_head_norm);
             L.head_down = view2d(t.nextn_hc_head_down);
@@ -767,8 +793,16 @@ void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64
     if (T <= 0 || w.n_out <= 0) {
         return;
     }
+    if (w.type == T_FITQ) {
+        if (lane != nullptr) {
+            cpu::fitq_matmul(*lane, &tp, *w.fq, x, xs, T, y, ys);
+        } else {
+            fitq_matmul_f32(&tp, *w.fq, x, xs, T, y, ys);
+        }
+        return;
+    }
     if (lane != nullptr) {  // [cpu lane]
-        cpu::matmul(*lane, &tp, cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}, x, xs, T, y, ys);
+        cpu::matmul(*lane, &tp, cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb, w.fq}, x, xs, T, y, ys);
         return;
     }
     const int64_t n_in      = w.n_in;
@@ -1803,7 +1837,7 @@ void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, i
     // [cpu lane] the experts and the shared expert through the kernel lane: the float operations below around the
     // lane's products (the dumps need the path below; a shared expert without its gate is scaled by sigmoid(0) there)
     if (lane != nullptr && !dumping() && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
-        auto view = [](const wmat & w) { return cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}; };
+        auto view = [](const wmat & w) { return cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb, w.fq}; };
         std::vector<cpu::wmat_view> v[4];  // gate_up, gate, up, down
         const std::vector<wmat> *   src[4] = {&L.gate_up_e, &L.gate_e, &L.up_e, &L.down_e};
         for (int i = 0; i < 4; ++i) {
@@ -2019,7 +2053,11 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
                 if (r < 0 || r >= ple_tab.n_out) {
                     throw error("ref_engine: PLE row out of range");
                 }
-                dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                if (ple_tab.type == T_FITQ_TABLE) {
+                    ple_tab.fqt->decode_row((uint64_t) r, buf.data());
+                } else {
+                    dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                }
                 float * dst = ple_emb.data() + t * n_embd + h * ple_hd;
                 for (int64_t i = 0; i < ple_hd; ++i) {
                     dst[i] = has_ple_scale ? buf[i] * ple_scale : buf[i];
@@ -2202,9 +2240,24 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
         dump("mtp_enorm", il, rep.data(), n_embd, hc, T);
     }
 
-    // eh_proj([enorm(e); hnorm(h_s)]) for every stream s
+    // eh_proj([enorm(e); hnorm(h_s)]) for every stream s (merged, or split fc_embedding + fc_hidden)
     vecf res((size_t) (T * hc_dim));
-    matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    if (L.eh_proj) {
+        matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    } else {
+        vecf re((size_t) (T * n_embd));
+        matmul(L.eh_proj_embd, en.data(), n_embd, T, re.data(), n_embd);
+        matmul(L.eh_proj_hidden, hn.data(), n_embd, T * hc, res.data(), n_embd);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t s = 0; s < hc; ++s) {
+                float *       dst = res.data() + (t * hc + s) * n_embd;
+                const float * src = re.data() + t * n_embd;
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    dst[i] = dst[i] + src[i];
+                }
+            }
+        }
+    }
     dump("mtp_eh_proj", il, res.data(), n_embd, hc, T);
 
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
