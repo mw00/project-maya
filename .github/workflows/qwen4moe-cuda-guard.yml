@@ -1,5 +1,5 @@
 # A quick compile-only guard for the Qwen4 MoE CUDA kernels. The full qwen4moe-gpu-build matrix (every backend, every
-# target) is opt-in because the owner pays its minutes; on 2026-12-06 a commit tagged [skip ci] (a4a361ac) added a
+# target) is opt-in to keep runs rare; on 2026-12-06 a commit tagged [skip ci] (a4a361ac) added a
 # CUDA-only branch that left q4g_qsa_select()'s gx unused, /WX and --Werror=all-warnings made that C2220, and every
 # NVIDIA setup stopped after ~38 minutes of compiling with a hint about Visual Studio versions. GitHub drops runs for
 # [skip ci] commits, so the guard runs on the merge into the default branch: src/qwen4moe/gpu/**, the flags in
@@ -36,7 +36,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: qwen4moe-cuda-guard-${{ github.head_ref || github.ref_name }}
+  # (the fork's name too: two PRs from different forks can both be branch "main")
+  group: qwen4moe-cuda-guard-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
