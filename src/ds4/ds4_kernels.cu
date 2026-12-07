@@ -4634,14 +4634,23 @@ bool late_post(float* out, int T, int dim, const float* part, size_t stride, con
                cudaStream_t s) {
     if (T < 1 || dim % 4 != 0 || hp.dim != dim || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr)
         return false;
+    // (MAYA_DS4_GRAPHS: part and flag are the answer's ring slot - resps[slot], a slot a window - the late path's
+    //  site moves with it and the replay re-feeds it; the static contract baked the first window's slot and every
+    //  replay after read a stale one's answer - the DEBUG probe's find, a GSM8K flip now and then and a production
+    //  serve's ring turning fast)
+    graphs::Dyn dyn;
     pdl_launch(late_post_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4, part, stride,
                flag, hp);
     return true;
 }
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
-    if (T > 0) pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,
-                          part, stride, flag);
+    // (as late_post's: part / flag are the answer's ring slot, a slot a window under graphs)
+    if (T > 0) {
+        graphs::Dyn dyn;
+        pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,
+                   part, stride, flag);
+    }
 }
 void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
