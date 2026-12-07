@@ -309,12 +309,10 @@ class Suggestion(unittest.TestCase):
         s = lambda vrams, ram, kv="q8", **kw: Q4S.suggested(self.man, vrams, ram, kv=kv, **kw)   # noqa: E731
         self.assertEqual(s([32.0], 64), "UD-Q5_K_XL")               # one V100 32 GB: a size up on the smaller cache
         self.assertEqual(s([32.0], 64, kv="f16"), "UD-Q4_K_XL")     # D7's starting point with the F16 cache
-        # (two and three V100s: the GPU backend of the engine build runs one device, so the fit counts one card -
-        #  engine_cards - and the same quant as one card is suggested; a second card does not make a bigger one
-        #  resident, it takes the experts that do not fit the card in RAM, which the picker says)
-        self.assertEqual(s([32.0, 32.0], 128), "UD-Q5_K_XL")
-        self.assertEqual(s([32.0] * 3, 192), "UD-Q5_K_XL")          # (BF16: by name only)
-        self.assertEqual(s([32.0, 32.0], 128, kv="f16"), "UD-Q4_K_XL")
+        # (two and three V100s: layer split across all selected cards, so larger quants fit resident)
+        self.assertEqual(s([32.0, 32.0], 128), "UD-Q8_K_XL")
+        self.assertEqual(s([32.0] * 3, 192), "UD-Q8_K_XL")          # (BF16: by name only)
+        self.assertEqual(s([32.0, 32.0], 128, kv="f16"), "UD-Q8_K_XL")
         self.assertEqual(s([180.0], 12, unified=True, ram_total_gb=192), "UD-Q8_K_XL")   # 192 GB of unified memory
         self.assertEqual(s([12.0], 64), "UD-Q4_K_XL")               # Arc B580 12 GB + 64 GB RAM: experts in RAM
         self.assertEqual(s([24.0], 64), "UD-Q4_K_XL")               # (a 24 GB card: part of the experts in RAM)
@@ -362,9 +360,9 @@ class Suggestion(unittest.TestCase):
         self.assertIn("runs on the GPU at 32K", one["UD-Q4_K_XL"])  # (its main file fits the card)
         self.assertIn("runs on the GPU at 32K", one["UD-Q6_K_XL"])
         self.assertIn("runs on the GPU + RAM at 32K", one["UD-Q8_K_XL"])   # (the experts VRAM leaves over, in RAM)
-        two = rows_for([32.0, 32.0], 128)                          # two V100s: the fit counts one card (engine_cards)
+        two = rows_for([32.0, 32.0], 128)                          # two V100s: layer split across both cards
         self.assertIn("runs on the GPU at 32K", two["UD-Q6_K_XL"])
-        self.assertIn("runs on the GPU + RAM at 32K", two["UD-Q8_K_XL"])   # (40.5 GB: the experts over the card in RAM)
+        self.assertIn("runs on the GPU at 32K", two["UD-Q8_K_XL"])   # (40.5 GB: fits resident across two 32 GB cards)
         apu = rows_for([118.0], 128, apu=True, total=128.0)        # an APU with 128 GB: one pool
         self.assertIn("runs in unified memory at 32K", apu["UD-Q8_K_XL"])
         cpu = rows_for([], 64)                                     # no GPU at all: the CPU computes it
@@ -387,11 +385,10 @@ class Suggestion(unittest.TestCase):
         self.assertEqual(big["mode"], "drive")                     # (113 GB: the rest is read from the drive)
         self.assertGreater(big["ssd_gb"], 0)
         self.assertTrue(big["runs"])                               # (never refused as too big)
-        # (#1559: two cards are one card for the fit: the GPU backend plans one device, so a 40.5 GB quant is not
-        #  resident on two 32 GB cards either - its experts over one card's room go to RAM)
+        # (multi-GPU layer split: two 32 GB cards hold 40.5 GB UD-Q8_K_XL resident across both cards)
         both = v("UD-Q8_K_XL", [32.0, 32.0], 128, ram_total_gb=128)
-        self.assertEqual(both["mode"], "gpu+ram")
-        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
+        self.assertEqual(both["mode"], "gpu")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0, 16.0])
         apu = v("UD-Q8_K_XL", [118.0], 128, unified=True, ram_total_gb=128)
         self.assertEqual(apu["mode"], "unified")                   # (an APU: one pool of 128 GB, one copy)
         cpu = v("UD-Q4_K_XL", [], 64, ram_total_gb=64)
@@ -404,43 +401,80 @@ class Suggestion(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------------- the backends
 class TwoCardsSixteen(TempDir):
-    """#1559: a PC of two 16 GB cards (Linux, an RTX 4070 Ti SUPER 16 GB + a Tesla V100 16 GB, 64 GB of RAM), UD-Q5_K_S
-    at a 64K context on the Q8 cache.  The GPU backend of the engine build plans and computes on one device
-    (src/qwen4moe/q4_dev_backend.cpp), so the fit counts 16 GB of card, not 32: Q5_K_S is not resident there - 121 of
-    its 256 experts a layer stay on the card and the rest go to RAM - and the setup's line says what the engine maps
-    (the main file and its engram table, 41.3 GB) beside the one card.  Before the fix the planner's two-card layer
-    split read as "resident"; the engine then put everything on one card and died out of memory at its start."""
+    """Multi-GPU layer split (#1559, #1595): two 16 GB cards hold UD-Q5_K_S resident via layer split, and two 12 GB
+    cards (RTX 3060, #1595) split UD-Q4_K_XL across both cards (resident at 32K, nearly all experts resident at 128K).
+    Setup picks multi-GPU automatically when a named quant does not fit one card, and single-GPU when it does."""
 
     man = real_manifest()
 
-    def test_the_fit_counts_one_card_not_the_sum(self):
+    def test_the_fit_uses_all_cards(self):
         v = Q4S.fit_verdict("UD-Q5_K_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
-        self.assertEqual(v["mode"], "gpu+ram")
-        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
+        self.assertEqual(v["mode"], "gpu")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0, 16.0])
         plan = v["plan"]
-        self.assertEqual([g["index"] for g in plan["gpus"]], [0])          # (the one card the engine computes on)
-        self.assertLessEqual(plan["gpus"][0]["used"], 16 * 2 ** 30)         # (never above the card's 16 GiB)
-        self.assertGreater(plan["gpus"][0]["experts"], 0)                   # (what the card holds, on it)
-        self.assertLess(plan["gpus"][0]["experts_per_layer"], 256)
-        self.assertGreater(plan["ram"]["experts"], 0)                       # (the rest of the experts, in RAM)
-        # (the engine's log maps the main file and its engram table: 38.41 GiB, not the main file's 25.9 GB)
+        self.assertEqual([g["index"] for g in plan["gpus"]], [0, 1])       # (both cards carry layers)
+        for g in plan["gpus"]:
+            self.assertLessEqual(g["used"], 16 * 2 ** 30)                  # (never above each card's 16 GiB)
+            self.assertGreater(g["experts"], 0)
         self.assertAlmostEqual(Q4S.main_gb(self.man, "UD-Q5_K_S"), 25.9, places=1)
         self.assertAlmostEqual(Q4S.download_gb(self.man, "UD-Q5_K_S"), 41.3, places=1)
 
-    def test_a_quant_that_fits_the_card_stays_resident(self):
-        # (the fix takes nothing away where the engine really is resident: UD-IQ1_S is 9.1 GB of main file)
-        v = Q4S.fit_verdict("UD-IQ1_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
-        self.assertEqual(v["mode"], "gpu")
-        self.assertEqual(len(v["plan"]["gpus"]), 1)
+    def test_two_12gb_cards_issue_1595(self):
+        # (#1595: 2x RTX 3060 12 GB + 32 GB RAM with UD-Q4_K_XL at 128K: 1 card overflows even RAM to drive,
+        #  while 2 cards split the layers and keep almost every expert in VRAM with no drive reads)
+        v1 = Q4S.fit_verdict("UD-Q4_K_XL", [12.0], 32.0, 131072, "q8", ram_total_gb=32.0)
+        v2 = Q4S.fit_verdict("UD-Q4_K_XL", [12.0, 12.0], 32.0, 131072, "q8", ram_total_gb=32.0)
+        self.assertIn(v1["mode"], ("gpu+ram", "drive"))
+        self.assertIn(v2["mode"], ("gpu", "gpu+ram"))
+        self.assertEqual(len(v2["plan"]["gpus"]), 2)
+        vram_1 = sum(g["experts"] for g in v1["plan"]["gpus"])
+        vram_2 = sum(g["experts"] for g in v2["plan"]["gpus"])
+        self.assertGreater(vram_2, vram_1 * 2)
 
-    def test_the_config_names_the_pcs_own_gpus(self):
-        two = {"backend": "cuda", "gpus": [{"index": 1, "vram_gb": 16.0}, {"index": 2, "vram_gb": 16.0}]}
+    def test_choose_gpus_auto_splits_when_quant_does_not_fit_one_card(self):
+        # (#1595: 2x 12 GB + UD-Q4_K_XL -> automatically recommends both cards)
+        two12 = [{"index": 0, "name": "RTX 3060", "vram_gb": 12.0, "arch": 86},
+                 {"index": 1, "name": "RTX 3060", "vram_gb": 12.0, "arch": 86}]
+        two32 = [{"index": 0, "name": "V100", "vram_gb": 32.0, "arch": 70},
+                 {"index": 1, "name": "V100", "vram_gb": 32.0, "arch": 70}]
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 28.0)):
+            picked = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-q4_k_xl", context=131072),
+                                      two12, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked], [0, 1])
+        # (small quant that fits 1 card resident on 2x 32 GB -> recommends 1 card)
+        with mock.patch.object(maya, "mem_gb", return_value=(128.0, 120.0)):
+            picked1 = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-iq1_s", context=32768),
+                                       two32, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked1], [0])
+            # (big quant that does not fit 1x 32 GB -> recommends both cards)
+            picked2 = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-q8_k_xl", context=32768),
+                                       two32, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked2], [0, 1])
+
+    def test_the_config_names_visible_ordinals_for_cuda_and_hip(self):
+        # (serve/server.py sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES to the config's physical gpu list, so the
+        #  engine opens visible ordinals 0..N-1; SYCL keeps physical ids because no *_VISIBLE_DEVICES is set)
         self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
-                                         backend="cuda"),                   # (the ids, not 0,1 of a count)
+                                         backend="cuda"),
                          ["--serve", "--model", "/m/a.gguf", "--max-context", "65536", "--kv", "q8",
-                          "--backend", "cuda", "--gpus", "1,2", "--drafting", "auto", "--cal-file", "/c.txt"])
+                          "--backend", "cuda", "--gpus", "0,1", "--drafting", "auto", "--cal-file", "/c.txt"])
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
+                                         backend="hip")[9:11],
+                         ["--gpus", "0,1"])
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
+                                         backend="sycl")[9:11],
+                         ["--gpus", "1,2"])
         self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", 2, "auto", Path("/c.txt"), backend="cuda")[9:11],
-                         ["--gpus", "0,1"])                                     # (a count still means 0..N-1)
+                         ["--gpus", "0,1"])
+
+    def test_server_engine_args_remaps_legacy_gpus_and_adds_layer_split(self):
+        import serve.server as srv
+        cfg = {"exe": "build/maya-qwen4moe", "backend": "cuda", "gpu": [1, 2],
+               "args": ["--serve", "--model", "/m/a.gguf", "--backend", "cuda", "--gpus", "1,2"]}
+        out = srv.engine_args(cfg)
+        self.assertEqual(out[out.index("--gpus") + 1], "0,1")
+        self.assertIn("--layer-split", out)
+        self.assertEqual(out[out.index("--layer-split") + 1], "auto")
 
 
 # ---------------------------------------------------------------------------------------------------- the backends

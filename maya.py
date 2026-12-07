@@ -2302,14 +2302,53 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         return best
     opts = ([best[:MAX_GPUS]] if len(best) > 2 else []) + [best[:2], best[:1]]
     rec, default = 0, 0                                # (the recommended answer, and the one Enter / --yes takes)
+    if family == "qwen4moe":
+        # When a specific quant or model folder is named up front, pick one GPU if it fits resident there, else the
+        # smallest multi-GPU set that fits it resident (or all cards when hybrid across them, e.g. 2x 12 GB + Q4_K_XL).
+        q_name, own_gb = None, None
+        q_arg = getattr(a, "qwen4moe_quant", None)
+        if q_arg:
+            q_name = Q4S.name_of(q_arg)
+        else:
+            given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+            if given:
+                gd = Path(given).expanduser()
+                gd = gd.parent if gd.is_file() else gd
+                if gd.is_dir():
+                    q_name = Q4S.find_quant(Q4S.load_manifest(), gd)
+                    if not q_name:
+                        own_gb = sum(f.stat().st_size for f in gd.glob("*.gguf")
+                                     if not f.name.startswith("mmproj-")) / 1e9 or None
+        if q_name:
+            ram_gb = mem_gb()[0]
+            ctx_h = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
+            kv_h = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
+            # Check smallest option first: [best[:1]], [best[:2]], [best[:MAX_GPUS]].
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                v = Q4S.fit_verdict(q_name, [g["vram_gb"] for g in opts[i]], ram_gb, ctx_h, kv_h, ram_total_gb=ram_gb)
+                if v.get("mode") == "gpu":
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
+        elif own_gb is not None:
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                if own_gb <= sum(max(g["vram_gb"] - 2.0, 0.0) for g in opts[i]):
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
     if kept_gs:
         at = next((i for i, gs in enumerate(opts) if [g["index"] for g in gs] == kept), None)
         if at is None:                                 # (another set: offered first, the recommended one after it)
             opts.insert(0, kept_gs)
-            at, rec = 0, 1
+            at, rec = 0, rec + 1
         default = at
     labels = [label(gs) + (" - as set up before" if kept_gs and i == default else "") for i, gs in enumerate(opts)]
-    intro = (["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
+    intro = (["Qwen4-35B-A3B can run on one GPU, or split its layers across several cards when the model does not fit",
+              "one card: each card holds its own layers and KV cache, and long prompts pipeline across them."]
+             if family == "qwen4moe" else
+             ["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
               "that measures faster), and the more VRAM, the fewer experts the CPU computes."]
              if family == "minimax" else
              [f"{HY4} runs best on all of them: the largest group of equal GPUs shares every layer (tensor parallel),",
@@ -14023,12 +14062,11 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         # (a quant is never refused as too big: the verdict names the mode - resident, hybrid, unified memory or
         #  drive - and says roughly how fast it is; owner, 4 Dec 2026)
         whole = main if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or main)
-        cards = Q4S.engine_cards(vrams)                    # (one card: the GPU backend runs one device)
+        cards = Q4S.engine_cards(vrams)
         (warn if verdict["mode"] == "drive" else ok)(
             f"fit: {verdict['line']} - {whole:.1f} GB of files, {verdict['cache_gb']:.1f} GB of cache at "
             f"{context_label(ctx)}, {sum(cards):.0f} GB of GPU memory here" +
-            (f" (of {sum(vrams):.0f} GB in {len(vrams)} cards: the engine's GPU backend computes on one device, its "
-             f"experts go to RAM where the model does not fit it)" if len(vrams) > 1 else ""))
+            (f" (layer split across {len(cards)} cards)" if len(cards) > 1 else ""))
     drafting = Q4S.drafting_of(getattr(a, "drafting", None), prev_args)
     if intel and drafting != "off":                    # (plan D3: drafting on Intel GPUs comes later)
         drafting = "off"
