@@ -390,6 +390,17 @@ struct q4_fwd {
     bool                    mtp = false;
     uint32_t                fast = 0;       // q4fast_* classes on the fast path (0: canonical/--repeatable)
     int32_t                 prefill = -1;   // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
+    // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
+    // residual writes of every layer whose abl_scale is not 0 (the attention / GDN output, the MoE output, in B_BLK
+    // before the combine reads them) become y -= abl_scale[l] * (y . dir_l) * dir_l (q4_dev_ops::steer), dir_l the
+    // device row abl_dir + l * n_embd. A prompt chunk, a decode step and a verify window project each row the same
+    // way (q4k_steer's dot depends on n_embd only); the MTP block (a drafter) never projects, the trunk that checks its
+    // drafts does. Without `ablate` (or with every scale 0) the step queues exactly the kernels it queues without a
+    // direction. Under MAYA_ABLATE_CAPTURE (q4_ablate_capture.h) an ablating step reads the plain writes (or the
+    // streams' means) out to the host instead and projects nothing; such a step runs eagerly.
+    bool                    ablate = false;
+    const float *           abl_dir = nullptr;      // device [n_layer][n_embd] unit rows (nullptr: none loaded)
+    std::vector<float>      abl_scale;              // host [n_layer]: a launch argument (0: the layer is not projected)
     bool                    host_sel = false;  // a step reads its expert selection back to the host
     bool                    moe_gpu = false;   // on-device MoE routing + tile planner (all experts in VRAM)
     bool                    tp_mb = false;     // 2-GPU zero-copy mapped pinned host TP mailbox

@@ -19,10 +19,17 @@
 // window, the last hidden state, and the MTP block's memory. A file written here loads on the reference and one
 // written there loads here. Every length, the geometry and the MTP flag are checked before anything changes, and a
 // record of another K/V type has another size and is refused.
+//
+// STEERING: the refusal direction (--ablate; q4_backend.h steer_kind::ablation) on the device: set_steer uploads the
+// table's rows, an append with append_options::ablate projects them out of the trunk's two writes of every layer
+// (q4_dev_forward.h q4_fwd::ablate, q4_dev_ops::steer). A captured decode graph is keyed on the setting, and a new or
+// cleared table drops every graph (they hold its rows and scales as launch arguments). Control vectors are not built
+// here (steering(control_vector) is false: the engine refuses one before it starts).
 
 #include "cpu/q4_cpu.h"
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_head.h"
+#include "q4_ablate_capture.h"
 #include "q4_dev_forward.h"
 #include "q4_dev_lane.h"
 #include "q4_dev_tiers.h"
@@ -702,6 +709,7 @@ class dev_backend final : public q4::backend {
             }
         }
         drop_graphs();
+        release_steer();
         for (void * p : allocs_) {
             try {
                 ops_->release(0, p, q4_mem::device);
@@ -924,10 +932,40 @@ class dev_backend final : public q4::backend {
     // --- state as bytes (docs/qwen4moe/STATE.md) --------------------------------------------------------------
     bool state_io() const override { return true; }
 
-    // --- steering (q4_backend.h steer_table): the direction rows on the device, applied in the step (q4fb_steer) ---
+    // --- steering (q4_backend.h steer_table): refusal ablation via q4_dev_ops::steer (abl_dev_/f_.ablate),
+    // control vectors via steer_dev_[0]/f_.steer[0] ------------------------------------------------------------
     bool steering(q4::steer_kind) const override { return true; }
 
     void set_steer(const q4::steer_table & t) override {
+        if (t.kind == q4::steer_kind::ablation) {
+            const uint32_t n_layer = m_.hp().n_layer;
+            if (t.n_embd <= 0 || (uint32_t) t.n_embd != info_.n_embd) {
+                throw error("steering: a direction of " + std::to_string(t.n_embd) +
+                            " values; the model's hidden size is " + std::to_string(info_.n_embd));
+            }
+            if (t.scale.size() != (size_t) n_layer) {
+                throw error("steering: the table holds " + std::to_string(t.scale.size()) +
+                            " layers; the model has " + std::to_string(n_layer));
+            }
+            if (t.dir.size() < (size_t) n_layer * (size_t) t.n_embd) {
+                throw error("steering: the table's directions are shorter than its layers and hidden size");
+            }
+            for (float v : t.scale) {
+                if (!std::isfinite(v)) {
+                    throw error("steering: a layer's scale is not a finite number");
+                }
+            }
+            const size_t bytes = (size_t) n_layer * (size_t) t.n_embd * sizeof(float);
+            ops_->sync(L_);
+            drop_graphs();
+            if (abl_dev_ == nullptr) {
+                abl_dev_ = static_cast<float *>(ops_->alloc(0, bytes, q4_mem::device));
+            }
+            ops_->copy(L_, abl_dev_, t.dir.data(), bytes);
+            f_.abl_dir   = abl_dev_;
+            f_.abl_scale = t.scale;
+            return;
+        }
         const q4::hparams & hp = m_.hp();
         if (t.n_embd != (int32_t) hp.n_embd) {
             throw error("steering: a direction of " + std::to_string(t.n_embd) + " values; the model's hidden size is " +
@@ -938,6 +976,7 @@ class dev_backend final : public q4::backend {
         }
         const int k = (int) t.kind;
         ops_->sync(L_);
+        drop_graphs();
         if (steer_dev_[k] != nullptr) {
             ops_->release(0, steer_dev_[k], q4_mem::device);
             steer_dev_[k] = nullptr;
@@ -955,8 +994,18 @@ class dev_backend final : public q4::backend {
     }
 
     void clear_steer(q4::steer_kind kind) override {
+        if (kind == q4::steer_kind::ablation) {
+            if (abl_dev_ == nullptr) {
+                return;
+            }
+            ops_->sync(L_);
+            drop_graphs();
+            release_steer();
+            return;
+        }
         const int k = (int) kind;
         ops_->sync(L_);
+        drop_graphs();
         if (steer_dev_[k] != nullptr) {
             ops_->release(0, steer_dev_[k], q4_mem::device);
             steer_dev_[k] = nullptr;
@@ -1008,6 +1057,7 @@ class dev_backend final : public q4::backend {
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
         check_seq(seq);
         spec_cut_seq_ = -1;
+        f_.ablate     = opt.ablate && f_.abl_dir != nullptr;
         q4::append_result res;
         seq_t &           S    = seqs_[(size_t) seq];
         const int64_t     len0 = S.cells.size();
@@ -1017,9 +1067,9 @@ class dev_backend final : public q4::backend {
         if (in.embd != nullptr && in.pos == nullptr) {  // (pictures: rows with their M-RoPE positions, q4_backend.h)
             throw error("append: embedding rows need their positions");
         }
-        // this call's steering (append_options::cvec / ablate; a direction must be loaded)
+        // this call's steering (append_options::cvec; ablation is handled via f_.ablate)
         f_.steer[0].on = opt.cvec && f_.steer[0].dir != nullptr;
-        f_.steer[1].on = opt.ablate && f_.steer[1].dir != nullptr;
+        f_.steer[1].on = false;
 
         if (len0 + in.n > info_.n_ctx) {
             throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
@@ -1272,8 +1322,9 @@ class dev_backend final : public q4::backend {
         if (in.embd != nullptr && in.pos == nullptr) {
             throw error("append: embedding rows need their positions");
         }
+        f_.ablate      = opt.ablate && f_.abl_dir != nullptr;
         f_.steer[0].on = opt.cvec && f_.steer[0].dir != nullptr;
-        f_.steer[1].on = opt.ablate && f_.steer[1].dir != nullptr;
+        f_.steer[1].on = false;
         if (len0 + in.n > info_.n_ctx) {
             throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
                         std::to_string(info_.n_ctx));
@@ -1395,10 +1446,14 @@ class dev_backend final : public q4::backend {
     void step_batch(const std::vector<q4::step_input> & in) override {
         std::vector<q4::step_input> valid;
         valid.reserve(in.size());
-        bool dup_seq = false;
+        bool dup_seq   = false;
+        bool any_steer = false;
         for (const q4::step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) {
                 continue;
+            }
+            if ((s.cvec && f_.steer[0].dir != nullptr) || (s.ablate && f_.abl_dir != nullptr)) {
+                any_steer = true;
             }
             for (const q4::step_input & prev : valid) {
                 if (prev.seq == s.seq) {
@@ -1407,12 +1462,13 @@ class dev_backend final : public q4::backend {
             }
             valid.push_back(s);
         }
-        if (valid.size() <= 1 || dup_seq || !tap_ids_.empty()) {
+        if (valid.size() <= 1 || dup_seq || any_steer || !tap_ids_.empty()) {
             q4::backend::step_batch(in);
             return;
         }
         spec_cut_seq_  = -1;
         win_seq_       = -1;
+        f_.ablate      = false;
         f_.steer[0].on = false;
         f_.steer[1].on = false;
         const int64_t V     = info_.n_vocab;
@@ -3007,6 +3063,7 @@ class dev_backend final : public q4::backend {
         int32_t flags = 0;
         if (f_.steer[0].on) flags |= 1;
         if (f_.steer[1].on) flags |= 2;
+        if (f_.ablate) flags |= 512;
         if (!f_.tap_layers.empty()) flags |= 4;
         if (f_.spec_snap_on) flags |= 8;
         if (f_.argmax_only) flags |= 16;
@@ -3121,8 +3178,9 @@ class dev_backend final : public q4::backend {
     template <class F> void graph_step(const q4_step & st, int kind, F && run, int32_t draft_v = 0) {
         const int64_t T         = st.T;
         const bool    use_wg_t1 = (kind == 0 && fast_graphs_ok_ && f_.cpu_lane && T == 1 && f_.cpu_lane_min_t > 1);
+        const bool    abl_cap   = f_.ablate && q4::ablate_capture_on();
         const bool    want_wg   = (kind == 0 ? (fast_graphs_ || use_wg_t1) : mtp_graphs_) && T >= 1 && T <= 8 &&
-                                  !f_.steer[0].on && !f_.steer[1].on && f_.tap_layers.empty();
+                                  !abl_cap && !f_.steer[0].on && !f_.steer[1].on && f_.tap_layers.empty();
         const uint64_t sgen0 = fb_->scratch_gen();
         if (sgen0 != wg_scratch_gen_) {
             clear_wg_cache();
@@ -3130,7 +3188,7 @@ class dev_backend final : public q4::backend {
             wg_scratch_gen_ = sgen0;
         }
         if (kind == 0 && !want_wg && layer_graphs_ok_ && f_.cpu_lane && T >= 1 &&
-            T <= std::min<int32_t>(8, f_.cpu_lane_max_t) && !f_.steer[0].on && !f_.steer[1].on &&
+            T <= std::min<int32_t>(8, f_.cpu_lane_max_t) && !f_.ablate && !f_.steer[0].on && !f_.steer[1].on &&
             f_.tap_layers.empty()) {
             wg_key pkey = make_wg_key(st, 3);
             pkey.n_out  = 0;
@@ -3322,14 +3380,15 @@ class dev_backend final : public q4::backend {
             gpu_vram_picks_ += entry->gpu_picks;
             return;
         }
-        if (graphs_up_ && !want_wg && T >= 1 && T <= 8 && !f_.host_sel && !f_.cpu_lane && f_.ep.empty() &&
+        if (graphs_up_ && !want_wg && T >= 1 && T <= 8 && !f_.host_sel && !abl_cap && !f_.cpu_lane && f_.ep.empty() &&
             f_.htp.empty() && f_.tp.empty() && !f_.steer[0].on && !f_.steer[1].on && f_.tap_layers.empty() &&
             !m_.file().is_fitq() && !m_.file().is_exl3()) {
             if (kind == 0) {
                 const uint64_t key = (uint64_t) (uint32_t) st.T | ((uint64_t) (uint32_t) st.n_out << 8) |
                                      ((uint64_t) (uint32_t) st.flags << 16) | ((uint64_t) (uint32_t) st.slot << 32) |
                                      ((uint64_t) (f_.spec_snap_on ? 1u : 0u) << 56) |
-                                     ((uint64_t) (f_.argmax_only ? 1u : 0u) << 57);
+                                     ((uint64_t) (f_.argmax_only ? 1u : 0u) << 57) |
+                                     (f_.ablate ? (1ull << 63) : 0ull);
                 auto it = graphs_map_.find(key);
                 if (it == graphs_map_.end()) {
                     ops_->graph_begin(L_);
@@ -3369,7 +3428,7 @@ class dev_backend final : public q4::backend {
                 return;
             }
         }
-        if (!graphs_ || T > 8) {
+        if (!graphs_ || T > 8 || abl_cap) {
             run();
             return;
         }
@@ -4331,6 +4390,7 @@ class dev_backend final : public q4::backend {
     // Gives back everything a failed place() took: its device allocations, pinned buffers, expert tiers and plan.
     void unplace() {
         drop_graphs();
+        release_steer();
         for (void * p : allocs_) {
             try {
                 ops_->release(0, p, q4_mem::device);
@@ -4458,6 +4518,20 @@ class dev_backend final : public q4::backend {
         mtp_graphs_map_.clear();
     }
 
+    // the device rows of the refusal direction, given back (the graphs that used them are dropped by the caller)
+    void release_steer() noexcept {
+        if (abl_dev_ != nullptr) {
+            try {
+                ops_->release(0, abl_dev_, q4_mem::device);
+            } catch (...) {
+            }
+        }
+        abl_dev_     = nullptr;
+        f_.abl_dir   = nullptr;
+        f_.ablate    = false;
+        f_.abl_scale.clear();
+    }
+
     static uint8_t * align16(uint8_t * p) { return (uint8_t *) (((uintptr_t) p + 15) & ~(uintptr_t) 15); }
     uint8_t *        slot_ptr(int32_t s) const { return f_.state + (uint64_t) s * sl_.slot_bytes; }
     uint8_t *        kraw_ptr(int32_t s, int32_t il) const {
@@ -4558,6 +4632,7 @@ class dev_backend final : public q4::backend {
     bool                             graphs_up_  = false;  // whole-step graphs for upstream GGUF paths
     std::map<uint64_t, int>          graphs_map_;          // step shape -> graph handle
     std::map<uint64_t, int>          mtp_graphs_map_;      // (slot, parity, flags) -> MTP graph handle
+    float *                          abl_dev_    = nullptr; // the refusal direction's rows [n_layer][n_embd] (set_steer)
     uint8_t *                        draft_buf_  = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;

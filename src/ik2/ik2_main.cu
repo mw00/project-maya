@@ -6867,6 +6867,7 @@ void lane_tune_token(bool decode) {
     else lane_tune_size(T.pick);
 }
 
+bool g_calib_kept = false;   // (lane_init: this PC's calibration read back, or written for the next start)
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -6934,7 +6935,12 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         std::vector<int> l4;   // (the timing's layers: one format - the most common one, NVFP4 in Mini's file)
         for (int l = 0; l < c.n_layer; ++l)
             if (g_offs.fmt[l] == g_offs.fmt[c.n_layer / 2] && n_host(l) >= 24) l4.push_back(l);
-        if (l4.empty()) l4.push_back(c.n_layer / 2);
+        if (l4.empty()) {   // (none: the layer with the most experts in host memory - not one the tier holds whole,
+            int lm = c.n_layer / 2;   //  whose experts were never read into RAM)
+            for (int l = 0; l < c.n_layer; ++l)
+                if (n_host(l) > n_host(lm)) lm = l;
+            l4.push_back(lm);
+        }
         int best_n = -1, call = 0;
         double best_us = 1e30;
         for (int n : cand) {
@@ -6954,9 +6960,18 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     // the split's figures: the fastest of a few runs each (an idle start: the decode re-times the lane as it goes)
     k::LaneCost cs = have ? cal : k::LaneCost{};
     if (!have) cs.lat = 30.0f;
+    // (each format timed on its layer with the most experts in host memory.  A format whose every expert the VRAM
+    //  tier holds has none there to time: its experts' host bytes were never read or pinned, so the GPU must not copy
+    //  one (#1582: an illegal memory access in the copy below, where the tier held every NVFP4 layer whole) - it
+    //  takes the other format's figures, as a format with no layer does, and the figures are not kept)
     int lay[2] = {-1, -1};
-    for (int l = 0; l < c.n_layer; ++l)
-        if (lay[g_offs.fmt[l]] < 0 || n_host(l) > n_host(lay[g_offs.fmt[l]])) lay[g_offs.fmt[l]] = l;
+    bool has[2] = {false, false};
+    for (int l = 0; l < c.n_layer; ++l) {
+        const int f = g_offs.fmt[l];
+        has[f] = true;
+        if (n_host(l) > 0 && (lay[f] < 0 || n_host(l) > n_host(lay[f]))) lay[f] = l;
+    }
+    const bool timed_all = (!has[0] || lay[0] >= 0) && (!has[1] || lay[1] >= 0);
     cudaEvent_t e0, e1;
     CU(cudaEventCreate(&e0));
     CU(cudaEventCreate(&e1));
@@ -7011,9 +7026,11 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         cs.fetch[f] = best_f, cs.gpu[f] = best_g;
         CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (the slots used: free again)
     }
-    for (int f = 0; f < 2; ++f)   // (a format with no layer: the other's figures)
+    for (int f = 0; f < 2 && !have; ++f)   // (a format with no layer, or none of its experts in RAM: the other's)
         if (lay[f] < 0) cs.cpu[f] = cs.cpu[1 - f], cs.fetch[f] = cs.fetch[1 - f], cs.gpu[f] = cs.gpu[1 - f];
-    if (!have && !cal_path.empty() && cal_path != "0") {   // (kept for the next start)
+    g_calib_kept = have;
+    if (!have && timed_all && !cal_path.empty() && cal_path != "0") {   // (kept for the next start)
+        g_calib_kept = true;
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(cal_path).parent_path(), ec);
         if (std::ofstream out(cal_path, std::ios::app); out)
@@ -13884,7 +13901,7 @@ int main(int argc, char** argv) {
             if (faster && g_offs.keep)   // (the plan read the same calibration: not expected)
                 std::printf("NOTE maya-ik2: the recent experts were planned for mode A and the decode is lane parity: "
                             "the same answers, a smaller tier - IK2_RECENT=0 gives the room back\n");
-            if (!faster && tier_guess)
+            if (!faster && tier_guess && g_calib_kept)   // (not kept - IK2_CALIB=0, a format not timed: no promise)
                 std::printf("NOTE maya-ik2: the VRAM tier was filled for lane parity (whole layers, the looped ones "
                             "first: no calibration of this PC kept yet); once it is kept (the next start) the tier is "
                             "filled for mode A (picks a byte). The answers are mode A's either way.\n");

@@ -2341,44 +2341,57 @@ struct Model::Impl {
     //  rows a window the counter, the six segments read per window and per row)
     void prof_mark(const Dev& d, int stage, bool chunk = false) {
         if (!(chunk ? prof_chunk : prof_window)) return;
-        std::lock_guard<std::mutex> lk(prof_mu);
-        if (prof_failed) return;
-        if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
-            const double now = now_ms();
-            if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
-            hprof_last = now;
-        }
-        if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
-            std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
-            prof_failed = true;
-            return;
+        cudaEvent_t e = nullptr;
+        bool create = false;
+        {   // (the lock holds the bookkeeping and the event pool alone - the CUDA calls below it run without it:
+            //  cudaEventRecord can block for the stream's launch queue to drain, and a tensor-parallel pair's drain
+            //  needs the other worker's submissions; held across the record, one worker spinning on a full queue
+            //  kept its mate off the marks that must flank its GPU's half of the pair's collectives - both workers,
+            //  then the whole engine, wedged (L1/L3 of dualcard_0304, a window in 50-100K))
+            std::lock_guard<std::mutex> lk(prof_mu);
+            if (prof_failed) return;
+            if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
+                const double now = now_ms();
+                if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
+                hprof_last = now;
+            }
+            if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
+                std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
+                prof_failed = true;
+                return;
+            }
+            auto& pool = prof_pool[(size_t) d.id];
+            if (pool.empty()) {
+                create = true;
+            } else {
+                e = pool.back();
+                pool.pop_back();
+            }
         }
         cudaError_t ce = cudaSetDevice(d.id);
         if (ce != cudaSuccess) {
             std::fprintf(stderr, "ds4: profiling disabled: cudaSetDevice(%d): %s\n", d.id, cudaGetErrorString(ce));
+        } else if (create) {
+            ce = cudaEventCreate(&e);
+            if (ce != cudaSuccess)
+                std::fprintf(stderr, "ds4: profiling disabled: cudaEventCreate on CUDA%d: %s\n", d.id,
+                             cudaGetErrorString(ce));
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(e, d.st);
+            if (ce != cudaSuccess)
+                std::fprintf(stderr, "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n", d.id,
+                             cudaGetErrorString(ce));
+        }
+        if (ce != cudaSuccess) {
+            if (e != nullptr) (void) cudaEventDestroy(e);
+            std::lock_guard<std::mutex> lk(prof_mu);
             prof_failed = true;
             return;
         }
-        auto& pool = prof_pool[(size_t) d.id];
-        cudaEvent_t e = nullptr;
-        if (pool.empty()) {
-            ce = cudaEventCreate(&e);
-            if (ce != cudaSuccess) {
-                std::fprintf(stderr, "ds4: profiling disabled: cudaEventCreate on CUDA%d: %s\n", d.id,
-                             cudaGetErrorString(ce));
-                prof_failed = true;
-                return;
-            }
-        } else {
-            e = pool.back();
-            pool.pop_back();
-        }
-        ce = cudaEventRecord(e, d.st);
-        if (ce != cudaSuccess) {
-            std::fprintf(stderr, "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n", d.id,
-                         cudaGetErrorString(ce));
-            (void) cudaEventDestroy(e);
-            prof_failed = true;
+        std::lock_guard<std::mutex> lk(prof_mu);
+        if (prof_failed) {   // (a mate's mark failed while this one recorded: its event back to the pool, uncounted)
+            prof_pool[(size_t) d.id].push_back(e);
             return;
         }
         prof_marks.push_back({d.id, e, stage, chunk});
@@ -2747,6 +2760,9 @@ struct Model::Impl {
     // the other members reaching it by peer access (the drivers' P2P: the host-mapped rows were a round trip through RAM),
     // zeroed.  Falls back to host-mapped memory where a pair cannot reach each other and where a member's BAR1 is small
     size_t bar1_bytes(int id) const {
+        // (MAYA_DS4_BAR1_GB: the BAR1 size given by hand, where no sysfs table says it - Windows; nvidia-smi -q shows it
+        //  under "BAR1 Memory Usage")
+        if (const char* v = ds4_env("DS4_BAR1_GB")) return (size_t) (std::atof(v) * (double) (1ull << 30));
         char bus[64] = {};
         if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), id) != cudaSuccess) return 0;
         std::string b = bus;
@@ -2800,8 +2816,12 @@ struct Model::Impl {
         }
         if (!reach && std::getenv("DS4_AR_P2P_LOG") != nullptr) {   // (once a group: its first buffer)
             std::string m;
-            for (int k : G.mem) m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
-                                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB";
+            for (int k : G.mem) {
+                int can = -1;
+                if (devs[(size_t) k].id != home) cudaDeviceCanAccessPeer(&can, devs[(size_t) k].id, home);
+                m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
+                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB (peer access " + std::to_string(can) + ")";
+            }
             std::fprintf(stderr, "ds4: DS4_AR_P2P: the group%s stays host-mapped (BAR1 under 1 GiB, no peer access, or AMD)\n", m.c_str());
         }
         if (!reach) return hmap(p, n, err);
@@ -3823,7 +3843,15 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
-        if (prof_on) prof_pool.resize((size_t) ndev);
+        if (prof_on) {
+            prof_pool.resize((size_t) ndev);
+            // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
+            // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
+            // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
+            std::fprintf(stderr,
+                         "ds4: DS4_PROF on: a diagnostic build - its per-stage event records cost a measured 21-24%% "
+                         "of decode throughput on a tensor-parallel pair. Keep it off to benchmark or serve.\n");
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
@@ -8624,20 +8652,30 @@ struct Model::Impl {
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
-                    bool ok = stage != nullptr && stage2 != nullptr && read_mx(l, e, stage);
-                    if (jobs[i].help)
-                        ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
-                             cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
+                    std::string why;
+                    bool ok = stage != nullptr && stage2 != nullptr;
+                    if (!ok) why = "pinned staging (cudaHostAlloc of " + std::to_string(maxb) + " bytes): " +
+                                   cudaGetErrorString(cudaGetLastError());
+                    if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
+                    if (ok && jobs[i].help) {
+                        const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
+                            ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
+                        if (!(ok = ce == cudaSuccess)) why = std::string("the copy to the helper GPU: ") + cudaGetErrorString(ce);
+                    }
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                                          unit(x), cudaMemcpyHostToDevice);
+                        if (!(ok = ce == cudaSuccess))
+                            why = "the copy to CUDA" + std::to_string(devs[(size_t) x.dev].id) + " (slot " +
+                                  std::to_string(l.slot[(size_t) e]) + ", " + std::to_string(unit(x)) + " bytes): " +
+                                  cudaGetErrorString(ce);
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
-                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed: " + why;
                         failed.store(true);
                         break;
                     }

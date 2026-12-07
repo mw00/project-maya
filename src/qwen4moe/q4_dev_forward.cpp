@@ -11,6 +11,7 @@
 
 #include "q4_dev_forward.h"
 
+#include "q4_ablate_capture.h"
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
@@ -34,6 +35,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -354,6 +356,59 @@ struct runner {
             r.cur_buf = keep_b;
         }
     };
+
+    // ---- the refusal direction (q4_fwd::ablate) and the fitting read-out (q4_ablate_capture.h)
+    bool               capturing = false;  // this ablating step reads the plain model out (MAYA_ABLATE_CAPTURE)
+    bool               cap_res   = false;  // ... the streams' means (MAYA_ABLATE_CAPTURE_MODE=res), not the writes
+    std::vector<float> cap_row{};
+
+    // one record: the device row `row` (d.E floats) of this step's last input. The destination is pageable, so the
+    // copy is synchronous on every backend (q4_dev_ops::copy) and the records follow the layers in running order.
+    void capture_row(const float * row) {
+        cap_row.resize((size_t) d.E);
+        f.ops->copy(f.L, cap_row.data(), row, (size_t) d.E * sizeof(float));
+        q4::ablate_capture_record(T, cap_row.data(), d.E);
+    }
+
+    // after the attention / GDN block and after the MoE block, while B_BLK holds the write the combine reads next:
+    // the record of the write (capture), or its projection (ablate, a layer whose scale is not 0), or nothing at all
+    void ablate_write(uint32_t il) {
+        if (!f.ablate) {
+            return;
+        }
+        if (capturing) {
+            if (!cap_res) {
+                capture_row(B(B_BLK) + (T - 1) * d.E);
+            }
+            return;
+        }
+        if (f.abl_dir == nullptr || il >= f.abl_scale.size() || f.abl_scale[il] == 0.0f) {
+            return;
+        }
+        q4a_steer a{};
+        a.y     = B(B_BLK);
+        a.ldy   = (int32_t) d.E;
+        a.rows  = (int32_t) T;
+        a.n     = (int32_t) d.E;
+        a.dir   = f.abl_dir + (int64_t) il * d.E;
+        a.scale = f.abl_scale[il];
+        f.ops->steer(f.L, a);
+    }
+
+    // capture, res mode: the mean of the hc streams of B_RES (q4fb_tap) into B_CUR, which the mixer that follows
+    // writes before anything reads it, and its last row out
+    void ablate_res() {
+        if (!capturing || !cap_res) {
+            return;
+        }
+        q4a_fb tp = fb0(q4fb_tap);
+        tp.n      = (int32_t) d.E;
+        tp.a      = B(B_RES);
+        tp.y      = B(B_CUR);
+        tp.alpha  = 1.0f / (float) d.hc;
+        f.fb->fb(f.L, tp);
+        capture_row(B(B_CUR) + (T - 1) * d.E);
+    }
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
@@ -4098,7 +4153,7 @@ struct runner {
     bool can_run_sym_tp2() const {
         if (!f.fast || !f.sym_ok || !f.tp_mb || !f.moe_gpu || f.htp.size() != 2 || f.ep.size() != 1 ||
             f.sym_views == nullptr || (int) f.sym_buf.size() != B_N || f.sym_views->layers.size() < hp.n_layer ||
-            f.steer[0].on || f.steer[1].on || !f.tap_layers.empty() || f.htp[0].dev != 0 || f.htp[1].dev != 1 ||
+            f.ablate || f.steer[0].on || f.steer[1].on || !f.tap_layers.empty() || f.htp[0].dev != 0 || f.htp[1].dev != 1 ||
             f.ep[0].dev != 1 || f.dev_grp == nullptr || d.ne > 512 || d.k0 > 32 || hp.n_expert_groups > 64 ||
             (d.E % 4 != 0)) {
             return false;
@@ -4920,7 +4975,7 @@ struct runner {
         // step (embed, PLE, HC, GDN/Attn, router+shared-up, head, lm_head, MTP Layer 40) into 41 graph launches while
         // keeping dynamic routed MoE and concurrent CPU execution outside capture.
         if (batch == nullptr && f.layer_graphs != nullptr && f.layer_graphs->pre != nullptr &&
-            f.layer_graphs->tail != nullptr && T <= 8 && f.fast && f.cpu_lane && !f.steer[0].on && !f.steer[1].on &&
+            f.layer_graphs->tail != nullptr && T <= 8 && f.fast && f.cpu_lane && !f.ablate && !f.steer[0].on && !f.steer[1].on &&
             f.tap_layers.empty()) {
             q4_layer_graphs & lg       = *f.layer_graphs;
             auto &            pre_vec  = *lg.pre;
@@ -5117,7 +5172,9 @@ struct runner {
         if (batch == nullptr && f.cell_pos != nullptr) {
             cell_pos();
         }
-        const bool can_fuse_comb  = (batch == nullptr && !f.steer[0].on && !f.steer[1].on && f.tap_layers.empty());
+        capturing                 = f.ablate && q4::ablate_capture_on();
+        cap_res                   = capturing && q4::ablate_capture_res();
+        const bool can_fuse_comb  = (batch == nullptr && !f.ablate && !f.steer[0].on && !f.steer[1].on && f.tap_layers.empty());
         uint32_t   res_bf16_start = 0;
         for (uint32_t il = 1; il < hp.n_layer; ++il) {
             if (V.layers[il].ple) {
@@ -5161,6 +5218,7 @@ struct runner {
             if (L.ple) {
                 ple(L);
             }
+            ablate_res();  // (capture, res mode: the residual the attention mixer reads)
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                    L.hc_attn_n_lo, B(B_CUR), B(B_INJ), attn_norm_done, attn_inj_done);
             attn_norm_done = false;
@@ -5170,7 +5228,8 @@ struct runner {
             } else {
                 attn((int) il, L);
             }
-            steer(1, (int) il, B(B_BLK), T, d.E);  // the refusal direction out of the attention's write
+            ablate_write(il);                      // the refusal direction out of the attention/GDN write
+            steer(1, (int) il, B(B_BLK), T, d.E);  // legacy steer hook (no-op when routed via f.ablate)
             const bool ffn_inj_here = L.hc_ffn_inj.data != nullptr;
             const bool ffn_pp_fuse =
                 can_fuse_comb &&
@@ -5212,11 +5271,13 @@ struct runner {
                 } else {
                     hc_combine();
                 }
+                ablate_res();  // (capture, res mode: the residual the FFN mixer reads)
                 hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
                        L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), fuse_ffn);
             }
             moe((int) il, L);
-            steer(1, (int) il, B(B_BLK), T, d.E);  // ... and out of the FFN's
+            ablate_write(il);                      // the MoE write
+            steer(1, (int) il, B(B_BLK), T, d.E);  // ... and legacy steer hook
             if (can_fuse_comb && il + 1 < hp.n_layer && !V.layers[il + 1].ple) {
                 const q4w_layer & N       = V.layers[il + 1];
                 const bool        nxt_inj = N.hc_attn_inj.data != nullptr;

@@ -501,6 +501,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void elem(const q4_launch & l, const q4a_elem & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("elem", [&] { q4s_elem(q, a); });
     }
+    void steer(const q4_launch & l, const q4a_steer & a) override {
+        sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("steer", [&] { q4s_steer(q, a); });
+    }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_HC_MIX);
