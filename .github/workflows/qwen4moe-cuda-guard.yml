@@ -1,0 +1,82 @@
+# A quick compile-only guard for the Qwen4 MoE CUDA kernels. The full qwen4moe-gpu-build matrix (every backend, every
+# target) is opt-in because the owner pays its minutes; on 2026-12-06 a commit tagged [skip ci] (a4a361ac) added a
+# CUDA-only branch that left q4g_qsa_select()'s gx unused, /WX and --Werror=all-warnings made that C2220, and every
+# NVIDIA setup stopped after ~38 minutes of compiling with a hint about Visual Studio versions. GitHub drops runs for
+# [skip ci] commits, so the guard runs on the merge into the default branch: src/qwen4moe/gpu/**, the flags in
+# cmake/qwen4moe.cmake and build_backend.sh's configure path, one target (sm_75), compile-only, no GPU needed.
+# tools/qwen4/ci/build_backend.sh is the same path the full matrix uses - it configures with MAYA_ENABLE_CUDA=ON (so
+# warnings stay errors for q4_gpu, as on the test PCs) and compiles every kernel.
+name: qwen4moe-cuda-guard
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/qwen4moe/gpu/**"
+      - "src/qwen4moe/*.h"
+      - "cmake/qwen4moe.cmake"
+      - "CMakeLists.txt"
+      - "third_party/ggml/ggml-common.h"
+      - "tools/qwen4/ci/build_backend.sh"
+      - "tools/qwen4/gpu_compile_check.sh"
+      - ".github/workflows/qwen4moe-cuda-guard.yml"
+  pull_request:
+    paths:
+      - "src/qwen4moe/gpu/**"
+      - "src/qwen4moe/*.h"
+      - "cmake/qwen4moe.cmake"
+      - "CMakeLists.txt"
+      - "third_party/ggml/ggml-common.h"
+      - "tools/qwen4/ci/build_backend.sh"
+      - "tools/qwen4/gpu_compile_check.sh"
+      - ".github/workflows/qwen4moe-cuda-guard.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen4moe-cuda-guard-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  cuda:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: nvidia/cuda:13.5.0-devel-ubuntu24.04  # (the tag qwen4moe-gpu-build's cuda13 job pins)
+      options: --user 0
+    defaults:
+      run:
+        shell: bash  # a container job's default is sh
+    env:
+      BUILD_DIR: build-cuda-guard  # relative: the workspace path differs inside the container
+    steps:
+      - name: Build tools the image lacks (cmake, ninja, g++)
+        timeout-minutes: 10
+        run: |
+          missing=()
+          command -v cmake >/dev/null || missing+=(cmake)
+          command -v ninja >/dev/null || missing+=(ninja-build)
+          command -v g++ >/dev/null || missing+=(g++)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "installing: ${missing[*]}"
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+          fi
+          cmake --version | sed -n 1p
+      - uses: actions/checkout@v4
+      - name: Compile the engine and its kernels (tools/qwen4/ci/build_backend.sh)
+        env:
+          BACKEND: cuda
+          TARGETS: "75"  # (one architecture: C4189/C2220 and the flags do not depend on it)
+        run: bash tools/qwen4/ci/build_backend.sh "$BACKEND" "$TARGETS" "$BUILD_DIR"
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          IMAGE: nvidia/cuda:13.5.0-devel-ubuntu24.04
+        run: |
+          line="**cuda-guard** (sm_75): no result (the job stopped before tools/qwen4/ci/build_backend.sh finished)"
+          if [ -s "$BUILD_DIR/q4-ci-summary.txt" ]; then line=$(head -n 1 "$BUILD_DIR/q4-ci-summary.txt"); fi
+          echo "$line [$IMAGE]" >>"$GITHUB_STEP_SUMMARY"
