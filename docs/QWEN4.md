@@ -38,19 +38,21 @@ MTP block, the model's own drafting layer. Pictures come from a Qwen3-VL tower i
 
 ## Where it runs
 
-Today the engine computes on the **CPU**, and nowhere else: its NVIDIA (CUDA), AMD (HIP) and Intel (SYCL) backends
-are being finished. The setup itself still needs one of Maya's GPUs: it checks the PC before any Qwen4 step and stops
-on a PC with no card of the backend it was given ("no NVIDIA GPU found (nvidia-smi did not answer)" by default), and
-`--backend` takes no CPU value. On a PC it accepts, the setup says in one line that the engine computes on the CPU,
-and the config it writes has no `--backend`, so the engine starts there: slow. The engine is run end to end on the
-tiny test GGUFs; on a real quant it has gone as far as reading the header, and no answer has come from one yet (plan
-step 9, below).
+The engine has a CPU reference and native CUDA, HIP and SYCL backends. Which GPU backend is available depends on
+the build: `maya-qwen4moe --backends` reports its compiled backends, and the engine's `--backend` selects one.
+The setup maps Maya's selected hardware backend to one the engine carries, otherwise to the CPU; inspect the
+generated config and startup log when diagnosing a slow start. The setup's PC checks and the engine's backend
+selection are separate steps.
+
+Real GGUF inference is available: v1.2.5 has been exercised on an SM80 CMP170HX with UD-Q4_K_XL, GPU experts and Q8 KV,
+the n-gram table in RAM, and native API answers. This is one hardware/quant qualification, not evidence that every
+quant or backend has been tested. Source-build settings and per-backend capabilities still matter.
 
 | | |
 | --- | --- |
-| Linux, x86-64 CPU | today: the engine's FP32 reference (the setup still checks for a GPU first) |
+| Linux, x86-64 CPU | the FP32 reference, with the CPU lanes this build and processor support |
 | Windows | the engine's Windows layer and the setup's `START-MAYA.bat` are in the tree; the Windows CI job builds the CPU path and compile-checks the GPU backends, by hand |
-| NVIDIA from the V100 on (CUDA, sm_70), AMD (HIP), Intel Arc (SYCL) | being finished: the kernels are written and compile-checked, and plan step 9 runs them on the test PCs |
+| NVIDIA (CUDA), AMD (HIP), Intel Arc (SYCL) | native backends selected from those compiled into the engine; hardware and feature coverage are backend-specific |
 | macOS | not supported: the setup says so and stops |
 
 ## The files
@@ -112,9 +114,8 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
 ```
 
-On Windows: `START-MAYA.bat --setup --model ...`, the same way. The setup checks the PC first, and it needs one of
-Maya's GPUs even though the engine [computes on the CPU](#where-it-runs) today: on a PC with no such card it stops at
-that check. `--model qwen4-ud-q4_k_xl` and
+On Windows: `START-MAYA.bat --setup --model ...`, the same way. The setup checks the PC first; the engine's compiled
+backends then determine its compute path ([where it runs](#where-it-runs)). `--model qwen4-ud-q4_k_xl` and
 `--qwen4moe-quant UD-Q4_K_XL` name the same quant, in any case; `--model qwen4` alone leaves it to the question.
 `--model-dir` takes the folder with the files (a split quant's part 1 is what the engine is given: `--model` in its
 config), and a dense Qwen4 file there is refused.
@@ -133,46 +134,46 @@ its standard speed test, and `--check --model qwen4` only checks the PC and prin
 
 ## What it suggests for a PC
 
-With no quant named, the setup suggests the largest of the 23 (up to UD-Q8_K_XL; BF16 is chosen by name only) whose
-main file fits the GPUs with room kept for the context - 6.5 GB beside a 32K context, half a GB more for every
-further 32K. The engram table never goes to a GPU: it stays in RAM, where only 16 of its rows are read per token.
-If no main file fits the GPUs, it suggests UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it,
-else the largest one that fits (plan section 6, D7). The starting points until plan step 9 measures them:
+With no quant named, the setup uses its fit planner to suggest a quant up to UD-Q8_K_XL; BF16 is chosen by name.
+The estimate accounts for the compute card, KV format, context, working memory and RAM headroom. It keeps at least
+a 256K context in the suggestion's fit calculation. The engram table remains on the host, with 16 rows read per token.
 
-| PC | The quant the setup suggests |
-| --- | --- |
-| one V100 32 GB | UD-Q4_K_XL, main file 24.7 GB |
-| two or three V100s, or a 192 GB unified-memory PC | UD-Q8_K_XL, 40.5 GB |
-| a 12 GB Arc B580 with 64 GB of RAM | UD-Q4_K_XL, part of the experts in RAM |
-
-Today the engine is on the CPU, where the question is RAM instead: the setup says how many GB of files there are
-against this PC's RAM, and what does not fit is read from the drive - the setup asks for a fast NVMe SSD there.
+In v1.2.5 the GPU backend computes on the first selected card: do not add several discrete cards' VRAM to predict
+which quant fits. The setup's `engine_cards()` follows that single-card scope. Experts that do not fit can use the
+host tiers; inspect actual expert placement and memory at startup rather than treating a download size as VRAM use.
+CPU fallback has a different RAM and throughput budget.
 
 ## Drafting
 
-Every main file carries the model's MTP block, and that block is the default drafter (plan section 6, D8). The 2.0 GB
-Q8_0 MTP file of the repo is the option (`--qwen4moe-mtp q8`); it becomes the default for some quants only if
-measurements show that it drafts better, which they have not. The setup takes `--drafting off`, `on` or `mtp`
+Every main file carries the model's MTP block, used by native MTP drafting (plan section 6, D8). The separately
+catalogued Q8_0 MTP file needs an engine with an external `--mtp` option; the v1.2.5 CLI does not advertise that
+option, so it must not be confused with the working in-model MTP block. The setup takes `--drafting off`, `on` or `mtp`
 (otherwise `auto`, so `--drafting off` skips it) and writes the choice into the config: `auto` is meant to measure once
 on this PC whether drafting pays and keep the answer in
 `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt`.
 
-Nothing drafts on this branch yet: the CPU backend drafts nothing, so whatever the flag, the start logs
-`drafting: off - the CPU backend drafts nothing (--drafting auto)`, `--cal-file` says "nothing to measure on the CPU
-backend", and INFO reports `spec=off mtp=0`.
+Native MTP drafting and prompt lookup are implemented. The engine accepts `--drafting off|mtp|lookup|mtp+lookup`
+as well as `auto` and `on`; a backend must expose the required draft capability. The CPU reference can also expose
+the loaded MTP block. Read the actual offered/accepted draft counters when comparing settings.
+
+The v1.2.5 multi-slot serving path is a separate limitation: `--parallel` above one does not instantiate the
+single-slot speculative decoder, even when INFO reports MTP enabled. An MTP capability flag alone therefore does
+not prove that a concurrent run drafted tokens. Qualify output parity and actual drafting for the chosen path.
 
 ## Pictures
 
 `mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16, and F32 (1.8 GB) doubles the size for no
 gain (plan section 6, D9). BF16, F32 and off are offered too (`--qwen4moe-vision`, `--no-vision`). The Qwen3-VL tower
-and the mmproj loader are in the engine and checked against llama.cpp's own outputs on tiny pictures, but the engine
-cannot be given an mmproj yet, so the setup's picture step writes "pictures: off - this engine reads no pictures
-yet: the model reads text only", and a picture sent to the server is refused.
+and the mmproj loader are in the engine; `--mmproj` and `--encode-image` are accepted options. The setup can write
+the projector into the config. Image generation additionally requires a backend that accepts embedding inputs:
+the CPU reference exposes that capability, while the v1.2.5 device backend rejects embedding rows. A text-only
+config or an unsupported backend should not be presented as a qualified vision run.
 
 ## Context and memory
 
-The default context is 32K - the engine starts at `min(32768, the trained context)`. The setup and the Models page
-offer 8K to 1M, and past 32K the page says untested: no longer context has been run end to end yet.
+The setup defaults to 128K context and Q8 KV, with choices from 8K to the model's native 1M. The standalone engine's
+fallback context is separate from the setup's explicit `--ctx` argument. A configured limit is not a measured
+quality result at that length. With several slots, distinguish the per-sequence limit from a shared token pool.
 
 The CPU reference keeps the whole conversation state in FP32: about 47 KB a token (the K and V of the ten attention
 layers, their raw indexer keys and the pooled keys) plus a fixed 63 MiB a conversation (the thirty DeltaNet states,
@@ -195,8 +196,8 @@ and `/health`.
   and Anthropic's thinking blocks. Four levels: off (also `none`, `minimal`, `no_think`), low, high (the model's own
   default) and max (`xhigh`); `medium` is read as high. The level is the system turn's "Reasoning effort is set to X."
   line. A thinking budget is closed at the end of a sentence or a line, not mid-word, and the answer goes on from
-  there; on this branch the server does the closing (the engine's own soft close, `think_soft`, is a later key -
-  [PROTOCOL.md](qwen4moe/PROTOCOL.md) 6.4).
+  there. The engine's native budget and soft-close keys are documented in
+  [PROTOCOL.md](qwen4moe/PROTOCOL.md).
 - **Sampling and stops**: temperature, top-p, top-k, min-p, the three penalties with `penalty_last_n`, `seed`,
   `logit_bias`, stop sequences and logprobs. Where an answer ends is llama.cpp's end set for the Qwen4 vocabulary
   (five ids by default: 248044 `<|endoftext|>`, 248046 `<|im_end|>`, and the FIM pad, repo and file-separator
@@ -210,34 +211,19 @@ and `/health`.
   `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends
   ([SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). A request without it gets the same tokens as
   with no direction file loaded.
-- The **loop guard** is on by default, as for every model; one answer at a time; audio is refused with a 400 ("audio
-  is not supported for Qwen4"), and pictures until the vision file reaches the engine.
+- The **loop guard** is on by default, as for every model; audio is refused with a 400 ("audio is not supported for
+  Qwen4"). Multiple conversation slots are available through `--parallel`; that does not itself guarantee batched
+  GPU computation. Picture support depends on the projector and the backend's embedding-input capability.
 
-## Not yet
+## Current limits
 
-**Being finished** - in progress, and they come before this engine merges:
+- **Multi-GPU:** the released v1.2.5 Qwen4 device backend uses one card. Layer splitting, tensor parallelism and
+  expert parallelism from separate author branches must not be described as released capabilities.
+- **Parallel drafting:** the multi-slot limitation described above is distinct from single-slot MTP and lookup.
+- **Vision and other backends:** compiled options are not evidence of an end-to-end hardware qualification;
+  check the backend's capabilities and the matching tests.
+- **Coverage:** a run with one quant or one context does not validate all 23 quants or a full 1M conversation.
 
-- **The GPU backends**: NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). The engine computes on the CPU today, and the
-  setup says so in one line whatever card the PC has.
-- **The real files**: no answer has come from a real quant yet - the tests run on the tiny GGUFs, and a real file is
-  read as far as its header. Every one of the 23 must load and answer before the merge (plan step 9, D3).
-- **Drafting**: the MTP block is read from every main file and `--drafting` is taken, but no token is drafted yet.
-- **Pictures**: the tower and the mmproj loader are here and tested, but the engine has no `--mmproj` flag yet.
-
-**These may follow the merge** (plan section 6, D3):
-
-- the networked part server;
-- the mixed AMD + NVIDIA helper GPU;
-- the aarch64 and ppc64le CPU lanes;
-- the check modes of plan 3A that are not here yet: `--multi-check`, `--marks-check` and `--spec-eval`, `--pack-info`;
-- drafting and pictures on Intel GPUs.
-
-**Also not on this branch:**
-
-- one answer at a time (`--parallel` takes a number; this build runs one conversation);
-- tensor parallel and expert parallel (`--tp`, `--ep`);
-- control vectors (`cvec`);
-- prompt-lookup (suffix n-gram) drafting;
-- another engram table, or the Q8_0 MTP file: `--qwen4moe-engram` and `--qwen4moe-mtp q8` need `--ple` and `--mtp` in
-  the engine's `--help`, and it has neither, so it reads the table in the quant's own last part and the MTP block of
-  the main file (the setup says so when one of them is asked for).
+Alternative PLE tables are accepted through `--ple`. A separate Q8_0 MTP file remains gated by the built engine's
+options: v1.2.5 has in-model MTP drafting but no external `--mtp` flag. [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md) retains
+the development plan; its pre-merge checklist is not a current feature matrix.
