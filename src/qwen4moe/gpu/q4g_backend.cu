@@ -358,6 +358,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (a.op == q4fb_moe_x && prompt_fast_ && gemmtc_ && gemm_env() == 0 && a.k0 > 1 && a.k0 == a.k_il &&
+            a.seq.T_cap * a.k_il >= 2048 && q4g_pf_tc_supported()) {
+            moe_x_.valid   = true;
+            moe_x_.x_ready = false;
+            moe_x_.dev     = l.dev;
+            moe_x_.l       = l;
+            moe_x_.fb      = a;
+            return;
+        }
+        moe_x_.valid = false;
+#endif
         pf_span pf(*this, l, PF_FB, a.seq.T_cap > 8);
         q4fb_launch(st(l), a);
     }
@@ -375,6 +387,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         // batched prompt switch (4.7) gates them as well: MAYA_Q4_GPU_PREFILL=0 leaves every prompt GEMM canonical
         const int  gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr && q4g_gemm_supported(a.w.type)) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            moe_x_.valid = false;
+#endif
 #if defined(Q4_GPU_HIP)
             // AMD: the prompt body serves every class, not only a mask class. A class the mask keeps canonical at a
             // decode step (the GDN's, whose fast GEMV does not clear the golden gate) has no fast path to prefer at a
@@ -459,11 +474,30 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const bool pf_ok = prompt_fast_ && g != 1 && a.T >= 2048;
 #else
             if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
-                const int64_t       ldk = (a.w.n_in + 31) & ~31;
+                const int64_t ldk = (a.w.n_in + 31) & ~31;
+                if (moe_x_.valid && moe_x_.dev == l.dev && a.x == moe_x_.fb.y && a.ldx == moe_x_.fb.n &&
+                    a.w.n_in == moe_x_.fb.n) {
+                    const int32_t       x_div  = moe_x_.fb.k0;
+                    const int32_t       x_rows = (a.T + x_div - 1) / x_div;
+                    q4a_mm              ax     = a;
+                    ax.x                       = moe_x_.fb.a;
+                    const q4g_tc_bufs & tb =
+                        tc_buf(l.dev, 0, (uint64_t) x_rows * (uint64_t) ldk, 0, (uint64_t) x_rows, 0, false);
+                    q4g_pf_tc(s, ax, tb, x_div, x_rows, moe_x_.x_ready);
+                    moe_x_.x_ready = true;
+                    return;
+                }
+                moe_x_.valid = false;
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
                 q4g_pf_tc(s, a, tb);
                 return;
+            }
+            if (moe_x_.valid && moe_x_.dev == l.dev && a.x == moe_x_.fb.y) {
+                if (!moe_x_.x_ready) {
+                    q4fb_launch(st(moe_x_.l), moe_x_.fb);
+                }
+                moe_x_.valid = false;
             }
             const bool pf_ok = prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
 #endif
@@ -1167,6 +1201,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     std::vector<q4g_tc_bufs> tc_;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    struct deferred_moe_x {
+        bool      valid   = false;
+        bool      x_ready = false;
+        int       dev     = -1;
+        q4_launch l{};
+        q4a_fb    fb{};
+    } moe_x_;
+#endif
 };
 
 }  // namespace
