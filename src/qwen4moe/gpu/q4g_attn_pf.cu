@@ -32,17 +32,20 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
         return false;
     }
-    static int ok = -1;
-    if (ok < 0) {
-        ok      = 0;
-        int dev = 0;
-        q4g_device_prop_t p{};
-        if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
-            q4k_wmma_amd_arch(p.gcnArchName)) {
-            ok = 1;
-        }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
     }
-    return ok == 1;
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    q4g_device_prop_t p{};
+    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) && q4k_wmma_amd_arch(p.gcnArchName);
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 #else
     (void) a;
     return false;
