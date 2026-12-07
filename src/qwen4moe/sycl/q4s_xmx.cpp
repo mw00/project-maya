@@ -40,14 +40,14 @@ constexpr size_t q4s_pf_tc_lds = 2u * ((size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR *
                                  (size_t) Q4_SYCL_PF_BN * sizeof(int32_t) + 256;
 
 template <bool Q_SPLIT> constexpr size_t q4s_attn_pf_lds() {
-    constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_HD * Q4_SYCL_APF_KSTR;
+    constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_BK * Q4_SYCL_APF_QSTR;
     constexpr size_t q_halfs   = (Q_SPLIT ? 2u : 1u) * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_QSTR;
-    constexpr size_t p_halfs   = 2u * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR;
+    constexpr size_t p_halfs   = (Q_SPLIT ? 2u : 1u) * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR;
     constexpr size_t wb_floats = (Q_SPLIT ? 2u : 1u) * 16u * 128u;
     return (kv_halfs + q_halfs + p_halfs) * sizeof(uint16_t) +
            (wb_floats + 3u * Q4_SYCL_APF_BM) * sizeof(float) +
-           (size_t) (Q4_SYCL_APF_BK * 3 + Q4_SYCL_APF_BQ * 3 + Q4_SYCL_APF_BQ + 4) * sizeof(int32_t) +
-           (size_t) (2 * Q4_SYCL_APF_BK) * sizeof(void *) + 256u;
+           (size_t) (Q4_SYCL_APF_BK * 3 + Q4_SYCL_APF_BQ * 3 + Q4_SYCL_APF_BQ * 3 + 4) * sizeof(int32_t) +
+           (size_t) (2 * Q4_SYCL_APF_BK + Q4_SYCL_APF_BQ) * sizeof(void *) + Q4_SYCL_APF_BK + 512u;
 }
 
 constexpr int32_t q4s_tc_slab_rows = 4096;
@@ -451,7 +451,10 @@ void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, si
 }
 
 bool q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a) {
-    if (a.kv.hd != Q4_SYCL_APF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_SYCL_APF_GRP || a.seq.T_cap < 16) {
+    if (a.kv.hd != Q4_SYCL_APF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_SYCL_APF_GRP || a.seq.T_cap < 9) {
+        return false;
+    }
+    if (a.kp != 0 && (a.kp < 0 || a.kp > Q4_SYCL_APF_BK || (Q4_SYCL_APF_BK % a.kp) != 0)) {
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
