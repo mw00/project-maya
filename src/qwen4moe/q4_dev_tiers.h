@@ -175,6 +175,7 @@ class q4_expert_tiers {
   private:
     struct table {
         const q4w_tensor *          t = nullptr;
+        int                         dev = 0;
         int                         layer = 0;
         uint64_t                    eb = 0;  // bytes of one expert
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
@@ -235,7 +236,7 @@ class q4_expert_tiers {
     std::vector<uint64_t>                 counts_seen_;  // counts_ at the last adapt
     std::vector<float>                    heat_;
     uint64_t                              adapt_routed0_[3] = {0, 0, 0};
-    uint8_t *                             scratch_ = nullptr;  // device memory, one expert of the largest layer
+    std::vector<uint8_t *>                scratch_;  // per-device scratch, one expert of the largest layer
     uint64_t                              promotions_ = 0;
     void                                  sync_tiers_to_plan();
 };

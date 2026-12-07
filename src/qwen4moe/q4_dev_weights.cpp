@@ -690,7 +690,28 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     const uint64_t embd_bytes = embd != nullptr && !w.output_tied ? alloc_bytes(*embd) : 0;
-    if (n_ldev > 1) {
+    if (n_ldev > 1 && !opt.layer_cuts.empty()) {
+        if ((int) opt.layer_cuts.size() + 1 != n_ldev) {
+            throw error("q4w_make_plan: layer_cuts has " + std::to_string(opt.layer_cuts.size()) +
+                        " entries, expected " + std::to_string(n_ldev - 1) + " for " + std::to_string(n_ldev) +
+                        " devices");
+        }
+        int prev = 0;
+        for (int c : opt.layer_cuts) {
+            if (c <= prev || c >= (int) p.n_layer) {
+                throw error("q4w_make_plan: --layer-split cutpoints must be strictly increasing in 1 .. " +
+                            std::to_string(p.n_layer - 1));
+            }
+            prev = c;
+        }
+        int d = 0;
+        for (uint32_t il = 0; il < p.n_layer; ++il) {
+            while (d < (int) opt.layer_cuts.size() && (int) il >= opt.layer_cuts[(size_t) d]) {
+                ++d;
+            }
+            p.layer_dev[il] = d;
+        }
+    } else if (n_ldev > 1) {
         std::vector<double> share((size_t) n_ldev, 0.0);
         for (int d = 0; d < n_ldev; ++d) {
             if (!opt.split.empty()) {

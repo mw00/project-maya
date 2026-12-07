@@ -386,6 +386,11 @@ struct q4_fwd {
     const q4_state_layout * sl  = nullptr;
     const q4_kv_layout *    kl  = nullptr;
     q4_launch               L;
+    // Pipeline layer-split stage bounds (defaults cover the full trunk for 1-GPU / EP / TP)
+    int32_t                 stage_il0   = 0;
+    int32_t                 stage_il1   = -1;    // < 0: hp.n_layer
+    bool                    stage_first = true;  // run embedding (q4fb_embed)
+    bool                    stage_last  = true;  // run last_h, head, output, argmax, mtp_block
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
     uint32_t                fast = 0;       // q4fast_* classes on the fast path (0: canonical/--repeatable)
@@ -570,3 +575,5 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);
+// The device residual stream buffer B_RES ([T_cap][hc_dim] floats; used for inter-stage handoff in layer-split mode).
+float * q4_dev_forward_res(q4_fwd & f);

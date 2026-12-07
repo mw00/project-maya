@@ -322,6 +322,8 @@ namespace q4 {
 // owner adds them there.
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
+    bool               layer_split  = false;          // pipeline layer split across devices (--layer-split)
+    std::vector<int>   layer_cuts;                    // exact first-layer index for each device 1..N-1 (empty: auto/split)
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;

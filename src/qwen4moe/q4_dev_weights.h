@@ -162,6 +162,7 @@ struct q4w_options {
     // weight bytes each device may take (free memory minus the reserve, the KV pages and the scratch: the caller's
     // sum); empty: one device without a limit
     std::vector<uint64_t> budget;
+    std::vector<int>      layer_cuts; // exact first-layer index for each device 1..n_layer_dev-1 (empty: auto/split)
     std::vector<float>    split;      // layer split proportions per device (empty: by budget, 6.1)
     std::vector<uint64_t> max_alloc;  // the largest allocation per device (empty or 0: no limit)
     bool                  mtp = false;  // plan the MTP block too (the reference's L_all = n_layer_all)

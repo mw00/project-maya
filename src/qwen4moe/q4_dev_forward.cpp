@@ -1130,7 +1130,7 @@ struct runner {
 
     // ---- PLE (q4_ref.cpp ple_layer)
     void ple(const q4w_layer & L) {
-        if (batch == nullptr && f.L.dev == 0) {
+        if (batch == nullptr && (f.L.dev == 0 || f.htp.empty())) {
             const float * emb = reinterpret_cast<const float *>(f.rec + st.off_ple);
             if ((st.flags & 128u) != 0u && f.fb != nullptr) {
                 const q4_launch Lc{ f.L.dev, q4_queue_copy };
@@ -5041,7 +5041,7 @@ struct runner {
                         c.k0     = P1.row0;
                         f.fb->fb(f.L, c);
                     }
-                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(f.L.dev)) {
                         f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
                                           f.argmax_out[0]);
                     }
@@ -5252,7 +5252,7 @@ struct runner {
                     hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{},
                            0, B(B_CUR), nullptr);
                     mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
-                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+                    if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(f.L.dev)) {
                         f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
                                           f.argmax_out[0]);
                     }
@@ -5265,30 +5265,35 @@ struct runner {
             f.ops->graph_launch(f.L, *lg.tail);
             return;
         }
+        const uint32_t il0 = (uint32_t) std::max<int32_t>(0, f.stage_il0);
+        const uint32_t il1 =
+            (f.stage_il1 >= 0 && (uint32_t) f.stage_il1 <= hp.n_layer) ? (uint32_t) f.stage_il1 : hp.n_layer;
         if (batch == nullptr && !(st.flags & q4_step_repeatable)) {
             stage_pipe.init(f, hp, T);
         }
-        q4a_fb e = fb0(q4fb_embed);
-        e.n      = (int32_t) d.E;
-        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
-        e.y      = B(B_RES);
-        f.fb->fb(f.L, e);
+        if (f.stage_first) {
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
+        }
         if (batch == nullptr && f.cell_pos != nullptr) {
             cell_pos();
         }
         capturing                 = f.ablate && q4::ablate_capture_on();
         cap_res                   = capturing && q4::ablate_capture_res();
         const bool can_fuse_comb  = (batch == nullptr && !f.ablate && !f.steer[0].on && !f.steer[1].on && f.tap_layers.empty());
-        uint32_t   res_bf16_start = 0;
-        for (uint32_t il = 1; il < hp.n_layer; ++il) {
+        uint32_t   res_bf16_start = il0;
+        for (uint32_t il = il0 + 1; il < il1; ++il) {
             if (V.layers[il].ple) {
                 res_bf16_start = il;
             }
         }
         bool res_bf16 = can_fuse_comb && f.fast && T >= 64 && f.fb != nullptr &&
                         f.fb->hc_fast_supported(f.L.dev) && d.E == 2048 && d.hc == 4 &&
-                        res_bf16_start + 1 < hp.n_layer;
-        for (uint32_t il = res_bf16_start; res_bf16 && il < hp.n_layer; ++il) {
+                        res_bf16_start + 1 < il1;
+        for (uint32_t il = res_bf16_start; res_bf16 && il < il1; ++il) {
             const q4w_layer & L  = V.layers[il];
             const bool        fi = L.hc_ffn_inj.data != nullptr;
             if (!can_hc_bf16_fast(T, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, fi) ||
@@ -5307,7 +5312,7 @@ struct runner {
         }
         bool       attn_norm_done = false;
         bool       attn_inj_done  = false;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        for (uint32_t il = il0; il < il1; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
@@ -5382,7 +5387,7 @@ struct runner {
             moe((int) il, L);
             ablate_write(il);                      // the MoE write
             steer(1, (int) il, B(B_BLK), T, d.E);  // ... and legacy steer hook
-            if (can_fuse_comb && il + 1 < hp.n_layer && !V.layers[il + 1].ple) {
+            if (can_fuse_comb && il + 1 < il1 && !V.layers[il + 1].ple) {
                 const q4w_layer & N       = V.layers[il + 1];
                 const bool        nxt_inj = N.hc_attn_inj.data != nullptr;
                 const bool        nxt_pp =
@@ -5422,7 +5427,7 @@ struct runner {
                 } else {
                     hc_combine();
                 }
-            } else if (res_bf16 && il + 1 == hp.n_layer) {
+            } else if (res_bf16 && il + 1 == il1) {
                 q4a_norm na{};
                 na.x        = B(B_RES);
                 na.ldx      = (int32_t) d.E;
@@ -5441,6 +5446,9 @@ struct runner {
             steer(0, (int) il, B(B_RES), T * d.hc, d.E);  // the control vector on every residual stream
         }
         stage_pipe.finish();
+        if (!f.stage_last) {
+            return;
+        }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
         if (batch != nullptr) {
@@ -5489,7 +5497,7 @@ struct runner {
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    B(B_CUR), nullptr);
             mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
-            if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(0)) {
+            if (f.argmax_only && f.argmax_out[0] != nullptr && f.fb->argmax_supported(f.L.dev)) {
                 f.fb->argmax_rows(f.L, f.logits, st.n_out, (int32_t) hp.n_vocab, (int32_t) hp.n_vocab, 0,
                                   f.argmax_out[0]);
             }
@@ -5662,7 +5670,7 @@ struct runner {
         }
         if (h_out != nullptr) {
             const q4_wdesc & W = f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
-            if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(0)) {
+            if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(f.L.dev)) {
                 const bool tp2_short = W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 &&
                                        W.tp->parts[0].row0 == 0 && draft_vocab > 0 &&
                                        draft_vocab <= W.tp->parts[0].rows && (draft_vocab % 128) == 0 &&
@@ -5924,6 +5932,13 @@ float * q4_dev_mtp_h(q4_fwd & f, int which) {
         return nullptr;
     }
     return f.buf[(size_t) B_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
+}
+
+float * q4_dev_forward_res(q4_fwd & f) {
+    if ((int) f.buf.size() != B_N) {
+        return nullptr;
+    }
+    return f.buf[(size_t) B_RES];
 }
 
 void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, bool top_only,

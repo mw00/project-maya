@@ -270,7 +270,9 @@ struct args {
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
-    std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: expert parallel)
+    std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: EP, TP, or layer split)
+    bool                     layer_split = false;  // --layer-split auto|L1[,L2,...]|off
+    std::vector<double>      layer_split_vals;
     double                   vram_gb      = 0.0;  // --reserve-gb: VRAM left free on the card, GiB (0: backend default)
     int                      kv_streaming = -1;  // --kv-streaming auto|on|off (a GPU backend's)
     int                      tp           = 1;   // --tp N: tensor parallel over the first N of --gpus
@@ -391,7 +393,8 @@ const char * const USAGE =
     "  --tp N                   tensor parallel over the first N of --gpus: the attention and linear layers' heads\n"
     "                           (each GPU its heads' K/V and state) and the output head's rows (where the heads\n"
     "                           cannot split, the large dense matrices' rows); the routed experts as with --gpus\n"
-    "  --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --reserve-gb G           VRAM reserve left free per GPU in GiB\n"
+    "  --layer-split auto|L[,L..]|off  pipeline layer split across --gpus (auto: by free VRAM; L: first layer of each later GPU)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -801,6 +804,28 @@ std::string parse_args(int argc, char ** argv, args & a) {
                     }
                     a.gpus.push_back((int) n);
                     at = c + 1;
+                }
+            }
+            if (f == "--layer-split") {
+                a.layer_split_vals.clear();
+                if (v == "auto") {
+                    a.layer_split = true;
+                } else if (v == "off" || v == "none" || v == "ep") {
+                    a.layer_split = false;
+                } else {
+                    size_t at = 0;
+                    while (at <= v.size()) {
+                        const size_t      c   = std::min(v.find(',', at), v.size());
+                        const std::string x   = v.substr(at, c - at);
+                        char *            end = nullptr;
+                        const double      val = std::strtod(x.c_str(), &end);
+                        if (x.empty() || end != x.c_str() + x.size() || !std::isfinite(val) || val <= 0.0) {
+                            return "--layer-split needs auto, off, or comma-separated positive layer cutpoints/weights";
+                        }
+                        a.layer_split_vals.push_back(val);
+                        at = c + 1;
+                    }
+                    a.layer_split = true;
                 }
             }
             a.gpu_only.push_back(f + " " + v);
@@ -1290,9 +1315,60 @@ int run(int argc, char ** argv) {
             if (a.vram_gb > 0.0) {  // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
-            g.devices       = a.gpus;  // two or more: the routed experts spread over them (expert parallel)
+            g.devices       = a.gpus;  // two or more: expert parallel, tensor parallel, or layer split
             g.kv_streaming  = a.kv_streaming;
             g.tp            = a.tp;
+            if (a.tp > 1 && a.layer_split && !a.layer_split_vals.empty()) {
+                throw q4::error("--layer-split with explicit layers cannot be combined with --tp");
+            }
+            if (a.layer_split && a.tp <= 1) {
+                const int n_g = !a.gpus.empty() ? (int) a.gpus.size() : (probed_ops ? probed_ops->n_devices() : 1);
+                if (n_g > 1) {
+                    g.layer_split = true;
+                    const int nl  = (int) mm.hp().n_layer;
+                    if (!a.layer_split_vals.empty()) {
+                        if ((int) a.layer_split_vals.size() == n_g - 1) {
+                            int prev = 0;
+                            for (double val : a.layer_split_vals) {
+                                const int c = (int) val;
+                                if ((double) c != val || c <= prev || c >= nl) {
+                                    throw q4::error("--layer-split: expected " + std::to_string(n_g - 1) +
+                                                    " strictly increasing first layers in 1 .. " +
+                                                    std::to_string(nl - 1));
+                                }
+                                g.layer_cuts.push_back(c);
+                                prev = c;
+                            }
+                        } else if ((int) a.layer_split_vals.size() == n_g) {
+                            bool all_int = true;
+                            int  sum_int = 0;
+                            for (double val : a.layer_split_vals) {
+                                const int c = (int) val;
+                                if ((double) c != val || c < 1) {
+                                    all_int = false;
+                                } else {
+                                    sum_int += c;
+                                }
+                            }
+                            if (all_int && sum_int == nl) {
+                                int acc = 0;
+                                for (int i = 0; i < n_g - 1; ++i) {
+                                    acc += (int) a.layer_split_vals[(size_t) i];
+                                    g.layer_cuts.push_back(acc);
+                                }
+                            } else {
+                                for (double val : a.layer_split_vals) {
+                                    g.split.push_back((float) val);
+                                }
+                            }
+                        } else {
+                            throw q4::error("--layer-split: expected auto, off, " + std::to_string(n_g - 1) +
+                                            " first-layer cutpoints, or " + std::to_string(n_g) +
+                                            " proportions/counts for " + std::to_string(n_g) + " GPUs");
+                        }
+                    }
+                }
+            }
             g.kv_resident   = a.kv_resident;
             g.adapt_every   = a.adapt_every;
             g.profile       = a.profile;
