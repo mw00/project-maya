@@ -618,7 +618,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     std::vector<uint64_t> tp_need((size_t) p.n_dev, 0);
 
     // ---- fast-mode BF16 -> T_I8G128 quantization for large non-expert dense matrices (never when repeatable)
-    if (opt.fast_i8_dense && p.n_dev == 1 && opt.tp == 1) {
+    if (opt.fast_i8_dense &&
+        ((p.n_dev == 1 && opt.tp == 1) || (p.n_dev == 2 && opt.tp == 2 && p.head_tp == 2 && opt.tp_rows < 2))) {
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.experts || e.t == w.tok_embd || e.t == w.output ||
                 e.t == w.mtp_output || !e.tp_parts.empty() || e.head_split || e.ep_sh != 0 || e.ep_sym) {
@@ -1045,18 +1046,27 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             if (ig == by_data.end() || iu == by_data.end() || id == by_data.end()) {
                 continue;
             }
+            if (id->second->i8_dense && (nsh % 256) != 0) {
+                continue;
+            }
+            const uint64_t d_hb = id->second->i8_dense
+                                      ? (uint64_t) id->second->t->ne[1] * q4::i8g128_row_bytes(nsh / 2)
+                                      : id->second->bytes / 2;
             sh_list.push_back({ig->second, 1});
             sh_list.push_back({iu->second, 1});
             sh_list.push_back({id->second, 2});
             sh_dev1 += round_up(ig->second->bytes / 2, k_align) + round_up(iu->second->bytes / 2, k_align) +
-                       round_up(id->second->bytes / 2, k_align);
-            sh_dev0 += round_up(id->second->bytes / 2, k_align);
+                       round_up(d_hb, k_align);
+            sh_dev0 += round_up(d_hb, k_align);
         }
         if (!sh_list.empty() && (room[0] == UINT64_MAX || sh_dev0 + (256ull << 20) <= room[0]) &&
             (room[1] == UINT64_MAX || sh_dev1 + (256ull << 20) <= room[1])) {
             for (const auto & pr : sh_list) {
                 pr.first->ep_sh = pr.second;
-                const uint64_t hb = round_up(pr.first->bytes / 2, k_align);
+                const uint64_t raw_hb = (pr.second == 2 && pr.first->i8_dense)
+                                            ? (uint64_t) pr.first->t->ne[1] * q4::i8g128_row_bytes(pr.first->t->ne[0] / 2)
+                                            : pr.first->bytes / 2;
+                const uint64_t hb = round_up(raw_hb, k_align);
                 p.dev_bytes[1] += hb;
                 if (pr.second == 2) {
                     p.dev_bytes[0] += hb;
@@ -1650,51 +1660,90 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 pt.w.fq   = &p.fq_descs.back();
             }
         }
-        uint64_t i8_pool = 0;
-        std::vector<q4w_tensor *> i8_list;
-        std::vector<uint64_t>     i8_offs;
+        struct i8_job {
+            q4w_tensor * e;
+            uint8_t      kind;  // 0: full dev==d, 1: d==0 ep_sh==2 lo, 2: d==1 ep_sh==1 hi, 3: d==1 ep_sh==2 hi, 4: d==1 ep_sym
+            uint64_t     off;
+            uint64_t     bytes;
+        };
+        uint64_t             i8_pool = 0;
+        std::vector<i8_job>  i8_jobs;
         for (q4w_tensor & e : p.tensors) {
-            if (e.kind == q4w_kind::raw && e.dev == d && !e.experts && e.tp_parts.empty() && !e.head_split &&
-                (e.i8_dense || e.bf16_dense)) {
-                i8_list.push_back(&e);
-                i8_offs.push_back(i8_pool);
+            if (e.kind != q4w_kind::raw || e.experts || !e.tp_parts.empty() || e.head_split ||
+                !(e.i8_dense || e.bf16_dense)) {
+                continue;
+            }
+            if (e.dev == d) {
+                i8_jobs.push_back(i8_job{&e, 0, i8_pool, e.bytes});
+                i8_pool += round_up(e.bytes, k_align);
+            }
+            if (d == 0 && e.ep_sh == 2) {
+                const uint64_t hb = e.i8_dense ? (uint64_t) e.t->ne[1] * q4::i8g128_row_bytes(e.t->ne[0] / 2) : e.bytes / 2;
+                i8_jobs.push_back(i8_job{&e, 1, i8_pool, hb});
+                i8_pool += round_up(hb, k_align);
+            } else if (d == 1 && e.ep_sh == 1) {
+                const uint64_t hb = e.bytes / 2;
+                i8_jobs.push_back(i8_job{&e, 2, i8_pool, hb});
+                i8_pool += round_up(hb, k_align);
+            } else if (d == 1 && e.ep_sh == 2) {
+                const uint64_t hb = e.i8_dense ? (uint64_t) e.t->ne[1] * q4::i8g128_row_bytes(e.t->ne[0] / 2) : e.bytes / 2;
+                i8_jobs.push_back(i8_job{&e, 3, i8_pool, hb});
+                i8_pool += round_up(hb, k_align);
+            } else if (d == 1 && e.ep_sym) {
+                i8_jobs.push_back(i8_job{&e, 4, i8_pool, e.bytes});
                 i8_pool += round_up(e.bytes, k_align);
             }
         }
         if (i8_pool > 0) {
             std::vector<uint8_t> i8_img((size_t) i8_pool, 0u);
             uint8_t *            i8_base = take(d, i8_pool);
-            for (size_t idx = 0; idx < i8_list.size(); ++idx) {
-                i8_list[idx]->dptr = i8_base + i8_offs[idx];
+            for (const i8_job & jb : i8_jobs) {
+                uint8_t * dst = i8_base + jb.off;
+                if (jb.kind == 0) {
+                    jb.e->dptr = dst;
+                } else if (jb.kind == 1) {
+                    jb.e->sh_lo_dptr = dst;
+                } else {
+                    jb.e->ep_copy.resize((size_t) p.n_dev, nullptr);
+                    jb.e->ep_copy[1] = dst;
+                }
             }
             const unsigned n_thr = std::min<unsigned>(
-                (unsigned) i8_list.size(),
+                (unsigned) i8_jobs.size(),
                 std::max<unsigned>(1u, std::min<unsigned>(12u, std::thread::hardware_concurrency())));
             auto worker = [&](unsigned tid) {
-                for (size_t idx = tid; idx < i8_list.size(); idx += n_thr) {
-                    const q4w_tensor & e     = *i8_list[idx];
-                    const int64_t      n_in  = e.t->ne[0];
-                    const int64_t      n_out = e.t->ne[1];
-                    uint8_t *          dbase = i8_img.data() + i8_offs[idx];
+                for (size_t idx = tid; idx < i8_jobs.size(); idx += n_thr) {
+                    const i8_job &     jb       = i8_jobs[idx];
+                    const q4w_tensor & e        = *jb.e;
+                    const int64_t      n_in     = e.t->ne[0];
+                    const int64_t      n_out    = e.t->ne[1];
+                    const int64_t      row0     = (jb.kind == 2) ? (n_out / 2) : 0;
+                    const int64_t      rows     = (jb.kind == 2) ? (n_out / 2) : n_out;
+                    const int64_t      col0     = (jb.kind == 3) ? (n_in / 2) : 0;
+                    const int64_t      cols     = (jb.kind == 1 || jb.kind == 3) ? (n_in / 2) : n_in;
+                    uint8_t *          dbase    = i8_img.data() + jb.off;
                     if (e.bf16_dense) {
                         const uint32_t * src = reinterpret_cast<const uint32_t *>(e.t->data);
                         uint16_t *       dst = reinterpret_cast<uint16_t *>(dbase);
-                        const int64_t    tot = n_in * n_out;
-                        for (int64_t i = 0; i < tot; ++i) {
-                            const uint32_t u = src[i];
-                            const uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
-                            dst[i]           = (uint16_t) (r >> 16);
+                        for (int64_t r = 0; r < rows; ++r) {
+                            const uint32_t * srow = src + (row0 + r) * n_in + col0;
+                            uint16_t *       drow = dst + r * cols;
+                            for (int64_t c = 0; c < cols; ++c) {
+                                const uint32_t u = srow[c];
+                                const uint32_t k = u + 0x7FFFu + ((u >> 16) & 1u);
+                                drow[c]          = (uint16_t) (k >> 16);
+                            }
                         }
                         continue;
                     }
-                    const int64_t      ng    = n_in / 128;
-                    const uint64_t     rb    = q4::i8g128_row_bytes(n_in);
-                    const uint16_t *   src   = reinterpret_cast<const uint16_t *>(e.t->data);
-                    for (int64_t r = 0; r < n_out; ++r) {
-                        const uint16_t * srow = src + r * n_in;
+                    const int64_t    ng  = cols / 128;
+                    const uint64_t   rb  = q4::i8g128_row_bytes(cols);
+                    const uint16_t * src = reinterpret_cast<const uint16_t *>(e.t->data);
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const uint16_t * srow = src + (row0 + r) * n_in + col0;
                         uint8_t *        drow = dbase + (uint64_t) r * rb;
                         int8_t *         qw   = reinterpret_cast<int8_t *>(drow);
-                        float *          sw   = reinterpret_cast<float *>(drow + n_in);
+                        float *          sw   = reinterpret_cast<float *>(drow + cols);
                         for (int64_t g = 0; g < ng; ++g) {
                             const uint16_t * sg = srow + g * 128;
                             float            fv[128];
@@ -1772,6 +1821,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw) {
                 continue;
+            }
+            if ((e.i8_dense || e.bf16_dense) && (e.ep_sh != 0 || e.ep_sym)) {
+                continue;  // already quantized/packed and uploaded in i8_pool above
             }
             if (d == 0 && e.ep_sh == 2) {
                 const uint64_t rows   = (uint64_t) e.t->ne[1];
@@ -1975,13 +2027,21 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         if (h.down_sh.data != nullptr) {
             const auto it = raw.find(h.down_sh.data);
             if (it != raw.end() && it->second->ep_sh == 2 && it->second->sh_lo_dptr != nullptr) {
-                L.down_sh_lo           = h.down_sh;
-                L.down_sh_lo.data      = it->second->sh_lo_dptr;
-                L.down_sh_lo.n_in      = h.down_sh.n_in / 2;
-                L.down_sh_lo.row_bytes = h.down_sh.row_bytes / 2;
-                L.down_sh_lo.experts   = nullptr;
-                L.down_sh_lo.fq        = nullptr;
-                L.down_sh_lo.tp        = nullptr;
+                L.down_sh_lo         = h.down_sh;
+                L.down_sh_lo.data    = it->second->sh_lo_dptr;
+                L.down_sh_lo.n_in    = h.down_sh.n_in / 2;
+                L.down_sh_lo.experts = nullptr;
+                L.down_sh_lo.fq      = nullptr;
+                L.down_sh_lo.tp      = nullptr;
+                if (it->second->i8_dense) {
+                    L.down_sh_lo.type      = q4::T_I8G128;
+                    L.down_sh_lo.row_bytes = q4::i8g128_row_bytes(L.down_sh_lo.n_in);
+                } else if (it->second->bf16_dense) {
+                    L.down_sh_lo.type      = q4::T_BF16;
+                    L.down_sh_lo.row_bytes = (uint64_t) L.down_sh_lo.n_in * 2u;
+                } else {
+                    L.down_sh_lo.row_bytes = h.down_sh.row_bytes / 2;
+                }
             }
         }
         p.dev.layers.push_back(L);
@@ -2026,7 +2086,15 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             if (it->second->ep_sh == 1) {
                 v.n_out = h.n_out / 2;
             } else if (it->second->ep_sh == 2) {
-                v.n_in      = h.n_in / 2;
+                v.n_in = h.n_in / 2;
+            }
+            if (it->second->i8_dense) {
+                v.type      = q4::T_I8G128;
+                v.row_bytes = q4::i8g128_row_bytes(v.n_in);
+            } else if (it->second->bf16_dense) {
+                v.type      = q4::T_BF16;
+                v.row_bytes = (uint64_t) v.n_in * 2u;
+            } else if (it->second->ep_sh == 2) {
                 v.row_bytes = h.row_bytes / 2;
             }
             return v;
@@ -2073,6 +2141,13 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             v.data    = it->second->ep_copy[1];
             v.experts = nullptr;
             v.tp      = nullptr;
+            if (it->second->i8_dense) {
+                v.type      = q4::T_I8G128;
+                v.row_bytes = q4::i8g128_row_bytes(v.n_in);
+            } else if (it->second->bf16_dense) {
+                v.type      = q4::T_BF16;
+                v.row_bytes = (uint64_t) v.n_in * 2u;
+            }
             v.fq      = it->second->fq_host != nullptr && it->second->fq_dev.size() > 1 ? it->second->fq_dev[1] : nullptr;
             return v;
         };

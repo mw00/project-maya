@@ -137,9 +137,10 @@ struct q4g_ops_base::impl {
         q4g_stream_t q[q4_n_queues] = {};
     };
     struct ev_entry {
-        q4g_event_t e    = nullptr;
-        int         dev  = -1;
-        bool        live = false;
+        q4g_event_t e        = nullptr;
+        int         dev      = -1;
+        bool        live     = false;
+        bool        from_cap = false;
     };
     struct graph_entry {
         q4g_graph_exec_t x    = nullptr;
@@ -155,7 +156,8 @@ struct q4g_ops_base::impl {
 
     std::vector<dev_ctx>             devs;
     std::vector<ev_entry>            evs;
-    std::vector<std::vector<int>>    ev_idle;  // per device: recorded-and-freed events, reused
+    std::vector<std::vector<int>>    ev_idle;      // per device: recorded-and-freed events, reused
+    std::vector<std::vector<int>>    ev_cap_held;  // per device: events recorded during graph capture, recycled at graph_end
     std::vector<graph_entry>         graphs;
     std::vector<int>                 graph_idle;
 
@@ -399,6 +401,7 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
     try {
         p_->devs.resize(ids.size());
         p_->ev_idle.resize(ids.size());
+        p_->ev_cap_held.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
             impl::dev_ctx & d = p_->devs[i];
             d.rt              = ids[i];
@@ -739,8 +742,9 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
 
 int q4g_ops_base::event_record(const q4_launch & l) {
     impl::seg_guard    sg(*p_, false);
-    const q4g_stream_t s    = p_->native(l);
-    std::vector<int> & idle = p_->ev_idle[(size_t) l.dev];
+    const q4g_stream_t s      = p_->native(l);
+    const bool         in_cap = impl::capturing(s);
+    std::vector<int> & idle   = p_->ev_idle[(size_t) l.dev];
     int                h;
     if (!idle.empty()) {
         h = idle.back();
@@ -749,14 +753,15 @@ int q4g_ops_base::event_record(const q4_launch & l) {
         q4g_event_t e = nullptr;
         Q4G_CTX(Q4G(EventCreateWithFlags)(&e, Q4G(EventDisableTiming)));
         h = (int) p_->evs.size();
-        p_->evs.push_back(impl::ev_entry{ e, l.dev, false });
+        p_->evs.push_back(impl::ev_entry{ e, l.dev, false, false });
     }
     const q4g_error_t e = Q4G(EventRecord)(p_->evs[(size_t) h].e, s);
     if (e != Q4G(Success)) {
         idle.push_back(h);
         Q4G_CTX(e);
     }
-    p_->evs[(size_t) h].live = true;
+    p_->evs[(size_t) h].live     = true;
+    p_->evs[(size_t) h].from_cap = in_cap;
     return h;
 }
 
@@ -789,7 +794,11 @@ void q4g_ops_base::event_free(int ev) {
     }
     impl::ev_entry & e = p_->evs[(size_t) ev];
     e.live             = false;
-    p_->ev_idle[(size_t) e.dev].push_back(ev);
+    if (e.from_cap) {
+        p_->ev_cap_held[(size_t) e.dev].push_back(ev);
+    } else {
+        p_->ev_idle[(size_t) e.dev].push_back(ev);
+    }
 }
 
 void q4g_ops_base::sync(const q4_launch & l) {
@@ -844,7 +853,21 @@ void q4g_ops_base::graph_begin(const q4_launch & l) {
 int q4g_ops_base::graph_end(const q4_launch & l) {
     const q4g_stream_t s = p_->native(l);
     q4g_graph_t        g = nullptr;
-    Q4G_CTX(Q4G(StreamEndCapture)(s, &g));
+    const q4g_error_t  ce = Q4G(StreamEndCapture)(s, &g);
+    auto & held = p_->ev_cap_held[(size_t) l.dev];
+    for (int h : held) {
+        impl::ev_entry & ev = p_->evs[(size_t) h];
+        if (ev.e != nullptr) {
+            (void) Q4G(EventDestroy)(ev.e);
+            ev.e = nullptr;
+        }
+        ev.from_cap = false;
+        if (Q4G(EventCreateWithFlags)(&ev.e, Q4G(EventDisableTiming)) == Q4G(Success)) {
+            p_->ev_idle[(size_t) l.dev].push_back(h);
+        }
+    }
+    held.clear();
+    Q4G_CTX(ce);
     q4g_graph_exec_t  x = nullptr;
     const q4g_error_t e = q4g_graph_instantiate(&x, g);
     (void) Q4G(GraphDestroy)(g);

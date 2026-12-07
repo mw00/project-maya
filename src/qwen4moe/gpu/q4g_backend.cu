@@ -2460,7 +2460,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void gdn_scan_out_dec(const q4_launch & l, const q4a_gdn & a) override {
         q4a_check_gdn(a, "scan");
-        if (n_cu(l.dev) >= 48 && a.S == 128 && a.Hv <= 64) {
+        if ((n_cu(l.dev) >= 48 || 2 * a.Hv <= n_cu(l.dev)) && a.S == 128 && a.Hv <= 64) {
             const uint64_t need = (uint64_t) 8 * (uint64_t) a.Hv * 128u + (uint64_t) 8 * (uint64_t) a.Hv * 8u +
                                   (uint64_t) a.Hv;
             float * tmp = grow_zero(gdn_dec_, gdn_decn_, l.dev, need);
@@ -3604,7 +3604,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
-        if (q4g_nv_only && prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr && q4g_gdn_wy_tc_supported(a)) {
+        if (q4g_nv_only && prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr &&
+            a.snap_base == nullptr && q4g_gdn_wy_tc_supported(a)) {
             const uint64_t per_ch  = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
             const uint64_t need_f  = q4a_gdn_wy_floats(a.Hv, a.S, a.seq.T_cap);
             const uint64_t req_w   = std::min<uint64_t>(need_f * 2u, 32ULL << 20);

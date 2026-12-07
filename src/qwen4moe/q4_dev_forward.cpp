@@ -1376,7 +1376,7 @@ struct runner {
                 q4a_gdn ga{};
                 ga.seq.step     = reinterpret_cast<const q4_step *>(X.rec);
                 ga.seq.rec      = X.rec;
-                ga.seq.T_cap    = f.T_cap;
+                ga.seq.T_cap    = (int32_t) T;
                 ga.st.base       = X.state;
                 ga.st.slot_bytes = f.htp_sl->slot_bytes;
                 ga.st.off        = f.htp_sl->conv[(size_t) il];
@@ -1434,20 +1434,28 @@ struct runner {
                         ga.snap_base   = f.spec_snap_htp[(size_t) k];
                         ga.snap_stride = f.htp_sl->slot_bytes;
                     }
-                    f.ops->gdn_conv(f.L, ga);
-                    f.ops->gdn_prep(f.L, ga);
-                    if (f.fast && T >= 32 && ga.S <= 128) {
-                        q4a_gdn gw     = ga;
-                        gw.seq.T_cap   = (int32_t) T;
-                        const bool fo  = ga.S == 128 && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
-                        gw.fuse_out    = fo ? 1u : 0u;
-                        f.ops->gdn_wy(f.L, gw);
-                        if (!fo) {
+                    const bool dec_gdn_fast = f.fast && T <= 8 && ga.S == 128 && ga.dc == 4 && ga.Hv > 0 &&
+                                              ga.Hv <= 128 && ga.x_raw == nullptr && f.fb != nullptr &&
+                                              f.fb->hc_fast_supported(f.L.dev);
+                    if (dec_gdn_fast) {
+                        f.fb->gdn_conv_prep_dec(f.L, ga);
+                        f.fb->gdn_scan_out_dec(f.L, ga);
+                    } else {
+                        f.ops->gdn_conv(f.L, ga);
+                        f.ops->gdn_prep(f.L, ga);
+                        if (f.fast && T >= 32 && ga.S <= 128) {
+                            q4a_gdn gw     = ga;
+                            gw.seq.T_cap   = (int32_t) T;
+                            const bool fo  = ga.S == 128 && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+                            gw.fuse_out    = fo ? 1u : 0u;
+                            f.ops->gdn_wy(f.L, gw);
+                            if (!fo) {
+                                f.ops->gdn_out(f.L, ga);
+                            }
+                        } else {
+                            f.ops->gdn_scan(f.L, ga);
                             f.ops->gdn_out(f.L, ga);
                         }
-                    } else {
-                        f.ops->gdn_scan(f.L, ga);
-                        f.ops->gdn_out(f.L, ga);
                     }
                 }
             }
@@ -4220,6 +4228,8 @@ struct runner {
             }
             if (V.ba.data != nullptr) {
                 mm(V.ba, in, d.E, T, X.ba, ldb);
+            } else if (T <= 8) {
+                mm_fused(in, d.E, T, {mm_job{&V.beta, X.ba, ldb}, mm_job{&V.alpha, X.ba + Hvl, ldb}}, q4fast_gdn);
             } else {
                 mm(V.beta, in, d.E, T, X.ba, ldb);
                 mm(V.alpha, in, d.E, T, X.ba + Hvl, ldb);
@@ -4227,7 +4237,7 @@ struct runner {
             q4a_gdn ga{};
             ga.seq.step      = reinterpret_cast<const q4_step *>(X.rec);
             ga.seq.rec       = X.rec;
-            ga.seq.T_cap     = f.T_cap;
+            ga.seq.T_cap     = (int32_t) T;
             ga.st.base       = X.state;
             ga.st.slot_bytes = f.htp_sl->slot_bytes;
             ga.st.off        = f.htp_sl->conv[(size_t) il];
@@ -4263,16 +4273,34 @@ struct runner {
                 ga.snap_base   = f.spec_snap_htp[(size_t) k];
                 ga.snap_stride = f.htp_sl->slot_bytes;
             }
-            f.ops->gdn_conv(f.L, ga);
-            f.ops->gdn_prep(f.L, ga);
-            if (T >= 32 && ga.S <= 128) {
-                q4a_gdn gw   = ga;
-                gw.seq.T_cap = (int32_t) T;
-                f.ops->gdn_wy(f.L, gw);
+            const bool dec_gdn_fast = f.fast && T <= 8 && ga.S == 128 && ga.dc == 4 && ga.Hv > 0 && ga.Hv <= 128 &&
+                                      ga.x_raw == nullptr && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+            if (dec_gdn_fast) {
+                f.fb->gdn_conv_prep_dec(f.L, ga);
+                f.fb->gdn_scan_out_dec(f.L, ga);
             } else {
-                f.ops->gdn_scan(f.L, ga);
+                const bool fast_cp = f.fast && T >= 16 && ga.S == 128 && ga.dc == 4 && ga.Hv > 0 && ga.Hv <= 128 &&
+                                     ga.snap_base == nullptr && ga.x_raw == nullptr && f.fb != nullptr &&
+                                     f.fb->hc_fast_supported(f.L.dev);
+                if (fast_cp) {
+                    f.fb->gdn_conv_prep_fast(f.L, ga);
+                } else {
+                    f.ops->gdn_conv(f.L, ga);
+                    f.ops->gdn_prep(f.L, ga);
+                }
+                if (T >= 32 && ga.S <= 128) {
+                    q4a_gdn    gw = ga;
+                    const bool fo = ga.S == 128 && f.fb != nullptr && f.fb->hc_fast_supported(f.L.dev);
+                    gw.fuse_out   = fo ? 1u : 0u;
+                    f.ops->gdn_wy(f.L, gw);
+                    if (!fo) {
+                        f.ops->gdn_out(f.L, ga);
+                    }
+                } else {
+                    f.ops->gdn_scan(f.L, ga);
+                    f.ops->gdn_out(f.L, ga);
+                }
             }
-            f.ops->gdn_out(f.L, ga);
         }
         const uint64_t rb   = (uint64_t) (Hkl * S) * sizeof(float);
         const uint64_t rs   = (uint64_t) (Hk * S) * sizeof(float);
@@ -4324,10 +4352,8 @@ struct runner {
         {
             on_sym s1(*this, 1);
             mm(L1.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
-            hc_combine();
         }
         mm(L0.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
-        hc_combine();
     }
 
     void attn_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
@@ -4344,7 +4370,12 @@ struct runner {
             const int32_t npg0  = (int32_t) ((st.n0 + T + f.kl->page_cells - 1) / f.kl->page_cells);
             const bool    stg0  = f.kv_stage != nullptr && f.kv_slot_has_host &&
                                (uint64_t) npg0 * kv_region(il) <= f.kv_stage_bytes;
-            mm(L0.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            if (T <= 8) {
+                mm_fused(B(B_CUR), d.E, T,
+                         {mm_job{&L0.idx_k, B(B_KRAW), d.idim}, mm_job{&L0.idx_q, B(B_QI), d.ih * d.idim}});
+            } else {
+                mm(L0.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            }
             const q4a_state pst = state_at(f.sl->pool[(size_t) il]);
             if (st.n_pools > st.pool0 || (T <= 8 && d.kp >= 1)) {
                 q4a_fb p  = fb0(q4fb_qsa_pool);
@@ -4370,7 +4401,9 @@ struct runner {
             k.st      = pst;
             k.ka      = kraw_at(il);
             f.fb->fb(f.L, k);
-            mm(L0.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            if (T > 8) {
+                mm(L0.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim);
+            }
             norm(B(B_QI), d.idim, B(B_QI), d.idim, T * d.ih, d.idim, L0.idx_q_norm, 1, rope0, (int32_t) d.ih);
             const int64_t n_pool = kpool_pad((uint32_t) st.n_pools);
             n_top                = (int32_t) std::min<int64_t>(n_pool, hp.indexer_top_k / d.kp);
@@ -4432,8 +4465,12 @@ struct runner {
             on_sym os(*this, X.dev);
             mm(V.wq, in, d.E, T, X.qf, 2 * nq);
             norm(X.qf, 2 * hd, X.q, hd, T * nh, hd, V.q_norm, 1, rope, (int32_t) nh);
-            mm(V.wk, in, d.E, T, X.k, nkv);
-            mm(V.wv, in, d.E, T, X.v, nkv);
+            if (T <= 8) {
+                mm_fused(in, d.E, T, {mm_job{&V.wk, X.k, nkv}, mm_job{&V.wv, X.v, nkv}});
+            } else {
+                mm(V.wk, in, d.E, T, X.k, nkv);
+                mm(V.wv, in, d.E, T, X.v, nkv);
+            }
             norm(X.k, hd, X.k, hd, T * nkvh, hd, V.k_norm, 1, rope, (int32_t) nkvh);
             q4a_fb w = fb0(q4fb_kv_write);
             w.n      = (int32_t) nkv;
@@ -4517,10 +4554,8 @@ struct runner {
         {
             on_sym s1(*this, 1);
             mm(L1.wo, B(B_ATT), nq_all, T, B(B_BLK), d.E);
-            hc_combine();
         }
         mm(L0.wo, B(B_ATT), nq_all, T, B(B_BLK), d.E);
-        hc_combine();
     }
 
     void moe_sym(int il, const q4w_layer & L0, const q4w_layer & L1) {
@@ -4538,26 +4573,35 @@ struct runner {
         const q4w_layer & EL    = X.views->layers[(size_t) il];
         const bool    sh_split  = sh && L0.down_sh_lo.data != nullptr && EL.down_sh.data != nullptr &&
                                  EL.gate_sh.data != nullptr && EL.up_sh.data != nullptr && nsh_half <= k0 * nff;
-        const int32_t tw        = T <= 8 ? 8 : (T <= 16 ? 16 : 64);
+        const int32_t tw        = T <= 8 ? 8 : (T <= 16 ? 16 : (T >= 64 ? 128 : 64));
         const int32_t n_slots   = (int32_t) (T * k0);
         const int32_t max_tiles = std::min<int32_t>(n_slots, (n_slots + tw - 1) / tw + (int32_t) ne);
         const int32_t  est_tiles = std::max<int32_t>(1, (std::min<int32_t>(n_slots, (int32_t) ne) + 1) / 2);
         const int64_t  cexp_off  = 3 * (f.T_cap * d.k0 + d.ne);
         const uint64_t b_cur     = (uint64_t) (T * d.E) * sizeof(float);
         const bool     use_xchg  = (b_cur & 31u) == 0u;
+        const bool     fuse_swiglu =
+            nff == 512 && L0.down_exps.fq != nullptr && L0.down_exps.fq->n_slices > 0 &&
+            L0.down_exps.fq->slices[0].K == 512 && L0.down_exps.fq->slices[0].rot_in == 512 &&
+            L0.down_exps.fq->in_perm == nullptr && EL.down_exps.fq != nullptr && EL.down_exps.fq->n_slices > 0 &&
+            EL.down_exps.fq->slices[0].K == 512 && EL.down_exps.fq->slices[0].rot_in == 512 &&
+            EL.down_exps.fq->in_perm == nullptr && f.fb->fitq_rot_a8_supported(0) && f.fb->fitq_rot_a8_supported(1);
+        const bool moe_bf16 = (T >= 32 && fuse_swiglu && f.fast != 0u);
+        const bool fuse_rtr_plan =
+            T <= 8 && ne == 256 && hp.n_expert_groups <= 1 && k0 == 8 && f.fast != 0u &&
+            f.fb->hc_fast_supported(0) && f.fb->hc_fast_supported(1);
 
         // 1. GPU 1: local router + shared expert half 1 (50/50 on both decode and prompt) + routed experts -> y_loc/B_BLK
         {
             on_sym          s1(*this, 1);
             const q4_launch L1q{1, q4_queue_compute};
-            if (T <= 8 && sh_split) {
+            if (sh_split) {
                 mm_fused(B(B_CUR), d.E, T,
-                         {mm_job{&L1.gate_inp, B(B_RL), ne}, mm_job{&L1.shexp_gate_inp, B(B_SG), 1}});
+                         {mm_job{&L1.gate_inp, B(B_RL), ne}, mm_job{&EL.gate_sh, B(B_SHGU), 2 * nsh_half},
+                          mm_job{&EL.up_sh, B(B_SHGU) + nsh_half, 2 * nsh_half},
+                          mm_job{&L1.shexp_gate_inp, B(B_SG), 1}});
             } else {
                 mm(L1.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
-                if (sh_split) {
-                    mm(L1.shexp_gate_inp, B(B_CUR), d.E, T, B(B_SG), 1);
-                }
             }
             q4a_router ra{};
             ra.logits       = B(B_RL);
@@ -4566,7 +4610,7 @@ struct runner {
             ra.T            = (int32_t) T;
             ra.ne           = (int32_t) ne;
             ra.k0           = (int32_t) k0;
-            ra.n_groups     = (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
+            ra.n_groups     = fuse_rtr_plan ? -1 : (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
             ra.n_group_used = (int32_t) hp.n_group_used;
             ra.sel          = X.sel;
             ra.wts          = X.wts;
@@ -4574,20 +4618,6 @@ struct runner {
             ra.counts       = nullptr;
             ra.k_il         = (int32_t) k_il;
             f.fb->moe_router(L1q, ra);
-
-            if (sh_split) {
-                if (T <= 8) {
-                    mm_fused(B(B_CUR), d.E, T,
-                             {mm_job{&EL.gate_sh, B(B_SHGU), 2 * nsh_half},
-                              mm_job{&EL.up_sh, B(B_SHGU) + nsh_half, 2 * nsh_half}});
-                } else {
-                    mm(EL.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh_half);
-                    mm(EL.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh_half, 2 * nsh_half);
-                }
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
-                     T, nsh_half);
-                mm(EL.down_sh, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
-            }
 
             int32_t * g_tiles = X.grp;
             int32_t * g_cexp  = X.grp + cexp_off;
@@ -4606,6 +4636,12 @@ struct runner {
             pl.tw       = tw;
             f.fb->moe_plan(L1q, pl);
 
+            if (sh_split) {
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
+                     T, nsh_half);
+                mm(EL.down_sh, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
+            }
+
             q4a_fitq_moe_dyn gu{};
             gu.mm.w          = EL.gate_up_exps;
             gu.mm.x          = B(B_CUR);
@@ -4622,14 +4658,18 @@ struct runner {
             gu.x_rows        = (int32_t) T;
             gu.max_tiles     = max_tiles;
             gu.est_tiles     = est_tiles;
+            gu.bf16_out      = moe_bf16;
             f.fb->fitq_moe_dyn(L1q, gu);
 
-            f.fb->swiglu_dyn(L1q, X.gu, X.act, X.meta, (int32_t) nff, n_slots);
+            if (!fuse_swiglu) {
+                f.fb->swiglu_dyn(L1q, X.gu, X.act, X.meta, (int32_t) nff, n_slots);
+            }
 
             q4a_fitq_moe_dyn dn{};
             dn.mm.w          = EL.down_exps;
-            dn.mm.x          = X.act;
-            dn.mm.ldx        = (int32_t) nff;
+            dn.mm.x          = fuse_swiglu ? X.gu : X.act;
+            dn.mm.ldx        = (int32_t) (fuse_swiglu ? (2 * nff) : nff);
+            dn.mm.swiglu_in  = fuse_swiglu;
             dn.mm.y          = X.y;
             dn.mm.ldy        = (int32_t) d.E;
             dn.mm.T          = n_slots;
@@ -4642,24 +4682,36 @@ struct runner {
             dn.x_rows        = n_slots;
             dn.max_tiles     = max_tiles;
             dn.est_tiles     = est_tiles;
+            dn.bf16_in       = moe_bf16;
+            dn.bf16_out      = moe_bf16;
             f.fb->fitq_moe_dyn(L1q, dn);
 
             q4a_moe_accum ac{};
-            ac.down     = X.y;
-            ac.slot_pos = X.slot_pos;
-            ac.wts      = X.wts;
-            ac.sh       = sh_split ? B(B_SH) : nullptr;
-            ac.sg       = sh_split ? B(B_SG) : nullptr;
-            ac.y        = use_xchg ? X.y_loc : B(B_BLK);
-            ac.T        = (int32_t) T;
-            ac.E        = (int32_t) d.E;
-            ac.k0       = (int32_t) k0;
-            ac.k_il     = (int32_t) k_il;
+            ac.down      = X.y;
+            ac.slot_pos  = X.slot_pos;
+            ac.wts       = X.wts;
+            ac.sh        = sh_split ? B(B_SH) : nullptr;
+            ac.sg        = sh_split ? B(B_SG) : nullptr;
+            ac.y         = use_xchg ? X.y_loc : B(B_BLK);
+            ac.T         = (int32_t) T;
+            ac.E         = (int32_t) d.E;
+            ac.k0        = (int32_t) k0;
+            ac.k_il      = (int32_t) k_il;
+            ac.down_bf16 = moe_bf16 ? 1u : 0u;
             f.fb->moe_accum_local(L1q, ac);
         }
 
         // 2. GPU 0: local router + shared expert half 0 + routed experts -> B0(B_BLK)
-        if (T <= 8 && sh) {
+        if (sh && sh_split) {
+            q4_wdesc g0 = L0.gate_sh;
+            q4_wdesc u0 = L0.up_sh;
+            g0.n_out    = (int32_t) nsh_half;
+            u0.n_out    = (int32_t) nsh_half;
+            mm_fused(B(B_CUR), d.E, T,
+                     {mm_job{&L0.gate_inp, B(B_RL), ne}, mm_job{&g0, B(B_SHGU), 2 * nsh_half},
+                      mm_job{&u0, B(B_SHGU) + nsh_half, 2 * nsh_half},
+                      mm_job{&L0.shexp_gate_inp, B(B_SG), 1}});
+        } else if (T <= 8 && sh) {
             mm_fused(B(B_CUR), d.E, T, {mm_job{&L0.gate_inp, B(B_RL), ne}, mm_job{&L0.shexp_gate_inp, B(B_SG), 1}});
         } else {
             mm(L0.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
@@ -4674,7 +4726,7 @@ struct runner {
         ra0.T            = (int32_t) T;
         ra0.ne           = (int32_t) ne;
         ra0.k0           = (int32_t) k0;
-        ra0.n_groups     = (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
+        ra0.n_groups     = fuse_rtr_plan ? -1 : (int32_t) std::max<int64_t>(1, hp.n_expert_groups);
         ra0.n_group_used = (int32_t) hp.n_group_used;
         ra0.sel          = f.dev_i32;
         ra0.wts          = f.dev_f32;
@@ -4684,30 +4736,6 @@ struct runner {
                                : nullptr;
         ra0.k_il         = (int32_t) k_il;
         f.fb->moe_router(f.L, ra0);
-
-        if (sh) {
-            if (sh_split) {
-                q4_wdesc g0 = L0.gate_sh;
-                q4_wdesc u0 = L0.up_sh;
-                g0.n_out    = (int32_t) nsh_half;
-                u0.n_out    = (int32_t) nsh_half;
-                if (T <= 8) {
-                    mm_fused(B(B_CUR), d.E, T,
-                             {mm_job{&g0, B(B_SHGU), 2 * nsh_half}, mm_job{&u0, B(B_SHGU) + nsh_half, 2 * nsh_half}});
-                } else {
-                    mm(g0, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh_half);
-                    mm(u0, B(B_CUR), d.E, T, B(B_SHGU) + nsh_half, 2 * nsh_half);
-                }
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
-                     T, nsh_half);
-                mm(L0.down_sh_lo, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
-            } else {
-                mm(L0.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
-                mm(L0.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-                mm(L0.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
-            }
-        }
 
         int32_t * g_tiles0 = f.dev_grp;
         int32_t * g_cexp0  = f.dev_grp + cexp_off;
@@ -4726,6 +4754,19 @@ struct runner {
         pl0.tw       = tw;
         f.fb->moe_plan(f.L, pl0);
 
+        if (sh) {
+            if (sh_split) {
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh_half, B(B_SHGU) + nsh_half, 2 * nsh_half, B(B_SHACT), nsh_half,
+                     T, nsh_half);
+                mm(L0.down_sh_lo, B(B_SHACT), nsh_half, T, B(B_SH), d.E);
+            } else {
+                mm(L0.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh);
+                mm(L0.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh);
+                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                mm(L0.down_sh, B(B_SHACT), nsh, T, B(B_SH), d.E);
+            }
+        }
+
         q4a_fitq_moe_dyn gu0{};
         gu0.mm.w          = L0.gate_up_exps;
         gu0.mm.x          = B(B_CUR);
@@ -4742,14 +4783,18 @@ struct runner {
         gu0.x_rows        = (int32_t) T;
         gu0.max_tiles     = max_tiles;
         gu0.est_tiles     = est_tiles;
+        gu0.bf16_out      = moe_bf16;
         f.fb->fitq_moe_dyn(f.L, gu0);
 
-        f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+        if (!fuse_swiglu) {
+            f.fb->swiglu_dyn(f.L, B(B_GU), B(B_ACT), f.moe_meta, (int32_t) nff, n_slots);
+        }
 
         q4a_fitq_moe_dyn dn0{};
         dn0.mm.w          = L0.down_exps;
-        dn0.mm.x          = B(B_ACT);
-        dn0.mm.ldx        = (int32_t) nff;
+        dn0.mm.x          = fuse_swiglu ? B(B_GU) : B(B_ACT);
+        dn0.mm.ldx        = (int32_t) (fuse_swiglu ? (2 * nff) : nff);
+        dn0.mm.swiglu_in  = fuse_swiglu;
         dn0.mm.y          = B(B_DOWN);
         dn0.mm.ldy        = (int32_t) d.E;
         dn0.mm.T          = n_slots;
@@ -4762,19 +4807,22 @@ struct runner {
         dn0.x_rows        = n_slots;
         dn0.max_tiles     = max_tiles;
         dn0.est_tiles     = est_tiles;
+        dn0.bf16_in       = moe_bf16;
+        dn0.bf16_out      = moe_bf16;
         f.fb->fitq_moe_dyn(f.L, dn0);
 
         q4a_moe_accum ac0{};
-        ac0.down     = B(B_DOWN);
-        ac0.slot_pos = f.moe_slot_pos;
-        ac0.wts      = f.dev_f32;
-        ac0.sh       = sh ? B(B_SH) : nullptr;
-        ac0.sg       = sh ? B(B_SG) : nullptr;
-        ac0.y        = use_xchg ? X.y0 : B(B_BLK);
-        ac0.T        = (int32_t) T;
-        ac0.E        = (int32_t) d.E;
-        ac0.k0       = (int32_t) k0;
-        ac0.k_il     = (int32_t) k_il;
+        ac0.down      = B(B_DOWN);
+        ac0.slot_pos  = f.moe_slot_pos;
+        ac0.wts       = f.dev_f32;
+        ac0.sh        = sh ? B(B_SH) : nullptr;
+        ac0.sg        = sh ? B(B_SG) : nullptr;
+        ac0.y         = use_xchg ? X.y0 : B(B_BLK);
+        ac0.T         = (int32_t) T;
+        ac0.E         = (int32_t) d.E;
+        ac0.k0        = (int32_t) k0;
+        ac0.k_il      = (int32_t) k_il;
+        ac0.down_bf16 = moe_bf16 ? 1u : 0u;
         f.fb->moe_accum_local(f.L, ac0);
 
         // 3. Full-duplex commutative all-reduce: both GPUs get exact bf16(y0) + bf16(y1) -> bit-identical B_RES!
@@ -4826,6 +4874,41 @@ struct runner {
             e.y      = B(B_RES);
             f.fb->fb(f.L, e);
         }
+        auto combine_into_hc = [&](const q4w_vec & nw, const q4_wdesc & dn, const q4_wdesc & up, const q4_wdesc & inj,
+                                   const q4_wdesc & di, bool & norm_done, bool & inj_done) {
+            const bool inj_here = inj.data != nullptr;
+            const bool pp_fuse  = can_hc_bf16_fast(T, dn, up, inj, di, inj_here);
+            const bool dec_fuse = !pp_fuse && can_hc_dec_fuse(T, dn, inj, di, inj_here);
+            if (pp_fuse || dec_fuse) {
+                q4a_norm na{};
+                na.x        = B(B_RES);
+                na.ldx      = (int32_t) d.E;
+                na.y        = B(B_XN);
+                na.ldy      = (int32_t) d.E;
+                na.rows     = (int32_t) (T * d.hc);
+                na.n        = (int32_t) d.E;
+                na.eps      = hp.f_norm_rms_eps;
+                na.w        = nw.data;
+                na.w_groups = groups_of(nw);
+                const int32_t out_mode =
+                    dec_fuse
+                        ? (can_hc_i8_dec(T, dn, up, inj, di, inj_here) ? 1 : 2)
+                        : ((dn.type == q4::T_I8G128 && up.type == q4::T_I8G128 && d.E == 2048 && d.hc == 4) ? 1 : 0);
+                const bool fuse_i = (!dec_fuse || out_mode != 1 || inj.type != q4::T_I8G128) && inj_here &&
+                                    inj.n_out == 4;
+                f.fb->hc_combine_norm_bf16(f.L, B(B_BLK), B(B_INJ), B(B_RES), na, (int32_t) d.hc,
+                                           fuse_i ? &inj : nullptr, fuse_i ? B(B_INJ) : nullptr,
+                                           1.0f / (float) d.hc, out_mode);
+                norm_done = true;
+                inj_done  = fuse_i;
+            } else {
+                hc_combine();
+                norm_done = false;
+                inj_done  = false;
+            }
+        };
+        bool attn_norm_done = false;
+        bool attn_inj_done  = false;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             const q4w_layer & L0 = V0.layers[il];
             const q4w_layer & L1 = V1.layers[il];
@@ -4839,10 +4922,12 @@ struct runner {
             {
                 on_sym s1(*this, 1);
                 hc_mix(B(B_RES), T, L1.hc_attn_norm, L1.hc_attn_down, L1.hc_attn_up, L1.hc_attn_inj, L1.hc_attn_di,
-                       L1.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+                       L1.hc_attn_n_lo, B(B_CUR), B(B_INJ), attn_norm_done, attn_inj_done);
             }
             hc_mix(B(B_RES), T, L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inj, L0.hc_attn_di,
-                   L0.hc_attn_n_lo, B(B_CUR), B(B_INJ));
+                   L0.hc_attn_n_lo, B(B_CUR), B(B_INJ), attn_norm_done, attn_inj_done);
+            attn_norm_done = false;
+            attn_inj_done  = false;
             if (L0.recr) {
                 gdn_sym((int) il, L0, L1);
             } else {
@@ -4850,17 +4935,36 @@ struct runner {
             }
             {
                 on_sym s1(*this, 1);
+                bool   fn = false, fi = false;
+                combine_into_hc(L1.hc_ffn_norm, L1.hc_ffn_down, L1.hc_ffn_up, L1.hc_ffn_inj, L1.hc_ffn_di, fn, fi);
                 hc_mix(B(B_RES), T, L1.hc_ffn_norm, L1.hc_ffn_down, L1.hc_ffn_up, L1.hc_ffn_inj, L1.hc_ffn_di,
-                       L1.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
+                       L1.hc_ffn_n_lo, B(B_CUR), B(B_INJ), fn, fi);
             }
-            hc_mix(B(B_RES), T, L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inj, L0.hc_ffn_di,
-                   L0.hc_ffn_n_lo, B(B_CUR), B(B_INJ));
-            moe_sym((int) il, L0, L1);
             {
-                on_sym s1(*this, 1);
+                bool fn = false, fi = false;
+                combine_into_hc(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inj, L0.hc_ffn_di, fn, fi);
+                hc_mix(B(B_RES), T, L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inj, L0.hc_ffn_di,
+                       L0.hc_ffn_n_lo, B(B_CUR), B(B_INJ), fn, fi);
+            }
+            moe_sym((int) il, L0, L1);
+            if (il + 1 < hp.n_layer && !V0.layers[il + 1].ple) {
+                const q4w_layer & N0 = V0.layers[il + 1];
+                const q4w_layer & N1 = V1.layers[il + 1];
+                {
+                    on_sym s1(*this, 1);
+                    bool   an1 = false, ai1 = false;
+                    combine_into_hc(N1.hc_attn_norm, N1.hc_attn_down, N1.hc_attn_up, N1.hc_attn_inj, N1.hc_attn_di,
+                                    an1, ai1);
+                }
+                combine_into_hc(N0.hc_attn_norm, N0.hc_attn_down, N0.hc_attn_up, N0.hc_attn_inj, N0.hc_attn_di,
+                                attn_norm_done, attn_inj_done);
+            } else {
+                {
+                    on_sym s1(*this, 1);
+                    hc_combine();
+                }
                 hc_combine();
             }
-            hc_combine();
         }
         uint8_t * last_h = f.sl->last_h != q4_none ? f.state + (uint64_t) st.slot * f.sl->slot_bytes + f.sl->last_h
                                                    : nullptr;
@@ -5559,7 +5663,17 @@ struct runner {
         if (h_out != nullptr) {
             const q4_wdesc & W = f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
             if (top_only && f.draft_top[0] != nullptr && f.fb->topk10_supported(0)) {
-                if (W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 && W.tp->parts[1].dev == 1 &&
+                const bool tp2_short = W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 &&
+                                       W.tp->parts[0].row0 == 0 && draft_vocab > 0 &&
+                                       draft_vocab <= W.tp->parts[0].rows && (draft_vocab % 128) == 0 &&
+                                       W.tp->parts[0].w.fq != nullptr && W.tp->parts[0].w.fq->repacked &&
+                                       W.tp->parts[0].w.fq->rows_map == nullptr;
+                if (tp2_short) {
+                    q4_wdesc Wsub = W.tp->parts[0].w;
+                    Wsub.n_out    = draft_vocab;
+                    mmc(q4fast_head, Wsub, B(B_CUR), d.E, 1, f.logits, draft_vocab);
+                    f.fb->topk10_row(f.L, f.logits, draft_vocab, 0, f.draft_top[0]);
+                } else if (W.tp != nullptr && W.tp->n_parts == 2 && W.tp->parts[0].dev == 0 && W.tp->parts[1].dev == 1 &&
                     f.tp_mb && f.draft_top[1] != nullptr && f.fb->topk10_supported(1) &&
                     (uint64_t) d.E * sizeof(float) <= f.tp_mb_slot) {
                     const q4_tp_part & P0 = W.tp->parts[0];

@@ -625,7 +625,10 @@ class dev_backend final : public q4::backend {
                     if (t.ep_sym && n_devs > 1) {
                         info_.vram[1].tp += t.bytes;
                     } else if ((t.ep_sh == 1 || t.ep_sh == 2) && n_devs > 1) {
-                        add_dense(1, t.bytes / 2);
+                        const uint64_t hb = (t.ep_sh == 2 && t.i8_dense)
+                                                ? (uint64_t) t.t->ne[1] * q4::i8g128_row_bytes(t.t->ne[0] / 2)
+                                                : t.bytes / 2;
+                        add_dense(1, hb);
                     }
                 }
             }
@@ -1380,7 +1383,7 @@ class dev_backend final : public q4::backend {
         if (match_n > 0) {
             si.flags |= (match_n << 8);
         }
-        if (f_.htp.empty() && !opt_.repeatable && in.n <= 8) {
+        if ((f_.htp.empty() || f_.sym_ok) && !opt_.repeatable && in.n <= 8) {
             si.flags |= 4096;
         }
         uint8_t *     rec = align16(pin_rec_ != nullptr ? pin_rec_ : rec_h_.data());
@@ -2021,7 +2024,6 @@ class dev_backend final : public q4::backend {
                              fb_->topk10_supported(1);
         const bool use_gpu_top = f_.fast && pin_top_ != nullptr && f_.draft_top[0] != nullptr &&
                                  fb_->topk10_supported(0) && (Wout.tp == nullptr || tp2_top);
-        const int n_top_in = tp2_top ? (2 * Q4A_DRAFT_K) : Q4A_DRAFT_K;
         try {
             float *        h[2] = {q4_dev_mtp_h(f_, 0), q4_dev_mtp_h(f_, 1)};
             const uint64_t D    = m_.hp().hc_dim();
@@ -2036,14 +2038,20 @@ class dev_backend final : public q4::backend {
                 }
                 return 0.20f;
             }();
-            // Adaptive BPE-prefix draft shortlist for large FITQ plain8 vocabularies (e.g. Qwen4 248,320 -> 98,304
-            // or 147,456 rows): lossless because every draft token is verified against the full exact trunk lm_head,
-            // zero extra VRAM, and auto-expands to 147,456 (CJK) or full vocab when high-ID tokens appear in context.
-            int32_t draft_vocab = 0;
-            if (!opt_.repeatable && use_gpu_top && Wout.tp == nullptr && Wout.data != nullptr &&
-                q4::is_fitq_type(Wout.type) && Wout.fq != nullptr && Wout.fq->repacked &&
-                Wout.fq->rows_map == nullptr && Wout.n_out >= 147456 && Wout.fq_slice >= 0 &&
-                Wout.fq_slice < Wout.fq->n_slices && Wout.fq->slices[Wout.fq_slice].rot_out <= 128) {
+            // Adaptive BPE-prefix draft shortlist for large FITQ plain8 vocabularies (e.g. Qwen4 248,320 -> 49K/65K/98K
+            // or 147K rows): lossless because every draft token is verified against the full exact trunk lm_head,
+            // zero extra VRAM, and auto-expands when high-ID tokens appear in context. On TP2, shortlists <= P0.rows
+            // run entirely on GPU 0 without any TP2 broadcast/gather round-trips.
+            int32_t          draft_vocab = 0;
+            const q4_wdesc & Wshort      = (tp2_top && Wout.tp->parts[0].row0 == 0) ? Wout.tp->parts[0].w : Wout;
+            const int32_t    short_lim   = (tp2_top && Wout.tp->parts[0].row0 == 0) ? Wout.tp->parts[0].rows : (int32_t) V;
+            const bool       short_ok =
+                !opt_.repeatable && use_gpu_top &&
+                (Wout.tp == nullptr || (tp2_top && Wout.tp->parts[0].row0 == 0 && Wout.tp->parts[0].rows >= 98304)) &&
+                Wshort.data != nullptr && q4::is_fitq_type(Wshort.type) && Wshort.fq != nullptr &&
+                Wshort.fq->repacked && Wshort.fq->rows_map == nullptr && V >= 147456 && Wshort.fq_slice >= 0 &&
+                Wshort.fq_slice < Wshort.fq->n_slices && Wshort.fq->slices[Wshort.fq_slice].rot_out <= 128;
+            if (short_ok) {
                 static const int32_t env_dv = []() -> int32_t {
                     if (const char * ev = std::getenv("MAYA_Q4_DRAFT_VOCAB")) {
                         return std::atoi(ev);
@@ -2051,7 +2059,9 @@ class dev_backend final : public q4::backend {
                     return -1;
                 }();
                 if (env_dv >= 0) {
-                    draft_vocab = (env_dv > 0 && env_dv < (int32_t) V && (env_dv % 128) == 0) ? env_dv : 0;
+                    draft_vocab = (env_dv > 0 && env_dv <= short_lim && env_dv < (int32_t) V && (env_dv % 128) == 0)
+                                      ? env_dv
+                                      : 0;
                 } else {
                     const int64_t n_scan    = std::min<int64_t>(len, 64);
                     const int32_t spec_cut  = (int32_t) std::max<int64_t>(0, V - 512);
@@ -2084,10 +2094,15 @@ class dev_backend final : public q4::backend {
                     } else {
                         draft_vocab = 0;
                     }
+                    if (draft_vocab > short_lim) {
+                        draft_vocab = 0;
+                    }
                 }
             }
+            const bool tp2_short     = tp2_top && draft_vocab > 0 && draft_vocab <= Wout.tp->parts[0].rows;
+            const int  n_top_in      = (tp2_top && !tp2_short) ? (2 * Q4A_DRAFT_K) : Q4A_DRAFT_K;
             const bool early_cum     = !opt_.repeatable && p_min > 0.0f && tiers_->n_ram() > 0 && cum_next_floor > 0.0f;
-            const bool compact_draft = f_.htp.empty() && !opt_.repeatable;
+            const bool compact_draft = !opt_.repeatable;
             const bool pre_ok        = !opt_.repeatable && m_.w().tok_embd != nullptr && !pre_embd_.empty();
             pre_seq_                 = -1;
             pre_n_                   = 0;
@@ -2105,7 +2120,7 @@ class dev_backend final : public q4::backend {
                     decode_mtp_rows(&tok, nullptr, 1, reinterpret_cast<float *>(rec + st.off_embd));
                 }
                 if (compact_draft) {
-                    upload_record(rec);
+                    upload_record(rec, false, false, true);
                 } else if (f_.htp.empty()) {
                     upload_draft_record(rec, st);
                 } else {
@@ -2919,7 +2934,7 @@ class dev_backend final : public q4::backend {
 
     // the record the builder just wrote to the device (and, tensor parallel by heads, the small areas each further
     // device reads; in symmetric TP2 device 1 also reads embd and ple)
-    void upload_record(const uint8_t * rec, bool bf16_io = false, bool ple_async = false) {
+    void upload_record(const uint8_t * rec, bool bf16_io = false, bool ple_async = false, bool dev0_only = false) {
         const q4_step_layout & lay = builder_->layout();
         const auto &           rgs = builder_->last_ranges();
         // Coalesce adjacent small ranges (e.g. header + tok + pin) when gap <= 4096B to cut H2D launch overhead
@@ -2953,12 +2968,14 @@ class dev_backend final : public q4::backend {
             ops_->copy(L_, f_.rec + off, rec + off, end - off);
             i = j;
         }
-        for (size_t k = 1; k < f_.htp.size(); ++k) {
-            const q4_launch Lk{ f_.htp[k].dev, q4_queue_compute };
-            const bool      copy_all = f_.sym_ok && k == 1;
-            for (const auto & r : rgs) {
-                if (copy_all || (r.first != lay.off_embd && r.first != lay.off_ple)) {
-                    ops_->copy(Lk, f_.htp[k].rec + r.first, rec + r.first, r.second);
+        if (!dev0_only) {
+            for (size_t k = 1; k < f_.htp.size(); ++k) {
+                const q4_launch Lk{ f_.htp[k].dev, q4_queue_compute };
+                const bool      copy_all = f_.sym_ok && k == 1;
+                for (const auto & r : rgs) {
+                    if (copy_all || (r.first != lay.off_embd && r.first != lay.off_ple)) {
+                        ops_->copy(Lk, f_.htp[k].rec + r.first, rec + r.first, r.second);
+                    }
                 }
             }
         }
@@ -3516,8 +3533,13 @@ class dev_backend final : public q4::backend {
         {
             const char * i8e = std::getenv("MAYA_Q4_I8_DENSE");
             const bool   off = i8e != nullptr && std::string(i8e) == "0";
-            wo.fast_i8_dense = !off && fast_mode && !opt_.repeatable && n_ep == 0 && opt_.tp == 1 && fb_ != nullptr &&
-                               fb_->hc_fast_supported(0);
+            bool         hc_fast_all = fb_ != nullptr && fb_->hc_fast_supported(0);
+            if (hc_fast_all && n_ep == 1) {
+                hc_fast_all = fb_->hc_fast_supported(1);
+            }
+            wo.fast_i8_dense = !off && fast_mode && !opt_.repeatable && hc_fast_all &&
+                               ((n_ep == 0 && opt_.tp == 1) ||
+                                (n_ep == 1 && opt_.tp == 2 && htp_n_ == 2 && tp_rows_ < 2));
         }
         const uint64_t ep_rows = (uint64_t) Tc_ * (uint64_t) k0;
         int64_t        nff_max = 1;
@@ -4363,7 +4385,11 @@ class dev_backend final : public q4::backend {
             }
         }
         if (f_.fast != 0u) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
-            fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
+            const uint64_t fs = fast_scratch_floats(hp, Tc_, k0);
+            fb_->reserve_fast(0, fs);
+            if (f_.sym_ok && ops_->n_devices() >= 2) {
+                fb_->reserve_fast(1, fs);
+            }
         }
         // Opportunistic device restore-point slots when VRAM has comfortable headroom after all model/KV/scratch
         // allocations (avoids 45+ ms pageable D2H rp_take on 24 GiB+ cards while leaving tight 16 GiB cards untouched).
