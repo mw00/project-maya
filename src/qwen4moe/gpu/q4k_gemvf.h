@@ -1109,15 +1109,19 @@ inline int q4f_moe_lds(uint64_t rb) {
 }
 
 // the checks of a MoE pass before anything is queued; what: "moevf_rows" or "moevf_down"
-inline void q4f_moe_check(const q4a_moevf & g, int P, const char * what) {
-    std::string why;
-    const q4a_mm & a = g.mm;
+inline void q4f_moe_check(const q4a_moevf & g, int P, const char * what, bool check_lds = true) {
+    std::string    why;
+    const q4a_mm & a  = g.mm;
+    int            qk = 0, bytes = 0;
+    const bool     known = q4d_block_of(a.w.type, qk, bytes);
     if (P != 1 && P != 2) {
         why = "precision must be 1 or 2";
-    } else if (!q4f_has(a.w.type)) {
+    } else if (!known || !q4f_has(a.w.type)) {
         why = "no fast GEMV for this type (the canonical path reads it)";
-    } else if (a.w.n_in <= 0 || a.w.n_out <= 0 || a.w.n_in % 32 != 0) {
-        why = "n_in must be a positive multiple of 32";
+    } else if (a.w.n_in <= 0 || a.w.n_out <= 0 || a.w.n_in % 32 != 0 || a.w.n_in % qk != 0) {
+        why = "n_in must be a positive multiple of 32 and of the block size";
+    } else if (a.w.row_bytes != (uint64_t) (a.w.n_in / qk) * (uint64_t) bytes) {
+        why = "row_bytes does not match the type and n_in";
     } else if (a.T < 1 || a.T > 8) {
         why = "T must be 1 to 8 (the GEMM takes more)";
     } else if (g.sel == nullptr || g.y == nullptr || g.k_il < 1 || g.k_il > g.k0 || g.k0 < 1 || g.lsel < g.k0) {
@@ -1130,7 +1134,7 @@ inline void q4f_moe_check(const q4a_moevf & g, int P, const char * what) {
                (g.src == nullptr || g.wts == nullptr || g.ldq < (int32_t) q4_xq_row_floats(a.w.n_in, P) ||
                 g.lwt < g.k0)) {
         why = "down: missing src, wts or a stride";
-    } else if (16u * a.w.row_bytes > (uint64_t) q4f_budget || q4f_moe_lds(a.w.row_bytes) > (int) 48 * 1024) {
+    } else if (check_lds && (16u * a.w.row_bytes > (uint64_t) q4f_budget || q4f_moe_lds(a.w.row_bytes) > (int) 48 * 1024)) {
         why = "a 16-row tile of this weight does not fit the staging budget (the canonical path takes it)";
     } else if (g.ldy < a.w.n_out && std::string(what) == "moevf_rows") {
         why = "ldy is smaller than a row of y";

@@ -897,8 +897,32 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     // launch per pass, the k_il slots looped inside the work-group), else G7's canonical kernels (bit for bit)
     void moe_up(const q4_launch & l, const q4a_moe & a) override {
         pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
-        const q4g_stream_t s = st(l);
-        if (!moe_fast(a)) {
+        const q4g_stream_t s  = st(l);
+        const bool         mr = q4a_moe_merged(a);
+        const uint32_t     ty = q4a_moe_gu_type(a);
+        const q4_wdesc     w  = mr ? a.gate_up : a.gate;
+        bool               use_fast   = false;
+        bool               use_gu_cu  = false;
+        if (moe_wide_) {
+            if (moe_fast_base(a)) {
+                // Keep exact FP32 SMEM-tiled IQ4_XS up when supported on sm_80+; otherwise allow zero-LDS dp4a
+                // gu_swiglu_cu for all wide/extra types (decoupled from a.down and q4f_budget).
+#if defined(Q4_GPU_CUDA)
+                if (smem_tiled_decode(l.dev) && decmm_ && q4g_moef_iq4xs_up_supported(a)) {
+                    q4g_moef_iq4xs_up(s, a);
+                    return;
+                }
+#endif
+                use_gu_cu = !mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
+                            q4g_moef_gu_cu_supported(ty, w.row_bytes, extra_moef_iq(l.dev), true);
+                const bool use_lds = q4g_moevf_supported(w.type, w.row_bytes) &&
+                                     (mr || (a.up.type == a.gate.type && q4g_moevf_supported(a.up.type, a.up.row_bytes)));
+                use_fast = use_gu_cu || use_lds;
+            }
+        } else {
+            use_fast = moe_fast(a);
+        }
+        if (!use_fast) {
             if (decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 && q4g_moef_q4k_up_supported(a)) {
                 q4g_moef_q4k_up(s, a);
                 return;
@@ -914,9 +938,6 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
         const int      P   = fast_prec();
-        const bool     mr  = q4a_moe_merged(a);
-        const uint32_t ty  = q4a_moe_gu_type(a);
-        const q4_wdesc w   = mr ? a.gate_up : a.gate;
         q4a_moevf      g   = moe_args(a, w);
         g.x                = a.cur;
         g.ldx              = a.ldx;
@@ -936,8 +957,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         g.y   = a.act;  // the gate rows at act[slot][0 .. n_ff), the up rows at act[slot][n_ff .. 2 * n_ff)
         g.ldy = a.lda;
-        if (!mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
-            q4g_moef_gu_supported(ty, w.row_bytes, extra_moef_iq(l.dev))) {
+        if (use_gu_cu || (!mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
+                          q4g_moef_gu_supported(ty, w.row_bytes, extra_moef_iq(l.dev)))) {
             q4g_moef_gu_swiglu(s, g, a.up, P);
             return;
         }
@@ -963,7 +984,22 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void moe_down(const q4_launch & l, const q4a_moe & a) override {
         pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
-        if (!moe_fast(a)) {
+        bool               use_fast    = false;
+        bool               use_down_cu = false;
+        if (moe_wide_) {
+            if (moe_fast_base(a)) {
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+                use_down_cu = decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, true);
+#endif
+                use_fast = use_down_cu || q4g_moevf_supported(a.down.type, a.down.row_bytes);
+            }
+        } else {
+            use_fast = moe_fast(a);
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+            use_down_cu = use_fast && decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, false);
+#endif
+        }
+        if (!use_fast) {
             if (decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 && q4g_moef_q4k_down_supported(a)) {
                 q4g_moef_q4k_down(s, a);
                 return;
@@ -995,7 +1031,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         g.sh        = a.sh;
         g.ldsh      = a.ldh;
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
-        if (decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes)) {
+        if (use_down_cu) {
             q4g_moef_down_cu(s, g, P);
             return;
         }
@@ -1140,8 +1176,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
     }
     // The routed experts' fast passes require the class, act buffer and a tile that fits.
+    bool moe_fast_base(const q4a_moe & a) const {
+        return tls().fast && (tls().fast_cls & q4fast_experts) != 0 && a.T <= 8 && a.act != nullptr && a.k_il > 0;
+    }
     bool moe_fast(const q4a_moe & a) const {
-        if (!tls().fast || (tls().fast_cls & q4fast_experts) == 0 || a.T > 8 || a.act == nullptr || a.k_il <= 0) {
+        if (!moe_fast_base(a)) {
             return false;
         }
         const bool     mr = q4a_moe_merged(a);
@@ -1290,6 +1329,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  gemmtc_   = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_GEMMTC");
         return e == nullptr || std::atoi(e) != 0;
+    }();
+    // Opt-in switch for decoupled wide-row routed-expert fast MoE (IQ4_XS/IQ4_NL/Q5_K/Q6_K/Q8_0 zero-LDS dp4a).
+    bool                  moe_wide_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_MOE_WIDE");
+        return e != nullptr && std::atoi(e) != 0;
     }();
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
     const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
