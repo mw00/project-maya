@@ -98,7 +98,7 @@ import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & f
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
 LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "prefill_chunk", "cpu_threads",
-             "kv_host_gib", "expert_vram_gib", "paging", "paging_seg", "paging_dir", "paging_segs")
+             "kv_host_gib", "expert_vram_gib", "paging", "paging_seg", "paging_dir", "paging_segs", "rope_scaling")
 # KV segment paging is engine env only (MAYA_LING_PAGING / _SEG / _DIR / _SEGS), like MAYA_LING_SEQS and
 # MAYA_LING_KV_HOST_GIB: maya-ling has no CLI flag for it.  Off by default: no env keys are written at all.
 LING_OFF = {}
@@ -589,7 +589,8 @@ def settings_of(cfg: dict) -> dict:
                    paging=ling_paging_of(env.get("MAYA_LING_PAGING")),
                    paging_seg=_int(env.get("MAYA_LING_PAGING_SEG")),
                    paging_dir=str(env.get("MAYA_LING_PAGING_DIR") or ""),
-                   paging_segs=_int(env.get("MAYA_LING_PAGING_SEGS")))
+                   paging_segs=_int(env.get("MAYA_LING_PAGING_SEGS")),
+                   rope_scaling=str(env.get("MAYA_LING_ROPE_SCALING") or ""))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
         kv = str(env.pop("IK2_KV", "f16")).lower()     # (its cache: Settings' KV cache, not a variable of the page's)
@@ -891,6 +892,25 @@ def apply(cfg: dict, settings: dict) -> dict:
         ev = _dec(s, "expert_vram_gib", 0, 512, "Expert VRAM (GiB)")
         args = set_flag(args, "--expert-vram-gib", f"{ev:g}") if ev else args
         env2 = dict(out.get("env") or {})
+        rope_json = str(s.get("rope_scaling") or "").strip()
+        if rope_json:
+            try:
+                rs = json.loads(rope_json)
+                if not isinstance(rs, dict) or str(rs.get("type", "")).lower() not in ("yarn", "off", "none", "default"):
+                    raise ValueError
+                if str(rs.get("type", "")).lower() == "yarn":
+                    for k in ("factor", "original_max_position_embeddings", "beta_fast", "beta_slow"):
+                        if k in rs and (isinstance(rs[k], bool) or not isinstance(rs[k], (int, float))):
+                            raise ValueError
+                    if "factor" in rs and float(rs["factor"]) <= 0:
+                        raise ValueError
+                    if "original_max_position_embeddings" in rs and int(rs["original_max_position_embeddings"]) <= 0:
+                        raise ValueError
+                env2["MAYA_LING_ROPE_SCALING"] = json.dumps(rs, separators=(",", ":"))
+            except (ValueError, TypeError):
+                raise ValueError("YaRN RoPE: a JSON object with type yarn or off")
+        else:
+            env2.pop("MAYA_LING_ROPE_SCALING", None)
         if kh:
             env2["MAYA_LING_KV_HOST_GIB"] = f"{kh:g}"
         else:
@@ -1132,6 +1152,7 @@ def shown_settings(cfg: dict) -> dict:
         env.pop("MAYA_LING_PARALLEL", None)
         env.pop("MAYA_LING_SEQ_CTX", None)
         env.pop("MAYA_LING_KV_HOST_GIB", None)         # (shown as kv_host_gib)
+        env.pop("MAYA_LING_ROPE_SCALING", None)       # (shown as rope_scaling)
         # (shown as paging / paging_seg / paging_dir / paging_segs, not raw env)
         for name in ("MAYA_LING_PAGING", "MAYA_LING_PAGING_SEG", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
             env.pop(name, None)

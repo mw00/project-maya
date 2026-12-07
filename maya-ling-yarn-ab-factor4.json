@@ -1,0 +1,67 @@
+{
+    "exe": "/mnt/data_storage/totem/LLM/project-maya/build/maya-ling",
+    "backend": "cuda",
+    "gpu": [
+        0,
+        1
+    ],
+    "args": [
+        "--serve",
+        "--gguf",
+        "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF/Ling-3.2-air-Maya-M-IQ2_S.gguf",
+        "--max-context",
+        "786432",
+        "--kv",
+        "nvfp4",
+        "--gpus",
+        "0,1",
+        "--drafting",
+        "off",
+        "--cal-file",
+        "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF/maya-ling/ling-calibration.txt",
+        "--profile",
+        "/mnt/data_storage/totem/LLM/project-maya/data/expert-profile-ling32.bin"
+    ],
+    "cwd": "/mnt/data_storage/totem/LLM/project-maya",
+    "tokenizer": "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF/maya-ling/tokenizer",
+    "chat_template": "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF/maya-ling/tokenizer/chat_template.jinja",
+    "model_name": "ling-3.2-air",
+    "port": 7212,
+    "sampling": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": 1
+    },
+    "reasoning_effort": "none",
+    "lib_dirs": [
+        "/usr/local/cuda-13.4/lib64",
+        "/usr/local/cuda-13.4/targets/x86_64-linux/lib"
+    ],
+    "log": "maya-ling-yarn-ab-factor4.log",
+    "api_key": "tmp@me",
+    "installer": {
+        "family": "ling",
+        "quant": "Ling-3.2-air-Maya-M",
+        "ling_quant": "maya-m",
+        "drafting": "auto",
+        "models_dir": "/mnt/data_storage/totem/LLM/Maya-data/models",
+        "model_dir": "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF",
+        "cal_file": "/root/LLM_model_weight_fast/Ling-3.2-air-Maya-GGUF/maya-ling/ling-calibration.txt",
+        "written": "2026-11-29 17:33"
+    },
+    "thinking_budget": 8192,
+    "env": {
+        "MAYA_LING_SEQS": "1",
+        "MAYA_LING_SEQ_CTX": "786432",
+        "MAYA_LING_MULTI_MTP": "1",
+        "MAYA_LING_RAM_SNAPS": "0",
+        "MAYA_LING_RAM_SNAPS_GB": "20",
+        "MAYA_LING_EXPANDED_KV": "nvfp4",
+        "LING_KV_REUSE_GB": "6",
+        "MAYA_ENGINE_STALL_S": "300",
+        "MAYA_FAIR_SLICE_S": "0",
+        "LING_MLA_PF": "3",
+        "MAYA_LING_MLA_DEC": "2",
+        "MAYA_LING_ROPE_SCALING": "{\"type\":\"yarn\",\"factor\":4,\"original_max_position_embeddings\":262144,\"beta_fast\":32,\"beta_slow\":1}"
+    }
+}

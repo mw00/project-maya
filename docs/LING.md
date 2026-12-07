@@ -118,3 +118,12 @@ Off by default. `--restore-dir <folder>` in the config's arguments turns them on
 
 `./maya.sh --bench` knows the model: it reads the config the setup wrote and prints one line with the prompt read
 and the answer speed for this PC.
+
+
+## Optional YaRN RoPE scaling
+
+`--rope-scaling '<json>'` or env `MAYA_LING_ROPE_SCALING='<json>'` enables opt-in YaRN RoPE. Default is off and byte-identical to native RoPE.
+
+Example: `{"type":"yarn","factor":4,"original_max_position_embeddings":262144,"beta_fast":32,"beta_slow":1}`.
+
+The config is normalized into the KV snapshot engine-version fingerprint; switching configs invalidates old snapshots. MLA q/k_pe, MTP, paging, TP, and prefill/decode all share the same scaling. KDA is unaffected.

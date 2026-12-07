@@ -403,12 +403,22 @@ __device__ __forceinline__ int mrope_pos_at(int t, int kv_p, int rope_delta, int
     return mrope_pos[(size_t) t];
 }
 
-__device__ __forceinline__ void rope_pair_d(float& a, float& b, int pos, int i, int n_rot, float base) {
-    const double inv = pow((double) base, -2.0 * (double) i / (double) n_rot);
+__device__ __forceinline__ void rope_pair_d(float& a, float& b, int pos, int i, int n_rot, float base,
+                                            const LingRopeScaling rope) {
+    double inv = pow((double) base, -2.0 * (double) i / (double) n_rot);
+    float cs = 1.0f, sn = 1.0f;
+    if (rope.enabled && rope.dim > 0) {
+        const float den = rope.high > rope.low ? (rope.high - rope.low) : 1e-3f;
+        float ramp = ((float) i - rope.low) / den;
+        ramp = ramp < 0.0f ? 0.0f : (ramp > 1.0f ? 1.0f : ramp);
+        inv *= (1.0 - (double) ramp) + (double) ramp / (double) rope.factor;
+        cs = rope.attn;
+        sn = rope.attn;
+    }
     const double theta = (double) pos * inv;
     double sd, cd;
     sincos(theta, &sd, &cd);
-    const float c = (float) cd, s = (float) sd;
+    const float c = (float) cd * cs, s = (float) sd * sn;
     const float x0 = a, x1 = b;
     a = x0 * c - x1 * s;
     b = x0 * s + x1 * c;
@@ -820,7 +830,7 @@ __global__ void __launch_bounds__(256)
                           float eps, const int* __restrict__ pos_dev, int p0, float base, void* __restrict__ lat,
                           int lat_q8, uint16_t* __restrict__ k_pe, const int* __restrict__ rope_delta_dev,
                           const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
-                          const int* __restrict__ store_page, int kv_fmt) {
+                          const int* __restrict__ store_page, int kv_fmt, LingRopeScaling rope) {
     __shared__ float sred[8];
 #if !defined(MAYA_USE_HIP)
     __shared__ float s4[512];  // 4-bit store staging (y = x*r*w for the whole row)
@@ -884,7 +894,7 @@ __global__ void __launch_bounds__(256)
         float a = x[kv_lora + 2 * i];
         float b = x[kv_lora + 2 * i + 1];
         const int rp = mrope_pos_at(t, p, rd, i, mrope_pos, mrope_hw, mrope_stride);
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         kp[2 * i] = __float2half_rn(a);
         kp[2 * i + 1] = __float2half_rn(b);
     }
@@ -895,7 +905,8 @@ __global__ void __launch_bounds__(256)
     mla_q_prep_kernel(float* __restrict__ qm, int T, int n_head, int qk_head, int qk_nope, int n_rot,
                       const int* __restrict__ pos_dev, int p0, float base, int8_t* __restrict__ q8n,
                       float* __restrict__ d8n, uint16_t* __restrict__ qm16, const int* __restrict__ rope_delta_dev,
-                      const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                      const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                      LingRopeScaling rope) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int c = threadIdx.x;
@@ -912,7 +923,7 @@ __global__ void __launch_bounds__(256)
         const int rp = mrope_pos_at(t, p, rd, i, mrope_pos, mrope_hw, mrope_stride);
         float a = qh[qk_nope + 2 * i];
         float b = qh[qk_nope + 2 * i + 1];
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         qh[qk_nope + 2 * i] = a;
         qh[qk_nope + 2 * i + 1] = b;
     }
@@ -1181,7 +1192,8 @@ __global__ void fill_iota_kernel(int* __restrict__ dst, int n) {
 __global__ void __launch_bounds__(256)
     mla_q_split_rope_f16_kernel(const float* __restrict__ qm, int T, int n_head, int qk_head, int qk_nope, int n_rot,
                                 int pos0, float base, uint16_t* __restrict__ q_nope16, uint16_t* __restrict__ q_pe16,
-                                const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                                const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                                LingRopeScaling rope) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int c = threadIdx.x;
@@ -1193,7 +1205,7 @@ __global__ void __launch_bounds__(256)
         float a = qh[qk_nope + 2 * i];
         float b = qh[qk_nope + 2 * i + 1];
         const int rp = mrope_pos_at(t, pos0 + t, 0, i, mrope_pos, mrope_hw, mrope_stride);
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         __half* dst = (__half*) q_pe16 + ((size_t) h * T + t) * n_rot;
         dst[2 * i] = __float2half_rn(a);
         dst[2 * i + 1] = __float2half_rn(b);
@@ -4205,20 +4217,20 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
                     const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride,
-                    const int* store_page, int kv_fmt) {
+                    const int* store_page, int kv_fmt, const LingRopeScaling& rope) {
     if (T <= 0) return;
     kv_store_split_kernel<<<(unsigned) T, 256, 0, s>>>(kv_in, kv_lora, n_rot, kv_a_norm, eps, pos_dev, p0, base, lat,
                                                        lat_q8 ? 1 : 0, k_pe, rope_delta_dev, mrope_pos, mrope_hw,
-                                                       mrope_stride > 0 ? mrope_stride : T, store_page, kv_fmt);
+                                                       mrope_stride > 0 ? mrope_stride : T, store_page, kv_fmt, rope);
 }
 
 void mla_q_prep(float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, const int* pos_dev, int p0,
                 float base, int8_t* q8n, float* d8n, uint16_t* qm16, cudaStream_t s, const int* rope_delta_dev,
-                const int* mrope_pos, int mrope_hw, int mrope_stride) {
+                const int* mrope_pos, int mrope_hw, int mrope_stride, const LingRopeScaling& rope) {
     if (T <= 0) return;
     mla_q_prep_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
         qm, T, n_head, qk_head, qk_nope, n_rot, pos_dev, p0, base, q8n, d8n, qm16, rope_delta_dev, mrope_pos, mrope_hw,
-        mrope_stride > 0 ? mrope_stride : T);
+        mrope_stride > 0 ? mrope_stride : T, rope);
 }
 
 void head_gate_out(float* o, const float* gate, int T, int n_head, int head_dim, int8_t* xq_out, float* xd_out,
@@ -4269,11 +4281,11 @@ void fill_iota(int* dst, int n, cudaStream_t s) {
 
 void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, int pos0, float base,
                           uint16_t* q_nope16, uint16_t* q_pe16, cudaStream_t s, const int* mrope_pos, int mrope_hw,
-                          int mrope_stride) {
+                          int mrope_stride, const LingRopeScaling& rope) {
     if (T <= 0) return;
     mla_q_split_rope_f16_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
         qm, T, n_head, qk_head, qk_nope, n_rot, pos0, base, q_nope16, q_pe16, mrope_pos, mrope_hw,
-        mrope_stride > 0 ? mrope_stride : T);
+        mrope_stride > 0 ? mrope_stride : T, rope);
 }
 
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s, int kv_fmt) {

@@ -188,13 +188,42 @@ def swiglu(gate: np.ndarray, up: np.ndarray, limit: float, tag: tuple) -> np.nda
     return np.minimum(a, limit) * np.clip(up, -limit, limit)
 
 
-def rope_norm(x: np.ndarray, pos: np.ndarray, base: float) -> np.ndarray:
-    """ggml_rope_ext, LLAMA_ROPE_TYPE_NORM, no scaling: x is (n_rot, n_head, T); the pairs are (2i, 2i+1) and pair i
-    turns by pos * base^(-2i / n_rot)"""
+def yarn_params(dim: int, base: float, factor: float, original: int, beta_fast: float, beta_slow: float,
+                mscale: float = 1.0, mscale_all_dim: float = 0.0, attention_factor: float = 0.0):
+    """CPU oracle for src/ling/ling_rope.hpp::prepare().  Returns (low, high, attn)."""
+    corr = lambda rot: dim * np.log(original / (rot * 2 * np.pi)) / (2 * np.log(base))
+    low = max(float(np.floor(corr(beta_fast))), 0.0)
+    high = min(float(np.ceil(corr(beta_slow))), float(dim - 1))
+    high = max(high, low + 1e-3)
+    mscale_of = lambda scale, m: 1.0 if scale <= 1 else 0.1 * m * np.log(scale) + 1.0
+    if attention_factor > 0:
+        attn = attention_factor
+    elif mscale and mscale_all_dim:
+        attn = mscale_of(factor, mscale) / mscale_of(factor, mscale_all_dim)
+    else:
+        attn = mscale_of(factor, 1.0)
+    return low, high, float(attn)
+
+
+def rope_norm(x: np.ndarray, pos: np.ndarray, base: float, rope: dict | None = None) -> np.ndarray:
+    """ggml_rope_ext, LLAMA_ROPE_TYPE_NORM; pairs are (2i, 2i+1), pair i turns by pos * base^(-2i / n_rot).
+    `rope` is the optional YaRN dict from ling_rope.hpp; None/off keeps the native result bit-for-bit."""
     n_rot = x.shape[0]
     inv = base ** (-np.arange(0, n_rot, 2, dtype=F64) / n_rot)
+    attn = 1.0
+    if rope and str(rope.get("type", "")).lower() == "yarn":
+        factor = float(rope.get("factor", 1.0))
+        original = int(rope.get("original_max_position_embeddings", 262144))
+        beta_fast = float(rope.get("beta_fast", 32.0))
+        beta_slow = float(rope.get("beta_slow", 1.0))
+        low, high, attn = yarn_params(n_rot, base, factor, original, beta_fast, beta_slow,
+                                      float(rope.get("mscale", 1.0)),
+                                      float(rope.get("mscale_all_dim", 0.0)),
+                                      float(rope.get("attention_factor", 0.0)))
+        ramp = np.clip((np.arange(n_rot // 2, dtype=F64) - low) / (high - low), 0.0, 1.0)
+        inv = inv * ((1.0 - ramp) + ramp / factor)
     ang = inv[:, None] * pos[None, :].astype(F64)                  # (n_rot / 2, T)
-    c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+    c, s = np.cos(ang)[:, None, :] * attn, np.sin(ang)[:, None, :] * attn
     x0, x1 = x[0::2], x[1::2]
     out = np.empty_like(x)
     out[0::2] = x0 * c - x1 * s
@@ -208,6 +237,7 @@ class Ling:
     def __init__(self, path):
         self.g = Gguf(str(path))
         self.cfg = LingConfig(self.g.g.metadata)
+        self.rope: dict | None = None   # optional YaRN config for CPU/GPU A/B
         self.dumps: dict[str, np.ndarray] = {}
         self.h_nextn: np.ndarray | None = None
         self._output: np.ndarray | None = None
@@ -288,11 +318,11 @@ class Ling:
         else:
             q = self.lt(il, "attn_q") @ cur
         q = split_heads(q, c.qk_head, H)                                               # (192, H, T)
-        q_nope, q_pe = q[:c.qk_nope], rope_norm(q[c.qk_nope:], pos, c.rope_base)
+        q_nope, q_pe = q[:c.qk_nope], rope_norm(q[c.qk_nope:], pos, c.rope_base, self.rope)
 
         kv_all = self.lt(il, "attn_kv_a_mqa") @ cur                                    # (576, T)
         kv = rms_norm(kv_all[:c.kv_lora], self.lt(il, "attn_kv_a_norm"), c.eps)        # (512, T)
-        k_pe = rope_norm(kv_all[c.kv_lora:, None, :], pos, c.rope_base)[:, 0, :]       # (64, T)
+        k_pe = rope_norm(kv_all[c.kv_lora:, None, :], pos, c.rope_base, self.rope)[:, 0, :]       # (64, T)
 
         wk_b = self.lt(il, "attn_k_b")                                                 # (H, 512, 128)
         wv_b = self.lt(il, "attn_v_b")                                                 # (H, 128, 512)

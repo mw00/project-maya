@@ -1770,6 +1770,13 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         throw std::runtime_error("GGUF: not a bailingmoe3 file (" + path + ")");
     c_ = parse_config(gf);
     const Config& c = c_;
+    rope_ = o_.rope;
+    if (rope_.enabled && rope_.original <= 0) rope_.original = c.ctx_train;
+    rope_.prepare(c.n_rot, (double) c.rope_base, c.ctx_train);
+    if (rope_.enabled) {
+        std::fprintf(stderr, "ling rope: type=yarn factor=%.6g original=%d base=%.6g low=%.3f high=%.3f attn=%.6f\n",
+                     rope_.factor, rope_.original, (double) c.rope_base, rope_.low, rope_.high, rope_.attn);
+    }
     {
         const char* ns = std::getenv("MAYA_LING_SEQS");
         n_seq_ = ns ? std::max(1, std::min(8, std::atoi(ns))) : 1;
@@ -2957,7 +2964,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             restore_expect_.key.quant_tag = "etg=" + std::to_string(quant_tg) + ",etd=" + std::to_string(quant_td) +
                                             ",emb=" + std::to_string(emb_.type) + ",out=" + std::to_string(out_w_.type) +
                                             (mix_tag.empty() ? "" : ",etu=" + mix_tag);
-            restore_expect_.key.engine_version = sys::kRestoreEngineVersion;
+            restore_expect_.key.engine_version = std::string(sys::kRestoreEngineVersion) + rope_.fingerprint_suffix();
             // (the files' sampled bytes, then the tensor table: names, types, offsets, sizes)
             restore_expect_.key.gguf_fingerprint =
                 sys::mix_tensor_table(sys::compute_gguf_set_fingerprint(gf_paths), std::move(fp_tensors));
@@ -3732,12 +3739,12 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     j[2] = mk(l.wgate, gp.gate);
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla: type not supported");
 
-    k::mla_q_prep(gp.qm, 1, H, c.qk_head, c.qk_nope, R, gp.d_step + 1, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3);
+    k::mla_q_prep(gp.qm, 1, H, c.qk_head, c.qk_nope, R, gp.d_step + 1, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3, nullptr, 24, 0, rope_);
     iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, 1, gp.q8n, gp.d8n, gp.q_abs, (size_t) KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) c.qk_nope, (size_t) (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
+    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt, rope_);
 
     if (paging_on_ && !is_mtp_layer) {
         // Segment page table: logical p -> physical row of a per-layer segment.  The
@@ -4476,7 +4483,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         gemm_mat(gp, l.wkva, gp.pf_x16, T, pf_kvall);
         gemm_mat(gp, l.wgate, gp.pf_x16, T, pf_gate);
 
-        k::mla_q_prep(pf_qm, T, H, c.qk_head, QN, R, nullptr, pos0, c.rope_base, nullptr, nullptr, pf_qm16, s, nullptr, mrope_pos, mhw, mrope_stride);
+        k::mla_q_prep(pf_qm, T, H, c.qk_head, QN, R, nullptr, pos0, c.rope_base, nullptr, nullptr, pf_qm16, s, nullptr, mrope_pos, mhw, mrope_stride, rope_);
 
         if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, gp.pf_w16, QN, s))
             throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -4488,7 +4495,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
         paging_prepare_write(l, l.layer_idx, pos0, T);
         k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                          s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt);
+                          s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt, rope_);
 
         glmd::MlaPrompt mp;
         mp.q_abs = pf_qabs;
@@ -4579,9 +4586,9 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     gemm_mat(gp, l.wkva, gp.pf_x16, T, pf_kvall);
     gemm_mat(gp, l.wgate, gp.pf_x16, T, pf_gate);
 
-    k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw, mrope_stride);
+    k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw, mrope_stride, rope_);
     paging_prepare_write(l, l.layer_idx, pos0, T);
-    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt);
+    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt, rope_);
 
     if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, wkb16, QN, s))
         throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -6465,12 +6472,12 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
 
     // CoW first: on pool exhaustion this throws before any kernel is launched.
     if (paging_on_ && il < c_.n_layers) paging_prepare_write(l, l.layer_idx, paging_write_pos_, W);
-    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3);
+    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3, nullptr, 24, 0, rope_);
     iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, gp.q8n, gp.d8n, gp.q_abs, (size_t) H * KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
+    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt, rope_);
 
     // Paging: page_table[pos] gives the canonical physical row; the WMMA kernel
     // can consume W speculative tokens in one launch.  Only fall back to the
@@ -7074,7 +7081,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
         hy::to_f16(gl.pf_cur, (size_t) E, T, E, gl.pf_x16, (size_t) E, gl.s);
         gemm_mat(gl, mtp_.layer.wkva, gl.pf_x16, T, gl.pf_tmp);
         k::kv_store_split(gl.pf_tmp, T, KL, R, mtp_.layer.kv_a_norm, c.eps, nullptr, pos0 + off + 1, c.rope_base,
-                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, nullptr, (int) o_.kv_fmt);
+                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, nullptr, (int) o_.kv_fmt, rope_);
     }
     CK(cudaStreamSynchronize(gl.s));
     cudaFree(tmp_eh);
@@ -7282,7 +7289,7 @@ void Model::mtp_kv_row(const float* h_nextn_dev, int next_token, int pos) {
     if (!iq::mv(j, 3, gl.s)) throw std::runtime_error("mtp: kv projection failed");
     k::kv_store_split(gl.kvall, 1, c.kv_lora, c.n_rot, l.kv_a_norm, c.eps, gl.d_step + 1, 0,
                       c.rope_base, l.lat, o_.kv_q8, l.k_pe, gl.s, gl.d_step + 3, nullptr, 24, 0,
-                      store_page_for(gl, l), (int) o_.kv_fmt);
+                      store_page_for(gl, l), (int) o_.kv_fmt, rope_);
 }
 
 const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {

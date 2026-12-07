@@ -645,7 +645,12 @@ function lingFields(m, d, s, ch, gpus) {
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The threads that compute the experts VRAM does not hold. Empty: the engine picks (the physical cores less two)."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
+      html`<${Row} label="YaRN RoPE" changed=${ch("rope_scaling")}
+        hint="Optional long-context RoPE scaling, default off. Empty keeps native RoPE. Example: {\"type\":\"yarn\",\"factor\":4,\"original_max_position_embeddings\":262144}"
+        warn=${(() => { try { if (!d.rope_scaling) return null; const v = JSON.parse(d.rope_scaling); return (v && typeof v === "object") ? null : "A JSON object, or empty."; } catch (e) { return "A JSON object, or empty."; } })()}>
+        <input class="input" aria-label="YaRN RoPE JSON" value=${d.rope_scaling || ""}
+          placeholder='{"type":"yarn","factor":4}' onInput=${(e) => setDraft({rope_scaling: e.target.value})}/><//>`]},
   ];
 }
 

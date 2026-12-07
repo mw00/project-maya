@@ -25,6 +25,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_tp.hpp"
 #include "ling_kernels.cuh"
+#include "ling_rope.hpp"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
@@ -138,6 +139,7 @@ struct Options {
     std::string profile_path;        // binary LNGP expert profile path
     std::string profile_out;         // optional output path to save accumulated routing profile
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
+    LingRopeScaling rope;            // opt-in YaRN RoPE scaling (default off)
     std::string restore_dir;         // opt-in unified KV-store root (segments + ckpt + index.db; empty = OFF)
     size_t restore_dir_max_mb = 2048; // total KV-store disk cap in MiB (segment/ckpt files; must fit one snapshot)
     std::string seam_dir;
@@ -763,6 +765,7 @@ private:
     std::unique_ptr<VisionTower> vision_;
     std::vector<Image> images_;
     int rope_delta_ = 0;
+    LingRopeScaling rope_;           // prepared from Options::rope after GGUF config is known
     bool vlent_ = false;
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;

@@ -55,11 +55,11 @@
 - PR #1342 —— 上游 AMD `any_device` 解码路径；保留在 `glmd_dec` 中，签名改为更安全的 `(..., bool any_device=false, int kv_fmt=0)`。
 - HyperLing v0.2.0 —— 移植了 `ling_mla_pf.hpp` / `ling_mla_plan.hpp`、PF2/PF3 融合 MLA-prefill 内核、I2 one-pass MLA-decode 内核与 split planner、MTP catch-up KV-row 思路，以及 forced-tool / as-written 提示前缀修复。我们的环境变量名为 `LING_MLA_PF`、`MAYA_LING_MLA_DEC` 和 `--mtp-catchup kv`，默认全部关闭。
 
-**本分支新增特性。** 多会话服务、1M 上下文、多会话 MTP（完整 draft 分布 + Leviathan 拒绝采样）、4-bit latent KV（`nvfp4` / `rk4v4`）、内容寻址磁盘 KV（UUID + XXH3 + lazy catalog + GC）、带冷刷盘的 RAM 段池、段级分页与 HOT KV 常驻、视觉感知前缀复用、带每会话配额的 expanded-KV codec、prompt-lookup / forced-tool 前缀修复，以及 P2 错误路径修复。当前生产配置为 `A-nv-cap6`：PF3 + I2 + `--mtp-catchup kv` + expanded-KV `nvfp4`/cap6；长上下文 needle 命中、并发路由零串扰、服务健康。API `cached_tokens` 不可靠，前缀命中请查引擎 `ling ram: match/shard` 日志。
+**本分支新增特性。** 多会话服务、1M 上下文、多会话 MTP（完整 draft 分布 + Leviathan 拒绝采样）、4-bit latent KV（`nvfp4` / `rk4v4`）、内容寻址磁盘 KV（内容派生 XXH3 + lazy catalog + GC）、带冷刷盘的 RAM 段池、段级分页与 HOT KV 常驻、视觉感知前缀复用、带每会话配额的 expanded-KV codec、prompt-lookup / forced-tool 前缀修复，以及 P2 错误路径修复。当前生产配置为 `A-nv-cap6`：PF3 + I2 + `--mtp-catchup kv` + expanded-KV `nvfp4`/cap6；长上下文 needle 命中、并发路由零串扰、服务健康。API `cached_tokens` 不可靠，前缀命中请查引擎 `ling ram: match/shard` 日志。
 
 **有效的路径。** PF3 融合 prefill 提升 prompt 编码；I2 one-pass decode 提升生成速度；`--mtp-catchup kv` 进一步帮助 decode；4-bit latent KV 与压缩 expanded-KV 降低 KV/缓存占用；host KV 配合专家 RAM 分层让小显存显卡可用；KV 前缀缓存与磁盘快照支持跨重启前缀复用；图片感知前缀匹配避免跨图片 KV 复用；paging 与 HOT KV 常驻保留用于大并发和前缀共享。
 
-**未采用的路径。** TP 与本机 IQ2_S 权重布局不兼容；YaRN RoPE 非必需，原生 RoPE 已覆盖目标上下文；absorbed / latent-space 融合 prefill 与 BK32 int8 路线未优于已采用的 tiled 路径；rk4v4-e8 / rk8v4 未实现；`MAYA_LING_MLA_COMBINE` 从未接到内核；`MAYA_LING_MLA_DEC_UNPACK=2` 无收益；`--lookup-min-gram > 8` 等于关闭；paging 不是通用解码加速；KDA 半精度快照、per-slot CUDA graph、无条件冷热专家轮换保持关闭或暂缓；absorbed 仅作 opt-in 研究路径。
+**未采用的路径。** TP 与本机 IQ2_S 权重布局不兼容；YaRN RoPE 为 opt-in / 研究中，原生 RoPE 在外推边缘质量会退化；absorbed / latent-space 融合 prefill 与 BK32 int8 路线未优于已采用的 tiled 路径；rk4v4-e8 / rk8v4 未实现；`MAYA_LING_MLA_COMBINE` 从未接到内核；`MAYA_LING_MLA_DEC_UNPACK=2` 无收益；`--lookup-min-gram > 8` 等于关闭；paging 不是通用解码加速；KDA 半精度快照、per-slot CUDA graph、无条件冷热专家轮换保持关闭或暂缓；absorbed 仅作 opt-in 研究路径。
 
 ---
 

@@ -3148,7 +3148,7 @@ static void print_usage(FILE* f) {
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F] [--lookup-min-gram 2..16]\n"
-                 "          [--mtp-catchup full|kv]\n"
+                 "          [--mtp-catchup full|kv] [--rope-scaling JSON]  (e.g. {\"type\":\"yarn\",\"factor\":4,\"original_max_position_embeddings\":262144})\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
                  "(docs/LING.md: setting it up and its options)\n");
 }
@@ -3169,6 +3169,8 @@ int main(int argc, char** argv) {
     bool bench_lane = false;
     std::string dump_decode_logits;
     std::string mmi1_file, image_file, vision_dump_emb;
+    std::string rope_scaling_json;
+    if (const char* e = std::getenv("MAYA_LING_ROPE_SCALING")) rope_scaling_json = e;
 
     // (a wrong argument: the reason and the usage, exit code 2 - it used to be thrown outside main's try block, which
     // ended the program in abort(), 0xC0000409 on Windows)
@@ -3224,6 +3226,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("unknown --kv " + m);
         } else if (a == "--no-graph") opt.use_graph = false;
         else if (a == "--no-cache-warm") opt.cache_warm = false;
+        else if (a == "--rope-scaling") rope_scaling_json = val("--rope-scaling");
         else if (a == "--mtp") opt.load_mtp = true;
         else if (a == "--mtp-catchup") {
             const std::string v = val("--mtp-catchup");
@@ -3310,6 +3313,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ling: %s\n", e.what());
         print_usage(stderr);
         return 2;
+    }
+
+    if (!rope_scaling_json.empty()) {
+        if (!ling::parse_rope_scaling(rope_scaling_json, opt.rope)) {
+            std::fprintf(stderr, "maya-ling: invalid rope scaling JSON: %s\n", rope_scaling_json.c_str());
+            return 2;
+        }
     }
 
     if (bench_lane) {
