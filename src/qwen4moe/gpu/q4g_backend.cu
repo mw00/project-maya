@@ -355,6 +355,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q8_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             q8_n_[(size_t) dev] = floats;
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        // Pre-allocate Tensor-Core prompt scratch buffers once when VRAM headroom permits so the first prompt does
+        // not pay repeated lazy device free (implicit sync) + allocation stalls as tensor shapes grow.
+        if (gemmtc_ && q4g_gemm_tc_supported() && ((size_t) dev >= tc_.size() || tc_[(size_t) dev].cap_w16 == 0)) {
+            Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
+            size_t free_b = 0, total_b = 0;
+            if (Q4G(MemGetInfo)(&free_b, &total_b) == Q4G(Success) && free_b > (1024ULL << 20)) {
+                (void) tc_buf(dev, 32ULL << 20, 16ULL << 20, 32768ULL, 16384ULL, 4ULL << 20, true);
+            }
+        }
+#endif
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
