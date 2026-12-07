@@ -14,7 +14,7 @@
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
 # gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
-# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_lnl_m;intel_gpu_acm_g10;intel_gpu_acm_g11;intel_gpu_acm_g12), Q4_EMU_SANITIZE (the emulated kernel tests
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
 # in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
@@ -54,8 +54,8 @@ if(MAYA_QWEN4MOE)
     endif()
     set(_q4_fp_device_link -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
   endif()
-  set(Q4_SYCL_TARGETS "spir64;intel_gpu_bmg_g21;intel_gpu_lnl_m;intel_gpu_acm_g10;intel_gpu_acm_g11;intel_gpu_acm_g12"
-      CACHE STRING "SYCL targets of the qwen4moe kernels and their tests (-fsycl-targets)")
+  set(Q4_SYCL_TARGETS "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10" CACHE STRING
+      "SYCL targets of the qwen4moe kernels and their tests (-fsycl-targets)")
   string(REPLACE ";" "," _q4_sycl_targets "${Q4_SYCL_TARGETS}")
 
   # engine core: every .cpp directly in src/qwen4moe except the program's entry point
