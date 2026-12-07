@@ -1006,16 +1006,19 @@ constexpr uint32_t q4f_budget = 16384;  // staging bytes per work-group (rows lo
 // n_sm: the device's multiprocessors, 0 = one tile per work-group (the launchers pass 0: on the V100 that measured
 // faster than about four resident work-groups per multiprocessor each streaming its next tile while it computes one).
 // Each work-group takes tpw consecutive tiles; the results do not depend on it.
-inline q4f_plan q4f_plan_of(const q4a_mm & a, int TC, int force_g = 0, int force_nck = 0, int n_sm = 0) {
+inline q4f_plan q4f_plan_of(const q4a_mm & a, int TC, int force_g = 0, int force_nck = 0, int n_sm = 0,
+                            int scale_cu = 0) {
     int qk = 0, bytes = 0;
     q4d_block_of(a.w.type, qk, bytes);
-    const int nb   = a.w.n_in / 32;
-    const int unit = qk > 32 ? qk : 32;  // a chunk holds whole blocks and whole units
-    int       G    = 1;
+    const int nb           = a.w.n_in / 32;
+    const int unit         = qk > 32 ? qk : 32;  // a chunk holds whole blocks and whole units
+    const int target_ctas  = scale_cu > 80 ? 2 * scale_cu : 160;
+    const int min_nb_per_g = scale_cu > 80 ? 16 : 32;
+    int       G            = 1;
     while (G < 16 && nb > 64 * G) {
         G *= 2;  // at most 4 units per lane
     }
-    while (G < 16 && (a.w.n_out + 16 / G - 1) / (16 / G) < 160 && nb >= 32 * G) {
+    while (G < 16 && (a.w.n_out + 16 / G - 1) / (16 / G) < target_ctas && nb >= min_nb_per_g * G) {
         G *= 2;  // small matrices: more lanes per row while every lane keeps a unit
     }
     if (force_g > 0) {
@@ -1161,7 +1164,7 @@ void q4s_moevf_down(sycl::queue & q, const q4a_moevf & a, int prec);
 bool q4s_moevf_supported(uint32_t type, uint64_t row_bytes);
 void q4s_moevf_check(sycl::queue & q);  // every moevf instance, at context creation (rule R4)
 #else
-void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g = 0, int force_nck = 0);
+void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g = 0, int force_nck = 0, int scale_cu = 0);
 void q4g_quant_fast(q4g_stream_t s, const q4a_mm & a, int prec);
 bool q4g_gemv_fast_supported(uint32_t type);
 void q4g_gemv_fast_check();  // at context creation (rule R4)

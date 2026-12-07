@@ -48,7 +48,7 @@ q4a_gemvf q4g_gemvm_args(const q4a_mm & a, const q4f_plan & p) {
 
 }  // namespace
 
-void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec) {
+void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale_cu) {
     if (!q4g_mm_multi_supported(a, n)) {
         throw q4::error("q4g_gemv_multi: the projections must share one type, n_in, T and the input rows, with a "
                         "plain epilogue and distinct outputs");
@@ -57,7 +57,7 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec) {
     q4a_gemvf g[3] = {};
     int       lds = 0, split[3] = {0, 0, 0}, grid = 0;
     for (int i = 0; i < n; ++i) {
-        p[i] = q4f_plan_of(a[i], q4_gemv_tc(a[i].T));
+        p[i] = q4f_plan_of(a[i], q4_gemv_tc(a[i].T), 0, 0, 0, scale_cu);
         q4f_check(a[i], prec, "gemv_multi", &p[i]);
         g[i] = q4g_gemvm_args(a[i], p[i]);
         lds  = p[i].lds > lds ? p[i].lds : lds;

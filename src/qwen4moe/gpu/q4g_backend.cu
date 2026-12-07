@@ -598,7 +598,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     if (a.col_scale != nullptr) {
                         k.col_scale = a.col_scale + t0;
                     }
-                    q4g_dec_mm(s, k);
+                    q4g_dec_mm(s, k, gpu_caps(l.dev).scale_n_cu());
                 }
                 return;
             }
@@ -606,7 +606,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #else
         if (!canonical && decmm_ && tls().fast &&
             (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
-            q4g_dec_mm(s, a);
+            q4g_dec_mm(s, a, gpu_caps(l.dev).scale_n_cu());
             return;
         }
 #endif
@@ -653,9 +653,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
             }
             if (gfast) {
-                q4g_gemv_fast(s, k, P);
+                q4g_gemv_fast(s, k, P, 0, 0, gpu_caps(l.dev).scale_n_cu());
             } else if (xfast) {
-                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev));
+                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev), gpu_caps(l.dev).scale_n_cu());
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {
@@ -712,12 +712,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (decmm_ && multi_ &&
             (tls().fast || (a != nullptr && a[0].w.type == q4::T_Q8_0 && any_fast_.load(std::memory_order_relaxed))) &&
             tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
-            q4g_dec_mm_multi(s_cur, a, n);
+            q4g_dec_mm_multi(s_cur, a, n, gpu_caps(l.dev).scale_n_cu());
             return;
         }
 #else
         if (decmm_ && multi_ && tls().fast && tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
-            q4g_dec_mm_multi(s_cur, a, n);
+            q4g_dec_mm_multi(s_cur, a, n, gpu_caps(l.dev).scale_n_cu());
             return;
         }
 #endif
@@ -745,12 +745,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 c[i].ldx = (int32_t) ldq;
             }
         }
-        q4g_gemv_multi(s, c, n, P);
+        q4g_gemv_multi(s, c, n, P, gpu_caps(l.dev).scale_n_cu());
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
         pf_span pf(*this, l, PF_NORM, a.rows > 8);
-        if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) && q4g_norm_fast_supported(a)) {
+        if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
+            q4g_norm_fast_supported(a, gpu_caps(l.dev).scale_enabled)) {
             q4g_norm_fast(st(l), a);
             return;
         }
@@ -833,7 +834,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
         if (decmm_ && tls().fast && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
-            q4g_shexp_gu_swiglu(st(l), gate, up, y);
+            q4g_shexp_gu_swiglu(st(l), gate, up, y, gpu_caps(l.dev).scale_n_cu());
             return true;
         }
         return false;

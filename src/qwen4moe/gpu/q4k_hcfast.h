@@ -640,13 +640,14 @@ Q4_DEV void q4k_hc_up_mix_q4k_hw16(const q4_item & it, unsigned char * lds, cons
 }
 #endif
 
-inline bool q4g_norm_fast_supported(const q4a_norm & a) {
+inline bool q4g_norm_fast_supported(const q4a_norm & a, bool allow_many_rows = false) {
 #if defined(Q4_GPU_HIP)
+    (void) allow_many_rows;
     return a.rows > 0 && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr && a.z == nullptr &&
            a.post == 1.0f && a.x != nullptr && a.y != nullptr;
 #else
-    return a.rows > 0 && a.rows <= 8 && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr && a.z == nullptr &&
-           a.post == 1.0f && a.x != nullptr && a.y != nullptr;
+    return a.rows > 0 && (allow_many_rows || a.rows <= 8) && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr &&
+           a.z == nullptr && a.post == 1.0f && a.x != nullptr && a.y != nullptr;
 #endif
 }
 

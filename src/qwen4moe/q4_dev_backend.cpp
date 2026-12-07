@@ -246,15 +246,15 @@ class dev_backend final : public q4::backend {
         }
         // graphs: enabled only when every participating device supports them (not HIP RDNA)
         bool all_graphs = true;
-        bool any_cc80   = false;
+        bool any_cc80_split = false;
         for (const q4_dev_info & di : dis) {
             all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-            const int cuda_cc =
-                (di.backend == "cuda" && di.arch.rfind("sm_", 0) == 0) ? std::atoi(di.arch.c_str() + 3) : 0;
-            any_cc80 = any_cc80 || (cuda_cc >= 80);
+            // When scaling is enabled on CUDA, q4g_norm_fast handles rows > 8 directly so verify windows do not need
+            // per-token norm splitting; keep the v1.2.6 cc >= 80 split when scaling is off.
+            any_cc80_split = any_cc80_split || (di.backend == "cuda" && !di.caps.scale_enabled && di.caps.cc >= 80);
         }
         graphs_   = all_graphs;
-        win_rows_ = any_cc80;
+        win_rows_ = any_cc80_split;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             bool hw_graphs = true;
             for (const q4_dev_info & di : dis) {
