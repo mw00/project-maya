@@ -3505,6 +3505,57 @@ def toolkit_root_defs(nvcc) -> list:
     return [] if root == Path("/usr") else [f"-DCUDAToolkit_ROOT={root}"]
 
 
+BUILD_ERROR = re.compile(r"\bfatal error\b|\berror (?:C\d{3,5}|LNK\d{3,5})\b|^\s*error:|(?<![\w-])error: ")
+BUILD_NOT_A_CAUSE = re.compile(r"^\s*FAILED:|.*\b(?:subcommand failed|ninja: build stopped)\b")
+
+
+def build_error_lines(text: str, limit: int = 4) -> list:
+    """The compiler's own error lines in a stopped build's log, and the warning just before the first one (which /WX
+    and --Werror turn into it: C2220 names no file by itself) - so the setup can say what stopped instead of a list
+    of causes that may not apply."""
+    lines = [x.strip() for x in text.splitlines()]
+    out = []
+    for i, line in enumerate(lines):
+        if not line or BUILD_NOT_A_CAUSE.match(line) or not BUILD_ERROR.search(line):
+            continue
+        for w in reversed(lines[max(0, i - 2):i]):
+            if "warning C" in w and w not in out:
+                out.append(w)
+                break
+        if line not in out:
+            out.append(line)
+        if "C2220" in line:                       # (MSVC prints C2220 before the warning it was made of)
+            for w in lines[i + 1:i + 3]:
+                if "warning C" in w and w not in out:
+                    out.append(w)
+                    break
+        if len(out) >= limit:
+            break
+    return out
+
+
+def build_cause_hints(text: str) -> list:
+    """The common causes the log itself names (maya.py's setup hint before: every cause was listed on any failure,
+    which sent people after Visual Studio versions when a warning had merely been treated as an error)."""
+    low = text.lower()
+    hints = []
+    if "unsupported microsoft visual studio version" in low:
+        hints.append("'unsupported Microsoft Visual Studio version' - CUDA 12.x needs Visual Studio 2019 or 2022 "
+                     "(its Build Tools are enough; only CUDA 13.2 and newer take 2026)")
+    if "unsupported gnu version" in low:
+        hints.append("'unsupported GNU version' - install an older g++ your CUDA accepts (e.g. g++-13) and run "
+                     "again (it is found by itself), or pass --host-compiler g++-13")
+    if re.search(r"unsupported gpu architecture compute_(?:6[015]|70)", low):
+        hints.append("'Unsupported gpu architecture compute_70' (or compute_61) - CUDA 13 cannot build for Volta or "
+                     "Pascal, install CUDA 12.x")
+    if re.search(r"out of memory|fatal error c10[67]\d|out of heap space", low):
+        hints.append("the compiler killed (out of memory) - close programs and run it again (it continues)")
+    if "treated as an error" in low or "warnings-as-errors" in low or "--werror" in low:
+        hints.append("a warning is treated as an error: the line beside it names the file and the warning - a bug in "
+                     "the engine's source, not this PC or its Visual Studio")
+    return hints
+
+
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
                    target: str = "maya", also=()) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/ - and of the targets in `also`
@@ -3513,20 +3564,26 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     started (#805)."""
     def stop(what):
         msg = f"the engine build stopped while {what} (the reason is above)"
-        hint = ("common causes: 'unsupported Microsoft Visual Studio version' - CUDA 12.x needs Visual Studio 2019 or "
-                "2022 (its Build Tools are enough; only CUDA 13.2 and newer take 2026);" if WIN else
-                "common causes: 'unsupported GNU version' - install an older g++ your CUDA accepts (e.g. g++-13) and run "
-                "again (it is found by itself), or pass --host-compiler g++-13;") + (
-                "\n       'Unsupported gpu architecture compute_70' (or compute_61) - CUDA 13 cannot build for Volta "
-                "or Pascal, install CUDA 12.x;\n       the compiler killed (out of memory) - close programs and run it "
-                "again "
-                "(it continues)")
+        log = ROOT / "build-engine.log"
+        text = log.read_text(encoding="utf-8", errors="replace") \
+            if what in ("compiling", "configuring") and log.exists() else ""
+        errors = build_error_lines(text)
+        parts = []
+        if errors:
+            parts.append("the compiler's error: " + "\n       ".join(errors))
+        causes = build_cause_hints(text)
+        if causes:
+            parts.append("common causes that the log names:\n       " + "\n       ".join(causes))
+        if log.exists():
+            parts.append(f"the compilers' output: {log}"
+                         + ("" if errors else " (MAYA_BUILD_OUTPUT=full shows every line as it comes)"))
+        hint = "\n       ".join(parts)
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805, on NVIDIA as on AMD)
             fail("Maya's NVIDIA engine changed with this update, and " + msg + ": the engine from before does not "
                  "match this version, so it is not started",
-                 hint + "\n       fix the reason, then start Maya again (it compiles again)")
+                 (hint + "\n       " if hint else "") + "fix the reason, then start Maya again (it compiles again)")
         fail(msg, hint)
 
     cmake = pick_cmake()

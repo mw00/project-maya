@@ -72,6 +72,42 @@ class BuildLogLines(unittest.TestCase):
         self.assertIn("  > ", shown)                               # (the commands, echoed as before)
 
 
+class TheReason(unittest.TestCase):
+    """The setup names the compiler's own error - and only the causes the log matches: it used to list Visual Studio
+    versions and compute_70 on every failure, which sent people after both when a warning was merely treated as an
+    error (q4g_qsa.cu's C4189/C2220, 2026-12-07)."""
+
+    LOG = ("[55/61] Building CUDA object CMakeFiles\\q4_gpu.dir\\src\\qwen4moe\\gpu\\q4g_qsa.cu.obj\n"
+           "C:\\maya\\src\\qwen4moe\\gpu\\q4g_qsa.cu(76): error C2220: the following warning is treated as an "
+           "error\n"
+           "C:\\maya\\src\\qwen4moe\\gpu\\q4g_qsa.cu(76): warning C4189: 'gx': local variable is initialized but "
+           "not referenced\n"
+           "FAILED: CMakeFiles/q4_gpu.dir/src/qwen4moe/gpu/q4g_qsa.cu.obj\n"
+           "ninja: build stopped: subcommand failed.\n")
+
+    def test_the_error_and_the_warning_it_was_made_of_are_named(self):
+        self.assertEqual(maya.build_error_lines(self.LOG), [
+            "C:\\maya\\src\\qwen4moe\\gpu\\q4g_qsa.cu(76): error C2220: the following warning is treated as an "
+            "error",
+            "C:\\maya\\src\\qwen4moe\\gpu\\q4g_qsa.cu(76): warning C4189: 'gx': local variable is initialized but "
+            "not referenced"])
+
+    def test_only_the_causes_the_log_names(self):
+        self.assertEqual(maya.build_cause_hints(self.LOG), [
+            "a warning is treated as an error: the line beside it names the file and the warning - a bug in the "
+            "engine's source, not this PC or its Visual Studio"])
+        self.assertEqual(maya.build_cause_hints("error: unsupported Microsoft Visual Studio version"), [
+            "'unsupported Microsoft Visual Studio version' - CUDA 12.x needs Visual Studio 2019 or 2022 (its Build "
+            "Tools are enough; only CUDA 13.2 and newer take 2026)"])
+        self.assertEqual(maya.build_cause_hints("nvcc fatal: Unsupported gpu architecture compute_70"), [
+            "'Unsupported gpu architecture compute_70' (or compute_61) - CUDA 13 cannot build for Volta or Pascal, "
+            "install CUDA 12.x"])
+        self.assertEqual(maya.build_cause_hints("CMake Error: CUDA compiler not found"), [])
+
+    def test_cmake_errors_are_not_the_compilers(self):
+        self.assertEqual(maya.build_error_lines("CMake Error at cmake/qwen4moe.cmake:12:\n  something"), [])
+
+
 class Progress(unittest.TestCase):
     def test_counts_and_percent(self):
         with tempfile.TemporaryDirectory() as t, patch.object(S, "progress"), patch.object(S, "say"):
