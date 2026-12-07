@@ -9,14 +9,17 @@
 #   MAYA_ENABLE_CUDA  NVIDIA (CUDA)        -> q4_gpu built from src/qwen4moe/gpu/*.cu
 #   MAYA_ENABLE_HIP   AMD (HIP/ROCm)       -> the same sources compiled as HIP (src/qwen4moe/gpu/q4_gpu.h maps the names)
 #   MAYA_ENABLE_SYCL  Intel (SYCL/oneAPI)  -> q4_sycl built from src/qwen4moe/sycl/*.cpp (CMAKE_CXX_COMPILER=icpx)
-# GPU options (docs/qwen4moe/GPU_DESIGN.md 1.5): Q4_CUDA_ARCHITECTURES (default 70;75;80;86;89;90, plus 100;120 from
-# CUDA 12.8, without 70 from CUDA 13), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;gfx950 (not on Windows);
-# gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows), Q4_SYCL_TARGETS (default
-# spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests under ASan and UBSan).
-# -DCMAKE_CUDA_ARCHITECTURES and -DCMAKE_HIP_ARCHITECTURES count when the build enables the language itself, which is
-# the engine-only build (top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON) and tests/qwen4moe - what the compile
-# gates configure; in a full Maya build the language is already enabled with Maya's own list for Maya's own kernels,
-# so the q4 defaults above apply. The Q4_* ones win over both. Nothing is cached, so a build directory re-reads it.
+# GPU options (docs/qwen4moe/GPU_DESIGN.md 1.5): Q4_CUDA_ARCHITECTURES (default: the local GPU arch(s), or the
+# parent build's CMAKE_CUDA_ARCHITECTURES; pass "all" for the release set 70;75;80;86;89;90, plus 100;120 from
+# CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
+# (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
+# gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
+# under ASan and UBSan).
+# -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
+# in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
+# file enables HIP itself (the compile gates); in a full Maya HIP build the q4 HIP defaults apply. Nothing is cached,
+# so a build directory re-reads these on reconfigure.
 #
 # Windows (docs/qwen4moe/GPU_DESIGN.md 1.4; .github/workflows/qwen4moe-windows-build.yml): the same sources with MSVC
 # + nvcc, the AMD HIP SDK for Windows, or icx. CUDA links CUDA::cudart_static there (no cudart DLL beside the exe) and
@@ -210,13 +213,15 @@ if(MAYA_QWEN4MOE)
   # NVIDIA and AMD: one set of kernel sources, compiled by nvcc or by hipcc
   file(GLOB _q4_gpu_sources CONFIGURE_DEPENDS "${_q4_src}/gpu/*.cu")
   if(_q4_gpu_sources AND MAYA_ENABLE_CUDA)
+    set(_q4_cuda_parent_loaded "${CMAKE_CUDA_COMPILER_LOADED}")
     set(_q4_cuda_archs_given "")
-    if(NOT CMAKE_CUDA_COMPILER_LOADED)
-      # -DCMAKE_CUDA_ARCHITECTURES, but only a choice of this configure: CMake keeps a command-line value
-      # UNINITIALIZED until enable_language (or a default) makes it a STRING, so a build directory's cached value
-      # from an earlier configure is not mistaken for one. With CUDA already enabled the list is the parent's (a full
-      # Maya build enables it long before this file, with Maya's own archs, not the q4 kernels'), so it is no choice
-      # here and the defaults below apply.
+    if(_q4_cuda_parent_loaded)
+      # Full Maya build: top-level CMakeLists.txt already enabled CUDA and resolved CMAKE_CUDA_ARCHITECTURES
+      # (from -DCMAKE_CUDA_ARCHITECTURES, CUDAARCHS, or filtered native GPUs). Inherit that choice (#1597).
+      set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
+    else()
+      # Standalone / MAYA_QWEN4MOE_ONLY build: honor an explicit -DCMAKE_CUDA_ARCHITECTURES on the command line
+      # (CMake marks command-line values UNINITIALIZED before enable_language turns them into STRING).
       get_property(_q4_cuda_archs_type CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY TYPE)
       if(_q4_cuda_archs_type STREQUAL "UNINITIALIZED")
         set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
@@ -245,26 +250,84 @@ if(MAYA_QWEN4MOE)
     else()
       target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wdouble-promotion>)
     endif()
-    # Q4_CUDA_ARCHITECTURES rather than CMAKE_CUDA_ARCHITECTURES, which enable_language(CUDA) always sets (to the
-    # compiler's default), so that a default cannot be told from a choice: -DCMAKE_CUDA_ARCHITECTURES counts when this
-    # build enables the language itself (the engine-only and the standalone build), and the gates configure that way
-    # (-DCMAKE_CUDA_ARCHITECTURES=70, ...). Neither value is cached: a build directory reused for another card
-    # re-reads both.
-    if(NOT Q4_CUDA_ARCHITECTURES)
-      if(_q4_cuda_archs_given)
-        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs_given}")
-      else()
-        set(_q4_cuda_archs 70 75 80 86 89 90)
-        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-          list(APPEND _q4_cuda_archs 100 120)
+    # Full release architecture set supported by the current CUDA toolkit (used for "all" or headless fallback).
+    set(_q4_cuda_all 70 75 80 86 89 90)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+      list(APPEND _q4_cuda_all 100 120)
+    endif()
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+      list(REMOVE_ITEM _q4_cuda_all 70)  # CUDA 13 dropped Volta
+    endif()
+    # Precedence: Q4_CUDA_ARCHITECTURES > explicit/parent CMAKE_CUDA_ARCHITECTURES > $ENV{CUDAARCHS} > local GPUs.
+    set(_q4_cuda_raw "")
+    if(Q4_CUDA_ARCHITECTURES)
+      set(_q4_cuda_raw "${Q4_CUDA_ARCHITECTURES}")
+    elseif(_q4_cuda_archs_given)
+      set(_q4_cuda_raw "${_q4_cuda_archs_given}")
+    elseif(NOT "$ENV{CUDAARCHS}" STREQUAL "")
+      set(_q4_cuda_raw "$ENV{CUDAARCHS}")
+    else()
+      set(_q4_cuda_raw "native")
+    endif()
+    set(_q4_cuda_resolved "")
+    if(_q4_cuda_raw STREQUAL "all" OR _q4_cuda_raw STREQUAL "all-major")
+      set(_q4_cuda_resolved "${_q4_cuda_all}")
+    elseif(_q4_cuda_raw STREQUAL "native")
+      set(_q4_native_raw "")
+      foreach(_q4_na IN LISTS CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        string(REGEX REPLACE "-.*$" "" _q4_num "${_q4_na}")
+        if(_q4_num MATCHES "^[0-9]+$" AND NOT _q4_num LESS 60)
+          list(APPEND _q4_native_raw "${_q4_num}")
         endif()
-        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-          list(REMOVE_ITEM _q4_cuda_archs 70)  # CUDA 13 dropped Volta
+      endforeach()
+      list(REMOVE_DUPLICATES _q4_native_raw)
+      set(_q4_has_sm70 OFF)
+      foreach(_q4_num IN LISTS _q4_native_raw)
+        if(NOT _q4_num LESS 70)
+          set(_q4_has_sm70 ON)
         endif()
-        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs}")
+      endforeach()
+      foreach(_q4_num IN LISTS _q4_native_raw)
+        if(NOT _q4_has_sm70 OR NOT _q4_num LESS 70)
+          list(APPEND _q4_cuda_resolved "${_q4_num}")
+        endif()
+      endforeach()
+      if(NOT _q4_cuda_resolved)
+        set(_q4_cuda_resolved "${_q4_cuda_all}")
+        message(STATUS "maya-qwen4moe: no local CUDA GPU detected, building all architectures")
+      endif()
+    else()
+      set(_q4_cuda_resolved "${_q4_cuda_raw}")
+    endif()
+    set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_resolved}")
+    # When compiling more than one CUDA arch, pass nvcc --threads so architectures compile in parallel (#1597).
+    list(LENGTH _q4_cuda_resolved _q4_cuda_n_archs)
+    set(_q4_nvcc_threads_opt "")
+    if(_q4_cuda_n_archs GREATER 1 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.2)
+      set(_q4_user_has_t OFF)
+      if("$ENV{CUDAFLAGS}" MATCHES "(^|[ \t])(-t|--threads)([= \t0-9]|$)" OR
+         "${CMAKE_CUDA_FLAGS}" MATCHES "(^|[ \t])(-t|--threads)([= \t0-9]|$)")
+        set(_q4_user_has_t ON)
+      endif()
+      if(NOT _q4_user_has_t)
+        if(DEFINED Q4_CUDA_NVCC_THREADS AND NOT "${Q4_CUDA_NVCC_THREADS}" STREQUAL "")
+          set(_q4_nt "${Q4_CUDA_NVCC_THREADS}")
+        elseif(_q4_cuda_n_archs GREATER 4)
+          set(_q4_nt 4)
+        else()
+          set(_q4_nt "${_q4_cuda_n_archs}")
+        endif()
+        if(NOT "${_q4_nt}" STREQUAL "1")
+          set(_q4_nvcc_threads_opt "--threads=${_q4_nt}")
+          target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${_q4_nvcc_threads_opt}>)
+        endif()
       endif()
     endif()
-    message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES}")
+    if(_q4_nvcc_threads_opt)
+      message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES} (nvcc ${_q4_nvcc_threads_opt})")
+    else()
+      message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES}")
+    endif()
     set_target_properties(q4_gpu PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   elseif(_q4_gpu_sources AND MAYA_ENABLE_HIP)
