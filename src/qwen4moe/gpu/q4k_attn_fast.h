@@ -146,19 +146,17 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     if (cell >= 0) {
                         const uint8_t * krow = q4a_k_row(a.kv, st.slot, cell, g);
                         const uint8_t * bp   = krow + (size_t) b_id * 34u;
-                        uint16_t        dh;
-                        __builtin_memcpy(&dh, bp, 2);
-                        const float d = q4_f16_to_f32(dh);
-                        uint32_t    qw[2];
-                        __builtin_memcpy(qw, bp + 2 + sub8, 8);
-                        const float k0 = (float) (int) (int8_t) (qw[0] & 0xffu);
-                        const float k1 = (float) (int) (int8_t) ((qw[0] >> 8) & 0xffu);
-                        const float k2 = (float) (int) (int8_t) ((qw[0] >> 16) & 0xffu);
-                        const float k3 = (float) (int) (int8_t) (qw[0] >> 24);
-                        const float k4 = (float) (int) (int8_t) (qw[1] & 0xffu);
-                        const float k5 = (float) (int) (int8_t) ((qw[1] >> 8) & 0xffu);
-                        const float k6 = (float) (int) (int8_t) ((qw[1] >> 16) & 0xffu);
-                        const float k7 = (float) (int) (int8_t) (qw[1] >> 24);
+                        const float     d    = q4_f16_to_f32((uint16_t) q4d_le16(bp));
+                        const uint32_t  qw0  = q4q_ld32h(bp + 2 + sub8);
+                        const uint32_t  qw1  = q4q_ld32h(bp + 6 + sub8);
+                        const float     k0   = (float) (int) (int8_t) (qw0 & 0xffu);
+                        const float     k1   = (float) (int) (int8_t) ((qw0 >> 8) & 0xffu);
+                        const float     k2   = (float) (int) (int8_t) ((qw0 >> 16) & 0xffu);
+                        const float     k3   = (float) (int) (int8_t) (qw0 >> 24);
+                        const float     k4   = (float) (int) (int8_t) (qw1 & 0xffu);
+                        const float     k5   = (float) (int) (int8_t) ((qw1 >> 8) & 0xffu);
+                        const float     k6   = (float) (int) (int8_t) ((qw1 >> 16) & 0xffu);
+                        const float     k7   = (float) (int) (int8_t) (qw1 >> 24);
                         Q4_UNROLL
                         for (int h = 0; h < 8; ++h) {
                             const float * qp  = qs + h * 256 + eoff;
@@ -299,9 +297,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     float vv;
                     if constexpr (hip_q8_g8) {
                         const uint8_t * bp = q4a_v_row(a.kv, st.slot, cell, g) + (size_t) (tid >> 5) * 34u;
-                        uint16_t        dh;
-                        __builtin_memcpy(&dh, bp, 2);
-                        vv = q4_f16_to_f32(dh) * (float) (int) (int8_t) bp[2 + (tid & 31)];
+                        vv = q4_f16_to_f32((uint16_t) q4d_le16(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
                     } else if constexpr (KT_C != 0xffffffffu) {
                         vv = q4k_kv_val<KT_C>(vr[jj], tid);
                     } else {

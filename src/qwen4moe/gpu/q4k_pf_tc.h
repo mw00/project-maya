@@ -289,7 +289,7 @@ Q4_DEV void q4k_pftc_store4_f16(uint16_t * dst, int k, bool d8, float x0, float 
     uint32_t      u0, u1;
     std::memcpy(&u0, &h0, 4);
     std::memcpy(&u1, &h1, 4);
-#    else
+#    elif defined(Q4_GPU_HIP)
     typedef _Float16 q4_pftc_h2 __attribute__((ext_vector_type(2)));
     const uint32_t u0 = __builtin_bit_cast(uint32_t, q4_pftc_h2{(_Float16) f0, (_Float16) f1});
     const uint32_t u1 = __builtin_bit_cast(uint32_t, q4_pftc_h2{(_Float16) f2, (_Float16) f3});
