@@ -92,7 +92,10 @@ template <int G32> void launch_moef_q4k_down_t(sycl::queue & q, const q4a_moe & 
 
 }  // namespace
 
-bool q4s_norm_fast_supported(const q4a_norm & a) { return q4g_norm_fast_supported(a); }
+bool q4s_norm_fast_supported(const q4a_norm & a) {
+    return a.rows > 0 && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr && a.z == nullptr && a.post == 1.0f &&
+           a.x != nullptr && a.y != nullptr;
+}
 
 void q4s_norm_fast(sycl::queue & q, const q4a_norm & a) {
     q4a_check_norm(a);
@@ -110,7 +113,10 @@ void q4s_norm_fast(sycl::queue & q, const q4a_norm & a) {
 }
 
 bool q4s_hc_combine_norm_supported(const q4a_hc_combine & c, const q4a_norm & n) {
-    return q4g_hc_combine_norm_supported(c, n);
+    return c.T >= 1 && c.hc >= 1 && c.hc <= 64 && c.n_embd >= 4 && c.n_embd <= 2048 && (c.n_embd % 4) == 0 &&
+           n.n == c.n_embd && n.rows == c.T * c.hc && c.ldr == c.hc * c.n_embd && n.x == c.res && n.ldx == c.n_embd &&
+           n.rope == nullptr && n.z == nullptr && n.post == 1.0f && c.res != nullptr && c.blk != nullptr &&
+           c.inject != nullptr && n.y != nullptr;
 }
 
 void q4s_hc_combine_norm(sycl::queue & q, const q4a_hc_combine & c, const q4a_norm & n) {
