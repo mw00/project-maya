@@ -21,24 +21,10 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
         return false;
     }
-    static int ok = -1;
-    if (ok < 0) {
-        ok      = 0;
-        int dev = 0;
-        if (Q4G(GetDevice)(&dev) == Q4G(Success)) {
-            int major = 0;
-            if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) &&
-                major >= 7) {
-                Q4G(FuncAttributes) f{};
-                if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false>) ==
-                        Q4G(Success) &&
-                    f.binaryVersion >= 70) {
-                    ok = 1;
-                }
-            }
-        }
+    if (a.kv.kv_type == q4a_kv_f32) {
+        return q4g_cuda_kernel_capable(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, 70, q4k_attn_pf_lds<true>());
     }
-    return ok == 1;
+    return q4g_cuda_kernel_capable(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, 70, q4k_attn_pf_lds<false>());
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
         return false;

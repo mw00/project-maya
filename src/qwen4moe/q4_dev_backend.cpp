@@ -244,16 +244,17 @@ class dev_backend final : public q4::backend {
         if (const char * e = std::getenv("MAYA_Q4_GPU_PREFILL")) {
             prefill_ = std::atoi(e);
         }
-
         // graphs: enabled only when every participating device supports them (not HIP RDNA)
         bool all_graphs = true;
-        bool any_sm86   = false;
+        bool any_cc80   = false;
         for (const q4_dev_info & di : dis) {
             all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-            any_sm86   = any_sm86 || (di.backend == "cuda" && di.arch == "sm_86");
+            const int cuda_cc =
+                (di.backend == "cuda" && di.arch.rfind("sm_", 0) == 0) ? std::atoi(di.arch.c_str() + 3) : 0;
+            any_cc80 = any_cc80 || (cuda_cc >= 80);
         }
         graphs_   = all_graphs;
-        win_rows_ = any_sm86;
+        win_rows_ = any_cc80;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             bool hw_graphs = true;
             for (const q4_dev_info & di : dis) {

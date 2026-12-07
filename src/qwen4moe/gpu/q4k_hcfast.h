@@ -460,6 +460,186 @@ Q4_DEV void q4k_hc_up_mix_q4k(const q4_item & it, unsigned char * lds, const q4a
 #endif
 }
 
+#if defined(Q4_GPU_CUDA)
+// 16-lane half-warp Q4_K HC up-mix for CUDA: zero SMEM, zero barriers, 16-byte header loads, 8-byte qs loads,
+// register-cached a.lo across all hc streams, bit-exact 8-lane+8-lane reduction order matching q4k_hc_up_mix_q4k.
+template <int NT, int TC>
+Q4_DEV void q4k_hc_up_mix_q4k_hw16(const q4_item & it, unsigned char * lds, const q4a_hc_mix & a) {
+    static_assert(NT == 128, "q4k_hc_up_mix_q4k_hw16: NT is 128");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_hc_up_mix_q4k_hw16: TC is 1, 2, 4 or 8");
+    (void) lds;
+    const int tid  = it.tid();
+    const int hw   = tid >> 4;
+    const int lane = tid & 15;
+    const int i    = it.bx() * (NT / 16) + hw;
+    if (i >= a.n_embd) {
+        return;
+    }
+    const int  j64  = lane >> 2;
+    const int  o    = (lane & 3) * 8;
+    const int  xoff = 64 * j64 + o;
+    const int  qoff = 16 + 8 * lane;
+    const bool hi64 = j64 >= 2;
+    const int  sh   = (2 * (j64 & 1)) * 8;
+    const bool la16 = ((uintptr_t) a.lo & 15u) == 0u;
+
+    const bool  wa16    = ((uintptr_t) a.w_up.data & 15u) == 0u;
+    const bool  wa8     = ((uintptr_t) a.w_up.data & 7u) == 0u;
+    const bool  wa4     = ((uintptr_t) a.w_up.data & 3u) == 0u;
+    const float inv_hc  = 1.0f / (float) a.hc;
+    const float w_scale = a.w_up.scale;
+
+    float sum[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        sum[t] = 0.0f;
+    }
+
+    // For TC == 1, cache the lane's 16 floats of a.lo in registers across all hc streams.
+    // For TC > 1, read a.lo from L1 inside the t loop so register usage stays low (~44 regs) and occupancy stays high.
+    float cl0 = 0.0f, cl1 = 0.0f, cl2 = 0.0f, cl3 = 0.0f, cl4 = 0.0f, cl5 = 0.0f, cl6 = 0.0f, cl7 = 0.0f;
+    float ch0 = 0.0f, ch1 = 0.0f, ch2 = 0.0f, ch3 = 0.0f, ch4 = 0.0f, ch5 = 0.0f, ch6 = 0.0f, ch7 = 0.0f;
+    float csl0 = 0.0f, csl1 = 0.0f, csh0 = 0.0f, csh1 = 0.0f;
+    if constexpr (TC == 1) {
+        const float * xlo = a.lo + xoff;
+        q4h_ld4(xlo, la16, cl0, cl1, cl2, cl3);
+        q4h_ld4(xlo + 4, la16, cl4, cl5, cl6, cl7);
+        q4h_ld4(xlo + 32, la16, ch0, ch1, ch2, ch3);
+        q4h_ld4(xlo + 36, la16, ch4, ch5, ch6, ch7);
+        csl0 = (cl0 + cl1) + (cl2 + cl3);
+        csl1 = (cl4 + cl5) + (cl6 + cl7);
+        csh0 = (ch0 + ch1) + (ch2 + ch3);
+        csh1 = (ch4 + ch5) + (ch6 + ch7);
+    }
+
+    for (int s = 0; s < a.hc; ++s) {
+        const uint8_t * b = a.w_up.data + (uint64_t) (s * a.n_embd + i) * 144u;
+        uint32_t        dm, s0, s1, s2;
+        if (wa16) {
+            const q4f_w4 hdr = q4f_ld16(b);
+            dm               = hdr.v[0];
+            s0               = hdr.v[1];
+            s1               = hdr.v[2];
+            s2               = hdr.v[3];
+        } else if (wa4) {
+            dm = q4q_ld32(b);
+            s0 = q4q_ld32(b + 4);
+            s1 = q4q_ld32(b + 8);
+            s2 = q4q_ld32(b + 12);
+        } else {
+            dm = q4d_le32(b);
+            s0 = q4d_le32(b + 4);
+            s1 = q4d_le32(b + 8);
+            s2 = q4d_le32(b + 12);
+        }
+        uint32_t qa, qb;
+        if (wa8) {
+            const uint2 q8 = *(const uint2 *) (b + qoff);
+            qa             = q8.x;
+            qb             = q8.y;
+        } else if (wa4) {
+            qa = q4q_ld32(b + qoff);
+            qb = q4q_ld32(b + qoff + 4);
+        } else {
+            qa = q4d_le32(b + qoff);
+            qb = q4d_le32(b + qoff + 4);
+        }
+        uint32_t sc0, sc1, mn0, mn1;
+        if (!hi64) {
+            sc0 = (s0 >> sh) & 63u;
+            sc1 = (s0 >> (sh + 8)) & 63u;
+            mn0 = (s1 >> sh) & 63u;
+            mn1 = (s1 >> (sh + 8)) & 63u;
+        } else {
+            const uint32_t b8 = (s2 >> sh) & 255u;
+            const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
+            sc0               = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+            sc1               = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
+            mn0               = (b8 >> 4) | (((s1 >> (sh + 6)) & 3u) << 4);
+            mn1               = (b9 >> 4) | (((s1 >> (sh + 14)) & 3u) << 4);
+        }
+        const float d   = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+        const float dmn = q4_f16_to_f32((uint16_t) (dm >> 16));
+        const float dl0 = d * (float) sc0;
+        const float ml0 = -(dmn * (float) mn0);
+        const float dl1 = d * (float) sc1;
+        const float ml1 = -(dmn * (float) mn1);
+
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                float l0, l1, l2, l3, l4, l5, l6, l7;
+                float h0, h1, h2, h3, h4, h5, h6, h7;
+                float sl0, sl1, sh0, sh1;
+                if constexpr (TC == 1) {
+                    l0 = cl0; l1 = cl1; l2 = cl2; l3 = cl3; l4 = cl4; l5 = cl5; l6 = cl6; l7 = cl7;
+                    h0 = ch0; h1 = ch1; h2 = ch2; h3 = ch3; h4 = ch4; h5 = ch5; h6 = ch6; h7 = ch7;
+                    sl0 = csl0; sl1 = csl1; sh0 = csh0; sh1 = csh1;
+                } else {
+                    const float * xlo = a.lo + (int64_t) t * a.ldl + xoff;
+                    q4h_ld4(xlo, la16, l0, l1, l2, l3);
+                    q4h_ld4(xlo + 4, la16, l4, l5, l6, l7);
+                    q4h_ld4(xlo + 32, la16, h0, h1, h2, h3);
+                    q4h_ld4(xlo + 36, la16, h4, h5, h6, h7);
+                    sl0 = (l0 + l1) + (l2 + l3);
+                    sl1 = (l4 + l5) + (l6 + l7);
+                    sh0 = (h0 + h1) + (h2 + h3);
+                    sh1 = (h4 + h5) + (h6 + h7);
+                }
+
+                float sloa = (float) (qa & 15u) * l0;
+                sloa       = q4_fma((float) ((qa >> 8) & 15u), l1, sloa);
+                sloa       = q4_fma((float) ((qa >> 16) & 15u), l2, sloa);
+                sloa       = q4_fma((float) ((qa >> 24) & 15u), l3, sloa);
+                float shia = (float) ((qa >> 4) & 15u) * h0;
+                shia       = q4_fma((float) ((qa >> 12) & 15u), h1, shia);
+                shia       = q4_fma((float) ((qa >> 20) & 15u), h2, shia);
+                shia       = q4_fma((float) ((qa >> 28) & 15u), h3, shia);
+                float va   = q4_fma(dl0, sloa, 0.0f);
+                va         = q4_fma(ml0, sl0, va);
+                va         = q4_fma(dl1, shia, va);
+                va         = q4_fma(ml1, sh0, va);
+
+                float slob = (float) (qb & 15u) * l4;
+                slob       = q4_fma((float) ((qb >> 8) & 15u), l5, slob);
+                slob       = q4_fma((float) ((qb >> 16) & 15u), l6, slob);
+                slob       = q4_fma((float) ((qb >> 24) & 15u), l7, slob);
+                float shib = (float) ((qb >> 4) & 15u) * h4;
+                shib       = q4_fma((float) ((qb >> 12) & 15u), h5, shib);
+                shib       = q4_fma((float) ((qb >> 20) & 15u), h6, shib);
+                shib       = q4_fma((float) ((qb >> 28) & 15u), h7, shib);
+                float vb   = q4_fma(dl0, slob, 0.0f);
+                vb         = q4_fma(ml0, sl1, vb);
+                vb         = q4_fma(dl1, shib, vb);
+                vb         = q4_fma(ml1, sh1, vb);
+
+                va        = va + q4_shfl_xor(it, va, 4);
+                vb        = vb + q4_shfl_xor(it, vb, 4);
+                va        = va + q4_shfl_xor(it, va, 2);
+                vb        = vb + q4_shfl_xor(it, vb, 2);
+                va        = va + q4_shfl_xor(it, va, 1);
+                vb        = vb + q4_shfl_xor(it, vb, 1);
+                float s16 = va + vb;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
+                if (lane == 0) {
+                    const float gate = v * w_scale;
+                    sum[t]           = sum[t] + a.xn[((int64_t) t * a.hc + s) * a.n_embd + i] * q4x_sigmoid(gate);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                a.mixed[(int64_t) t * a.n_embd + i] = sum[t] * inv_hc;
+            }
+        }
+    }
+}
+#endif
+
 inline bool q4g_norm_fast_supported(const q4a_norm & a) {
 #if defined(Q4_GPU_HIP)
     return a.rows > 0 && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr && a.z == nullptr &&

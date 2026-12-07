@@ -1192,6 +1192,393 @@ Q4_DEV void q4k_dec_q4k_multi(const q4_item & it, unsigned char * lds, const q4a
     }
 }
 
+#if defined(Q4_GPU_CUDA)
+// Bit-exact 16-lane half-warp reduction matching 32-lane q4d_reduce_store:
+// acc0[t] holds even base-lanes (2*lane) and acc1[t] holds odd base-lanes (2*lane+1).
+// Reducing even and odd lanes separately via xor 4,2,1 then adding v0+v1 reproduces q4_sum16's exact
+// (xor 8,4,2,1) IEEE-754 tree for base lanes 0..15 (at lane 0) and 16..31 (at lane 8).
+template <int NT, int G16, uint32_t TYPE, int TC>
+Q4_DEV void q4d_hw16_reduce_store(const q4_item & it, float * red, const q4a_mm & a, int r, int hw, int rho, int gi,
+                                  int lane, bool live, const float (&acc0)[TC], const float (&acc1)[TC]) {
+    if constexpr (G16 == 1) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                float v0 = acc0[t];
+                float v1 = acc1[t];
+                v0       = v0 + q4_shfl_xor(it, v0, 4);
+                v1       = v1 + q4_shfl_xor(it, v1, 4);
+                v0       = v0 + q4_shfl_xor(it, v0, 2);
+                v1       = v1 + q4_shfl_xor(it, v1, 2);
+                v0       = v0 + q4_shfl_xor(it, v0, 1);
+                v1       = v1 + q4_shfl_xor(it, v1, 1);
+                float s16 = v0 + v1;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
+                if (live && lane == 0) {
+                    q4k_mm_store<TYPE>(a, r, t, v);
+                }
+            }
+        }
+    } else {
+        constexpr int NHW = NT / 16;
+        const int     l8  = lane & 7;
+        const int     h8  = lane >> 3;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            float v0 = acc0[t];
+            float v1 = acc1[t];
+            v0       = v0 + q4_shfl_xor(it, v0, 4);
+            v1       = v1 + q4_shfl_xor(it, v1, 4);
+            v0       = v0 + q4_shfl_xor(it, v0, 2);
+            v1       = v1 + q4_shfl_xor(it, v1, 2);
+            v0       = v0 + q4_shfl_xor(it, v0, 1);
+            v1       = v1 + q4_shfl_xor(it, v1, 1);
+            if (l8 == 0) {
+                red[t * (2 * NHW) + 2 * hw + h8] = v0 + v1;
+            }
+        }
+        q4_sync(it);
+        if (live && gi == 0 && lane == 0) {
+            const int g0 = 2 * rho * G16;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    float v = red[t * (2 * NHW) + g0];
+                    Q4_UNROLL
+                    for (int k = 1; k < 2 * G16; ++k) {
+                        v = v + red[t * (2 * NHW) + g0 + k];
+                    }
+                    q4k_mm_store<TYPE>(a, r, t, v);
+                }
+            }
+        }
+    }
+}
+
+// 16-lane half-warp exact Q4_K decode GEMV for CUDA: 16-byte header load + 8-byte qs load per lane,
+// half the header decode instructions of 32-lane q4k_dec_q4k, zero SMEM and zero barriers for G16 == 1.
+template <int NT, int G16, int TC>
+Q4_DEV void q4k_dec_q4k_hw16(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0 = 0) {
+    static_assert(NT == 64 || NT == 128, "q4k_dec_q4k_hw16: NT is 64 or 128");
+    static_assert(G16 == 1 || G16 == 2 || G16 == 4, "q4k_dec_q4k_hw16: G16 is 1, 2 or 4");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_q4k_hw16: TC is 1, 2, 4 or 8");
+    constexpr int   NHW  = NT / 16;
+    constexpr int   R    = NHW / G16;
+    const int       n    = a.w.n_in;
+    const int       tid  = it.tid();
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       hw   = tid >> 4;
+    const int       lane = tid & 15;
+    const int       rho  = hw / G16;
+    const int       gi   = hw - rho * G16;
+    const int       r    = (it.bx() - bx0) * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    if (G16 == 1 && !live) {
+        return;
+    }
+
+    float acc0[TC], acc1[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    if (live) {
+        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+        const bool      al16 = ((uintptr_t) row & 15u) == 0u;
+        const bool      al8  = ((uintptr_t) row & 7u) == 0u;
+        const bool      al4  = ((uintptr_t) row & 3u) == 0u;
+        const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+        const int       nb   = n / 256;
+        const int       j64  = lane >> 2;
+        const int       o    = (lane & 3) * 8;
+        const int       qoff = 16 + 8 * lane;
+        const bool      hi64 = j64 >= 2;
+        const int       sh   = (2 * (j64 & 1)) * 8;
+        const int       xl   = 64 * j64 + o;
+        for (int bi = gi; bi < nb; bi += G16) {
+            const uint8_t * b = row + (uint64_t) bi * 144u;
+            uint32_t        dm, s0, s1, s2;
+            if (al16) {
+                const q4f_w4 hdr = q4f_ld16(b);
+                dm               = hdr.v[0];
+                s0               = hdr.v[1];
+                s1               = hdr.v[2];
+                s2               = hdr.v[3];
+            } else if (al4) {
+                dm = q4q_ld32(b);
+                s0 = q4q_ld32(b + 4);
+                s1 = q4q_ld32(b + 8);
+                s2 = q4q_ld32(b + 12);
+            } else {
+                dm = q4d_le32(b);
+                s0 = q4d_le32(b + 4);
+                s1 = q4d_le32(b + 8);
+                s2 = q4d_le32(b + 12);
+            }
+            uint32_t qa, qb;
+            if (al8) {
+                const uint2 q8 = *(const uint2 *) (b + qoff);
+                qa             = q8.x;
+                qb             = q8.y;
+            } else if (al4) {
+                qa = q4q_ld32(b + qoff);
+                qb = q4q_ld32(b + qoff + 4);
+            } else {
+                qa = q4d_le32(b + qoff);
+                qb = q4d_le32(b + qoff + 4);
+            }
+            uint32_t sc0, sc1, mn0, mn1;
+            if (!hi64) {
+                sc0 = (s0 >> sh) & 63u;
+                sc1 = (s0 >> (sh + 8)) & 63u;
+                mn0 = (s1 >> sh) & 63u;
+                mn1 = (s1 >> (sh + 8)) & 63u;
+            } else {
+                const uint32_t b8 = (s2 >> sh) & 255u;
+                const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
+                sc0               = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+                sc1               = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
+                mn0               = (b8 >> 4) | (((s1 >> (sh + 6)) & 3u) << 4);
+                mn1               = (b9 >> 4) | (((s1 >> (sh + 14)) & 3u) << 4);
+            }
+            const float d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
+            const float dl0  = d * (float) sc0;
+            const float ml0  = -(dmin * (float) mn0);
+            const float dl1  = d * (float) sc1;
+            const float ml1  = -(dmin * (float) mn1);
+
+            const int xoff = bi * 256 + xl;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    const float * xlo = a.x + (int64_t) t * a.ldx + xoff;
+                    float         l0, l1, l2, l3, h0, h1, h2, h3;
+                    q4d_ld4_x(xlo, xa16, l0, l1, l2, l3);
+                    q4d_ld4_x(xlo + 32, xa16, h0, h1, h2, h3);
+
+                    float slo = (float) (qa & 15u) * l0;
+                    slo       = q4_fma((float) ((qa >> 8) & 15u), l1, slo);
+                    slo       = q4_fma((float) ((qa >> 16) & 15u), l2, slo);
+                    slo       = q4_fma((float) ((qa >> 24) & 15u), l3, slo);
+                    float shi = (float) ((qa >> 4) & 15u) * h0;
+                    shi       = q4_fma((float) ((qa >> 12) & 15u), h1, shi);
+                    shi       = q4_fma((float) ((qa >> 20) & 15u), h2, shi);
+                    shi       = q4_fma((float) ((qa >> 28) & 15u), h3, shi);
+                    acc0[t]   = q4_fma(dl0, slo, acc0[t]);
+                    acc0[t]   = q4_fma(ml0, (l0 + l1) + (l2 + l3), acc0[t]);
+                    acc0[t]   = q4_fma(dl1, shi, acc0[t]);
+                    acc0[t]   = q4_fma(ml1, (h0 + h1) + (h2 + h3), acc0[t]);
+
+                    q4d_ld4_x(xlo + 4, xa16, l0, l1, l2, l3);
+                    q4d_ld4_x(xlo + 36, xa16, h0, h1, h2, h3);
+
+                    slo     = (float) (qb & 15u) * l0;
+                    slo     = q4_fma((float) ((qb >> 8) & 15u), l1, slo);
+                    slo     = q4_fma((float) ((qb >> 16) & 15u), l2, slo);
+                    slo     = q4_fma((float) ((qb >> 24) & 15u), l3, slo);
+                    shi     = (float) ((qb >> 4) & 15u) * h0;
+                    shi     = q4_fma((float) ((qb >> 12) & 15u), h1, shi);
+                    shi     = q4_fma((float) ((qb >> 20) & 15u), h2, shi);
+                    shi     = q4_fma((float) ((qb >> 28) & 15u), h3, shi);
+                    acc1[t] = q4_fma(dl0, slo, acc1[t]);
+                    acc1[t] = q4_fma(ml0, (l0 + l1) + (l2 + l3), acc1[t]);
+                    acc1[t] = q4_fma(dl1, shi, acc1[t]);
+                    acc1[t] = q4_fma(ml1, (h0 + h1) + (h2 + h3), acc1[t]);
+                }
+            }
+        }
+    }
+    q4d_hw16_reduce_store<NT, G16, q4::T_Q4_K, TC>(it, (float *) lds, a, r, hw, rho, gi, lane, live, acc0, acc1);
+}
+
+template <int NT, int G16, int TC>
+Q4_DEV void q4k_dec_q4k_multi_hw16(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                                   const q4a_mm & c, int s0, int s1) {
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_q4k_hw16<NT, G16, TC>(it, lds, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_q4k_hw16<NT, G16, TC>(it, lds, b, s0);
+    } else {
+        q4k_dec_q4k_hw16<NT, G16, TC>(it, lds, c, s0 + s1);
+    }
+}
+
+struct q4d_q5k_pair {
+    q4d_q5k_blk a;
+    q4d_q5k_blk b;
+};
+
+Q4_DEV q4d_q5k_pair q4d_q5k_decode_pair(const uint8_t * blk, bool al16, bool al8, bool al4, int lane, int o,
+                                        int s0_idx, int s1_idx) {
+    uint32_t dm, s0, s1, s2;
+    if (al16) {
+        const q4f_w4 hdr = q4f_ld16(blk);
+        dm               = hdr.v[0];
+        s0               = hdr.v[1];
+        s1               = hdr.v[2];
+        s2               = hdr.v[3];
+    } else if (al4) {
+        dm = q4q_ld32(blk);
+        s0 = q4q_ld32(blk + 4);
+        s1 = q4q_ld32(blk + 8);
+        s2 = q4q_ld32(blk + 12);
+    } else {
+        dm = q4d_le32(blk);
+        s0 = q4d_le32(blk + 4);
+        s1 = q4d_le32(blk + 8);
+        s2 = q4d_le32(blk + 12);
+    }
+    uint32_t qha, qhb, qa, qb;
+    if (al8) {
+        const uint2 qh8 = *(const uint2 *) (blk + 16 + o);
+        const uint2 q8  = *(const uint2 *) (blk + 48 + 8 * lane);
+        qha             = qh8.x;
+        qhb             = qh8.y;
+        qa              = q8.x;
+        qb              = q8.y;
+    } else if (al4) {
+        qha = q4q_ld32(blk + 16 + o);
+        qhb = q4q_ld32(blk + 20 + o);
+        qa  = q4q_ld32(blk + 48 + 8 * lane);
+        qb  = q4q_ld32(blk + 52 + 8 * lane);
+    } else {
+        qha = q4d_le32(blk + 16 + o);
+        qhb = q4d_le32(blk + 20 + o);
+        qa  = q4d_le32(blk + 48 + 8 * lane);
+        qb  = q4d_le32(blk + 52 + 8 * lane);
+    }
+    const int j64 = s0_idx >> 1;
+    const int sh  = (2 * (j64 & 1)) * 8;
+    uint32_t  sc0, sc1, mn0, mn1;
+    if (j64 < 2) {
+        sc0 = (s0 >> sh) & 63u;
+        sc1 = (s0 >> (sh + 8)) & 63u;
+        mn0 = (s1 >> sh) & 63u;
+        mn1 = (s1 >> (sh + 8)) & 63u;
+    } else {
+        const uint32_t b8 = (s2 >> sh) & 255u;
+        const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
+        sc0               = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+        sc1               = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
+        mn0               = (b8 >> 4) | (((s1 >> (sh + 6)) & 3u) << 4);
+        mn1               = (b9 >> 4) | (((s1 >> (sh + 14)) & 3u) << 4);
+    }
+    const float  d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+    const float  dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
+    const float  dsc0 = d * (float) sc0;
+    const float  dmn0 = -(dmin * (float) mn0);
+    const float  dsc1 = d * (float) sc1;
+    const float  dmn1 = -(dmin * (float) mn1);
+    q4d_q5k_pair p;
+    p.a.ql0  = (float) ((qa & 15u) + (((qha >> s0_idx) & 1u) << 4));
+    p.a.ql1  = (float) (((qa >> 8) & 15u) + (((qha >> (8 + s0_idx)) & 1u) << 4));
+    p.a.ql2  = (float) (((qa >> 16) & 15u) + (((qha >> (16 + s0_idx)) & 1u) << 4));
+    p.a.ql3  = (float) (((qa >> 24) & 15u) + (((qha >> (24 + s0_idx)) & 1u) << 4));
+    p.a.qh0  = (float) (((qa >> 4) & 15u) + (((qha >> s1_idx) & 1u) << 4));
+    p.a.qh1  = (float) (((qa >> 12) & 15u) + (((qha >> (8 + s1_idx)) & 1u) << 4));
+    p.a.qh2  = (float) (((qa >> 20) & 15u) + (((qha >> (16 + s1_idx)) & 1u) << 4));
+    p.a.qh3  = (float) (((qa >> 28) & 15u) + (((qha >> (24 + s1_idx)) & 1u) << 4));
+    p.a.dsc0 = dsc0;
+    p.a.dmn0 = dmn0;
+    p.a.dsc1 = dsc1;
+    p.a.dmn1 = dmn1;
+
+    p.b.ql0  = (float) ((qb & 15u) + (((qhb >> s0_idx) & 1u) << 4));
+    p.b.ql1  = (float) (((qb >> 8) & 15u) + (((qhb >> (8 + s0_idx)) & 1u) << 4));
+    p.b.ql2  = (float) (((qb >> 16) & 15u) + (((qhb >> (16 + s0_idx)) & 1u) << 4));
+    p.b.ql3  = (float) (((qb >> 24) & 15u) + (((qhb >> (24 + s0_idx)) & 1u) << 4));
+    p.b.qh0  = (float) (((qb >> 4) & 15u) + (((qhb >> s1_idx) & 1u) << 4));
+    p.b.qh1  = (float) (((qb >> 12) & 15u) + (((qhb >> (8 + s1_idx)) & 1u) << 4));
+    p.b.qh2  = (float) (((qb >> 20) & 15u) + (((qhb >> (16 + s1_idx)) & 1u) << 4));
+    p.b.qh3  = (float) (((qb >> 28) & 15u) + (((qhb >> (24 + s1_idx)) & 1u) << 4));
+    p.b.dsc0 = dsc0;
+    p.b.dmn0 = dmn0;
+    p.b.dsc1 = dsc1;
+    p.b.dmn1 = dmn1;
+    return p;
+}
+
+template <int NT, int G16, int TC>
+Q4_DEV void q4k_dec_q5k_hw16(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0 = 0) {
+    static_assert(NT == 64 || NT == 128, "q4k_dec_q5k_hw16: NT is 64 or 128");
+    static_assert(G16 == 1 || G16 == 2 || G16 == 4, "q4k_dec_q5k_hw16: G16 is 1, 2 or 4");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_q5k_hw16: TC is 1, 2, 4 or 8");
+    constexpr int   NHW  = NT / 16;
+    constexpr int   R    = NHW / G16;
+    const int       n    = a.w.n_in;
+    const int       tid  = it.tid();
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       hw   = tid >> 4;
+    const int       lane = tid & 15;
+    const int       rho  = hw / G16;
+    const int       gi   = hw - rho * G16;
+    const int       r    = (it.bx() - bx0) * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    if (G16 == 1 && !live) {
+        return;
+    }
+
+    float acc0[TC], acc1[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    if (live) {
+        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+        const bool      al16 = ((uintptr_t) row & 15u) == 0u;
+        const bool      al8  = ((uintptr_t) row & 7u) == 0u;
+        const bool      al4  = ((uintptr_t) row & 3u) == 0u;
+        const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+        const int       nb   = n / 256;
+        const int       j64  = lane >> 2;
+        const int       o    = (lane & 3) * 8;
+        const int       s0i  = 2 * j64;
+        const int       s1i  = s0i + 1;
+        const int       xl   = 64 * j64 + o;
+        for (int bi = gi; bi < nb; bi += G16) {
+            const q4d_q5k_pair w    = q4d_q5k_decode_pair(row + (uint64_t) bi * 176u, al16, al8, al4, lane, o, s0i, s1i);
+            const int          xoff = bi * 256 + xl;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    const float * xlo = a.x + (int64_t) t * a.ldx + xoff;
+                    float         l0, l1, l2, l3, l4, l5, l6, l7;
+                    float         h0, h1, h2, h3, h4, h5, h6, h7;
+                    q4d_ld4_x(xlo, xa16, l0, l1, l2, l3);
+                    q4d_ld4_x(xlo + 4, xa16, l4, l5, l6, l7);
+                    q4d_ld4_x(xlo + 32, xa16, h0, h1, h2, h3);
+                    q4d_ld4_x(xlo + 36, xa16, h4, h5, h6, h7);
+                    acc0[t] = acc0[t] + q4d_q5k_dot_decoded(w.a, l0, l1, l2, l3, (l0 + l1) + (l2 + l3), h0, h1, h2, h3,
+                                                            (h0 + h1) + (h2 + h3));
+                    acc1[t] = acc1[t] + q4d_q5k_dot_decoded(w.b, l4, l5, l6, l7, (l4 + l5) + (l6 + l7), h4, h5, h6, h7,
+                                                            (h4 + h5) + (h6 + h7));
+                }
+            }
+        }
+    }
+    q4d_hw16_reduce_store<NT, G16, q4::T_Q5_K, TC>(it, (float *) lds, a, r, hw, rho, gi, lane, live, acc0, acc1);
+}
+
+template <int NT, int G16, int TC>
+Q4_DEV void q4k_dec_q5k_multi_hw16(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                                   const q4a_mm & c, int s0, int s1) {
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_q5k_hw16<NT, G16, TC>(it, lds, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_q5k_hw16<NT, G16, TC>(it, lds, b, s0);
+    } else {
+        q4k_dec_q5k_hw16<NT, G16, TC>(it, lds, c, s0 + s1);
+    }
+}
+#endif
+
 inline bool q4g_dec_mm_supported(const q4a_mm & a) {
     if (a.T < 1 || a.T > 8 || a.cols != nullptr || a.tiles != nullptr || a.w.n_out <= 0 || a.w.n_in <= 0 ||
         a.x == nullptr || a.y == nullptr) {
