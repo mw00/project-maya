@@ -486,6 +486,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #else
             if (prompt_fast_ && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
                 const int64_t ldk = (a.w.n_in + 31) & ~31;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
                 if (moe_x_.valid && moe_x_.dev == l.dev && a.x == moe_x_.fb.y && a.ldx == moe_x_.fb.n &&
                     a.w.n_in == moe_x_.fb.n) {
                     const int32_t       x_div  = moe_x_.fb.k0;
@@ -499,17 +500,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     return;
                 }
                 moe_x_.valid = false;
+#endif
                 const q4g_tc_bufs & tb =
                     tc_buf(l.dev, 0, (uint64_t) a.T * (uint64_t) ldk, 0, (uint64_t) a.T, 0, false);
                 q4g_pf_tc(s, a, tb);
                 return;
             }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (moe_x_.valid && moe_x_.dev == l.dev && a.x == moe_x_.fb.y) {
                 if (!moe_x_.x_ready) {
                     q4fb_launch(st(moe_x_.l), moe_x_.fb);
                 }
                 moe_x_.valid = false;
             }
+#endif
             const bool pf_ok = prompt_fast_ && (g == 2 || g == 3) && a.T >= 2048;
 #endif
             if (pf_ok) {
