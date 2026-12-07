@@ -425,10 +425,19 @@ if(MAYA_QWEN4MOE)
       file(GLOB _q4_sycl_rt "${_q4_dir}/sycl*.dll")
       if(_q4_sycl_rt)
         file(GLOB _q4_sycl_dlls "${_q4_dir}/sycl*.dll" "${_q4_dir}/ur_loader.dll"
+                                "${_q4_dir}/ur_loader_shared.dll"
                                 "${_q4_dir}/ur_win_proxy_loader.dll"
-                                "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_opencl.dll"
+                                "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_level_zero_v2.dll"
+                                "${_q4_dir}/ur_adapter_opencl.dll"
+                                "${_q4_dir}/umf.dll"
                                 "${_q4_dir}/libmmd.dll" "${_q4_dir}/svml_dispmd.dll")
         list(FILTER _q4_sycl_dlls EXCLUDE REGEX "/sycl[0-9]+d\\.dll$|/sycl[0-9]+-preview")
+        if(DEFINED ENV{ONEAPI_ROOT})
+          set(_q4_oa "$ENV{ONEAPI_ROOT}")
+          string(REPLACE "\\" "/" _q4_oa "${_q4_oa}")
+          file(GLOB _q4_sycl_extra "${_q4_oa}/tcm/latest/bin/libhwloc-*.dll" "${_q4_oa}/umf/latest/bin/umf.dll")
+          list(APPEND _q4_sycl_dlls ${_q4_sycl_extra})
+        endif()
         break()
       endif()
     endforeach()

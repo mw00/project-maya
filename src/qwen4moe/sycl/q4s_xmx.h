@@ -806,13 +806,18 @@ inline void xmx_pf_w_slab_iq_body(const q4_item & it, unsigned char * lds, const
             }
             continue;
         }
-        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
-        const float     amax = q4k_pftc_fast_bound<TYPE>(row, n_in);
-        const int       ex   = q4k_f16_expo(amax);
-        const float     ws   = q4k_pow2(-ex);
-        if (t_loc == 0) {
-            a.inv_wr[row_loc] = q4k_pow2(ex);
+        const uint8_t *       row = base + (uint64_t) r * a.w.row_bytes;
+        const sycl::sub_group sg  = it.ndi.get_sub_group();
+        float                 ws  = 0.0f;
+        if ((tid & 15) == 0) {
+            const float amax = q4k_pftc_fast_bound<TYPE>(row, n_in);
+            const int   ex   = q4k_f16_expo(amax);
+            ws               = q4k_pow2(-ex);
+            if (t_loc == 0) {
+                a.inv_wr[row_loc] = q4k_pow2(ex);
+            }
         }
+        ws = sycl::select_from_group(sg, ws, 0);
 
         if constexpr (TYPE == q4::T_IQ1_S) {
             const uint8_t * b     = row + (uint64_t) sb * 50;

@@ -463,7 +463,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_x_valid_ = false;
         pf_span sp_v(q, PF_GEMV);
         if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) &&
-            (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4s_dec_mm_supported(a)) {
+            (fast_cls_ != q4fast_head || a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K) && q4s_dec_mm_supported(a)) {
             q4s_run("dec_mm", [&] { q4s_dec_mm(q, a); });
             return;
         }
@@ -685,6 +685,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
+            if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_up_supported(a)) {
+                q4s_moef_iq_up(q, a);
+                return;
+            }
             if (!moe_fast(a)) {
                 if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
                     q4s_moef_q4k_up(q, a);
@@ -744,6 +748,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
+            if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_down_supported(a)) {
+                q4s_moef_iq_down(q, a);
+                return;
+            }
             if (!moe_fast(a)) {
                 if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
                     q4s_moef_q4k_down(q, a);
