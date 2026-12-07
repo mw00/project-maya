@@ -37,8 +37,8 @@ struct q4a_hc_repack;
 struct q4a_hc_fused;
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
-struct q4a_attn;    // gpu/q4a_attn.h (G8): attention prep, attention, merge
-struct q4a_attn_prep;
+struct q4a_attn;    // gpu/q4a_attn.h (G8): attention, merge
+struct q4a_attn_prep;  // gpu/q4a_attn.h (G8): attention prep
 struct q4a_qsa;     // gpu/q4a_attn.h (G8): indexer pools, scores, top-k
 struct q4a_qsa_pool;
 struct q4a_qsa_sel;
@@ -152,7 +152,7 @@ class q4_dev_ops {
     virtual void moe_fill(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7 prefill: slot lists
     virtual void moe_up(const q4_launch & l, const q4a_moe & a)        = 0;  // 4.7
     virtual void moe_down(const q4_launch & l, const q4a_moe & a)      = 0;  // 4.7
-    virtual void attn_prep(const q4_launch & l, const q4a_attn & a)    = 0;  // 4.8.2
+    virtual void attn_prep(const q4_launch & l, const q4a_attn_prep & a) = 0;  // 4.8.2
     virtual void qsa_pool(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.3
     virtual void qsa_score(const q4_launch & l, const q4a_qsa & a)     = 0;  // 4.8.5
     virtual void qsa_topk(const q4_launch & l, const q4a_qsa & a)      = 0;  // 4.8.6
@@ -289,7 +289,7 @@ class q4_dev_ops {
     X(moe_fill, q4a_moe)   \
     X(moe_up, q4a_moe)     \
     X(moe_down, q4a_moe)   \
-    X(attn_prep, q4a_attn) \
+    X(attn_prep, q4a_attn_prep) \
     X(qsa_pool, q4a_qsa)   \
     X(qsa_score, q4a_qsa)  \
     X(qsa_topk, q4a_qsa)   \
@@ -421,18 +421,21 @@ struct gpu_backend_options {
     std::string        kv_type      = "f16";          // "f16", "q8", "f32"
     bool               mtp          = false;          // MTP block alongside (draft())
     bool               repeatable   = false;          // canonical paths only (5.3)
+    int                prefill      = -1;             // batched prompt steps (4.7): -1 = with the fast paths, off
+                                                      // with --repeatable; 0 / 1 forces it (MAYA_Q4_GPU_PREFILL)
     bool               graphs       = true;           // capture decode steps (6.3)
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
-    int                lane_threads = 0;              // CPU lane threads (0: hardware threads - 1)
-    int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
-    std::string        kv_streaming = "auto";         // "off", "on", "auto" (sliding VRAM window + pinned RAM pages)
-    int64_t            kv_resident  = 0;              // positions kept in VRAM per sequence when streaming (0: default)
-    bool               direct_io    = false;          // O_DIRECT / FILE_FLAG_NO_BUFFERING for drive-tier expert reads
-    int32_t            adapt_every  = 32;             // hot-cache promotion interval in decode inputs (0: off)
-    int32_t            adapt_swaps  = 8;              // max expert swaps into VRAM per adaptation cycle
-    float              pcie_share   = 1.0f;           // fraction of non-VRAM experts fetched via PCIe (rest on CPU lane)
-    int                tp           = 1;              // tensor parallel world size (1: off; >1: shard across tp GPUs)
+    int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
+    int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
+    std::string        kv_streaming  = "auto";        // "off", "on", "auto" (sliding VRAM window + pinned RAM pages)
+    int64_t            kv_resident   = 0;             // positions kept in VRAM per sequence when streaming (0: default)
+    bool               direct_io     = false;         // O_DIRECT / FILE_FLAG_NO_BUFFERING for drive-tier expert reads
+    int32_t            adapt_every   = 32;            // hot-cache promotion interval in decode inputs (0: off)
+    int32_t            adapt_swaps   = 8;             // max expert swaps into VRAM per adaptation cycle
+    float              pcie_share    = 1.0f;          // fraction of non-VRAM experts fetched via PCIe (rest on CPU lane)
+    int                tp            = 1;             // tensor parallel world size (1: off; >1: shard across tp GPUs)
     std::string        profile;                       // expert hotness profile path (read on start if present, written on exit)
 };
 

@@ -73,6 +73,10 @@ struct q4a_mm {
     // two matrices of one type and width in one canonical GEMV (q4_dev_ops::mm_split_built): rows r >= n_lo are row
     // r - n_lo of w_hi (the HC down and inject projections of one input); each row's dot is a single matrix's
     const uint8_t * w_hi = nullptr;
+    // The activation columns' power-of-two scales, one per column, when the caller has already computed them (the AMD
+    // prompt bodies' fast path): csx[t] scales column t of x (the column q4k_mm_col gives, the one the fast GEMV's
+    // quantisation would use) so that its values fit an F16. A null pointer leaves each body computing its own.
+    float * csx = nullptr;
 };
 
 // One matrix of a grouped EXL3 product (q4_dev_ops::mm_group, an MoE layer's experts at once): an expert's trellis

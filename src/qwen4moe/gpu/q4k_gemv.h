@@ -289,7 +289,7 @@ Q4_DEV void q4k_gemv_lds(const q4_item & it, unsigned char * lds, const q4a_mm &
         q4_sync(it);  // (the chunk before is read)
         for (int t = 0; t < TC && t < a.T; ++t) {
             float * dst = xs + (size_t) t * nsc * SXF;
-#    pragma unroll 8
+            Q4_UNROLL
             for (int u = tid; u < ns * 8; u += NT) {
                 q4k_cp16(dst + (u / 8) * SXF + (u % 8) * 4, x[t] + c0 + 4 * u);
             }

@@ -593,6 +593,8 @@ Q4_DEV float q4_f16_to_f32(uint16_t h) {
     return __half2float(__ushort_as_half(h));
 #elif defined(Q4_GPU_HIP)
     return (float) __builtin_bit_cast(_Float16, h);
+#elif defined(Q4_GPU_SYCL)
+    return static_cast<float>(sycl::bit_cast<sycl::half>(h));
 #else
     // the emulation and SYCL: integer decode (subnormals, infinities and NaNs included)
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
@@ -630,6 +632,8 @@ Q4_DEV uint16_t q4_f32_to_f16(float f) {
     return __half_as_ushort(__float2half_rn(f));
 #elif defined(Q4_GPU_HIP)
     return __builtin_bit_cast(uint16_t, (_Float16) f);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::bit_cast<uint16_t>(static_cast<sycl::half>(f));
 #else
     if (a >= 0x477ff000u) {  // rounds to >= 65520: infinity
         return (uint16_t) (s | 0x7c00u);

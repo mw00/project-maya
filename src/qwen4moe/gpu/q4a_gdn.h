@@ -92,6 +92,14 @@ Q4A_HD float * q4a_gdn_ssm(const q4a_gdn & a, int32_t s) {
     return reinterpret_cast<float *>(a.st.base + (uint64_t) s * a.st.slot_bytes + a.ssm_off);
 }
 
+Q4A_HD float * q4a_gdn_conv_win(const q4a_gdn & a, int32_t snap) {
+    return reinterpret_cast<float *>(q4a_state_win_at(a.st, snap));
+}
+
+Q4A_HD float * q4a_gdn_ssm_win(const q4a_gdn & a, int32_t snap) {
+    return reinterpret_cast<float *>(a.st.win + (uint64_t) snap * a.st.slot_bytes + a.ssm_off);
+}
+
 // Fast fused GDN decode/verify path (repeatable off, S == 128, F16 or F32 beta/alpha projections):
 // merges beta+alpha GEMV with sigmoid/softplus, fuses conv1d+silu+Q/K L2-norm, runs coalesced float4
 // warp-shuffle scan with zero barriers, and runs per-head gated RMSNorm.

@@ -117,9 +117,32 @@ Q4_DEV void q4k_kv_store(const q4_item & it, const float * buf, uint8_t * row, u
             reinterpret_cast<uint16_t *>(row)[i] = q4_f32_to_f16(buf[i]);
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            const float * xb   = buf + b * 32;
+            float         amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *   bp = row + b * 34;
+            if (l == 0) {
+                const uint16_t h = q4_f32_to_f16(d);
+                bp[0]            = (uint8_t) (h & 0xffu);
+                bp[1]            = (uint8_t) (h >> 8);
+            }
+            bp[2 + l]      = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            bp[2 + 16 + l] = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, row + b * 34, nullptr);
         }
+#endif
     } else {
         for (int i = l; i < n; i += 16) {
             reinterpret_cast<float *>(row)[i] = buf[i];
@@ -135,9 +158,30 @@ Q4_DEV void q4k_kv_round(const q4_item & it, float * buf, uint32_t kt, int n) {
             buf[i] = q4_f16_to_f32(q4_f32_to_f16(buf[i]));
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            float * xb   = buf + b * 32;
+            float   amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float    d  = amax / 127.0f;
+            const float    id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t h  = q4_f32_to_f16(d);
+            const float    dh = q4_f16_to_f32(h);
+            const uint8_t  q0 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            const uint8_t  q1 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+            xb[l]             = (float) (int8_t) q0 * dh;
+            xb[16 + l]        = (float) (int8_t) q1 * dh;
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, nullptr, buf + b * 32);
         }
+#endif
     }
 }
 
@@ -512,9 +556,9 @@ void q4s_attn_check(sycl::queue & q);
 //                             warp-shuffle dot + online softmax.
 //   q4k_attn_merge_fast<256>  grid (nh, T): merges ns_max splits + multiplies by fast sigmoid(gate).
 
-constexpr int q4k_attn_fast_nt    = 256;
-constexpr int q4k_attn_fast_ns    = 16;
-constexpr int q4k_attn_fast_str   = 260;  // 256 + 4 floats padding (16-byte aligned)
+constexpr int q4k_attn_ex_fast_nt  = 256;
+constexpr int q4k_attn_ex_fast_ns  = 16;
+constexpr int q4k_attn_ex_fast_str = 260;  // 256 + 4 floats padding (16-byte aligned)
 
 Q4_DEV void q4k_attn_dequant8(const uint8_t * row, uint32_t kt, int l32, float * dst) {
     if (kt == q4a_kv_q8_0) {
@@ -546,13 +590,13 @@ Q4_DEV void q4k_attn_dequant8(const uint8_t * row, uint32_t kt, int l32, float *
     }
 }
 
-Q4A_HD uint64_t q4k_attn_fast_lds() {
-    return (2u * 8u * (uint64_t) q4k_attn_fast_str + 16u + 16u) * sizeof(float);
+Q4A_HD uint64_t q4k_attn_ex_fast_lds() {
+    return (2u * 8u * (uint64_t) q4k_attn_ex_fast_str + 16u + 16u) * sizeof(float);
 }
 
 template <int NT>
-Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
-    static_assert(NT == 256, "q4k_attn_fast: NT = 256");
+Q4_DEV void q4k_attn_ex_fast(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
+    static_assert(NT == 256, "q4k_attn_ex_fast: NT = 256");
     const q4_step & st = *a.seq.step;
     const int       y  = it.bz();
     const int       t  = a.t0 + y;
@@ -578,8 +622,8 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     float  l_cur = 0.0f;
 
     if (e0_s < e1_s) {
-        float *   sh_K   = q4_lds_take<float>(lds, 8u * (size_t) q4k_attn_fast_str);
-        float *   sh_V   = q4_lds_take<float>(lds, 8u * (size_t) q4k_attn_fast_str);
+        float *   sh_K   = q4_lds_take<float>(lds, 8u * (size_t) q4k_attn_ex_fast_str);
+        float *   sh_V   = q4_lds_take<float>(lds, 8u * (size_t) q4k_attn_ex_fast_str);
         int32_t * sh_val = q4_lds_take<int32_t>(lds, 16u);
         float *   sh_red = q4_lds_take<float>(lds, 16u);
 
@@ -627,8 +671,8 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                 if (cell >= 0) {
                     const uint8_t * kr = q4a_k_row(a.kv, st.slot, cell, g);
                     const uint8_t * vr = q4a_v_row(a.kv, st.slot, cell, g);
-                    q4k_attn_dequant8(kr, kt, l32, sh_K + w32 * q4k_attn_fast_str + (l32 << 3));
-                    q4k_attn_dequant8(vr, kt, l32, sh_V + w32 * q4k_attn_fast_str + (l32 << 3));
+                    q4k_attn_dequant8(kr, kt, l32, sh_K + w32 * q4k_attn_ex_fast_str + (l32 << 3));
+                    q4k_attn_dequant8(vr, kt, l32, sh_V + w32 * q4k_attn_ex_fast_str + (l32 << 3));
                 }
             }
             q4_sync(it);
@@ -637,7 +681,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                 if (sh_val[jj] == 0) {
                     continue;
                 }
-                const float * kptr = sh_K + jj * q4k_attn_fast_str + (l32 << 3);
+                const float * kptr = sh_K + jj * q4k_attn_ex_fast_str + (l32 << 3);
                 const float4  k0   = *reinterpret_cast<const float4 *>(kptr);
                 const float4  k1   = *reinterpret_cast<const float4 *>(kptr + 4);
                 float         dot  = q4_fma(q0.x, k0.x, q4_fma(q0.y, k0.y, q4_fma(q0.z, k0.z, q0.w * k0.w))) +
@@ -660,7 +704,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     const float   p     = q4_fast_expf(dot - m_new);
                     l_cur               = q4_fma(l_cur, alpha, p);
                     m_cur               = m_new;
-                    const float * vptr  = sh_V + jj * q4k_attn_fast_str + (l32 << 3);
+                    const float * vptr  = sh_V + jj * q4k_attn_ex_fast_str + (l32 << 3);
                     const float4  v0    = *reinterpret_cast<const float4 *>(vptr);
                     const float4  v1    = *reinterpret_cast<const float4 *>(vptr + 4);
                     o0.x                = q4_fma(p, v0.x, o0.x * alpha);
@@ -680,7 +724,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     }
 
     if (w32 < grp) {
-        float * pp = a.part + (((int64_t) y * a.nh + (int64_t) g * grp + w32) * ns + s) * q4k_attn_fast_str;
+        float * pp = a.part + (((int64_t) y * a.nh + (int64_t) g * grp + w32) * ns + s) * q4k_attn_ex_fast_str;
         *reinterpret_cast<float4 *>(pp + (l32 << 3))     = o0;
         *reinterpret_cast<float4 *>(pp + (l32 << 3) + 4) = o1;
         if (l32 == 0) {
@@ -703,15 +747,15 @@ Q4_DEV void q4k_attn_merge_fast(const q4_item & it, unsigned char * lds, const q
     const int     d    = it.tid();
     const int     ns   = a.ns_max;
     const float   ninf = q4k_ninf();
-    const float * base = a.part + ((int64_t) y * a.nh + h) * ns * q4k_attn_fast_str;
+    const float * base = a.part + ((int64_t) y * a.nh + h) * ns * q4k_attn_ex_fast_str;
     float *       wv   = q4_lds_take<float>(lds, 64u);
 
     float m = ninf;
     for (int s = 0; s < ns; ++s) {
-        m = fmaxf(m, base[(int64_t) s * q4k_attn_fast_str + 256]);
+        m = fmaxf(m, base[(int64_t) s * q4k_attn_ex_fast_str + 256]);
     }
     if (d < ns) {
-        const float ms = base[(int64_t) d * q4k_attn_fast_str + 256];
+        const float ms = base[(int64_t) d * q4k_attn_ex_fast_str + 256];
         wv[d]          = (m > ninf && ms > ninf) ? q4_fast_expf(ms - m) : 0.0f;
     }
     q4_sync(it);
@@ -720,8 +764,8 @@ Q4_DEV void q4k_attn_merge_fast(const q4_item & it, unsigned char * lds, const q
     float o = 0.0f;
     for (int s = 0; s < ns; ++s) {
         const float w = wv[s];
-        l             = q4_fma(base[(int64_t) s * q4k_attn_fast_str + 257], w, l);
-        o             = q4_fma(base[(int64_t) s * q4k_attn_fast_str + d], w, o);
+        l             = q4_fma(base[(int64_t) s * q4k_attn_ex_fast_str + 257], w, l);
+        o             = q4_fma(base[(int64_t) s * q4k_attn_ex_fast_str + d], w, o);
     }
     const float   att = l > 0.0f ? (o / l) : 0.0f;
     const int64_t row = ((int64_t) t * a.nh + h) * 256;
@@ -978,7 +1022,7 @@ Q4_DEV void q4k_attn_prefill_tc(const q4_item & it, unsigned char * lds, const q
 bool q4g_attn_prefill_supported();
 void q4g_attn_prep(q4g_stream_t s, const q4a_attn_prep & a);
 void q4g_attn(q4g_stream_t s, const q4a_attn & a, int ta = q4a_attn_ta);
-void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a);
+void q4g_attn_ex_fast(q4g_stream_t s, const q4a_attn & a);
 void q4g_attn_prefill(q4g_stream_t s, const q4a_attn & a);
 void q4g_attn_check();
 #endif

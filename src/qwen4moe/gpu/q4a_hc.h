@@ -50,6 +50,13 @@ struct q4a_hc_combine {
     int32_t       n_embd;               // stream width E
 };
 
+// The argument of the two q4_dev_ops families of this package (q4_dev.h declares q4a_hc): hc_up_mix reads mix,
+// hc_combine reads combine.
+struct q4a_hc {
+    q4a_hc_mix     mix;
+    q4a_hc_combine combine;
+};
+
 // Repack of an F16 HC up-projection [hc * n_embd, n_rank] into [hc, n_embd / 4, n_rank, 4] for coalesced 16-byte
 // streaming loads in the fused HC decode kernel (q4k_hc_gr_finalize).
 struct q4a_hc_repack {

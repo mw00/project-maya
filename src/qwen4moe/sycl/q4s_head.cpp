@@ -23,7 +23,10 @@ namespace {
 // the work-group sizes of the three launches (rule R4: the launchers launch exactly NT items)
 constexpr int q4s_embed_nt      = 64;
 constexpr int q4s_mtp_in_nt     = 128;
-constexpr int q4s_draft_pick_nt = 512;
+constexpr int q4s_draft_pick_nt    = 512;
+constexpr int q4s_draft_pick_p1_nt = 512;
+constexpr int q4s_draft_pick_p1_nb = 64;
+constexpr int q4s_draft_pick_p2_nt = 256;
 
 }  // namespace
 
@@ -31,6 +34,8 @@ constexpr int q4s_draft_pick_nt = 512;
 template <int NT, uint32_t TYPE> class q4s_k_embed;
 template <int NT> class q4s_k_mtp_in;
 template <int NT> class q4s_k_draft_pick;
+template <int NT> class q4s_k_draft_pick_p1;
+template <int NT, int NB> class q4s_k_draft_pick_p2;
 
 namespace {
 
@@ -64,13 +69,31 @@ template <int NT> void q4s_draft_pick_t(sycl::queue & q, const q4a_head & a) {
     });
 }
 
+template <int NT> void q4s_draft_pick_p1_t(sycl::queue & q, const q4a_head & a) {
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4k_draft_pick_p1_lds_bytes(NT)), h);
+        h.parallel_for<q4s_k_draft_pick_p1<NT>>(q4s_range((size_t) q4s_draft_pick_p1_nb, 1, 1, NT),
+                                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                                    q4k_draft_pick_p1<NT>(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                                });
+    });
+}
+
+template <int NT, int NB> void q4s_draft_pick_p2_t(sycl::queue & q, const q4a_head & a) {
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4k_draft_pick_p2_lds_bytes(NT)), h);
+        h.parallel_for<q4s_k_draft_pick_p2<NT, NB>>(q4s_range(1, 1, 1, NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+            q4k_draft_pick_p2<NT, NB>(q4_item(ndi), q4s_lds_ptr(lds), a);
+        });
+    });
+}
+
 }  // namespace
 
 void q4s_embed(sycl::queue & q, const q4a_head & a) {
     q4a_check_embed(a);
-    if (a.seq.step->T <= 0) {
-        return;
-    }
+    // T is not read here: the record is device memory on a GPU (q4a_common.h: the live sizes are read on the device),
+    // and the kernel returns for every work-group past the live inputs - the grid is the record's capacity.
     // Without a table on the device the record carries the rows and nothing is decoded; the F32 instance then only
     // copies (q4k_embed reads the record's flags first), so a type without a decoder is no refusal here.
     int            qk   = 0, bytes = 0;
@@ -89,14 +112,17 @@ void q4s_embed(sycl::queue & q, const q4a_head & a) {
 
 void q4s_mtp_in(sycl::queue & q, const q4a_head & a) {
     q4a_check_mtp_in(a);
-    if (a.seq.step->T <= 0) {
-        return;
-    }
+    // T as q4s_embed: the record is device memory, the kernel's work-groups past T * hc return themselves
     q4s_mtp_in_t<q4s_mtp_in_nt>(q, a);
 }
 
 void q4s_draft_pick(sycl::queue & q, const q4a_head & a) {
     q4a_check_draft_pick(a);
+    if (a.scratch != nullptr && a.n_vocab >= 4096) {
+        q4s_draft_pick_p1_t<q4s_draft_pick_p1_nt>(q, a);
+        q4s_draft_pick_p2_t<q4s_draft_pick_p2_nt, q4s_draft_pick_p1_nb>(q, a);
+        return;
+    }
     q4s_draft_pick_t<q4s_draft_pick_nt>(q, a);
 }
 
@@ -106,4 +132,7 @@ void q4s_head_check(sycl::queue & q) {
 #undef Q4_CASE
     q4s_check_kernel<q4s_k_mtp_in<q4s_mtp_in_nt>>(q, q4s_mtp_in_nt, "q4k_mtp_in");
     q4s_check_kernel<q4s_k_draft_pick<q4s_draft_pick_nt>>(q, q4s_draft_pick_nt, "q4k_draft_pick");
+    q4s_check_kernel<q4s_k_draft_pick_p1<q4s_draft_pick_p1_nt>>(q, q4s_draft_pick_p1_nt, "q4k_draft_pick_p1");
+    q4s_check_kernel<q4s_k_draft_pick_p2<q4s_draft_pick_p2_nt, q4s_draft_pick_p1_nb>>(q, q4s_draft_pick_p2_nt,
+                                                                                       "q4k_draft_pick_p2");
 }

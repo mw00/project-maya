@@ -2802,6 +2802,49 @@ def ik2_draft_ids(cfg: dict) -> Path | None:
         return None
 
 
+QWEN4_DRAFT_QS = HY4_DRAFT_QS   # (the same three: code, an explanation, plain text - the engine's trial is about
+                                #  drafting, not about what the model is asked)
+
+
+def qwen4_draft_ids(cfg: dict) -> Path | None:
+    """The requests maya-qwen4moe's --drafting auto times at its first start here (MAYA_Q4_DRAFT_IDS): QWEN4_DRAFT_QS
+    in the model's own chat template, thinking off - a line of token ids each, written once into the data folder (a
+    file a tokenizer and template; its name hashes both, so another model or tokenizer writes its own).  None: no
+    tokenizer or template, or not written - the engine then falls back to its backend's default and says it did not
+    measure (off on the CPU, the MTP block on a GPU)."""
+    tdir = Path(cfg.get("tokenizer") or "")
+    vocab, tpl = tdir / "vocab.json", tdir / "chat_template.jinja"
+    if not cfg.get("tokenizer") or not vocab.is_file() or not tpl.is_file():
+        return None
+    try:
+        # (the vocabulary, its merges and the reader's switch file, when written: a model with another tokenizer must
+        #  not reuse these ids)
+        tokfiles = [p for p in (vocab, tdir / "merges.txt", tdir / "tokenizer.json") if p.is_file()]
+        tag = hashlib.md5(b"".join(p.read_bytes() for p in tokfiles) + tpl.read_bytes() +
+                          repr(QWEN4_DRAFT_QS).encode()).hexdigest()[:10]
+    except OSError:
+        return None
+    path = ROOT / "data" / f"qwen4-draft-ids-{tag}.txt"
+    if path.is_file():
+        return path
+    try:
+        from serve.frontend import ChatTemplate
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4
+        tok, chat = load_qwen4(tdir), ChatTemplate(tpl)
+        if tok is None:
+            return None   # (not a Qwen4 tokenizer directory: no ids are written for it)
+        lines = [",".join(map(str, tok.encode(chat.render([{"role": "user", "content": q}], enable_thinking=False),
+                                              parse_special=True))) for q in QWEN4_DRAFT_QS]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("# maya: requests in the model's chat template, a line each - the answers maya-qwen4moe's "
+                       "--drafting auto times at its first start on a PC\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+    except Exception:  # noqa: BLE001 - none: the engine takes its backend's default
+        return None
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -2865,6 +2908,18 @@ def child_env(cfg: dict) -> dict:
             ids = ik2_draft_ids(cfg)
             if ids is not None:
                 env["IK2_DRAFT_IDS"] = str(ids)
+    # Qwen4-35B-A3B (maya-qwen4moe --drafting auto): the requests its first start measures drafting on - a chat, a
+    # code and a plain one in the model's own template, its own tokenizer's ids, written once in the data folder.
+    # Only for auto: any other --drafting already says what to draft with (off on the CPU, the MTP block on a GPU)
+    if models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env:
+        args = cfg.get("args") or []
+        # (a config that names no mode: the engine's own default, auto - a config written by anything but today's
+        #  setup starts in auto too, and the engine ignores the ids in every other mode)
+        how = args[args.index("--drafting") + 1] if "--drafting" in args[:-1] else "auto"
+        if how == "auto":
+            ids = qwen4_draft_ids(cfg)
+            if ids is not None:
+                env["MAYA_Q4_DRAFT_IDS"] = str(ids)
     dirs =[d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"

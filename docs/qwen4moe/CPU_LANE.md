@@ -299,9 +299,9 @@ ppc64le runs give the x86 logits bit for bit (section 13).
 
 1. `check_view` validates the view.
 2. The T activation rows are rounded once to the type's format into a `thread_local` `act_rows`.
-3. `run_matrix` splits the rows into items of 16 (`k_rows_per_item`) and calls the type's `gemm` per item, for all T
+3. `run_matrix` splits the rows into items of 32 (`k_rows_per_item`) and calls the type's `gemm` per item, for all T
    tokens.
-4. The items go to `thread_pool::parallel_for` with `min_chunk = max(1, 65536 / (16 · n_in · T))` items, about 64K
+4. The items go to `thread_pool::parallel_for` with `min_chunk = max(1, 65536 / (32 · n_in · T))` items, about 64K
    multiply-adds per chunk. When all the items fit in one chunk, the calling thread runs them alone.
 
 Each output is computed by one thread, in a fixed order. `matvec` is `matmul` with T = 1.
@@ -314,7 +314,7 @@ Each output is computed by one thread, in a fixed order. `matvec` is `matmul` wi
    taken in that order.
 3. **Round the inputs.** Each token's input is rounded once per format that some gate/up matrix (or the shared
    expert) reads. The rows are then gathered in grouped order as `act_row` views, with no copy of the bytes.
-4. **Gate and up.** Work items of 16 rows cover every expert's gate and up (or gate_up) over its slots, plus the
+4. **Gate and up.** Work items of 32 rows cover every expert's gate and up (or gate_up) over its slots, plus the
    shared expert's gate, up and scalar gate. All of them run in one `parallel_for`.
 5. **SwiGLU.** As the reference computes it: `silu(g) * u`, with `silu(v) = v / (1 + exp(-v))`. It runs over the S
    slot rows and the N shared rows. The results are then rounded once per format that some down matrix reads.
@@ -665,8 +665,22 @@ checks, 0 failed.
 
 The ISA objects export only `register_avx2` / `register_avx512`.
 
-**MSVC:** not compiled here (no toolchain). The code keeps GNU-only syntax inside `#if`, and uses `if constexpr`,
-`__cpuidex`/`_xgetbv` and `#pragma fp_contract(off)`.
+**MSVC 19 (BuildTools 2022) + Ninja, Windows 11, i5-12600T** (6 physical cores of 12 threads, AVX2, no AVX-512;
+Uranus, through `~/q4h/q4ura`):
+
+- `cmake -S tests/qwen4moe -B build-q4c -G Ninja -DCMAKE_BUILD_TYPE=Release` and the build of `maya-qwen4moe`,
+  `q4_test_cpu_lane`, `q4_test_cpu_numa` and `q4_bench_cpu_lane`: no error and two C4244 warnings, both inside
+  `<xutility>` (a `std::copy` into a byte buffer), none pointing at a lane file; the new `cpu/q4_cpu_prof.h` is
+  compiled by this build.
+- `q4_test_cpu_lane`: 186,802 checks, 0 failed, 2.2 s, all lanes (this CPU runs the avx2 lane); the tiny models are
+  identical to the reference (top-1 24 of 24, max_abs 0).
+- The engine on the real file: `backend cpu: CPU, the reference (q4_ref) with the kernel lane avx2, 6 threads,
+  micro-batches of 512`; a 10-token prompt in 643 ms, 8 tokens written in 623 ms; 4 logit rows dumped from the tiny
+  model in 2.1 ms.
+- `q4_test_cpu_numa` aborts with 0xC0000409 when several parts run in one process (every part alone passes, and a
+  build of the base commit aborts the same way), so it is the Windows side of the placement code (`q4_numa.cpp` /
+  `q4_os.cpp`), not this pass; section 14 keeps it open.
+- clang-cl is not installed on that machine, so MSVC only.
 
 **Clean-room guard** (`tools/check_qwen4moe_clean.py`, also with `--assume-wired`, and
 `tests/qwen4moe/test_clean_guard.py`):
@@ -687,3 +701,155 @@ The ISA objects export only `register_avx2` / `register_avx512`.
 - `moe_ffn` takes the router's top-k from the reference. Routing (the router product itself) goes through
   `cpu::matmul` like any other product.
 - Prefill thread scaling, and the AVX2/AVX-512 numbers, need a quiet machine.
+- `q4_test_cpu_numa` aborts (0xC0000409) on Windows when several of its parts run in one process; each part alone
+  passes and a base-commit build aborts the same way (section 13), so the placement code's Windows side owes that
+  fix, not this pass.
+
+## 15. The finish pass: the per-family clock, 32 rows an item, two loops on the pool (2026-12-05)
+
+**What the profile said.** The first measurement of a decode token on the two-socket host (`--bench-lane` and the
+per-family clock of `src/qwen4moe/cpu/q4_cpu_prof.h`) showed the kernels were not the problem: the same lane measured
+108 GB/s for IQ4_NL at 40 threads in `q4_bench_cpu_lane`, while a whole token ran at 6 GB/s. A macro-benchmark of the
+pool (`parallel_for` with an empty body) gave part of the reason: a job cost 159 us at 40 threads, 68 us at 16 and
+49 us at 8, and a decode step hands the pool 400 to 500 jobs (one per matrix and per expert group), so a large part
+of the token was the handoff.
+
+**The pool's handoff: measured, then handed back to its owner.** A lock-free handoff (spin on an atomic generation
+counter, park on the condition variable only when idle, `notify` only the parked workers, the caller spins for the
+last chunk) was written and measured: an empty job went 159.2 -> 16.6 us at 40 threads (67.6 -> 8.9 at 16, 49.2 ->
+6.3 at 8), and on the two-socket host that was the difference between 4.3 and 9.3 tok/s of decode. It is not in this
+commit, for two reasons:
+
+1. `q4_threads.cpp` is the `os` lane's file (the lane's handover lists `q4_threads.*` under "Not its files", and the
+   brief allows this lane only its own files plus the named shared ones). The one global synchronization primitive
+   every backend runs through is not changed from here without its owner.
+2. The fixed spin budget (1200 `pause`s, 24 `yield`s, about 100 us) is tuned for a quiet host and collapses when the
+   machine is busy, which is the normal state of the 12-thread PC this lane works on (three other lanes build on it
+   at the same time). Measured there (6 physical cores, load 8-12, tiny model, 40 tokens, 6 threads, interleaved
+   runs): this pass's sources 110 / 121 / 128 / 142 ms a token; the same sources with the budget set to zero 33 / 40 /
+   33 / 40 ms; the base commit 46 / 48 / 53 / 65 ms. Without the spin the handoff is a gain, with it a loss.
+
+The two fixes belong to the pool's owner: publish the generation counter and read the park count under the pool's
+mutex (or make both sides `seq_cst`, so the pair is a proper Dekker pair on a weakly ordered target), and a budget of
+tens of pauses instead of a hundred microseconds.
+
+**What this pass changes (three files of the lane and one test):**
+
+1. `cpu/q4_cpu.cpp`: `k_rows_per_item` 16 -> 32 weight rows per work item. Half the items for the same work, and
+   twice the contiguous bytes an item reads; the rows are partitioned and one row never spans two items, so no value
+   changes.
+2. `q4_ref.cpp`: the sigmoid-gated mean of the hyper-connection mix (`hc_dim` x `hc` exponentials per call, 80 calls
+   a token) and the SwiGLU of the GDN's convolution output (`T` x `cd`) are per-element maps that were serial over the
+   whole hidden state; both run on the pool now. They are outside the lane's dispatch hook, which is why every line
+   of them is marked `[cpu lane]`: the arithmetic is unchanged (same expression per element, the sum over the streams
+   in the same order), the threading of the reference engine is not.
+3. `cpu/q4_cpu_prof.h` (new): with `MAYA_Q4_CPU_PROF=1`, one line per forward pass on stderr, with the pass's own
+   wall clock and, beside it, the time of each family (`ple`, `hc_mix`, `attn`, `gdn`, `hc_combine`, `moe`, `head`)
+   and their sum. The probes sit in `q4_ref.cpp` around the calls, never inside a kernel; the off path is one branch
+   per probe; the sum is printed as `sum_of_families`, never as the total, because the row copies, the unwrapped norms,
+   the layer loop and the MTP block are real work outside every probe. That is what section 16's tables are.
+4. `tests/qwen4moe/test_cpu_numa.cpp`, the `fair` part: it expected one sleeping chunk per thread, but the pool's
+   chunk is `max(min_chunk, ceil(n / (4 T)))`, so only the chunks that start below `sleeping` sleep and the check held
+   only while the chunk happened to be one index (64 indices, 6 threads: chunk 3, 2 sleeping chunks against 6
+   expected). The part now takes `n = 4 T`, which makes the chunk one index at every thread count, and compares with
+   the number of chunks that start below `sleeping`. It was broken before this pass (a build of the base commit fails
+   it the same way) and it is not caused by the pool's handoff.
+
+**Exactness.** The CPU backend's answers did not change. On the tiny models, `--dump-logits` is byte-identical
+between this tree and a build of the base commit (5 variants: full, conv, fp8, sparse, split; the dense variant is
+refused by the engine by design), identical at `--cpu-threads` 1, 3 and 40, and identical with `--repeatable`
+(md5 98860529ab32d93f81dd0982adfd553d for the 6-row dump of `q4tiny-full`). On the real file,
+`tests/qwen4moe/real_oracle/compare.py` passes with the numbers the earlier run recorded, unchanged: multilingual
+top-1 112/114, rel64 0.132, KL64 max 0.111 mean 0.00766, dlse 1.26; continuation top-1 32/32, rel64 0.0561, KL64 max
+0.0177 mean 0.00203.
+
+## 16. The numbers of section 15
+
+Model: Qwen4-35B-A3B UD-IQ1_S (2 parts, 19.81 GiB: iq4_nl 11.81G, iq2_xxs 3.32G, iq1_s 2.52G, q4_K 1.43G, iq1_m 0.94G,
+iq2_xs 0.62G, q5_K 0.27G, q8_0 0.19G, bf16/f16/f32 the rest), q8 KV, greedy, `--cpu-threads 40` on the two-socket
+host (2 x Xeon Gold 6138, 40 physical cores, 2 NUMA nodes, AVX-512 without VNNI). Other lanes build on that machine,
+so every run below carries its load average (start -> end), and the three builds were run interleaved, twice each, to
+make the comparison as fair as a busy machine allows: base = `04c751cb` with the prof probes only, +32 rows = base
+with `k_rows_per_item` 32, this pass = the tree this section describes.
+
+### 16.1 Jupiter: one 512-token prompt chunk (median of the five chunks of a 2730-token prompt), ms
+
+| family | base | +32 rows | this pass |
+|---|---|---|---|
+| moe (routed + shared experts, router) | 7103 / 6063 | 6823 / 7341 | 5796 / 6725 |
+| gdn (30 recurrent blocks) | 6860 / 6323 | 6677 / 6988 | **5669 / 5880** |
+| hc_mix (2 per block: norm, down/up, gated mean) | 6673 / 5660 | 6587 / 7133 | **3001 / 3057** |
+| attn (10 full-attention blocks, QSA) | 3081 / 3037 | 3345 / 3301 | 3172 / 3254 |
+| hc_combine | 267 / 242 | 236 / 251 | 239 / 247 |
+| ple | 174 / 164 | 181 / 179 | 162 / 175 |
+| **wall** | **22806 / 21444** | **23246 / 25184** | **17980 / 18932** |
+| chunk time, tok/s | 22.5 / 23.9 | 22.0 / 20.3 | **28.5 / 27.0** |
+| load average | 55.5 -> 29.8 / 38.2 -> 24.8 | 29.8 -> 32.7 / 24.8 -> 25.8 | 32.7 -> 38.2 / 25.8 -> 26.6 |
+
+### 16.2 Jupiter: one decode token at 2730 positions (median of 15 tokens), ms
+
+| family | base | +32 rows | this pass |
+|---|---|---|---|
+| attn | 57.8 / 62.8 | 60.6 / 57.4 | 58.8 / 59.0 |
+| hc_mix | 57.1 / 63.8 | 55.2 / 58.7 | 56.4 / 59.8 |
+| gdn | 54.0 / 61.1 | 52.8 / 54.5 | 54.3 / 55.5 |
+| moe | 53.2 / 57.2 | 52.2 / 52.4 | 52.3 / 55.4 |
+| head (output 2048 -> 248320) | 6.1 / 6.6 | 6.1 / 6.4 | 6.2 / 6.2 |
+| ple | 1.2 / 1.3 | 1.2 / 1.3 | 1.3 / 1.3 |
+| hc_combine | 0.5 / 0.5 | 0.5 / 0.5 | 0.5 / 0.6 |
+| **wall** | **231.3 / 250.8** | **228.0 / 233.1** | **228.8 / 239.5** |
+
+### 16.3 Jupiter: end to end through `--serve` (2730-token prompt, 137 tokens written)
+
+| build | prompt tok/s | decode tok/s (two requests) | load at the run |
+|---|---|---|---|
+| base | 20.60 | 4.40 / 4.20 | 36.5 |
+| base | 21.80 | 4.10 | 58.5 |
+| this pass | 26.30 | 4.20 / 4.80 | 34.3 |
+| this pass | 20.80 | 4.30 | 41.2 |
+
+The serve pairs scatter more than the per-family runs because a 40-thread build of another lane can start and end
+inside one request; the load average does not track it (the base row at 58.5 is faster than the base row at 36.5).
+Section 16.1/16.2 are the runs to read.
+
+### 16.4 Sun: the kernel lane (Ryzen AI Max+ PRO 495, 16 cores of 32, AVX-512 + VNNI, quiet, load 0.9 to 3.6)
+
+No model file on that machine (16 GiB free on its only disk), so there is no end-to-end number; `q4_bench_cpu_lane`:
+
+| type | matvec 1 thread, GB/s | matvec 16 threads, GB/s | prefill512, tok/s |
+|---|---|---|---|
+| IQ4_NL | 27.07 -> 27.52 | 178 -> 150 | 580k -> 558k |
+| IQ2_XXS | 6.27 -> 6.32 | 48 -> 66 | 554k -> 454k |
+| IQ1_S | 2.82 -> 2.81 | 28 -> 34 | 523k -> 418k |
+
+The synthetic MoE layer of the real shapes (IQ1_S gate/up, IQ2_XXS down, Q5_K shared, 256 experts of 512, 8 used):
+1787 -> 1815 us at one thread, 238 -> 240 us at 16 threads (31.96 -> 31.75 GB/s).
+
+Four runs of the *same* binary on that machine spread IQ4_NL's 16-thread matvec over 132 to 214 GB/s and its
+prefill512 over 279k to 581k tok/s (the core boosts with what else is running), so the columns above are the machine,
+not this pass; the kernels' own code is unchanged, and only the work-item size of the prefill path moved.
+
+### 16.5 Uranus: Windows, MSVC, i5-12600T (6 physical cores of 12), AVX2
+
+`--serve`, 2730-token prompt, 137 tokens written, one request each (`/proc` has no load average there):
+
+| build | prompt tok/s | decode tok/s |
+|---|---|---|
+| base | 19.90 | 8.00 |
+| this pass | 20.50 | 8.20 |
+
+### 16.6 What the numbers say
+
+- **The prompt gains 20%** (chunk time 22.5-23.9 -> 27.0-28.5 tok/s for the same chunk; end to end the
+  `--serve` runs give 20.6-26.3 against 20.6-21.8, the same story with more scatter). The two loops on the pool are almost all of it: `hc_mix` 6.1 -> 3.0 s
+  per 512-token chunk (-50%, and the five chunks of one run agree within 2%, so it is not scheduler noise) and `gdn`
+  6.6 -> 5.8 s.
+- **Decode does not move** (228-251 ms a token in every build). At one token the same loops are 2048 x 8 elements
+  per call: the pool's handoff costs what the parallelism saves, and `hc_mix` stays at 56-60 ms. The decode cost that
+  can be removed is the handoff itself (400-500 empty jobs of 159 us at 40 threads, section 15), which belongs to the
+  pool's owner.
+- **32 rows a work item is neutral** at both sizes (22.0-22.5 tok/s of chunk time against 22.5-23.9; `moe` moves
+  inside the noise). It stays because it halves the job count for the same work and cannot change a value; the
+  measurement does not claim more than that for it.
+- Sun and Uranus move by 1 to 3%, which is their noise: neither has the 40-thread handoff to amortise or the
+  two-socket penalty this lane's remaining work is about.

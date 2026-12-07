@@ -29,9 +29,9 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_merge_entry(cons
     q4k_attn_merge<NT>(q4_item(), lds, a);
 }
 
-template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_fast_entry(const q4a_attn a) {
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_ex_fast_entry(const q4a_attn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_attn_fast<NT>(q4_item(), lds, a);
+    q4k_attn_ex_fast<NT>(q4_item(), lds, a);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_merge_fast_entry(const q4a_attn a) {
@@ -76,27 +76,27 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
     }
 }
 
-void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
-    q4k_attn_kv_check(a0.kv, "attn_fast");
+void q4g_attn_ex_fast(q4g_stream_t s, const q4a_attn & a0) {
+    q4k_attn_kv_check(a0.kv, "attn_ex_fast");
     const int grp = a0.nh / a0.kv.nkv;
     if (a0.kv.hd != 256 || a0.nh % a0.kv.nkv != 0 || grp < 1 || grp > 8 || a0.ns_max < 1 || a0.ns_max > 64 ||
         a0.seq.step == nullptr || a0.seq.T_cap < 1 || a0.q == nullptr || a0.gate == nullptr || a0.part == nullptr ||
         a0.out == nullptr || (a0.kp > 0 && (!a0.pools || !a0.n_sel || a0.ld_pools < 1))) {
-        throw q4::error("q4g_attn_fast: bad arguments");
+        throw q4::error("q4g_attn_ex_fast: bad arguments");
     }
     for (int t0 = 0; t0 < a0.seq.T_cap; t0 += q4a_attn_ta) {
         q4a_attn  a = a0;
         const int n = a0.seq.T_cap - t0 < q4a_attn_ta ? a0.seq.T_cap - t0 : q4a_attn_ta;
         a.t0        = t0;
         {
-            auto * k = &q4k_attn_fast_entry<q4k_attn_fast_nt>;
+            auto * k = &q4k_attn_ex_fast_entry<q4k_attn_ex_fast_nt>;
             Q4_LAUNCH(k, dim3((unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n),
-                      dim3((unsigned) q4k_attn_fast_nt), (size_t) q4k_attn_fast_lds(), s, a);
+                      dim3((unsigned) q4k_attn_ex_fast_nt), (size_t) q4k_attn_ex_fast_lds(), s, a);
             Q4G_CHECK(Q4G(GetLastError)());
         }
         {
-            auto * k = &q4k_attn_merge_fast_entry<q4k_attn_fast_nt>;
-            Q4_LAUNCH(k, dim3((unsigned) a.nh, (unsigned) n, 1u), dim3((unsigned) q4k_attn_fast_nt),
+            auto * k = &q4k_attn_merge_fast_entry<q4k_attn_ex_fast_nt>;
+            Q4_LAUNCH(k, dim3((unsigned) a.nh, (unsigned) n, 1u), dim3((unsigned) q4k_attn_ex_fast_nt),
                       64u * sizeof(float), s, a);
             Q4G_CHECK(Q4G(GetLastError)());
         }
@@ -127,8 +127,8 @@ void q4g_attn_check() {
     q4g_check_kernel(&q4k_attn_prep_entry<q4g_attn_nt>, q4g_attn_nt, "q4k_attn_prep<256>");
     q4g_check_kernel(&q4k_attn_entry<q4g_attn_nt>, q4g_attn_nt, "q4k_attn<256>");
     q4g_check_kernel(&q4k_attn_merge_entry<q4g_attn_nt>, q4g_attn_nt, "q4k_attn_merge<256>");
-    q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_attn_fast<256>");
-    q4g_check_kernel(&q4k_attn_merge_fast_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_attn_merge_fast<256>");
+    q4g_check_kernel(&q4k_attn_ex_fast_entry<q4k_attn_ex_fast_nt>, q4k_attn_ex_fast_nt, "q4k_attn_ex_fast<256>");
+    q4g_check_kernel(&q4k_attn_merge_fast_entry<q4k_attn_ex_fast_nt>, q4k_attn_ex_fast_nt, "q4k_attn_merge_fast<256>");
     q4g_check_kernel(&q4k_attn_prefill_tc_entry<q4k_attn_pf_nt>, q4k_attn_pf_nt, "q4k_attn_prefill_tc<256>");
     q4g_prefer_smem(&q4k_attn_prefill_tc_entry<q4k_attn_pf_nt>);
 }

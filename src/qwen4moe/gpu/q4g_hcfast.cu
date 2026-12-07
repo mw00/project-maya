@@ -1,0 +1,165 @@
+// Project Maya - qwen4moe
+//
+// gpu/q4g_hcfast.cu - CUDA / HIP / emulation entry points and launchers for fast RMSNorm, fused HC combine +
+// RMSNorm, and coalesced Q4_K HC up-mix (gpu/q4k_hcfast.h).
+//
+#include "q4k_hcfast.h"
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_fast_entry(const q4a_norm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_norm_fast<NT>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_norm_entry(const q4a_hc_combine c, const q4a_norm n) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_combine_norm<NT>(q4_item(), lds, c, n);
+}
+
+template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_q4k<NT, TC>(q4_item(), lds, a);
+}
+
+void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a) {
+    q4a_check_norm(a);
+    if (a.rows == 0) {
+        return;
+    }
+    auto * k = &q4k_norm_fast_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) a.rows, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n) {
+    q4a_check_hc_combine(c);
+    q4a_check_norm(n);
+    auto * k = &q4k_hc_combine_norm_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) n.rows, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a) {
+    q4a_check_hc_mix(a);
+    const int      tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const unsigned gx  = (unsigned) ((a.n_embd + 7) / 8);
+    const size_t   lds = (size_t) (tc * 256 + 16 * tc * a.hc) * sizeof(float);
+    void (*k)(const q4a_hc_mix) = tc == 1 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 1>
+                                : tc == 2 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 2>
+                                : tc == 4 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>
+                                          : &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 8>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+#if defined(Q4_GPU_CUDA)
+// 16 output elements per 256-thread block (one half-warp per output element, looping over all 4 streams).
+// Keeps the 256-element low-rank vector in registers across all 4 streams, eliminates weight shared-memory staging
+// and the second barrier, and coalesces output writes across the 16 half-warps.
+template <uint32_t Type>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_hc_mix_rank256_entry(const q4a_hc_mix a) {
+    using D = q4d<Type>;
+    constexpr int bytes = 256 / D::QK * D::BYTES;
+    Q4_DYNAMIC_SMEM(float, xs);
+    const q4_item it;
+    const int tid  = it.tid();
+    const int hw   = tid >> 4;
+    const int lane = tid & 15;
+    const int row  = it.bx() * 8 + hw;
+    const int t    = it.by();
+
+    xs[tid + (tid >> 4)]                 = a.lo[(int64_t) t * a.ldl + tid];
+    xs[(tid + 128) + ((tid + 128) >> 4)] = a.lo[(int64_t) t * a.ldl + tid + 128];
+    q4_sync(it);
+
+    if (row >= a.n_embd) {
+        return;
+    }
+
+    float x[16];
+    const int xbase = 16 * lane;
+    Q4_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        const int idx = xbase + i;
+        x[i]          = xs[idx + (idx >> 4)];
+    }
+
+    float sum = 0.0f;
+    Q4_UNROLL
+    for (int s = 0; s < 4; ++s) {
+        const uint8_t * w = a.w_up.data + ((uint64_t) s * a.n_embd + row) * bytes;
+        float acc = 0.0f;
+        if constexpr (Type == q4::T_Q6_K) {
+            const uint16_t * w16 = reinterpret_cast<const uint16_t *>(w);
+            const float      d   = q4d_f16(w16[104]);
+            const float      ds  = d * (float) (int) (int8_t) w[192 + lane];
+            const int        h   = lane >> 3;
+            const int        qq  = (lane >> 1) & 3;
+            const int        hi  = lane & 1;
+            const uint16_t * qlp = w16 + 32 * h + ((qq & 1) << 4) + hi * 8;
+            const uint16_t * qhp = w16 + 64 + 16 * h + hi * 8;
+            const int        ns  = (qq >> 1) << 2;
+            const int        hs  = 2 * qq;
+            float            iacc = 0.0f;
+            Q4_UNROLL
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t qlw = qlp[p];
+                const uint32_t qhw = qhp[p];
+                const uint32_t lo0 = (qlw >> ns) & 15u;
+                const uint32_t hi0 = (qhw >> hs) & 3u;
+                const float    v0  = (float) ((int) (lo0 | (hi0 << 4)) - 32);
+                const uint32_t lo1 = (qlw >> (8 + ns)) & 15u;
+                const uint32_t hi1 = (qhw >> (8 + hs)) & 3u;
+                const float    v1  = (float) ((int) (lo1 | (hi1 << 4)) - 32);
+                iacc               = q4_fma(v0, x[2 * p], iacc);
+                iacc               = q4_fma(v1, x[2 * p + 1], iacc);
+            }
+            acc = ds * iacc;
+        } else {
+            const int        blk = lane >> 1;
+            const int        hi  = lane & 1;
+            const uint8_t *  bp  = w + blk * 34;
+            const float      d   = q4d_f16(q4d_le16(bp));
+            const uint16_t * qsp = reinterpret_cast<const uint16_t *>(bp + 2 + hi * 16);
+            float            iacc = 0.0f;
+            Q4_UNROLL
+            for (int p = 0; p < 8; ++p) {
+                const uint16_t qw = qsp[p];
+                const float    v0 = (float) (int) (int8_t) (qw & 0xffu);
+                const float    v1 = (float) (int) (int8_t) (qw >> 8);
+                iacc              = q4_fma(v0, x[2 * p], iacc);
+                iacc              = q4_fma(v1, x[2 * p + 1], iacc);
+            }
+            acc = d * iacc;
+        }
+        const float gate = q4_sum16(it, acc) * a.w_up.scale;
+        if (lane == 0) {
+            sum += a.xn[(int64_t) t * a.ldx + (int64_t) s * a.n_embd + row] * (1.0f / (1.0f + __expf(-gate)));
+        }
+    }
+    if (lane == 0) {
+        a.mixed[(int64_t) t * a.ldm + row] = sum * 0.25f;
+    }
+}
+
+void q4g_hc_mix_rank256(q4g_stream_t s, const q4a_hc_mix & a) {
+    q4a_check_hc_mix(a);
+    auto * k = a.w_up.type == q4::T_Q6_K ? &q4k_hc_mix_rank256_entry<q4::T_Q6_K>
+                                         : &q4k_hc_mix_rank256_entry<q4::T_Q8_0>;
+    Q4_LAUNCH(k, dim3((a.n_embd + 7) / 8, a.T), dim3(128), (256u + 16u) * sizeof(float), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
+
+void q4g_hcfast_check() {
+#if defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_hc_mix_rank256_entry<q4::T_Q6_K>, 128, "q4k_hc_mix_rank256<Q6_K>");
+    q4g_check_kernel(&q4k_hc_mix_rank256_entry<q4::T_Q8_0>, 128, "q4k_hc_mix_rank256<Q8_0>");
+#endif
+    q4g_check_kernel(&q4k_norm_fast_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_norm_fast<256>");
+    q4g_check_kernel(&q4k_hc_combine_norm_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_hc_combine_norm<256>");
+    q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 1>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 1>");
+    q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 2>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 2>");
+    q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 4>");
+    q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 8>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 8>");
+}

@@ -81,6 +81,7 @@ struct backend_info {
     std::string host_driver;            // GPU driver version for calibration host key (empty on CPU)
     float       pcie_share    = 1.0f;   // fraction of non-VRAM experts fetched via PCIe (rest on CPU lane)
     int         tp            = 1;      // tensor parallel world size (1: off, >1: sharded across tp GPUs)
+    int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -191,10 +192,11 @@ struct append_options {
     std::vector<int32_t> * greedy_out = nullptr;  // optional GPU argmax ids (one per out row, -1 if non-finite)
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
-    bool                 cvec       = false;    // this call's inputs run with the loaded control vector
-    bool                 ablate     = false;    // ... with the refusal direction projected out of the writes
-    float                pcie_frac  = -1.0f;    // >= 0: override PCIe share for non-VRAM experts (0..1; < 0: default)
-    bool                 spec_verify = false;   // speculative verify call: backend saves per-token state for verify_commit
+    bool                 cvec          = false; // this call's inputs run with the loaded control vector
+    bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    float                pcie_frac     = -1.0f; // >= 0: override PCIe share for non-VRAM experts (0..1; < 0: default)
+    bool                 spec_verify   = false; // speculative verify call: backend saves per-token state for verify_commit
+    bool                 verify_window = false; // keep intermediate device state for window_keep()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -286,6 +288,14 @@ class backend {
     }
     // GPU argmax + finite check (append_options::greedy_out): avoids copying full n_vocab logits rows on pure greedy.
     virtual bool          supports_greedy_out() const { return false; }
+
+    // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
+    // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
+    virtual void          window_keep(int32_t seq, int64_t len) {
+        (void) seq;
+        (void) len;
+        throw error("this backend does not support a verify window");
+    }
 
     // --- steering (optional) ------------------------------------------------------------------------------------
     // True when this backend applies a steer_table of that kind (set_steer and append_options).

@@ -49,7 +49,7 @@ struct q4_item {
 //   the kernel, a literal such as 0.5 included, at compile time (-Wsycl-aspect-mismatch, an error with -Werror),
 //   instead of an Arc A770 (no FP64) rejecting the kernel at run time.
 #define Q4S_KERNEL(NT) \
-    [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has()]]
+    [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
 
 // The launch shape of a CUDA launch <<<dim3(gx, gy, gz), nt>>>
 inline sycl::nd_range<3> q4s_range(size_t gx, size_t gy, size_t gz, size_t nt) {

@@ -100,8 +100,8 @@ void exl3_k4_mul1_block(const uint8_t * trellis, int64_t kt, int64_t nt, int64_t
     const __m512i v1i16  = _mm512_set1_epi16(1);
     const __m512i v510   = _mm512_set1_epi32(510);
     const __m512i v1024  = _mm512_set1_epi32(1024);
-    const __m512  vinv   = _mm512_set1_ps(_cvtsh_ss(0x1eee));
-    const __m512  vbias  = _mm512_set1_ps(_cvtsh_ss(0xc931));
+    const __m512  vinv   = _mm512_set1_ps(0.00676727294921875f);  // fp16 0x1eee
+    const __m512  vbias  = _mm512_set1_ps(-10.3828125f);          // fp16 0xc931
     const __m512  vkinv  = _mm512_set1_ps(0.00676727294921875f);
     const float   kresid = -0.0018157958984375f;
     const __m512i idx_lo = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -280,8 +280,8 @@ void exl3_cols_avx512(const exl3_layout & L, const uint8_t * trellis, int K, int
     const int      nw  = 8 * K;
     const int64_t  kt  = n_in / 16, nt = n_out / 16;
     const uint64_t tb  = 32u * (uint64_t) K;
-    const __m512   inv  = _mm512_set1_ps(_cvtsh_ss(0x1eee));
-    const __m512   bias = _mm512_set1_ps(_cvtsh_ss(0xc931));
+    const __m512   inv  = _mm512_set1_ps(0.00676727294921875f);  // fp16 0x1eee
+    const __m512   bias = _mm512_set1_ps(-10.3828125f);          // fp16 0xc931
     // the sums: T x 16 vectors, stack-allocated for T <= 32 (zero heap contention across threads)
     alignas(64) float  acc_stk[32 * 256];
     std::vector<float> acc_buf;

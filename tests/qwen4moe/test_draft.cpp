@@ -208,10 +208,18 @@ class draft_fake final : public q4::backend {
     uint64_t             drafted = 0, draft_calls = 0;
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
     q4::backend_info     info_;
+    uint64_t             win_calls = 0;
+    uint64_t             rp_calls  = 0;
+    int32_t              win_seq   = -1;
+    int64_t              win_len0  = 0;
+    int64_t              win_len1  = 0;
+    int32_t              win_rp    = -1;
+    ids_t                win_toks;
 
-    explicit draft_fake(const q4test::fake_options & o = q4test::fake_options()) : inner(o) {
-        info_     = inner.info();
-        info_.mtp = true;
+    explicit draft_fake(const q4test::fake_options & o = q4test::fake_options(), int32_t vw = 0) : inner(o) {
+        info_               = inner.info();
+        info_.mtp           = true;
+        info_.verify_window = vw;
     }
 
     void row(const int32_t * toks, size_t n, float * out) const {
@@ -231,9 +239,31 @@ class draft_fake final : public q4::backend {
     void                     seq_clear(int32_t s) override { inner.seq_clear(s); }
     void                     seq_copy(int32_t a, int32_t b) override { inner.seq_copy(a, b); }
     int64_t                  seq_len(int32_t s) const override { return inner.seq_len(s); }
-    q4::restore_point        rp_take(int32_t s) override { return inner.rp_take(s); }
+    q4::restore_point        rp_take(int32_t s) override { ++rp_calls; return inner.rp_take(s); }
     void                     rp_free(int32_t r) override { inner.rp_free(r); }
     void                     seq_restore(int32_t s, int32_t r) override { inner.seq_restore(s, r); }
+    void                     window_keep(int32_t s, int64_t len) override {
+        ++win_calls;
+        if (win_seq != s || len <= win_len0 || len > win_len1) {
+            throw q4::error("draft_fake: invalid window_keep");
+        }
+        const int64_t keep = len - win_len0;
+        const int32_t rp   = win_rp;
+        win_seq            = -1;
+        win_rp             = -1;
+        if (len < win_len1) {
+            inner.seq_restore(s, rp);
+            q4::seq_input si;
+            si.n      = keep;
+            si.tokens = win_toks.data();
+            q4::append_options ao;
+            ao.logits = q4::logits_mode::none;
+            inner.append(s, si, ao);
+        }
+        if (rp >= 0) {
+            inner.rp_free(rp);
+        }
+    }
     uint64_t                 rp_bytes_at(int64_t pos) const override { return inner.rp_bytes_at(pos); }
     bool                     state_io() const override { return inner.state_io(); }
     void seq_write(int32_t s, std::vector<uint8_t> & o) const override { inner.seq_write(s, o); }
@@ -242,8 +272,31 @@ class draft_fake final : public q4::backend {
     q4::restore_point rp_read(const uint8_t * d, size_t n) override { return inner.rp_read(d, n); }
 
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        if (win_rp >= 0) {
+            inner.rp_free(win_rp);
+            win_rp = -1;
+        }
+        win_seq                = -1;
         const size_t      len0 = inner.tokens(seq).size();
+        int32_t           rp   = -1;
+        if (opt.verify_window) {
+            if (info_.verify_window < 2 || in.n < 2 || in.n > info_.verify_window) {
+                throw q4::error("draft_fake: invalid verify_window append");
+            }
+            rp = inner.rp_take(seq).id;
+            win_toks.assign(in.tokens, in.tokens + in.n);
+        }
         q4::append_result r    = inner.append(seq, in, opt);
+        if (opt.verify_window) {
+            if (r.n_done == in.n) {
+                win_seq  = seq;
+                win_len0 = (int64_t) len0;
+                win_len1 = (int64_t) len0 + in.n;
+                win_rp   = rp;
+            } else if (rp >= 0) {
+                inner.rp_free(rp);
+            }
+        }
         if ((ngram || nan_wrong) && opt.logits_out && opt.logits != q4::logits_mode::none && r.n_done == in.n) {
             const ids_t & t = inner.tokens(seq);
             std::vector<float> & o = *opt.logits_out;
@@ -427,9 +480,10 @@ void test_fake_mtp() {
         CHECK(be.draft_calls == 0);
     }
     uint64_t total_kept = 0, total_offered = 0;
-    for (int wrong : {0, 1, 3}) {
+    for (int vw : {0, 8}) {
+      for (int wrong : {0, 1, 3}) {
         for (int win : {2, 3, 4, 8, 16}) {
-            draft_fake be;
+            draft_fake be(q4test::fake_options(), vw);
             be.wrong_every = wrong;
             q4::serve_options so = fake_opts(true, false);
             session           s(be, so);
@@ -488,7 +542,11 @@ void test_fake_mtp() {
                 const reply b = s.ask(gen_line(5, p, bad));
                 CHECKF(b.err.size() == 1 && b.T.empty(), "%s: not refused", bad);
             }
+            if (vw > 0 && win <= vw) {
+                CHECK(be.win_calls > 0);
+            }
         }
+      }
     }
     std::printf("fake mtp: drafts kept %llu of %llu offered over every window and error rate\n",
                 (unsigned long long) total_kept, (unsigned long long) total_offered);
@@ -948,7 +1006,24 @@ void test_choice() {
     rq.has_mtp = true;
     rq.mode    = "auto";
     CHECK(std::string(q4::choose_drafting(rq, {}, log).name()) == "off");  // no record, no requests: cpu's default
-    rq.cal_file = cal;
+    // a GPU backend with nothing measured and nothing to measure with: its own default, the MTP block on (plan 6, D8:
+    // the block inside every main file).  The line names that backend, not the CPU's rule - one CUDA run logged "the
+    // cpu backend's default" and stayed off
+    rq.backend_name = "cuda";
+    {
+        std::ostringstream gpu_log;
+        const q4::drafting_choice g = q4::choose_drafting(rq, {}, gpu_log);
+        CHECKF(std::string(g.name()) == "mtp", "%s", g.why.c_str());
+        CHECKF(g.why.find("the cuda backend's default: the MTP block on") != std::string::npos, "%s", g.why.c_str());
+        CHECK(gpu_log.str().empty());
+        rq.has_mtp = false;
+        const q4::drafting_choice n = q4::choose_drafting(rq, {}, gpu_log);
+        CHECKF(std::string(n.name()) == "off", "%s", n.why.c_str());
+        CHECKF(n.why.find("no usable MTP block") != std::string::npos, "%s", n.why.c_str());
+        rq.has_mtp = true;
+    }
+    rq.backend_name = "cpu";
+    rq.cal_file     = cal;
     CHECK(std::string(q4::choose_drafting(rq, {}, log).name()) == "mtp");  // the record
     // a measurement on a fake whose rows depend on the last input (lookup pays there), written to the cal-file
     rq.model_key = "c:3";

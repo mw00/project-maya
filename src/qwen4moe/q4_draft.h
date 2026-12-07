@@ -326,8 +326,9 @@ class spec_decoder {
     // logits_mode::last, input.size() for logits_mode::all) after the append. round() does both.
     struct plan {
         std::vector<int32_t> input;
-        logits_mode          logits      = logits_mode::last;
-        bool                 spec_verify = false;
+        logits_mode          logits        = logits_mode::last;
+        bool                 spec_verify   = false;
+        bool                 verify_window = false;
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);

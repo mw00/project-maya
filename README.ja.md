@@ -4,8 +4,8 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>GLM-5.3 (744 B)、GLM-5.3-Flash (321 B)、DeepSeek-V4.1-Flash-1017 (748 B)、MiniMax-M3.1-Flash (428 B)、Hy4-Flash (220 B)、Ling-3.2-air (128 B)、Inkling 2 Small (594 B)、Inkling 2 Mini (26 B) を自分の GPU で</b><br>
-プライベートで高速 · NVIDIA GPU 1 枚から最大 16 枚まで · AMD と Windows · チャット、画像、OpenAI / Anthropic 互換 API · 複数リクエストの同時処理</p>
+<p align="center"><b>GLM-5.3 (744 B)、GLM-5.3-Flash (321 B)、DeepSeek-V4.1-Flash-1017 (748 B)、MiniMax-M3.1-Flash (428 B)、Hy4-Flash (220 B)、Ling-3.2-air (128 B)、Inkling 2 Small (594 B)、Qwen4-35B-A3B (35 B)、Inkling 2 Mini (26 B) を自分の GPU で</b><br>
+プライベートで高速 · NVIDIA GPU 1 枚から最大 16 枚まで · AMD、Intel Arc、Windows · チャット、画像、OpenAI / Anthropic 互換 API · 複数リクエストの同時処理</p>
 
 <p align="center">
 <a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
@@ -25,8 +25,8 @@
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya は無料です。お使いの PC で快適に動くなら、スポンサーになっていただくと、テスト用ハードウェアと開発の費用になります。</sub></p>
 
-この規模のモデルは、普通ならデータセンターが必要です。Maya は、すでにお持ちのハードウェアでその 5 つを動かします。
-**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Inkling 2 Small**、そしてより小さな **Inkling 2 Mini** です。モデルごとに専用のエンジンがあります。会話でよく使われるエキスパートを
+この規模のモデルは、普通ならデータセンターが必要です。Maya は、すでにお持ちのハードウェアでその 7 つを動かします。
+**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Inkling 2 Small**、そしてより小さな **Qwen4-35B-A3B** と **Inkling 2 Mini** です。モデルごとに専用のエンジンがあります。会話でよく使われるエキスパートを
 GPU に、次に使われるものを RAM に、残りを NVMe SSD に置き、チャットの進行に合わせて入れ替えます。GPU、CPU、RAM、SSD を測定して自動でチューニングします。
 データがお使いのマシンの外に出ることはありません。
 
@@ -316,7 +316,7 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 - **Windows:** `./setup.sh` の代わりに `START-MAYA.bat` - [docs/WINDOWS.md](docs/WINDOWS.md) を参照。
 - **AMD:** [docs/AMD_MAYA.md](docs/AMD_MAYA.md)。
 - **Apple Silicon の Mac (実験的、GLM-5.3-Flash のみ):** `./maya.sh --backend metal` (Mac では `./maya.sh` が自動で Metal を選びます) - [docs/METAL.md](docs/METAL.md) を参照。GitHub の Mac 上でビルドとユニットテストを行っていますが、実際のモデルでの動作確認はまだです (Mac を持っていないため)。お試しいただけたら、結果を issue で教えてください。
-- **Intel Arc:** Maya のエンジンは非対応です。llama.cpp の SYCL バックエンドで Maya-XS の DeepSeek GGUF を動かしたコミュニティの報告: [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
+- **Intel Arc(プレビュー):** 単体の Arc カード(A シリーズまたは B シリーズ、VRAM 8 GB 以上)で Inkling 2 Mini と Qwen4-35B-A3B が動きます。GLM-5.3-Flash · Maya-XS と Hy4-Flash · Maya-XS は実験的対応です。Windows、または WSL2 経由の Linux で、`START-MAYA.bat` / `./setup.sh` が自動で選びます(`--backend intel`)。Intel の oneAPI DPC++/C++ コンパイラが必要です。内蔵 Intel グラフィックスは非対応です。詳しくは [CHANGELOG.md](CHANGELOG.md) の v1.1.90、v1.1.93、v1.1.94、v1.2.1 を参照してください。その他のモデルは Intel では未対応です。llama.cpp の SYCL バックエンドで Maya-XS の DeepSeek GGUF を動かしたコミュニティの報告: [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
 - **更新:** ページの **Settings › About and updates**、または `git pull` のあと `./setup.sh`。モデルは再ダウンロードされません。
 - **別の方法でダウンロードしたモデルファイル** (ダウンロードマネージャー、別の PC、Hugging Face キャッシュ): `./maya.sh --import-model FOLDER` が、FOLDER の中から Maya のファイルをサイズとチェックサムで見つけ (名前は問いません)、所定の場所に移動します (FOLDER が別のドライブにあるときは `--copy`。元のファイルは残ります)。一致しないファイルには触れません。
 - **すべてのオプション** (GPU、コンテキスト、すでにお持ちのモデルフォルダ、リモートアクセスなど): [docs/SETUP.md](docs/SETUP.md)。

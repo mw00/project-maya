@@ -4,6 +4,94 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.4 - 2026-12-06
+
+Qwen4-35B-A3B gets much faster on NVIDIA RTX 30-series cards, with kernels written for them by @alesha-pro
+(#1579). Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed on NVIDIA RTX 30-series
+Measured by the author on one RTX 3090 with UD-IQ4_XS and 8-bit KV, against v1.2.2.
+- **Prompt reading 2.0x faster on a 2,000-token prompt and 2.3x on an 8,000-token prompt.** The grouped experts,
+  the dense projections, the Gated DeltaNet layers and the prompt attention have tensor-core kernels for these
+  cards, and the sparse attention's selection runs in parallel.
+- **Decode 1.6x faster, and 2.2x faster with drafting.** The routed experts, the projections, the stream mixer,
+  the router and the attention have decode kernels for these cards.
+- **Drafting now gives the same answers as drafting off on these cards.**
+
+### Qwen4-35B-A3B: other NVIDIA cards
+- On one V100 32 GB, prompt reading is 3% faster than v1.2.3.
+
+Thanks to @alesha-pro for this work.
+
+## v1.2.3 - 2026-12-06
+
+A third round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe, led by Intel Arc: prompts are now read on
+the card's matrix engine and decode has its own fast kernels. Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.2 on the same PC.
+- **Intel Arc: prompt reading 2.7x faster on an Arc B580 12 GB** (Windows 11), now 516 tok/s. The dense
+  projections, the grouped experts and the prompt attention run on the card's matrix engine (XMX), with a larger
+  prompt batch.
+- **Intel Arc: decode 35% faster, and 55% faster with drafting** (`--drafting mtp`), now 53 and 61 tok/s. Decode
+  has fast kernels for the attention, the router and the experts, several tokens are taken in one launch, and the
+  draft is picked on the card.
+- **NVIDIA: decode 6% faster on one V100 32 GB**, with and without drafting, and prompt reading 2% faster. The
+  routed experts run in fewer steps on the card and the KV cache is stored in parallel.
+- **AMD Radeon (Linux): decode 6% faster with drafting** on a Radeon 8065S, with a multi-row exact GEMV.
+
+On NVIDIA and AMD, drafting gives the same answers as drafting off.
+
+## v1.2.2 - 2026-12-06
+
+A second round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe: prompts are read on the cards' tensor and
+matrix cores, and drafting now makes decode faster. Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.1 on the same PC.
+- **NVIDIA: prompt reading 5.4x faster on one V100 32 GB.** The dense projections, the grouped experts and the
+  prompt attention now run on the tensor cores, with a larger prompt batch.
+- **NVIDIA: decode 46% faster with drafting, 19% faster without.** A round's MTP drafts are now checked in one
+  step on the card and cut back there, the draft is picked on the card, and the decode kernels take several
+  tokens in one launch. Drafting gives the same answers as drafting off.
+- **AMD Radeon (Linux): prompt reading 2.2x faster and decode 34% faster with drafting** on a Radeon 8065S, with
+  matrix-core kernels for the dense projections, the experts and the prompt attention.
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same V100): prompt reading 20% and decode 11% faster.
+- On NVIDIA and AMD, `--drafting auto` now starts with MTP drafting on.
+
+Thanks to @Ajay9o9, whose measurements and proposals pointed the way for the drafting changes: checking a round's
+drafts in one step on the card, picking the draft there, and wider loads in the exact GEMV.
+
+## v1.2.1 - 2026-12-06
+
+Qwen4-35B-A3B gets much faster on every build of its engine, maya-qwen4moe, and now runs on Intel Arc cards too.
+Nothing changes for the other models.
+
+### Qwen4-35B-A3B: speed
+Measured with UD-IQ1_S, 8-bit KV, a 2,700-token prompt and 500 tokens out, against v1.2.0 on the same PC.
+- **NVIDIA: prompt reading 6.6x and decode 5.3x faster on one V100 32 GB.** Every layer now computes on the card,
+  the steps of a token are fused into far fewer launches, and prompts are read in batches (grouped expert GEMM,
+  tiled attention).
+- **NVIDIA with experts in RAM** (an 8 GB VRAM limit on the same card): prompt reading 2.4x, decode 4.4x faster.
+- **AMD Radeon (Linux): prompt reading 2.2x and decode 2.4x faster** on a Radeon 8065S, with matrix-core kernels
+  for prompt reading and decode.
+- **CPU: prompt reading about 14% faster** on a Ryzen AI Max+ and 26% on a two-socket Xeon, with AVX-512 and AVX2
+  expert kernels and placement per NUMA node.
+- `--drafting auto` now measures on the server's first requests and keeps drafting only where it is faster on
+  this PC.
+
+### Qwen4-35B-A3B on Intel Arc (new, preview)
+- **Intel Arc cards run Qwen4 on the GPU**, on Windows and on Linux. The setup and the picker choose it on an Intel
+  PC: `./maya.sh --setup --model qwen4` (Windows: `START-MAYA.bat --model qwen4`).
+- Measured on an Arc B580 12 GB, Windows 11, UD-IQ1_S: prompt reading 198 tok/s, decode 37 tok/s.
+
+### Fixes
+- **Qwen4 no longer stops with "q4g_ctx: out of memory on device 0"** when the setup's suggestion did not fit the
+  card (#1559): the setup now counts what the engine really maps on a card and the whole file set, `--gpus` and
+  `--reserve-gb` are honoured, and a start that does not fit moves the experts down a tier (RAM, then SSD)
+  instead of ending. Thanks to the four reporters.
+- On NVIDIA and AMD the exact path of the Qwen4 engine now matches the CPU's answers on the real model.
+
 ## v1.2.0 - 2026-12-05
 
 Qwen4-35B-A3B arrives on Maya with an engine of its own, maya-qwen4moe. It runs on NVIDIA cards from the V100 on,

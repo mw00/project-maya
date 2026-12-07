@@ -1155,11 +1155,17 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
     plan_.spec_verify = false;
     if (prop_.tokens.empty()) {
-        plan_.logits = logits_mode::last;
+        plan_.logits        = logits_mode::last;
+        plan_.verify_window = false;
     } else {
         plan_.logits = logits_mode::all;
         if (s_.be->supports_fast_verify() && carry_.empty() && plan_.input.size() >= 2 && plan_.input.size() <= 8) {
-            plan_.spec_verify = true;
+            plan_.spec_verify   = true;
+            plan_.verify_window = false;
+            rp_drop();
+        } else if (const int32_t vw = s_.be->info().verify_window;
+                   vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw) {
+            plan_.verify_window = true;
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
             rp_drop();
@@ -1266,6 +1272,13 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             ++st_.rollbacks;
         }
         carry_.clear();
+    } else if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) {
+            ++st_.rollbacks;
+        }
     } else if (keep < n_in) {
         s_.be->seq_restore(s_.seq, rp_.id);
         s_.live->resize((size_t) rp_.pos);
@@ -1458,11 +1471,12 @@ void spec_decoder::round() {
     in.tokens = p.input.data();
     in.pos    = first_positions((size_t) in.n);
     append_options ao;
-    ao.logits      = p.logits;
-    ao.cvec        = s_.cvec;
-    ao.ablate      = s_.ablate;
-    ao.pcie_frac   = s_.pcie_frac;
-    ao.spec_verify = p.spec_verify;
+    ao.logits        = p.logits;
+    ao.cvec          = s_.cvec;
+    ao.ablate        = s_.ablate;
+    ao.pcie_frac     = s_.pcie_frac;
+    ao.spec_verify   = p.spec_verify;
+    ao.verify_window = p.verify_window;
     const bool use_gpu_greedy = s_.smp->pure_greedy() && !s_.want_lp && !s_.shape &&
                                 s_.be->supports_greedy_out() && p.input.size() <= 8;
     if (use_gpu_greedy) {

@@ -108,8 +108,8 @@ void exl3_cols_avx2(const exl3_layout & L, const uint8_t * trellis, int K, int c
                     const float * xh, int64_t T, int64_t nb0, int64_t nb1, float * yr) {
     const int64_t  kt  = n_in / 16, nt = n_out / 16;
     const uint64_t tb  = 32u * (uint64_t) K;
-    const __m256   inv  = _mm256_set1_ps(_cvtsh_ss(0x1eee));
-    const __m256   bias = _mm256_set1_ps(_cvtsh_ss(0xc931));
+    const __m256   inv  = _mm256_set1_ps(0.00676727294921875f);  // fp16 0x1eee
+    const __m256   bias = _mm256_set1_ps(-10.3828125f);          // fp16 0xc931
     // the input of each position: rows 0 .. 7 or 8 .. 15 of the tile's 16, by row mod 8
     __m256i rsel[32], rhi[32];
     for (int j = 0; j < 32; ++j) {

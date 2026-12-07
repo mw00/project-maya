@@ -108,6 +108,13 @@ Q4_DEV void q4k_ple_conv(const q4_item & it, unsigned char * lds, const q4a_ple 
         const int64_t o  = (int64_t) t * d + c;
         a.conv[o]        = cv;
         a.res[o]         = a.res[o] + (a.gated[o] + cv);
+        if (a.st.win != nullptr && t + 1 < T) {
+            float * hw = reinterpret_cast<float *>(q4a_state_win_at(a.st, t)) + (int64_t) c * a.hist;
+            for (int32_t j = 0; j < a.hist; ++j) {
+                const int32_t p = t + 1 + j;
+                hw[j]           = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
+            }
+        }
     }
     // optional per-token history snapshots after tokens 0..T-2 (before h is updated in place)
     if (a.hist_snaps != nullptr && T > 1 && a.hist > 0) {
