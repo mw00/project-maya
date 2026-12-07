@@ -1139,6 +1139,23 @@ Cell c of the sequence in slot s: `page = page_tab[s·max_pages + c / page_cells
 `p·kp + kp − 1`) has its pooled key at `pages + page·page_bytes + kp_off + (p % (page_cells/kp))·q4::row_bytes(kv_type,
 idim)`, with `page` the page of its cells.
 
+### 4.15 Refusal direction (`q4_dev_ops::steer`, `gpu/q4k_elem.h` `q4k_steer`)
+
+`--ablate` (q4_steer.h, docs/SETTINGS.md) on the device: `set_steer` uploads the table's unit rows `[n_layer][E]`
+once; an append with `append_options::ablate` projects them out of the trunk's two residual writes of every layer
+whose scale is not 0, in `B_BLK` right after the attention / GDN block and right after the MoE block, before the
+combine reads them (`q4_dev_forward.cpp` `ablate_write`), as `q4_ref.cpp` does. `q4a_steer` (gpu/q4a_norm.h): one
+16-group per row (NT = 64), `d` = the canonical dot of the row with the direction (5.3, `q4_dot16`), then
+`y = y - (s * d) * dir`, two roundings, in place; the CPU twin is `q4t::steer_twin` (tests/qwen4moe/q4t_steer.h).
+The dot depends on E only, so a prompt chunk, a decode step and a verify window give a row the same bits. The MTP
+block never projects (it only drafts; the projecting trunk verifies). Off (no table, a request without `ablate`,
+or scale 0) queues exactly the kernels of a build without it. A captured decode graph (6.3) is keyed on the setting,
+and `set_steer` / `clear_steer` drop every graph (they hold the rows and scales as launch arguments).
+`MAYA_ABLATE_CAPTURE` (tools/ablate_fit.py, `q4_ablate_capture.h`) makes an ablating step eager and reads the plain
+writes (or, with `MAYA_ABLATE_CAPTURE_MODE=res`, the streams' mean of the residual each mixer reads) out to the host
+instead of projecting. `--parallel` conversations carry their own setting (`step_input::ablate`). Tests:
+tests/qwen4moe/gpu/test_steer_dev.cpp (emulation, SYCL twin), tests/qwen4moe/gpu_real/q4_real_steer.cpp (a card).
+
 ## 5. Portability
 
 ### 5.1 One body, four compilations

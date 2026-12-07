@@ -1366,6 +1366,7 @@ struct serve_session::impl {
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         std::string                             picture_sig; // the pictures its state was read with
+        bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
@@ -2231,6 +2232,8 @@ struct serve_session::impl {
             return;
         }
         if (!s.prepared) {
+            // the steering setting the conversation is read with: a change starts it over (as in the single path)
+            s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
             const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
@@ -2256,6 +2259,8 @@ struct serve_session::impl {
         ao.logits     = logits_mode::last;
         ao.logits_out = &s.logits;
         ao.chunk      = chunk;
+        ao.cvec       = s.cvec_on;
+        ao.ablate     = s.ablate_on;
         const int64_t skip = off - pc->at;
         seq_input     pin;
         pin.n = chunk;
@@ -2382,6 +2387,8 @@ struct serve_session::impl {
                 si.seq        = s.cv->seq();
                 si.token      = s.pending;
                 si.logits_out = &s.logits;
+                si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
+                si.ablate     = s.ablate_on;
                 items.push_back(si);
                 owners.push_back(&s);
             }
@@ -2516,6 +2523,10 @@ struct serve_session::impl {
         s.think_open = s.r.think_end >= 0;
         s.st_written.clear();
         s.st_on = !s.r.starts.empty();
+        // steering (PARITY.md rows control-vectors, ablation), the single path's rule: a loaded vector or direction is
+        // on by the request's key, the direction's absent key by --ablate-default
+        s.cvec_on   = opt.cvec_loaded && s.r.cvec;
+        s.ablate_on = opt.ablate_loaded && (s.r.has_ablate ? s.r.ablate : opt.ablate_default);
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;

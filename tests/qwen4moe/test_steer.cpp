@@ -4,9 +4,12 @@
 // GGUF loader of q4_steer (llama.cpp's `controlvector` format), the row arithmetic against an independent
 // double-precision computation, the CPU backend applying the tables in its forward, and the protocol's INFO
 // cvec / ablate lines and GEN cvec= / ablate= keys on bench/qwen4moe/q4tiny-full.gguf
-// (tools/qwen4/make_tiny_gguf.py). Without that file the last two parts are skipped.
+// (tools/qwen4/make_tiny_gguf.py): MAYA_ABLATE_CAPTURE's records (the writes, and MAYA_ABLATE_CAPTURE_MODE=res), and
+// --parallel with one ablating and one plain conversation at once (each = its answer alone). Without that file the
+// last parts are skipped.
 // Usage: test_steer (from the repository root, as ctest runs it).
 
+#include "q4_ablate_capture.h"
 #include "q4_backend.h"
 #include "q4_fake_backend.h"
 #include "q4_model.h"
@@ -23,7 +26,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <istream>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -147,6 +152,47 @@ std::string temp_path(const std::string & name) {
     std::error_code             ec;
     std::filesystem::create_directories(dir, ec);
     return (dir / name).string();
+}
+
+void set_env(const char * name, const char * value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+// a capture file's records: (T, dim, the row), false when the bytes are not whole records
+struct cap_rec {
+    int32_t            T = 0, dim = 0;
+    std::vector<float> row;
+};
+
+bool read_capture(const std::string & path, std::vector<cap_rec> & out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return false;
+    }
+    std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    size_t            off = 0;
+    while (off + 8 <= b.size()) {
+        cap_rec r;
+        std::memcpy(&r.T, b.data() + off, 4);
+        std::memcpy(&r.dim, b.data() + off + 4, 4);
+        off += 8;
+        if (r.dim <= 0 || off + (size_t) r.dim * 4 > b.size()) {
+            return false;
+        }
+        r.row.resize((size_t) r.dim);
+        std::memcpy(r.row.data(), b.data() + off, (size_t) r.dim * 4);
+        off += (size_t) r.dim * 4;
+        out.push_back(std::move(r));
+    }
+    return off == b.size();
 }
 
 bool throws_q4(const std::function<void()> & fn, const char * needle = nullptr) {
@@ -471,6 +517,54 @@ void test_cpu() {
     CHECKF(max_diff(plain, ablated) > 1e-5, "the refusal direction changed nothing (%.3g)",
            max_diff(plain, ablated));
 
+    // MAYA_ABLATE_CAPTURE: two records a trunk layer, each the last row of the whole prompt. Capture wins over the
+    // loaded direction (the fitting probe is not projected), so both an ablating and an ordinary answer stay plain.
+    {
+        const std::string cap_path = temp_path("cpu-ablate-capture.bin");
+        std::filesystem::remove(cap_path, ec);
+        set_env("MAYA_ABLATE_CAPTURE", cap_path.c_str());
+        CHECK(q4::ablate_capture_on() && !q4::ablate_capture_res());
+        CHECK(run(false, true, be->seq_new()) == plain);
+        CHECK(run(false, false, be->seq_new()) == plain);  // no records when the request does not ask for them
+        set_env("MAYA_ABLATE_CAPTURE", nullptr);
+        CHECK(!q4::ablate_capture_on());
+        std::vector<cap_rec> recs;
+        CHECK(read_capture(cap_path, recs));
+        CHECKF(recs.size() == 2 * (size_t) hp.n_layer, "%zu records for %u layers", recs.size(), hp.n_layer);
+        bool shape_ok = true, nonzero = false;
+        for (const cap_rec & r : recs) {
+            shape_ok = shape_ok && r.T == (int32_t) prompt.size() && r.dim == (int32_t) hp.n_embd;
+            for (float v : r.row) {
+                nonzero = nonzero || v != 0.0f;
+            }
+        }
+        CHECK(shape_ok && nonzero);
+
+        // MAYA_ABLATE_CAPTURE_MODE=res: the streams' mean of the residual each mixer reads, two a layer too, none of
+        // them one of the writes; a mode the engine does not know is refused, not read as the default
+        const std::string res_path = temp_path("cpu-ablate-capture-res.bin");
+        std::filesystem::remove(res_path, ec);
+        set_env("MAYA_ABLATE_CAPTURE", res_path.c_str());
+        set_env("MAYA_ABLATE_CAPTURE_MODE", "res");
+        CHECK(q4::ablate_capture_res());
+        CHECK(run(false, true, be->seq_new()) == plain);
+        set_env("MAYA_ABLATE_CAPTURE_MODE", "bogus");
+        CHECK(throws_q4([&] { q4::ablate_capture_res(); }, "MAYA_ABLATE_CAPTURE_MODE"));
+        CHECK(throws_q4([&] { run(false, true, be->seq_new()); }, "MAYA_ABLATE_CAPTURE_MODE"));
+        set_env("MAYA_ABLATE_CAPTURE_MODE", nullptr);
+        set_env("MAYA_ABLATE_CAPTURE", nullptr);
+        std::vector<cap_rec> res;
+        CHECK(read_capture(res_path, res));
+        CHECKF(res.size() == 2 * (size_t) hp.n_layer, "res: %zu records for %u layers", res.size(), hp.n_layer);
+        bool res_ok = res.size() == recs.size();
+        for (size_t i = 0; res_ok && i < res.size(); ++i) {
+            res_ok = res[i].T == (int32_t) prompt.size() && res[i].dim == (int32_t) hp.n_embd && res[i].row != recs[i].row;
+        }
+        CHECK(res_ok);
+        std::filesystem::remove(cap_path, ec);
+        std::filesystem::remove(res_path, ec);
+    }
+
     // the trunk's first layer's writes are ablated too: a table that steers only layer 0 still changes the rows
     q4::steer_table l0 = abl;
     for (uint32_t l = 1; l < hp.n_layer; ++l) {
@@ -588,6 +682,61 @@ void test_cpu() {
     CHECK(quiet_t.size() == 3 && default_t.size() == 3 && keyed_t.size() == 3);
     CHECKF(default_t != quiet_t, "ablate_default=1 changed nothing in the answer");
     CHECKF(keyed_t == default_t, "ablate=1 and the default that projects gave different answers");
+
+    // --parallel: one conversation ablating and one not, at once (prompt steps and the batched decode step mixed) =
+    // each one's answer alone
+    {
+        q4::serve_options sp = s_off;
+        sp.parallel          = 2;
+        pipe_in      pin2;
+        pipe_out     pout2, plog2;
+        std::istream in2(&pin2);
+        std::ostream out2(&pout2), log2(&plog2);
+        q4::serve_session sess(*be, sp, in2, out2, log2);
+        std::atomic<int>  rc2{-1};
+        std::thread       th2([&] { rc2 = sess.run(); });
+        pipe_out::line    l2;
+        while (pout2.next(l2, 30.0) && l2.text.rfind("READY", 0) != 0) {
+        }
+        pin2.write("GEN 3 rid=1 ablate=1 " + ids + "\n");
+        pin2.write("GEN 3 rid=2 " + ids + "\n");
+        std::map<int, std::vector<std::string>> got;
+        int dones = 0;
+        while (dones < 2 && pout2.next(l2, 120.0)) {
+            const std::string & t  = l2.text;
+            const size_t        a  = t.find(' ');
+            const size_t        b2 = a == std::string::npos ? a : t.find(' ', a + 1);
+            if (a == std::string::npos || b2 == std::string::npos) {
+                continue;
+            }
+            const std::string head = t.substr(0, a);
+            const int         rid  = std::atoi(t.substr(a + 1, b2 - a - 1).c_str());
+            if (head == "T") {
+                got[rid].push_back("T " + t.substr(b2 + 1));  // the single path's form: "T <token>"
+            } else if (head == "DONE") {
+                ++dones;
+            } else if (head == "ERR") {
+                CHECKF(false, "parallel: %s", t.c_str());
+            }
+        }
+        pin2.write("QUIT\n");
+        pin2.close();
+        if (th2.joinable()) {
+            th2.join();
+        }
+        CHECK(dones == 2);
+        auto toks = [](const std::vector<std::string> & v) {
+            std::vector<std::string> o;
+            for (const std::string & x : v) {
+                const size_t sp1 = x.find(' ');
+                const size_t sp2 = x.find(' ', sp1 + 1);
+                o.push_back(x.substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1));
+            }
+            return o;
+        };
+        CHECKF(toks(got[1]) == toks(keyed_t), "--parallel: the ablating conversation differs from its answer alone");
+        CHECKF(toks(got[2]) == toks(quiet_t), "--parallel: the plain conversation differs from its answer alone");
+    }
 }
 
 }  // namespace
