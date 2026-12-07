@@ -5056,14 +5056,15 @@ def qwen4_about() -> str:
     """Qwen4-35B-A3B's row in the setup's model list."""
     man = Q4S.load_manifest()
     names = Q4S.listed(man)
-    sizes = (f" ({names[0]} {Q4S.download_gb(man, names[0]):.0f} GB to {names[-1]} "
-             f"{Q4S.download_gb(man, names[-1]):.0f} GB)") if names else ""
+    by_size = sorted(names, key=lambda n: Q4S.download_gb(man, n) or 0.0)
+    sizes = (f" ({by_size[0]} {Q4S.download_gb(man, by_size[0]):.0f} GB to {by_size[-1]} "
+             f"{Q4S.download_gb(man, by_size[-1]):.0f} GB)") if by_size else ""
     gpu = [b for b in ("cuda", "hip", "sycl") if b in Q4S.ENGINE_BACKENDS]
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
              "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
-    got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
-           if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.OFFERED)} quants to "
+    got = (f"{len(Q4S.OFFERED)} GGUF quants (unsloth and ISTA-DASLab) read in place{sizes}, the one that fits this PC suggested"
+           if names else f"a GGUF of it you already have (--model-dir; {len(Q4S.OFFERED)} quants to "
            "download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
             f"maya-qwen4moe: {got}; {where}; its reasoning efforts, tool calls, up to a 1M context; Apache-2.0.")
@@ -13739,7 +13740,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     if given:
         key = Q4S.key_of(given)
         if key is None:
-            fail(f"--qwen4moe-quant {given}: not one of unsloth's {QWEN4_SHOWN} quants",
+            fail(f"--qwen4moe-quant {given}: not a known {QWEN4_SHOWN} quant",
                  "one of: " + ", ".join(Q4S.OFFERED))
         return key
     names = Q4S.listed(man)
@@ -13761,7 +13762,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
                 "to download")
     rows = [row(n) for n in names]
-    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest "
+    pick = choose("Quant?", [f"Which GGUF quant of {QWEN4_SHOWN} (unsloth or ISTA-DASLab) to set up (suggested: the largest "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13796,7 +13797,7 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
                  f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
                  f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
                  (r"D:\Maya-models" if WIN else "/path/on/nvme"))
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in unsloth's GGUF quant {p['name']} ({Q4S.LICENSE})"):
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s GGUF quant {p['name']} ({Q4S.LICENSE})"):
         roles = {w.role for w in p["wants"] if w.local in files}
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
@@ -14001,8 +14002,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         ok(own.line())
     else:
         main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
-        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in unsloth's GGUF "
-           f"quant ({Q4S.LICENSE})")
+        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in "
+           f"{Q4S.maker_of(key)}'s GGUF quant ({Q4S.LICENSE})")
     # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
     # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
@@ -14125,7 +14126,7 @@ def model_option(a) -> str | None:
     if getattr(a, "qwen4moe_quant", None):             # (any name of one of unsloth's quants: "UD-Q4_K_XL" too)
         k = Q4S.key_of(a.qwen4moe_quant)
         if k is None:
-            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of unsloth's {QWEN4_SHOWN} quants - one of "
+            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not a known {QWEN4_SHOWN} quant - one of "
                     + ", ".join(Q4S.OFFERED))
         a.qwen4moe_quant = k
     if not a.model:

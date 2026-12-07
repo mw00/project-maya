@@ -45,6 +45,16 @@ from serve import mixed_gpus as MG  # noqa: E402
 
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 REV = "85a51187d937d87d799be9a10fa30732ee31432c"
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_REV = "59927ab1c064e8e822557d052bc92023ec7e26c3"
+SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
+SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+ISTA_PARTS = {
+    "GSQ-RCO-IQ2_S": (13386391840,),
+    "GSQ-RCO-Q2_K_XL": (14462927136,),
+    "GSQ-RCO-IQ3_XXS": (15537914144,),
+    "GSQ-RCO-IQ3_S": (16613949728,),
+}
 # the repo at REV: each quant's parts (bytes), its last part its engram table; the engram/, MTP/ and vision files
 PARTS = {
     "UD-IQ1_S": (9752076384, 11520258240), "UD-IQ1_M": (10825818208, 11520258240),
@@ -84,6 +94,8 @@ def fake_engine(path: Path, backends: str = "cpu cuda") -> Path:
 
 
 def part_names(name: str) -> list:
+    if name in ISTA_PARTS:
+        return [f"Qwen4-35B-A3B-{name}-00001-of-00002.gguf"]
     n = len(PARTS[name])
     return [f"{name}/Qwen4-35B-A3B-{name}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
 
@@ -91,16 +103,20 @@ def part_names(name: str) -> list:
 def real_manifest() -> dict:
     """The download manifest of the repo at REV, as tools/qwen4/download.json pins it (the sizes real, the sha256
     made up): "files" by their path in the repo."""
-    files = {}
+    files, sources = {}, {}
     for name, sizes in PARTS.items():
         for path, size in zip(part_names(name), sizes):
             files[path] = [size, fake_sha(path)]
+    for name, sizes in ISTA_PARTS.items():
+        for path, size in zip(part_names(name), sizes):
+            files[path] = [size, fake_sha(path)]
+            sources[path] = {"repo": ISTA_REPO, "revision": ISTA_REV, "folder": ""}
     for t, size in ENGRAM.items():
         path = f"engram/Qwen4-35B-A3B-engram-{t}.gguf_file"
         files[path] = [size, fake_sha(path)]
     for path, size in EXTRA.items():
         files[path] = [size, fake_sha(path)]
-    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
+    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files, "sources": sources}
 
 
 # ---------------------------------------------------------------------------------------------------- tiny GGUFs
@@ -185,7 +201,7 @@ class Names(TempDir):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
         self.assertEqual(Q4S.listed(man), list(Q4S.OFFERED))
-        self.assertEqual(len(Q4S.OFFERED), 22)
+        self.assertEqual(len(Q4S.OFFERED), 26)
         for name in Q4S.OFFERED:
             key = name.lower()
             with self.subTest(quant=name):
@@ -200,13 +216,48 @@ class Names(TempDir):
                 self.assertEqual([w.hub for w in parts], part_names(name))
                 self.assertEqual(p["first"], self.root / part_names(name)[0])
                 self.assertEqual(p["bundled"], Q4S.BUNDLED_TABLE[name])
-                self.assertEqual(parts[-1].pin.size, ENGRAM[Q4S.BUNDLED_TABLE[name]])   # (its last part: the table)
                 self.assertEqual(p["mmproj"].hub, "mmproj-F16.gguf")             # (plan D9: F16 by default)
                 self.assertIsNone(p["mtp"])                                      # (plan D8: the built-in block)
-                self.assertAlmostEqual(Q4S.main_gb(man, name), sum(PARTS[name][:-1]) / 1e9)
-                self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + EXTRA["mmproj-F16.gguf"])
-                self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO})
-                self.assertEqual({w.pin.revision for w in p["wants"]}, {REV})
+                if name in ISTA_PARTS:
+                    self.assertEqual(p["table_type"], "Q8_0")
+                    self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
+                    self.assertIsNone(p["skipped"])
+                    self.assertAlmostEqual(Q4S.main_gb(man, name), ISTA_PARTS[name][0] / 1e9)
+                    self.assertAlmostEqual(Q4S.download_gb(man, name), (ISTA_PARTS[name][0] + ENGRAM["Q8_0"]) / 1e9)
+                    self.assertEqual(Q4S.need_bytes(p), ISTA_PARTS[name][0] + ENGRAM["Q8_0"] + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual(parts[0].pin.repo, ISTA_REPO)
+                    self.assertEqual(parts[0].pin.revision, ISTA_REV)
+                else:
+                    self.assertEqual(parts[-1].pin.size, ENGRAM[Q4S.BUNDLED_TABLE[name]])   # (its last part: the table)
+                    self.assertAlmostEqual(Q4S.main_gb(man, name), sum(PARTS[name][:-1]) / 1e9)
+                    self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO})
+                    self.assertEqual({w.pin.revision for w in p["wants"]}, {REV})
+
+    @PICTURES
+    def test_ista_gsq_rco_uses_mayas_side_engram_and_refuses_own(self):
+        man = Q4S.load_manifest()
+        p = Q4S.plan(man, "gsq-rco-iq2_s", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p["name"], "GSQ-RCO-IQ2_S")
+        self.assertEqual(p["table_type"], "Q8_0")
+        self.assertEqual(p["table"].pin.repo, SIDE_REPO)
+        self.assertEqual(p["table"].pin.revision, SIDE_REV)
+        self.assertEqual(p["mmproj"].pin.repo, SIDE_REPO)
+        part = [w for w in p["wants"] if w.role == "part"][0]
+        self.assertEqual((part.pin.repo, part.pin.revision), (ISTA_REPO, ISTA_REV))
+        gs = Q4S.groups(p, "test")
+        self.assertEqual(len(gs), 3)                                    # (ISTA root, Maya engram/, Maya mmproj)
+        self.assertEqual(gs[0][2]["repo"], ISTA_REPO)
+        self.assertEqual(gs[0][2]["folder"], "")
+        self.assertEqual(gs[1][2]["repo"], SIDE_REPO)
+        self.assertEqual(gs[1][2]["folder"], "engram")
+        with self.assertRaises(Q4S.Refused):
+            Q4S.plan(man, "gsq-rco-iq2_s", self.root, table="own", engine_flags=ALL_FLAGS)
+        with self.assertRaises(Q4S.Refused):
+            Q4S.plan(man, "gsq-rco-iq2_s", self.root, engine_flags=frozenset())
+        p_iq4 = Q4S.plan(man, "gsq-rco-iq2_s", self.root, table="IQ4_NL", engine_flags=ALL_FLAGS)
+        self.assertEqual(p_iq4["table"].hub, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file")
+        self.assertEqual(p_iq4["table"].pin.repo, SIDE_REPO)
 
     def test_the_names_maya_takes(self):
         for text in ("qwen4-ud-q4_k_xl", "Qwen4-35B-A3B-UD-Q4_K_XL", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
@@ -214,6 +265,12 @@ class Names(TempDir):
             a = args(model=text)
             self.assertIsNone(maya.model_option(a), text)
             self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, "ud-q4_k_xl"), text)
+        for text in ("qwen4-gsq-rco-iq2_s", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S"):
+            a = args(model=text)
+            self.assertIsNone(maya.model_option(a), text)
+            self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, "gsq-rco-iq2_s"), text)
         a = args(model="qwen4")                                 # (the model alone: its files then asked)
         self.assertIsNone(maya.model_option(a))
         self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, None))
@@ -221,7 +278,7 @@ class Names(TempDir):
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.qwen4moe_quant, "ud-q4_k_xl")
         self.assertEqual(maya.choose_family(a, {}), "qwen4moe")
-        self.assertIn("not one of unsloth's", maya.model_option(args(qwen4moe_quant="UD-Q9")))
+        self.assertIn("not a known", maya.model_option(args(qwen4moe_quant="UD-Q9")))
         self.assertIn("--qwen4moe-quant says",
                       maya.model_option(args(model="qwen4-bf16", qwen4moe_quant="UD-Q4_K_XL")))
         self.assertIn("qwen4 = Qwen4-35B-A3B", maya.model_option(args(model="no-such-model")))
@@ -339,7 +396,7 @@ class Suggestion(unittest.TestCase):
         with mock.patch.object(maya, "choose", pick):
             key = maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768)
         self.assertEqual(key, "ud-q5_k_xl")                       # (the Q8_0 cache: one size up)
-        self.assertEqual(len(rows), 22)
+        self.assertEqual(len(rows), 26)
         self.assertEqual([r[0] for r in rows if r[1] == "suggested"], ["Qwen4-35B-A3B · UD-Q5_K_XL"])
         prev = {"installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q2_k_xl"}, "exe": "maya-qwen4moe"}
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d):   # (the one set up before: the default)

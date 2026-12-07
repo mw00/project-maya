@@ -175,15 +175,15 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
     ling = _ling_downloads() if (backend == "hip" and lin) or (
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
-    # Qwen4-35B-A3B (maya-qwen4moe): unsloth's quants the download manifest lists, once the setup sets the model up -
-    # by their makers, under "Other quants" (none is Maya's own: each by unsloth's name, Q.QWEN4_QUANTS)
+    # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
+    # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
     out = []
     for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS):
         if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
             if key in q4:
-                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other", "by": "unsloth",
-                            "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
+                            "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
                             "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None})
             continue
         if fam == "ling":                              # (a size not uploaded, or not made yet: no row)

@@ -96,11 +96,15 @@ BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's back
 # the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
 KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split")
 
-# unsloth's quants at the pinned revision, the smallest main file first; each is the folder of the same name
+# unsloth's 22 offered quants (smallest first), ISTA-DASLab's 4 GSQ-RCO quants (smallest first, owner 7 Dec 2026),
+# and BF16 (NOT_OFFERED).
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
+SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gram table loaded via --ple from Maya's repo
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
-               "BF16")
+               *ISTA_QUANTS, "BF16")
 # The quants of the repo the setup does not offer, and why.  The owner's decision of 4 Dec 2026: BF16 (113 GB to
 # download, three parts) is not offered - the biggest quant Maya offers is UD-Q8_K_XL, and Q8_0 stays.  They stay in
 # QUANT_NAMES: a name still parses (key_of, name_of, --qwen4moe-quant BF16 by hand), and a BF16 GGUF of a user's own
@@ -110,11 +114,11 @@ NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant of
                        "113 GB to download and keeps nothing the Q8 files lose.  Not listed anywhere (no picker row, "
                        "no download offer); its files are still fetched when it is asked for by name"}
 OFFERED = tuple(n for n in QUANT_NAMES if n not in NOT_OFFERED)
-# the engram table each quant carries in its last part (the repo's engram/README.md)
+# the engram table each quant carries in its last part (unsloth: engram/README.md) or pairs with (ISTA-DASLab: Q8_0)
 TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
-                 "BF16": "BF16"}
+                 **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16"}
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
@@ -196,8 +200,13 @@ def key_of(text) -> str | None:
 
 
 def name_of(key) -> str | None:
-    """The quant's name in the repo ("UD-Q4_K_XL") for its key, or None."""
+    """The quant's name in the repo ("UD-Q4_K_XL", "GSQ-RCO-IQ2_S") for its key, or None."""
     return next((n for n in QUANT_NAMES if n.lower() == str(key or "").lower()), None)
+
+
+def maker_of(key) -> str:
+    """Who published a Qwen4 quant ("ISTA-DASLab" for GSQ-RCO-*, else "unsloth")."""
+    return "ISTA-DASLab" if name_of(key) in ISTA_QUANTS else "unsloth"
 
 
 MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
@@ -316,8 +325,13 @@ def pinned(man: dict) -> dict:
 
 
 def quant_parts(pins: dict, name: str) -> list:
-    """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them)."""
-    mine = [p for p in pins if p.rpartition("/")[0] == name and p.endswith(".gguf")]
+    """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them).
+    Quants in SEPARATE_TABLE (ISTA-DASLab GSQ-RCO) ship only parts 1..count-1 at the repo root and pair with a separate
+    n-gram table in pins (from Maya's repo)."""
+    stem = f"{MODEL}-{name}"
+    mine = [p for p in pins if p.endswith(".gguf") and (
+        p.rpartition("/")[0] == name or
+        (not p.rpartition("/")[0] and (p == f"{stem}.gguf" or (p.startswith(f"{stem}-") and SPLIT_RX.search(p[len(stem):])))))]
     if len(mine) == 1 and not SPLIT_RX.search(mine[0]):
         return mine
     numbered = {}
@@ -329,21 +343,26 @@ def quant_parts(pins: dict, name: str) -> list:
     if len(counts) != 1:
         return []
     count = counts.pop()
-    if sorted(n for n, _ in numbered) != list(range(1, count + 1)):
-        return []
-    return [numbered[(i, count)] for i in range(1, count + 1)]
+    have = sorted(n for n, _ in numbered)
+    if have == list(range(1, count + 1)):
+        return [numbered[(i, count)] for i in range(1, count + 1)]
+    if name in SEPARATE_TABLE and count > 1 and have == list(range(1, count)):
+        if table_path(pins, BUNDLED_TABLE.get(name, "")) is None:
+            return []
+        return [numbered[(i, count)] for i in range(1, count)]
+    return []
 
 
 def listed(man: dict) -> list:
-    """The quants the setup offers whose files the manifest pins, the smallest first (NOT_OFFERED: none of those)."""
+    """The quants the setup offers whose files the manifest pins (NOT_OFFERED: none of those)."""
     pins = pinned(man)
     return [n for n in OFFERED if quant_parts(pins, n)]
 
 
 def bundled_table(man: dict, name: str) -> str | None:
-    """The engram table type a quant's last part carries (the manifest's "table", else the repo's README)."""
+    """The engram table type a quant's last part carries (or pairs with, for SEPARATE_TABLE)."""
     q = (man.get("quants") or {}).get(name) if isinstance(man.get("quants"), dict) else None
-    return (q or {}).get("table") or BUNDLED_TABLE.get(name)
+    return (q or {}).get("table") or (q or {}).get("ngram_type") or BUNDLED_TABLE.get(name)
 
 
 def table_path(pins: dict, table: str) -> str | None:
@@ -366,15 +385,26 @@ def main_gb(man: dict, name: str) -> float | None:
     """A quant's main files without its table (what sits in the GPUs), GB."""
     pins = pinned(man)
     parts = quant_parts(pins, name)
-    return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else \
-        (pins[parts[0]].size / 1e9 if parts else None)
+    if not parts:
+        return None
+    if name in SEPARATE_TABLE:
+        return sum(pins[p].size for p in parts) / 1e9
+    return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else pins[parts[0]].size / 1e9
 
 
 def download_gb(man: dict, name: str) -> float | None:
     """A quant's files, its table included, GB."""
     pins = pinned(man)
     parts = quant_parts(pins, name)
-    return sum(pins[p].size for p in parts) / 1e9 if parts else None
+    if not parts:
+        return None
+    total = sum(pins[p].size for p in parts)
+    if name in SEPARATE_TABLE:
+        hub = table_path(pins, bundled_table(man, name) or "")
+        if hub is None:
+            return None
+        total += pins[hub].size
+    return total / 1e9
 
 
 # ---------------------------------------------------------------------------------------------------- choices
@@ -567,7 +597,7 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
     smallest the repo has (owner, 4 Dec 2026: a quant is never refused - it runs from the drive).  The engram table
     stays in RAM (16 of its rows are read a token).  unified: an integrated-memory PC - the budget is
     apu_budget_gb(the GPU's share, the RAM), one copy of the experts.  None: the manifest lists no quant."""
-    names = [n for n in listed(man) if QUANT_NAMES.index(n) <= QUANT_NAMES.index(SUGGESTED_TOP)]
+    names = listed(man)
     if not names:
         return None
     try:
@@ -596,13 +626,14 @@ def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT,
     else:
         gpu = sum(engine_cards(vrams)) - room_gb(ctx, kv)     # (one card: the engine's device 0)
         both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
-    fits = [n for n in names if main_gb(man, n) <= gpu]
+    by_size = sorted(names, key=lambda n: main_gb(man, n))
+    fits = [n for n in by_size if main_gb(man, n) <= gpu]
     if fits:
         return fits[-1]
     if DEFAULT_QUANT in names and main_gb(man, DEFAULT_QUANT) <= both:
         return DEFAULT_QUANT
-    held = [n for n in names if main_gb(man, n) <= both]
-    return held[-1] if held else names[0]
+    held = [n for n in by_size if main_gb(man, n) <= both]
+    return held[-1] if held else by_size[0]
 
 
 def drafting_of(how, prev_args: list) -> str:
@@ -702,7 +733,8 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
     pins = pinned(man)
     for n in reversed(QUANT_NAMES):
         parts = quant_parts(pins, n)
-        if parts and local_path(model_dir, parts[0]).is_file():
+        if parts and (local_path(model_dir, parts[0]).is_file() or
+                      ("/" not in parts[0] and (Path(model_dir) / n / parts[0]).is_file())):
             return n
     return None
 
@@ -732,13 +764,26 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
     if table and table not in TABLES and table != "own":
         raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
     bundled = bundled_table(man, name)
-    # The table the engine reads.  A split quant keeps it in its last part; the manifest may also give it as a file of
-    # its own from another repo than the weights' (the repo's engram/ folder as Maya's copy of it): that file is then
-    # downloaded instead of the part, and the engine reads it with --ple.  The part stays when the engram file holds
-    # the table the part already has and is of the same repo (a second download of the same bytes), and for an install
-    # from before, whose part is here already (nothing is downloaded again).  "own" asks for the part on a new install.
+    separate = name in SEPARATE_TABLE
+    # The table the engine reads.  A split quant with a bundled table keeps it in its last part; the manifest may also
+    # give it as a file of its own from another repo than the weights' (Maya's copy in engram/): that file is then
+    # downloaded instead of the part, and the engine reads it with --ple.  Quants in SEPARATE_TABLE (ISTA-DASLab
+    # GSQ-RCO) ship only the weight shard and always read the table via --ple from Maya's repo.
     use_table = None
-    if len(parts) > 1 and table != "own":
+    if separate:
+        if table == "own":
+            raise Refused(f"{name} has no bundled engram table part of its own",
+                          "omit --qwen4moe-engram (uses Q8_0 from Maya's repo) or pick one of: " + ", ".join(TABLES))
+        want = table or bundled or ""
+        hub = table_path(pins, want) if want else None
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no {want or 'default'} engram table",
+                          "pick another table: " + ", ".join(TABLES))
+        if PLE_FLAG not in engine_flags:
+            raise Refused(f"{name} needs {PLE_FLAG} to load its separate {want} engram table, and this {ENGINE} "
+                          f"does not take {PLE_FLAG} yet", "rebuild the engine from this tree")
+        use_table = want
+    elif len(parts) > 1 and table != "own":
         want = table or bundled or ""
         hub = table_path(pins, want) if want else None
         if hub is None:
@@ -746,20 +791,24 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
                 raise Refused(f"{MANIFEST.name} pins no {table} engram table", "pick another table, or the quant's own")
         elif want != bundled or (pins[hub].repo != pins[parts[-1]].repo and not part_here(pins, parts[-1], d)):
             use_table = want
-    if table and table != "own" and len(parts) < 2:
+    if not separate and table and table != "own" and len(parts) < 2:
         notes.append(f"the engram table {table}: {name} keeps its table in its one file - its own is used")
-    if use_table and PLE_FLAG not in engine_flags:
+    if use_table and not separate and PLE_FLAG not in engine_flags:
         notes.append(f"the engram table {use_table}: this {ENGINE} takes no {PLE_FLAG} yet - the quant's own "
                      f"{bundled} table is used")
         use_table = None
-    out = {"name": name, "key": name.lower(), "first": local_path(d, parts[0]), "table": None, "mtp": None,
+    first_local = local_path(d, parts[0])
+    if separate and not first_local.exists() and "/" not in parts[0] and (d / name / parts[0]).is_file():
+        first_local = d / name / parts[0]
+    out = {"name": name, "key": name.lower(), "first": first_local, "table": None, "mtp": None,
            "mmproj": None, "skipped": None, "notes": notes, "bundled": bundled, "table_type": use_table}
-    wants = [Want("part", p, local_path(d, p), pins[p]) for p in parts]
+    wants = [Want("part", p, first_local if i == 0 else local_path(d, p), pins[p]) for i, p in enumerate(parts)]
     if use_table:
         hub = table_path(pins, use_table)
         if hub is None:
             raise Refused(f"{MANIFEST.name} pins no {use_table} engram table", "pick another table, or the quant's own")
-        out["skipped"] = wants.pop()                   # (its own table: not downloaded, the engine takes the other)
+        if not separate:
+            out["skipped"] = wants.pop()               # (its own table: not downloaded, the engine takes the other)
         out["table"] = Want("table", hub, local_path(d, hub), pins[hub])
         wants.append(out["table"])
     if mtp == "q8" and drafting == "off":
