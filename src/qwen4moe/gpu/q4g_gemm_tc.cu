@@ -83,7 +83,20 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_wmma_entry(const q4a_tc_g
 }
 
 bool q4g_tc_ampere_supported() {
-    return q4g_cuda_kernel_capable(&q4k_tc_mix4_entry, 80);
+    static q4g_cuda_cap_cache c;
+    return c.query(&q4k_tc_mix4_entry, 80);
+}
+
+bool q4g_tc_ampere_fp22_ready() {
+    static q4g_cuda_cap_cache c;
+    constexpr size_t sm_amp = 2 * 4 * 128 * 16 * sizeof(uint16_t);
+    return c.query(&q4k_tc_ampere_fp22_entry, 80, sm_amp);
+}
+
+bool q4g_tc_fp22_db_ready() {
+    static q4g_cuda_cap_cache c;
+    constexpr size_t sm_db = 2u * 4u * 128u * (size_t) Q4_TC_STR * sizeof(uint16_t);
+    return c.query(&q4k_tc_hgemm_fp22_db_entry, 70, sm_db);
 }
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_amd_entry(const q4a_tc_gemm a, const float * xn, int ldx) {
@@ -141,8 +154,7 @@ bool q4g_tc_w_exact_f16(uint32_t t) {
 void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     constexpr size_t sm_amp = 2 * 4 * 128 * 16 * sizeof(uint16_t);
-    if (g.n_rows >= 2048 && g.n_rows % 128 == 0 && g.mm.T % 128 == 0 &&
-        q4g_cuda_kernel_capable(&q4k_tc_ampere_fp22_entry, 80, sm_amp)) {
+    if (g.n_rows >= 2048 && g.n_rows % 128 == 0 && g.mm.T % 128 == 0 && q4g_tc_ampere_fp22_ready()) {
         const dim3 grid((unsigned) g.n_rows / 128, (unsigned) g.mm.T / 128);
         Q4_LAUNCH((&q4k_tc_ampere_fp22_entry), grid, dim3(512), sm_amp, s, g);
         Q4G_CHECK(Q4G(GetLastError)());
@@ -157,7 +169,7 @@ void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         const dim3       gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
         constexpr size_t sm_db = 2u * 4u * 128u * (size_t) Q4_TC_STR * sizeof(uint16_t);
-        if (q4g_cuda_kernel_capable(&q4k_tc_hgemm_fp22_db_entry, 70, sm_db)) {
+        if (q4g_tc_fp22_db_ready()) {
             Q4_LAUNCH((&q4k_tc_hgemm_fp22_db_entry), gr, dim3((unsigned) Q4_TC_NT), sm_db, s, g);
         } else {
             auto *       k  = &q4k_tc_hgemm_fp22_entry<128, 128>;
@@ -273,7 +285,8 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g) {
 
 bool q4g_gemm_tc_supported() {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    return q4g_cuda_kernel_capable(&q4k_tc_hgemm_fp22_entry<128, 64>, 70);
+    static q4g_cuda_cap_cache c;
+    return c.query(&q4k_tc_hgemm_fp22_entry<128, 64>, 70);
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
@@ -362,10 +375,11 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
 
 bool q4g_hc_down_tc_supported(const q4a_mm & a) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache c;
     constexpr size_t sm = 2 * (128 + 32 + 8) * 64 * sizeof(uint16_t) + 32 * sizeof(float);
     return a.epi == q4_epi_scale_silu_lo && a.w.type == q4::T_Q8_0 && a.w.n_in == 8192 && a.w.n_out == 260 &&
            a.ldx % 4 == 0 && (reinterpret_cast<uintptr_t>(a.x) & 15u) == 0 &&
-           q4g_cuda_kernel_capable(&q4k_tc_hc_down_entry, 80, sm);
+           c.query(&q4k_tc_hc_down_entry, 80, sm);
 #else
     (void) a;
     return false;
@@ -400,8 +414,9 @@ void q4g_hc_down_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b) {
 
 bool q4g_hc_mix4_supported(const q4a_hc_mix & a) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache c_wmma;
     return a.hc == 4 && a.n_embd % 32 == 0 &&
-           (q4g_tc_ampere_supported() || q4g_cuda_kernel_capable(&q4k_tc_mix4_wmma_entry, 70, 32768u));
+           (q4g_tc_ampere_supported() || c_wmma.query(&q4k_tc_mix4_wmma_entry, 70, 32768u));
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     return a.hc == 4 && a.n_embd % 32 == 0 && q4g_gemm_tc_supported();
 #else
@@ -525,7 +540,7 @@ void q4g_gemm_tc_check() {
     }
     q4g_check_kernel(&q4k_tc_mix4_entry, Q4_TC_NT, "q4k_tc_mix4");
     constexpr size_t sm_db = 2u * 4u * 128u * (size_t) Q4_TC_STR * sizeof(uint16_t);
-    if (q4g_cuda_kernel_capable(&q4k_tc_hgemm_fp22_db_entry, 70, sm_db)) {
+    if (q4g_tc_fp22_db_ready()) {
         (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_fp22_db_entry,
                                      Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) sm_db);
         (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_fp22_db_entry,
