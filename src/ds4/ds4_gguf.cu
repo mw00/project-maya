@@ -135,6 +135,74 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
 }
 
 
+// bf16_mv_kernel with R rows a warp (VEC only): grid (max rows / (8 R), jobs).  A step's activations - NC columns of 8
+// floats a lane - are loaded once for the warp's R rows instead of once a row: with several columns the stock kernel
+// moves ~32 NC bytes of activations for 16 of weights a lane a step.  Each (row, column) sum is bf16_mv_kernel's
+// fmaf chain in the same order and its warp_sum, so the same bits (MAYA_DS4_BF16_ROWS, mv_launch)
+// a weight row's 16 bytes streamed past the caches on NVIDIA (the activations stay in L1); a plain load on AMD
+__device__ __forceinline__ uint4 bf_ldcs(const uint16_t* p) {
+#if defined(MAYA_USE_HIP)
+    return *(const uint4*) p;
+#else
+    return __ldcs((const uint4*) p);
+#endif
+}
+template <int NC, int R>
+__global__ void __launch_bounds__(kThreads) bf16_mv_rows_kernel(const BfJobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const int nr = min(R, b.n - row0);
+    const uint16_t* w = (const uint16_t*) b.w + (size_t) row0 * b.ld;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int i = lane * 8; i < b.k; i += 256) {
+        uint4 q[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr) q[r] = bf_ldcs(w + (size_t) r * b.ld + i);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float4* xp = (const float4*) (b.x + c * b.xcs + i);
+                const float4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (r < nr) {
+                        const float wf[8] = {__uint_as_float(q[r].x << 16), __uint_as_float(q[r].x & 0xffff0000u),
+                                             __uint_as_float(q[r].y << 16), __uint_as_float(q[r].y & 0xffff0000u),
+                                             __uint_as_float(q[r].z << 16), __uint_as_float(q[r].z & 0xffff0000u),
+                                             __uint_as_float(q[r].w << 16), __uint_as_float(q[r].w & 0xffff0000u)};
+                        float a = acc[r][c];
+                        a = fmaf(wf[0], x0.x, a);
+                        a = fmaf(wf[1], x0.y, a);
+                        a = fmaf(wf[2], x0.z, a);
+                        a = fmaf(wf[3], x0.w, a);
+                        a = fmaf(wf[4], x1.x, a);
+                        a = fmaf(wf[5], x1.y, a);
+                        a = fmaf(wf[6], x1.z, a);
+                        a = fmaf(wf[7], x1.w, a);
+                        acc[r][c] = a;
+                    }
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (r < nr && c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+}
+
+
 __global__ void q8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
                                bool bf16) {
     pdl_wait();
@@ -1706,6 +1774,29 @@ bool q8_tc_dev() {
     return false;
 #endif
 }
+// MAYA_DS4_BF16_ROWS: rows a warp in a BF16 GEMV of 2+ columns (bf16_mv_rows_kernel, the same bits) - 1: one, the stock
+// kernel; 2 or 4; unset: 4 for 4+ columns (2 for 16) and 2 for two, halved while the launch would have fewer than two
+// CTAs an SM
+template <int NC>
+int bf16_rows(int max_n, int nj) {
+    static const int want = [] {
+        const char* v = std::getenv("MAYA_DS4_BF16_ROWS");
+        if (v == nullptr) v = std::getenv("DS4_BF16_ROWS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0
+                   ? n
+                   : 80;
+    }();
+    if (NC < 2 || want == 1) return 1;
+    if (want >= 2) return want >= 4 ? 4 : 2;
+    int r = NC >= 16 ? 2 : NC >= 4 ? 4 : 2;
+    while (r > 1 && (long long) ((max_n + kWarps * r - 1) / (kWarps * r)) * nj < 2LL * sms) r /= 2;
+    return r;
+}
 template <int NC>
 void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
@@ -1731,7 +1822,14 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     } else {
-        if (vec) pdl_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+        const int r = vec ? bf16_rows<NC>(max_n, nj) : 1;
+        if (r == 4)
+            pdl_launch(bf16_mv_rows_kernel<NC, 4>, dim3((unsigned) ((max_n + kWarps * 4 - 1) / (kWarps * 4)), (unsigned) nj),
+                       kThreads, 0, s, J);
+        else if (r == 2)
+            pdl_launch(bf16_mv_rows_kernel<NC, 2>, dim3((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj),
+                       kThreads, 0, s, J);
+        else if (vec) pdl_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     }
 }
