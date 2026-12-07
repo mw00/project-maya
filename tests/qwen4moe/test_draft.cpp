@@ -971,11 +971,12 @@ void test_choice() {
           c.min_p < 0.31f);
     CHECK(!q4::cal_read(cal, "a:1", "cpu", "v2", c, nullptr));
     q4::drafting_choice w;
-    w.mtp = true;
+    w.mtp    = true;
+    w.window = 8;
     CHECK(q4::cal_write(cal, "a:1", "cpu", "v1", w, 9.0, 4.0, nullptr));
     CHECK(q4::cal_write(cal, "b:2", "cpu", "v1", q4::drafting_choice(), 3.0, 3.0, nullptr));
-    CHECK(q4::cal_read(cal, "a:1", "cpu", "v1", c, nullptr) && c.mtp && !c.lookup);
-    CHECK(q4::cal_read(cal, "b:2", "cpu", "v1", c, nullptr) && !c.mtp && !c.lookup);
+    CHECK(q4::cal_read(cal, "a:1", "cpu", "v1", c, nullptr) && c.mtp && !c.lookup && c.window == 8);
+    CHECK(q4::cal_read(cal, "b:2", "cpu", "v1", c, nullptr) && !c.mtp && !c.lookup && c.window == 4);
     {
         std::ifstream f(cal);
         std::string   all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

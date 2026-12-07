@@ -6500,6 +6500,60 @@ def skip_start_calibrations(cfg_path: Path, cfg: dict, why: str) -> None:
 HY4_Q4X_ENV = "HY4_Q4X"                            # maya-hy4's 4-bit expert copies: 2 / unset measured, 1 on, 0 off
 
 
+def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = False) -> dict:
+    """An existing Qwen4 config from before v1.2.6 (no --mtp in args, not explicitly opted out with --qwen4moe-mtp
+    builtin): wire the updated Q8_0 MTP drafter (2.0 GB, without re-downloading the model) once the engine takes --mtp.
+    If the file is already on disk it is wired immediately; on an interactive start it offers the 2.0 GB download;
+    unattended / --bench starts never block or prompt."""
+    if not Q4S.is_config(cfg) or cfg.get("backend") == "intel":
+        return cfg
+    args = [str(x) for x in (cfg.get("args") or [])]
+    if Q4S.MTP_FLAG in args or Q4S.drafting_of(None, args) == "off":
+        return cfg
+    inst = cfg.get("installer") or {}
+    if inst.get("mtp_explicit"):
+        return cfg
+    if Q4S.MTP_FLAG not in qwen4_engine_flags():
+        return cfg
+    man = Q4S.load_manifest()
+    model_dir = Path(inst["model_dir"]) if inst.get("model_dir") else None
+    if model_dir is None:
+        mpath = Path(args[args.index("--model") + 1]) if "--model" in args[:-1] else None
+        model_dir = mpath.parent if mpath is not None else None
+    if model_dir is None:
+        return cfg
+    want = Q4S.mtp_want(man, model_dir)
+    if want is None:
+        return cfg
+    have = want.local.is_file() and want.local.stat().st_size == want.pin.size
+    if not have:
+        if unattended or getattr(a, "bench", False):
+            if not getattr(a, "bench", False):
+                say(f"  ({cfg_path.name}: an updated Q8_0 MTP drafter ({want.pin.size / 1e9:.1f} GB) is available; "
+                    f"run {ME} --setup --download-model to add it without re-downloading the model)")
+            return cfg
+        free = shutil.disk_usage(existing(want.local.parent)).free
+        if free < want.pin.size + 3e9:
+            return cfg
+        folder_hub = want.hub.rpartition("/")[0]
+        dl_meta = {"about": f"the updated MTP drafter of {QWEN4_SHOWN} (Q8_0, keeps your model shards)",
+                   "repo": want.pin.repo, "revision": want.pin.revision, "folder": folder_hub,
+                   "files": {want.local.name: want.pin.size}, "sha256": {want.local.name: want.pin.sha256},
+                   "download_gb": want.pin.size / 1e9}
+        if not offer_download(a, "the updated MTP drafter", want.local.parent, [want.local], dl_meta):
+            warn(f"{cfg_path.name}: updated MTP drafter not downloaded - keeping the model's built-in MTP block "
+                 f"({ME} --setup --qwen4moe-mtp builtin silences this offer)")
+            return cfg
+    if not want.local.is_file() or not sha256_checked(want.local, want.pin.sha256):
+        return cfg
+    out = json.loads(json.dumps(cfg))
+    out.setdefault("args", []).extend([Q4S.MTP_FLAG, str(want.local)])
+    out.setdefault("installer", {})["mtp"] = "q8"
+    cfg_path.write_text(json.dumps(N.env_out(out), indent=1), encoding="utf-8")
+    ok(f"{cfg_path.name}: using the updated Q8_0 MTP drafter ({want.local.name})")
+    return out
+
+
 def q4x_config_migrate(cfg_path: Path, cfg: dict) -> dict:
     """A Hy4-Flash config whose env still carries the HY4_Q4X an earlier start's CPU lane check wrote (1.1.69 and
     before, installer.q4x_calibration "on" / "off" - often measured on cold experts, so starts flipped): that value
@@ -7705,6 +7759,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     # Hy4-Flash's 4-bit expert copies: measured by the engine once its experts are warm, remembered per PC (no start of
     # its own for it any more); a verdict an earlier start's check wrote into the config is dropped for the engine's
     cfg = q4x_config_migrate(cfg_path, cfg)
+    if q4:
+        cfg = qwen4_mtp_migrate(cfg_path, cfg, a, unattended=unattended)
     args = cfg.get("args") or []
     port = a.port or cfg.get("port") or 8080
     host = a.host or cfg.get("host") or "127.0.0.1"
@@ -13956,7 +14012,8 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
     quant = Q4S.name_of(key) or "own"
-    inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"))
+    inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"),
+                         mtp_explicit=bool(options.get("mtp_explicit")))
     sampling, effort = Q4S.defaults(inst)              # (the model's own, every setup)
     cfg = {"exe": str(QWEN4_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
@@ -13991,7 +14048,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8 (docs/QWEN4MOE_PLAN.md 3B): the PC (check_pc: NVIDIA from V100 on, AMD, Intel Arc as
     an experiment - text only, no drafting there yet; a Mac refused), the quant (--qwen4moe-quant / --model's, the one
     a folder holds, else asked with the one that fits this PC suggested: plan D7), the context, drafting, the engram
-    table, MTP and pictures (plan D8, D9: the MTP block and mmproj-F16 by default), the engine (build/maya-qwen4moe),
+    table, MTP and pictures (plan D8, D9: the updated Q8_0 MTP file from Maya's repo and mmproj-F16 by default), the engine (build/maya-qwen4moe),
     the files (pinned by the manifest, the disk checked first, sha256-checked) or a Qwen4 MoE GGUF of the user's own
     (--model-dir, tools/qwen4moe_detect.py: a dense Qwen4 refused), the tokenizer and the chat template, the config.
     What is faster on a PC the engine measures at its first start and keeps in its calibration file (--cal-file)."""
@@ -14078,10 +14135,17 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 "faster, and keeps the result"}[drafting]))
     same = config_family(prev) == "qwen4moe"
     table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
-    mtp = getattr(a, "qwen4moe_mtp", None) or (inst.get("mtp") if same else None) or "builtin"
+    # Pre-v1.2.6 configs wrote "mtp": "builtin" because that was the previous default, not an explicit opt-out.
+    # Upgrade them to DEFAULT_MTP ("q8") on re-setup unless they explicitly chose --qwen4moe-mtp builtin.
+    given_mtp = getattr(a, "qwen4moe_mtp", None)
+    prev_mtp = inst.get("mtp") if same else None
+    if prev_mtp == "builtin" and not inst.get("mtp_explicit"):
+        prev_mtp = None
+    mtp = given_mtp or prev_mtp or Q4S.DEFAULT_MTP
+    mtp_explicit = (given_mtp == "builtin") or (mtp == "builtin" and bool(inst.get("mtp_explicit")) and given_mtp is None)
     vision = "off" if getattr(a, "no_vision", False) else \
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
-    options = {"table": table, "mtp": mtp, "vision": vision, "drafting": drafting}
+    options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
             f"the {table} table of the repo's engram/ folder" if table else
             "its own type from the repo's engram/ folder (its last file where that is the same repo)",
@@ -14308,8 +14372,9 @@ def main() -> int:
                          f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
                          f"quant's own, in its last file")
     ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
-                    help=f"{QWEN4_SHOWN}'s drafting: builtin = the MTP block inside the main file (the default), q8 = "
-                         "the Q8_0 MTP file of the repo (2.0 GB more)")
+                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (the default, "
+                         "2.0 GB, faster drafting without re-downloading the model), builtin = the MTP block inside "
+                         "the main file")
     ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
                     help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "

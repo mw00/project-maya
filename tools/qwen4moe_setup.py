@@ -14,8 +14,8 @@ test_setup_qwen4moe.py):
     (its last part holds only the engram table, per_layer_token_embd.weight), the four engram tables of the repo's
     engram/ folder, the MTP file, the vision files (mmproj);
   - the options: another engram table instead of the quant's own last file (loaded with --ple; the quant's own table
-    file is then not downloaded), the MTP block built into every main file (the default, plan D8) or the Q8_0 MTP
-    file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
+    file is then not downloaded), the updated Q8_0 MTP file from Maya's repo (default) or the MTP block built into
+    every main file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
   - the quant suggested for a PC (plan D7), how a quant runs there (the fit planner's verdict: resident, hybrid,
     unified memory or drive - a quant is never refused as too big, it runs from the drive, slower - with the cache's
     memory at each context of the menu, 8K to the native 1M at 128K by default), the Q8_0 cache by default with F16
@@ -119,7 +119,8 @@ TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
                  **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16"}
-MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
+MTP_CHOICES = ("builtin", "q8")           # the block inside the main file, or the updated Q8_0 MTP file (default)
+DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo for every quant
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 # Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
@@ -321,6 +322,10 @@ def pinned(man: dict) -> dict:
     side = man.get("side")
     if isinstance(side, dict) and re.fullmatch(r"[0-9a-f]{40}", str(side.get("revision") or "")):
         take(side.get("files"), "", str(side.get("repo") or repo), str(side["revision"]))
+    drafter = man.get("mtp_drafter")
+    if isinstance(drafter, dict) and re.fullmatch(r"[0-9a-f]{40}", str(drafter.get("revision") or "")):
+        take(drafter.get("files"), str(drafter.get("folder", "MTP")), str(drafter.get("repo") or repo),
+             str(drafter["revision"]))
     return out
 
 
@@ -370,10 +375,29 @@ def table_path(pins: dict, table: str) -> str | None:
     return next((p for p in pins if (m := TABLE_RX.search(p.rpartition("/")[2])) and m.group(1) == table), None)
 
 
-def mtp_path(pins: dict) -> str | None:
-    """The MTP file in the repo (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), the Q8_0 one first, or None."""
+def mtp_drafter_pending(man: dict) -> bool:
+    """Whether the updated MTP drafter section has a file entry whose HF revision is still a placeholder."""
+    drafter = man.get("mtp_drafter") if isinstance(man, dict) else None
+    if not isinstance(drafter, dict) or not drafter.get("files"):
+        return False
+    return not re.fullmatch(r"[0-9a-f]{40}", str(drafter.get("revision") or ""))
+
+
+def mtp_path(pins: dict, man: dict | None = None) -> str | None:
+    """The MTP file to draft with: the updated drafter (MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf) first, then Q8_0."""
+    drafter = man.get("mtp_drafter") if isinstance(man, dict) else None
+    if isinstance(drafter, dict) and isinstance(drafter.get("files"), dict) and not mtp_drafter_pending(man):
+        folder = str(drafter.get("folder", "MTP"))
+        for name in drafter["files"]:
+            hub = name if "/" in name or not folder else f"{folder}/{name}"
+            if hub in pins:
+                return hub
     found = sorted(p for p in pins if p.rpartition("/")[2].startswith("mtp-") and p.endswith(".gguf"))
-    return next((p for p in found if "Q8_0" in p), found[0] if found else None)
+    for tag in ("20261207", "Q8_0"):
+        hit = next((p for p in found if tag in p), None)
+        if hit is not None:
+            return hit
+    return found[0] if found else None
 
 
 def mmproj_path(pins: dict, kind: str) -> str | None:
@@ -733,7 +757,18 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
     return None
 
 
-def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "builtin",
+def mtp_want(man: dict, model_dir: Path):
+    """The pinned updated Q8_0 MTP drafter Want for `model_dir`, or None when unpinned/placeholder."""
+    if mtp_drafter_pending(man):
+        return None
+    pins = pinned(man)
+    hub = mtp_path(pins, man)
+    if hub is None or hub not in pins:
+        return None
+    return Want("mtp", hub, local_path(Path(model_dir), hub), pins[hub])
+
+
+def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = DEFAULT_MTP,
          vision: str = DEFAULT_VISION, drafting: str = "auto", backend: str = "cuda",
          engine_flags=frozenset()) -> dict:
     """The files of a quant and its options:
@@ -811,8 +846,11 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "
         notes.append("the MTP file: drafting is not on Intel GPUs yet - not downloaded")
     elif mtp == "q8" and MTP_FLAG not in engine_flags:
         notes.append(f"the MTP file: this {ENGINE} takes no {MTP_FLAG} yet - the MTP block in the main file drafts")
+    elif mtp == "q8" and mtp_drafter_pending(man):
+        notes.append(f"the MTP file: pending Hugging Face upload/pin (placeholder revision in {MANIFEST.name}) - "
+                     "the MTP block in the main file drafts")
     elif mtp == "q8":
-        hub = mtp_path(pins)
+        hub = mtp_path(pins, man)
         if hub is None:
             raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with the MTP block of the main file")
         out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
@@ -971,10 +1009,11 @@ def reserve_flag(mib: int) -> tuple:
     return "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
 
 
-def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str) -> dict:
+def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str,
+              mtp_explicit: bool = False) -> dict:
     """The config's installer record of the choices (maya.py adds the folders and the date)."""
     return {"family": FAMILY, "quant": quant, **({"qwen4moe_quant": key} if key else {}), "drafting": drafting,
-            "engram": table, "mtp": mtp, "vision": vision}
+            "engram": table, "mtp": mtp, **({"mtp_explicit": True} if mtp_explicit else {}), "vision": vision}
 
 
 def is_config(cfg: dict) -> bool:

@@ -311,12 +311,11 @@ class dev_backend final : public q4::backend {
             hop_cap_ = std::max<int32_t>(hcap, 1);
         }
 
+        // the MTP block (6.4): built-in or from a separate MTP file (its own embedding stays on the host; its output
+        // matrix is placed on the head device when it differs from the trunk's).
         mtp_ = opt.mtp;
         if (mtp_ && !m.has_mtp()) {
             throw error("GPU backend: MTP was requested, but " + m.mtp_note());
-        }
-        if (mtp_ && (m.w().mtp_tok_embd != m.w().tok_embd || m.w().mtp_output != m.w().output)) {
-            throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
         // Model-global layer lists for state_io.
@@ -343,9 +342,10 @@ class dev_backend final : public q4::backend {
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, page_cells_, n_s_, max_pg_));
 
         q4_step_options so;
-        so.tok_rows  = true;
-        so.zero_tail = false;
-        so.n_slots   = n_s_;
+        so.tok_rows     = true;
+        so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
+        so.zero_tail    = false;
+        so.n_slots      = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
         out_cap_                   = std::min<int32_t>(64, Tc_);
@@ -2737,6 +2737,10 @@ class dev_backend final : public q4::backend {
         }
         if ((pt.dev == 0 || pt.has_mtp) && lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
             ops_->copy(l, dst + st.off_embd, rec + st.off_embd,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+            ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
                        (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
         }
         if (pt.has_ple && lay.dims.ple) {

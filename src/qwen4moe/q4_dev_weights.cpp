@@ -9,6 +9,7 @@
 #include "q4_quant.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -170,6 +171,59 @@ const char * q4w_tier_name(q4w_tier t) {
     return "?";
 }
 
+bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    if (a->n_dims != b->n_dims || std::memcmp(a->ne, b->ne, sizeof(a->ne)) != 0) {
+        return false;
+    }
+    if (a->type == b->type && a->nbytes == b->nbytes && a->data && b->data && a->nbytes <= (64ull << 20)) {
+        return std::memcmp(a->data, b->data, (size_t) a->nbytes) == 0;
+    }
+    if (a->n_dims != 2 || !a->data || !b->data) {
+        return false;
+    }
+    const int64_t n_in  = a->ne[0];
+    const int64_t n_out = a->ne[1];
+    if (n_in <= 0 || n_out <= 0 || !q4::quant_can_dequantize(a->type) || !q4::quant_can_dequantize(b->type)) {
+        return false;
+    }
+    const size_t rb_a = q4::row_bytes(a->type, n_in);
+    const size_t rb_b = q4::row_bytes(b->type, n_in);
+    if (rb_a == 0 || rb_b == 0) {
+        return false;
+    }
+    std::vector<float> ra((size_t) n_in), rb((size_t) n_in);
+    const int64_t      samples = std::min<int64_t>(n_out, 32);
+    for (int64_t s = 0; s < samples; ++s) {
+        const int64_t row = (samples == 1) ? 0 : (s * (n_out - 1)) / (samples - 1);
+        q4::dequantize_row(a->type, a->data + (size_t) row * rb_a, ra.data(), n_in);
+        q4::dequantize_row(b->type, b->data + (size_t) row * rb_b, rb.data(), n_in);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int64_t j = 0; j < n_in; ++j) {
+            dot += (double) ra[(size_t) j] * (double) rb[(size_t) j];
+            na += (double) ra[(size_t) j] * (double) ra[(size_t) j];
+            nb += (double) rb[(size_t) j] * (double) rb[(size_t) j];
+        }
+        if (na == 0.0 && nb == 0.0) {
+            continue;
+        }
+        if (na == 0.0 || nb == 0.0) {
+            return false;
+        }
+        const double cos_sim    = dot / std::sqrt(na * nb);
+        const double norm_ratio = std::sqrt(na / nb);
+        if (cos_sim < 0.99 || norm_ratio < 0.95 || norm_ratio > 1.05) {
+            return false;
+        }
+    }
+    return true;
+}
+
 q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     const q4::hparams &       hp = m.hp();
     const q4::model_tensors & w  = m.w();
@@ -299,6 +353,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // ---- the globals (q4_ref.cpp:454-463)
     p.host.tok_embd  = b.mat(w.tok_embd, -1);
     p.host.output    = b.mat(w.output, -1);
+    if (opt.mtp) {
+        const q4::gguf_tensor * mo = w.mtp_output;
+        if (!mo || q4w_same_matrix(mo, w.output)) {
+            mo = w.output;
+        }
+        p.host.mtp_output = b.mat(mo, -1);
+    }
     p.host.head_norm = b.vec(w.hc_head_norm, -1);
     p.host.head_down = b.mat(w.hc_head_down, -1);
     p.host.head_up   = b.mat(w.hc_head_up, -1);
@@ -818,11 +879,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         }
         p.dev.layers.push_back(L);
     }
-    p.dev.tok_embd  = mat(p.host.tok_embd);
-    p.dev.output    = mat(p.host.output);
-    p.dev.head_down = mat(p.host.head_down);
-    p.dev.head_up   = mat(p.host.head_up);
-    p.dev.head_norm = vec(p.host.head_norm);
+    p.dev.tok_embd   = mat(p.host.tok_embd);
+    p.dev.output     = mat(p.host.output);
+    p.dev.mtp_output = mat(p.host.mtp_output);
+    p.dev.head_down  = mat(p.host.head_down);
+    p.dev.head_up    = mat(p.host.head_up);
+    p.dev.head_norm  = vec(p.host.head_norm);
     p.uploaded      = true;
 }
 

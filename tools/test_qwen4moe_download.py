@@ -298,6 +298,24 @@ class Manifest(unittest.TestCase):
             self.assertIn(path, listed)
             self.assertNotIn(path, set(s["files"]))
 
+    def test_updated_mtp_drafter_pin(self):
+        """Maya's updated Q8_0 MTP drafter lives beside the old MTP/ file in Maya's repo (old file kept untouched)."""
+        d = self.m["mtp_drafter"]
+        self.assertEqual(d["repo"], SIDE_REPO)
+        self.assertEqual(d["folder"], "MTP")
+        self.assertEqual(d["source_repo"], REPO)
+        self.assertEqual(d["source_revision"], "400b9113d44de8dfb8541a690aebbeaf8f597d3b")
+        self.assertEqual(d["source_path"], f"MTP/mtp-{STEM}-Q8_0.gguf")
+        rev = d["revision"]
+        self.assertTrue(rev == "PLACEHOLDER" or bool(re.fullmatch(r"[0-9a-f]{40}", rev)), rev)
+        self.assertNotIn(rev, (SIDE_REVISION, REVISION))
+        self.assertEqual(list(d["files"]), [f"mtp-{STEM}-20261207-Q8_0.gguf"])
+        size, sha = d["files"][f"mtp-{STEM}-20261207-Q8_0.gguf"]
+        self.assertEqual(size, 2006805984)
+        self.assertEqual(sha, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6")
+        self.assertRegex(sha, SHA256)
+        self.assertIn(f"MTP/mtp-{STEM}-Q8_0.gguf", self.m["side"]["files"])
+
     def test_doc_names_every_quant(self):
         text = DOC.read_text(encoding="utf-8")
         self.assertIn("Project Maya - qwen4moe", text.splitlines()[0])
