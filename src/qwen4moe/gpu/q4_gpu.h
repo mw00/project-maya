@@ -723,6 +723,20 @@ Q4_DEV q4_u4 q4_ldg_u4(const void * p) {
 
 struct q4_u2 { uint32_t x, y; };
 
+Q4_DEV q4_u2 q4_ld_u2(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint2 v = *reinterpret_cast<const uint2 *>(p);
+    return q4_u2{ v.x, v.y };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const uint2 v = *reinterpret_cast<const uint2 *>(p);
+    return q4_u2{ v.x, v.y };
+#else
+    q4_u2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
 Q4_DEV q4_u2 q4_ldg_u2(const void * p) {
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
     const uint2 v = __ldg(reinterpret_cast<const uint2 *>(p));
@@ -1341,6 +1355,19 @@ inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
                                  std::to_string(a.maxThreadsPerBlock) + " threads per work-group on this device, not " +
                                  std::to_string(nt));
     }
+}
+
+// Hint CUDA sm_80+ to prefer maximum shared memory carveout (100 KiB on sm_86/sm_89, 164+ KiB on sm_80/sm_90)
+// for high-SMEM Tensor Core kernels so 2-3 CTAs/SM fit instead of being capped at 1 CTA/SM by the default 64 KiB split.
+template <class Kernel>
+inline void q4g_prefer_max_smem(Kernel * kernel) {
+#    if defined(Q4_GPU_CUDA)
+    (void) cudaFuncSetAttribute((const void *) kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+#    else
+    (void) kernel;
+#    endif
 }
 
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an

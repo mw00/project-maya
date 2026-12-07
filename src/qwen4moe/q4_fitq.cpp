@@ -219,6 +219,37 @@ int64_t fitq_side::view_rows() const {
 
 void fitq_decode_ring(const fitq_code & c, const uint32_t * w, int nvals, uint8_t * q) {
     const int n_steps = nvals / 4;
+    if (c.kS_c == 8 && c.L == 32 && !c.q2 && (nvals == 256 || nvals == 128)) {
+        const int        ng   = nvals >> 4;
+        const int        gmsk = ng - 1;
+        const uint32_t * wf   = w + ng;
+        if (c.f_bits == 2 && c.sc == 1 && c.delta == 4) {  // t4 (code 4): zero-division shift/mask path
+            for (int g = 0; g < ng; ++g) {
+                const uint32_t wp    = w[(g - 1) & gmsk];
+                const uint32_t wc    = w[g];
+                const uint32_t fw    = wf[g];
+                const uint32_t xs[4] = {
+                    (wp << 8) | (wc >> 24),
+                    (wp << 16) | (wc >> 16),
+                    (wp << 24) | (wc >> 8),
+                    wc,
+                };
+                for (int s = 0; s < 4; ++s) {
+                    const uint32_t x  = xs[s];
+                    const uint32_t A  = x * k_k0[s];
+                    const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + ((x * k_k1[s]) & 0x0F0F0F0Fu);
+                    const uint32_t f  = (fw >> (2 * s)) & 0x03030303u;
+                    const uint32_t r  = cv + (f << 2);
+                    const int      o  = (g << 4) + (s << 2);
+                    q[o + 0] = (uint8_t) r;
+                    q[o + 1] = (uint8_t) (r >> 8);
+                    q[o + 2] = (uint8_t) (r >> 16);
+                    q[o + 3] = (uint8_t) (r >> 24);
+                }
+            }
+            return;
+        }
+    }
     if (c.kS_c != 0) {
         const int64_t    B_c = (int64_t) n_steps * c.kS_c;
         const int64_t    W_c = (B_c + 31) / 32;
@@ -370,6 +401,66 @@ void fitq_table_row(const gguf_tensor & t, uint64_t row, float * out) {
             const fitq_code & c      = k_codes[sh.code];
             const float       centre = (float) c.centre256 / 256.0f;
             const uint32_t *  w      = (const uint32_t *) sh.data + r * (uint64_t) sh.stride;
+            if (sh.code == 4 && (s.dim & 127) == 0) {
+                const float us   = sh.unit * sc;
+                const float bias = -centre * us;
+                int64_t     i    = 0;
+                for (; i + 256 <= s.dim; i += 256, w += 32) {
+                    const uint32_t * wf = w + 16;
+                    for (int g = 0; g < 16; ++g) {
+                        const uint32_t wp    = w[(g - 1) & 15];
+                        const uint32_t wc    = w[g];
+                        const uint32_t fw    = wf[g];
+                        const uint32_t xs[4] = {
+                            (wp << 8) | (wc >> 24),
+                            (wp << 16) | (wc >> 16),
+                            (wp << 24) | (wc >> 8),
+                            wc,
+                        };
+                        for (int st = 0; st < 4; ++st) {
+                            const uint32_t x  = xs[st];
+                            const uint32_t A  = x * k_k0[st];
+                            const uint32_t cv =
+                                (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + ((x * k_k1[st]) & 0x0F0F0F0Fu);
+                            const uint32_t f  = (fw >> (2 * st)) & 0x03030303u;
+                            const uint32_t rv = cv + (f << 2);
+                            float *        o  = out + i + (g << 4) + (st << 2);
+                            o[0] = (float) (rv & 0xFFu) * us + bias;
+                            o[1] = (float) ((rv >> 8) & 0xFFu) * us + bias;
+                            o[2] = (float) ((rv >> 16) & 0xFFu) * us + bias;
+                            o[3] = (float) (rv >> 24) * us + bias;
+                        }
+                    }
+                }
+                if (i + 128 == s.dim) {
+                    const uint32_t * wf = w + 8;
+                    for (int g = 0; g < 8; ++g) {
+                        const uint32_t wp    = w[(g - 1) & 7];
+                        const uint32_t wc    = w[g];
+                        const uint32_t fw    = wf[g];
+                        const uint32_t xs[4] = {
+                            (wp << 8) | (wc >> 24),
+                            (wp << 16) | (wc >> 16),
+                            (wp << 24) | (wc >> 8),
+                            wc,
+                        };
+                        for (int st = 0; st < 4; ++st) {
+                            const uint32_t x  = xs[st];
+                            const uint32_t A  = x * k_k0[st];
+                            const uint32_t cv =
+                                (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + ((x * k_k1[st]) & 0x0F0F0F0Fu);
+                            const uint32_t f  = (fw >> (2 * st)) & 0x03030303u;
+                            const uint32_t rv = cv + (f << 2);
+                            float *        o  = out + i + (g << 4) + (st << 2);
+                            o[0] = (float) (rv & 0xFFu) * us + bias;
+                            o[1] = (float) ((rv >> 8) & 0xFFu) * us + bias;
+                            o[2] = (float) ((rv >> 16) & 0xFFu) * us + bias;
+                            o[3] = (float) (rv >> 24) * us + bias;
+                        }
+                    }
+                }
+                return;
+            }
             uint8_t           q[256];
             int64_t           i = 0;
             for (; i + 256 <= s.dim; i += 256) {

@@ -33,8 +33,9 @@ struct q4a_moe_accum {
     int32_t         T        = 0;
     int32_t         E        = 0;
     int32_t         k0       = 0;
-    int32_t         k_il     = 0;
-    uint32_t        add_to_y = 0u;  // when non-zero, accumulate (+=) into existing y instead of overwriting
+    int32_t         k_il      = 0;
+    uint32_t        add_to_y  = 0u;  // when non-zero, accumulate (+=) into existing y instead of overwriting
+    uint32_t        down_bf16 = 0u;  // when non-zero, a.down holds compact BF16 [n_local][E] instead of FP32
 };
 
 struct q4a_fitq_moe_dyn {
@@ -44,6 +45,8 @@ struct q4a_fitq_moe_dyn {
     int32_t         x_rows    = 0;        // gate_up: T; down: T * k0 (upper bound, gated by d_meta[0])
     int32_t         max_tiles = 0;        // upper bound on local tiles (gated by d_meta[1])
     int32_t         est_tiles = 0;        // expected local tiles for split-K heuristic
+    bool            bf16_in   = false;    // when true, mm.x holds compact BF16 rows (down_exps after BF16 gate_up)
+    bool            bf16_out  = false;    // when true and tile_max > 16, write compact BF16 rows to mm.y
 };
 
 // Zero-copy mapped pinned host 2-GPU mailbox (4-slot ring per direction, per-block ready flags + tail ACK)

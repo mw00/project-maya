@@ -26,12 +26,14 @@
 #include "q4_dev_forward.h"
 #include "q4_dev_lane.h"
 #include "q4_dev_tiers.h"
+#include "q4_fitq.h"
 #include "q4_model.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +41,12 @@
 #include <map>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
+#if defined(__unix__) || defined(__APPLE__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -360,7 +367,7 @@ class dev_backend final : public q4::backend {
 
         max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
-        const int step_threads = std::min(16, std::max(1, q4::physical_core_count()));
+        const int step_threads = std::min(44, std::max(1, q4::physical_core_count()));
         if (step_threads > 1) {
             step_pool_.reset(new q4::thread_pool(step_threads, q4::numa::mode::off));
         }
@@ -370,6 +377,56 @@ class dev_backend final : public q4::backend {
         so.n_slots  = n_s_;
         so.pool     = step_pool_.get();
         builder_.reset(new q4_step_builder(m, Tc_, mtp_, so, nullptr));
+        if (m_.hp().has_ple()) {
+            ple_pp_  = q4_ple_params_of(m_);
+            ple_tab_ = q4_ple_table_of(m_);
+            pre_ple_.resize((size_t) (8 * (int64_t) m_.hp().n_embd));
+#if defined(__unix__) || defined(__APPLE__)
+            // Background page-cache warming for mmap'd FITQ PLE shards (mirrors q4_ple_cache::background_load for GGUF)
+            // when the host has ample free RAM, preventing 70-1300us NVMe page faults on cold n-grams during decode.
+            if (!opt.repeatable && ple_tab_.fitq != nullptr && ple_tab_.fitq->fq != nullptr) {
+                const auto & fs    = *ple_tab_.fitq->fq;
+                uint64_t     tot_b = 0u;
+                for (const auto & sh : fs.shards) {
+                    const uint64_t eb = (sh.code < 0) ? (uint64_t) sh.stride : ((uint64_t) sh.stride * 4u);
+                    tot_b += (uint64_t) sh.rows * eb + (uint64_t) sh.rows * sizeof(uint16_t);
+                }
+                const long pg_sz = sysconf(_SC_PAGESIZE);
+                const long av_pg = sysconf(_SC_AVPHYS_PAGES);
+                if (tot_b > 0u && pg_sz > 0 && av_pg > 0 &&
+                    (uint64_t) av_pg * (uint64_t) pg_sz >= tot_b + (4ull << 30)) {
+                    struct span_t { const uint8_t * ptr; size_t len; };
+                    std::vector<span_t> spans;
+                    for (const auto & sh : fs.shards) {
+                        const uint64_t eb = (sh.code < 0) ? (uint64_t) sh.stride : ((uint64_t) sh.stride * 4u);
+                        if (sh.data != nullptr && sh.rows > 0) {
+                            spans.push_back({ sh.data, (size_t) ((uint64_t) sh.rows * eb) });
+                        }
+                        if (sh.scale != nullptr && sh.rows > 0) {
+                            spans.push_back({ reinterpret_cast<const uint8_t *>(sh.scale),
+                                              (size_t) ((uint64_t) sh.rows * sizeof(uint16_t)) });
+                        }
+                    }
+                    const size_t pmask = (size_t) pg_sz - 1u;
+                    ple_warm_thr_      = std::thread([this, spans = std::move(spans), pmask]() {
+                        constexpr size_t k_chunk = 16u << 20;
+                        for (const auto & sp : spans) {
+                            for (size_t off = 0; off < sp.len; off += k_chunk) {
+                                if (ple_warm_stop_.load(std::memory_order_relaxed)) {
+                                    return;
+                                }
+                                const uintptr_t a = reinterpret_cast<uintptr_t>(sp.ptr + off) & ~pmask;
+                                const size_t    n = std::min(k_chunk, sp.len - off) +
+                                                 (size_t) (reinterpret_cast<uintptr_t>(sp.ptr + off) - a);
+                                (void) posix_madvise(reinterpret_cast<void *>(a), n, POSIX_MADV_WILLNEED);
+                            }
+                        }
+                    });
+                }
+            }
+#endif
+        }
+        pre_embd_.resize((size_t) (8 * (int64_t) m_.hp().n_embd));
         const q4_step_layout & lay = builder_->layout();
         // Keep verify_window compact on large MoE models (sl_.slot_bytes >= 8 MiB) for FITQ or <=16 GiB GPUs so
         // it shares the 2-slot speculative snapshot buffer with zero extra VRAM (while q4tiny-* and 24 GiB+ GGUF
@@ -392,6 +449,14 @@ class dev_backend final : public q4::backend {
                 std::memset(pin_rec_, 0, (size_t) lay.bytes + 16);
             } catch (...) {
                 pin_rec_ = nullptr;
+            }
+            if (pin_rec_ != nullptr) {
+                try {
+                    pin_rec2_ = static_cast<uint8_t *>(ops_->alloc(0, (size_t) lay.bytes + 16, q4_mem::host_pinned));
+                    std::memset(pin_rec2_, 0, (size_t) lay.bytes + 16);
+                } catch (...) {
+                    pin_rec2_ = nullptr;
+                }
             }
         }
         const int n_ep = opt.devices.size() > 1 ? ops_->n_devices() - 1 : 0;
@@ -594,7 +659,13 @@ class dev_backend final : public q4::backend {
         refresh_description();
     }
 
-    ~dev_backend() override { free_all(); }
+    ~dev_backend() override {
+        ple_warm_stop_.store(true, std::memory_order_relaxed);
+        if (ple_warm_thr_.joinable()) {
+            ple_warm_thr_.join();
+        }
+        free_all();
+    }
 
     // every device allocation (also of a partly made backend: q4w_release takes a partly uploaded plan)
     void free_all() noexcept {
@@ -662,7 +733,7 @@ class dev_backend final : public q4::backend {
         }
         steer_dev_[0] = steer_dev_[1] = nullptr;
         for (void * p : {static_cast<void *>(pin_), static_cast<void *>(pin_logits_), static_cast<void *>(pin_rec_),
-                         static_cast<void *>(pin_top_), static_cast<void *>(pin_argmax_),
+                         static_cast<void *>(pin_rec2_), static_cast<void *>(pin_top_), static_cast<void *>(pin_argmax_),
                          static_cast<void *>(pin_moe_counts_), static_cast<void *>(lane_h_cur_),
                          static_cast<void *>(lane_h_y_), static_cast<void *>(lane_h_out_),
                          static_cast<void *>(lane_h_idx_), static_cast<void *>(stage_h_gu_),
@@ -678,6 +749,7 @@ class dev_backend final : public q4::backend {
         pin_            = nullptr;
         pin_logits_     = nullptr;
         pin_rec_        = nullptr;
+        pin_rec2_       = nullptr;
         pin_top_        = nullptr;
         pin_argmax_     = nullptr;
         pin_moe_counts_ = nullptr;
@@ -1015,12 +1087,26 @@ class dev_backend final : public q4::backend {
         } sg(f_.spec_snap_on, snap_step);
         size_t snap_i = 0;
         try {
-            int64_t done   = 0;
-            bool    synced = false;
+            int64_t done      = 0;
+            int64_t chunk_idx = 0;
+            bool    synced    = false;
             while (done < in.n) {
-                int64_t T = std::min<int64_t>(cap, in.n - done);
+                int64_t       T             = std::min<int64_t>(cap, in.n - done);
+                int32_t       inline_snap_k = -1;
+                const auto &  hp            = m_.hp();
                 if (snap_i < opt.snap_at.size()) {
-                    T = std::min<int64_t>(T, opt.snap_at[snap_i] - (len0 + done));
+                    const bool can_inline_n1 =
+                        opt.snap_at[snap_i] == len0 + in.n - 1 && done + T == in.n && T >= 32 && !opt_.repeatable &&
+                        f_.fast != 0u && f_.htp.empty() && !opt.verify_window && !rpd_main_.empty() &&
+                        fb_ != nullptr && fb_->hc_fast_supported(0) && hp.ssm_d_state == 128 && hp.ssm_d_conv == 4 &&
+                        hp.ssm_dt_rank > 0 && hp.ssm_dt_rank <= 128 &&
+                        ((hp.hc_dim() & 3) == 0) && (hp.kpool == 0 || T >= hp.kpool);
+                    if (can_inline_n1) {
+                        inline_snap_k = rpd_take();
+                    }
+                    if (inline_snap_k < 0) {
+                        T = std::min<int64_t>(T, opt.snap_at[snap_i] - (len0 + done));
+                    }
                 }
                 const bool last_step = done + T == in.n;
                 int32_t    n_out     = 0;
@@ -1036,17 +1122,35 @@ class dev_backend final : public q4::backend {
                 si.pos    = in.pos != nullptr ? in.pos + done * (in.embd != nullptr ? 4 : 1) : nullptr;
                 si.n_out  = n_out;
                 si.slot   = seq;
+                const bool bf16_io   = T >= 64 && !opt_.repeatable && f_.fast != 0u && f_.htp.empty() &&
+                                       step_pool_ != nullptr && fb_ != nullptr && fb_->hc_fast_supported(0) &&
+                                       !f_.buf.empty() && f_.buf[0] != nullptr && ((m_.hp().n_embd & 3) == 0);
+                const bool ple_pinned = (chunk_idx == 0 && pin_rec_ != nullptr) ||
+                                        (chunk_idx == 1 && pin_rec2_ != nullptr);
+                const bool ple_async  = bf16_io && ple_pinned && m_.hp().has_ple() && !m_.hp().is_ple.empty() &&
+                                        !m_.hp().is_ple[0];
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) |
-                            (opt.verify_window ? (q4_step_window | (win_rows_ ? q4_step_win_rows : 0)) : 0);
-                uint8_t *     rec = align16((T <= 8 && done == 0 && pin_rec_ != nullptr) ? pin_rec_ : rec_h_.data());
+                            (opt.verify_window ? (q4_step_window | (win_rows_ ? q4_step_win_rows : 0)) : 0) |
+                            (bf16_io ? 64 : 0) | (ple_async ? 128 : 0);
+                uint8_t *     rec = align16((chunk_idx == 0 && pin_rec_ != nullptr)  ? pin_rec_
+                                          : (chunk_idx == 1 && pin_rec2_ != nullptr) ? pin_rec2_
+                                                                                     : rec_h_.data());
                 const q4_step st  = builder_->build(S.cells, si, rec);
-                upload_record(rec);
+                ++chunk_idx;
+                upload_record(rec, bf16_io, ple_async);
                 if (has_sep_mtp_embd_) {
                     upload_mtp_embd(si.tokens, si.embd, T);
                 }
                 f_.kv_slot_has_host = f_.kv_stage != nullptr && pages_->n_on_dev(st.slot) < pages_->n_pages(st.slot);
                 wait_adapt();
+                struct pfs_guard {
+                    uint8_t *& p;
+                    pfs_guard(uint8_t *& ptr, uint8_t * v) : p(ptr) { p = v; }
+                    ~pfs_guard() { p = nullptr; }
+                } pfsg(f_.prefill_snap_rp,
+                       inline_snap_k >= 0 ? static_cast<uint8_t *>(rpd_main_[(size_t) inline_snap_k]) : nullptr);
                 graph_step(st, 0, [&] { q4_dev_forward_step(f_, st); });
+                f_.prefill_snap_rp = nullptr;
                 if (f_.moe_counts != nullptr) {
                     moe_counts_dirty_ = true;
                     moe_counts_toks_ += T;
@@ -1076,6 +1180,20 @@ class dev_backend final : public q4::backend {
                 done += T;
                 counters_.inputs += (uint64_t) T;
                 res.n_done = done;
+                if (inline_snap_k >= 0) {
+                    rp_t r;
+                    r.pos                      = len0 + done - 1;
+                    const int32_t id           = next_rp_++;
+                    r.dslot                    = inline_snap_k;
+                    rpd_owner_[inline_snap_k]  = id;
+                    rps_[id]                   = std::move(r);
+                    q4::restore_point p;
+                    p.id    = id;
+                    p.pos   = len0 + done - 1;
+                    p.bytes = sl_.slot_bytes;
+                    res.snaps.push_back(p);
+                    ++snap_i;
+                }
                 if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
                     ++snap_i;
@@ -1197,8 +1315,32 @@ class dev_backend final : public q4::backend {
         si.n_out  = n_out;
         si.slot   = seq;
         si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
-        uint8_t *     rec = align16((in.n <= 8 && pin_rec_ != nullptr) ? pin_rec_ : rec_h_.data());
+        int32_t match_n = 0;
+        if (!opt_.repeatable && in.tokens != nullptr && in.pos == nullptr && seq == pre_seq_ && len0 == pre_len0_ &&
+            pre_n_ > 0) {
+            const int32_t pos0 = S.cells.pos_max() + 1;
+            const int32_t lim  = std::min<int32_t>((int32_t) in.n, pre_n_);
+            while (match_n < lim && in.tokens[match_n] == pre_tok_[match_n] && (pos0 + match_n) == pre_pos_[match_n]) {
+                ++match_n;
+            }
+        }
+        pre_seq_ = -1;
+        pre_n_   = 0;
+        if (match_n > 0) {
+            si.flags |= (match_n << 8);
+        }
+        if (f_.htp.empty() && !opt_.repeatable && in.n <= 8) {
+            si.flags |= 4096;
+        }
+        uint8_t *     rec = align16(pin_rec_ != nullptr ? pin_rec_ : rec_h_.data());
         const q4_step st  = builder_->build(S.cells, si, rec);
+        if (match_n > 0) {
+            const size_t nb = (size_t) match_n * (size_t) m_.hp().n_embd * sizeof(float);
+            std::memcpy(rec + st.off_embd, pre_embd_.data(), nb);
+            if (m_.hp().has_ple()) {
+                std::memcpy(rec + st.off_ple, pre_ple_.data(), nb);
+            }
+        }
         upload_record(rec);
         if (has_sep_mtp_embd_) {
             upload_mtp_embd(si.tokens, si.embd, in.n);
@@ -1443,6 +1585,8 @@ class dev_backend final : public q4::backend {
     void seq_restore(int32_t seq, int32_t rp) override {
         check_seq(seq);
         spec_cut_seq_ = -1;
+        pre_seq_      = -1;
+        pre_n_        = 0;
         if (win_seq_ == seq) {
             win_seq_ = -1;
         }
@@ -1513,6 +1657,8 @@ class dev_backend final : public q4::backend {
         }
         const int64_t idx = new_len - spec_cut_len0_ - 1;
         spec_cut_seq_     = -1;
+        pre_seq_          = -1;
+        pre_n_            = 0;
         if (win_seq_ == seq) {
             win_seq_ = -1;
         }
@@ -1871,34 +2017,40 @@ class dev_backend final : public q4::backend {
                         note_tok(S.cells[k].tok);
                     }
                     note_tok(last);
-                    if (n_tok == 0 || n_hi_48k * 50 <= n_tok) {
+                    if (n_tok == 0 || n_hi_48k * 40 <= n_tok) {
                         draft_vocab = 49152;
-                    } else if (n_hi_64k * 50 <= n_tok) {
+                    } else if (n_hi_64k * 12 <= n_tok) {
                         draft_vocab = 65536;
-                    } else if (n_hi_96k * 50 <= n_tok) {
+                    } else if (n_hi_96k * 16 <= n_tok) {
                         draft_vocab = 98304;
-                    } else if (n_hi_144k * 50 <= n_tok) {
+                    } else if (n_hi_144k * 20 <= n_tok) {
                         draft_vocab = 147456;
                     } else {
                         draft_vocab = 0;
                     }
                 }
             }
-            const bool early_cum = !opt_.repeatable && p_min > 0.0f && tiers_->n_ram() > 0 && cum_next_floor > 0.0f;
-            float      p_cum     = 1.0f;
-            int32_t    tok       = last;
+            const bool early_cum     = !opt_.repeatable && p_min > 0.0f && tiers_->n_ram() > 0 && cum_next_floor > 0.0f;
+            const bool compact_draft = f_.htp.empty() && !opt_.repeatable;
+            const bool pre_ok        = !opt_.repeatable && m_.w().tok_embd != nullptr && !pre_embd_.empty();
+            pre_seq_                 = -1;
+            pre_n_                   = 0;
+            float   p_cum            = 1.0f;
+            int32_t tok              = last;
             for (int32_t i = 0; i < n_max; ++i) {
                 if (early_cum && i > 0 && p_cum < cum_next_floor) {
                     break;
                 }
                 uint8_t *     rec  = align16(pin_rec_ != nullptr ? pin_rec_ : rec_h_.data());
                 const int32_t dpos = S.cells.pos_max() + 1;
-                const q4_step st   = builder_->build_draft(S.cells, tok, dpos, seq,
-                                                           opt_.repeatable ? q4_step_repeatable : 0, rec);
+                const int32_t dflg = (opt_.repeatable ? q4_step_repeatable : 0) | (compact_draft ? 4096 : 0);
+                const q4_step st   = builder_->build_draft(S.cells, tok, dpos, seq, dflg, rec);
                 if (has_sep_mtp_embd_) {
-                    decode_mtp_rows(&tok, nullptr, 1, reinterpret_cast<float *>(rec + builder_->layout().off_embd));
+                    decode_mtp_rows(&tok, nullptr, 1, reinterpret_cast<float *>(rec + st.off_embd));
                 }
-                if (f_.htp.empty()) {
+                if (compact_draft) {
+                    upload_record(rec);
+                } else if (f_.htp.empty()) {
                     upload_draft_record(rec, st);
                 } else {
                     upload_record(rec);
@@ -1916,6 +2068,70 @@ class dev_backend final : public q4::backend {
                 float   p_top   = 0.0f;
                 if (use_gpu_top) {
                     ops_->copy(L_, pin_top_, f_.draft_top[0], (size_t) n_top_in * sizeof(q4a_top));
+                    // Overlap CPU tok_embd + PLE row decoding for verify token i behind the ~350us GPU draft step!
+                    if (pre_ok && i < 8) {
+                        const int64_t E = (int64_t) m_.hp().n_embd;
+                        if (!has_sep_mtp_embd_ && m_.w().mtp_tok_embd == nullptr) {
+                            std::memcpy(pre_embd_.data() + (size_t) i * (size_t) E, rec + st.off_embd,
+                                        (size_t) E * sizeof(float));
+                        } else {
+                            const q4::gguf_tensor * te = m_.w().tok_embd;
+                            const uint64_t          rb = q4::row_bytes(te->type, E);
+                            q4::dequantize_row(te->type, te->data + (uint64_t) tok * rb,
+                                               pre_embd_.data() + (size_t) i * (size_t) E, E);
+                        }
+                        if (m_.hp().has_ple() && ple_pp_.n_heads > 0) {
+                            int64_t  ctx[16];
+                            uint32_t rbuf[32];
+                            if (ple_pp_.ngram <= 16 && ple_pp_.n_heads <= 32) {
+                                const q4_cell & ci   = S.cells[len + i];
+                                const auto      pred = [&](int32_t s) -> int32_t {
+                                    const int64_t p = (int64_t) ci.t - s;
+                                    return p >= 0 ? S.cells.tok_le(p) : -1;
+                                };
+                                q4_ple_window(ple_pp_, ci.tok, pred, ctx);
+                                q4_ple_hash(ple_pp_, ctx, rbuf);
+                                if (ple_tab_.fitq != nullptr && ple_tab_.fitq->fq != nullptr) {
+                                    const auto & fs = *ple_tab_.fitq->fq;
+                                    for (int32_t hd = 0; hd < ple_pp_.n_heads; ++hd) {
+                                        uint64_t rr = rbuf[hd];
+                                        for (const auto & sh : fs.shards) {
+                                            if (rr < (uint64_t) sh.rows) {
+                                                const uint8_t * ptr =
+                                                    (sh.code < 0)
+                                                        ? (sh.data + rr * (uint64_t) sh.stride)
+                                                        : reinterpret_cast<const uint8_t *>(
+                                                              reinterpret_cast<const uint32_t *>(sh.data) +
+                                                              rr * (uint64_t) sh.stride);
+#if defined(__GNUC__) || defined(__clang__)
+                                                __builtin_prefetch(ptr, 0, 0);
+                                                __builtin_prefetch(ptr + 64, 0, 0);
+                                                __builtin_prefetch(sh.scale + rr, 0, 0);
+#endif
+                                                break;
+                                            }
+                                            rr -= (uint64_t) sh.rows;
+                                        }
+                                    }
+                                }
+                                float * pdst = pre_ple_.data() + (size_t) i * (size_t) E;
+                                for (int32_t hd = 0; hd < ple_pp_.n_heads; ++hd) {
+                                    q4_ple_decode_row(ple_tab_, rbuf[hd], pdst + (size_t) hd * (size_t) ple_tab_.head_dim);
+                                }
+                                pre_seq_    = seq;
+                                pre_len0_   = len;
+                                pre_tok_[i] = tok;
+                                pre_pos_[i] = dpos;
+                                pre_n_      = i + 1;
+                            }
+                        } else {
+                            pre_seq_    = seq;
+                            pre_len0_   = len;
+                            pre_tok_[i] = tok;
+                            pre_pos_[i] = dpos;
+                            pre_n_      = i + 1;
+                        }
+                    }
                     ops_->sync(L_);
                     q4a_top top[Q4A_DRAFT_K];
                     int     have   = 0;
@@ -2647,16 +2863,34 @@ class dev_backend final : public q4::backend {
 
     // the record the builder just wrote to the device (and, tensor parallel by heads, the small areas each further
     // device reads; in symmetric TP2 device 1 also reads embd and ple)
-    void upload_record(const uint8_t * rec) {
+    void upload_record(const uint8_t * rec, bool bf16_io = false, bool ple_async = false) {
         const q4_step_layout & lay = builder_->layout();
         const auto &           rgs = builder_->last_ranges();
         // Coalesce adjacent small ranges (e.g. header + tok + pin) when gap <= 4096B to cut H2D launch overhead
         for (size_t i = 0; i < rgs.size(); ) {
             const uint32_t off = rgs[i].first;
             uint32_t       end = off + rgs[i].second;
-            size_t         j   = i + 1;
+            if (bf16_io && off == lay.off_ple && ple_async && rgs[i].second > 0u) {
+                // Overlap PLE BF16 H2D on q4_queue_copy behind Layer 0 compute (waited on + expanded in Layer 1 ple()).
+                const q4_launch Lc{ L_.dev, q4_queue_copy };
+                const int       ev = ops_->event_record(L_);
+                ops_->event_wait(Lc, ev);
+                ops_->event_free(ev);
+                ops_->copy(Lc, f_.rec + off, rec + off, rgs[i].second);
+                ++i;
+                continue;
+            }
+            if (bf16_io && (off == lay.off_embd || off == lay.off_ple) && rgs[i].second > 0u) {
+                ops_->copy(L_, f_.buf[0], rec + off, rgs[i].second);
+                fb_->bf16_to_f32(L_, reinterpret_cast<float *>(f_.rec + off),
+                                 reinterpret_cast<const uint16_t *>(f_.buf[0]), rgs[i].second >> 1);
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
             while (j < rgs.size() && rgs[j].first >= end && (rgs[j].first - end) <= 4096u &&
-                   (rgs[j].first + rgs[j].second - off) <= 16384u) {
+                   (rgs[j].first + rgs[j].second - off) <= 16384u &&
+                   !(bf16_io && (rgs[j].first == lay.off_embd || rgs[j].first == lay.off_ple))) {
                 end = rgs[j].first + rgs[j].second;
                 ++j;
             }
@@ -2779,6 +3013,7 @@ class dev_backend final : public q4::backend {
         if (f_.argmax_tp2) flags |= 32;
         if ((st.flags & q4_step_window) != 0) flags |= 64;
         if ((st.flags & q4_step_win_rows) != 0) flags |= 128;
+        if (st.off_embd != builder_->layout().off_embd) flags |= 256;
         wg_key k;
         k.kind   = kind;
         k.T      = st.T;
@@ -3249,7 +3484,7 @@ class dev_backend final : public q4::backend {
             hp.ssm_d_state == 128 && hp.ssm_d_conv == 4 && hp.ssm_dt_rank > 0 && hp.ssm_dt_rank <= 128;
         {
             const char * cv = std::getenv("MAYA_Q4_SPEC_CUT");
-            if (mtp_ && !(cv != nullptr && std::string(cv) == "0") && sl_.last_h != q4_none) {
+            if (mtp_ && !opt_.repeatable && !(cv != nullptr && std::string(cv) == "0") && sl_.last_h != q4_none) {
                 int32_t k_lim = (n_ep == 0 && hp.n_expert > 0) ? (snap_bf16_plan ? 3 : 2) : 3;
                 if (const char * sk = std::getenv("MAYA_Q4_SPEC_K")) {
                     const int v = std::atoi(sk);
@@ -3963,7 +4198,7 @@ class dev_backend final : public q4::backend {
         // they share the same VRAM snapshot buffer with zero extra memory overhead.
         {
             const char * cv     = std::getenv("MAYA_Q4_SPEC_CUT");
-            const bool   off    = cv != nullptr && std::string(cv) == "0";
+            const bool   off    = opt_.repeatable || (cv != nullptr && std::string(cv) == "0");
             bool         qsa_ok = true;
             for (size_t il = 0; il < plan_.dev.layers.size(); ++il) {
                 if (plan_.dev.layers[il].qsa && (f_.kraw == nullptr || kraw_off_[il] == q4_none)) {
@@ -4070,6 +4305,24 @@ class dev_backend final : public q4::backend {
         }
         if (f_.fast != 0u) {  // the fast GEMV's quantised inputs: prec-2 rows of the widest input, max(T_cap, 8 k0) rows
             fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
+        }
+        // Opportunistic device restore-point slots when VRAM has comfortable headroom after all model/KV/scratch
+        // allocations (avoids 45+ ms pageable D2H rp_take on 24 GiB+ cards while leaving tight 16 GiB cards untouched).
+        if (rpd_main_.empty() && f_.htp.empty() && sl_.slot_bytes > 0) {
+            const uint64_t free0   = ops_->info(0).mem_free;
+            const uint64_t rsv_rpd = 512ull << 20;
+            if (free0 > rsv_rpd + 2u * sl_.slot_bytes) {
+                const int n_extra = (int) std::min<uint64_t>(4u, (free0 - rsv_rpd) / sl_.slot_bytes);
+                try {
+                    for (int k = 0; k < n_extra; ++k) {
+                        rpd_main_.push_back(take(sl_.slot_bytes, "the restore point slots"));
+                        dev_kv_bytes[0] += sl_.slot_bytes;
+                    }
+                    rpd_owner_.assign(rpd_main_.size(), -1);
+                } catch (const std::exception &) {
+                    rpd_owner_.assign(rpd_main_.size(), -1);
+                }
+            }
         }
         ops_->sync(L_);
         return ms;
@@ -4403,9 +4656,21 @@ class dev_backend final : public q4::backend {
     uint8_t *                        pin_        = nullptr;  // q4_fwd::pin (released with the backend)
     void *                           steer_dev_[2] = {nullptr, nullptr};  // set_steer's direction rows
     std::vector<float>               steer_scale_[2];
-    uint8_t *                        pin_rec_    = nullptr;  // pinned step record for async T<=8 upload
+    uint8_t *                        pin_rec_    = nullptr;  // pinned step record for async upload
+    uint8_t *                        pin_rec2_   = nullptr;  // second pinned step record for 2nd chunk overlap
     float *                          pin_logits_ = nullptr;  // read_logits' pinned rows
     bool                             pin_logits_tried_ = false;
+    q4_ple_params                    ple_pp_{};
+    q4_ple_table                     ple_tab_{};
+    int32_t                          pre_seq_    = -1;
+    int64_t                          pre_len0_   = -1;
+    int32_t                          pre_n_      = 0;
+    int32_t                          pre_tok_[8] = {};
+    int32_t                          pre_pos_[8] = {};
+    std::vector<float>               pre_embd_;
+    std::vector<float>               pre_ple_;
+    std::atomic<bool>                ple_warm_stop_{ false };
+    std::thread                      ple_warm_thr_;
 };
 
 }  // namespace

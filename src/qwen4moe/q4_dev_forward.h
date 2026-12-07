@@ -218,6 +218,9 @@ class q4_dev_fb {
         (void) src;
         (void) n;
     }
+    virtual void mtp_add_e(const q4_launch & l, float * res, const float * e_proj, int32_t T, int32_t hc, int32_t E) {
+        (void) l; (void) res; (void) e_proj; (void) T; (void) hc; (void) E;
+    }
     virtual bool tp_mb_init(uint64_t slot_bytes) {
         (void) slot_bytes;
         return false;
@@ -458,6 +461,8 @@ struct q4_fwd {
     uint64_t               spec_snap_ple0_stride = 0;
     std::vector<uint8_t *> spec_snap_htp;                    // [d] -> [K][htp_sl->slot_bytes] (HTP dev d)
     float *                spec_snap_last_h      = nullptr;  // [K][hc_dim] (dev 0)
+    // inline prefill n-1 restore-point slot (single-step T prefill saves T-1 state directly without T=1 tail split)
+    uint8_t *              prefill_snap_rp       = nullptr;
     // MTP GPU draft_pick output buffers ([20] on dev 0, [10] on dev 1)
     q4a_top *              draft_top[2]          = { nullptr, nullptr };
     // GPU greedy verify argmax output buffers ([2 * out_cap] on dev 0, [out_cap] on dev 1)

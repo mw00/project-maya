@@ -389,9 +389,15 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_512_entry
     q4k_fitq_rot_a8_512<NT>(q4_item(), lds, a);
 }
 
-template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_4096_entry(const q4a_fitq_rot_a8 a) {
+template <int NT, bool IN_BF16 = false>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_512_warp_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_rot_a8_512_warp<NT, IN_BF16>(q4_item(), a);
+}
+
+template <int NT, bool IN_BF16 = false>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_4096_entry(const q4a_fitq_rot_a8 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_rot_a8_4096<NT>(q4_item(), lds, a);
+    q4k_fitq_rot_a8_4096<NT, IN_BF16>(q4_item(), lds, a);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_gen_entry(const q4a_fitq_rot_a8 a) {
@@ -399,10 +405,11 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_fitq_rot_a8_gen_entry
     q4k_fitq_rot_a8_gen<NT>(q4_item(), lds, a);
 }
 
-template <int CODE, int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_mv_entry(const q4a_fitq_imma a) {
+template <int CODE, int NT_TILES, bool KS1 = false>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_mv_entry(const q4a_fitq_imma a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
-    q4k_fitq_imma_mv<CODE, NT_TILES>(it, lds, a, it.bx(), it.by());
+    q4k_fitq_imma_mv<CODE, NT_TILES, KS1>(it, lds, a, it.bx(), it.by());
 }
 
 template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gemm_entry(const q4a_fitq_imma a) {
@@ -413,15 +420,28 @@ template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gemm_
     q4k_fitq_imma_gemm_tile<CODE>(it, lds, a, it.bx(), tb0, nth);
 }
 
-template <int CODE> __global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gemm256_entry(const q4a_fitq_imma a) {
+template <int CODE, bool BF16_OUT = false>
+__global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gemm256_entry(const q4a_fitq_imma a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
-    const int     tb0 = it.by() * q4kf_imma_tok256;
-    const int     nth = a.mm.T - tb0 < q4kf_imma_tok256 ? a.mm.T - tb0 : q4kf_imma_tok256;
-    q4k_fitq_imma_gemm256<CODE>(it, lds, a, it.bx(), tb0, nth);
+    // 2D L2-cache CTA swizzle: group 8 output slabs across all token blocks so weight strips (~1 MB) stay L2-resident
+    constexpr int GM     = 8;
+    const int     n_ob   = it.nbx();
+    const int     n_tb   = it.nby();
+    const int     lin    = it.by() * n_ob + it.bx();
+    const int     grp_sz = GM * n_tb;
+    const int     grp    = lin / grp_sz;
+    const int     rem    = lin - grp * grp_sz;
+    const int     ob0    = grp * GM;
+    const int     gm_eff = (ob0 + GM <= n_ob) ? GM : (n_ob - ob0);
+    const int     tb_idx = rem / gm_eff;
+    const int     ob     = ob0 + (rem - tb_idx * gm_eff);
+    const int     tb0    = tb_idx * q4kf_imma_tok256;
+    const int     nth    = a.mm.T - tb0 < q4kf_imma_tok256 ? a.mm.T - tb0 : q4kf_imma_tok256;
+    q4k_fitq_imma_gemm256<CODE, true, true, BF16_OUT>(it, lds, a, ob, tb0, nth);
 }
 
-template <int CODE, int NT_TILES>
+template <int CODE, int NT_TILES, bool KS1 = false>
 __global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_fitq_imma_gmv_code_entry(const q4a_fitq_imma_group g) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
@@ -429,10 +449,10 @@ __global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_fitq_imma_gmv_code_entry(const q4a_
         return;
     }
     const q4a_fitq_imma r = q4kf_imma_group_item(g, it.bz());
-    q4k_fitq_imma_mv<CODE, NT_TILES>(it, lds, r, it.bx(), it.by());
+    q4k_fitq_imma_mv<CODE, NT_TILES, KS1>(it, lds, r, it.bx(), it.by());
 }
 
-template <int NT_TILES>
+template <int NT_TILES, bool KS1 = false>
 __global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_fitq_imma_gmv_c26_entry(const q4a_fitq_imma_group g) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
@@ -441,16 +461,11 @@ __global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_fitq_imma_gmv_c26_entry(const q4a_f
     }
     const int           e = g.mm.tiles[3 * it.bz()];
     const q4a_fitq_imma r = q4kf_imma_group_item(g, it.bz());
-    switch (g.codes[e]) {
-        case 2: q4k_fitq_imma_mv<2, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 3: q4k_fitq_imma_mv<3, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 4: q4k_fitq_imma_mv<4, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 5: q4k_fitq_imma_mv<5, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        default: q4k_fitq_imma_mv<6, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-    }
+    q4k_fitq_imma_mv_dyn<true, NT_TILES, KS1>(it, lds, r, it.bx(), it.by(), g.codes[e]);
 }
 
-template <int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gmv_entry(const q4a_fitq_imma_group g) {
+template <int NT_TILES, bool KS1 = false>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gmv_entry(const q4a_fitq_imma_group g) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     const q4_item it;
     if (g.d_meta != nullptr && it.bz() >= g.d_meta[1]) {
@@ -458,16 +473,7 @@ template <int NT_TILES> __global__ void Q4_LAUNCH_BOUNDS(128) q4k_fitq_imma_gmv_
     }
     const int           e = g.mm.tiles[3 * it.bz()];
     const q4a_fitq_imma r = q4kf_imma_group_item(g, it.bz());
-    switch (g.codes[e]) {
-        case 0: q4k_fitq_imma_mv<0, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 1: q4k_fitq_imma_mv<1, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 2: q4k_fitq_imma_mv<2, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 3: q4k_fitq_imma_mv<3, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 4: q4k_fitq_imma_mv<4, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 5: q4k_fitq_imma_mv<5, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        case 6: q4k_fitq_imma_mv<6, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-        default: q4k_fitq_imma_mv<-1, NT_TILES>(it, lds, r, it.bx(), it.by()); break;
-    }
+    q4k_fitq_imma_mv_dyn<false, NT_TILES, KS1>(it, lds, r, it.bx(), it.by(), g.codes[e]);
 }
 
 template <int CODE>
@@ -521,38 +527,76 @@ __global__ void Q4_LAUNCH_BOUNDS(128, 3) q4k_fitq_imma_gpre_entry(const q4a_fitq
     }
 }
 
+template <int CODE, bool BF16_OUT = false>
+__global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gpre256_code_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
+    for (int z = it.by(); z < n_tiles; z += it.nby()) {
+        const q4a_fitq_imma r = q4kf_imma_group_item(g, z);
+        q4k_fitq_imma_gpre256_code<CODE, BF16_OUT>(it, lds, r, it.bx());
+        q4_sync(it);
+    }
+}
+
+template <bool BF16_OUT = false>
+__global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gpre256_c26_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
+    for (int z = it.by(); z < n_tiles; z += it.nby()) {
+        const int           e = g.mm.tiles[3 * z];
+        const q4a_fitq_imma r = q4kf_imma_group_item(g, z);
+        q4k_fitq_imma_gpre256_dyn<true, BF16_OUT>(it, lds, r, it.bx(), g.codes[e]);
+        q4_sync(it);
+    }
+}
+
+template <bool BF16_OUT = false>
+__global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_fitq_imma_gpre256_entry(const q4a_fitq_imma_group g) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item it;
+    const int     n_tiles = g.d_meta != nullptr ? g.d_meta[1] : g.mm.n_tiles;
+    for (int z = it.by(); z < n_tiles; z += it.nby()) {
+        const int           e = g.mm.tiles[3 * z];
+        const q4a_fitq_imma r = q4kf_imma_group_item(g, z);
+        q4k_fitq_imma_gpre256_dyn<false, BF16_OUT>(it, lds, r, it.bx(), g.codes[e]);
+        q4_sync(it);
+    }
+}
+
 using q4k_fitq_imma_fn     = void (*)(const q4a_fitq_imma);
 using q4k_fitq_imma_gmv_fn = void (*)(const q4a_fitq_imma_group);
 
-template <int NT_TILES> static q4k_fitq_imma_gmv_fn q4k_fitq_imma_gmv_kernel(const q4_fitq_desc & d) {
+template <int NT_TILES, bool KS1 = false> static q4k_fitq_imma_gmv_fn q4k_fitq_imma_gmv_kernel(const q4_fitq_desc & d) {
     if (d.uniform_code >= -1 && d.uniform_code <= 6) {
         switch (d.uniform_code) {
-            case -1: return &q4k_fitq_imma_gmv_code_entry<-1, NT_TILES>;
-            case 0: return &q4k_fitq_imma_gmv_code_entry<0, NT_TILES>;
-            case 1: return &q4k_fitq_imma_gmv_code_entry<1, NT_TILES>;
-            case 2: return &q4k_fitq_imma_gmv_code_entry<2, NT_TILES>;
-            case 3: return &q4k_fitq_imma_gmv_code_entry<3, NT_TILES>;
-            case 4: return &q4k_fitq_imma_gmv_code_entry<4, NT_TILES>;
-            case 5: return &q4k_fitq_imma_gmv_code_entry<5, NT_TILES>;
-            case 6: return &q4k_fitq_imma_gmv_code_entry<6, NT_TILES>;
+            case -1: return &q4k_fitq_imma_gmv_code_entry<-1, NT_TILES, KS1>;
+            case 0: return &q4k_fitq_imma_gmv_code_entry<0, NT_TILES, KS1>;
+            case 1: return &q4k_fitq_imma_gmv_code_entry<1, NT_TILES, KS1>;
+            case 2: return &q4k_fitq_imma_gmv_code_entry<2, NT_TILES, KS1>;
+            case 3: return &q4k_fitq_imma_gmv_code_entry<3, NT_TILES, KS1>;
+            case 4: return &q4k_fitq_imma_gmv_code_entry<4, NT_TILES, KS1>;
+            case 5: return &q4k_fitq_imma_gmv_code_entry<5, NT_TILES, KS1>;
+            case 6: return &q4k_fitq_imma_gmv_code_entry<6, NT_TILES, KS1>;
         }
     }
     if (d.code_mask != 0u && (d.code_mask & 0x07u) == 0u) {
-        return &q4k_fitq_imma_gmv_c26_entry<NT_TILES>;
+        return &q4k_fitq_imma_gmv_c26_entry<NT_TILES, KS1>;
     }
-    return &q4k_fitq_imma_gmv_entry<NT_TILES>;
+    return &q4k_fitq_imma_gmv_entry<NT_TILES, KS1>;
 }
 
-template <int NT_TILES> static q4k_fitq_imma_fn q4k_fitq_imma_mv_kernel(int code) {
+template <int NT_TILES, bool KS1 = false> static q4k_fitq_imma_fn q4k_fitq_imma_mv_kernel(int code) {
     switch (code) {
-        case -1: return &q4k_fitq_imma_mv_entry<-1, NT_TILES>;
-        case 0: return &q4k_fitq_imma_mv_entry<0, NT_TILES>;
-        case 1: return &q4k_fitq_imma_mv_entry<1, NT_TILES>;
-        case 2: return &q4k_fitq_imma_mv_entry<2, NT_TILES>;
-        case 3: return &q4k_fitq_imma_mv_entry<3, NT_TILES>;
-        case 4: return &q4k_fitq_imma_mv_entry<4, NT_TILES>;
-        case 5: return &q4k_fitq_imma_mv_entry<5, NT_TILES>;
-        case 6: return &q4k_fitq_imma_mv_entry<6, NT_TILES>;
+        case -1: return &q4k_fitq_imma_mv_entry<-1, NT_TILES, KS1>;
+        case 0: return &q4k_fitq_imma_mv_entry<0, NT_TILES, KS1>;
+        case 1: return &q4k_fitq_imma_mv_entry<1, NT_TILES, KS1>;
+        case 2: return &q4k_fitq_imma_mv_entry<2, NT_TILES, KS1>;
+        case 3: return &q4k_fitq_imma_mv_entry<3, NT_TILES, KS1>;
+        case 4: return &q4k_fitq_imma_mv_entry<4, NT_TILES, KS1>;
+        case 5: return &q4k_fitq_imma_mv_entry<5, NT_TILES, KS1>;
+        case 6: return &q4k_fitq_imma_mv_entry<6, NT_TILES, KS1>;
     }
     throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
 }
@@ -576,6 +620,29 @@ static q4k_fitq_imma_gmv_fn q4k_fitq_imma_gpre_kernel(const q4_fitq_desc & d) {
     return &q4k_fitq_imma_gpre_entry;
 }
 
+template <bool BF16_OUT = false>
+static q4k_fitq_imma_gmv_fn q4k_fitq_imma_gpre256_kernel(const q4_fitq_desc & d, size_t * lds_out) {
+    if (d.uniform_code >= -1 && d.uniform_code <= 6) {
+        *lds_out = q4kf_imma_gemm256_lds_of(d.uniform_code);
+        switch (d.uniform_code) {
+            case -1: return &q4k_fitq_imma_gpre256_code_entry<-1, BF16_OUT>;
+            case 0: return &q4k_fitq_imma_gpre256_code_entry<0, BF16_OUT>;
+            case 1: return &q4k_fitq_imma_gpre256_code_entry<1, BF16_OUT>;
+            case 2: return &q4k_fitq_imma_gpre256_code_entry<2, BF16_OUT>;
+            case 3: return &q4k_fitq_imma_gpre256_code_entry<3, BF16_OUT>;
+            case 4: return &q4k_fitq_imma_gpre256_code_entry<4, BF16_OUT>;
+            case 5: return &q4k_fitq_imma_gpre256_code_entry<5, BF16_OUT>;
+            case 6: return &q4k_fitq_imma_gpre256_code_entry<6, BF16_OUT>;
+        }
+    }
+    if (d.code_mask != 0u && (d.code_mask & 0x07u) == 0u) {
+        *lds_out = q4kf_imma_gemm256_lds_of(6);
+        return &q4k_fitq_imma_gpre256_c26_entry<BF16_OUT>;
+    }
+    *lds_out = q4kf_imma_gemm256_lds_of(-1);
+    return &q4k_fitq_imma_gpre256_entry<BF16_OUT>;
+}
+
 static q4k_fitq_imma_fn q4k_fitq_imma_gemm_kernel(int code) {
     switch (code) {
         case -1: return &q4k_fitq_imma_gemm_entry<-1>;
@@ -590,16 +657,17 @@ static q4k_fitq_imma_fn q4k_fitq_imma_gemm_kernel(int code) {
     throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
 }
 
+template <bool BF16_OUT = false>
 static q4k_fitq_imma_fn q4k_fitq_imma_gemm256_kernel(int code) {
     switch (code) {
-        case -1: return &q4k_fitq_imma_gemm256_entry<-1>;
-        case 0: return &q4k_fitq_imma_gemm256_entry<0>;
-        case 1: return &q4k_fitq_imma_gemm256_entry<1>;
-        case 2: return &q4k_fitq_imma_gemm256_entry<2>;
-        case 3: return &q4k_fitq_imma_gemm256_entry<3>;
-        case 4: return &q4k_fitq_imma_gemm256_entry<4>;
-        case 5: return &q4k_fitq_imma_gemm256_entry<5>;
-        case 6: return &q4k_fitq_imma_gemm256_entry<6>;
+        case -1: return &q4k_fitq_imma_gemm256_entry<-1, BF16_OUT>;
+        case 0: return &q4k_fitq_imma_gemm256_entry<0, BF16_OUT>;
+        case 1: return &q4k_fitq_imma_gemm256_entry<1, BF16_OUT>;
+        case 2: return &q4k_fitq_imma_gemm256_entry<2, BF16_OUT>;
+        case 3: return &q4k_fitq_imma_gemm256_entry<3, BF16_OUT>;
+        case 4: return &q4k_fitq_imma_gemm256_entry<4, BF16_OUT>;
+        case 5: return &q4k_fitq_imma_gemm256_entry<5, BF16_OUT>;
+        case 6: return &q4k_fitq_imma_gemm256_entry<6, BF16_OUT>;
     }
     throw q4::error("q4g_fitq_imma_mm: code type " + std::to_string(code) + " is not built");
 }
@@ -654,7 +722,7 @@ bool q4g_fitq_can_imma(const q4a_mm & a) {
     const q4_fitq_desc & d = *a.w.fq;
     if (a.tiles != nullptr) {
         if (a.w.experts == nullptr || d.codes == nullptr || d.units == nullptr || a.cols == nullptr || a.n_tiles <= 0 ||
-            a.tile_max <= 0 || a.tile_max > 64 || d.n_slices <= 0) {
+            a.tile_max <= 0 || a.tile_max > 128 || d.n_slices <= 0) {
             return false;
         }
         const q4_fitq_slice & sl = d.slices[0];
@@ -692,6 +760,7 @@ static int q4g_fitq_clean_ks(int ks_raw, int kt) {
 }
 
 int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
+    const int cu = n_cu > 0 ? n_cu : 32;
     if (a.tiles != nullptr) {
         if (a.tile_max > 16) {
             return 1;
@@ -700,7 +769,7 @@ int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
         const int nt   = a.ks_tiles > 0 ? a.ks_tiles : a.n_tiles;
         const int nb   = std::max(1, (rows / 128) * std::max(1, nt));
         const int kt   = a.w.n_in / 64;
-        const int want = 8 * (n_cu > 0 ? n_cu : 32);
+        const int want = (cu >= 64) ? (3 * cu / 2) : (4 * cu);
         const int ks   = (want + nb - 1) / nb;
         return q4g_fitq_clean_ks(ks, kt);
     }
@@ -710,7 +779,18 @@ int q4g_fitq_imma_slices(const q4a_mm & a, int n_cu) {
     const int rows = a.w.ks_rows > 0 ? a.w.ks_rows : a.w.n_out;
     const int nb   = std::max(1, rows / 128);
     const int kt   = a.w.n_in / 64;
-    const int want = 6 * (n_cu > 0 ? n_cu : 32);
+    if (cu >= 64) {
+        if (nb >= 2 * cu) {
+            return 1;
+        }
+        const int lim = std::max(1, kt / 4);
+        if (nb <= 8) {
+            return std::min(lim, std::max(1, (3 * cu + nb - 1) / nb));
+        }
+        // Wave-aligned split-K = 5 for 16/32/64-slab decode projections (~1/2/4 waves on 80-82 SM GPUs).
+        return std::min(lim, 5);
+    }
+    const int want = 4 * cu;
     const int ks   = (want + nb - 1) / nb;
     return q4g_fitq_clean_ks(ks, kt);
 }
@@ -737,11 +817,24 @@ static void q4g_fitq_launch_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & h) {
     if (h.K == 2048 && h.rot == 2048) {
         auto * k = &q4k_fitq_rot_a8_2048_entry<256>;
         Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(256u), (size_t) (2048u * 4u + 128u), s, h);
+#if defined(Q4_GPU_CUDA)
+    } else if (h.K == 512 && h.rot == 512 && h.perm == nullptr) {
+        if (h.T <= 64) {
+            auto * k = h.in_bf16 ? &q4k_fitq_rot_a8_512_warp_entry<32, true>
+                                 : &q4k_fitq_rot_a8_512_warp_entry<32, false>;
+            Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(32u), 0, s, h);
+        } else {
+            auto * k = h.in_bf16 ? &q4k_fitq_rot_a8_512_warp_entry<256, true>
+                                 : &q4k_fitq_rot_a8_512_warp_entry<256, false>;
+            Q4_LAUNCH(k, dim3((unsigned) ((h.T + 7) / 8)), dim3(256u), 0, s, h);
+        }
+#endif
     } else if (h.K == 512 && h.rot == 512) {
         auto * k = &q4k_fitq_rot_a8_512_entry<64>;
         Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(64u), (size_t) (512u * 4u + 64u), s, h);
     } else if (h.K == 4096 && h.rot == 4096) {
-        auto * k = &q4k_fitq_rot_a8_4096_entry<256>;
+        auto * k = h.in_bf16 ? &q4k_fitq_rot_a8_4096_entry<256, true>
+                             : &q4k_fitq_rot_a8_4096_entry<256, false>;
         Q4_LAUNCH(k, dim3((unsigned) h.T), dim3(256u), (size_t) (4096u * 4u + 128u), s, h);
     } else {
         auto * k = &q4k_fitq_rot_a8_gen_entry<256>;
@@ -836,13 +929,17 @@ void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, f
         g.cnt           = g.ks > 1 ? reinterpret_cast<uint32_t *>(zb + zero_b + acc_b) : nullptr;
 
         if (a.tile_max <= 8) {
-            auto * km = q4k_fitq_imma_gmv_kernel<1>(d);
+            auto * km = g.ks == 1 ? q4k_fitq_imma_gmv_kernel<1, true>(d) : q4k_fitq_imma_gmv_kernel<1, false>(d);
             Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) g.ks, (unsigned) a.n_tiles), dim3(128u),
                       q4kf_imma_mv_lds(1), s, g);
         } else if (a.tile_max <= 16) {
             auto * km = q4k_fitq_imma_gmv_kernel<2>(d);
             Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) g.ks, (unsigned) a.n_tiles), dim3(128u),
                       q4kf_imma_mv_lds(2), s, g);
+        } else if (a.tile_max > 64) {
+            size_t lds = q4kf_imma_gemm256_lds;
+            auto * kp  = q4k_fitq_imma_gpre256_kernel(d, &lds);
+            Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), (unsigned) a.n_tiles, 1u), dim3(256u), lds, s, g);
         } else {
             auto * kp = q4k_fitq_imma_gpre_kernel(d);
             Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), (unsigned) a.n_tiles, 1u), dim3(128u), q4kf_imma_gemm_lds,
@@ -859,24 +956,30 @@ void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, f
             ? d.in_signs + (uint64_t) (a.w.fq_slice % nsig) * (uint64_t) ((sl.K + 31) / 32)
             : nullptr;
 
+    const bool    bf16_out = (a.epi & 16) != 0;
+    const bool    bf16_in  = (a.epi & 32) != 0;
+    const int32_t base_epi = a.epi & 15;
+
     q4a_fitq_rot_a8 h;
-    h.x     = a.x;
-    h.ldx   = a.ldx;
-    h.cols  = a.cols;
-    h.perm  = d.in_perm;
-    h.signs = signs;
-    h.xq    = xq;
-    h.xamax = xamax;
-    h.xsum  = xsum;
-    h.K     = sl.K;
-    h.rot   = sl.rot_in;
-    h.T     = a.T;
+    h.x       = a.x;
+    h.ldx     = a.ldx;
+    h.cols    = a.cols;
+    h.perm    = d.in_perm;
+    h.signs   = signs;
+    h.xq      = xq;
+    h.xamax   = xamax;
+    h.xsum    = xsum;
+    h.K       = sl.K;
+    h.rot     = sl.rot_in;
+    h.T       = a.T;
+    h.in_bf16 = bf16_in && sl.K == 4096 && sl.rot_in == 4096;
     q4g_fitq_launch_rot_a8(s, h);
 
     const int      t_pad = a.T <= 8 ? 8 : 16;
     const uint64_t acc_b = (a.T <= 16 && ks > 1) ? fitq_align64((uint64_t) t_pad * (uint64_t) a.w.n_out * 4u) : 0u;
     q4a_fitq_imma  m;
     m.mm            = a;
+    m.mm.epi        = base_epi;
     m.span          = a.w.data;
     m.off_s_row     = sl.off_s_row;
     m.off_out_signs = sl.off_out_signs;
@@ -895,16 +998,19 @@ void q4g_fitq_imma_mm(q4g_stream_t s, const q4a_mm & a, int ks, float * x_buf, f
     m.acc           = m.ks > 1 ? reinterpret_cast<int32_t *>(zb + zero_b) : nullptr;
     m.cnt           = m.ks > 1 ? reinterpret_cast<uint32_t *>(zb + zero_b + acc_b) : nullptr;
 
+    const bool dense_fast = a.cols == nullptr && a.y2 == nullptr && a.col_scale == nullptr &&
+                            base_epi == q4_epi_none && (a.ldy & 3) == 0 && (((uintptr_t) a.y & 15u) == 0u);
     if (a.T <= 8) {
-        auto * km = q4k_fitq_imma_mv_kernel<1>(sl.code);
+        auto * km = m.ks == 1 ? q4k_fitq_imma_mv_kernel<1, true>(sl.code) : q4k_fitq_imma_mv_kernel<1, false>(sl.code);
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) m.ks, 1u), dim3(128u), q4kf_imma_mv_lds(1), s, m);
     } else if (a.T <= 16) {
         auto * km = q4k_fitq_imma_mv_kernel<2>(sl.code);
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) m.ks, 1u), dim3(128u), q4kf_imma_mv_lds(2), s, m);
-    } else if (a.T >= 64) {
-        auto * kg = q4k_fitq_imma_gemm256_kernel(sl.code);
+    } else if (a.T >= 64 && dense_fast) {
+        auto * kg = bf16_out ? q4k_fitq_imma_gemm256_kernel<true>(sl.code)
+                             : q4k_fitq_imma_gemm256_kernel<false>(sl.code);
         Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4kf_imma_tok256 - 1) / q4kf_imma_tok256), 1u),
-                  dim3(256u), q4kf_imma_gemm256_lds, s, m);
+                  dim3(256u), q4kf_imma_gemm256_lds_of(sl.code), s, m);
     } else {
         auto * kg = q4k_fitq_imma_gemm_kernel(sl.code);
         Q4_LAUNCH(kg, dim3((unsigned) (a.w.n_out / 128), (unsigned) ((a.T + q4kf_imma_tok - 1) / q4kf_imma_tok), 1u),
@@ -932,7 +1038,8 @@ void q4g_fitq_imma_moe_dyn_scratch(const q4a_mm & a, int x_rows, int max_tiles, 
 }
 
 void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok_in, const int32_t * d_meta,
-                           int x_rows, int max_tiles, int ks, float * x_buf, float * z_buf) {
+                           int x_rows, int max_tiles, int ks, float * x_buf, float * z_buf, bool bf16_in,
+                           bool bf16_out) {
     const q4_fitq_desc &  d       = *a.w.fq;
     const q4_fitq_slice & sl      = d.slices[0];
     auto *                xb      = reinterpret_cast<uint8_t *>(x_buf);
@@ -961,10 +1068,13 @@ void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok
     h.T         = x_rows;
     h.d_n_rows  = tok_in == nullptr ? d_meta : nullptr;
     h.swiglu_in = a.swiglu_in && sl.K == 512 && sl.rot_in == 512 && d.in_perm == nullptr;
+    h.in_bf16   = bf16_in && sl.K == 512 && sl.rot_in == 512 && d.in_perm == nullptr;
     q4g_fitq_launch_rot_a8(s, h);
 
     const int           t_pad = a.tile_max <= 8 ? 8 : 16;
     const int           eff_k = a.tile_max <= 16 ? ks : 1;
+    const bool          use_bf16_out = bf16_out && a.tile_max > 16 && a.y2 == nullptr && a.col_scale == nullptr &&
+                                       a.epi == q4_epi_none && (a.ldy & 3) == 0 && (((uintptr_t) a.y & 15u) == 0u);
     const uint64_t      acc_b = eff_k > 1 ? fitq_align64((uint64_t) max_tiles * (uint64_t) t_pad *
                                                          (uint64_t) a.w.n_out * 4u)
                                           : 0u;
@@ -986,13 +1096,14 @@ void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok
     g.tok_in        = tok_in;
     g.d_meta        = d_meta;
     g.dense_out     = true;
+    g.bf16_out      = use_bf16_out;
     g.ks            = eff_k;
     g.t_pad         = t_pad;
     g.acc           = eff_k > 1 ? reinterpret_cast<int32_t *>(zb + zero_b) : nullptr;
     g.cnt           = eff_k > 1 ? reinterpret_cast<uint32_t *>(zb + zero_b + acc_b) : nullptr;
 
     if (a.tile_max <= 8) {
-        auto * km = q4k_fitq_imma_gmv_kernel<1>(d);
+        auto * km = eff_k == 1 ? q4k_fitq_imma_gmv_kernel<1, true>(d) : q4k_fitq_imma_gmv_kernel<1, false>(d);
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) eff_k, (unsigned) max_tiles), dim3(128u),
                   q4kf_imma_mv_lds(1), s, g);
     } else if (a.tile_max <= 16) {
@@ -1000,9 +1111,11 @@ void q4g_fitq_imma_moe_dyn(q4g_stream_t s, const q4a_mm & a, const int32_t * tok
         Q4_LAUNCH(km, dim3((unsigned) (a.w.n_out / 128), (unsigned) eff_k, (unsigned) max_tiles), dim3(128u),
                   q4kf_imma_mv_lds(2), s, g);
     } else {
-        auto *         kp = q4k_fitq_imma_gpre_kernel(d);
-        const unsigned gy = (unsigned) std::min(256, std::max(1, max_tiles));
-        Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), gy, 1u), dim3(128u), q4kf_imma_gemm_lds, s, g);
+        size_t         lds = q4kf_imma_gemm256_lds;
+        auto *         kp  = use_bf16_out ? q4k_fitq_imma_gpre256_kernel<true>(d, &lds)
+                                          : q4k_fitq_imma_gpre256_kernel<false>(d, &lds);
+        const unsigned gy  = (unsigned) std::min(1024, std::max(1, max_tiles));
+        Q4_LAUNCH(kp, dim3((unsigned) (a.w.n_out / 128), gy, 1u), dim3(256u), lds, s, g);
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
@@ -1013,15 +1126,28 @@ static void q4g_fitq_imma_check() {
     q4g_check_kernel(&q4k_fitq_copy_u4_entry<256>, 256, "q4k_fitq_copy_u4<256>");
     q4g_check_kernel(&q4k_fitq_rot_a8_2048_entry<256>, 256, "q4k_fitq_rot_a8_2048<256>");
     q4g_check_kernel(&q4k_fitq_rot_a8_512_entry<64>, 64, "q4k_fitq_rot_a8_512<64>");
-    q4g_check_kernel(&q4k_fitq_rot_a8_4096_entry<256>, 256, "q4k_fitq_rot_a8_4096<256>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_512_warp_entry<32, false>, 32, "q4k_fitq_rot_a8_512_warp<32,F32>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_512_warp_entry<32, true>, 32, "q4k_fitq_rot_a8_512_warp<32,BF16>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_512_warp_entry<256, false>, 256, "q4k_fitq_rot_a8_512_warp<256,F32>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_512_warp_entry<256, true>, 256, "q4k_fitq_rot_a8_512_warp<256,BF16>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_4096_entry<256, false>, 256, "q4k_fitq_rot_a8_4096<256,F32>");
+    q4g_check_kernel(&q4k_fitq_rot_a8_4096_entry<256, true>, 256, "q4k_fitq_rot_a8_4096<256,BF16>");
     q4g_check_kernel(&q4k_fitq_rot_a8_gen_entry<256>, 256, "q4k_fitq_rot_a8_gen<256>");
     for (int c = -1; c <= 6; ++c) {
-        q4g_check_kernel(q4k_fitq_imma_mv_kernel<1>(c), 128, "q4k_fitq_imma_mv<CODE, 1>");
+        q4g_check_kernel(q4k_fitq_imma_mv_kernel<1, false>(c), 128, "q4k_fitq_imma_mv<CODE, 1>");
+        q4g_check_kernel(q4k_fitq_imma_mv_kernel<1, true>(c), 128, "q4k_fitq_imma_mv<CODE, 1, KS1>");
         q4g_check_kernel(q4k_fitq_imma_mv_kernel<2>(c), 128, "q4k_fitq_imma_mv<CODE, 2>");
         q4g_check_kernel(q4k_fitq_imma_gemm_kernel(c), 128, "q4k_fitq_imma_gemm<CODE>");
-        q4g_check_kernel(q4k_fitq_imma_gemm256_kernel(c), 256, "q4k_fitq_imma_gemm256<CODE>");
+        auto * k256 = q4k_fitq_imma_gemm256_kernel<false>(c);
+        q4g_check_kernel(k256, 256, "q4k_fitq_imma_gemm256<CODE>");
+        q4g_prefer_max_smem(k256);
+        auto * k256b = q4k_fitq_imma_gemm256_kernel<true>(c);
+        q4g_check_kernel(k256b, 256, "q4k_fitq_imma_gemm256<CODE,BF16>");
+        q4g_prefer_max_smem(k256b);
     }
-    q4g_check_kernel(&q4k_fitq_imma_gmv_entry<1>, 128, "q4k_fitq_imma_gmv<1>");
+    q4g_check_kernel(&q4k_fitq_imma_gmv_entry<1, false>, 128, "q4k_fitq_imma_gmv<1>");
+    q4g_check_kernel(&q4k_fitq_imma_gmv_entry<1, true>, 128, "q4k_fitq_imma_gmv<1,KS1>");
+    q4g_check_kernel(&q4k_fitq_imma_gmv_c26_entry<1, true>, 128, "q4k_fitq_imma_gmv_c26<1,KS1>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_entry<2>, 128, "q4k_fitq_imma_gmv<2>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_c26_entry<1>, 128, "q4k_fitq_imma_gmv_c26<1>");
     q4g_check_kernel(&q4k_fitq_imma_gmv_c26_entry<2>, 128, "q4k_fitq_imma_gmv_c26<2>");
@@ -1029,6 +1155,34 @@ static void q4g_fitq_imma_check() {
     q4g_check_kernel(&q4k_fitq_imma_gpre_code_entry<4>, 128, "q4k_fitq_imma_gpre_code<4>");
     q4g_check_kernel(&q4k_fitq_imma_gpre_c26_entry, 128, "q4k_fitq_imma_gpre_c26");
     q4g_check_kernel(&q4k_fitq_imma_gpre_entry, 128, "q4k_fitq_imma_gpre");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_code_entry<2, false>, 256, "q4k_fitq_imma_gpre256_code<2>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_code_entry<4, false>, 256, "q4k_fitq_imma_gpre256_code<4>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_c26_entry<false>, 256, "q4k_fitq_imma_gpre256_c26");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_entry<false>, 256, "q4k_fitq_imma_gpre256");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_code_entry<2, true>, 256, "q4k_fitq_imma_gpre256_code<2,BF16>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_code_entry<4, true>, 256, "q4k_fitq_imma_gpre256_code<4,BF16>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_c26_entry<true>, 256, "q4k_fitq_imma_gpre256_c26<BF16>");
+    q4g_check_kernel(&q4k_fitq_imma_gpre256_entry<true>, 256, "q4k_fitq_imma_gpre256<BF16>");
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<-1, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<0, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<1, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<2, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<3, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<4, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<5, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<6, false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_c26_entry<false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_entry<false>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<-1, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<0, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<1, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<2, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<3, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<4, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<5, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_code_entry<6, true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_c26_entry<true>);
+    q4g_prefer_max_smem(&q4k_fitq_imma_gpre256_entry<true>);
 }
 
 void q4g_fitq_check() {
