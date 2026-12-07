@@ -854,11 +854,16 @@ Q4_DEV void q4k_gemvx_q4k_hw16(const q4_item & it, unsigned char * lds, const q4
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
             if (TC == 1 || t < a.T) {
-                float v = acc0[t] + acc1[t];
-                v       = v + q4_shfl_xor(it, v, 1);
-                v       = v + q4_shfl_xor(it, v, 2);
-                v       = v + q4_shfl_xor(it, v, 4);
-                v       = v + q4_shfl_xor(it, v, 8);
+                float v0 = acc0[t];
+                float v1 = acc1[t];
+                v0       = v0 + q4_shfl_xor(it, v0, 4);
+                v1       = v1 + q4_shfl_xor(it, v1, 4);
+                v0       = v0 + q4_shfl_xor(it, v0, 2);
+                v1       = v1 + q4_shfl_xor(it, v1, 2);
+                v0       = v0 + q4_shfl_xor(it, v0, 1);
+                v1       = v1 + q4_shfl_xor(it, v1, 1);
+                float s16 = v0 + v1;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
                 if (live && lane == 0) {
                     q4k_mm_store<q4::T_Q4_K>(a, r, t, v);
                 }
@@ -870,12 +875,16 @@ Q4_DEV void q4k_gemvx_q4k_hw16(const q4_item & it, unsigned char * lds, const q4
         const int h8  = lane >> 3;
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
-            float v = acc0[t] + acc1[t];
-            v       = v + q4_shfl_xor(it, v, 1);
-            v       = v + q4_shfl_xor(it, v, 2);
-            v       = v + q4_shfl_xor(it, v, 4);
+            float v0 = acc0[t];
+            float v1 = acc1[t];
+            v0       = v0 + q4_shfl_xor(it, v0, 4);
+            v1       = v1 + q4_shfl_xor(it, v1, 4);
+            v0       = v0 + q4_shfl_xor(it, v0, 2);
+            v1       = v1 + q4_shfl_xor(it, v1, 2);
+            v0       = v0 + q4_shfl_xor(it, v0, 1);
+            v1       = v1 + q4_shfl_xor(it, v1, 1);
             if (l8 == 0) {
-                red[t * (2 * NHW) + 2 * hw + h8] = v;
+                red[t * (2 * NHW) + 2 * hw + h8] = v0 + v1;
             }
         }
         q4_sync(it);

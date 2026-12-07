@@ -464,11 +464,14 @@ Q4_DEV void q4k_hc_up_mix_q4k_hw16(const q4_item & it, unsigned char * lds, cons
                 vb         = q4_fma(dl1, shib, vb);
                 vb         = q4_fma(ml1, sh1, vb);
 
-                float v = va + vb;
-                v       = v + q4_shfl_xor(it, v, 1);
-                v       = v + q4_shfl_xor(it, v, 2);
-                v       = v + q4_shfl_xor(it, v, 4);
-                v       = v + q4_shfl_xor(it, v, 8);
+                va        = va + q4_shfl_xor(it, va, 4);
+                vb        = vb + q4_shfl_xor(it, vb, 4);
+                va        = va + q4_shfl_xor(it, va, 2);
+                vb        = vb + q4_shfl_xor(it, vb, 2);
+                va        = va + q4_shfl_xor(it, va, 1);
+                vb        = vb + q4_shfl_xor(it, vb, 1);
+                float s16 = va + vb;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
                 if (lane == 0) {
                     const float gate = v * w_scale;
                     sum[t]           = sum[t] + a.xn[((int64_t) t * a.hc + s) * a.n_embd + i] * q4x_sigmoid(gate);

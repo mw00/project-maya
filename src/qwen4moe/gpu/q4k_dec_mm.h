@@ -562,7 +562,8 @@ Q4_DEV void q4k_dec_q4k_multi(const q4_item & it, unsigned char * lds, const q4a
 #if defined(Q4_GPU_CUDA)
 // Bit-exact 16-lane half-warp reduction matching 32-lane q4d_reduce_store:
 // acc0[t] holds even base-lanes (2*lane) and acc1[t] holds odd base-lanes (2*lane+1).
-// Reducing 8 lanes via xor 1,2,4 reproduces base q4_sum16 for lanes 0..15 (at lane 0) and 16..31 (at lane 8).
+// Reducing even and odd lanes separately via xor 4,2,1 then adding v0+v1 reproduces q4_sum16's exact
+// (xor 8,4,2,1) IEEE-754 tree for base lanes 0..15 (at lane 0) and 16..31 (at lane 8).
 template <int NT, int G16, uint32_t TYPE, int TC>
 Q4_DEV void q4d_hw16_reduce_store(const q4_item & it, float * red, const q4a_mm & a, int r, int hw, int rho, int gi,
                                   int lane, bool live, const float (&acc0)[TC], const float (&acc1)[TC]) {
@@ -570,11 +571,16 @@ Q4_DEV void q4d_hw16_reduce_store(const q4_item & it, float * red, const q4a_mm 
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
             if (TC == 1 || t < a.T) {
-                float v = acc0[t] + acc1[t];
-                v       = v + q4_shfl_xor(it, v, 1);
-                v       = v + q4_shfl_xor(it, v, 2);
-                v       = v + q4_shfl_xor(it, v, 4);
-                v       = v + q4_shfl_xor(it, v, 8);
+                float v0 = acc0[t];
+                float v1 = acc1[t];
+                v0       = v0 + q4_shfl_xor(it, v0, 4);
+                v1       = v1 + q4_shfl_xor(it, v1, 4);
+                v0       = v0 + q4_shfl_xor(it, v0, 2);
+                v1       = v1 + q4_shfl_xor(it, v1, 2);
+                v0       = v0 + q4_shfl_xor(it, v0, 1);
+                v1       = v1 + q4_shfl_xor(it, v1, 1);
+                float s16 = v0 + v1;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
                 if (live && lane == 0) {
                     q4k_mm_store<TYPE>(a, r, t, v);
                 }
@@ -586,12 +592,16 @@ Q4_DEV void q4d_hw16_reduce_store(const q4_item & it, float * red, const q4a_mm 
         const int     h8  = lane >> 3;
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
-            float v = acc0[t] + acc1[t];
-            v       = v + q4_shfl_xor(it, v, 1);
-            v       = v + q4_shfl_xor(it, v, 2);
-            v       = v + q4_shfl_xor(it, v, 4);
+            float v0 = acc0[t];
+            float v1 = acc1[t];
+            v0       = v0 + q4_shfl_xor(it, v0, 4);
+            v1       = v1 + q4_shfl_xor(it, v1, 4);
+            v0       = v0 + q4_shfl_xor(it, v0, 2);
+            v1       = v1 + q4_shfl_xor(it, v1, 2);
+            v0       = v0 + q4_shfl_xor(it, v0, 1);
+            v1       = v1 + q4_shfl_xor(it, v1, 1);
             if (l8 == 0) {
-                red[t * (2 * NHW) + 2 * hw + h8] = v;
+                red[t * (2 * NHW) + 2 * hw + h8] = v0 + v1;
             }
         }
         q4_sync(it);
