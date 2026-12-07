@@ -63,6 +63,7 @@ struct q4a_gdn {
     uint64_t wy_floats;     // its size
     float *   conv_snaps   = nullptr;  // optional [T-1][cd][dc-1] conv-state snapshots after tokens 0..T-2
     uint8_t * ssm_src_base = nullptr;  // optional pre-step single-slot state base (reads ssm_src_base + ssm_off, writes st.base)
+    uint32_t  fuse_out     = 0u;       // fast prefill WY: when != 0, fuse conv+prep + BF16 WY + gdn_out into a.y
 };
 
 // ---------------------------------------------------------------------------------------------------------------

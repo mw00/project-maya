@@ -88,4 +88,6 @@ struct q4a_hc_fused {
     int32_t          n_rank     = 0;        // low rank, multiple of 2
     int32_t          has_inj    = 0;        // 1 if inject is written (M = n_rank + 4), else 0 (M = n_rank)
     int32_t          fold_apply = 0;        // 1 if previous hc_combine is folded in
+    int32_t          is_i8      = 0;        // 1 when down/inj_w/up_t are group-64 INT8 + FP16 scales
+    int32_t          down_rows  = 0;        // rows in down buffer (n_rank + 4 if merged, else n_rank)
 };

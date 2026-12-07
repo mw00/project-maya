@@ -45,6 +45,8 @@ struct q4_wdesc {
     const uint16_t *        suh = nullptr;
     const uint16_t *        svh = nullptr;
     int32_t                 cb  = 2;  // 0 3INST, 1 MCG, 2 MUL1
+    uint8_t                 hc_i8 = 0;  // 1 when packed on device as group-64 INT8 + FP16 scales (HC fast path)
+    int32_t                 row_n_out = 0;  // EXL3 fast slice: full physical n_out for trellis row stride (0 -> n_out)
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t

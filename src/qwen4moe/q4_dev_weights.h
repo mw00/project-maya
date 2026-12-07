@@ -123,6 +123,7 @@ struct q4w_tensor {
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
+    bool                    hc_i8 = false;       // F16 HC matrix quantized to group-64 INT8 + FP16 scales on upload
     uint64_t                bytes = 0;           // bytes the device holds (raw: the resident blocks; vec: 4 * n)
     const float *           host_vec = nullptr;  // vec: the host copy
     // filled by q4w_upload
@@ -146,6 +147,7 @@ struct q4w_options {
     std::vector<uint32_t> hot;
     bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
                                                   // with every expert resident (tests: the tables' path)
+    bool                  pack_hc_i8 = false;     // quantize fusable F16 HC weights to group-64 INT8 + FP16 scales
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };

@@ -100,6 +100,8 @@ struct q4a_moe_exl3 {
     const uint8_t *   cpu_mask  = nullptr;  // [ne] device byte mask: 1 = RAM expert computed on CPU
     q4a_moe_cpu_rpc * cpu_rpc   = nullptr;  // host-mapped doorbell shared with spinning CPU workers
     int32_t           layer     = 0;        // planned layer index
+    // Optional RAM/file tier mask: 1 = non-VRAM expert; routed runs sort these first so PCIe overlaps VRAM compute.
+    const uint8_t *   ram_mask  = nullptr;  // [ne] device byte mask: 1 = non-VRAM expert
 };
 
 // Batched Tensor-Core EXL3 MUL1 MoE prefill (T > 8, K = 1..8, cb == 2, ne <= 256, sm_70+).
@@ -155,4 +157,13 @@ struct q4a_moe_exl3_prefill {
     const uint16_t * cpu_out_f16   = nullptr;  // [cpu_n_slots * n_embd] FP16 weighted CPU expert outputs
     const int32_t *  cpu_out_slot  = nullptr;  // [cpu_n_slots] destination slot indices in d_out
     int32_t          cpu_n_slots   = 0;
+
+    // Optional async double-buffered H2D DMA staging for RAM-tier experts (filled by host forward, executed by backend).
+    const int32_t *         ram_ids       = nullptr;  // [n_ram] expert indices residing in pinned host RAM
+    const uint8_t * const * ram_gate      = nullptr;  // [n_ram] pinned host pointers to gate weights
+    const uint8_t * const * ram_up        = nullptr;  // [n_ram] pinned host pointers to up weights
+    const uint8_t * const * ram_down      = nullptr;  // [n_ram] pinned host pointers to down weights
+    int32_t                 n_ram         = 0;
+    uint8_t *               dma_buf       = nullptr;  // optional idle arena slice for DMA staging (0 extra VRAM)
+    uint64_t                dma_buf_bytes = 0;
 };

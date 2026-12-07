@@ -1879,7 +1879,7 @@ constexpr int q4k_gdn_ex_fast_nt = 128;
 template <int NT, int TC, bool IS_F32>
 Q4_DEV void q4k_gdn_ba(const q4_item & it, unsigned char * lds, const q4a_gdn_fast & a) {
     static_assert(NT == 128, "q4k_gdn_ba: NT = 128");
-    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_gdn_ba: TC = 1, 2, 4 or 8");
+    static_assert(TC == 1 || TC == 2 || TC == 3 || TC == 4 || TC == 8, "q4k_gdn_ba: TC = 1, 2, 3, 4 or 8");
 
     const int tid    = it.tid();
     const int g16    = q4_group16(it);
@@ -1980,13 +1980,12 @@ Q4_DEV void q4k_gdn_ba(const q4_item & it, unsigned char * lds, const q4a_gdn_fa
 }
 
 template <int NT>
-Q4_DEV void q4k_gdn_conv_norm_fast(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+Q4_DEV void q4k_gdn_conv_norm_fast_b(const q4_item & it, unsigned char * lds, const q4a_gdn & a, int b) {
     static_assert(NT == 128, "q4k_gdn_conv_norm_fast: NT = 128 (S = 128)");
     const int T = a.seq.step->T;
     if (T <= 0) {
         return;
     }
-    const int b   = it.bx();  // head index in [0, 2*Hk + Hv)
     const int tid = it.tid();
     const int c   = b * 128 + tid;
     const int cd  = q4a_gdn_cd(a);
@@ -2059,6 +2058,22 @@ Q4_DEV void q4k_gdn_conv_norm_fast(const q4_item & it, unsigned char * lds, cons
         if (i < k1) {
             st[i] = win[i];
         }
+    }
+}
+
+template <int NT>
+Q4_DEV void q4k_gdn_conv_norm_fast(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+    q4k_gdn_conv_norm_fast_b<NT>(it, lds, a, it.bx());
+}
+
+// Fused beta/alpha GEMV + conv1d/silu/L2-norm in a single grid (2*Hv + 2*Hk + Hv blocks) for fast decode/verify.
+template <int NT, int TC, bool IS_F32>
+Q4_DEV void q4k_gdn_ba_conv_norm_fast(const q4_item & it, unsigned char * lds, const q4a_gdn_fast & a) {
+    const int n_ba = 2 * a.g.Hv;
+    if (it.bx() < n_ba) {
+        q4k_gdn_ba<NT, TC, IS_F32>(it, lds, a);
+    } else {
+        q4k_gdn_conv_norm_fast_b<NT>(it, lds, a.g, it.bx() - n_ba);
     }
 }
 

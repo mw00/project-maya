@@ -235,11 +235,16 @@ template <int NT, int K, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_f
     q4k_exl3_fast_mm<NT, K, TC>(q4_item(), lds, a);
 }
 
+int q4k_exl3_fast_tc(int tn) {
+    return tn <= 1 ? 1 : tn == 2 ? 2 : tn == 3 ? 3 : tn <= 4 ? 4 : 8;
+}
+
 using q4k_exl3_fast_fn = void (*)(const q4a_exl3_fast);
 template <int K> q4k_exl3_fast_fn q4k_exl3_fast_kernel_k(int tc) {
     switch (tc) {
         case 1: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 1>;
         case 2: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 2>;
+        case 3: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 3>;
         case 4: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 4>;
         default: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 8>;
     }
@@ -308,7 +313,8 @@ void q4g_exl3_fast_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, c
     for (int i = 0; i < n_mat; ++i) {
         const q4_wdesc & w = ws[i];
         if (!q4::is_exl3_type(w.type) || q4::exl3_bits(w.type) != K || w.cb != 2 || w.n_in != n_in || w.n_out <= 0 ||
-            (w.n_out & 127) != 0 || w.data == nullptr || w.suh == nullptr || w.svh == nullptr || ys[i] == nullptr) {
+            (w.n_out & 127) != 0 || (w.row_n_out > 0 && ((w.row_n_out & 127) != 0 || w.row_n_out < w.n_out)) ||
+            w.data == nullptr || w.suh == nullptr || w.svh == nullptr || ys[i] == nullptr) {
             throw q4::error("q4g_exl3_fast_mm: incompatible matrix in multi-matrix batch");
         }
         q4a_exl3_mat & m = base.m[i];
@@ -318,6 +324,7 @@ void q4g_exl3_fast_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, c
         m.y              = ys[i];
         m.ldy            = ldys[i];
         m.n_out          = w.n_out;
+        m.n_out_stride   = w.row_n_out > 0 ? w.row_n_out : w.n_out;
         m.blk0           = blk;
         m.nblk           = w.n_out >> 7;
         blk += m.nblk;
@@ -332,7 +339,7 @@ void q4g_exl3_fast_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, c
     const int sl_kc = (kch + ksplit - 1) / ksplit;
     for (int32_t t0 = 0; t0 < T; t0 += q4k_exl3_tmax) {
         const int32_t tn = T - t0 < q4k_exl3_tmax ? T - t0 : q4k_exl3_tmax;
-        const int     tc = q4k_exl3_tc(tn);
+        const int     tc = q4k_exl3_fast_tc(tn);
         const int     mc = q4g_exl3_fast_max_kc_cap(tc);
         q4a_exl3_fast a  = base;
         a.x              = x + (int64_t) t0 * ldx;
@@ -362,6 +369,46 @@ template <int NT, int K> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_tc_mm_ent
     q4k_exl3_tc_mm<NT, K>(q4_item(), lds, a);
 }
 
+template <int NT, int K> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_dq_entry(const q4a_exl3_dq a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_dequant_f16<NT, K>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_hg_entry(const q4a_exl3_hg a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_hgemm_ampere<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_hi8_entry(const q4a_exl3_hi8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_had_in_i8<NT>(q4_item(), lds, a);
+}
+
+template <int NT, int K> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_dqi8_entry(const q4a_exl3_dqi8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_dequant_i8<NT, K>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_ig_entry(const q4a_exl3_ig a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_igemm_ampere<NT>(q4_item(), lds, a);
+}
+
+using q4k_exl3_dqi8_fn = void (*)(const q4a_exl3_dqi8);
+q4k_exl3_dqi8_fn q4k_exl3_dqi8_kernel(int K) {
+    switch (K) {
+        case 1: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 1>;
+        case 2: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 2>;
+        case 3: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 3>;
+        case 4: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 4>;
+        case 5: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 5>;
+        case 6: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 6>;
+        case 7: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 7>;
+        case 8: return &q4k_exl3_dqi8_entry<q4k_exl3_tc_nt, 8>;
+    }
+    throw q4::error("q4g_exl3_dqi8: only K = 1..8 are built");
+}
+
 using q4k_exl3_tc_fn = void (*)(const q4a_exl3_tc);
 q4k_exl3_tc_fn q4k_exl3_tc_kernel(int K) {
     switch (K) {
@@ -375,6 +422,21 @@ q4k_exl3_tc_fn q4k_exl3_tc_kernel(int K) {
         case 8: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 8>;
     }
     throw q4::error("q4g_exl3_tc_mm: only K = 1..8 are built");
+}
+
+using q4k_exl3_dq_fn = void (*)(const q4a_exl3_dq);
+q4k_exl3_dq_fn q4k_exl3_dq_kernel(int K) {
+    switch (K) {
+        case 1: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 1>;
+        case 2: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 2>;
+        case 3: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 3>;
+        case 4: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 4>;
+        case 5: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 5>;
+        case 6: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 6>;
+        case 7: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 7>;
+        case 8: return &q4k_exl3_dq_entry<q4k_exl3_tc_nt, 8>;
+    }
+    throw q4::error("q4g_exl3_dq: only K = 1..8 are built");
 }
 
 bool q4g_exl3_tc_supported() {
@@ -392,19 +454,104 @@ bool q4g_exl3_tc_supported() {
 #endif
 }
 
+static bool q4g_exl3_hg_ampere_ready() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static int ok = -1;
+    if (ok < 0) {
+        ok      = 0;
+        int dev = 0, maj = 0;
+        if (Q4G(GetDevice)(&dev) == Q4G(Success) &&
+            Q4G(DeviceGetAttribute)(&maj, Q4G(DevAttrComputeCapabilityMajor), dev) == Q4G(Success) && maj >= 8) {
+            Q4G(FuncAttributes) f{};
+            if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_exl3_hg_entry<q4k_exl3_tc_nt>) == Q4G(Success) &&
+                f.binaryVersion >= 80) {
+                ok = 1;
+            }
+        }
+    }
+    return ok == 1;
+#else
+    return false;
+#endif
+}
+
 void q4g_exl3_tc_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, const q4_wdesc * ws, float * const * ys,
-                    const int32_t * ldys, int32_t n_mat, uint16_t * xh, float * xsc) {
+                    const int32_t * ldys, int32_t n_mat, uint16_t * xh, float * xsc, uint16_t * w16,
+                    uint64_t cap_w16) {
     if (T <= 0 || n_mat <= 0) {
         return;
     }
-    const size_t had_lds = 16u * sizeof(float) + (size_t) q4k_exl3_tc_nt * sizeof(float4);
-    const size_t mm_lds  = q4k_exl3_tc_mm_lds();
-    const int    K       = q4::exl3_bits(ws[0].type);
-    auto *       kh      = &q4k_exl3_had_in_f16_entry<q4k_exl3_tc_nt>;
-    auto *       km      = q4k_exl3_tc_kernel(K);
+    const size_t had_lds  = 16u * sizeof(float) + (size_t) q4k_exl3_tc_nt * sizeof(float4);
+    const size_t mm_lds   = q4k_exl3_tc_mm_lds();
+    const int    K        = q4::exl3_bits(ws[0].type);
+    auto *       kh       = &q4k_exl3_had_in_f16_entry<q4k_exl3_tc_nt>;
+    auto *       km       = q4k_exl3_tc_kernel(K);
+    const uint64_t cap_i8 = cap_w16 * 2u;
+    const bool   use_ig   = T >= 128 && w16 != nullptr && cap_i8 >= (uint64_t) ws[0].n_in * 128u &&
+                            q4g_exl3_hg_ampere_ready();
+    const bool   use_hg   = !use_ig && T >= 128 && w16 != nullptr && cap_w16 >= (uint64_t) ws[0].n_in * 128u &&
+                            q4g_exl3_hg_ampere_ready();
+    auto *       kdq      = use_hg ? q4k_exl3_dq_kernel(K) : nullptr;
+    auto *       khg      = &q4k_exl3_hg_entry<q4k_exl3_tc_nt>;
+    auto *       khi8     = &q4k_exl3_hi8_entry<q4k_exl3_tc_nt>;
+    auto *       kdqi8    = use_ig ? q4k_exl3_dqi8_kernel(K) : nullptr;
+    auto *       kig      = &q4k_exl3_ig_entry<q4k_exl3_tc_nt>;
+    const size_t dq_lds   = q4k_exl3_dq_lds();
+    const size_t hg_lds   = q4k_exl3_hg_lds();
+    const size_t dqi8_lds = q4k_exl3_dqi8_lds();
+    const size_t ig_lds   = q4k_exl3_ig_lds();
     for (int i = 0; i < n_mat; ++i) {
         const q4_wdesc & w = ws[i];
-        q4a_exl3_tc      a{};
+        if (use_ig) {
+            float *      xsum = xsc + ((T + 3) & ~3);
+            int8_t *     xi8  = reinterpret_cast<int8_t *>(xh);
+            int8_t *     wi8  = reinterpret_cast<int8_t *>(w16);
+            q4a_exl3_hi8 hi{};
+            hi.x    = x;
+            hi.ldx  = ldx;
+            hi.n_in = w.n_in;
+            hi.T    = T;
+            hi.suh  = w.suh;
+            hi.xi8  = xi8;
+            hi.xsc  = xsc;
+            hi.xsum = xsum;
+            Q4_LAUNCH(khi8, dim3((unsigned) T, 1u, 1u), dim3((unsigned) q4k_exl3_tc_nt), q4k_exl3_hi8_lds(w.n_in), s,
+                      hi);
+            Q4G_CHECK(Q4G(GetLastError)());
+
+            const int32_t max_rows = (int32_t) ((cap_i8 / (uint64_t) w.n_in) & ~(uint64_t) 127u);
+            for (int32_t r0 = 0; r0 < w.n_out; r0 += max_rows) {
+                const int32_t nr = (w.n_out - r0) < max_rows ? (w.n_out - r0) : max_rows;
+                q4a_exl3_dqi8 dq{};
+                dq.data   = w.data;
+                dq.wi8    = wi8;
+                dq.n_in   = w.n_in;
+                dq.n_out  = w.n_out;
+                dq.row0   = r0;
+                dq.n_rows = nr;
+                Q4_LAUNCH(kdqi8, dim3((unsigned) (nr >> 7), (unsigned) (w.n_in >> 6), 1u),
+                          dim3((unsigned) q4k_exl3_tc_nt), dqi8_lds, s, dq);
+                Q4G_CHECK(Q4G(GetLastError)());
+
+                q4a_exl3_ig ig{};
+                ig.xi8    = xi8;
+                ig.xsc    = xsc;
+                ig.xsum   = xsum;
+                ig.wi8    = wi8;
+                ig.svh    = w.svh;
+                ig.y      = ys[i];
+                ig.ldy    = ldys[i];
+                ig.n_in   = w.n_in;
+                ig.T      = T;
+                ig.row0   = r0;
+                ig.n_rows = nr;
+                Q4_LAUNCH(kig, dim3((unsigned) (nr >> 7), (unsigned) ((T + 127) / 128), 1u),
+                          dim3((unsigned) q4k_exl3_tc_nt), ig_lds, s, ig);
+                Q4G_CHECK(Q4G(GetLastError)());
+            }
+            continue;
+        }
+        q4a_exl3_tc a{};
         a.x     = x;
         a.ldx   = ldx;
         a.n_in  = w.n_in;
@@ -419,19 +566,58 @@ void q4g_exl3_tc_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, con
         a.xsc   = xsc;
         Q4_LAUNCH(kh, dim3((unsigned) T, 1u, 1u), dim3((unsigned) q4k_exl3_tc_nt), had_lds, s, a);
         Q4G_CHECK(Q4G(GetLastError)());
-        Q4_LAUNCH(km, dim3((unsigned) (w.n_out >> 7), (unsigned) ((T + 63) / 64), 1u), dim3((unsigned) q4k_exl3_tc_nt),
-                  mm_lds, s, a);
-        Q4G_CHECK(Q4G(GetLastError)());
+        if (use_hg) {
+            const int32_t max_rows = (int32_t) ((cap_w16 / (uint64_t) w.n_in) & ~(uint64_t) 127u);
+            for (int32_t r0 = 0; r0 < w.n_out; r0 += max_rows) {
+                const int32_t nr = (w.n_out - r0) < max_rows ? (w.n_out - r0) : max_rows;
+                q4a_exl3_dq   dq{};
+                dq.data   = w.data;
+                dq.w16    = w16;
+                dq.n_in   = w.n_in;
+                dq.n_out  = w.n_out;
+                dq.row0   = r0;
+                dq.n_rows = nr;
+                Q4_LAUNCH(kdq, dim3((unsigned) (nr >> 7), (unsigned) (w.n_in >> 6), 1u),
+                          dim3((unsigned) q4k_exl3_tc_nt), dq_lds, s, dq);
+                Q4G_CHECK(Q4G(GetLastError)());
+
+                q4a_exl3_hg hg{};
+                hg.xh     = xh;
+                hg.xsc    = xsc;
+                hg.w16    = w16;
+                hg.svh    = w.svh;
+                hg.y      = ys[i];
+                hg.ldy    = ldys[i];
+                hg.n_in   = w.n_in;
+                hg.T      = T;
+                hg.row0   = r0;
+                hg.n_rows = nr;
+                Q4_LAUNCH(khg, dim3((unsigned) (nr >> 7), (unsigned) ((T + 127) / 128), 1u),
+                          dim3((unsigned) q4k_exl3_tc_nt), hg_lds, s, hg);
+                Q4G_CHECK(Q4G(GetLastError)());
+            }
+        } else {
+            Q4_LAUNCH(km, dim3((unsigned) (w.n_out >> 7), (unsigned) ((T + 63) / 64), 1u),
+                      dim3((unsigned) q4k_exl3_tc_nt), mm_lds, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+        }
     }
 }
 
 void q4g_exl3_fast_check() {
     for (int K = 1; K <= 8; ++K) {
-        for (int tc : {1, 2, 4, 8}) {
+        for (int tc : {1, 2, 3, 4, 8}) {
             q4g_check_kernel(q4k_exl3_fast_kernel(K, tc), q4k_exl3_fast_nt, "q4k_exl3_fast_mm<128, K, TC>");
         }
         q4g_check_kernel(q4k_exl3_tc_kernel(K), q4k_exl3_tc_nt, "q4k_exl3_tc_mm<256, K>");
         q4g_prefer_smem(q4k_exl3_tc_kernel(K));
+        q4g_check_kernel(q4k_exl3_dq_kernel(K), q4k_exl3_tc_nt, "q4k_exl3_dequant_f16<256, K>");
+        q4g_check_kernel(q4k_exl3_dqi8_kernel(K), q4k_exl3_tc_nt, "q4k_exl3_dequant_i8<256, K>");
     }
     q4g_check_kernel(&q4k_exl3_had_in_f16_entry<q4k_exl3_tc_nt>, q4k_exl3_tc_nt, "q4k_exl3_had_in_f16<256>");
+    q4g_check_kernel(&q4k_exl3_hg_entry<q4k_exl3_tc_nt>, q4k_exl3_tc_nt, "q4k_exl3_hgemm_ampere<256>");
+    q4g_prefer_smem(&q4k_exl3_hg_entry<q4k_exl3_tc_nt>);
+    q4g_check_kernel(&q4k_exl3_hi8_entry<q4k_exl3_tc_nt>, q4k_exl3_tc_nt, "q4k_exl3_had_in_i8<256>");
+    q4g_check_kernel(&q4k_exl3_ig_entry<q4k_exl3_tc_nt>, q4k_exl3_tc_nt, "q4k_exl3_igemm_ampere<256>");
+    q4g_prefer_smem(&q4k_exl3_ig_entry<q4k_exl3_tc_nt>);
 }

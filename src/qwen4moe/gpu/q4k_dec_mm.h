@@ -147,6 +147,80 @@ Q4_DEV void q4k_dec_bf16(const q4_item & it, unsigned char * lds, const q4a_mm &
     q4d_reduce_store<G32, q4::T_BF16, TC>(it, (float *) lds, a, r, rho, gi, lane, live, acc);
 }
 
+template <int G32, int TC>
+Q4_DEV void q4k_dec_f16(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0 = 0) {
+    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_dec_f16: G32 is 1, 2 or 4");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_f16: TC is 1, 2, 4 or 8");
+    constexpr int   R    = 8 / G32;
+    const int       n    = a.w.n_in;
+    const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       tid  = it.tid();
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       rho  = w32 / G32;
+    const int       gi   = w32 - rho * G32;
+    const int       r    = (it.bx() - bx0) * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float           acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    if (live) {
+        const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+        const bool      a16 = ((uintptr_t) row & 15u) == 0u;
+        const int       n8  = n >> 3;
+        if (a16 && (n & 7) == 0) {
+            const uint4 * row4 = reinterpret_cast<const uint4 *>(row);
+            for (int i = gi * 32 + lane; i < n8; i += 32 * G32) {
+                const uint4  pk = q4_ldcs_u4(row4 + i);
+                const float2 f0 = q4_f16x2_to_f32x2(pk.x);
+                const float2 f1 = q4_f16x2_to_f32x2(pk.y);
+                const float2 f2 = q4_f16x2_to_f32x2(pk.z);
+                const float2 f3 = q4_f16x2_to_f32x2(pk.w);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    const int     ct = t < a.T ? t : 0;
+                    const float * x  = a.x + (int64_t) ct * a.ldx + 8 * i;
+                    float         x0, x1, x2, x3, x4, x5, x6, x7;
+                    q4d_ld4_x(x, xa16, x0, x1, x2, x3);
+                    q4d_ld4_x(x + 4, xa16, x4, x5, x6, x7);
+                    float v = acc[t];
+                    v       = q4_fma(f0.x, x0, v);
+                    v       = q4_fma(f0.y, x1, v);
+                    v       = q4_fma(f1.x, x2, v);
+                    v       = q4_fma(f1.y, x3, v);
+                    v       = q4_fma(f2.x, x4, v);
+                    v       = q4_fma(f2.y, x5, v);
+                    v       = q4_fma(f3.x, x6, v);
+                    v       = q4_fma(f3.y, x7, v);
+                    acc[t]  = v;
+                }
+            }
+        } else {
+            const bool a4 = ((uintptr_t) row & 3u) == 0u;
+            const int  n4 = n >> 2;
+            for (int i = gi * 32 + lane; i < n4; i += 32 * G32) {
+                const uint8_t * p  = row + 8 * i;
+                const uint32_t  u0 = a4 ? q4q_ld32(p) : q4d_le32(p);
+                const uint32_t  u1 = a4 ? q4q_ld32(p + 4) : q4d_le32(p + 4);
+                const float2    f0 = q4_f16x2_to_f32x2(u0);
+                const float2    f1 = q4_f16x2_to_f32x2(u1);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    const int     ct = t < a.T ? t : 0;
+                    const float * x  = a.x + (int64_t) ct * a.ldx;
+                    float         x0, x1, x2, x3;
+                    q4d_ld4_x(x + 4 * i, xa16, x0, x1, x2, x3);
+                    acc[t] = q4_fma(f0.x, x0, q4_fma(f0.y, x1, q4_fma(f1.x, x2, q4_fma(f1.y, x3, acc[t]))));
+                }
+            }
+        }
+    }
+    q4d_reduce_store<G32, q4::T_F16, TC>(it, (float *) lds, a, r, rho, gi, lane, live, acc);
+}
+
 struct q4d_q5k_blk {
     float ql0, ql1, ql2, ql3;
     float qh0, qh1, qh2, qh3;
@@ -403,6 +477,19 @@ Q4_DEV void q4k_dec_bf16_multi(const q4_item & it, unsigned char * lds, const q4
 }
 
 template <int G32, int TC>
+Q4_DEV void q4k_dec_f16_multi(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                              const q4a_mm & c, int s0, int s1) {
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_f16<G32, TC>(it, lds, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_f16<G32, TC>(it, lds, b, s0);
+    } else {
+        q4k_dec_f16<G32, TC>(it, lds, c, s0 + s1);
+    }
+}
+
+template <int G32, int TC>
 Q4_DEV void q4k_dec_q5k_multi(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
                               const q4a_mm & c, int s0, int s1) {
     const int bx = it.bx();
@@ -579,7 +666,7 @@ inline bool q4g_dec_mm_supported(const q4a_mm & a) {
     }
     return false;
 #else
-    if (a.w.type == q4::T_F32 || a.w.type == q4::T_BF16) {
+    if (a.w.type == q4::T_F32 || a.w.type == q4::T_BF16 || a.w.type == q4::T_F16) {
         return (a.w.n_in % 128) == 0;
     }
     if (a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K) {
@@ -597,7 +684,7 @@ inline bool q4g_dec_mm_multi_supported(const q4a_mm * a, int n) {
         return false;
     }
     const uint32_t ty = a[0].w.type;
-    if (ty != q4::T_F32 && ty != q4::T_BF16 && ty != q4::T_Q4_K && ty != q4::T_Q5_K) {
+    if (ty != q4::T_F32 && ty != q4::T_BF16 && ty != q4::T_F16 && ty != q4::T_Q4_K && ty != q4::T_Q5_K) {
         return false;
     }
     for (int i = 0; i < n; ++i) {

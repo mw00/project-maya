@@ -348,6 +348,7 @@ class dev_backend final : public q4::backend {
         if (tp_n_ <= 1 && ops_->n_devices() == 1 && opt.kv_streaming == "auto" && opt.kv_resident == 0 &&
             opt.n_ctx >= 8192) {
             q4w_options wo_est;
+            wo_est.pack_hc_i8 = want_hc_fuse && std::getenv("MAYA_Q4_NO_HC_I8") == nullptr;
             wo_est.mtp     = mtp_;
             wo_est.embd    = 0;
             wo_est.backend = di.backend;
@@ -403,7 +404,6 @@ class dev_backend final : public q4::backend {
         const int64_t  v_shard = (tp_n_ > 1 && tp_plan_.tp_head) ? (int64_t) (hp.n_vocab / (uint32_t) tp_n_)
                                                                  : (int64_t) hp.n_vocab;
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * (uint64_t) v_shard;
-        const uint64_t b_arena = q4_dev_forward_arena_floats(rhp, Tc_, opt.n_ctx, mtp_);
         rec_h_bytes_ = lay.bytes + 16;
         const uint64_t kv_vram_bytes = kv_stream_ ? kl_.page_bytes * (uint64_t) kv_vram_pg_ : b_pages;
         const uint64_t kv_ram_bytes  = kv_stream_ ? kl_.page_bytes * (uint64_t) kv_ram_pg_ : 0;
@@ -431,6 +431,12 @@ class dev_backend final : public q4::backend {
                                   is_gguf_q(L.nextn_eh_proj_hidden);
             }
         }
+        compact_moe_ = !opt.repeatable && !has_gguf_quant_ && ops_->moe_exl3_fast_built() &&
+                       std::getenv("MAYA_Q4_NO_MOE_FAST") == nullptr &&
+                       std::getenv("MAYA_Q4_NO_TC_PREFILL") == nullptr && !m.w().layers.empty() &&
+                       m.w().layers[0].ffn_gate_exps != nullptr &&
+                       q4::is_exl3_type(m.w().layers[0].ffn_gate_exps->type);
+        const uint64_t b_arena = q4_dev_forward_arena_floats(rhp, Tc_, opt.n_ctx, mtp_, compact_moe_);
         // Multi-GPU and zero-replay fast verify (which uses ~10 MiB snapshots instead of 7x state slots) do not need
         // the large verify_window buffer unless the user explicitly requested MAYA_Q4_GPU_WINDOW.
         if (std::getenv("MAYA_Q4_GPU_WINDOW") == nullptr && win_cap_ >= 2) {
@@ -552,6 +558,7 @@ class dev_backend final : public q4::backend {
             use_graphs_ = use_graphs_ && ops_->info(pf(p).L.dev).graphs;
         }
         setup_cpu_rpc();
+        setup_ram_mask();
         graph_scratch_gen_ = ops_->scratch_gen();
         precapture_graphs();
 
@@ -1297,6 +1304,7 @@ class dev_backend final : public q4::backend {
         }
         size_t snap_i      = 0;
         bool   synced_last = false;
+        int    put_ev      = -1;
         cpu_rpc_guard rpc_g(this);
         try {
             int64_t done = 0;
@@ -1326,16 +1334,33 @@ class dev_backend final : public q4::backend {
                 si.flags    = (opt_.repeatable ? q4_step_repeatable : 0) |
                               (opt.verify_window ? q4_step_window | (win_rows_ ? q4_step_win_rows : 0) : 0);
                 si.skip_pad = !opt_.repeatable && !opt.verify_window;
-                if (done > 0 && !synced_last) {
-                    sync_all();
+                const bool overlap_build = done > 0 && !synced_last && put_ev >= 0;
+                if (overlap_build) {
+                    q4_dev_wait(*ops_, put_ev);
+                    ops_->event_free(put_ev);
+                    put_ev = -1;
+                } else {
+                    if (put_ev >= 0) {
+                        ops_->event_free(put_ev);
+                        put_ev = -1;
+                    }
+                    if (done > 0 && !synced_last) {
+                        sync_all();
+                    }
                 }
                 uint8_t * rec = align16(rec_h_.as<uint8_t>());
                 q4_step   st  = builder_->build(S.cells, si, rec);
+                if (overlap_build) {
+                    sync_all();
+                }
                 if (tp_n_ == 2 && f_.tp_ar_data != nullptr) {
                     st.tp_ar_base                                 = tp_ar_seq_;
                     reinterpret_cast<q4_step *>(rec)->tp_ar_base = tp_ar_seq_;
                 }
                 put_rec(rec, st);
+                if (n_parts() == 1 && !last_step && T >= 16) {
+                    put_ev = ops_->event_record(L_);
+                }
                 if (st.T >= 1 && st.T <= 8) {
                     rpc_g.activate();
                 } else {
@@ -1419,10 +1444,18 @@ class dev_backend final : public q4::backend {
                     break;
                 }
             }
+            if (put_ev >= 0) {
+                ops_->event_free(put_ev);
+                put_ev = -1;
+            }
             if (!synced_last || !tap_ids_.empty()) {
                 sync_all();
             }
         } catch (...) {
+            if (put_ev >= 0) {
+                ops_->event_free(put_ev);
+                put_ev = -1;
+            }
             for (const q4::restore_point & r : res.snaps) {
                 rp_free(r.id);
             }
@@ -2458,8 +2491,48 @@ class dev_backend final : public q4::backend {
                 ops_->copy(FL.L, h[0], slot_ptr_p(PL, seq) + sl_.last_h, (size_t) D * sizeof(float));
                 cpu_rpc_guard rpc_g(this);
                 rpc_g.activate();
-                int32_t        tok        = last;
-                const uint32_t p_min_bits = 0u;
+                int32_t        tok         = last;
+                const uint32_t p_min_bits  = 0u;
+                int32_t        draft_vocab = 0;
+                if (dev_pick && FL.exl3_fast && V >= 65536 && (V & 127) == 0 && m_.w().output != nullptr &&
+                    q4::is_exl3_type(m_.w().output->type) && std::getenv("MAYA_Q4_NO_DRAFT_VOCAB") == nullptr) {
+                    int64_t n_tok = 0, n_hi_48k = 0, n_hi_64k = 0, n_hi_96k = 0, n_hi_144k = 0;
+                    auto    note_tok = [&](int32_t t) {
+                        if (t < 0) {
+                            return;
+                        }
+                        ++n_tok;
+                        if (t >= 49152) {
+                            ++n_hi_48k;
+                            if (t >= 65536) {
+                                ++n_hi_64k;
+                                if (t >= 98304) {
+                                    ++n_hi_96k;
+                                    if (t >= 147456) {
+                                        ++n_hi_144k;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    const int64_t k0 = S.cells.size() > 256 ? S.cells.size() - 256 : 0;
+                    for (int64_t k = k0; k < S.cells.size(); ++k) {
+                        note_tok(S.cells[(size_t) k].tok);
+                    }
+                    note_tok(last);
+                    if (n_tok == 0 || n_hi_48k * 50 <= n_tok) {
+                        draft_vocab = 49152;
+                    } else if (n_hi_64k * 50 <= n_tok) {
+                        draft_vocab = 65536;
+                    } else if (n_hi_96k * 50 <= n_tok) {
+                        draft_vocab = 98304;
+                    } else if (n_hi_144k * 50 <= n_tok) {
+                        draft_vocab = 147456;
+                    }
+                    if (draft_vocab >= V) {
+                        draft_vocab = 0;
+                    }
+                }
                 for (int32_t i = 0; i < n_max; ++i) {
                     q4_step_input si;
                     si.T        = 1;
@@ -2473,10 +2546,11 @@ class dev_backend final : public q4::backend {
                     const q4_step st  = builder_->build(S.cells, si, rec);
                     put_rec(rec, st, PL, true);
                     if (dev_pick) {
-                        q4a_head da{};
+                        const int32_t eff_v = draft_vocab > 0 ? draft_vocab : (int32_t) V;
+                        q4a_head      da{};
                         da.logits  = FL.logits;
-                        da.n_vocab = (int32_t) V;
-                        da.k       = (int32_t) std::min<int64_t>(Q4A_DRAFT_K, V);
+                        da.n_vocab = eff_v;
+                        da.k       = (int32_t) std::min<int32_t>(Q4A_DRAFT_K, eff_v);
                         da.p_min   = 0.0f;
                         da.i       = 0;
                         da.n_max   = 1;
@@ -2486,13 +2560,13 @@ class dev_backend final : public q4::backend {
                         da.scratch = draft_scratch_;
                         if (use_graphs_ && tap_ids_.empty()) {
                             check_graph_gen();
-                            const draft_graph_key key{PL, i & 1, qsa_bucket(st.n_pools), p_min_bits};
+                            const draft_graph_key key{PL, i & 1, qsa_bucket(st.n_pools), p_min_bits, draft_vocab};
                             auto                  it = draft_graphs_.find(key);
                             if (it == draft_graphs_.end()) {
                                 ops_->graph_begin(FL.L);
                                 int gid = -1;
                                 try {
-                                    q4_dev_mtp_step(FL, st, h[i & 1], h[(i + 1) & 1]);
+                                    q4_dev_mtp_step(FL, st, h[i & 1], h[(i + 1) & 1], draft_vocab);
                                     ops_->draft_pick(FL.L, da);
                                     gid = ops_->graph_end(FL.L);
                                 } catch (...) {
@@ -2510,11 +2584,11 @@ class dev_backend final : public q4::backend {
                                 ops_->graph_launch(FL.L, it->second);
                             }
                         } else if (graphs_ && n_parts() == 1 && tap_ids_.empty() && !f_.host_sel && !f_.droute &&
-                                   f_.helpers.empty()) {
+                                   f_.helpers.empty() && draft_vocab == 0) {
                             run_mtp_step_gguf(st, i & 1);
                             ops_->draft_pick(FL.L, da);
                         } else {
-                            q4_dev_mtp_step(FL, st, h[i & 1], h[(i + 1) & 1]);
+                            q4_dev_mtp_step(FL, st, h[i & 1], h[(i + 1) & 1], draft_vocab);
                             ops_->draft_pick(FL.L, da);
                         }
                         draft_out_t * dh = draft_h_.as<draft_out_t>();
@@ -2740,12 +2814,15 @@ class dev_backend final : public q4::backend {
                   4 * T * k0 + 4 * (uint64_t) out_cap_ * hp.n_vocab +
                   3ull * hp.n_expert * 48 + 256 +  // (the grouped EXL3 table, q4a_mm_gm)
                   64 * 4 + 16 + 4ull * hp.n_layer_all * hp.n_expert + 1024;  // (the device router's buffers)
-        n.fixed += 4 * q4_dev_forward_arena_floats(hp, Tc_, opt_.n_ctx, mtp_) + 256;
+        n.fixed += 4 * q4_dev_forward_arena_floats(hp, Tc_, opt_.n_ctx, mtp_, compact_moe_) + 256;
         n.fixed += kraw_need_;     // the raw indexer keys' rows (the most the QSA layers can take)
         if (fast_mask_ != 0 && has_gguf_quant_) {
             n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
         n.fixed += (24ull << 20);  // the taps, fast-verify snapshots, graph nodes, and allocator rounding
+        if (!opt_.repeatable && Tc_ >= 512 && ops_->moe_exl3_prefill_built()) {
+            n.fixed += (56ull << 20);  // lazy tc_buf.w16 (64 MiB) + x3_part + CUDA graphs headroom
+        }
         return n;
     }
 
@@ -3239,7 +3316,7 @@ class dev_backend final : public q4::backend {
         std::unordered_set<const uint8_t *> seen;
         auto consider = [&](int dev, const q4_wdesc & down, const q4_wdesc & up, const q4_wdesc & inj,
                             const q4_wdesc & di, int32_t di_lo) {
-            if (q4_hc_site_fusable(down, up, inj, di, di_lo, hc, E) && seen.insert(up.data).second) {
+            if (up.hc_i8 == 0 && q4_hc_site_fusable(down, up, inj, di, di_lo, hc, E) && seen.insert(up.data).second) {
                 jobs.push_back({dev, up});
             }
         };
@@ -3426,7 +3503,8 @@ class dev_backend final : public q4::backend {
                 f.kraw = static_cast<uint8_t *>(tk(kraw_slot_ * (uint64_t) n_s_));
                 ops_->fill(f.L, f.kraw, 0, (size_t) (kraw_slot_ * (uint64_t) n_s_));
             }
-            q4_dev_forward_bind(hp, Tc_, opt_.n_ctx, mtp_, static_cast<float *>(tk(b_arena * sizeof(float))), f.buf);
+            q4_dev_forward_bind(hp, Tc_, opt_.n_ctx, mtp_, static_cast<float *>(tk(b_arena * sizeof(float))), f.buf,
+                                compact_moe_);
             if (rp_on_dev()) {
                 for (int32_t sq = 0; sq < n_s_; ++sq) {
                     P.rp_dev.push_back(static_cast<uint8_t *>(tk(sl_.slot_bytes)));
@@ -3521,7 +3599,7 @@ class dev_backend final : public q4::backend {
                 ops_->fill(f.L, f.kraw, 0, (size_t) (kraw_slot_ * (uint64_t) n_s_));
             }
             q4_dev_forward_bind(tp_plan_.rank_hp, Tc_, opt_.n_ctx, mtp_,
-                                static_cast<float *>(tk(b_arena * sizeof(float))), f.buf);
+                                static_cast<float *>(tk(b_arena * sizeof(float))), f.buf, compact_moe_);
             if (rp_on_dev()) {
                 for (int32_t sq = 0; sq < n_s_; ++sq) {
                     P.rp_dev.push_back(static_cast<uint8_t *>(tk(sl_.slot_bytes)));
@@ -4299,9 +4377,10 @@ class dev_backend final : public q4::backend {
         bool         split = false;
         if (tp_n_ <= 1) {
             q4w_options wo;
-            wo.mtp     = mtp_;
-            wo.embd    = 0;
-            wo.backend = di.backend;
+            wo.mtp        = mtp_;
+            wo.embd       = 0;
+            wo.backend    = di.backend;
+            wo.pack_hc_i8 = want_hc_fuse && std::getenv("MAYA_Q4_NO_HC_I8") == nullptr;
             const q4_mem_need need = dev_need(m_, lay.bytes, kv_bytes);
             if (extra == 0) {
                 split = plan_split(m_, wo, need, knobs, opt_);  // several devices, every weight in VRAM
@@ -4470,8 +4549,9 @@ class dev_backend final : public q4::backend {
         f_.ple_fast  = !opt_.repeatable && ops_->ple_built() && std::getenv("MAYA_Q4_NO_PLE_FAST") == nullptr;
         f_.head_fast = !opt_.repeatable && ops_->head_built() && std::getenv("MAYA_Q4_NO_HEAD_FAST") == nullptr;
         f_.logits    = static_cast<float *>(take(b_logit, "the logits rows"));
-        q4_dev_forward_bind(rhp, Tc_, opt_.n_ctx, mtp_,
-                            static_cast<float *>(take(b_arena * sizeof(float), "the step's scratch")), f_.buf);
+        float * arena_ptr = static_cast<float *>(take(b_arena * sizeof(float), "the step's scratch"));
+        q4_dev_forward_bind(rhp, Tc_, opt_.n_ctx, mtp_, arena_ptr, f_.buf, compact_moe_);
+        f_.arena_end = reinterpret_cast<uint8_t *>(arena_ptr + b_arena);
         if (f_.fast != 0 && has_gguf_quant_) {
             fb_->reserve_fast(0, fast_scratch_floats(hp, Tc_, k0));
         }
@@ -4809,13 +4889,13 @@ class dev_backend final : public q4::backend {
     }
 
     void maybe_promote(int64_t n_inputs) {
-        if (adapt_every_ <= 0 || tiers_ == nullptr || n_inputs <= 0) {
+        if (adapt_every_ <= 0 || tiers_ == nullptr || n_inputs <= 0 || n_inputs >= 512) {
             return;
         }
         const bool    has_profile = !tiers_->profile_in.empty();
         const int32_t base_ev     = has_profile ? std::max<int32_t>(adapt_every_, 64) : adapt_every_;
-        const int32_t eff_ev      = recent_cool_ ? std::min<int32_t>(adapt_every_, 16) : base_ev;
-        const bool    prompt_end  = (!has_profile || recent_cool_) && n_inputs >= 16 && n_inputs < 64;
+        const int32_t eff_ev      = recent_cool_ ? std::min<int32_t>(adapt_every_, has_profile ? 16 : 8) : base_ev;
+        const bool    prompt_end  = (!has_profile || recent_cool_) && n_inputs >= 16 && n_inputs < 512;
         adapt_ticks_ += n_inputs;
         if (!prompt_end && adapt_ticks_ < eff_ev) {
             return;
@@ -4874,8 +4954,14 @@ class dev_backend final : public q4::backend {
                 return;
             }
         }
-        const int32_t eff_sw = window_cool ? std::max<int32_t>(adapt_swaps_, 12)
-                                           : (has_profile ? std::min<int32_t>(adapt_swaps_, 4) : adapt_swaps_);
+        const int32_t eff_sw = (!has_profile && prompt_end)
+                                   ? std::max<int32_t>(adapt_swaps_, 128)
+                                   : ((!has_profile && n_inputs <= 16 && cold)
+                                          ? std::max<int32_t>(adapt_swaps_, 48)
+                                          : (window_cool ? std::max<int32_t>(adapt_swaps_,
+                                                                             (!has_profile && n_inputs <= 16) ? 24 : 12)
+                                                         : (has_profile ? std::min<int32_t>(adapt_swaps_, 4)
+                                                                        : adapt_swaps_)));
         std::vector<q4_expert_tiers::swap_record> swaps;
         const size_t n_swapped = tiers_->promote(L_, &dev_delta, eff_sw,
                                                  f_.helper_of.empty() ? nullptr : &f_.helper_of, &swaps);
@@ -4891,6 +4977,7 @@ class dev_backend final : public q4::backend {
                 }
             }
             refresh_cpu_rpc_mask();
+            refresh_ram_mask();
         }
     }
 
@@ -5131,6 +5218,33 @@ class dev_backend final : public q4::backend {
         (void) pci;
 #endif
         return cpus;
+    }
+
+    void refresh_ram_mask() {
+        if (f_.dev_ram_mask == nullptr || tiers_ == nullptr) {
+            return;
+        }
+        const uint32_t       np = plan_.n_planned, ne = m_.hp().n_expert;
+        std::vector<uint8_t> hmask((size_t) np * (size_t) ne, 0);
+        for (uint32_t il = 0; il < np && il < plan_.dev.layers.size(); ++il) {
+            const auto & et = plan_.dev.layers[il].expert_tier;
+            for (uint32_t e = 0; e < ne && e < et.size(); ++e) {
+                hmask[(size_t) il * (size_t) ne + (size_t) e] = (et[e] != q4w_tier::vram) ? 1u : 0u;
+            }
+        }
+        ops_->copy(L_, f_.dev_ram_mask, hmask.data(), hmask.size());
+        ops_->sync(L_);
+    }
+
+    void setup_ram_mask() {
+        const uint32_t np = plan_.n_planned, ne = m_.hp().n_expert;
+        if (tp_n_ > 1 || n_parts() > 1 || tiers_ == nullptr || (tiers_->n_ram() + tiers_->n_file()) == 0 || np == 0 ||
+            ne == 0) {
+            return;
+        }
+        f_.dev_ram_mask = static_cast<uint8_t *>(ops_->alloc(0, (size_t) np * (size_t) ne, q4_mem::device));
+        allocs_.push_back(f_.dev_ram_mask);
+        refresh_ram_mask();
     }
 
     void refresh_cpu_rpc_mask() {
@@ -5518,6 +5632,7 @@ class dev_backend final : public q4::backend {
     bool                             win_rows_        = false;  // q4_step_win_rows on a verify window
     bool                             graphs_          = false;  // decode steps as captured graphs
     bool                             has_gguf_quant_  = false;  // model has GGUF quantized tensors using fast GEMV scratch
+    bool                             compact_moe_     = false;  // fast EXL3 MoE prefill: omit unused B_XS / B_GU scratch
     uint32_t                         fast_mask_       = 0;
     int                              prefill_mode_    = -1;
     std::map<uint64_t, int>          graphs_map_;               // GGUF single-GPU step shape -> graph handle
@@ -5608,15 +5723,17 @@ class dev_backend final : public q4::backend {
         }
     };
     struct draft_graph_key {
-        int32_t  part       = 0;
-        int32_t  parity     = 0;
-        int32_t  qsa_mp     = 0;
-        uint32_t p_min_bits = 0;
+        int32_t  part        = 0;
+        int32_t  parity      = 0;
+        int32_t  qsa_mp      = 0;
+        uint32_t p_min_bits  = 0;
+        int32_t  draft_vocab = 0;
         bool operator<(const draft_graph_key & o) const {
             if (part != o.part) return part < o.part;
             if (parity != o.parity) return parity < o.parity;
             if (qsa_mp != o.qsa_mp) return qsa_mp < o.qsa_mp;
-            return p_min_bits < o.p_min_bits;
+            if (p_min_bits != o.p_min_bits) return p_min_bits < o.p_min_bits;
+            return draft_vocab < o.draft_vocab;
         }
     };
     bool                                 use_graphs_        = false;

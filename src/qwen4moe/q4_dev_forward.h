@@ -207,6 +207,7 @@ struct q4_fwd {
     uint64_t              kraw_slot = 0;
     std::vector<uint64_t> kraw_off;         // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<float *> buf;              // named scratch, see q4_dev_forward.cpp (q4fwd_buf)
+    uint8_t *            arena_end = nullptr;  // end of contiguous aliased arena (for idle MoE DMA staging)
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
@@ -245,6 +246,7 @@ struct q4_fwd {
     // Zero-copy host-mapped CPU RPC decode offload for RAM-tier K=4 MUL1 MoE experts inside CUDA graphs:
     uint8_t *            dev_cpu_mask = nullptr;  // [n_planned][ne] device byte mask: 1 = RAM expert on CPU
     q4a_moe_cpu_rpc *    cpu_rpc      = nullptr;  // host-mapped doorbell shared with spinning AVX-512 workers
+    uint8_t *            dev_ram_mask = nullptr;  // [n_planned][ne] device byte mask: 1 = non-VRAM expert (Wave-0 priority)
     // multi-slot batched decode (dev_backend::step_batch): empty for single-slot steps; when non-empty (size == st.T),
     // token t belongs to sequence slot b_slot[t] at length b_n0[t] with its per-token q4_step header at b_step(t).
     std::vector<int32_t>  b_slot, b_n0, b_n_pools, b_pool0;
@@ -288,9 +290,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::hparams & hp, int32_t T_cap,
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp);
 // Aliased sub-block scratch arena: persistent residual buffers + one shared overlay for disjoint HC/MTP/Attn/GDN/MoE/PLE
 // sub-blocks. Returns total arena floats, and binds every q4_fwd::buf[0..B_N) into `arena` at 256-byte alignment.
-uint64_t q4_dev_forward_arena_floats(const q4::hparams & hp, int32_t T_cap, int64_t n_ctx, bool mtp);
+uint64_t q4_dev_forward_arena_floats(const q4::hparams & hp, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                     bool compact_moe = false);
 void     q4_dev_forward_bind(const q4::hparams & hp, int32_t T_cap, int64_t n_ctx, bool mtp, float * arena,
-                             std::vector<float *> & out_buf);
+                             std::vector<float *> & out_buf, bool compact_moe = false);
 
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
@@ -311,7 +314,7 @@ uint32_t q4_dev_forward_step_tp_rank(q4_fwd & f, const q4_step & st);
 // One draft step of the MTP block (q4_ref.cpp mtp_step): the record's single input (its token row) with the hc-wide
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to
 // f.logits. The record's cells are the trunk's plus the drafts so far. Needs f.mtp.
-void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out);
+void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out, int32_t draft_vocab = 0);
 
 // Single-rank TP=2 graph-capturable MTP draft step using tp_ar2; returns AR site count.
 uint32_t q4_dev_mtp_step_tp_rank(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out);

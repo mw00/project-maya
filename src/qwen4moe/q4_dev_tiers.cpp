@@ -928,7 +928,7 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
                     (*helper_of)[il][e] >= 0) {
                     continue;  // already resides in helper GPU VRAM
                 }
-                if (heat_[x0 + e] >= 1.5f) {
+                if (heat_[x0 + e] >= 1.0f) {
                     miss_e.emplace_back(heat_[x0 + e], e);
                 }
             }
@@ -946,7 +946,7 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
         for (size_t k = 0; k < np; ++k) {
             const float hh = miss_e[k].first;
             const float hc = vram_e[k].first;
-            if (hh >= hc * 1.25f + 1.5f) {
+            if ((hc <= 0.0f && hh >= 1.0f) || (hh >= 1.5f && hh >= hc * 1.25f + 1.5f)) {
                 cands.push_back({hh - hc, il, miss_e[k].second, vram_e[k].second});
             } else {
                 break;
@@ -981,9 +981,17 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
     }
 
     ops_.sync(l);  // wait for in-flight compute before mutating VRAM/RAM slots
-    std::vector<uint8_t> dirty(tabs_.size(), 0);
-    size_t               done      = 0;
-    uint64_t             stage_off = 0;
+    std::vector<uint8_t>  dirty(tabs_.size(), 0);
+    std::vector<copy_job> backfill;
+    size_t                done      = 0;
+    uint64_t              stage_off = 0;
+    auto                  flush_backfill = [&]() {
+        if (!backfill.empty()) {
+            ops_.sync(l);
+            run_copies(backfill, threads_);
+            backfill.clear();
+        }
+    };
     for (const cand_t & c : cands) {
         const size_t   x0       = (size_t) c.il * n_expert_;
         const size_t   hot_x    = x0 + c.hot_e;
@@ -994,19 +1002,29 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
         }
         const uint64_t lb = layer_bytes_[c.il];
         if (stage_off + lb > promo_stage_bytes_) {
-            ops_.sync(l);  // finish in-flight H2D DMAs before wrapping promo_stage_
+            flush_backfill();
+            ops_.sync(l);  // finish in-flight H2D/D2H DMAs before wrapping promo_stage_
             stage_off = 0;
         }
         uint8_t * slot_stg = promo_stage_ + stage_off;
         stage_off += lb;
-        // Stage promoted expert bytes into pinned promo_stage_, launch async H2D DMA into cold_e's VRAM slot,
-        // and overlap CPU backfill of hot_e's old RAM slot with cold_e from the mapped model file.
+        // RAM<->VRAM swap: D2H resident cold_e from VRAM -> pinned promo_stage_, then H2D hot_e directly from its
+        // pinned RAM slot -> VRAM (zero disk/mmap page faults!), followed by parallel RAM->RAM backfill after sync.
         for (size_t ti : layer_tabs_[c.il]) {
             table &   tb        = tabs_[ti];
             uint8_t * vram_slot = const_cast<uint8_t *>(tb.addr[c.cold_e]);
             uint8_t * stg       = slot_stg + tb.off;
             if (hot_tier == q4w_tier::ram && tb.addr[c.hot_e] != nullptr) {
-                std::memcpy(stg, tb.addr[c.hot_e], (size_t) tb.eb);
+                uint8_t * ram_slot = const_cast<uint8_t *>(tb.addr[c.hot_e]);
+                ops_.copy(l, stg, vram_slot, (size_t) tb.eb);       // D2H: save cold_e from VRAM
+                ops_.copy(l, vram_slot, ram_slot, (size_t) tb.eb);  // H2D: promote hot_e directly from pinned RAM
+                copy_job bj;
+                bj.dst = ram_slot;
+                bj.src = stg;
+                bj.n   = tb.eb;
+                backfill.push_back(bj);
+                tb.addr[c.hot_e]  = vram_slot;
+                tb.addr[c.cold_e] = ram_slot;
             } else {
                 bool read_ok = false;
                 if (!direct_files_.empty() && plan_.m != nullptr) {
@@ -1025,14 +1043,7 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
                 if (!read_ok) {
                     std::memcpy(stg, tb.t->t->data + (uint64_t) c.hot_e * tb.eb, (size_t) tb.eb);
                 }
-            }
-            ops_.copy(l, vram_slot, stg, (size_t) tb.eb);
-            if (hot_tier == q4w_tier::ram) {
-                uint8_t * ram_slot = const_cast<uint8_t *>(tb.addr[c.hot_e]);
-                std::memcpy(ram_slot, tb.t->t->data + (uint64_t) c.cold_e * tb.eb, (size_t) tb.eb);
-                tb.addr[c.hot_e]  = vram_slot;
-                tb.addr[c.cold_e] = ram_slot;
-            } else {
+                ops_.copy(l, vram_slot, stg, (size_t) tb.eb);
                 tb.addr[c.hot_e]  = vram_slot;
                 tb.addr[c.cold_e] = nullptr;
             }
@@ -1057,6 +1068,7 @@ size_t q4_expert_tiers::promote(const q4_launch & l, const std::vector<uint32_t>
         }
         ++done;
     }
+    flush_backfill();
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {
             write_table(l, tabs_[ti]);

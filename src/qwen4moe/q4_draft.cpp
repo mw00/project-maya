@@ -1102,9 +1102,14 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 // experts fit in VRAM, keeping step 0 unconditionally beats discarding it; when experts spill to RAM/SSD,
                 // keep step 0 above a softer floor (0.22) so low-confidence drafts do not trigger extra PCIe misses.
                 if (qm.n_free == 0 && s_.be->supports_fast_verify() && dp_.adapt && dp_.min_p > 0.15f && n_mtp >= 1) {
-                    const auto & bi = s_.be->info();
-                    if (bi.experts_total <= bi.experts_vram || bi.fast_offload) {
+                    const auto & bi        = s_.be->info();
+                    const bool   high_vram = bi.experts_total <= bi.experts_vram || bi.fast_offload ||
+                                             (bi.experts_vram * 4u >= bi.experts_total * 3u);
+                    if (high_vram) {
                         qm.n_free = 1;
+                        if (dp_.min_p > 0.32f) {
+                            qm.p_min = 0.32f;
+                        }
                     } else {
                         qm.p_min_first = std::min(dp_.min_p, 0.22f);
                     }
@@ -1391,7 +1396,9 @@ int32_t spec_decoder::mtp_len(int32_t n) const {
     const int32_t k_max       = std::min<int32_t>(n, SPEC_MAX - 1);
     const bool    fast_v      = s_.be->supports_fast_verify();
     const auto &  bi          = s_.be->info();
-    const bool    has_offload = bi.experts_total > bi.experts_vram && !bi.fast_offload;
+    const bool    high_vram   = bi.experts_total <= bi.experts_vram || bi.fast_offload ||
+                                (bi.experts_vram * 4u >= bi.experts_total * 3u);
+    const bool    has_offload = !high_vram;
     double        s = 0.0, m = -1.0;
     size_t        t_lo = 0, t_hi = 0, any_t = 0;
     for (size_t T = 1; T <= (size_t) SPEC_MAX; ++T) {
@@ -1457,7 +1464,7 @@ int32_t spec_decoder::mtp_len(int32_t n) const {
         }
     }
     const uint64_t period = k_best == 0 ? 8u : 12u;
-    const bool     probe  = mtp_rounds_ % period == (period - 1u);
+    const bool     probe  = (mtp_rounds_ == 3u && k_best == 1) || (mtp_rounds_ % period == (period - 1u));
     if (probe && k_best < k_max) {
         return k_best + 1;
     }

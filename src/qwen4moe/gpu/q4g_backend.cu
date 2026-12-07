@@ -104,7 +104,8 @@ void q4g_exl3_fast_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, c
                       const int32_t * ldys, int32_t n_mat, int ksplit, int32_t * counters, float * partials);
 bool q4g_exl3_tc_supported();
 void q4g_exl3_tc_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, const q4_wdesc * ws, float * const * ys,
-                    const int32_t * ldys, int32_t n_mat, uint16_t * xh, float * xsc);
+                    const int32_t * ldys, int32_t n_mat, uint16_t * xh, float * xsc, uint16_t * w16,
+                    uint64_t cap_w16);
 void q4g_exl3_fast_check();
 // the exact router (gpu/q4g_route.cu)
 void q4g_route(q4g_stream_t s, const q4a_route & a);
@@ -466,6 +467,33 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             } catch (...) {
             }
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        for (size_t d = 0; d < moe_dma_.size(); ++d) {
+            moe_dma_state & st_d = moe_dma_[d];
+            if (st_d.inited) {
+                (void) stream(q4_launch{(int) d, q4_queue_compute});
+                if (st_d.h_meta != nullptr) {
+                    (void) q4g_free_host(st_d.h_meta);
+                }
+                if (st_d.ev_tc != nullptr) {
+                    (void) Q4G(EventDestroy)(st_d.ev_tc);
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (st_d.ev_dma[i] != nullptr) {
+                        (void) Q4G(EventDestroy)(st_d.ev_dma[i]);
+                    }
+                    if (st_d.ev_comp[i] != nullptr) {
+                        (void) Q4G(EventDestroy)(st_d.ev_comp[i]);
+                    }
+                }
+                for (int i = 0; i < 4; ++i) {
+                    if (st_d.ev_ring[i] != nullptr) {
+                        (void) Q4G(EventDestroy)(st_d.ev_ring[i]);
+                    }
+                }
+            }
+        }
+#endif
     }
     void graph_begin(const q4_launch & l) override {
         q4g_ops_base::graph_begin(l);
@@ -518,15 +546,32 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (prefill_fast_ && T >= 16 && q4g_exl3_tc_supported()) {
             const uint64_t xh_f = ((uint64_t) T * (uint64_t) ws[0].n_in + 1u) / 2u;
             const uint64_t sc_o = (xh_f + 3u) & ~(uint64_t) 3u;
-            float *        buf  = x3_buf(l.dev, sc_o + (uint64_t) T + 4u);
-            q4g_exl3_tc_mm(st(l), x, ldx, T, ws, ys, ldys, n_mat, reinterpret_cast<uint16_t *>(buf), buf + sc_o);
+            const uint64_t t_al = ((uint64_t) T + 3u) & ~(uint64_t) 3u;
+            float *        buf  = x3_buf(l.dev, sc_o + 2u * t_al + 4u);
+            uint16_t *     w16  = nullptr;
+            uint64_t       cap  = 0;
+            if (T >= 128) {
+                uint64_t max_w = 0;
+                for (int i = 0; i < n_mat; ++i) {
+                    const uint64_t elems = (uint64_t) ws[i].n_out * (uint64_t) ws[i].n_in;
+                    if (elems > max_w) {
+                        max_w = elems;
+                    }
+                }
+                const uint64_t      req = std::min<uint64_t>(max_w, 16ULL << 20);
+                const q4g_tc_bufs & tb  = tc_buf(l.dev, req, 0, 0, 0, 0, false);
+                w16                     = tb.w16;
+                cap                     = tb.cap_w16;
+            }
+            q4g_exl3_tc_mm(st(l), x, ldx, T, ws, ys, ldys, n_mat, reinterpret_cast<uint16_t *>(buf), buf + sc_o, w16,
+                           cap);
             return;
         }
         int total_blk = 0;
         for (int i = 0; i < n_mat; ++i) {
             total_blk += ws[i].n_out >> 7;
         }
-        const int tc = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+        const int tc = T <= 1 ? 1 : T == 2 ? 2 : T == 3 ? 3 : T <= 4 ? 4 : 8;
         const int ks = q4g_exl3_fast_ksplit(ws[0].n_in, total_blk, n_cu(l.dev), tc);
         int32_t * ct = ks > 1 ? x3_cnt(l.dev, (uint64_t) total_blk) : nullptr;
         const int tn = T < 8 ? T : 8;
@@ -593,6 +638,162 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         float *        fw       = x3_part(l.dev, 2u * n_w);
         a.wts                   = fw;
         a.sorted_wt             = fw + n_w;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (a.phase == 0 && a.n_ram > 0 && a.cpu_mask == nullptr && a.ram_ids != nullptr &&
+            a.ram_gate != nullptr && a.ram_up != nullptr && a.ram_down != nullptr &&
+            a.gate.stride > 0 && a.up.stride > 0 && a.down.stride > 0 && !capturing_) {
+            const auto     al256 = [](uint64_t n) { return (n + 255u) & ~(uint64_t) 255u; };
+            const uint64_t eb_g  = a.gate.stride;
+            const uint64_t eb_u  = a.up.stride;
+            const uint64_t eb_d  = a.down.stride;
+            const uint64_t off_u = al256(eb_g);
+            const uint64_t off_d = off_u + al256(eb_u);
+            const uint64_t eb_t  = off_d + al256(eb_d);
+            // Double-buffer RAM expert DMA across idle arena tail (stage[0], ~36 MiB) + idle tc_buf.w16 (stage[1],
+            // 64 MiB), or split tc_buf.w16 (2 x 32 MiB) when no arena tail is available -> 2 batches, 0 extra VRAM.
+            const q4g_tc_bufs & tb   = tc_buf(l.dev, 32ULL << 20, 0, 0, 0, 0, false);
+            const uint64_t      tc_b = (tb.cap_w16 * sizeof(uint16_t)) & ~(uint64_t) 255u;
+            uint8_t *           stage[2]  = {nullptr, nullptr};
+            uint64_t            buf_b[2]  = {0, 0};
+            if (a.dma_buf != nullptr && a.dma_buf_bytes > 32768u + eb_t && tb.w16 != nullptr && tc_b > 32768u + eb_t) {
+                stage[0] = a.dma_buf;
+                buf_b[0] = a.dma_buf_bytes & ~(uint64_t) 255u;
+                stage[1] = reinterpret_cast<uint8_t *>(tb.w16);
+                buf_b[1] = tc_b;
+            } else if (tb.w16 != nullptr) {
+                const uint64_t hb = ((tb.cap_w16 / 2u) * sizeof(uint16_t)) & ~(uint64_t) 255u;
+                stage[0]          = reinterpret_cast<uint8_t *>(tb.w16);
+                stage[1]          = stage[0] + hb;
+                buf_b[0]          = hb;
+                buf_b[1]          = hb;
+            }
+            if (stage[0] != nullptr && stage[1] != nullptr && buf_b[0] > 32768u + eb_t && buf_b[1] > 32768u + eb_t) {
+                const uint64_t usable[2] = {buf_b[0] - 32768u, buf_b[1] - 32768u};
+                const int      cap[2]    = {(int) std::min<uint64_t>(48u, usable[0] / eb_t),
+                                            (int) std::min<uint64_t>(48u, usable[1] / eb_t)};
+                int            b_off[17];
+                int            n_batches = 0;
+                b_off[0]                 = 0;
+                while (b_off[n_batches] < a.n_ram && n_batches < 16) {
+                    const int c = cap[n_batches & 1];
+                    b_off[n_batches + 1] = std::min(a.n_ram, b_off[n_batches] + c);
+                    ++n_batches;
+                }
+                if (b_off[n_batches] == a.n_ram && n_batches >= 1 && n_batches <= 16) {
+                    moe_dma_state & dm = get_moe_dma(l.dev);
+                    const int       rs = dm.ring_cur;
+                    dm.ring_cur        = (rs + 1) & 3;
+                    if (dm.ring_used[rs]) {
+                        Q4G_CHECK(Q4G(EventSynchronize)(dm.ev_ring[rs]));
+                    }
+                    uint8_t * const d_meta[2] = {stage[0] + usable[0], stage[1] + usable[1]};
+                    // Device metadata layout in d_meta[buf] (32 KiB):
+                    //   [0..255]: sub_mask[256] | [256..2303]: tab_g[256] | [2304..4351]: tab_u[256]
+                    //   [4352..6399]: tab_d[256] | [6400..6655]: vram_mask[256] (in d_meta[0])
+                    constexpr size_t k_tab_b   = 256u * sizeof(const uint8_t *);
+                    constexpr size_t k_batch_h = 256u + 3u * k_tab_b;  // 6400 B per batch
+                    uint8_t * const  h_slot    = static_cast<uint8_t *>(dm.h_meta) + (size_t) rs * k_moe_dma_slot_b;
+                    uint8_t * const  h_vmask   = h_slot;
+                    std::memset(h_vmask, 0, 256u);
+                    for (int e = 0; e < a.ne; ++e) {
+                        h_vmask[e] = 1u;
+                    }
+                    for (int i = 0; i < a.n_ram; ++i) {
+                        const int e = a.ram_ids[i];
+                        if (e >= 0 && e < a.ne) {
+                            h_vmask[e] = 0u;
+                        }
+                    }
+
+                    const q4g_stream_t sc = st(l);
+                    const q4g_stream_t sd = st({l.dev, q4_queue_copy});
+                    Q4G_CHECK(Q4G(EventRecord)(dm.ev_tc, sc));
+                    Q4G_CHECK(Q4G(StreamWaitEvent)(sd, dm.ev_tc, 0));
+
+                    auto issue_dma = [&](int b) {
+                        const int       buf   = b & 1;
+                        const int       i0    = b_off[b];
+                        const int       i1    = b_off[b + 1];
+                        uint8_t * const h_b   = h_slot + 256u + (size_t) b * k_batch_h;
+                        uint8_t * const h_msk = h_b;
+                        const uint8_t ** h_tg = reinterpret_cast<const uint8_t **>(h_b + 256u);
+                        const uint8_t ** h_tu = reinterpret_cast<const uint8_t **>(h_b + 256u + k_tab_b);
+                        const uint8_t ** h_td = reinterpret_cast<const uint8_t **>(h_b + 256u + 2u * k_tab_b);
+                        std::memset(h_b, 0, k_batch_h);
+                        for (int i = i0; i < i1; ++i) {
+                            const int        e     = a.ram_ids[i];
+                            uint8_t * const  dst_e = stage[buf] + (uint64_t) (i - i0) * eb_t;
+                            const uint8_t *  sg    = a.ram_gate[i];
+                            const uint8_t *  su    = a.ram_up[i];
+                            const uint8_t *  sdn   = a.ram_down[i];
+                            h_msk[e]               = 1u;
+                            h_tg[e]                = dst_e;
+                            h_tu[e]                = dst_e + off_u;
+                            h_td[e]                = dst_e + off_d;
+                            if (su == sg + off_u && sdn == sg + off_d && off_u == eb_g && (off_d - off_u) == eb_u) {
+                                Q4G_CHECK(Q4G(MemcpyAsync)(dst_e, sg, (size_t) (off_d + eb_d),
+                                                           Q4G(MemcpyHostToDevice), sd));
+                            } else {
+                                Q4G_CHECK(Q4G(MemcpyAsync)(dst_e, sg, (size_t) eb_g, Q4G(MemcpyHostToDevice), sd));
+                                Q4G_CHECK(
+                                    Q4G(MemcpyAsync)(dst_e + off_u, su, (size_t) eb_u, Q4G(MemcpyHostToDevice), sd));
+                                Q4G_CHECK(
+                                    Q4G(MemcpyAsync)(dst_e + off_d, sdn, (size_t) eb_d, Q4G(MemcpyHostToDevice), sd));
+                            }
+                        }
+                        Q4G_CHECK(Q4G(MemcpyAsync)(d_meta[buf], h_b, k_batch_h, Q4G(MemcpyHostToDevice), sd));
+                        Q4G_CHECK(Q4G(EventRecord)(dm.ev_dma[buf], sd));
+                    };
+
+                    // Kick off Batch 0 (and Batch 1 if present) immediately on copy stream to overlap with VRAM compute!
+                    issue_dma(0);
+                    if (n_batches > 1) {
+                        issue_dma(1);
+                    }
+
+                    // Compute stream: route + full scatter + VRAM experts Stage A & B.
+                    uint8_t * const d_vmask = d_meta[0] + k_batch_h;
+                    Q4G_CHECK(Q4G(MemcpyAsync)(d_vmask, h_vmask, 256u, Q4G(MemcpyHostToDevice), sc));
+                    q4a_moe_exl3_prefill ap1 = a;
+                    ap1.phase                = 1;
+                    ap1.cpu_mask             = nullptr;
+                    q4g_moe_exl3_prefill(sc, ap1);
+
+                    q4a_moe_exl3_prefill av = a;
+                    av.phase                = 4;
+                    av.cpu_mask             = d_vmask;
+                    q4g_moe_exl3_prefill(sc, av);
+
+                    // Compute each staged RAM batch on GDDR7 while copy stream double-buffers ahead.
+                    for (int b = 0; b < n_batches; ++b) {
+                        const int buf = b & 1;
+                        const int i0  = b_off[b];
+                        const int i1  = b_off[b + 1];
+                        Q4G_CHECK(Q4G(StreamWaitEvent)(sc, dm.ev_dma[buf], 0));
+                        q4a_moe_exl3_prefill ab = a;
+                        ab.phase                = 4;
+                        ab.cpu_mask             = d_meta[buf];
+                        ab.gate.table           = reinterpret_cast<const uint8_t * const *>(d_meta[buf] + 256u);
+                        ab.up.table             = reinterpret_cast<const uint8_t * const *>(d_meta[buf] + 256u + k_tab_b);
+                        ab.down.table           = reinterpret_cast<const uint8_t * const *>(d_meta[buf] + 256u + 2u * k_tab_b);
+                        ab.max_tiles            = std::min(a.max_tiles, (i1 - i0) + (int32_t) ((S + 63u) / 64u));
+                        q4g_moe_exl3_prefill(sc, ab);
+                        Q4G_CHECK(Q4G(EventRecord)(dm.ev_comp[buf], sc));
+                        if (b + 2 < n_batches) {
+                            Q4G_CHECK(Q4G(StreamWaitEvent)(sd, dm.ev_comp[buf], 0));
+                            issue_dma(b + 2);
+                        }
+                    }
+                    q4a_moe_exl3_prefill ap3 = a;
+                    ap3.phase                = 3;
+                    q4g_moe_exl3_prefill(sc, ap3);
+                    Q4G_CHECK(Q4G(EventRecord)(dm.ev_ring[rs], sc));
+                    dm.ring_used[rs] = true;
+                    return;
+                }
+            }
+        }
+#endif
         q4g_moe_exl3_prefill(st(l), a);
     }
 
@@ -1240,8 +1441,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
         if (q4g_nv_only && prompt_fast_ && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr && q4g_gdn_wy_tc_supported(a)) {
-            const uint64_t per_ch  = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
-            const uint64_t need_f  = q4a_gdn_wy_floats(a.Hv, a.S, a.seq.T_cap);
+            const uint64_t blk_f   = a.fuse_out != 0u ? 14464ull : q4a_gdn_wy_block(a.S);
+            const uint64_t per_ch  = (uint64_t) a.Hv * blk_f;
+            const uint64_t nch     = (uint64_t) ((a.seq.T_cap + Q4A_GDN_WY_C - 1) / Q4A_GDN_WY_C);
+            const uint64_t need_f  = nch * per_ch;
             const uint64_t req_w   = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
             const uint64_t cap_f   = tb.cap_w16 / 2u;
@@ -1249,6 +1452,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4g_gdn_wy_tc(st(l), a, reinterpret_cast<float *>(tb.w16), cap_f);
                 return;
             }
+        }
+        if (a.fuse_out != 0u) {
+            q4a_gdn c = a;
+            c.fuse_out = 0u;
+            q4g_gdn_conv(st(l), c);
+            q4g_gdn_prep(st(l), c);
+            q4g_gdn_scan(st(l), c);
+            q4g_gdn_out(st(l), c);
+            return;
         }
         q4g_gdn_scan(st(l), a);
     }
@@ -1320,7 +1532,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return p.prim[d];
         }
         if (p.big_n[d] < n) {
-            const uint64_t cap = std::max(n, std::max(p.prim_min * 2u, p.big_n[d] * 2u));
+            const uint64_t cap = n > (1ULL << 20) ? ((n + 65535u) & ~(uint64_t) 65535u)
+                                                  : std::max(n, std::max(p.prim_min * 2u, p.big_n[d] * 2u));
             release(dev, p.big[d], q4_mem::device);
             p.big[d] = nullptr;
             p.big[d] = static_cast<T *>(alloc(dev, (size_t) cap * sizeof(T), q4_mem::device));
@@ -1497,12 +1710,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (b.cap_w16 < w16_cap) {
             release(dev, b.w16, q4_mem::device);
             release(dev, b.w16_lo, q4_mem::device);
-            b.w16     = nullptr;
-            b.w16_lo  = nullptr;
-            b.cap_w16 = 0;
-            b.w16     = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
-            b.w16_lo  = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
-            b.cap_w16 = w16_cap;
+            b.w16        = nullptr;
+            b.w16_lo     = nullptr;
+            b.cap_w16    = 0;
+            b.w16        = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
+            if (need_lo) {
+                b.w16_lo = static_cast<uint16_t *>(alloc(dev, (size_t) w16_cap * sizeof(uint16_t), q4_mem::device));
+            }
+            b.cap_w16    = w16_cap;
+        } else if (need_lo && b.w16_lo == nullptr && b.cap_w16 > 0) {
+            b.w16_lo = static_cast<uint16_t *>(alloc(dev, (size_t) b.cap_w16 * sizeof(uint16_t), q4_mem::device));
         }
         if (b.cap_x16 < need_x16) {
             release(dev, b.x16, q4_mem::device);
@@ -1543,6 +1760,40 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return b;
     }
     std::vector<q4g_tc_bufs> tc_;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static constexpr size_t k_moe_dma_slot_b = 256u + 16u * (256u + 3u * 256u * sizeof(const uint8_t *));
+    struct moe_dma_state {
+        bool        inited       = false;
+        void *      h_meta       = nullptr;
+        q4g_event_t ev_tc        = nullptr;
+        q4g_event_t ev_dma[2]    = {nullptr, nullptr};
+        q4g_event_t ev_comp[2]   = {nullptr, nullptr};
+        q4g_event_t ev_ring[4]   = {nullptr, nullptr};
+        bool        ring_used[4] = {false, false, false, false};
+        int         ring_cur     = 0;
+    };
+    std::vector<moe_dma_state> moe_dma_;
+    moe_dma_state &            get_moe_dma(int dev) {
+        if ((size_t) dev >= moe_dma_.size()) {
+            moe_dma_.resize((size_t) dev + 1u);
+        }
+        moe_dma_state & dm = moe_dma_[(size_t) dev];
+        if (!dm.inited) {
+            (void) stream(q4_launch{dev, q4_queue_compute});
+            Q4G_CHECK(q4g_malloc_host(&dm.h_meta, 4u * k_moe_dma_slot_b));
+            Q4G_CHECK(Q4G(EventCreateWithFlags)(&dm.ev_tc, Q4G(EventDisableTiming)));
+            for (int i = 0; i < 2; ++i) {
+                Q4G_CHECK(Q4G(EventCreateWithFlags)(&dm.ev_dma[i], Q4G(EventDisableTiming)));
+                Q4G_CHECK(Q4G(EventCreateWithFlags)(&dm.ev_comp[i], Q4G(EventDisableTiming)));
+            }
+            for (int i = 0; i < 4; ++i) {
+                Q4G_CHECK(Q4G(EventCreateWithFlags)(&dm.ev_ring[i], Q4G(EventDisableTiming)));
+            }
+            dm.inited = true;
+        }
+        return dm;
+    }
+#endif
     std::vector<int>         cu_;
     scratch_pool<float>      q8_{{}, {}, {}, {}, {}, 65536u, false};
     scratch_pool<float>      x3_{{}, {}, {}, {}, {}, 131072u, false};
