@@ -25,7 +25,7 @@ test_setup_qwen4moe.py):
   - the calibration store (tools/qwen4moe_cal.py, src/qwen4moe/q4_cal.h): its path in the model folder, what this PC
     measured for the file (cal_summary, for the setup's output), and the expert profile a backend learned beside it -
     the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again;
-  - needmorevramog's EXL3 quant of the same model (EXL3_QUANTS, the manifest's "exl3"): offered beside the GGUFs
+  - peasantsmith's EXL3 quant of the same model (EXL3_QUANTS, the manifest's "exl3"): offered beside the GGUFs
     (choices), never suggested; its folder read in place (--model <folder>) with its own n-gram table and MTP block,
     pictures from the GGUFs' projector; its fit from the manifest's byte figures (exl3_facts).
 
@@ -122,7 +122,7 @@ TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
                  "BF16": "BF16"}
-# needmorevramog's EXL3 quant (exllamav3's format; the manifest's "exl3" pins its repo, commit and files): read in place
+# peasantsmith's EXL3 quant (exllamav3's format; the manifest's "exl3" pins its repo, commit and files): read in place
 # by maya-qwen4moe --model <its folder>, whose config.json says quant_method "exl3" - its own n-gram table
 # (ngram_embedding.safetensors) and its MTP block are in that folder, so no --ple, no MTP file and no split parts.
 # Offered beside unsloth's GGUFs (choices), never suggested: plan D7's rule picks among the GGUFs, UD-Q4_K_XL stays the
@@ -466,7 +466,7 @@ def maker(man: dict, key) -> str:
 
 
 def made_by(man: dict, key) -> str:
-    """The quant's kind and maker in words: "unsloth's GGUF quant", "needmorevramog's EXL3 quant"."""
+    """The quant's kind and maker in words: "unsloth's GGUF quant", "peasantsmith's EXL3 quant"."""
     return f"{maker(man, key)}'s {'EXL3' if is_exl3(key) else 'GGUF'} quant"
 
 

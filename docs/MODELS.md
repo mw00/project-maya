@@ -380,7 +380,7 @@ options and what is not in yet.
 | Files | Size | How | Runs on |
 | --- | ---: | --- | --- |
 | [unsloth's GGUF quants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 22 of them (UD-IQ1_S to UD-Q8_K_XL), each with its n-gram table | 21.3 to 62.3 GB | in the setup: `--model qwen4` (suggested for your PC) or e.g. `--model qwen4-ud-q4_k_xl` | NVIDIA from V100, and AMD; the CPU without a supported GPU |
-| [EXL3 4.0 bpw](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw) by needmorevramog, with its own n-gram table and MTP block | 30.9 GB | in the setup: `--model qwen4-exl3-4.0bpw` | NVIDIA from V100, and AMD |
+| [EXL3 4.0 bpw](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw) by peasantsmith, with its own n-gram table and MTP block | 30.9 GB | in the setup: `--model qwen4-exl3-4.0bpw` | NVIDIA from V100, and AMD |
 
 - **The EXL3 quant** is never suggested: pick it by name. Its 20.3 GB of model files go to the GPUs (two GPUs split the
   layers when the files fit them together; else a second GPU holds and computes the experts the first has no room for,

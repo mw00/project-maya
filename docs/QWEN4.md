@@ -96,7 +96,7 @@ neither and the model reads text).
 | **Q8_0** | `qwen4-q8_0` | 38.2 GB | 21.8 GB | 60.0 GB |
 | **UD-Q8_K_XL** | `qwen4-ud-q8_k_xl` | 40.5 GB | 21.8 GB | 62.3 GB |
 | **BF16** | `qwen4-bf16` | 71.9 GB | 41.0 GB | 112.8 GB |
-| **EXL3-4.0bpw** (needmorevramog's EXL3, [below](#the-exl3-quant)) | `qwen4-exl3-4.0bpw` | 20.3 GB | 10.6 GB | 30.9 GB |
+| **EXL3-4.0bpw** (peasantsmith's EXL3, [below](#the-exl3-quant)) | `qwen4-exl3-4.0bpw` | 20.3 GB | 10.6 GB | 30.9 GB |
 
 The engram table is IQ4_NL up to UD-Q4_K_XL (11.5 GB), Q5_1 in the UD-Q5_K ones (15.4 GB), Q8_0 from UD-Q6_K up
 (21.8 GB) and BF16 in the BF16 quant (41.0 GB). Every file is pinned by size and sha256 in
@@ -107,7 +107,7 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 
 ### The EXL3 quant
 
-needmorevramog's [EXL3 4.0 bpw quant](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw) (`7ac74e66`,
+peasantsmith's [EXL3 4.0 bpw quant](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw) (`49567496`,
 Apache-2.0) is an option beside the GGUFs: `--model qwen4-exl3-4.0bpw` (or `--qwen4moe-quant EXL3-4.0bpw`), or its
 row on the Models page. EXL3 is exllamav3's format: 4.0 bits a weight, the head at 8 bits. The setup mirrors its repo
 into `<model folder>/EXL3-4.0bpw/` (every file but the model card, each pinned by size and sha256 in

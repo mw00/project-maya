@@ -345,7 +345,7 @@ class Files(Base):
 
 
 def exl3_setup(root: Path, models_dir: Path, gguf_too: bool = False) -> tuple:
-    """needmorevramog's EXL3 quant as the setup lays it out (<model folder>/EXL3-4.0bpw, read in place with --model
+    """peasantsmith's EXL3 quant as the setup lays it out (<model folder>/EXL3-4.0bpw, read in place with --model
     <its folder>) and its config, maya-qwen4-exl3-4.0bpw.json; gguf_too: UD-Q4_K_XL beside it, with its own config.
     (its config's path, the config, the EXL3 folder)."""
     model = models_dir / "Qwen4-35B-A3B"
@@ -375,7 +375,7 @@ def exl3_setup(root: Path, models_dir: Path, gguf_too: bool = False) -> tuple:
 
 @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
 class Exl3(Base):
-    """needmorevramog's EXL3 quant on the Models page: its folder read in place (--model <folder>), the trained context
+    """peasantsmith's EXL3 quant on the Models page: its folder read in place (--model <folder>), the trained context
     from its config.json, the files it runs from, what deleting it deletes, its fit."""
 
     def test_reading_it(self):
@@ -501,17 +501,17 @@ class Catalog(unittest.TestCase):
         self.assertEqual(len(c), 23)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["needmorevramog"])
+        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["peasantsmith"])
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_exl3_quant(self):
-        """needmorevramog's EXL3 quant: its own row beside unsloth's, by its maker, its size the files the setup
+        """peasantsmith's EXL3 quant: its own row beside unsloth's, by its maker, its size the files the setup
         downloads, its bits; where the setup runs Qwen4 at all (the same engine, the same backends)."""
         r = self.cat(rows=model_pull._qwen4_downloads())["qwen4-exl3-4.0bpw"]
         self.assertEqual((r["name"], r["group"], r["by"], r["size_gb"], r["installed"]),
-                         ("Qwen4-35B-A3B · EXL3 4.0 bpw", "other", "needmorevramog", 30.9, False))
+                         ("Qwen4-35B-A3B · EXL3 4.0 bpw", "other", "peasantsmith", 30.9, False))
         self.assertIn("EXL3, 4.00 bits a weight; text only; one answer at a time", r["note"])
-        rows = dict(self.ROWS, **{"exl3-4.0bpw": {"name": "EXL3-4.0bpw", "download_gb": 30.95, "by": "needmorevramog"}})
+        rows = dict(self.ROWS, **{"exl3-4.0bpw": {"name": "EXL3-4.0bpw", "download_gb": 30.95, "by": "peasantsmith"}})
         self.assertIn("qwen4-exl3-4.0bpw", self.cat("hip", (), rows=rows))
         self.assertEqual(self.cat(ccs=(61,), rows=rows), {})                # (Pascal: before V100, as the GGUFs)
         self.assertEqual(self.cat("metal", (), rows=rows), {})

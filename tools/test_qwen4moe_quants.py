@@ -214,7 +214,7 @@ class Names(unittest.TestCase):
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_exl3_quant(self):
-        """needmorevramog's EXL3 quant: not one of unsloth's GGUFs (not in QWEN4_NAMES, QWEN4_QUANTS or the setup's
+        """peasantsmith's EXL3 quant: not one of unsloth's GGUFs (not in QWEN4_NAMES, QWEN4_QUANTS or the setup's
         QUANT_NAMES), a table of its own with the same kind of names - setup id, full name, config, its name on screen
         as every model's EXL3 quants are, its bits - and the setup knows it by the same names."""
         self.assertEqual(Q.QWEN4_EXL3_QUANTS, ((Q.QWEN4, "exl3-4.0bpw", "EXL3-4.0bpw", "qwen4-exl3-4.0bpw"),))
@@ -233,7 +233,7 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.config_key(config(quant="EXL3-4.0bpw", key=key)), key)
         self.assertEqual(Q.config_label(config(quant="EXL3-4.0bpw", key=key)), "Qwen4-35B-A3B · EXL3 4.0 bpw")
         for text in ("qwen4-exl3-4.0bpw", "QWEN4-EXL3-4.0BPW", "qwen4moe-exl3-4.0bpw", "Qwen4-35B-A3B-EXL3-4.0bpw",
-                     "needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw", "hf.co/needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw"):
+                     "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw", "hf.co/peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"):
             self.assertEqual(Q.resolve(text), (Q.QWEN4, key), text)
         # (not its names: the bare quant name - GLM's EXL3 downloads take that form - nor unsloth's repo with it)
         for text in ("EXL3-4.0bpw", "unsloth/Qwen4-35B-A3B-GGUF:EXL3-4.0bpw", "qwen4-exl3-3.0bpw", "qwen4-exl3"):

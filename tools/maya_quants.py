@@ -7,7 +7,7 @@ bits, the same meaning for every model - XS ~1.6-1.7, S ~2-2.5, M ~3-3.5, L ~4+ 
     configs         maya-minimax-maya-xs.json                       config_stem(family, key)
 
 Qwen4-35B-A3B has no Maya quant: unsloth's 23 GGUFs keep unsloth's names, with no tier ("Qwen4-35B-A3B · UD-Q4_K_XL",
---model qwen4-ud-q4_k_xl, maya-qwen4-ud-q4_k_xl.json - QWEN4_QUANTS), and needmorevramog's EXL3 quant is named as
+--model qwen4-ud-q4_k_xl, maya-qwen4-ud-q4_k_xl.json - QWEN4_QUANTS), and peasantsmith's EXL3 quant is named as
 every model's EXL3 quants are ("Qwen4-35B-A3B · EXL3 4.0 bpw", --model qwen4-exl3-4.0bpw - QWEN4_EXL3_QUANTS).
 
 Every name a quant had before stays an alias, so nothing installed or typed before breaks: a GLM download's name
@@ -322,7 +322,7 @@ def qwen4_key(name: str) -> str | None:
     """The key of unsloth's Qwen4 quant a name gives ("ud-q4_k_xl"), by unsloth's names for it - its file name
     (Qwen4-35B-A3B-UD-Q4_K_XL) or its Hugging Face name ([hf.co/]unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) - or by
     qwen4-<key> / qwen4moe-<key>, any case; None otherwise.  (The setup id: QWEN4_QUANTS.)  The EXL3 quant's
-    ("exl3-4.0bpw") the same way, and by its own Hugging Face name ([hf.co/]needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw)."""
+    ("exl3-4.0bpw") the same way, and by its own Hugging Face name ([hf.co/]peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw)."""
     low = (name or "").strip().lower().removeprefix("hf.co/")
     if low in QWEN4_EXL3_REPOS:
         return QWEN4_EXL3_REPOS[low]
@@ -340,13 +340,13 @@ def qwen4_key(name: str) -> str | None:
 # of a user's own still resolves, is named, is shown and loads - it is just not offered by the setup or the Models page
 QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
                      if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {}))
-# needmorevramog's EXL3 quant of Qwen4-35B-A3B (exllamav3's format; QWEN4_EXL3_REPO at the commit tools/qwen4/
+# peasantsmith's EXL3 quant of Qwen4-35B-A3B (exllamav3's format; QWEN4_EXL3_REPO at the commit tools/qwen4/
 # download.json pins, its "exl3"), read in place by maya-qwen4moe from its folder.  Not one of unsloth's GGUFs, so not
 # in QWEN4_NAMES / QWEN4_QUANTS: a table of its own, (family, key, name, setup id) as QWEN4_QUANTS - its key
 # "exl3-4.0bpw", its name "EXL3-4.0bpw" (--qwen4moe-quant; GLM's EXL3 downloads' form), setup id qwen4-exl3-4.0bpw,
 # config maya-qwen4-exl3-4.0bpw.json, full name Qwen4-35B-A3B-EXL3-4.0bpw, shown as every model's EXL3 quants are
 # ("Qwen4-35B-A3B · EXL3 4.0 bpw", OTHERS).  resolve also takes its Hugging Face name.
-QWEN4_EXL3_REPO = "needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw"
+QWEN4_EXL3_REPO = "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"
 QWEN4_EXL3 = {"exl3-4.0bpw": "EXL3-4.0bpw"}                    # key -> its name
 QWEN4_EXL3_REPOS = {QWEN4_EXL3_REPO.lower(): "exl3-4.0bpw"}    # its Hugging Face name -> key
 QWEN4_EXL3_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_EXL3.items())

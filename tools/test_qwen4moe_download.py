@@ -17,7 +17,7 @@
 #   f. the cache figures follow from the model's shapes (file:line citations to llama.cpp at c1ba741d);
 #   g. the side files Maya's setup downloads from its own repo ("side") are unchanged copies of this repo's: the same
 #      path, size and sha256, both sources' repo and revision recorded;
-#   h. the EXL3 quant ("exl3": needmorevramog's repo at its commit) pins every file of its repo, the setup downloads
+#   h. the EXL3 quant ("exl3": peasantsmith's repo at its commit) pins every file of its repo, the setup downloads
 #      every file the engine reads, and its byte figures add up to its model files (the fit planner's numbers).
 """Checks the Qwen4-35B-A3B download manifest (tools/qwen4/download.json)."""
 
@@ -41,9 +41,9 @@ SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"      # Maya's own copy of the
 SIDE_REVISION = "19701451adf39f4bdb364b020d4141dd9adc4d33"
 STEM = "Qwen4-35B-A3B"
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-# needmorevramog's EXL3 quant ("exl3"): its repo, the commit, and its files there (Hugging Face's listing at it)
-EXL3_REPO = "needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw"
-EXL3_REVISION = "7ac74e663d5610e82ac2de2d77b87141f8d0ef12"
+# peasantsmith's EXL3 quant ("exl3"): its repo, the commit, and its files there (Hugging Face's listing at it)
+EXL3_REPO = "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"
+EXL3_REVISION = "4956749692c274e9d4f11daa78948494be025420"
 EXL3_MAIN = {"model-00001-of-00003.safetensors": 8147658481, "model-00002-of-00003.safetensors": 8419702097,
              "model-00003-of-00003.safetensors": 3743624573}
 EXL3_FILES = sorted(["LICENSE", "README-tokenizer.md", "README.md", "chat_template.jinja", "config.json",
@@ -290,7 +290,7 @@ class Manifest(unittest.TestCase):
 
     # h.
     def test_the_exl3_quant(self):
-        """needmorevramog's EXL3 quant: its repo pinned to a commit, every file of it with a size and a sha256, the
+        """peasantsmith's EXL3 quant: its repo pinned to a commit, every file of it with a size and a sha256, the
         engine's files among those the setup downloads, its byte figures adding up to its model files' sizes and its
         layers' to its trunk's - and none of it in unsloth's sections or the setup's map of them"""
         sec = self.m["exl3"]

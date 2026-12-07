@@ -14,7 +14,7 @@ on a fake install: no network, no GPU, no engine build.
     written once in the data folder and given to the engine at the start (MAYA_Q4_DRAFT_IDS) for auto alone;
   - the routing: a folder holding a Qwen4 MoE GGUF goes to qwen4moe, a Qwen3.8 one routes as before, a dense Qwen4 is
     refused with the detector's line (tools/qwen4moe_detect.py, used as it is);
-  - needmorevramog's EXL3 quant (the manifest's "exl3"): offered beside the GGUFs and never suggested, its names, its
+  - peasantsmith's EXL3 quant (the manifest's "exl3"): offered beside the GGUFs and never suggested, its names, its
     folder found and checked, its files and where they go, the config's arguments (--model <folder>, no --ple or
     --mtp), its fit from the manifest's figures, its tokenizer, a whole setup on a stand-in folder.
 
@@ -1627,11 +1627,11 @@ class Check(TempDir):
 
 
 # ---------------------------------------------------------------------------------------------------- EXL3
-# needmorevramog's EXL3 quant, as tools/qwen4/download.json pins it ("exl3": its repo, commit, files and byte figures),
+# peasantsmith's EXL3 quant, as tools/qwen4/download.json pins it ("exl3": its repo, commit, files and byte figures),
 # grafted onto the fake manifest of unsloth's repo; tools/test_qwen4moe_download.py checks the figures themselves
 EXL3_NAME, EXL3_KEY, EXL3_ID = "EXL3-4.0bpw", "exl3-4.0bpw", "qwen4-exl3-4.0bpw"
-EXL3_REPO = "needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw"
-EXL3_REV = "7ac74e663d5610e82ac2de2d77b87141f8d0ef12"
+EXL3_REPO = "peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"
+EXL3_REV = "4956749692c274e9d4f11daa78948494be025420"
 REAL_EXL3 = json.loads(Q4S.MANIFEST.read_text(encoding="utf-8"))["exl3"]
 EXL3_MAIN = ("model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors",
              "model-00003-of-00003.safetensors")
@@ -1686,7 +1686,7 @@ def tiny_exl3_entry(folder: Path) -> dict:
 
 
 class Exl3(TempDir):
-    """needmorevramog's EXL3 quant of Qwen4-35B-A3B: an option beside unsloth's GGUFs, read in place from its folder."""
+    """peasantsmith's EXL3 quant of Qwen4-35B-A3B: an option beside unsloth's GGUFs, read in place from its folder."""
 
     man = exl3_manifest()
 
@@ -1718,11 +1718,11 @@ class Exl3(TempDir):
             self.assertIsNone(maya.model_option(a), given)
             self.assertEqual(a.qwen4moe_quant, EXL3_KEY)
         self.assertIn("EXL3-4.0bpw", maya.model_option(args(qwen4moe_quant="EXL3-9.9bpw")))   # (the list said)
-        self.assertEqual(maya.model_option(args(model="needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw")), None)
+        self.assertEqual(maya.model_option(args(model="peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw")), None)
         self.assertEqual((Q4S.setup_id(EXL3_KEY), Q4S.config_stem(EXL3_KEY), Q4S.name_of(EXL3_KEY)),
                          (EXL3_ID, "maya-qwen4-exl3-4.0bpw", EXL3_NAME))
         self.assertEqual(Q4S.shown(EXL3_KEY, 30.95), "Qwen4-35B-A3B · EXL3 4.0 bpw (31 GB)")
-        self.assertEqual(Q4S.made_by(self.man, EXL3_KEY), "needmorevramog's EXL3 quant")
+        self.assertEqual(Q4S.made_by(self.man, EXL3_KEY), "peasantsmith's EXL3 quant")
         self.assertEqual(Q4S.made_by(self.man, "ud-q4_k_xl"), "unsloth's GGUF quant")
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d):  # (the picker: suggested by default)
             self.assertEqual(maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768), "ud-q5_k_xl")
@@ -1737,13 +1737,13 @@ class Exl3(TempDir):
         name, mark, note = rows[-1]
         self.assertEqual((name, mark), ("Qwen4-35B-A3B · EXL3 4.0 bpw", None))
         self.assertIn("main file 20.3 GB, its engram table 10.6 GB (in RAM); runs on the GPU at 32K; 31 GB to "
-                      "download (needmorevramog's EXL3 quant)", note)
+                      "download (peasantsmith's EXL3 quant)", note)
         self.assertIn("main file 24.7 GB, its engram table 11.5 GB (in RAM)", dict((r[0], r[2]) for r in rows)[
             "Qwen4-35B-A3B · UD-Q4_K_XL"])                                    # (the GGUFs' rows as before)
         with mock.patch.object(Q4S, "load_manifest", return_value=self.man):
             about = maya.qwen4_about()
         self.assertIn("UD-IQ1_S 21 GB to UD-Q8_K_XL 62 GB), the one that fits this PC suggested, and "
-                      "needmorevramog's EXL3 4.0 bpw quant (31 GB)", about)
+                      "peasantsmith's EXL3 4.0 bpw quant (31 GB)", about)
 
     @PICTURES
     def test_its_files_and_where_they_go(self):
@@ -1962,7 +1962,7 @@ class Exl3(TempDir):
         inst = cfg["installer"]
         self.assertEqual((inst["quant"], inst["qwen4moe_quant"], inst["model_dir"]), (EXL3_NAME, EXL3_KEY, str(self.d)))
         self.assertEqual((Q.config_key(cfg), Q.config_label(cfg)), (EXL3_KEY, "Qwen4-35B-A3B · EXL3 4.0 bpw"))
-        self.assertIn("needmorevramog's EXL3 quant", out)
+        self.assertIn("peasantsmith's EXL3 quant", out)
         self.assertIn("engram table: its own (ngram_embedding.safetensors); MTP: the MTP block of its model files", out)
         self.assertIn("fit: resident", out)
         self.assertTrue((self.home / maya.VERIFIED).is_file())               # (every file's sha256 checked)
