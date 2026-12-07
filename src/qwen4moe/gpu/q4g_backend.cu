@@ -365,12 +365,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         // Pre-allocate Tensor-Core prompt scratch buffers once when VRAM headroom permits so the first prompt does
         // not pay repeated lazy device free (implicit sync) + allocation stalls as tensor shapes grow.
+        // Scale the reserve to free VRAM so tighter 8-12 GB cards do not lose ~208 MiB upfront: >= 4 GiB free keeps
+        // the full ~208 MiB reserve (unchanged on 16-32+ GB cards), 2-4 GiB takes half (~104 MiB), 1-2 GiB takes a
+        // quarter (~52 MiB).
         if (gemmtc_ && ((size_t) dev >= tc_.size() || tc_[(size_t) dev].cap_w16 == 0)) {
             Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
             size_t free_b = 0, total_b = 0;
             if (q4g_gemm_tc_supported() && Q4G(MemGetInfo)(&free_b, &total_b) == Q4G(Success) &&
                 free_b > (1024ULL << 20)) {
-                (void) tc_buf(dev, 32ULL << 20, 16ULL << 20, 32768ULL, 16384ULL, 4ULL << 20, true);
+                const uint64_t div = free_b >= (4096ULL << 20) ? 1ULL : (free_b >= (2048ULL << 20) ? 2ULL : 4ULL);
+                (void) tc_buf(dev, (32ULL << 20) / div, (16ULL << 20) / div, 32768ULL / div, 16384ULL / div,
+                              (4ULL << 20) / div, true);
             }
         }
 #endif
