@@ -1360,7 +1360,7 @@
  "ablate": {
   "_": "Refusal ablation: the model's direction file (a control vector, tools/ablate_fit.py: fitted on UD-Q4_K_XL at layer 26, scale 1.75, thinking off and on pooled) from Maya's own repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once the revision is filled in; with a PLACEHOLDER revision the setup reads the repo's main and checks the file's shape.",
   "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
-  "revision": "PLACEHOLDER",
+  "revision": "4e183f9753879ca1df81ca95f1f9610ab6989be5",
   "folder": "refusal-directions",
   "files": {
    "Qwen4-35B-A3B-refusal-direction.gguf": [
