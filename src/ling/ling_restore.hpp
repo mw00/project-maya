@@ -1056,7 +1056,7 @@ inline bool save_segment_file(const std::string& dir, const std::string& hash16,
 }
 
 // Reads <dir>/segments/<hash16>.seg; verifies magic/version/hash-field/payload
-// size/FNV checksum.  `out` receives the raw payload (use unpack_segment_payload).
+// size/XXH3 checksum.  `out` receives the raw payload (use unpack_segment_payload).
 inline bool load_segment_file(const std::string& dir, const std::string& hash16,
                               std::vector<uint8_t>& out, std::string& err) {
     out.clear();
@@ -1447,7 +1447,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
 }  // namespace detail
 
 // Writes <dir>/ckpt/<rid16>.ckpt atomically.  The rid is the content hash of
-// the checkpoint (same FNV family as RestoreExpect's key check).  `max_dir_bytes`
+// the checkpoint (XXH3, same hash family as RestoreExpect's key check).  `max_dir_bytes`
 // = 0 disables the cap; pass o_.restore_dir_max_mb << 20 from the model.
 inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck,
                                  const RestoreExpect& ex, std::string& err,
