@@ -33,6 +33,10 @@
 #include <utility>
 #include <vector>
 
+namespace q4 {
+class thread_pool;
+}
+
 struct q4_mem_knobs {
     uint64_t              vram_cap = 0;   // device bytes at most (0: no cap)
     std::vector<uint64_t> vram_caps;      // per-device caps when MAYA_Q4_GPU_VRAM_MIB is comma-separated
@@ -43,6 +47,7 @@ struct q4_mem_knobs {
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
+    int                   cpu_ram_experts  = -1;   // -1: auto on discrete GPUs; 0: GPU zero-copy; 1: AVX2/AVX512 CPU lane
     std::string           profile, profile_out;
 
     uint64_t cap_for(int dev) const {
@@ -174,7 +179,7 @@ class q4_expert_tiers {
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
     // past it fails as a refused pin does; tests).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, bool cpu_ram_lane = false);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -270,6 +275,10 @@ class q4_expert_tiers {
     bool     has_unpinned() const { return n_unpinned_ > 0; }
     bool     needs_prepare() const { return ring_slots_ > 0; }
     bool     ring_in_vram() const { return ring_in_vram_; }
+    bool     has_cpu_ram() const { return cpu_ram_lane_ && n_[1] > 0; }
+    bool     compute_cpu_ram(int il, const q4w_layer & L, const int32_t * sel, int64_t T, int64_t k0, int64_t k_il,
+                             const float * cur_h, int64_t E, int64_t nff, float * lane_h,
+                             q4::thread_pool * pool = nullptr) const;
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
@@ -295,8 +304,8 @@ class q4_expert_tiers {
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
         void *                      dtable = nullptr;
         void *                      lane_dtable = nullptr;  // the same with the RAM tier's entries empty (FITQ)
-        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: none)
-        std::vector<const uint8_t *> host_addr;  // WSL2 unpinned RAM tier: host address (empty on other OSes)
+        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: CPU lane or absent)
+        std::vector<const uint8_t *> host_addr;  // host RAM address (WSL2 unpinned or CPU RAM-expert lane)
     };
     const uint8_t * host_ptr(const table & t, size_t e) const {
         return (!t.host_addr.empty() && t.host_addr[e] != nullptr) ? t.host_addr[e] : t.addr[e];
@@ -311,6 +320,7 @@ class q4_expert_tiers {
 
     q4_dev_ops &                          ops_;
     q4w_plan &                            plan_;
+    bool                                  cpu_ram_lane_ = false;
     uint32_t                              n_expert_ = 0, n_planned_ = 0;
     std::vector<table>                    tabs_;
     std::unordered_map<const void *, size_t> by_table_;
