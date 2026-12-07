@@ -353,7 +353,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             pf_span    sp(q, PF_GEMM_GROUP);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
-                if (prompt_fast_ && gemm_k != 1 && xmx && a.T >= 64) {
+                if (prompt_fast_ && gemm_k != 1 && xmx && a.T >= 16) {
                     const size_t need = q4s_xmx_pf_tc_bytes(a);
                     void *       buf  = tc_scratch(l.dev, need);
                     q4s_xmx_pf_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u);
@@ -510,7 +510,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4s_run("hc_up_mix", [&] {
             // a prompt (4.6): the gate rows as the 1-pass F16 XMX GEMM (as CUDA / HIP's tc mixer), then the gated
             // stream mean; the canonical kernel below stays for the short cuts and when the scratch cannot be had
-            if (prompt_fast_ && a.mix.T >= 64 && gemm_env() != 1 && q4s_xmx_ready(q)) {
+            if (prompt_fast_ && a.mix.T >= 9 && gemm_env() != 1 && q4s_xmx_ready(q)) {
                 const size_t need = q4s_xmx_hc_mix_tc_bytes(a.mix);
                 void *       buf  = tc_scratch(l.dev, need);
                 if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
@@ -820,7 +820,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     // below this prompt size the canonical GEMM wins; MAYA_Q4_GPU_GEMM=f16|mma overrides it
-    int                   gemm_mma_min_ = 64;
+    int                   gemm_mma_min_ = 9;
     bool                  fast_         = false;  // this class's decode GEMV (q4fast_*)
     bool                  any_fast_     = false;  // any class enabled (false under --repeatable)
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
