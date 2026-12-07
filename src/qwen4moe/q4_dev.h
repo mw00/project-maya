@@ -49,6 +49,7 @@ enum class q4_mem : uint8_t {
 struct q4_dev_info {
     int         index = 0;
     std::string backend, name, arch;  // "cuda" / "hip" / "sycl" / "emu"; "sm_70", "gfx1151", "bmg_g21", "emu32"
+    std::string pci;                  // PCI bus id "0000:01:00.0" (empty when unavailable)
     int         warp = 32, n_cu = 0;  // the sub-group width the kernels were built for (checked by the probe)
     uint64_t    mem_total = 0, mem_free = 0, max_alloc = 0;  // max_alloc: 4 GiB on Arc A, 2 GiB when not reported
     bool        integrated = false;                          // APU: host memory is device memory (sun)
@@ -67,6 +68,13 @@ enum : int {
 struct q4_launch {
     int dev   = 0;
     int queue = 0;  // q4_queue_compute or q4_queue_copy
+};
+
+struct q4_fitq_repack_job {
+    void *  payload = nullptr;
+    int32_t N       = 0;
+    int32_t K       = 0;
+    int32_t code    = -1;
 };
 
 // Every operation of a GPU backend. A device error throws q4::error naming the call, the code and (for a kernel
@@ -110,9 +118,23 @@ class q4_dev_ops {
     virtual int  graph_end(const q4_launch & l)              = 0;
     virtual void graph_launch(const q4_launch & l, int graph) = 0;
     virtual void graph_free(int graph)                       = 0;  // an unknown handle is ignored
+    // Decode graphs (info().graphs): from seg_begin to seg_end the work queued on l is captured in segments, each
+    // replayed as a graph. A call that cannot be captured - a copy or fill with pageable host memory, a copy between
+    // devices, an event, a sync, an allocation - first ends the open segment: its graph takes the place of the one
+    // made at the same place (key, the segment's index) of an earlier run, its nodes' parameters updated where the
+    // shapes agree (else instantiated anew), and runs; the next segment opens after the call. The same work in the
+    // same order: the same results, with one launch a segment. seg_abort ends a run without running the open
+    // segment (an exception inside it). The defaults run everything eagerly.
+    virtual void seg_begin(const q4_launch & l, int key) { (void) l; (void) key; }
+    virtual void seg_end(const q4_launch & l) { (void) l; }
+    virtual void seg_abort(const q4_launch & l) { (void) l; }
+    virtual uint64_t seg_graphs() const { return 0; }  // segment graphs launched, in all
 
     // ---- kernel families (design section 4; Q4_DEV_FAMILIES below lists them with their argument structs)
     virtual void mm(const q4_launch & l, const q4a_mm & a)             = 0;  // 4.2, 4.3: GEMV (T <= 8) or GEMM
+    // n products (n <= 4) as mm gives them, in one launch where the library can (q4a_mm_multi: canonical GEMVs of one
+    // type and T); the default runs them one after another - the same results either way
+    virtual void mm_multi(const q4_launch & l, const q4a_mm * a, int n);  // (q4_dev_forward.cpp)
     virtual void quant_q8(const q4_launch & l, const q4a_mm & a)       = 0;  // 4.2: int8 blocks of x (q4k_gemv_q8)
     virtual void norm(const q4_launch & l, const q4a_norm & a)         = 0;  // 4.4 (with the RoPE of 4.5)
     virtual void rope(const q4_launch & l, const q4a_rope & a)         = 0;  // 4.5
@@ -144,6 +166,17 @@ class q4_dev_ops {
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
+
+    // Optional load-time FITQ payload repack into warp-tile IMMA order (CUDA sm_80+ fast mode; no-op elsewhere).
+    virtual bool fitq_repack_supported(int dev) const {
+        (void) dev;
+        return false;
+    }
+    virtual void fitq_repack_batch(int dev, const q4_fitq_repack_job * jobs, size_t n_jobs) {
+        (void) dev;
+        (void) jobs;
+        (void) n_jobs;
+    }
 };
 
 // The kernel families of q4_dev_ops with their argument structs, for code that must name every one of them (a test
@@ -289,6 +322,8 @@ namespace q4 {
 // owner adds them there.
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
+    bool               layer_split  = false;          // pipeline layer split across devices (--layer-split)
+    std::vector<int>   layer_cuts;                    // exact first-layer index for each device 1..N-1 (empty: auto/split)
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;
@@ -298,12 +333,33 @@ struct gpu_backend_options {
     bool               repeatable   = false;          // canonical paths only (5.3)
     int                prefill      = -1;             // batched prompt steps (4.7): -1 = with the fast paths, off
                                                       // with --repeatable; 0 / 1 forces it (MAYA_Q4_GPU_PREFILL)
-    bool               graphs       = true;           // capture decode steps (6.3)
+    // decode graphs (6.3; q4_dev_ops::seg_begin): a small step's segments between the host's round trips recorded and
+    // replayed as graphs (whole-step graphs and per-layer graphs are enabled separately on fast paths)
+    bool               graphs       = false;
     uint64_t           vram_reserve = 512ull << 20;   // bytes left free per device
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
-    int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
-    int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
+    int                lane_threads = 0;              // CPU lane threads (0: physical cores - 2)
+    int                cpu_lane     = -1;             // hybrid CPU compute lane on GPU: -1 auto, 0 off, 1 on
+    int                cpu_lane_max_t = 8;            // max step T using CPU lane for non-VRAM experts
+    int                direct_io    = -1;             // Direct I/O SSD reads: -1 auto, 0 off, 1 on
+    int64_t            ple_cache_mb = -1;             // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
+    // KV streaming: the KV pages in pinned RAM (read in place by the GPU) but every sequence's newest kv_resident
+    // cells in VRAM, older pages moving out as it grows. -1 auto (when the plan puts the KV pages in RAM: a long
+    // context VRAM is short for), 0 off (pages in VRAM, or all of them in RAM), 1 on, 2 auto and also where the pages
+    // fit VRAM but not every routed expert does (the room they leave goes to experts)
+    int                kv_streaming = -1;
+    int64_t            kv_resident  = 0;              // cells a sequence keeps in VRAM when streaming (0: 16384)
+    // tensor parallel: the large dense matrices' rows split over the first tp devices (q4w_options::tp); needs
+    // devices with at least tp entries (the routed experts spread over all of them as with expert parallel)
+    int                tp           = 1;
+    // the hot cache (q4_expert_tiers::adapt): after every adapt_every inputs (0: never) up to adapt_swaps experts move
+    // up a tier, RAM to VRAM and drive to RAM, as the routing shows them hot
+    // the expert profile: the hot order the tiers start from (--profile; MAYA_Q4_EXPERT_PROFILE wins), and where the
+    // run's routing counts are written as one when the backend closes (MAYA_Q4_EXPERT_PROFILE_OUT wins); empty: none
+    std::string        profile, profile_out;
+    int64_t            adapt_every  = 16;
+    int                adapt_swaps  = 256;
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

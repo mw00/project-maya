@@ -774,6 +774,136 @@ void scalar_tile(uint32_t type, const uint8_t * w, size_t rb, int64_t nr, const 
 // ===============================================================================================================
 // the generic table
 
+void fitq_tile16_generic(const uint8_t * q256, const float * x, int64_t xs, int64_t T, float * acc16) {
+    for (int64_t t = 0; t < T; ++t) {
+        const float * xt = x + t * xs;
+        float *       at = acc16 + t * 16;
+        for (int r = 0; r < 16; ++r) {
+            const uint8_t * qr = q256 + r * 16;
+            float           a  = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                a += (float) qr[i] * xt[i];
+            }
+            at[r] += a;
+        }
+    }
+}
+
+uint32_t fitq_sreg_generic(const uint32_t * w, int code, int s) {
+    static constexpr uint32_t k0[4]  = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    static constexpr uint32_t k1[4]  = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    static constexpr uint32_t ksy[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
+    if (code < 0) {
+        return w[s];
+    }
+    static constexpr int kS_t[7]  = {8, 10, 12, 14, 16, 20, 24};
+    static constexpr int W_t[7]   = {16, 20, 24, 28, 32, 40, 48};
+    static constexpr int L_t[7]   = {32, 32, 32, 24, 32, 32, 32};
+    static constexpr int kSc_t[7] = {0, 0, 0, 6, 8, 8, 8};
+    static constexpr int f_t[7]   = {0, 0, 0, 2, 2, 3, 4};
+    static constexpr int sc_t[7]  = {0, 0, 0, 1, 1, 4, 4};
+    static constexpr int dl_t[7]  = {0, 0, 0, 4, 4, 7, 3};
+    const int kSc = kSc_t[code];
+    auto win = [&](int nw, int step) -> uint32_t {
+        const int e  = (s + 1) * step;
+        const int B  = 32 * nw;
+        const int b  = ((e - 32) % B + B) % B;
+        const int i0 = b >> 5;
+        const int r  = b & 31;
+        return r == 0 ? w[i0] : ((w[i0] << r) | (w[(i0 + 1) % nw] >> (32 - r)));
+    };
+    if (kSc == 0) {
+        const uint32_t x  = win(W_t[code], kS_t[code]);
+        const uint32_t r1 = x * ksy[s & 3];
+        return (r1 & 0x87878787u) * 0x11u + r1;
+    }
+    const int      wc = 2 * kSc;
+    uint32_t       x  = win(wc, kSc);
+    if (L_t[code] < 32) {
+        x &= (1u << L_t[code]) - 1u;
+    }
+    const uint32_t A  = x * k0[s & 3];
+    uint32_t       cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    if (code != 3) {
+        const uint32_t B = x * k1[s & 3];
+        cv += B & 0x0F0F0F0Fu;
+    }
+    uint32_t fv = 0u;
+    const int f = f_t[code];
+    if (f == 2) {
+        const uint32_t wf = w[wc + (s >> 2)];
+        const int      sh = 2 * (s & 3);
+        fv                = (wf >> sh) & 0x03030303u;
+    } else if (f == 4) {
+        const uint32_t wf = w[wc + (s >> 1)];
+        fv                = (s & 1) ? ((wf >> 4) & 0x0F0F0F0Fu) : (wf & 0x0F0F0F0Fu);
+    } else {
+        const int      g  = s >> 3;
+        const int      m  = s & 7;
+        const uint32_t u0 = w[wc + 3 * g];
+        const uint32_t u1 = w[wc + 3 * g + 1];
+        const uint32_t u2 = w[wc + 3 * g + 2];
+        fv = m == 0 ? (u0 & 0x07070707u)
+           : m == 1 ? ((u0 >> 3) & 0x07070707u)
+           : m == 2 ? (u1 & 0x07070707u)
+           : m == 3 ? ((u1 >> 3) & 0x07070707u)
+           : m == 4 ? (u2 & 0x07070707u)
+           : m == 5 ? ((u2 >> 3) & 0x07070707u)
+           : m == 6 ? (((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u))
+                    : (((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u));
+    }
+    return (uint32_t) sc_t[code] * cv + (uint32_t) dl_t[code] * fv;
+}
+
+void fitq_imma_slab_generic(const uint32_t * slab, int code, int K, const int8_t * xq, int T, int32_t * acc_out,
+                            int row_half) {
+    static constexpr int W_t[7] = {16, 20, 24, 28, 32, 40, 48};
+    const int            W      = (code >= 0 && code < 7) ? W_t[code] : 64;
+    const int            WCH    = W / 4;
+    const int            kt_tot = K / 64;
+    const int            g0     = (row_half == 1) ? 4 : 0;
+    const int            g1     = (row_half == 0) ? 4 : 8;
+    for (int t = 0; t < T; ++t) {
+        std::memset(acc_out + (size_t) t * 128u + (size_t) g0 * 16u, 0, (size_t) (g1 - g0) * 16u * sizeof(int32_t));
+    }
+    uint32_t w[64];
+    for (int kt = 0; kt < kt_tot; ++kt) {
+        const uint32_t * wt = slab + (size_t) kt * (size_t) WCH * 128u;
+        for (int g = g0; g < g1; ++g) {
+            for (int tb = 0; tb < 4; ++tb) {
+                const int lane = 4 * g + tb;
+                for (int c = 0; c < WCH; ++c) {
+                    const uint32_t * p = wt + (size_t) (c * 32 + lane) * 4u;
+                    w[4 * c + 0]       = p[0];
+                    w[4 * c + 1]       = p[1];
+                    w[4 * c + 2]       = p[2];
+                    w[4 * c + 3]       = p[3];
+                }
+                const int col0 = kt * 64 + tb * 16;
+                for (int r = 0; r < 16; ++r) {
+                    uint8_t row16[16];
+                    for (int p = 0; p < 4; ++p) {
+                        const uint32_t q = fitq_sreg_generic(w, code, 4 * r + p);
+                        row16[4 * p + 0] = (uint8_t) (q & 255u);
+                        row16[4 * p + 1] = (uint8_t) ((q >> 8) & 255u);
+                        row16[4 * p + 2] = (uint8_t) ((q >> 16) & 255u);
+                        row16[4 * p + 3] = (uint8_t) ((q >> 24) & 255u);
+                    }
+                    const int row = g * 16 + r;
+                    for (int t = 0; t < T; ++t) {
+                        const int8_t * xp = xq + (size_t) t * (size_t) K + col0;
+                        int32_t        s  = 0;
+                        for (int i = 0; i < 16; ++i) {
+                            s += (int32_t) row16[i] * (int32_t) xp[i];
+                        }
+                        acc_out[t * 128 + row] += s;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void fill_generic(kernel_table & t) {
     t = kernel_table{};
     t.type[wt::F32]  = {fdot<0>, fgemm<0>};
@@ -798,6 +928,8 @@ void fill_generic(kernel_table & t) {
 
     t.quant[(int) act_format::q8_32]  = quant_q8_32_generic;
     t.quant[(int) act_format::q8_256] = quant_q8_256_generic;
+    t.fitq_tile16                     = fitq_tile16_generic;
+    t.fitq_imma_slab                  = fitq_imma_slab_generic;
 }
 
 const uint32_t k_lane_types[] = {wt::F32,    wt::F16,    wt::BF16,    wt::Q8_0,   wt::Q5_1,    wt::IQ4_NL,
@@ -817,6 +949,21 @@ void overlay(lane & L, const kernel_table & isa_t) {
         if (isa_t.quant[f] != nullptr) {
             L.k.quant[f] = isa_t.quant[f];
         }
+    }
+    if (isa_t.fitq_tile16 != nullptr) {
+        L.k.fitq_tile16 = isa_t.fitq_tile16;
+    }
+    if (isa_t.fitq_imma_slab != nullptr) {
+        L.k.fitq_imma_slab = isa_t.fitq_imma_slab;
+    }
+    if (isa_t.fitq_rot_quant != nullptr) {
+        L.k.fitq_rot_quant = isa_t.fitq_rot_quant;
+    }
+    if (isa_t.fitq_swiglu_rot_quant != nullptr) {
+        L.k.fitq_swiglu_rot_quant = isa_t.fitq_swiglu_rot_quant;
+    }
+    if (isa_t.fitq_imma_finish != nullptr) {
+        L.k.fitq_imma_finish = isa_t.fitq_imma_finish;
     }
 }
 

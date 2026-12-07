@@ -37,7 +37,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
+#include <vector>
 #include <string>
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -146,20 +148,16 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 //   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
 // A launch with more than NT threads fails; the launchers launch exactly NT.
 #if !defined(Q4_GPU_SYCL)
-#    define Q4_LAUNCH_BOUNDS(NT) __launch_bounds__(NT)
+#    define Q4_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
 #endif
 
 #if !defined(Q4_GPU_SYCL)
 // Q4_LAUNCH(kernel, grid, block, lds_bytes, stream, args...), in launch code only (never in a kernel body). A template
 // kernel with several template arguments is launched through a function pointer: `auto * k = &my_kernel<128, 4>;`.
 // SYCL launches through q4_sycl.h (q4s_range, q4s_lds_ptr).
-#    if defined(Q4_GPU_EMU)
-#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
-            hipLaunchKernelGGL(kernel, (grid), (block), (smem), (stream), __VA_ARGS__)
-#    else
-#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
-            kernel<<<(grid), (block), (smem), (stream)>>>(__VA_ARGS__)
-#    endif
+// While a run of decode-graph segments is open on the stream (q4g_seg_rec), the launch is recorded, not issued.
+#    define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
+        q4g_launch((kernel), dim3(grid), dim3(block), (size_t) (smem), (stream), __VA_ARGS__)
 
 // The group-local memory of a kernel, 16-byte aligned, in an entry point only: Q4_DYNAMIC_SMEM(unsigned char, lds);
 // then pass lds to the body. Its size is the lds_bytes of the launch (at most Q4_LDS_MAX).
@@ -669,6 +667,415 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 #endif
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// fast-path vector loads, bit-packing and NVIDIA Ampere+ (sm_80+) MMA / async-copy / system-scope helpers.
+// Canonical paths never rely on these; every helper compiles on CUDA sm_70..120, HIP, SYCL and the CPU emulation.
+
+struct q4_u4 {
+    uint32_t x, y, z, w;
+};
+
+struct q4_f4 {
+    float x, y, z, w;
+};
+
+struct q4_i4 {
+    int32_t x, y, z, w;
+};
+
+Q4_DEV q4_u4 q4_ld_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = *reinterpret_cast<const uint4 *>(p);
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const uint4 v = *reinterpret_cast<const uint4 *>(p);
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    q4_u4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV q4_u4 q4_ldg_stream_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    q4_u4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+#elif defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = __ldg(reinterpret_cast<const uint4 *>(p));
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    return q4_ld_u4(p);
+#endif
+}
+
+Q4_DEV q4_u4 q4_ldg_u4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint4 v = __ldg(reinterpret_cast<const uint4 *>(p));
+    return q4_u4{ v.x, v.y, v.z, v.w };
+#else
+    return q4_ld_u4(p);
+#endif
+}
+
+struct q4_u2 { uint32_t x, y; };
+
+Q4_DEV q4_u2 q4_ld_u2(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint2 v = *reinterpret_cast<const uint2 *>(p);
+    return q4_u2{ v.x, v.y };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const uint2 v = *reinterpret_cast<const uint2 *>(p);
+    return q4_u2{ v.x, v.y };
+#else
+    q4_u2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV q4_u2 q4_ldg_u2(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint2 v = __ldg(reinterpret_cast<const uint2 *>(p));
+    return q4_u2{ v.x, v.y };
+#else
+    q4_u2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV float q4_ldg_f32(const float * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV void q4_st_u4(void * p, q4_u4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4 *>(p) = make_uint4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<uint4 *>(p) = make_uint4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV q4_f4 q4_ld_f4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const float4 v = *reinterpret_cast<const float4 *>(p);
+    return q4_f4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const float4 v = *reinterpret_cast<const float4 *>(p);
+    return q4_f4{ v.x, v.y, v.z, v.w };
+#else
+    q4_f4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV void q4_st_f4(void * p, q4_f4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<float4 *>(p) = make_float4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<float4 *>(p) = make_float4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV q4_i4 q4_ld_i4(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const int4 v = *reinterpret_cast<const int4 *>(p);
+    return q4_i4{ v.x, v.y, v.z, v.w };
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const int4 v = *reinterpret_cast<const int4 *>(p);
+    return q4_i4{ v.x, v.y, v.z, v.w };
+#else
+    q4_i4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+Q4_DEV void q4_st_i4(void * p, q4_i4 v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    *reinterpret_cast<int4 *>(p) = make_int4(v.x, v.y, v.z, v.w);
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    *reinterpret_cast<int4 *>(p) = make_int4(v.x, v.y, v.z, v.w);
+#else
+    memcpy(p, &v, sizeof(v));
+#endif
+}
+
+Q4_DEV uint32_t q4_funnelshift_l(uint32_t lo, uint32_t hi, int s) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __funnelshift_l(lo, hi, (unsigned) s);
+#else
+    const int k = s & 31;
+    return k == 0 ? hi : ((hi << k) | (lo >> (32 - k)));
+#endif
+}
+
+Q4_DEV uint32_t q4_byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __byte_perm(a, b, sel);
+#else
+    const uint64_t ab = (uint64_t) a | ((uint64_t) b << 32);
+    uint32_t       r  = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t idx = (sel >> (4 * i)) & 7u;
+        r |= (uint32_t) ((ab >> (8 * idx)) & 0xffu) << (8 * i);
+    }
+    return r;
+#endif
+}
+
+// Fast FP32 -> F16 / BF16 without NaN canonicalisation overhead (for fast paths only)
+Q4_DEV uint16_t q4_f32_to_f16_fast(float f) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __half_as_ushort(__float2half_rn(f));
+#else
+    return q4_f32_to_f16(f);
+#endif
+}
+
+Q4_DEV uint32_t q4_pack_f16x2_fast(float a, float b) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    const uint16_t lo = __half_as_ushort(__float2half_rn(a));
+    const uint16_t hi = __half_as_ushort(__float2half_rn(b));
+    return (uint32_t) lo | ((uint32_t) hi << 16);
+#else
+    return (uint32_t) q4_f32_to_f16(a) | ((uint32_t) q4_f32_to_f16(b) << 16);
+#endif
+}
+
+Q4_DEV uint32_t q4_pack_bf16x2_fast(float a, float b) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (uint32_t) q4_f32_to_bf16(a) | ((uint32_t) q4_f32_to_bf16(b) << 16);
+#endif
+}
+
+Q4_DEV float q4_f16_lo(uint32_t w) {
+    return q4_f16_to_f32((uint16_t) (w & 0xffffu));
+}
+
+Q4_DEV float q4_f16_hi(uint32_t w) {
+    return q4_f16_to_f32((uint16_t) (w >> 16));
+}
+
+Q4_DEV float q4_bf16_lo(uint32_t w) {
+    return q4_as_f32(w << 16);
+}
+
+Q4_DEV float q4_bf16_hi(uint32_t w) {
+    return q4_as_f32(w & 0xffff0000u);
+}
+
+Q4_DEV float q4_expf_fast(float x) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __expf(x);
+#else
+    return q4_expf(x);
+#endif
+}
+
+Q4_DEV float q4_rsqrtf_fast(float x) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return rsqrtf(x);
+#else
+    return 1.0f / q4_sqrtf(x);
+#endif
+}
+
+Q4_DEV float q4_sigmoid_fast(float x) {
+    return 1.0f / (1.0f + q4_expf_fast(-x));
+}
+
+// Hardware float -> int8 round-to-nearest-even via 12582912.0f magic bias (|x| <= 127)
+Q4_DEV uint32_t q4_f2i8_bias(float v) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+    return __float_as_uint(__fadd_rn(v, 12582912.0f));
+#else
+    return q4_as_u32(v + 12582912.0f);
+#endif
+}
+
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#    define Q4_CUDA_MMA_SM80 1
+
+Q4_DEV void q4_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_f16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    q4_mma_f16_m16n8k16(d, a, b[0], b[1]);
+}
+
+Q4_DEV void q4_mma_bf16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_bf16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    q4_mma_bf16_m16n8k16(d, a, b[0], b[1]);
+}
+
+Q4_DEV void q4_ldmatrix4(uint32_t (&r)[4], const void * p) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+Q4_DEV void q4_ldmatrix4_trans(uint32_t (&r)[4], const void * p) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+Q4_DEV void q4_mma_u8s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_mma_s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+Q4_DEV void q4_cp_async16(void * sdst, const void * gsrc, int bytes) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(sdst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(gsrc), "r"(bytes) : "memory");
+}
+
+Q4_DEV void q4_cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+Q4_DEV void q4_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+}
+
+Q4_DEV void q4_cp_async_wait1() {
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+}
+
+Q4_DEV void q4_red_add_i32(int * p, int v) {
+    asm volatile("red.global.add.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV q4_i4 q4_ld_cg_i4(const int * p) {
+    q4_i4 r;
+    asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p)
+                 : "memory");
+    return r;
+}
+
+Q4_DEV void q4_st_cg_i4(int * p, q4_i4 v) {
+    asm volatile("st.global.cg.v4.s32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+Q4_DEV unsigned q4_arrive_acq_rel_u32(unsigned * p, unsigned v) {
+    unsigned old;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
+Q4_DEV void q4_st_release_sys_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV uint32_t q4_ld_acquire_sys_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_gpu_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV void q4_st_release_gpu_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV q4_u4 q4_ld_relaxed_sys_u4(const void * p) {
+    q4_u4 v;
+    asm volatile("ld.relaxed.sys.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_sys_u32(const uint32_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV uint32_t q4_ld_relaxed_sys_u8(const uint8_t * p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+Q4_DEV void q4_st_relaxed_sys_u32(uint32_t * p, uint32_t v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+Q4_DEV void q4_fence_acq_rel_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+Q4_DEV uint32_t q4_atom_cas_gpu_u32(uint32_t * p, uint32_t cmp, uint32_t v) {
+    uint32_t old;
+    asm volatile("atom.relaxed.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(cmp), "r"(v) : "memory");
+    return old;
+}
+
+Q4_DEV uint64_t q4_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+#endif
+
+// whole-warp (32-lane on NVIDIA/RDNA, 64 on gfx9, 16/32 on SYCL) float sum for fast paths
+Q4_DEV float q4_warp_sum_fast(const q4_item & it, float v) {
+    Q4_UNROLL
+    for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
+        v = v + q4_shfl_xor(it, v, o);
+    }
+    return v;
+}
+
 // integer atomics (counters, work queues); never on floats that reach a result
 Q4_DEV int q4_atomic_add(int * p, int v) {
 #if defined(Q4_GPU_SYCL)
@@ -772,13 +1179,13 @@ inline q4g_error_t q4g_free_host(void * p) {
 // hipHostMalloc with hipHostMallocMapped)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif
@@ -799,6 +1206,103 @@ inline q4g_error_t q4g_graph_instantiate(q4g_graph_exec_t * exec, q4g_graph_t gr
 #    else
     return hipGraphInstantiate(exec, graph, nullptr, nullptr, 0);
 #    endif
+}
+
+// the nodes a captured graph holds
+inline size_t q4g_graph_nodes(q4g_graph_t graph) {
+#    if defined(Q4_GPU_EMU)
+    return graph->nodes.size();
+#    else
+    size_t n = 0;
+    if (Q4G(GraphGetNodes)(graph, nullptr, &n) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
+        return 0;
+    }
+    return n;
+#    endif
+}
+
+// An instantiated graph made to run another graph of the same shape (the nodes' parameters updated in place, far
+// cheaper than instantiating); false when the shapes differ (then instantiate the new one)
+inline bool q4g_graph_update(q4g_graph_exec_t exec, q4g_graph_t graph) {
+#    if defined(Q4_GPU_EMU)
+    exec->nodes = graph->nodes;
+    return true;
+#    elif defined(Q4_GPU_CUDA)
+    cudaGraphExecUpdateResultInfo info{};
+    const bool ok = cudaGraphExecUpdate(exec, graph, &info) == cudaSuccess;
+#    else
+    hipGraphNode_t           bad = nullptr;
+    hipGraphExecUpdateResult r   = hipGraphExecUpdateSuccess;
+    const bool               ok  = hipGraphExecUpdate(exec, graph, &bad, &r) == hipSuccess;
+#    endif
+#    if !defined(Q4_GPU_EMU)
+    if (!ok) {
+        (void) Q4G(GetLastError)();
+    }
+    return ok;
+#    endif
+}
+
+// ---- decode graphs (q4g_ctx.cu seg_begin): while a run of segments is open on a queue, the launches on it, and its
+// copies and fills between memory the context allocated, are recorded here instead of issued, with their kernels,
+// shapes and argument bytes. At a cut the context replays the segment's graph of an earlier run when the record is
+// that run's, byte for byte; else it runs the recorded work (captured into the graph once the same record came twice
+// in a row). Issued in the same order with the same arguments either way: the same results.
+struct q4g_seg_rec {
+    q4g_stream_t                       s = nullptr;
+    std::vector<std::function<void()>> run;
+    std::vector<unsigned char>         sig;
+    template <class T> void put(const T & v) {
+        const unsigned char * b = reinterpret_cast<const unsigned char *>(&v);
+        sig.insert(sig.end(), b, b + sizeof(T));
+    }
+};
+
+// this thread's open record (null: none)
+inline q4g_seg_rec *& q4g_seg_cur() {
+    static thread_local q4g_seg_rec * p = nullptr;
+    return p;
+}
+
+#    if defined(__CUDACC__) || defined(__HIP__) || defined(Q4_GPU_EMU)
+template <class K, class... A>
+inline void q4g_launch_now(K k, dim3 g, dim3 b, size_t smem, q4g_stream_t s, A... a) {
+#        if defined(Q4_GPU_EMU)
+    q4emu::launch(k, g, b, smem, s, a...);
+#        else
+    k<<<g, b, smem, s>>>(a...);
+#        endif
+}
+
+template <class K, class... A>
+inline void q4g_launch(K k, dim3 g, dim3 b, size_t smem, q4g_stream_t s, A... a) {
+    q4g_seg_rec * r = q4g_seg_cur();
+    if (r == nullptr || r->s != s) {
+        q4g_launch_now(k, g, b, smem, s, a...);
+        return;
+    }
+    r->put(k);
+    r->put(g);
+    r->put(b);
+    r->put(smem);
+    (r->put(a), ...);
+    r->run.emplace_back([=]() { q4g_launch_now(k, g, b, smem, s, a...); });
+}
+#    endif
+
+// a fill of device memory on s, recorded as a launch is
+inline void q4g_memset_async(void * p, int v, size_t n, q4g_stream_t s) {
+    q4g_seg_rec * r = q4g_seg_cur();
+    if (r == nullptr || r->s != s) {
+        Q4G_CHECK(Q4G(MemsetAsync)(p, v, n, s));
+        return;
+    }
+    r->put('F');
+    r->put(p);
+    r->put(v);
+    r->put(n);
+    r->run.emplace_back([=]() { Q4G_CHECK(Q4G(MemsetAsync)(p, v, n, s)); });
 }
 
 // What the host needs to know about a device to pick kernels and launch shapes.
@@ -851,6 +1355,19 @@ inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
                                  std::to_string(a.maxThreadsPerBlock) + " threads per work-group on this device, not " +
                                  std::to_string(nt));
     }
+}
+
+// Hint CUDA sm_80+ to prefer maximum shared memory carveout (100 KiB on sm_86/sm_89, 164+ KiB on sm_80/sm_90)
+// for high-SMEM Tensor Core kernels so 2-3 CTAs/SM fit instead of being capped at 1 CTA/SM by the default 64 KiB split.
+template <class Kernel>
+inline void q4g_prefer_max_smem(Kernel * kernel) {
+#    if defined(Q4_GPU_CUDA)
+    (void) cudaFuncSetAttribute((const void *) kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+#    else
+    (void) kernel;
+#    endif
 }
 
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an

@@ -1357,6 +1357,554 @@
    ]
   }
  },
+ "exl3": {
+  "_": "EXL3 quants of the same model (exllamav3's format), each from a Hugging Face repo of its own at a pinned commit, read in place by maya-qwen4moe --model <folder> (a folder whose config.json says quantization_config.quant_method \"exl3\"). The engine reads config.json, tokenizer.json, tokenizer_config.json, chat_template.jinja and every *.safetensors of the folder: the model files (\"main\", the weights the GPUs hold) and the quant's own n-gram table (\"ngram\", ngram_embedding.safetensors, kept on the host as a GGUF quant's table is); so no --ple, no MTP file (the MTP block is in the model files) and no split parts. Pictures take the GGUF quants' projector (--mmproj mmproj-F16.gguf, from \"side\"). \"files\": every file of the repo at the revision as {path: [size, sha256]}; the setup mirrors them into <model folder>/<folder>/, all but \"not_downloaded\". \"bytes\": the model files' bytes by part, from their safetensors headers, summing to the files' sizes: the 40 trunk layers' routed experts and everything else of theirs, the MTP block's experts and the rest of it, the token embedding (on the host), the head (lm_head, the final norm and the hyper-connection mixer), the vision tower's tensors (the engine uploads none: pictures come from the mmproj file) and the files' headers. \"layers\": [routed experts, everything else] of each trunk layer. The setup's fit planner counts the vision tower's tensors and the headers with the head, on the GPU: conservative.",
+  "quants": {
+   "EXL3-4.0bpw": {
+    "key": "exl3-4.0bpw",
+    "repo": "needmorevramog/Qwen4-35B-A3B-exl3-4.0bpw",
+    "revision": "7ac74e663d5610e82ac2de2d77b87141f8d0ef12",
+    "license": "Apache 2.0 (LICENSE.qwen4)",
+    "folder": "EXL3-4.0bpw",
+    "about": "exllamav3 1.6.9 (codebook mul1): 4.0 bits a weight, the head (lm_head) 8, the MTP block 4, the vision tower 6; the n-gram table exl3_ngram_trellis with K 4; embed_tokens BF16",
+    "bits": 4.0,
+    "main": [
+     "model-00001-of-00003.safetensors",
+     "model-00002-of-00003.safetensors",
+     "model-00003-of-00003.safetensors"
+    ],
+    "ngram": "ngram_embedding.safetensors",
+    "not_downloaded": {
+     "README.md": "the model card: nothing reads it, and a copy of the folder whose card is another edit of it is used as it is"
+    },
+    "files": {
+     "LICENSE": [
+      11544,
+      "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+     ],
+     "README-tokenizer.md": [
+      7431,
+      "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+     ],
+     "README.md": [
+      3045,
+      "49156d25c5b4f5e1f8d2c1e59eb2074b4085c0e42190760d5092fbfb390ef00e"
+     ],
+     "chat_template.jinja": [
+      11897,
+      "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+     ],
+     "config.json": [
+      4834,
+      "7c102c4acc4e4300ec14cfce56a9324abac04cc34480e49ccb2deb3f78a8f821"
+     ],
+     "configuration.json": [
+      29,
+      "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+     ],
+     "generation_config.json": [
+      201,
+      "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+     ],
+     "merges.txt": [
+      3600846,
+      "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+     ],
+     "model-00001-of-00003.safetensors": [
+      8147658481,
+      "c1fa811f817aae77c91c03ad892272bd0857765366f964d605fdd2e5bc9836e2"
+     ],
+     "model-00002-of-00003.safetensors": [
+      8419702097,
+      "2f1e641ea322da958f0984d0bdc33ef41ac9a23b93796613c4198b49a685734d"
+     ],
+     "model-00003-of-00003.safetensors": [
+      3743624573,
+      "b7f70efe1b5ec8a3c0479f6149f4501e3aaff17ae333a08405c488c837b7d5c2"
+     ],
+     "model.safetensors.index.json": [
+      13810018,
+      "bc0355abfaa33432cd643559eb4cbfd07aee3e63a0beb65cb49f6c5732c8af72"
+     ],
+     "ngram_embedding.safetensors": [
+      10560262040,
+      "9c6fb95f09a28b7678e74ec933a16dc782340b89e8af8067ac9df1a2b36cbbfb"
+     ],
+     "preprocessor_config.json": [
+      476,
+      "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+     ],
+     "processor_config.json": [
+      132,
+      "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+     ],
+     "quantization_config.json": [
+      40520028,
+      "e676f259b75408e0a28ceac74869f0bc0d72c9b7d110b8d21071ee39d8d5eb71"
+     ],
+     "tokenizer.json": [
+      13305274,
+      "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+     ],
+     "tokenizer_config.json": [
+      8645,
+      "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+     ],
+     "video_preprocessor_config.json": [
+      471,
+      "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+     ],
+     "vocab.json": [
+      6970804,
+      "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+     ]
+    },
+    "bytes": {
+     "routed_experts": 16263536640,
+     "trunk_other": 1483214608,
+     "mtp_experts": 406588416,
+     "mtp_rest": 46554920,
+     "token_embd": 1017118720,
+     "output": 517465092,
+     "vision": 559509904,
+     "headers": 16996851
+    },
+    "layers": [
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      78790040
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      36732312
+     ],
+     [
+      406588416,
+      33918752
+     ]
+    ]
+   }
+  }
+ },
+ "_total": "56 files, 992164314720 bytes (992.16 GB) at the revision",
+ "fitq": {
+  "_": "FITQ quants of the same model (Morrowmake's FITQ format, https://github.com/Morrowmake/fitq), each from a Hugging Face repo at a pinned commit (and optional \"hub_folder\" subfolder inside the repo), read in place by maya-qwen4moe --model <folder> (a folder with one *.fitq file). The engine reads config.json, tokenizer.json, tokenizer_config.json, chat_template.jinja and the .fitq file: the model's weights, its n-gram table (\"table_bytes\" of it, kept on the host as a GGUF quant's table is) and its MTP block; so no --ple and no MTP file. \"bytes\" and \"layers\" are the file's parts by role (the header's parts summed; \"headers\": the header and what the engine does not read as a weight), what the fit planner plans the quant with.",
+  "quants": {
+   "FITQ-4.0bpw": {
+    "key": "fitq-4.0bpw",
+    "repo": "peasantsmith/Qwen4-35B-A3B-FITQ",
+    "revision": "8f084fb1dfc024bfffc2cb22fef8618a7b4f9eef",
+    "hub_folder": "Qwen4-35B-A3B-FITQ-4.0bpw",
+    "license": "Apache 2.0 (LICENSE)",
+    "folder": "FITQ-4.0bpw",
+    "about": "Morrowmake's FITQ format, snapshot 1.0: 4.0 bits a weight in the routed experts (t3 to t6 a expert), the attention and linear-attention projections packed, o_proj / out_proj and the head plain8, the router, shared experts and small projections exact (BF16), the n-gram table packedrow t4, the MTP block t4; one file, model.fitq",
+    "bits": 4.0,
+    "main": [
+     "model.fitq"
+    ],
+    "table_bytes": 10560236800,
+    "not_downloaded": {},
+    "files": {
+     "LICENSE": [
+      11544,
+      "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+     ],
+     "chat_template.jinja": [
+      11897,
+      "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+     ],
+     "config.json": [
+      3831,
+      "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+     ],
+     "encoding_qwen4.py": [
+      32745,
+      "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+     ],
+     "fitq_stats.json": [
+      4885511,
+      "7aa6b734e575465c39b93a9ab17ea7741f931b77763d6e53f747923a5c4e3035"
+     ],
+     "generation_config.json": [
+      201,
+      "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+     ],
+     "merges.txt": [
+      3600846,
+      "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+     ],
+     "model.fitq": [
+      30174578560,
+      "ef91c387f3003f36cdcaab18b8b9fbcbb5e8ffcf02da825b2d0b9f2c6a135955"
+     ],
+     "model.fitq.sha256": [
+      77,
+      "95fbf2be5dd15b32cf481525ef284408c6dc2634c68733429c019204ac657f57"
+     ],
+     "preprocessor_config.json": [
+      476,
+      "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+     ],
+     "processing_qwen4.py": [
+      31336,
+      "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+     ],
+     "processor_config.json": [
+      132,
+      "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+     ],
+     "qwen4_detector.py": [
+      7781,
+      "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
+     ],
+     "tiktoken.model": [
+      4827458,
+      "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+     ],
+     "tokenization_qwen4.py": [
+      14766,
+      "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+     ],
+     "tokenizer.json": [
+      13305274,
+      "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+     ],
+     "tokenizer_config.json": [
+      8645,
+      "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+     ],
+     "video_preprocessor_config.json": [
+      471,
+      "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+     ],
+     "vocab.json": [
+      6970804,
+      "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+     ]
+    },
+    "bytes": {
+     "routed_experts": 15652897024,
+     "trunk_other": 2018504792,
+     "mtp_experts": 404324352,
+     "mtp_rest": 46515280,
+     "token_embd": 509056000,
+     "output": 509056256,
+     "vision": 449308352,
+     "headers": 24679704
+    },
+    "layers": [
+     [
+      437895424,
+      51907520
+     ],
+     [
+      437878784,
+      93964440
+     ],
+     [
+      504987648,
+      51906688
+     ],
+     [
+      504987648,
+      52095744
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      504987648,
+      51906688
+     ],
+     [
+      504987648,
+      51906688
+     ],
+     [
+      437878784,
+      52095744
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      437878784,
+      52095744
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      404324352,
+      51906688
+     ],
+     [
+      437878784,
+      52095744
+     ],
+     [
+      437878784,
+      51906688
+     ],
+     [
+      404324352,
+      51906688
+     ],
+     [
+      404324352,
+      51906688
+     ],
+     [
+      437878784,
+      52095744
+     ],
+     [
+      404324352,
+      49809536
+     ],
+     [
+      404324352,
+      49809536
+     ],
+     [
+      370769920,
+      49809536
+     ],
+     [
+      370769920,
+      52095744
+     ],
+     [
+      370769920,
+      46663808
+     ],
+     [
+      370769920,
+      46663808
+     ],
+     [
+      370769920,
+      46663808
+     ],
+     [
+      353992704,
+      47901440
+     ],
+     [
+      320438272,
+      46663808
+     ],
+     [
+      320438272,
+      46663808
+     ],
+     [
+      320438272,
+      46663808
+     ],
+     [
+      320438272,
+      47901440
+     ],
+     [
+      303661056,
+      46663808
+     ],
+     [
+      303661056,
+      46663808
+     ],
+     [
+      303661056,
+      45615232
+     ],
+     [
+      303661056,
+      46852864
+     ],
+     [
+      303661056,
+      43518080
+     ],
+     [
+      303661056,
+      42469504
+     ],
+     [
+      303661056,
+      42469504
+     ],
+     [
+      303661056,
+      45804288
+     ]
+    ]
+   }
+  }
+ },
  "ablate": {
   "_": "Refusal ablation: the model's direction file (a control vector, tools/ablate_fit.py: fitted on UD-Q4_K_XL at layer 26, scale 1.75, thinking off and on pooled) from Maya's own repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once the revision is filled in; with a PLACEHOLDER revision the setup reads the repo's main and checks the file's shape.",
   "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",

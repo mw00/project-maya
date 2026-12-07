@@ -73,6 +73,10 @@ struct cal_record {
 std::string cal_host_key(const std::string & gpu = "", const std::string & driver = "");
 // The same parts as text, for a log line: `cpu=<cpu> ram=<n>GiB gpu=<gpu> driver=<driver>`.
 std::string cal_host_text(const std::string & gpu = "", const std::string & driver = "");
+// Queries the active OS GPU driver version for a GPU backend ("cuda", "hip"), or "" for "cpu"/empty.
+std::string cal_gpu_driver(const std::string & backend_name);
+// Collapses per-device GPU labels into a canonical descriptor (e.g. "RTX 5060 Ti 16GiB sm_120 x2", or "A+B").
+std::string cal_gpu_desc(const std::vector<std::string> & devices);
 
 // A model file's part of a record's key: its file name and byte count, `name.gguf:123456789`, with ' ', '=', '\t'
 // and '|' as '_' (a GGUF's name may hold any of them). A file that cannot be read: `name.gguf:0`.

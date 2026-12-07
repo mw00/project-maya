@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -215,6 +216,15 @@ struct q4_step_input {
     int32_t         flags  = 0;        // q4_step_mtp, q4_step_repeatable; the builder sets embd and tok_rows
 };
 
+// One sequence's metadata within a multi-request batched decode step (T = B independent sequences, 1 token each).
+struct q4_batch_item {
+    int32_t slot     = 0;
+    int32_t n0       = 0;  // sequence length before this token
+    int32_t n_pools  = 0;  // (n0 + 1) / kpool
+    int32_t pool0    = 0;  // n0 / kpool
+    bool    has_host = false;  // true if any KV page of this slot resides in host RAM
+};
+
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
     bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
@@ -256,11 +266,28 @@ class q4_step_builder {
     // not come after the memory's last cell, a slot out of range or a misaligned record.
     q4_step build_draft(q4_cells & mtp_cells, int32_t tok, int32_t pos, int32_t slot, int32_t flags, uint8_t * rec);
 
+    // Packs B independent single-token decode inputs (one per sequence slot) into a single T = B step record for
+    // batched decode: appends each token's cell to seq_cells[b], computes per-sequence RoPE, PLE, and token embedding
+    // rows, fills out_items[0..B-1], and writes any newly completed pool RoPE rows to pool_rope_out[b * n_rot].
+    q4_step build_batch(q4_cells * const * seq_cells, const int32_t * tokens, const int32_t * slots, int32_t B,
+                        int32_t flags, uint8_t * rec, q4_batch_item * out_items, float * pool_rope_out,
+                        bool * any_pool_out = nullptr);
+
     // Fetches into the cache the PLE rows of each candidate token as the next input of `cells` (the decode-path
     // prefetch of 4.10: the top candidates, before sampling). Nothing without PLE or without a cache.
     void prefetch_next(const q4_cells & cells, const int32_t * cand, int n_cand);
 
+    // The byte ranges (offset, bytes) the last build or build_draft wrote: the header, and of every area its rows
+    // and what an earlier build into the same buffer had left past them (zeroed now). A device copy kept equal to the
+    // buffer stays equal when only these are copied (a decode step's record is a few KiB of its 8 MiB).
+    const std::vector<std::pair<uint32_t, uint32_t>> & last_ranges() const { return ranges_; }
+
   private:
+    void begin_record(uint8_t * rec);
+    void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap, bool zero_tail = true);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges_;
+    std::unordered_map<uint32_t, size_t>      fill_;  // per area: the bytes an earlier build may have left nonzero
+    const uint8_t *                           fill_rec_ = nullptr;
     const q4::model &       m_;
     q4_step_options         opt_;
     q4_ple_cache *          ple_ = nullptr;
@@ -316,9 +343,14 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
 // The pages of every sequence slot (3.6): a pool of n_pages pages, and per slot the pages that hold its cells in
 // order (page k holds cells [k*page_cells, (k+1)*page_cells)). The table is what q4a_kv::page_tab mirrors on the
 // device: [n_slots][max_pages], -1 for no page.
+// KV streaming (n_dev < n_pages): pages 0 .. n_dev - 1 are in VRAM, the others in pinned host memory the device reads
+// in place. A slot's newest `window` pages are kept in VRAM: a new page comes from VRAM while there is one, and once a
+// slot holds more than `window` pages its older pages in VRAM move to host pages (take_moves: the (from, to) copies
+// the device makes before the table is uploaded). Without streaming every page is a VRAM page.
 class q4_kv_pages {
   public:
-    q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages);
+    q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages, int32_t n_dev = -1,
+                int32_t window = 0);
 
     // Pages for cells [0, n_cells) of the slot; false, changing nothing, when the pool or the table is short.
     bool reserve(int32_t slot, int64_t n_cells);
@@ -331,12 +363,21 @@ class q4_kv_pages {
     const std::vector<int32_t> & table() const { return tab_; }
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none
     int32_t                      n_pages(int32_t slot) const;
-    int32_t                      n_free() const { return (int32_t) free_.size(); }
+    int32_t                      n_free() const { return (int32_t) (free_.size() + free_host_.size()); }
+    // streaming: the page moves the device makes before the next table upload (cleared by the call)
+    std::vector<std::pair<int32_t, int32_t>> take_moves();
+    int32_t                      n_dev() const { return n_dev_; }
+    int32_t                      n_on_dev(int32_t slot) const;  // the slot's pages in VRAM
     int32_t                      page_cells() const { return page_cells_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
-    std::vector<int32_t> tab_, count_, free_;
+    std::vector<int32_t> tab_, count_, free_;  // free_: VRAM pages (all of them without streaming)
+    std::vector<int32_t> free_host_;           // streaming: host pages
+    int32_t              n_dev_ = 0, window_ = 0;
+    std::vector<std::pair<int32_t, int32_t>> moves_;
     uint64_t             version_ = 0;
+    int32_t take_page(bool host_first);  // a VRAM page while there is one, else a host page (or host first)
+    void    give_page(int32_t p);
 };

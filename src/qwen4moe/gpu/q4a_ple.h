@@ -46,4 +46,5 @@ struct q4a_ple {
     int32_t       ngram = 0;               // the n-gram size: the dilation
     int32_t       hist = 0;                // (kern - 1) * ngram: the history this layer keeps
     float         eps = 1e-6f;             // the model's RMS epsilon
+    uint8_t *     snap_tail = nullptr;     // optional prefill n-1 restore-point slot base (writes T-1 history at st.off)
 };

@@ -306,12 +306,22 @@
     "setting:HY4_KV_MORE",
     "setting:HY4_KV_GROW"
    ],
-   "status": "planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: the GPU backend streams the KV pages (--kv-streaming auto|more|on|off, --kv-resident N; INFO kv_streaming, kv_resident, kv_host_gb): every sequence's newest pages in VRAM, the older in pinned RAM, a layer's region staged in VRAM for a prompt step (and a decode step while it is small), on every GPU's heads with --tp; the same tokens as without it. HY4_KV_MORE: --kv-streaming more / MAYA_Q4_KV_MORE=1 (streaming also where the pages fit but the experts do not). HY4_KV_GROW: n/a here - it changes the answers' last bits (the exact-output rule)",
+   "cuda": "q4_kv_pages (two pools, a window), q4a_page_base, q4fb_kv_stage",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation: the same tokens with and without it, alone and with --tp 2",
+   "qwen4moe": [
+    "--kv-streaming",
+    "--kv-resident",
+    "key:kv_streaming",
+    "key:kv_resident",
+    "key:kv_host_gb"
+   ],
+   "test": [
+    "tests/qwen4moe/test_dev_step.cpp"
+   ]
   },
   {
    "id": "kv-spill",
@@ -594,12 +604,19 @@
     "setting:IK2_VRAM_GB",
     "setting:IK2_TIER_ORDER"
    ],
-   "status": "planned: GPU backend (G12), 3A (Experts in three tiers, VRAM / RAM / SSD, with a hot cache); --expert-cache is accepted and ignored on the CPU path",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: the GPU backend's routed experts take VRAM slots in hot order as the memory plan allows, the rest go to RAM and the drive (q4_dev_tiers.cpp), and the hot cache moves them while running (expert-hot-cache row); a share is set with MAYA_Q4_GPU_EXPERTS_VRAM=P (percent) or MAYA_Q4_GPU_VRAM_MIB; INFO expert_slots / ram_slots. The other engines' flags (--vram-experts, --expert-vram-gib, --cache-gb ...) are not offered; --expert-cache is accepted and ignored",
+   "cuda": "q4_mem_plan, q4w_upload's slot pool (q4_dev_tiers.cpp, q4_dev_weights.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "qwen4moe": [
+    "env:MAYA_Q4_GPU_EXPERTS_VRAM",
+    "env:MAYA_Q4_GPU_VRAM_MIB"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_tiers.cpp"
+   ]
   },
   {
    "id": "expert-ram-tier",
@@ -621,12 +638,18 @@
     "setting:IK2_PIN_CAP_GB",
     "setting:IK2_HEADROOM_MB"
    ],
-   "status": "planned: GPU backend (G12), 3A (RAM-tier caps --pin-ram-gib, --ram-cap-gib, --expert-vram-gib); the CPU path holds every expert in RAM (INFO ram_slots=experts)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: the RAM tier pins the experts VRAM leaves (in hot order, within the OS pin budget; the drive past it), read in place by the GPU; MAYA_Q4_GPU_EXPERTS_RAM=P caps it (tests); --pin-ram-gib / --ram-cap-gib and the other engines' RAM knobs are not offered",
+   "cuda": "q4_expert_tiers (q4_dev_tiers.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "qwen4moe": [
+    "env:MAYA_Q4_GPU_EXPERTS_RAM"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_tiers.cpp"
+   ]
   },
   {
    "id": "expert-in-place",
@@ -712,12 +735,22 @@
     "setting:DS4_RECENT",
     "setting:MAYA_DS4_RECENT_FIT"
    ],
-   "status": "planned: GPU backend (G12), 3A (a hot cache)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: the hot cache (--adapt-every N, --adapt-swaps M, --no-promote; on by default where experts live outside VRAM): every N inputs the experts the routing shows hot move up a tier, RAM to VRAM (a swap through a device scratch, queued on the compute queue) and the drive to RAM, the colder ones down; the kernels read the same bytes elsewhere, so the same tokens (q4_expert_tiers::adapt). INFO hot_cache, STAT promo. mm3's --promote-lag, GLM's eviction and the other engines' recent-window knobs are their own tunings",
+   "cuda": "q4_expert_tiers::adapt (q4_dev_tiers.cpp), called after an append (q4_dev_backend.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "one RTX 5060 Ti (the FITQ quant, 2,937 experts in RAM: decode 13.5 to 18.0 tokens/s; the UD-Q4_K_XL GGUF 6.8 to 8.9), the same tokens; the emulation (VRAM, RAM and drive tiers, rows bit for bit after the moves)",
+   "qwen4moe": [
+    "--adapt-every",
+    "--adapt-swaps",
+    "--no-promote",
+    "key:hot_cache",
+    "key:promo"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_tiers.cpp"
+   ]
   },
   {
    "id": "expert-profile",
@@ -736,15 +769,18 @@
     "setting:IK2_WARM",
     "branch:maya.py:add_profile"
    ],
-   "status": "planned: GPU backend (G12), 3A (an expert profile / hot seed; data/expert-profile-qwen4moe.bin from --profile-run / --profile-out, Step 9 row k); --profile is accepted and ignored on the CPU path",
+   "status": "partial: --profile <file> seeds the GPU backend's hot order (MAYA_Q4_EXPERT_PROFILE wins), and with a calibration store the run's routing counts are written beside it as the learned profile (expert-profile[-<quant>].bin) that the setup names next time; a profile of another shape is left out with a note. --profile-run / --profile-out over a corpus and --expert-profile-save-every are not built",
    "qwen4moe": [
     "--profile"
    ],
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "q4_expert_hot_order, q4_expert_profile_write (q4_dev_tiers.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "test": [
+    "tests/qwen4moe/gpu/test_tiers.cpp"
+   ]
   },
   {
    "id": "expert-tier-stats",
@@ -766,7 +802,7 @@
     "key:ahead_hit",
     "key:ahead_pf"
    ],
-   "status": "partial: DONE's fields 9 and 10 carry the expert-cache hits and lookups and are tested (tests/qwen4moe/test_serve.cpp); STAT's vram_hit, ram_fetch, disk, promo, vram_used and ram_used come with the expert tiers: GPU backend (G12), 3A",
+   "status": "partial: DONE's fields 9 and 10 carry the drive ring's hits and lookups and STAT promo the experts the hot cache moved a token (with the hot cache on); STAT's vram_hit, ram_fetch, disk, vram_used and ram_used are not sent yet",
    "note": "PROTOCOL.md 10.3 lists the STAT tier keys",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
@@ -821,12 +857,18 @@
     "flag:--expert-cache-remote-placement",
     "key:gpus"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: experts split across GPUs, as maya-ik2 does with --gpus N)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: --gpus 0,1 places every routed expert in a VRAM slot of one of the GPUs, each layer's spread evenly, and each GPU computes the experts it holds, its K-split chosen for the whole step (q4a_mm::ks_tiles) so the bits are one GPU's; INFO gpus=N and the description name what each further GPU holds. maya's --expert-cache-device1..3 and remote placement are GLM's own placement knobs",
+   "cuda": "expert parallel (q4w_options::ep_budget, q4_fwd_ep)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation: the same tokens as one GPU (4K prompt; a served conversation with MTP drafts)",
+   "qwen4moe": [
+    "--gpus"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "pcie-cpu-split",
@@ -1121,15 +1163,18 @@
     "flag:--device",
     "branch:maya.py:choose_gpus"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: qwen4moe's own --gpus takes the list the setup writes) and 3B; --gpus is accepted and ignored on the CPU path",
+   "status": "done: --gpus lists the GPU backend's devices (q4_main.cpp); with two or more the routed experts spread over them (expert parallel) and --tp N splits the heads over the first N (tensor-parallel row); maya.py writes --gpus 0..N-1 for a config with two or more GPUs (tools/qwen4moe_setup.py engine_args); INFO gpus",
    "qwen4moe": [
     "--gpus"
    ],
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "expert parallel and tensor parallel over the listed devices (q4_dev_backend.cpp, q4_dev_forward.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation: one GPU, --gpus 0,1 and --tp 2 the same greedy tokens",
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "layer-split",
@@ -1165,12 +1210,18 @@
     "flag:--tp-ffn-rows",
     "setting:IK2_TP"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: --tp N over the first N of --gpus splits the heads - every attention layer's query and kv heads and every gated DeltaNet layer's key heads with the value heads that read them - each GPU with its heads' projections, K/V pages and recurrent state, the outputs gathered in head order (the same bits as one GPU); the output head splits by rows; KV streaming, state save / load, prefix reuse and restore points work on every GPU's heads. EXL3 projections split by heads too (whole 128-row blocks of tiles, their svh). Where the heads cannot split (they do not divide) the large dense matrices split by rows instead. The main GPU is the first of --gpus (no --main-gpu flag); --tp-chunk / --tp-ffn-rows / IK2_TP are other engines' own tunings of their splits",
+   "cuda": "head-split layers (q4_fwd_htp, attn_heads / gdn_heads, per-GPU local layouts) and row-split products (q4_tp_split, mm_split)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA; the FITQ quant and the UD-Q4_K_XL GGUF: the same greedy tokens as one GPU, with KV streaming, MTP drafting, prefix reuse and --parallel 2; KLD 0.0616, one GPU's to the last digit) and the emulation (bit-identical rows and state records)",
+   "qwen4moe": [
+    "--tp"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "expert-parallel",
@@ -1181,12 +1232,18 @@
     "setting:IK2_EP",
     "setting:IK2_EP_SPLIT"
    ],
-   "status": "planned: GPU backend (G12), 3A (Multi-GPU: expert-parallel prefill --ep, as maya-ling)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: expert parallel is on whenever --gpus names two GPUs or more, for the prompt and for decode (q4_fwd_ep): each GPU computes the routed experts it holds; ling's --ep / --no-ep switch is not needed (one GPU: --gpus 0)",
+   "cuda": "q4_fwd_ep, ep_launch (q4_dev_forward.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "qwen4moe": [
+    "--gpus"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "gpu-auto-sort",
@@ -1217,7 +1274,7 @@
     "branch:maya.py:needs_link_calibration",
     "branch:serve/server.py:ds4_one_gpu_switch_note"
    ],
-   "status": "planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in",
+   "status": "planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in. Not buildable on the development PC (NVIDIA only, no ROCm): the GPU library is one vendor's per process (gpu/q4g_ctx.cu), a mixed run needs both in one",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
@@ -1301,12 +1358,21 @@
     "setting:MAYA_MM3_GRAPH",
     "setting:IK2_GRAPH"
    ],
-   "status": "planned: GPU backend (G12), 3A (CUDA graphs for decode)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: decode graphs (--graph, gpu_backend_options::graphs; ling's --no-graph taken too): a small step's segments between the host's round trips recorded with their argument bytes and replayed as CUDA / HIP graphs when they match an earlier step's (captured and updated in place when the same record comes twice), the same results; INFO graphs. Off by default: on two RTX 5060 Ti decode waits on its routing round trips, not on launches, and graphs are not faster there (docs/qwen4moe/FITQ.md 5). No STAT graphs / launches keys",
+   "cuda": "ops seg_begin / seg_end (gpu/q4g_ctx.cu), the launch recorder (gpu/q4_gpu.h q4g_seg_rec)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation: graphs on and off the same tokens; the emulation's rows bit for bit",
+   "qwen4moe": [
+    "--graph",
+    "--no-graph",
+    "key:graphs",
+    "env:MAYA_Q4_GPU_GRAPHS"
+   ],
+   "test": [
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "watchdog",
@@ -1344,7 +1410,7 @@
     "branch:maya.py:hy4_both_drafters",
     "branch:serve/server.py:speculation_modes"
    ],
-   "status": "partial: --drafting auto|on|off|mtp|lookup|mtp+lookup is built (INFO spec, mtp, lookup; the stderr line drafting: <choice> - <why>); auto measures every choice on --draft-ids / MAYA_Q4_DRAFT_IDS and keeps the winner in the cal-file. The server does not send draft ids yet, so auto without them is off on the CPU reference: 3A (--drafting auto measured on Qwen4 request ids; PROTOCOL.md 8.1)",
+   "status": "partial: --drafting auto|on|off|mtp|lookup|mtp+lookup is built (INFO spec, mtp, lookup; the stderr line drafting: <choice> - <why>); auto measures every choice on --draft-ids / MAYA_Q4_DRAFT_IDS and keeps the winner in the cal-file, and without ids drafts on a GPU backend (MTP) and not on the CPU reference (the backend's name is the real one since the qwen4moe-fitq branch). The server does not send draft ids yet: 3A (--drafting auto measured on Qwen4 request ids; PROTOCOL.md 8.1)",
    "qwen4moe": [
     "--drafting",
     "--draft-ids",
@@ -1356,7 +1422,7 @@
     "tests/qwen4moe/test_draft.cpp",
     "tools/test_qwen4moe_hw_validate.py"
    ],
-   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "cuda": "the same choice with the backend's name (q4_main.cpp, q4_draft_cal.cpp)",
    "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
    "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
    "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
@@ -1379,7 +1445,7 @@
     "setting:MAYA_GLM_SPEC_WIN",
     "setting:HY4_MTP_*"
    ],
-   "status": "partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes",
+   "status": "done: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts) on the CPU reference and the GPU backend (q4_dev_mtp_step), the same greedy tokens as without drafts; a --mtp-check mode is not built",
    "qwen4moe": [
     "key:mtp",
     "gen:spec_mtp",
@@ -1389,11 +1455,11 @@
     "tests/qwen4moe/test_draft.cpp",
     "tools/test_qwen4moe_hw_validate.py"
    ],
-   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "cuda": "the MTP block's step (q4_dev_forward.cpp mtp_block, q4_dev_backend.cpp draft)",
    "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
    "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
    "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation: a served conversation with MTP drafts and prefix reuse, the same tokens on one GPU, --gpus 0,1 and --tp 2"
   },
   {
    "id": "lookup-drafting",
@@ -1605,15 +1671,18 @@
     "branch:maya.py:check_parallel",
     "branch:maya.py:parallel_ok"
    ],
-   "status": "planned: GPU backend (G12), 3A (--parallel, several requests at once; batched rows per part) and 3B (maya.py: parallel); --parallel N is accepted today and runs one conversation (a NOTE says so)",
+   "status": "done: --parallel N runs N conversations at once on the CPU and GPU backends (one sequence each, batched steps; INFO multi, GEN rid); the same greedy tokens as one at a time (two RTX 5060 Ti, --parallel 2). maya.py's parallel checks and the GLM row knobs are other engines'",
    "qwen4moe": [
     "--parallel"
    ],
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "sequences in their own slots (q4_dev_backend.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ]
   },
   {
    "id": "sampling",
@@ -1802,12 +1871,23 @@
     "gen:cvec",
     "key:cvec"
    ],
-   "status": "planned: 3A (control vectors, cvec)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "done: a control vector from llama.cpp's controlvector GGUF (--control-vector FILE, --control-vector-scaled FILE:SCALE, --control-vector-layer-range A B; GEN cvec=0|1; INFO cvec), added or projected on every residual stream after each steered layer's FFN write, on the CPU reference and the GPU backend (q4fb_steer: q4_steer.h's arithmetic in its order, the GPU's rows within the F32 bar of the CPU's); a request without cvec=1 reads exactly as without the file",
+   "cuda": "q4fb_steer (gpu/q4g_backend.cu), applied in the step (q4_dev_forward.cpp steer)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant) and the emulation: a random control vector changes the answer with cvec=1, cvec=0 is the plain run's tokens",
+   "qwen4moe": [
+    "--control-vector",
+    "--control-vector-scaled",
+    "--control-vector-layer-range",
+    "key:cvec",
+    "gen:cvec"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_backend.cpp"
+   ]
   },
   {
    "id": "ablation",
@@ -1868,19 +1948,22 @@
     "setting:MAYA_VIDEO_MAX_FRAMES",
     "branch:serve/server.py:vision_plan"
    ],
-   "status": "partial: the Qwen3-VL tower and the mmproj reader are built on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp) and oracle-tested against libmtmd (tests/qwen4moe/test_vision.cpp); the engine takes no --vision / --mmproj, INFO sends vision=none and GENI is refused (q4_serve.cpp), and the tower's VRAM (vision_room, --vision-gpu) and video are 3A (Vision), 4.9",
+   "status": "partial: pictures in a chat with --mmproj (INFO vision=qwen4moe and its geometry; GENI with an MMI1 file): the Qwen3-VL tower runs on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp, oracle-tested against libmtmd) and its rows go to the CPU or the GPU backend as embedding inputs with their M-RoPE positions (the GPU's rows within the F32 bar of the CPU's). The tower on the GPU (vision_room, --vision-gpu) and video are not built",
    "qwen4moe": [
+    "--mmproj",
+    "key:vision",
     "code:src/qwen4moe/q4_vision.h:class vision_tower",
     "file:src/qwen4moe/q4_mmproj.cpp"
    ],
    "note": "video goes through the same tower (3A); vision_lend is the row vision-lend",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "cuda": "embedding-row steps (q4_dev_backend.cpp append, q4_dev_forward.cpp run); the tower: CPU",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "tested_on": "two RTX 5060 Ti (the FITQ quant, mmproj-BF16.gguf): a red and a green picture named right on one GPU and with --tp 2; the emulation",
    "test": [
-    "tests/qwen4moe/test_vision.cpp"
+    "tests/qwen4moe/test_vision.cpp",
+    "tests/qwen4moe/gpu/test_backend.cpp"
    ]
   },
   {
@@ -1952,12 +2035,18 @@
     "flag:--score",
     "flag:--write-ref"
    ],
-   "status": "planned: GPU backend (G12) where the model is; 3A (--ppl and --kld on the real model in Step 8, against llama.cpp c1ba741d); D3: check modes may follow the merge",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "status": "partial: --kld <file> scores the model's logits against a reference's (KLD mean, median, p99, top-1, PPL) on the CPU and GPU backends (FITQ 4.0 bpw: KLD 0.0616 vs BF16 on two RTX 5060 Ti); --ppl, --kld-save, --kld-topk, --score / --write-ref are not built",
+   "cuda": "the forward's logits rows (q4_modes.cpp)",
    "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "tested_on": "two RTX 5060 Ti (CUDA, the FITQ 4.0 bpw quant and the UD-Q4_K_XL GGUF) and the emulation",
+   "qwen4moe": [
+    "--kld"
+   ],
+   "test": [
+    "tests/qwen4moe/test_qmodes.cpp"
+   ]
   },
   {
    "id": "dump-logits",

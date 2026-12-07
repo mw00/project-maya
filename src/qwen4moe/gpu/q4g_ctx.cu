@@ -16,9 +16,16 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <string>
 #include <utility>
+
+#if defined(__linux__) && defined(Q4_GPU_CUDA)
+#    include <sys/mman.h>
+#    include <sys/syscall.h>
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -74,6 +81,52 @@ bool read_u64(const std::string & path, uint64_t & v) {
 }
 #endif
 
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+// NUMA-interleaved host-pinned/mapped allocation for large pools (>= 16 MiB) on multi-socket systems so CPU AVX-512
+// lanes read RAM-tier weights across all memory channels instead of saturating a single socket.
+void * q4g_numa_alloc_host(size_t n, bool mapped) {
+    if (n < (16ull << 20)) {
+        return nullptr;
+    }
+    const auto nodes = q4::os::numa_nodes();
+    if (nodes.size() < 2) {
+        return nullptr;
+    }
+    uint64_t nodemask = 0u;
+    int      n_bits   = 0;
+    for (const q4::os::numa_node & nd : nodes) {
+        if (nd.id >= 0 && nd.id < (int) (sizeof(nodemask) * 8)) {
+            nodemask |= ((uint64_t) 1u << nd.id);
+            ++n_bits;
+        }
+    }
+    if (n_bits < 2) {
+        return nullptr;
+    }
+    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    (void) madvise(p, n, MADV_NOHUGEPAGE);
+    constexpr int k_mpol_interleave = 3;
+    if (syscall(SYS_mbind, p, n, k_mpol_interleave, &nodemask, (size_t) (sizeof(nodemask) * 8), (size_t) 0u) != 0) {
+        munmap(p, n);
+        return nullptr;
+    }
+    volatile char * vp = static_cast<volatile char *>(p);
+    for (size_t off = 0; off < n; off += 4096u) {
+        vp[off] = 0;
+    }
+    const unsigned int flags = Q4G(HostRegisterPortable) | (mapped ? Q4G(HostRegisterMapped) : 0u);
+    if (Q4G(HostRegister)(p, n, flags) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
+        munmap(p, n);
+        return nullptr;
+    }
+    return p;
+}
+#endif
+
 }  // namespace
 
 struct q4g_ops_base::impl {
@@ -84,9 +137,10 @@ struct q4g_ops_base::impl {
         q4g_stream_t q[q4_n_queues] = {};
     };
     struct ev_entry {
-        q4g_event_t e    = nullptr;
-        int         dev  = -1;
-        bool        live = false;
+        q4g_event_t e        = nullptr;
+        int         dev      = -1;
+        bool        live     = false;
+        bool        from_cap = false;
     };
     struct graph_entry {
         q4g_graph_exec_t x    = nullptr;
@@ -94,17 +148,124 @@ struct q4g_ops_base::impl {
         bool             live = false;
     };
     struct alloc_entry {
-        uintptr_t end  = 0;  // one past the last byte
-        q4_mem    kind = q4_mem::device;
-        int       dev  = 0;
+        uintptr_t end       = 0;  // one past the last byte
+        q4_mem    kind      = q4_mem::device;
+        int       dev       = 0;
+        bool      numa_mmap = false;
     };
 
     std::vector<dev_ctx>             devs;
     std::vector<ev_entry>            evs;
-    std::vector<std::vector<int>>    ev_idle;  // per device: recorded-and-freed events, reused
+    std::vector<std::vector<int>>    ev_idle;      // per device: recorded-and-freed events, reused
+    std::vector<std::vector<int>>    ev_cap_held;  // per device: events recorded during graph capture, recycled at graph_end
     std::vector<graph_entry>         graphs;
     std::vector<int>                 graph_idle;
+
+    // decode graphs (seg_begin): the run's queue and key, the segment's index, the open record, and per place (key,
+    // index) the graph made there with the record it was made from, and the record seen there last
+    struct seg_state {
+        bool         on  = false;
+        q4g_stream_t s   = nullptr;
+        int          dev = 0, key = 0, idx = 0;
+    } seg;
+    struct seg_place {
+        q4g_graph_exec_t           x = nullptr;
+        std::vector<unsigned char> sig_x;     // the record x was made from
+        std::vector<unsigned char> sig_last;  // the record seen here last
+    };
+    std::map<std::pair<int, int>, seg_place> seg_places;
+    q4g_seg_rec                              rec;
+    uint64_t                                 seg_launched = 0;
+    uint64_t seg_n_replay = 0, seg_n_capture = 0, seg_n_eager = 0, seg_n_work = 0;  // (MAYA_Q4_GPU_GRAPHS_STATS)
+
+    // the recorded segment is issued: its graph replayed when the record is the one it was made from; captured into
+    // it when the same record came twice in a row here; else the recorded work runs as it was queued
+    void seg_cut() {
+        if (rec.run.empty()) {
+            return;
+        }
+        q4g_seg_cur()   = nullptr;  // (the work issued below is not recorded again)
+        seg_place & P   = seg_places[{ seg.key, seg.idx }];
+        const auto  run = [&]() {
+            for (const auto & f : rec.run) {
+                f();
+            }
+            Q4G_CTX(Q4G(GetLastError)());
+        };
+        try {
+            use(seg.dev);
+            seg_n_work += rec.run.size();
+            if (P.x != nullptr && P.sig_x == rec.sig) {
+                Q4G_CTX(Q4G(GraphLaunch)(P.x, seg.s));
+                ++seg_launched;
+                ++seg_n_replay;
+            } else if (P.sig_last == rec.sig) {
+                Q4G_CTX(Q4G(StreamBeginCapture)(seg.s, Q4G(StreamCaptureModeThreadLocal)));
+                for (const auto & f : rec.run) {
+                    f();
+                }
+                q4g_graph_t       g = nullptr;
+                const q4g_error_t e = Q4G(StreamEndCapture)(seg.s, &g);
+                Q4G_CTX(e);
+                if (P.x == nullptr || !q4g_graph_update(P.x, g)) {
+                    if (P.x != nullptr) {
+                        (void) Q4G(GraphExecDestroy)(P.x);
+                        P.x = nullptr;
+                    }
+                    const q4g_error_t ei = q4g_graph_instantiate(&P.x, g);
+                    if (ei != Q4G(Success)) {
+                        (void) Q4G(GraphDestroy)(g);
+                        P.x = nullptr;
+                        Q4G_CTX(ei);
+                    }
+                }
+                (void) Q4G(GraphDestroy)(g);
+                P.sig_x = rec.sig;
+                Q4G_CTX(Q4G(GraphLaunch)(P.x, seg.s));
+                ++seg_launched;
+                ++seg_n_capture;
+            } else {
+                run();
+                ++seg_n_eager;
+            }
+        } catch (...) {
+            rec.run.clear();
+            rec.sig.clear();
+            throw;
+        }
+        P.sig_last.swap(rec.sig);
+        rec.run.clear();
+        rec.sig.clear();
+        ++seg.idx;
+        if (seg.on) {
+            q4g_seg_cur() = &rec;
+        }
+    }
+    // around a call that cannot be recorded: the recorded segment is issued first (the call then sees its work queued)
+    struct seg_guard {
+        seg_guard(impl & p, bool joins) {
+            if (p.seg.on && !joins) {
+                p.seg_cut();
+            }
+        }
+    };
+
     std::map<uintptr_t, alloc_entry> allocs;  // start address -> what alloc returned there, until release
+
+    // copies between devices without peer access (copy_peer): the runtime stages them through the host and the
+    // calling thread waits for both halves; these go as two async copies through pinned slots instead, the
+    // destination's queue waiting on an event of the source's, so the host goes on queueing work
+    static constexpr size_t k_bounce_bytes = 8u << 20;  // a slot (bigger copies: the runtime's own)
+    static constexpr int    k_bounce_slots = 8;         // per (source, destination) pair
+    struct bounce_slot {
+        void *      p      = nullptr;
+        q4g_event_t d2h    = nullptr;  // on the source device: the first half done
+        q4g_event_t done   = nullptr;  // on the destination device: the slot free again
+        bool        in_use = false;
+    };
+    std::vector<std::vector<char>>                  peer;  // [src][dst]: peer access enabled
+    std::map<std::pair<int, int>, std::vector<bounce_slot>> bounce;
+    std::map<std::pair<int, int>, int>              bounce_next;
 
     // the allocation that holds p; nullptr for any other address (pageable host memory)
     const alloc_entry * owner(const void * p) const {
@@ -156,6 +317,36 @@ struct q4g_ops_base::impl {
     }
 
     void release_all() {
+        if (const char * st = std::getenv("MAYA_Q4_GPU_GRAPHS_STATS"); st != nullptr && *st == '1') {
+            std::fprintf(stderr,
+                         "q4g_ctx: decode graphs: %" PRIu64 " segments replayed, %" PRIu64 " captured, %" PRIu64
+                         " run eagerly; %" PRIu64 " launches and copies recorded, %zu places\n",
+                         seg_n_replay, seg_n_capture, seg_n_eager, seg_n_work, seg_places.size());
+        }
+        seg.on        = false;
+        q4g_seg_cur() = nullptr;
+        rec.run.clear();
+        for (auto & kv : seg_places) {
+            if (kv.second.x != nullptr) {
+                (void) Q4G(GraphExecDestroy)(kv.second.x);
+            }
+        }
+        seg_places.clear();
+        for (auto & kv : bounce) {
+            for (bounce_slot & b : kv.second) {
+                if (b.d2h != nullptr) {
+                    (void) Q4G(EventDestroy)(b.d2h);
+                }
+                if (b.done != nullptr) {
+                    (void) Q4G(EventSynchronize)(b.done);
+                    (void) Q4G(EventDestroy)(b.done);
+                }
+                if (b.p != nullptr) {
+                    (void) q4g_free_host(b.p);
+                }
+            }
+        }
+        bounce.clear();
         for (dev_ctx & d : devs) {
             (void) Q4G(SetDevice)(d.rt);
             for (q4g_stream_t & s : d.q) {
@@ -210,6 +401,7 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
     try {
         p_->devs.resize(ids.size());
         p_->ev_idle.resize(ids.size());
+        p_->ev_cap_held.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
             impl::dev_ctx & d = p_->devs[i];
             d.rt              = ids[i];
@@ -235,6 +427,14 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             set_caps(di, pr.major, pr.minor);
+#if !defined(Q4_GPU_EMU)
+            {
+                char pbuf[32];
+                std::snprintf(pbuf, sizeof pbuf, "%04x:%02x:%02x.0", (unsigned) pr.pciDomainID,
+                              (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
+                di.pci = pbuf;
+            }
+#endif
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
             char pci[64];
             std::snprintf(pci, sizeof pci, "/sys/bus/pci/devices/%04x:%02x:%02x.0/", (unsigned) pr.pciDomainID,
@@ -271,6 +471,9 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             }
         }
         // peer access between the devices that offer it (copies work without it, through the host)
+        p_->peer.assign(ids.size(), std::vector<char>(ids.size(), 0));
+        const char * np = std::getenv("MAYA_Q4_GPU_NO_PEER");  // (tests: the bounce slots as without peer access)
+        const bool   no_peer = np != nullptr && std::string(np) == "1";
         for (size_t i = 0; i < ids.size(); ++i) {
             for (size_t j = 0; j < ids.size(); ++j) {
                 if (i == j) {
@@ -278,9 +481,10 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                 }
                 int can = 0;
                 Q4G_CTX(Q4G(DeviceCanAccessPeer)(&can, ids[i], ids[j]));
-                if (!can) {
+                if (!can || no_peer) {
                     continue;
                 }
+                p_->peer[i][j] = 1;
                 p_->use((int) i);
                 const q4g_error_t e = Q4G(DeviceEnablePeerAccess)(ids[j], 0);
                 if (e == Q4G(ErrorPeerAccessAlreadyEnabled)) {
@@ -305,6 +509,7 @@ int q4g_ops_base::n_devices() const {
 }
 
 q4_dev_info q4g_ops_base::info(int dev) const {
+    impl::seg_guard sg(*p_, false);
     p_->check_dev(dev);
     q4_dev_info di = p_->devs[(size_t) dev].info;
     p_->use(dev);
@@ -338,33 +543,63 @@ uint64_t q4g_integrated_free(uint64_t rt_free, uint64_t rt_total, uint64_t ram_t
 }
 
 void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
+    impl::seg_guard sg(*p_, false);
     p_->check_dev(dev);
     p_->use(dev);
-    const size_t n = bytes ? bytes : 1;
-    void *       p = nullptr;
-    q4g_error_t  e = Q4G(Success);
+    const size_t n         = bytes ? bytes : 1;
+    void *       p         = nullptr;
+    q4g_error_t  e         = Q4G(Success);
+    bool         numa_mmap = false;
     switch (kind) {
         case q4_mem::device:
             e = Q4G(Malloc)(&p, n);
             break;
         case q4_mem::host_pinned:
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+            p = q4g_numa_alloc_host(n, false);
+            if (p != nullptr) {
+                numa_mmap = true;
+                break;
+            }
+#endif
             e = q4g_malloc_host(&p, n);
             break;
         case q4_mem::host_mapped:
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+            p = q4g_numa_alloc_host(n, true);
+            if (p != nullptr) {
+                numa_mmap = true;
+                break;
+            }
+#endif
             e = q4g_malloc_host_mapped(&p, n);
             break;
     }
     if (e != Q4G(Success) || p == nullptr) {
         (void) Q4G(GetLastError)();
+        uint64_t held = 0, n_held = 0;  // what this context holds of that kind there, and what is free
+        for (const auto & kv : p_->allocs) {
+            if (kv.second.dev == dev && kv.second.kind == kind) {
+                held += (uint64_t) (kv.second.end - kv.first);
+                ++n_held;
+            }
+        }
+        size_t fr = 0, tot = 0;
+        (void) Q4G(MemGetInfo)(&fr, &tot);
+        (void) Q4G(GetLastError)();
         throw q4::error("q4g_ctx: out of memory: " + std::to_string(bytes) + " bytes of " +
                         (kind == q4_mem::device ? "device" : kind == q4_mem::host_pinned ? "pinned" : "mapped") +
                         " memory on device " + std::to_string(dev) + " (" + p_->devs[(size_t) dev].info.name +
-                        "): " + Q4G(GetErrorString)(e));
+                        "): " + Q4G(GetErrorString)(e) + " (this backend holds " + std::to_string(held >> 20) +
+                        " MiB of it in " + std::to_string(n_held) + " allocations; the device has " +
+                        std::to_string((uint64_t) fr >> 20) + " of " + std::to_string((uint64_t) tot >> 20) +
+                        " MiB free)");
     }
     impl::alloc_entry a;
-    a.end  = reinterpret_cast<uintptr_t>(p) + n;
-    a.kind = kind;
-    a.dev  = dev;
+    a.end       = reinterpret_cast<uintptr_t>(p) + n;
+    a.kind      = kind;
+    a.dev       = dev;
+    a.numa_mmap = numa_mmap;
     p_->allocs[reinterpret_cast<uintptr_t>(p)] = a;
     return p;
 }
@@ -373,11 +608,27 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     if (p == nullptr) {
         return;
     }
+    impl::seg_guard sg(*p_, false);
     p_->check_dev(dev);
     p_->use(dev);
-    p_->allocs.erase(reinterpret_cast<uintptr_t>(p));
+    bool   numa_mmap = false;
+    size_t mmap_len  = 0;
+    auto   it        = p_->allocs.find(reinterpret_cast<uintptr_t>(p));
+    if (it != p_->allocs.end()) {
+        numa_mmap = it->second.numa_mmap;
+        mmap_len  = (size_t) (it->second.end - it->first);
+        p_->allocs.erase(it);
+    }
     if (kind == q4_mem::device) {
         Q4G_CTX(Q4G(Free)(p));
+    } else if (numa_mmap) {
+#if defined(__linux__) && defined(Q4_GPU_CUDA) && defined(SYS_mbind)
+        const q4g_error_t e = Q4G(HostUnregister)(p);
+        munmap(p, mmap_len);
+        Q4G_CTX(e);
+#else
+        (void) mmap_len;
+#endif
     } else {
         Q4G_CTX(q4g_free_host(p));
     }
@@ -387,6 +638,17 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
     if (n == 0) {
         return;
     }
+    if (p_->seg.on && p_->native(l) == p_->seg.s && p_->owner(dst) != nullptr && p_->owner(src) != nullptr) {
+        q4g_seg_rec &      r = p_->rec;  // (recorded with the segment's launches, issued in their order)
+        const q4g_stream_t s = p_->seg.s;
+        r.put('C');
+        r.put(dst);
+        r.put(src);
+        r.put(n);
+        r.run.emplace_back([=]() { Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s)); });
+        return;
+    }
+    impl::seg_guard sg(*p_, false);
     const q4g_stream_t s = p_->native(l);
     Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDefault), s));
 #if !defined(Q4_GPU_CUDA)
@@ -400,6 +662,7 @@ void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_
 }
 
 void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) {
+    impl::seg_guard sg(*p_, false);
     p_->check_dev(dst_dev);
     p_->check_dev(src_dev);
     if (n == 0) {
@@ -416,7 +679,35 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
                         std::to_string(impl::capturing(ss) ? src_dev : dst_dev) +
                         " is being captured into a graph (copy between the graphs)");
     }
-    // without peer access between the pair the runtime stages the copy through host memory
+    // without peer access between the pair: two async copies through a pinned slot (the host does not wait)
+    if (dst_dev != src_dev && n <= impl::k_bounce_bytes && !p_->peer[(size_t) src_dev][(size_t) dst_dev]) {
+        std::vector<impl::bounce_slot> & ring = p_->bounce[{ src_dev, dst_dev }];
+        if (ring.empty()) {
+            ring.resize(impl::k_bounce_slots);
+        }
+        int &               at = p_->bounce_next[{ src_dev, dst_dev }];
+        impl::bounce_slot & b  = ring[(size_t) at];
+        at                     = (at + 1) % impl::k_bounce_slots;
+        if (b.p == nullptr) {
+            p_->use(src_dev);
+            Q4G_CTX(q4g_malloc_host(&b.p, impl::k_bounce_bytes));
+            Q4G_CTX(Q4G(EventCreateWithFlags)(&b.d2h, Q4G(EventDisableTiming)));
+            p_->use(dst_dev);
+            Q4G_CTX(Q4G(EventCreateWithFlags)(&b.done, Q4G(EventDisableTiming)));
+        } else if (b.in_use) {
+            Q4G_CTX(Q4G(EventSynchronize)(b.done));  // (its last copy out is done: the slot may be written)
+        }
+        p_->use(src_dev);
+        Q4G_CTX(Q4G(MemcpyAsync)(b.p, src, n, Q4G(MemcpyDeviceToHost), ss));
+        Q4G_CTX(Q4G(EventRecord)(b.d2h, ss));
+        p_->use(dst_dev);
+        Q4G_CTX(Q4G(StreamWaitEvent)(sd, b.d2h, 0));
+        Q4G_CTX(Q4G(MemcpyAsync)(dst, b.p, n, Q4G(MemcpyHostToDevice), sd));
+        Q4G_CTX(Q4G(EventRecord)(b.done, sd));
+        b.in_use = true;
+        return;
+    }
+    // else the runtime's peer copy (by peer access, or staged through host memory for a large copy)
     Q4G_CTX(Q4G(MemcpyPeerAsync)(dst, p_->devs[(size_t) dst_dev].rt, src, p_->devs[(size_t) src_dev].rt, n, ss));
     if (dst_dev != src_dev) {
         // the destination's compute queue waits for the copy (the wait holds the event's state at this call, so the
@@ -436,6 +727,11 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
     if (n == 0) {
         return;
     }
+    if (p_->seg.on && p_->native(l) == p_->seg.s && p_->owner(dst) != nullptr) {
+        q4g_memset_async(dst, byte, n, p_->seg.s);  // (recorded)
+        return;
+    }
+    impl::seg_guard sg(*p_, false);
     const q4g_stream_t s = p_->native(l);
     Q4G_CTX(Q4G(MemsetAsync)(dst, byte, n, s));
     // pageable host memory (a runtime with heterogeneous memory management takes it): synchronous, as copy
@@ -445,8 +741,10 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
 }
 
 int q4g_ops_base::event_record(const q4_launch & l) {
-    const q4g_stream_t s    = p_->native(l);
-    std::vector<int> & idle = p_->ev_idle[(size_t) l.dev];
+    impl::seg_guard    sg(*p_, false);
+    const q4g_stream_t s      = p_->native(l);
+    const bool         in_cap = impl::capturing(s);
+    std::vector<int> & idle   = p_->ev_idle[(size_t) l.dev];
     int                h;
     if (!idle.empty()) {
         h = idle.back();
@@ -455,23 +753,26 @@ int q4g_ops_base::event_record(const q4_launch & l) {
         q4g_event_t e = nullptr;
         Q4G_CTX(Q4G(EventCreateWithFlags)(&e, Q4G(EventDisableTiming)));
         h = (int) p_->evs.size();
-        p_->evs.push_back(impl::ev_entry{ e, l.dev, false });
+        p_->evs.push_back(impl::ev_entry{ e, l.dev, false, false });
     }
     const q4g_error_t e = Q4G(EventRecord)(p_->evs[(size_t) h].e, s);
     if (e != Q4G(Success)) {
         idle.push_back(h);
         Q4G_CTX(e);
     }
-    p_->evs[(size_t) h].live = true;
+    p_->evs[(size_t) h].live     = true;
+    p_->evs[(size_t) h].from_cap = in_cap;
     return h;
 }
 
 void q4g_ops_base::event_wait(const q4_launch & l, int ev) {
+    impl::seg_guard    sg(*p_, false);
     const q4g_stream_t s = p_->native(l);
     Q4G_CTX(Q4G(StreamWaitEvent)(s, p_->event(ev).e, 0));
 }
 
 bool q4g_ops_base::event_done(int ev) {
+    impl::seg_guard   sg(*p_, false);
     const q4g_error_t e = Q4G(EventQuery)(p_->event(ev).e);
     if (e == Q4G(Success)) {
         return true;
@@ -493,21 +794,80 @@ void q4g_ops_base::event_free(int ev) {
     }
     impl::ev_entry & e = p_->evs[(size_t) ev];
     e.live             = false;
-    p_->ev_idle[(size_t) e.dev].push_back(ev);
+    if (e.from_cap) {
+        p_->ev_cap_held[(size_t) e.dev].push_back(ev);
+    } else {
+        p_->ev_idle[(size_t) e.dev].push_back(ev);
+    }
 }
 
 void q4g_ops_base::sync(const q4_launch & l) {
+    impl::seg_guard sg(*p_, false);
     Q4G_CTX(Q4G(StreamSynchronize)(p_->native(l)));
 }
 
+void q4g_ops_base::seg_begin(const q4_launch & l, int key) {
+    if (p_->seg.on) {
+        throw q4::error("q4g_ctx: seg_begin inside a run of segments");
+    }
+    p_->seg     = impl::seg_state{};
+    p_->seg.on  = true;
+    p_->seg.s   = p_->native(l);
+    p_->seg.dev = l.dev;
+    p_->seg.key = key;
+    p_->rec.s   = p_->seg.s;
+    p_->rec.run.clear();
+    p_->rec.sig.clear();
+    q4g_seg_cur() = &p_->rec;
+}
+
+void q4g_ops_base::seg_end(const q4_launch & l) {
+    (void) l;
+    if (!p_->seg.on) {
+        return;
+    }
+    p_->seg.on    = false;
+    q4g_seg_cur() = nullptr;
+    p_->seg_cut();
+}
+
+void q4g_ops_base::seg_abort(const q4_launch & l) {
+    (void) l;
+    p_->seg.on    = false;
+    q4g_seg_cur() = nullptr;
+    p_->rec.run.clear();
+    p_->rec.sig.clear();
+}
+
+uint64_t q4g_ops_base::seg_graphs() const {
+    return p_->seg_launched;
+}
+
 void q4g_ops_base::graph_begin(const q4_launch & l) {
-    Q4G_CTX(Q4G(StreamBeginCapture)(p_->native(l), Q4G(StreamCaptureModeThreadLocal)));
+    if (p_->seg.on) {
+        throw q4::error("q4g_ctx: graph_begin inside a run of segments (seg_begin)");
+    }
+    Q4G_CTX(Q4G(StreamBeginCapture)(p_->native(l), Q4G(StreamCaptureModeRelaxed)));
 }
 
 int q4g_ops_base::graph_end(const q4_launch & l) {
     const q4g_stream_t s = p_->native(l);
     q4g_graph_t        g = nullptr;
-    Q4G_CTX(Q4G(StreamEndCapture)(s, &g));
+    const q4g_error_t  ce = Q4G(StreamEndCapture)(s, &g);
+    auto & held = p_->ev_cap_held[(size_t) l.dev];
+    for (int h : held) {
+        impl::ev_entry & ev = p_->evs[(size_t) h];
+        if (ev.e != nullptr) {
+            (void) Q4G(EventDestroy)(ev.e);
+            ev.e = nullptr;
+        }
+        ev.from_cap = false;
+        if (Q4G(EventCreateWithFlags)(&ev.e, Q4G(EventDisableTiming)) == Q4G(Success)) {
+            p_->ev_idle[(size_t) l.dev].push_back(h);
+        }
+    }
+    held.clear();
+    Q4G_CTX(ce);
     q4g_graph_exec_t  x = nullptr;
     const q4g_error_t e = q4g_graph_instantiate(&x, g);
     (void) Q4G(GraphDestroy)(g);

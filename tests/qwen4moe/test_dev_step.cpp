@@ -1056,7 +1056,60 @@ void test_state_kv() {
         CHECK(pg.n_pages(1) == 1 && pg.n_pages(0) == 3 && pg.n_free() == 0);
         CHECK(pg.copy(1, 0).size() == 1 && pg.n_pages(0) == 1 && pg.n_free() == 2);  // fits with dst's own pages
     }
-    std::printf("pages: 50 random runs of 200 reserve / truncate / copy against a model\n");
+    {
+        // KV streaming: 4 VRAM pages and 24 host pages, a window of 2 pages a slot
+        const int32_t nd = 4, nh = 24, W = 2, maxp = 10;
+        q4_kv_pages   pg(nd + nh, 256, 2, maxp, nd, W);
+        CHECK(pg.n_dev() == nd && pg.n_free() == nd + nh);
+        CHECK(pg.reserve(0, 256) && pg.page(0, 0) < nd && pg.take_moves().empty());
+        CHECK(pg.reserve(0, 3 * 256));  // pages 1 and 2 from VRAM; page 0 (written before) leaves the window
+        std::vector<std::pair<int32_t, int32_t>> mv = pg.take_moves();
+        CHECK(mv.size() == 1 && mv[0].first < nd && mv[0].second >= nd && pg.page(0, 0) == mv[0].second);
+        CHECK(pg.n_on_dev(0) == 2 && pg.page(0, 256) < nd && pg.page(0, 2 * 256) < nd);
+        CHECK(pg.reserve(0, 6 * 256));  // pages 3 .. 5 new: old 1 and 2 move (copied), new 3 changes place uncopied
+        mv = pg.take_moves();
+        CHECK(mv.size() == 2 && pg.n_on_dev(0) == 2 && pg.page(0, 4 * 256) < nd && pg.page(0, 5 * 256) < nd);
+        for (const auto & m : mv) {
+            CHECK(m.first < nd && m.second >= nd);
+        }
+        // a copy's destination pages are fresh: no moves; the newest W in VRAM
+        const std::vector<std::pair<int32_t, int32_t>> cp = pg.copy(0, 1);
+        CHECK(cp.size() == 6 && pg.take_moves().empty() && pg.n_on_dev(1) <= W);
+        pg.truncate(0, 2 * 256);
+        pg.truncate(1, 0);
+        CHECK(pg.n_pages(0) == 2 && pg.n_free() == nd + nh - 2);
+        // random reserve / truncate / copy: the table stays a set of distinct pages, the VRAM pages of a slot are among
+        // its newest W, and every move goes from a VRAM page to a host page
+        std::mt19937 rng(17);
+        for (int it = 0; it < 400; ++it) {
+            const int32_t sl = (int32_t) (rng() % 2);
+            const int     op = (int) (rng() % 3);
+            if (op == 0) {
+                pg.reserve(sl, (int64_t) (rng() % (maxp * 256 + 1)));
+            } else if (op == 1) {
+                pg.truncate(sl, (int64_t) (rng() % (maxp * 256 + 1)));
+            } else if (pg.n_pages(1 - sl) <= pg.n_free() + pg.n_pages(sl)) {
+                pg.copy(1 - sl, sl);
+            }
+            for (const auto & m : pg.take_moves()) {
+                CHECK(m.first < nd && m.second >= nd);
+            }
+            std::vector<int32_t> seen;
+            for (int32_t s2 = 0; s2 < 2; ++s2) {
+                for (int32_t k = 0; k < pg.n_pages(s2); ++k) {
+                    const int32_t p2 = pg.page(s2, (int64_t) k * 256);
+                    seen.push_back(p2);
+                    CHECK(p2 >= 0 && p2 < nd + nh);
+                    CHECKF(p2 >= nd || k >= pg.n_pages(s2) - W, "slot %d page %d (of %d) in VRAM outside the window",
+                           s2, k, pg.n_pages(s2));
+                }
+            }
+            std::sort(seen.begin(), seen.end());
+            CHECK(std::adjacent_find(seen.begin(), seen.end()) == seen.end());
+            CHECK((int32_t) seen.size() + pg.n_free() == nd + nh);
+        }
+    }
+    std::printf("pages: 50 random runs of 200 reserve / truncate / copy against a model; KV streaming's two pools\n");
 }
 
 // q4_dev_wait over a fake event that completes after a number of polls

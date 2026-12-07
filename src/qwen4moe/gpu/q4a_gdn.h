@@ -61,6 +61,10 @@ struct q4a_gdn {
     float * y;   int32_t ld_y;  // [T][ld_y]: the gated norm (gdn_out)
     float * wy;             // the WY scratch (gdn_wy): q4a_gdn_wy_floats(Hv, S, T_cap) floats
     uint64_t wy_floats;     // its size
+    uint8_t * snap_base   = nullptr;  // optional per-token state snapshots [T-1] for speculative cutback (nullptr: off)
+    uint64_t  snap_stride = 0u;       // bytes between snapshot t and t+1 (same conv/ssm offsets as st, or /2 when snap_bf16)
+    uint32_t  fuse_out    = 0u;       // fast gdn_wy: when != 0, fuse gdn_out (RMSNorm + norm_w + sigmoid(z)) into a.y
+    uint32_t  snap_bf16   = 0u;       // when != 0, store spec_snap conv & SSM states as BF16 at byte offset / 2
 };
 
 // ---------------------------------------------------------------------------------------------------------------

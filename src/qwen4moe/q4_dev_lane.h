@@ -35,11 +35,15 @@
 #include "gpu/q4a_mm.h"  // q4_wdesc
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace q4 {
+class model;
 class thread_pool;
 }
+
+struct q4w_layer;
 
 // The routed experts of one MoE layer, as the plan holds them (q4w_layer::gate_up_exps, gate_exps, up_exps,
 // down_exps): 3-D descriptors, expert e at data + e * expert_stride, or descriptors already offset by the caller
@@ -50,6 +54,19 @@ struct q4_lane_layer {
     q4_wdesc up;
     q4_wdesc down;      // n_embd rows of n_ff values
     int32_t  n_ff = 0;  // the expert FFN width (hparams::n_ff_exp of the layer)
+};
+
+// One non-VRAM expert scheduled onto the hybrid CPU compute lane during a GPU MoE layer step.
+struct q4_lane_job {
+    int32_t         expert  = 0;
+    const int32_t * slots   = nullptr;  // slot indices s = t * k0 + j routed to this expert
+    int32_t         n_slots = 0;        // number of entries in slots[]
+    int32_t         out_pos = 0;        // first compact output row in out[total_slots][n_embd]
+    // Host-readable pointers to this expert's weights (pinned RAM tier or drive-ring slot).
+    const uint8_t * gate_up = nullptr;
+    const uint8_t * gate    = nullptr;
+    const uint8_t * up      = nullptr;
+    const uint8_t * down    = nullptr;
 };
 
 // Empty when the layer can serve one expert of its routed FFN, else why not: no complete pair of gate/up rows, no
@@ -69,3 +86,56 @@ std::string q4_lane_check(const q4_lane_layer & l, int32_t n_expert = 0);
 // n_expert, or a stride (xs, ds) narrower than an n_embd row. T = 0 does nothing.
 void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * x, int64_t xs, int32_t T, float * d,
                          int64_t ds, q4::thread_pool * pool = nullptr, int32_t n_expert = 0);
+
+// True when the hybrid CPU compute lane can evaluate routed experts for layer `il` of model `m` (GGUF quantized/float
+// types in both exact and fast modes; FITQ and EXL3 when `allow_approx` is true).
+bool q4_lane_layer_supported(const q4::model & m, int il, bool allow_approx);
+
+// Evaluates `n_jobs` routed experts concurrently on `pool` for layer `il` of model `m`:
+//   - x_cur: [T][n_embd] layer inputs on host; slot s uses token row (s / k0)
+//   - out:   optional [total_slots][n_embd] compact output rows written at out[(job.out_pos + q) * n_embd + r]
+//   - fast:  true -> AVX-512/AVX2 SIMD (GGUF) or parallel SIMD FITQ / EXL3;
+//            false -> canonical bit-exact q4_lane_expert_rows (GGUF) or deterministic FITQ / EXL3.
+//   - fitq_imma: true when FITQ weights in `jobs` are repacked into IMMA warp-tile layout.
+//   - slot_wts / y_accum: optional [T * k0] routing weights and [T][n_embd] host buffer; when both are non-null
+//     (and fitq_imma is true), accumulates weighted expert outputs directly into y_accum[tok][0..n_embd-1] (zeroing
+//     tokens with no CPU experts), allowing `out` to be nullptr and avoiding slot scatter on the device.
+void q4_lane_run_jobs(const q4::model & m, int il, const q4w_layer & L_host, const q4_lane_job * jobs, size_t n_jobs,
+                      const float * x_cur, int32_t T, int32_t k0, float * out, q4::thread_pool * pool, bool fast,
+                      bool fitq_imma = false, const float * slot_wts = nullptr, float * y_accum = nullptr);
+
+// POD descriptor for dispatching q4_lane_run_jobs asynchronously onto q4_lane_async with zero heap allocation.
+struct q4_lane_task {
+    const q4::model *   m         = nullptr;
+    int                 il        = 0;
+    const q4w_layer *   L_host    = nullptr;
+    const q4_lane_job * jobs      = nullptr;
+    size_t              n_jobs    = 0;
+    const float *       x_cur     = nullptr;
+    int32_t             T         = 0;
+    int32_t             k0        = 0;
+    float *             out       = nullptr;
+    q4::thread_pool *   pool      = nullptr;
+    bool                fast      = false;
+    bool                fitq_imma = false;
+    const float *       slot_wts  = nullptr;
+    float *             y_accum   = nullptr;
+};
+
+// Persistent low-latency host driver thread that overlaps q4_lane_run_jobs() with GPU MoE submission & execution.
+// Spins briefly between layers for sub-microsecond wakeup, then parks cleanly on a condition variable when idle.
+class q4_lane_async {
+  public:
+    explicit q4_lane_async(int pin_cpu = -1);
+    ~q4_lane_async();
+    q4_lane_async(const q4_lane_async &)             = delete;
+    q4_lane_async & operator=(const q4_lane_async &) = delete;
+
+    void start(const q4_lane_task & task);
+    void wait();
+    void wait_nothrow() noexcept;
+
+  private:
+    struct impl;
+    std::unique_ptr<impl> p_;
+};

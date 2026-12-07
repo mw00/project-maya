@@ -9,6 +9,7 @@
 
 #include "q4_dev.h"
 #include "q4_dev_ple.h"
+#include "q4_fitq.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
@@ -226,6 +227,10 @@ void q4_input_pos(const q4_rope_params & rp, bool embd_row, const int32_t pin[4]
 // cells
 
 int32_t q4_cells::tok_le(int64_t p) const {
+    if (p >= 0 && (size_t) p < c_.size() && c_[(size_t) p].t == p &&
+        ((size_t) p + 1 == c_.size() || c_[(size_t) p + 1].t > p)) {
+        return c_[(size_t) p].tok;
+    }
     auto it = std::upper_bound(c_.begin(), c_.end(), p, [](int64_t v, const q4_cell & c) { return v < c.t; });
     if (it == c_.begin()) {
         return -1;
@@ -388,17 +393,40 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
 
 namespace {
 
-// writes n bytes of data at off and zeroes the rest of the area (cap bytes)
-void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap, bool zero_tail = true) {
-    if (n > 0 && rec + off != data) {
-        std::memcpy(rec + off, data, n);
+}  // namespace
+
+void q4_step_builder::begin_record(uint8_t * rec) {
+    ranges_.clear();
+    if (rec != fill_rec_) {  // (another buffer: nothing known of it)
+        fill_.clear();
+        fill_rec_ = rec;
     }
-    if (zero_tail && cap > n) {
-        std::memset(rec + off + n, 0, cap - n);
-    }
+    ranges_.emplace_back(0u, q4_step_header_bytes);
 }
 
-}  // namespace
+// an area of the record: n bytes of data, then zeros to its cap (only as far as an earlier build into this buffer
+// left bytes; past that it holds zeros already)
+void q4_step_builder::put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t cap, bool zero_tail) {
+    if (cap == 0) {
+        return;
+    }
+    size_t     prev = cap;
+    const auto it   = fill_.find(off);
+    if (it != fill_.end()) {
+        prev = it->second;
+    }
+    if (n > 0 && data != rec + off) {
+        std::memmove(rec + off, data, n);
+    }
+    const size_t z = zero_tail ? std::min(cap, std::max(prev, n)) : std::min(cap, n);
+    if (zero_tail && z > n) {
+        std::memset(rec + off + n, 0, z - n);
+    }
+    fill_[off] = zero_tail ? n : std::max(prev, n);
+    if (z > 0) {
+        ranges_.emplace_back(off, (uint32_t) z);
+    }
+}
 
 q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8_t * rec) {
     const q4::hparams & hp    = m_.hp();
@@ -499,9 +527,68 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             }
         }
     } undo{ cells, n0, true };
-    if (pp_.n_heads > 0) {
+    const bool fused_host = opt_.pool != nullptr && T >= 32 && ple_ == nullptr;
+    const bool compact = (in.flags & 4096) != 0 && T <= 8 && in.mtp_h == nullptr && !opt_.zero_tail && !fused_host;
+    const int32_t skip_n = (!embd && ple_ == nullptr && !fused_host) ? std::min<int32_t>((int32_t) T, (in.flags >> 8) & 15) : 0;
+    auto a16 = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
+    auto a64 = [](uint32_t v) -> uint32_t { return (v + 63u) & ~63u; };
+    uint32_t o_tok = lay_.off_tok, o_pin = lay_.off_pin, o_rope = lay_.off_rope, o_rpool = lay_.off_rope_pool;
+    uint32_t o_embd = lay_.off_embd, o_ple = lay_.off_ple, o_out = lay_.off_out, compact_tot = 0u;
+    if (compact) {
+        const uint32_t max_np = kpool_ > 0 ? (uint32_t) (T / kpool_ + 2) : 0u;
+        o_tok       = q4_step_header_bytes;
+        o_pin       = a16(o_tok + (uint32_t) T * 4u);
+        o_out       = a16(o_pin + (uint32_t) T * 16u);
+        o_rope      = a64(o_out + (uint32_t) T * 4u);
+        o_rpool     = a64(o_rope + (uint32_t) (T * n_rot) * 4u);
+        o_embd      = a64(o_rpool + max_np * (uint32_t) n_rot * 4u);
+        o_ple       = a64(o_embd + (uint32_t) (T * E) * 4u);
+        compact_tot = lay_.dims.ple ? (o_ple + (uint32_t) (T * E) * 4u) : o_ple;
+        if (compact_tot > lay_.bytes) {
+            o_tok = lay_.off_tok; o_pin = lay_.off_pin; o_rope = lay_.off_rope; o_rpool = lay_.off_rope_pool;
+            o_embd = lay_.off_embd; o_ple = lay_.off_ple; o_out = lay_.off_out; compact_tot = 0u;
+        }
+    }
+    if (pp_.n_heads > 0 && !fused_host) {
         rows_.resize((size_t) (T * pp_.n_heads));
-        q4_ple_rows(pp_, cells, T, embd, rows_.data());
+        if (opt_.pool != nullptr && T >= 32) {
+            opt_.pool->parallel_for(
+                T,
+                [&](int64_t b, int64_t e) {
+                    std::vector<int64_t> ctx((size_t) pp_.ngram);
+                    for (int64_t i = b; i < e; ++i) {
+                        const q4_cell & ci   = cells[n0 + i];
+                        const auto      pred = [&](int32_t s) -> int32_t {
+                            int64_t p;
+                            if (embd) {
+                                const int64_t k = i - s;
+                                p = k >= 0 ? (int64_t) cells[n0 + k].t : (int64_t) cells[n0].t + k;
+                            } else {
+                                p = (int64_t) ci.t - s;
+                            }
+                            return p >= 0 ? cells.tok_le(p) : -1;
+                        };
+                        q4_ple_window(pp_, ci.tok, pred, ctx.data());
+                        q4_ple_hash(pp_, ctx.data(), rows_.data() + i * pp_.n_heads);
+                    }
+                },
+                16);
+        } else if (skip_n > 0) {
+            int64_t              ctx_s[16];
+            std::vector<int64_t> ctx_v;
+            int64_t *            ctx = pp_.ngram <= 16 ? ctx_s : (ctx_v.resize((size_t) pp_.ngram), ctx_v.data());
+            for (int64_t i = skip_n; i < T; ++i) {
+                const q4_cell & ci   = cells[n0 + i];
+                const auto      pred = [&](int32_t s) -> int32_t {
+                    const int64_t p = (int64_t) ci.t - s;
+                    return p >= 0 ? cells.tok_le(p) : -1;
+                };
+                q4_ple_window(pp_, ci.tok, pred, ctx);
+                q4_ple_hash(pp_, ctx, rows_.data() + i * pp_.n_heads);
+            }
+        } else {
+            q4_ple_rows(pp_, cells, T, embd, rows_.data());
+        }
     }
 
     // ---- the header
@@ -510,7 +597,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     h.n0    = (int32_t) n0;
     h.slot  = in.slot;
     h.n_out = in.n_out;
-    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows);
+    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows | 128u);
     if (embd) {
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {
@@ -518,50 +605,216 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     }
     h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + T) / kpool_) : 0;
     h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
-    h.off_tok       = lay_.off_tok;
-    h.off_pin       = lay_.off_pin;
-    h.off_rope      = lay_.off_rope;
-    h.off_rope_pool = lay_.off_rope_pool;
-    h.off_embd      = lay_.off_embd;
-    h.off_ple       = lay_.off_ple;
-    h.off_out       = lay_.off_out;
+    h.off_tok       = o_tok;
+    h.off_pin       = o_pin;
+    h.off_rope      = o_rope;
+    h.off_rope_pool = o_rpool;
+    h.off_embd      = o_embd;
+    h.off_ple       = o_ple;
+    h.off_out       = o_out;
     h.off_mtp_h     = lay_.off_mtp_h;
+    begin_record(rec);
     std::memset(rec, 0, q4_step_header_bytes);
     std::memcpy(rec, &h, sizeof h);
 
     // ---- tokens and positions
     {
-        auto * tok = reinterpret_cast<int32_t *>(rec + lay_.off_tok);
+        auto * tok = reinterpret_cast<int32_t *>(rec + o_tok);
         for (int64_t i = 0; i < T; ++i) {
             tok[i] = embd ? pp_.embd_tok : in.tokens[i];
         }
-        put_area(rec, lay_.off_tok, tok, (size_t) T * 4, (size_t) Tcap * 4, opt_.zero_tail);
-        put_area(rec, lay_.off_pin, pin.data(), (size_t) T * 16, (size_t) Tcap * 16, opt_.zero_tail);
+        if (compact_tot > 0u) {
+            std::memcpy(rec + o_pin, pin.data(), (size_t) T * 16);
+        } else {
+            put_area(rec, o_tok, tok, (size_t) T * 4, (size_t) Tcap * 4, opt_.zero_tail);
+            put_area(rec, o_pin, pin.data(), (size_t) T * 16, (size_t) Tcap * 16, opt_.zero_tail);
+        }
     }
 
-    // ---- RoPE rows: the input's rotary position; each new pool at [t, y, x, t] of its first cell
-    {
-        auto * rope = reinterpret_cast<float *>(rec + lay_.off_rope);
-        for (int64_t i = 0; i < T; ++i) {
-            int32_t prope[4];
-            q4_input_pos(rp_, embd, pin.data() + i * 4, prope);
-            q4_rope_row(rp_, prope, rope + i * n_rot);
-        }
+    if (fused_host) {
+        // Single fused parallel pass over T: RoPE + pool RoPE + tok_embd + PLE hash & table decode (1 barrier vs 5).
+        // When bit 6 (64) is set in in.flags (fast prefill, T >= 64), pack embd & ple as BF16 to halve host writes + PCIe H2D.
+        const bool              bf16_io = (in.flags & 64) != 0 && (E & 3) == 0;
+        auto *                  rope    = reinterpret_cast<float *>(rec + lay_.off_rope);
+        auto *                  pool    = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
+        auto *                  edst    = reinterpret_cast<float *>(rec + lay_.off_embd);
+        auto *                  edst16  = reinterpret_cast<uint16_t *>(rec + lay_.off_embd);
+        auto *                  pdst    = lay_.dims.ple ? reinterpret_cast<float *>(rec + lay_.off_ple) : nullptr;
+        auto *                  pdst16  = lay_.dims.ple ? reinterpret_cast<uint16_t *>(rec + lay_.off_ple) : nullptr;
+        const int32_t           n_new   = h.n_pools - h.pool0;
+        const q4::gguf_tensor * te      = (!embd && opt_.tok_rows) ? m_.w().tok_embd : nullptr;
+        const uint64_t          te_rb   = te != nullptr ? q4::row_bytes(te->type, E) : 0u;
+        auto                    f32_to_bf16_row = [](const float * src, uint16_t * dst, int64_t n) {
+            for (int64_t k = 0; k < n; ++k) {
+                uint32_t u;
+                std::memcpy(&u, src + k, 4);
+                const uint32_t r = ((u >> 16) & 1u) + 0x7FFFu;
+                dst[k]           = (uint16_t) ((u + r) >> 16);
+            }
+        };
+        opt_.pool->parallel_for(
+            T,
+            [&](int64_t b, int64_t e) {
+                int64_t               ctx_s[16];
+                uint32_t              row_s[32];
+                float                 ftmp_s[2048];
+                std::vector<int64_t>  ctx_v;
+                std::vector<uint32_t> row_v;
+                std::vector<float>    ftmp_v;
+                float *               ftmp_p = ftmp_s;
+                if (bf16_io) {
+                    const size_t need = (size_t) std::max<int64_t>(E, tab_.head_dim);
+                    if (need > 2048u) {
+                        ftmp_v.resize(need);
+                        ftmp_p = ftmp_v.data();
+                    }
+                }
+                int64_t *  ctx  = pp_.ngram <= 16 ? ctx_s : (ctx_v.resize((size_t) pp_.ngram), ctx_v.data());
+                uint32_t * rbuf = pp_.n_heads <= 32 ? row_s : (row_v.resize((size_t) pp_.n_heads), row_v.data());
+                for (int64_t i = b; i < e; ++i) {
+                    int32_t prope[4];
+                    q4_input_pos(rp_, embd, pin.data() + i * 4, prope);
+                    q4_rope_row(rp_, prope, rope + i * n_rot);
+                    if (i < n_new) {
+                        const q4_cell & c0   = cells[(int64_t) (h.pool0 + i) * kpool_];
+                        const int32_t   p[4] = { c0.t, c0.y, c0.x, c0.t };
+                        q4_rope_row(rp_, p, pool + i * n_rot);
+                    }
+                    if (embd) {
+                        if (bf16_io) {
+                            f32_to_bf16_row(in.embd + i * E, edst16 + i * E, E);
+                        } else {
+                            std::memcpy(edst + i * E, in.embd + i * E, (size_t) E * 4);
+                        }
+                    } else if (te != nullptr) {
+                        if (bf16_io) {
+                            if (te->type == q4::T_BF16) {
+                                std::memcpy(edst16 + i * E, te->data + (uint64_t) in.tokens[i] * te_rb, (size_t) E * 2);
+                            } else {
+                                q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * te_rb, ftmp_p, E);
+                                f32_to_bf16_row(ftmp_p, edst16 + i * E, E);
+                            }
+                        } else {
+                            q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * te_rb, edst + i * E, E);
+                        }
+                    }
+                    if (lay_.dims.ple && pp_.n_heads > 0) {
+                        const q4_cell & ci   = cells[n0 + i];
+                        const auto      pred = [&](int32_t s) -> int32_t {
+                            int64_t p;
+                            if (embd) {
+                                const int64_t k = i - s;
+                                p = k >= 0 ? (int64_t) cells[n0 + k].t : (int64_t) cells[n0].t + k;
+                            } else {
+                                p = (int64_t) ci.t - s;
+                            }
+                            return p >= 0 ? cells.tok_le(p) : -1;
+                        };
+                        q4_ple_window(pp_, ci.tok, pred, ctx);
+                        q4_ple_hash(pp_, ctx, rbuf);
+                        if (bf16_io) {
+                            uint16_t * pbase16 = pdst16 + i * E;
+                            if (tab_.fitq != nullptr && tab_.fitq->fq != nullptr) {
+                                const auto & fs = *tab_.fitq->fq;
+                                for (int32_t hd = 0; hd < pp_.n_heads; ++hd) {
+                                    uint64_t r = rbuf[hd];
+                                    for (const auto & sh : fs.shards) {
+                                        if (r < (uint64_t) sh.rows) {
+                                            const uint8_t * ptr =
+                                                (sh.code < 0)
+                                                    ? (sh.data + r * (uint64_t) sh.stride)
+                                                    : reinterpret_cast<const uint8_t *>(
+                                                          reinterpret_cast<const uint32_t *>(sh.data) +
+                                                          r * (uint64_t) sh.stride);
+#if defined(__GNUC__) || defined(__clang__)
+                                            __builtin_prefetch(ptr, 0, 0);
+                                            __builtin_prefetch(ptr + 64, 0, 0);
+                                            __builtin_prefetch(sh.scale + r, 0, 0);
+#endif
+                                            break;
+                                        }
+                                        r -= (uint64_t) sh.rows;
+                                    }
+                                }
+                            }
+                            for (int32_t hd = 0; hd < pp_.n_heads; ++hd) {
+                                q4_ple_decode_row(tab_, rbuf[hd], ftmp_p);
+                                f32_to_bf16_row(ftmp_p, pbase16 + (size_t) hd * (size_t) tab_.head_dim,
+                                                tab_.head_dim);
+                            }
+                        } else {
+                            float * pbase = pdst + i * E;
+                            for (int32_t hd = 0; hd < pp_.n_heads; ++hd) {
+                                q4_ple_decode_row(tab_, rbuf[hd], pbase + (size_t) hd * (size_t) tab_.head_dim);
+                            }
+                        }
+                    }
+                }
+            },
+            16);
         put_area(rec, lay_.off_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4, opt_.zero_tail);
-        auto *        pool  = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
-        const int32_t n_new = h.n_pools - h.pool0;
-        for (int32_t k = 0; k < n_new; ++k) {
-            const q4_cell & c0   = cells[(int64_t) (h.pool0 + k) * kpool_];
-            const int32_t   p[4] = { c0.t, c0.y, c0.x, c0.t };
-            q4_rope_row(rp_, p, pool + (int64_t) k * n_rot);
-        }
         put_area(rec, lay_.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
                  (size_t) lay_.pools_cap * (size_t) n_rot * 4, opt_.zero_tail);
+        const size_t elem_b = bf16_io ? 2u : 4u;
+        const size_t en     = (embd || te != nullptr) ? (size_t) (T * E) * elem_b : 0u;
+        put_area(rec, lay_.off_embd, edst, en, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        if (lay_.dims.ple) {
+            put_area(rec, lay_.off_ple, pdst, (size_t) (T * E) * elem_b, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        }
+    } else {
+    // ---- RoPE rows: the input's rotary position; each new pool at [t, y, x, t] of its first cell
+    {
+        auto * rope = reinterpret_cast<float *>(rec + o_rope);
+        if (opt_.pool != nullptr && T >= 32) {
+            opt_.pool->parallel_for(
+                T,
+                [&](int64_t b, int64_t e) {
+                    for (int64_t i = b; i < e; ++i) {
+                        int32_t prope[4];
+                        q4_input_pos(rp_, embd, pin.data() + i * 4, prope);
+                        q4_rope_row(rp_, prope, rope + i * n_rot);
+                    }
+                },
+                16);
+        } else {
+            for (int64_t i = 0; i < T; ++i) {
+                int32_t prope[4];
+                q4_input_pos(rp_, embd, pin.data() + i * 4, prope);
+                q4_rope_row(rp_, prope, rope + i * n_rot);
+            }
+        }
+        if (compact_tot == 0u) {
+            put_area(rec, o_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4, opt_.zero_tail);
+        }
+        auto *        pool  = reinterpret_cast<float *>(rec + o_rpool);
+        const int32_t n_new = h.n_pools - h.pool0;
+        if (opt_.pool != nullptr && n_new >= 32) {
+            opt_.pool->parallel_for(
+                n_new,
+                [&](int64_t b, int64_t e) {
+                    for (int64_t k = b; k < e; ++k) {
+                        const q4_cell & c0   = cells[(int64_t) (h.pool0 + k) * kpool_];
+                        const int32_t   p[4] = { c0.t, c0.y, c0.x, c0.t };
+                        q4_rope_row(rp_, p, pool + k * n_rot);
+                    }
+                },
+                16);
+        } else {
+            for (int32_t k = 0; k < n_new; ++k) {
+                const q4_cell & c0   = cells[(int64_t) (h.pool0 + k) * kpool_];
+                const int32_t   p[4] = { c0.t, c0.y, c0.x, c0.t };
+                q4_rope_row(rp_, p, pool + (int64_t) k * n_rot);
+            }
+        }
+        if (compact_tot == 0u) {
+            put_area(rec, o_rpool, pool, (size_t) n_new * (size_t) n_rot * 4,
+                     (size_t) lay_.pools_cap * (size_t) n_rot * 4, opt_.zero_tail);
+        }
     }
 
     // ---- embedding rows, or the token rows decoded on the host
     {
-        auto * dst = reinterpret_cast<float *>(rec + lay_.off_embd);
+        auto * dst = reinterpret_cast<float *>(rec + o_embd);
         size_t n   = 0;
         if (embd) {
             n = (size_t) (T * E) * 4;
@@ -569,39 +822,91 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         } else if (opt_.tok_rows) {
             const q4::gguf_tensor * te = m_.w().tok_embd;
             const uint64_t          rb = q4::row_bytes(te->type, E);
-            for (int64_t i = 0; i < T; ++i) {
-                q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+            if (opt_.pool != nullptr && T >= 32) {
+                opt_.pool->parallel_for(
+                    T,
+                    [&](int64_t b, int64_t e) {
+                        for (int64_t i = b; i < e; ++i) {
+                            q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+                        }
+                    },
+                    16);
+            } else {
+                for (int64_t i = skip_n; i < T; ++i) {
+                    q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+                }
             }
             n = (size_t) (T * E) * 4;
         }
-        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        if (compact_tot == 0u) {
+            put_area(rec, o_embd, dst, n, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        }
     }
 
     // ---- PLE rows through the row cache (q4_dev_ple.h), or straight from the mapped table
     if (lay_.dims.ple) {
-        auto * dst = reinterpret_cast<float *>(rec + lay_.off_ple);
+        auto * dst = reinterpret_cast<float *>(rec + o_ple);
         if (ple_ != nullptr) {
             ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
+        } else if (opt_.pool != nullptr && rows_.size() >= 512) {
+            opt_.pool->parallel_for(
+                (int64_t) rows_.size(),
+                [&](int64_t b, int64_t e) {
+                    for (int64_t r = b; r < e; ++r) {
+                        q4_ple_decode_row(tab_, rows_[(size_t) r], dst + (size_t) r * (size_t) tab_.head_dim);
+                    }
+                },
+                32);
         } else {
-            for (size_t r = 0; r < rows_.size(); ++r) {
-                q4_ple_decode(tab_, tab_.data + (uint64_t) rows_[r] * tab_.row_bytes,
-                              dst + r * (size_t) tab_.head_dim);
+            const size_t r0 = (size_t) skip_n * (size_t) pp_.n_heads;
+            if (tab_.fitq != nullptr && tab_.fitq->fq != nullptr && r0 < rows_.size()) {
+                const auto & fs = *tab_.fitq->fq;
+                for (size_t r = r0; r < rows_.size(); ++r) {
+                    uint64_t rr = rows_[r];
+                    for (const auto & sh : fs.shards) {
+                        if (rr < (uint64_t) sh.rows) {
+                            const uint8_t * ptr =
+                                (sh.code < 0)
+                                    ? (sh.data + rr * (uint64_t) sh.stride)
+                                    : reinterpret_cast<const uint8_t *>(
+                                          reinterpret_cast<const uint32_t *>(sh.data) + rr * (uint64_t) sh.stride);
+#if defined(__GNUC__) || defined(__clang__)
+                            __builtin_prefetch(ptr, 0, 0);
+                            __builtin_prefetch(ptr + 64, 0, 0);
+                            __builtin_prefetch(sh.scale + rr, 0, 0);
+#endif
+                            break;
+                        }
+                        rr -= (uint64_t) sh.rows;
+                    }
+                }
+            }
+            for (size_t r = r0; r < rows_.size(); ++r) {
+                q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);
             }
         }
-        put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        if (compact_tot == 0u) {
+            put_area(rec, o_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        }
+    }
     }
 
     // ---- the output rows
     {
-        auto * out = reinterpret_cast<int32_t *>(rec + lay_.off_out);
+        auto * out = reinterpret_cast<int32_t *>(rec + o_out);
         for (int32_t i = 0; i < in.n_out; ++i) {
             out[i] = in.out ? in.out[i] : (int32_t) (T - in.n_out + i);
         }
-        put_area(rec, lay_.off_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4, opt_.zero_tail);
+        if (compact_tot == 0u) {
+            put_area(rec, o_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4, opt_.zero_tail);
+        }
     }
 
     // ---- the MTP input
-    if (lay_.dims.mtp) {
+    if (compact_tot > 0u) {
+        ranges_.clear();
+        ranges_.emplace_back(0u, compact_tot);
+    } else if (lay_.dims.mtp) {
         const size_t n = (size_t) lay_.dims.hc_dim * 4;
         put_area(rec, lay_.off_mtp_h, in.mtp_h, in.mtp_h ? n : 0, n);
     }
@@ -646,6 +951,26 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
         }
     }
 
+    const bool compact = (flags & 4096) != 0 && !opt_.zero_tail;
+    auto       a16     = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
+    auto       a64     = [](uint32_t v) -> uint32_t { return (v + 63u) & ~63u; };
+    uint32_t o_tok = lay_.off_tok, o_pin = lay_.off_pin, o_rope = lay_.off_rope, o_rpool = lay_.off_rope_pool;
+    uint32_t o_embd = lay_.off_embd, o_out = lay_.off_out, compact_tot = 0u;
+    if (compact) {
+        const uint32_t max_np = kpool_ > 0 ? 1u : 0u;
+        o_tok       = q4_step_header_bytes;
+        o_pin       = a16(o_tok + 4u);
+        o_out       = a16(o_pin + 16u);
+        o_rope      = a64(o_out + 4u);
+        o_rpool     = a64(o_rope + (uint32_t) n_rot * 4u);
+        o_embd      = a64(o_rpool + max_np * (uint32_t) n_rot * 4u);
+        compact_tot = o_embd + (uint32_t) E * 4u;
+        if (compact_tot > lay_.bytes) {
+            o_tok = lay_.off_tok; o_pin = lay_.off_pin; o_rope = lay_.off_rope; o_rpool = lay_.off_rope_pool;
+            o_embd = lay_.off_embd; o_out = lay_.off_out; compact_tot = 0u;
+        }
+    }
+
     // ---- the header: one input, its logits row only, and the pools this token completes
     q4_step h;
     h.T             = 1;
@@ -658,14 +983,15 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     }
     h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + 1) / kpool_) : 0;
     h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
-    h.off_tok       = lay_.off_tok;
-    h.off_pin       = lay_.off_pin;
-    h.off_rope      = lay_.off_rope;
-    h.off_rope_pool = lay_.off_rope_pool;
-    h.off_embd      = lay_.off_embd;
+    h.off_tok       = o_tok;
+    h.off_pin       = o_pin;
+    h.off_rope      = o_rope;
+    h.off_rope_pool = o_rpool;
+    h.off_embd      = o_embd;
     h.off_ple       = lay_.off_ple;
-    h.off_out       = lay_.off_out;
+    h.off_out       = o_out;
     h.off_mtp_h     = lay_.off_mtp_h;
+    begin_record(rec);
     std::memset(rec, 0, q4_step_header_bytes);
     std::memcpy(rec, &h, sizeof h);
 
@@ -677,44 +1003,218 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     c.x   = pos;
     mtp_cells.push(c);
     {
-        auto * t = reinterpret_cast<int32_t *>(rec + lay_.off_tok);
+        auto * t = reinterpret_cast<int32_t *>(rec + o_tok);
         t[0]     = tok;
-        put_area(rec, lay_.off_tok, t, 4, (size_t) Tcap * 4);
         const int32_t pin[4] = { pos, pos, pos, 0 };
-        put_area(rec, lay_.off_pin, pin, 16, (size_t) Tcap * 16);
+        if (compact_tot > 0u) {
+            std::memcpy(rec + o_pin, pin, 16);
+        } else {
+            put_area(rec, o_tok, t, 4, (size_t) Tcap * 4);
+            put_area(rec, o_pin, pin, 16, (size_t) Tcap * 16);
+        }
     }
     {
-        auto * rope = reinterpret_cast<float *>(rec + lay_.off_rope);
+        auto * rope = reinterpret_cast<float *>(rec + o_rope);
         const int32_t p[4] = { pos, pos, pos, 0 };
         q4_rope_row(rp_, p, rope);  // the input's rotary position (a token: pin as it stands)
-        put_area(rec, lay_.off_rope, rope, (size_t) n_rot * 4, (size_t) (Tcap * n_rot) * 4);
-        auto *        pool  = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
+        auto *        pool  = reinterpret_cast<float *>(rec + o_rpool);
         const int32_t n_new = h.n_pools - h.pool0;
         for (int32_t k = 0; k < n_new; ++k) {
             const q4_cell & c0    = mtp_cells[(int64_t) (h.pool0 + k) * kpool_];
             const int32_t   pk[4] = { c0.t, c0.y, c0.x, c0.t };  // [t, y, x, t] of the pool's first cell
             q4_rope_row(rp_, pk, pool + (int64_t) k * n_rot);
         }
-        put_area(rec, lay_.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
-                 (size_t) lay_.pools_cap * (size_t) n_rot * 4);
+        if (compact_tot == 0u) {
+            put_area(rec, o_rope, rope, (size_t) n_rot * 4, (size_t) (Tcap * n_rot) * 4);
+            put_area(rec, o_rpool, pool, (size_t) n_new * (size_t) n_rot * 4,
+                     (size_t) lay_.pools_cap * (size_t) n_rot * 4);
+        }
     }
     {
         const int32_t out = 0;
-        put_area(rec, lay_.off_out, &out, 4, (size_t) Tcap * 4);
-        auto * dst = reinterpret_cast<float *>(rec + lay_.off_embd);
-        size_t n   = 0;
+        auto *        dst = reinterpret_cast<float *>(rec + o_embd);
+        size_t        n   = 0;
         if (te != nullptr) {  // the MTP block's embedding rows decoded on the host (3.3), as build's token rows
             q4::dequantize_row(te->type, te->data + (uint64_t) tok * q4::row_bytes(te->type, E), dst, E);
             n = (size_t) E * 4;
         }
-        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
-        if (lay_.dims.ple) {
-            put_area(rec, lay_.off_ple, nullptr, 0, (size_t) (Tcap * E) * 4);
-        }
-        if (lay_.dims.mtp) {
-            put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);
+        if (compact_tot > 0u) {
+            std::memcpy(rec + o_out, &out, 4);
+            ranges_.clear();
+            ranges_.emplace_back(0u, compact_tot);
+        } else {
+            put_area(rec, o_out, &out, 4, (size_t) Tcap * 4);
+            put_area(rec, o_embd, dst, n, (size_t) (Tcap * E) * 4);
+            if (lay_.dims.ple) {
+                put_area(rec, lay_.off_ple, nullptr, 0, (size_t) (Tcap * E) * 4);
+            }
+            if (lay_.dims.mtp) {
+                put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);
+            }
         }
     }
+    return h;
+}
+
+q4_step q4_step_builder::build_batch(q4_cells * const * seq_cells, const int32_t * tokens, const int32_t * slots,
+                                     int32_t B, int32_t flags, uint8_t * rec, q4_batch_item * out_items,
+                                     float * pool_rope_out, bool * any_pool_out) {
+    const q4::hparams & hp    = m_.hp();
+    const int64_t       E     = (int64_t) hp.n_embd;
+    const int32_t       n_rot = rp_.n_rot;
+    const int64_t       Tcap  = lay_.dims.T_cap;
+
+    if (B < 1 || B > Tcap) {
+        fail("batch size " + std::to_string(B) + " is outside 1.." + std::to_string(Tcap));
+    }
+    if (seq_cells == nullptr || tokens == nullptr || slots == nullptr || out_items == nullptr) {
+        fail("build_batch: null arguments");
+    }
+    if (rec == nullptr || (reinterpret_cast<uintptr_t>(rec) & 15) != 0) {
+        fail("the record must be 16-byte aligned");
+    }
+    if (opt_.tok_rows && m_.w().tok_embd == nullptr) {
+        fail("host token rows asked for, but the model has no token embedding");
+    }
+    for (int32_t b = 0; b < B; ++b) {
+        if (seq_cells[b] == nullptr) {
+            fail("build_batch: null cells for item " + std::to_string(b));
+        }
+        if (tokens[b] < 0 || (uint32_t) tokens[b] >= hp.n_vocab) {
+            fail("token " + std::to_string(tokens[b]) + " is out of the vocabulary");
+        }
+        if (slots[b] < 0 || (opt_.n_slots > 0 && slots[b] >= opt_.n_slots)) {
+            fail("slot " + std::to_string(slots[b]) + " is not a sequence slot");
+        }
+    }
+
+    q4_step h{};
+    h.T             = B;
+    h.n0            = 0;
+    h.slot          = slots[0];
+    h.n_out         = B;
+    h.flags         = flags & (q4_step_mtp | q4_step_repeatable);
+    if (opt_.tok_rows) {
+        h.flags |= q4_step_tok_rows;
+    }
+    h.n_pools       = 0;
+    h.pool0         = 0;
+    h.off_tok       = lay_.off_tok;
+    h.off_pin       = lay_.off_pin;
+    h.off_rope      = lay_.off_rope;
+    h.off_rope_pool = lay_.off_rope_pool;
+    h.off_embd      = lay_.off_embd;
+    h.off_ple       = lay_.off_ple;
+    h.off_out       = lay_.off_out;
+    h.off_mtp_h     = lay_.off_mtp_h;
+
+    begin_record(rec);
+    std::memset(rec, 0, q4_step_header_bytes);
+    std::memcpy(rec, &h, sizeof h);
+
+    std::vector<int64_t> prev_len((size_t) B);
+    for (int32_t b = 0; b < B; ++b) {
+        prev_len[(size_t) b] = seq_cells[b]->size();
+    }
+    struct undo_all {
+        q4_cells * const *          c;
+        const std::vector<int64_t> & n;
+        bool                        armed = true;
+        ~undo_all() {
+            if (armed) {
+                for (size_t b = 0; b < n.size(); ++b) {
+                    c[b]->truncate(n[b]);
+                }
+            }
+        }
+    } undo{seq_cells, prev_len};
+
+    auto *   tok_dst  = reinterpret_cast<int32_t *>(rec + lay_.off_tok);
+    auto *   pin_dst  = reinterpret_cast<int32_t *>(rec + lay_.off_pin);
+    auto *   rope_dst = reinterpret_cast<float *>(rec + lay_.off_rope);
+    bool     any_pool = false;
+    for (int32_t b = 0; b < B; ++b) {
+        q4_cells &    cells = *seq_cells[b];
+        const int64_t n0    = cells.size();
+        const int32_t pos   = cells.pos_max() + 1;
+        q4_cell       c;
+        c.tok = tokens[b];
+        c.t   = pos;
+        c.y   = pos;
+        c.x   = pos;
+        cells.push(c);
+
+        tok_dst[b] = tokens[b];
+        const int32_t pin[4] = { pos, pos, pos, 0 };
+        std::memcpy(pin_dst + (int64_t) b * 4, pin, 16);
+        int32_t prope[4];
+        q4_input_pos(rp_, false, pin, prope);
+        q4_rope_row(rp_, prope, rope_dst + (int64_t) b * n_rot);
+
+        q4_batch_item bi{};
+        bi.slot    = slots[b];
+        bi.n0      = (int32_t) n0;
+        bi.n_pools = kpool_ > 0 ? (int32_t) ((n0 + 1) / kpool_) : 0;
+        bi.pool0   = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
+        out_items[b] = bi;
+        if (bi.n_pools > bi.pool0 && pool_rope_out != nullptr) {
+            const q4_cell & c0    = cells[(int64_t) bi.pool0 * kpool_];
+            const int32_t   pk[4] = { c0.t, c0.y, c0.x, c0.t };
+            q4_rope_row(rp_, pk, pool_rope_out + (int64_t) b * n_rot);
+            any_pool = true;
+        }
+    }
+    if (any_pool_out != nullptr) {
+        *any_pool_out = any_pool;
+    }
+    put_area(rec, lay_.off_tok, tok_dst, (size_t) B * 4, (size_t) Tcap * 4);
+    put_area(rec, lay_.off_pin, pin_dst, (size_t) B * 16, (size_t) Tcap * 16);
+    put_area(rec, lay_.off_rope, rope_dst, (size_t) ((int64_t) B * n_rot) * 4, (size_t) (Tcap * n_rot) * 4);
+    put_area(rec, lay_.off_rope_pool, nullptr, 0, (size_t) lay_.pools_cap * (size_t) n_rot * 4);
+
+    // Token embeddings [B][E]
+    {
+        auto * dst = reinterpret_cast<float *>(rec + lay_.off_embd);
+        size_t n   = 0;
+        if (opt_.tok_rows) {
+            const q4::gguf_tensor * te = m_.w().tok_embd;
+            const uint64_t          rb = q4::row_bytes(te->type, E);
+            for (int32_t b = 0; b < B; ++b) {
+                q4::dequantize_row(te->type, te->data + (uint64_t) tokens[b] * rb, dst + (int64_t) b * E, E);
+            }
+            n = (size_t) ((int64_t) B * E) * 4;
+        }
+        put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4);
+    }
+
+    // PLE rows [B][n_heads] -> [B][E]
+    if (lay_.dims.ple) {
+        rows_.resize((size_t) ((int64_t) B * pp_.n_heads));
+        for (int32_t b = 0; b < B; ++b) {
+            q4_ple_rows(pp_, *seq_cells[b], 1, false, rows_.data() + (size_t) b * (size_t) pp_.n_heads);
+        }
+        auto * dst = reinterpret_cast<float *>(rec + lay_.off_ple);
+        if (ple_ != nullptr) {
+            ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
+        } else {
+            for (size_t r = 0; r < rows_.size(); ++r) {
+                q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);
+            }
+        }
+        put_area(rec, lay_.off_ple, dst, (size_t) ((int64_t) B * E) * 4, (size_t) (Tcap * E) * 4);
+    }
+
+    {
+        auto * out = reinterpret_cast<int32_t *>(rec + lay_.off_out);
+        for (int32_t b = 0; b < B; ++b) {
+            out[b] = b;
+        }
+        put_area(rec, lay_.off_out, out, (size_t) B * 4, (size_t) Tcap * 4);
+    }
+    if (lay_.dims.mtp) {
+        put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);
+    }
+    undo.armed = false;
     return h;
 }
 
@@ -839,20 +1339,52 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     return L;
 }
 
-q4_kv_pages::q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages) :
+q4_kv_pages::q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages, int32_t n_dev,
+                         int32_t window) :
     page_cells_(page_cells),
     n_slots_(n_slots),
     max_pages_(max_pages) {
-    if (n_pages < 0 || page_cells < 1 || n_slots < 1 || max_pages < 1) {
+    if (n_pages < 0 || page_cells < 1 || n_slots < 1 || max_pages < 1 || window < 0) {
         fail("q4_kv_pages: bad geometry");
     }
+    n_dev_  = n_dev < 0 || n_dev > n_pages ? n_pages : n_dev;
+    window_ = n_dev_ < n_pages ? window : 0;
     tab_.assign((size_t) n_slots * (size_t) max_pages, -1);
     count_.assign((size_t) n_slots, 0);
-    free_.resize((size_t) n_pages);
-    // the lowest page is handed out first
-    for (int32_t i = 0; i < n_pages; ++i) {
-        free_[(size_t) i] = n_pages - 1 - i;
+    // the lowest page is handed out first (VRAM pages, then host pages)
+    for (int32_t i = n_dev_ - 1; i >= 0; --i) {
+        free_.push_back(i);
     }
+    for (int32_t i = n_pages - 1; i >= n_dev_; --i) {
+        free_host_.push_back(i);
+    }
+}
+
+int32_t q4_kv_pages::take_page(bool host_first) {
+    std::vector<int32_t> & a    = host_first ? free_host_ : free_;
+    std::vector<int32_t> & b    = host_first ? free_ : free_host_;
+    std::vector<int32_t> & from = !a.empty() ? a : b;
+    const int32_t          p    = from.back();
+    from.pop_back();
+    return p;
+}
+
+void q4_kv_pages::give_page(int32_t p) {
+    (p < n_dev_ ? free_ : free_host_).push_back(p);
+}
+
+std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::take_moves() {
+    std::vector<std::pair<int32_t, int32_t>> m;
+    m.swap(moves_);
+    return m;
+}
+
+int32_t q4_kv_pages::n_on_dev(int32_t slot) const {
+    int32_t n = 0;
+    for (int32_t k = 0; slot >= 0 && slot < n_slots_ && k < count_[(size_t) slot]; ++k) {
+        n += tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] < n_dev_ ? 1 : 0;
+    }
+    return n;
 }
 
 bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
@@ -867,12 +1399,24 @@ bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
     if (need <= have) {
         return true;
     }
-    if (need - have > (int64_t) free_.size()) {
+    if (need - have > (int64_t) n_free()) {
         return false;
     }
+    // streaming: the slot's pages that leave its newest window_ go to host pages first (their VRAM pages are then free
+    // for the new ones); a new page inside the window comes from VRAM while there is one, one outside it from RAM
+    const int32_t keep_from = window_ > 0 ? std::max<int32_t>(0, (int32_t) need - window_) : 0;
+    for (int32_t k = 0; k < std::min<int32_t>(have, keep_from) && !free_host_.empty(); ++k) {
+        int32_t & e = tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k];
+        if (e < n_dev_) {
+            const int32_t to = free_host_.back();
+            free_host_.pop_back();
+            moves_.emplace_back(e, to);  // (written before: the device copies it)
+            free_.push_back(e);
+            e = to;
+        }
+    }
     for (int32_t k = have; k < (int32_t) need; ++k) {
-        tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] = free_.back();
-        free_.pop_back();
+        tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] = take_page(k < keep_from);
     }
     count_[(size_t) slot] = (int32_t) need;
     ++version_;
@@ -890,7 +1434,7 @@ void q4_kv_pages::truncate(int32_t slot, int64_t n_cells) {
     }
     for (int32_t k = have - 1; k >= (int32_t) keep; --k) {
         int32_t & e = tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k];
-        free_.push_back(e);
+        give_page(e);
         e = -1;
     }
     have = (int32_t) keep;
@@ -907,7 +1451,7 @@ std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::copy(int32_t src, int32_t 
     }
     // dst's own pages come back first, so they count as free; checked before dst changes
     const int32_t n = count_[(size_t) src];
-    if ((int64_t) n > (int64_t) free_.size() + (int64_t) count_[(size_t) dst]) {
+    if ((int64_t) n > (int64_t) n_free() + (int64_t) count_[(size_t) dst]) {
         fail("q4_kv_pages: no free pages for a copy");
     }
     truncate(dst, 0);

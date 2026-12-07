@@ -2812,6 +2812,14 @@ def ik2_draft_ids(cfg: dict) -> Path | None:
         return None
 
 
+def qwen4moe_cal_file(cfg: dict) -> Path:
+    """Default per-model calibration store path in data/ when a qwen4moe config omits --cal-file."""
+    args = cfg.get("args") or []
+    src = models.flag(args, "--model") or models.flag(args, "--gguf") or models.flag(args, "-m") or cfg.get("model_name") or "default"
+    tag = hashlib.md5(str(src).encode("utf-8")).hexdigest()[:10]
+    return ROOT / "data" / f"qwen4moe-calibration-{tag}.txt"
+
+
 QWEN4_DRAFT_QS = HY4_DRAFT_QS   # (the same three: code, an explanation, plain text - the engine's trial is about
                                 #  drafting, not about what the model is asked)
 
@@ -2918,18 +2926,17 @@ def child_env(cfg: dict) -> dict:
             ids = ik2_draft_ids(cfg)
             if ids is not None:
                 env["IK2_DRAFT_IDS"] = str(ids)
-    # Qwen4-35B-A3B (maya-qwen4moe --drafting auto): the requests its first start measures drafting on - a chat, a
-    # code and a plain one in the model's own template, its own tokenizer's ids, written once in the data folder.
-    # Only for auto: any other --drafting already says what to draft with (off on the CPU, the MTP block on a GPU)
-    if models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env:
-        args = cfg.get("args") or []
-        # (a config that names no mode: the engine's own default, auto - a config written by anything but today's
-        #  setup starts in auto too, and the engine ignores the ids in every other mode)
-        how = args[args.index("--drafting") + 1] if "--drafting" in args[:-1] else "auto"
-        if how == "auto":
-            ids = qwen4_draft_ids(cfg)
-            if ids is not None:
-                env["MAYA_Q4_DRAFT_IDS"] = str(ids)
+    # Qwen4-35B-A3B (maya-qwen4moe): auto-calibration store and trial prompts for --drafting auto
+    if models.family(cfg) == "qwen4moe":
+        q4_args = cfg.get("args") or []
+        if "--ignore-cal" not in q4_args and "--cal-file" not in q4_args:
+            env.setdefault("MAYA_Q4_CAL_FILE", str(qwen4moe_cal_file(cfg)))
+        if "MAYA_Q4_DRAFT_IDS" not in env and "--draft-ids" not in q4_args:
+            how = q4_args[q4_args.index("--drafting") + 1] if "--drafting" in q4_args[:-1] else "auto"
+            if how == "auto":
+                ids = qwen4_draft_ids(cfg)
+                if ids is not None:
+                    env["MAYA_Q4_DRAFT_IDS"] = str(ids)
     dirs =[d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -3201,9 +3208,8 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") == "ling" and "spec" in info:
-        # (maya-ling's INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off; its mtp= says only that the
-        #  draft block is loaded, also where the measurement then kept drafting off)
+    if info.get("engine_kind") in ("ling", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-qwen4moe INFO spec=: what the start decided - mtp+lookup, mtp, lookup or off)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
     ds = dspark if dspark is not None else info.get("dspark")
@@ -3654,11 +3660,19 @@ class Service:
         rng = models.context_range(self.trained_context, self.engine.max_context, str(info.get("engine_kind") or ""))
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
-        # a streamed cache's RAM (KV streaming: maya-mm3's VRAM lines' kv_ram - every position's K / V in pinned RAM,
-        # the engine's own count at this context) and the RAM free now: the dashboard scales the one against the other
+        # a streamed cache's RAM (KV streaming: VRAM lines' kv_ram - every position's K / V in pinned RAM, the engine's
+        # own count at this context; fallback to INFO kv_host_gb when no VRAM line was emitted)
         kv_ram = sum(int(p.get("kv_ram") or 0) for p in getattr(self.engine, "vram", None) or [])
+        kv_ram_gb = round(kv_ram / 2**30, 3) if kv_ram else None
+        if kv_ram_gb is None and info.get("kv_host_gb"):
+            try:
+                v = float(info["kv_host_gb"])
+                if v > 0:
+                    kv_ram_gb = round(v, 3)
+            except (TypeError, ValueError):
+                pass
         ram = {}
-        if kv_ram:
+        if kv_ram_gb:
             try:
                 import psutil
                 vm = psutil.virtual_memory()
@@ -3668,7 +3682,7 @@ class Service:
         return {"context": self.engine.max_context, **rng,
                 "kv_gb": info.get("kv_gb"), "kv_ctx": info.get("kv_ctx"),
                 "kv_resident": info.get("kv_resident") or 0,
-                "kv_ram_gb": round(kv_ram / 2**30, 3) if kv_ram else None, **ram,
+                "kv_ram_gb": kv_ram_gb, **ram,
                 "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
                 "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
 
@@ -8946,12 +8960,12 @@ def main() -> int:
         if kept:
             print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
     args = [str(x) for x in cfg.get("args") or []]
-    tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
-    flag = next((f for f in tc_flags if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack; Ling: --gguf/--model/-m)
-    if flag:                                            # the model's folder: the parent of the pack or GGUF file
+    tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) in ("ling", "qwen4moe") else ("--glm-pack", "--gguf")
+    flag = next((f for f in tc_flags if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack; Ling/Qwen4: --gguf/--model/-m)
+    if flag:                                            # the model's folder: the parent of the pack or GGUF file (or the dir itself for FITQ/EXL3)
         target_p = Path(args[args.index(flag) + 1]).resolve()
-        svc.model_dir = target_p.parent
-        tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
+        svc.model_dir = target_p if target_p.is_dir() else target_p.parent
+        tc_src = target_p if (models.family(cfg) in ("ling", "qwen4moe") and (target_p.is_file() or target_p.is_dir())) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder

@@ -43,6 +43,8 @@
 #include "gpu/q4g_ple.cu"
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
+#include "gpu/q4g_exl3.cu"
+#include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_pfil.cu"
 #include "gpu/q4g_backend.cu"
 

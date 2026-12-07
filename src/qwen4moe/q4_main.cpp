@@ -17,6 +17,7 @@
 #include "q4_draft.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
+#include "q4_gpu_cal.h"
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
@@ -237,10 +238,12 @@ struct args {
     bool                 serve = false, info = false, help = false, version = false, backends = false, licence = false;
     std::string          model;
     std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
+    std::string          mtp_file;             // --mtp: a separate external MTP-only GGUF file (or "off"/"none")
+    bool                 mtp_off = false;      // --mtp off|none: disable external MTP auto-discovery
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
-    float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
+    float                spec_min_p  = 0.1f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
     bool                 sampler_test = false;
@@ -267,10 +270,18 @@ struct args {
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
-    std::vector<int>         gpus_wanted;  // --gpus' ids: the cards this start was given. The GPU backend of this
-                                           // build places everything on one device - the first of them (q4_main's
-                                           // make_backend) - and says so; the layer split over cards is not built yet
-    double                   vram_gb = 0.0;  // --reserve-gb: VRAM left free on the card, GiB (0: the backend's own)
+    std::vector<int>         gpus;      // --gpus 0,1: the GPU backend's devices (two or more: EP, TP, or layer split)
+    bool                     layer_split = false;  // --layer-split auto|L1[,L2,...]|off
+    std::vector<double>      layer_split_vals;
+    double                   vram_gb      = 0.0;  // --reserve-gb: VRAM left free on the card, GiB (0: backend default)
+    int                      kv_streaming = -1;  // --kv-streaming auto|on|off (a GPU backend's)
+    int                      tp           = 1;   // --tp N: tensor parallel over the first N of --gpus
+    int64_t                  kv_resident  = 0;   // --kv-resident N: cells a sequence keeps in VRAM when streaming
+    int64_t                  adapt_every  = 16;  // --adapt-every N: the hot cache's period in inputs (0, --no-promote)
+    int                      adapt_swaps  = 256; // --adapt-swaps N: experts moved up a tier at most a period
+    bool                     graph        = false;  // --graph: decode graphs (--no-graph: eager, the default)
+    int                      cpu_lane     = -1;     // --cpu-lane auto|on|off (hybrid CPU lane on GPU)
+    int                      direct_io    = -1;     // --direct-io auto|on|off (O_DIRECT / NO_BUFFERING SSD reads)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -328,6 +339,8 @@ const char * const USAGE =
     "  --ple FILE               a table file on its own (one tensor, per_layer_token_embd.weight, the repo's\n"
     "                           engram/*.gguf_file): it replaces the model's n-gram table, whose own table part may\n"
     "                           then be absent (llama.cpp's --ple)\n"
+    "  --mtp FILE|off           a separate MTP-only drafter GGUF file (mtp-*.gguf, with its own embedding and\n"
+    "                           output head), or off/none to disable external MTP auto-discovery\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
     "  --kv f16|q8              KV cache format (fp16 = f16)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
@@ -335,7 +348,7 @@ const char * const USAGE =
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
     "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
     "                           is no record, else the backend's default (the CPU backend: off)\n"
-    "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.5; GEN spec_min_p= per request)\n"
+    "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.1; GEN spec_min_p= per request)\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
     "  --sampler-test           check speculative sampling against the plain draw (no model) and exit\n"
@@ -362,9 +375,28 @@ const char * const USAGE =
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L                 the GPU backend's devices, e.g. 0,1; two or more spread the routed experts over\n"
+    "                           them (expert parallel); unused on the CPU backend\n"
+    "  --kv-streaming auto|more|on|off  the KV pages in pinned RAM with every sequence's newest --kv-resident\n"
+    "                           cells in VRAM (auto: when VRAM is short of a long context's pages; more: also\n"
+    "                           when the pages fit but the routed experts do not); a GPU backend's\n"
+    "  --kv-resident N          cells a sequence keeps in VRAM when streaming (default 16384)\n"
+    "  --adapt-every N, --adapt-swaps M, --no-promote   the hot cache: every N inputs (default 16) up to M\n"
+    "                           experts (default 256) move up a tier, RAM to VRAM, drive to RAM, as routing\n"
+    "                           shows them hot (the same results; a GPU backend's)\n"
+    "  --graph, --no-graph      decode graphs: a decode step's segments replayed as CUDA / HIP graphs (the same\n"
+    "                           results; off by default: no faster on two RTX 5060 Ti, see QWEN4.md)\n"
+    "  --cpu-lane auto|on|off   hybrid CPU compute lane on GPU: compute non-VRAM experts on host concurrently with\n"
+    "                           GPU VRAM experts (default auto)\n"
+    "  --direct-io auto|on|off  bypass OS page cache (O_DIRECT / FILE_FLAG_NO_BUFFERING) when reading drive-tier\n"
+    "                           experts from SSD (default auto)\n"
+    "  --tp N                   tensor parallel over the first N of --gpus: the attention and linear layers' heads\n"
+    "                           (each GPU its heads' K/V and state) and the output head's rows (where the heads\n"
+    "                           cannot split, the large dense matrices' rows); the routed experts as with --gpus\n"
+    "  --reserve-gb G           VRAM reserve left free per GPU in GiB\n"
+    "  --layer-split auto|L[,L..]|off  pipeline layer split across --gpus (auto: by free VRAM; L: first layer of each later GPU)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
-    "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
+    "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --ids, --prompt-ids L    a one-shot greedy run over these prompt ids: stdout \"ids <id>,...\", the tokens\n"
@@ -477,6 +509,17 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.ple) || a.ple.empty()) {
                 return "--ple needs a file (an n-gram table on its own: per_layer_token_embd.weight, the model's "
                        "table part may then be absent)";
+            }
+        } else if (f == "--mtp" || f == "-md") {
+            if (!value(v) || v.empty()) {
+                return f + " needs a separate MTP GGUF file, or off/none";
+            }
+            if (v == "off" || v == "none") {
+                a.mtp_file.clear();
+                a.mtp_off = true;
+            } else {
+                a.mtp_file = v;
+                a.mtp_off  = false;
             }
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) {
@@ -747,35 +790,104 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
                 a.vram_gb = g;      // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
             }
-            if (f == "--gpus") {
-                // the engine's card ids ("0,1"): the GPU backend computes on the first of them
-                std::vector<int> ids;
-                size_t           at = 0;
+            if (f == "--gpus") {  // device indices of the GPU backend's runtime, comma-separated
+                a.gpus.clear();
+                size_t at = 0;
                 while (at <= v.size()) {
-                    const size_t comma = v.find(',', at);
-                    const std::string one = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-                    if (one.empty() || one.size() > 6 ||
-                        one.find_first_not_of("0123456789") != std::string::npos) {
-                        return "--gpus needs the card ids, like 0 or 0,1";
+                    const size_t c = std::min(v.find(',', at), v.size());
+                    const std::string x = v.substr(at, c - at);
+                    char *     end = nullptr;
+                    const long n   = std::strtol(x.c_str(), &end, 10);
+                    if (x.empty() || end != x.c_str() + x.size() || n < 0 || n > 63 ||
+                        std::find(a.gpus.begin(), a.gpus.end(), (int) n) != a.gpus.end()) {
+                        return "--gpus needs device numbers 0 to 63, comma-separated, each once (e.g. 0,1)";
                     }
-                    const int id = std::atoi(one.c_str());
-                    if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
-                        return strf("--gpus %s: card %d is named twice", v.c_str(), id);
-                    }
-                    ids.push_back(id);
-                    if (comma == std::string::npos) {
-                        break;
-                    }
-                    at = comma + 1;
+                    a.gpus.push_back((int) n);
+                    at = c + 1;
                 }
-                if (ids.empty()) {
-                    return "--gpus needs the card ids, like 0 or 0,1";
+            }
+            if (f == "--layer-split") {
+                a.layer_split_vals.clear();
+                if (v == "auto") {
+                    a.layer_split = true;
+                } else if (v == "off" || v == "none" || v == "ep") {
+                    a.layer_split = false;
+                } else {
+                    size_t at = 0;
+                    while (at <= v.size()) {
+                        const size_t      c   = std::min(v.find(',', at), v.size());
+                        const std::string x   = v.substr(at, c - at);
+                        char *            end = nullptr;
+                        const double      val = std::strtod(x.c_str(), &end);
+                        if (x.empty() || end != x.c_str() + x.size() || !std::isfinite(val) || val <= 0.0) {
+                            return "--layer-split needs auto, off, or comma-separated positive layer cutpoints/weights";
+                        }
+                        a.layer_split_vals.push_back(val);
+                        at = c + 1;
+                    }
+                    a.layer_split = true;
                 }
-                a.gpus_wanted = ids;
             }
             a.gpu_only.push_back(f + " " + v);
-        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
-                   f == "--kv-resident" || f == "--dflash") {
+        } else if (f == "--tp") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return "--tp needs a number of GPUs";
+            }
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 1 || n > 16) {
+                return "--tp needs a number of GPUs from 1 to 16";
+            }
+            a.tp = (int) n;
+        } else if (f == "--kv-streaming") {
+            if (!value(v) || (v != "auto" && v != "more" && v != "on" && v != "off" && v != "1" && v != "0")) {
+                return "--kv-streaming needs auto, more, on or off";
+            }
+            a.kv_streaming = v == "auto" ? -1 : v == "more" ? 2 : (v == "on" || v == "1") ? 1 : 0;
+            a.glm_only.push_back(f + " " + v);  // (logged as ignored on the CPU backend: PROTOCOL.md 1.1)
+        } else if (f == "--adapt-every" || f == "--adapt-swaps") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return f + " needs a number";
+            }
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 0 || n > (1ll << 30)) {
+                return f + " needs a number, 0 or more (0: no hot cache)";
+            }
+            if (f == "--adapt-every") {
+                a.adapt_every = (int64_t) n;
+            } else {
+                a.adapt_swaps = (int) n;
+            }
+            a.glm_only.push_back(f + " " + v);
+        } else if (f == "--graph" || f == "--no-graph") {
+            a.graph = f == "--graph";
+            a.glm_only.push_back(f);
+        } else if (f == "--no-promote") {
+            a.adapt_every = 0;
+            a.glm_only.push_back(f);
+        } else if (f == "--kv-resident") {
+            char * end = nullptr;
+            if (!value(v)) {
+                return f + " needs a number of cells";
+            }
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || n < 0) {
+                return "--kv-resident needs a number of cells, 0 or more (0: the default, 16384)";
+            }
+            a.kv_resident = (int64_t) n;
+            a.glm_only.push_back(f + " " + v);
+        } else if (f == "--cpu-lane") {
+            if (!value(v) || (v != "auto" && v != "on" && v != "off")) {
+                return "--cpu-lane needs auto, on or off";
+            }
+            a.cpu_lane = v == "auto" ? -1 : (v == "on" ? 1 : 0);
+        } else if (f == "--direct-io") {
+            if (!value(v) || (v != "auto" && v != "on" && v != "off")) {
+                return "--direct-io needs auto, on or off";
+            }
+            a.direct_io = v == "auto" ? -1 : (v == "on" ? 1 : 0);
+        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
             // config (serve/models.py apply()): taken with their value and ignored
             if (!value(v)) {
@@ -1008,11 +1120,17 @@ int run(int argc, char ** argv) {
         return 0;
     }
 
+    if (a.cal_file.empty() && !a.ignore_cal) {
+        if (const char * cf = std::getenv("MAYA_Q4_CAL_FILE"); cf != nullptr && *cf != '\0') {
+            a.cal_file = cf;
+        }
+    }
+
     // the calibration store (q4_cal.h): what this PC measured for this model file. A flag given here wins; a record
     // for another PC, engine build, model file or backend is stale (cal_get reads it as absent) and nothing is said.
     q4::cal_record measured;
     bool           have_measured = false;
-    if (bad.empty() && !a.cal_file.empty() && !a.ignore_cal && !a.model.empty()) {
+    if (bad.empty() && !a.cal_file.empty() && !a.ignore_cal && !a.model.empty() && a.backend == "cpu") {
         std::string warn;
         have_measured = q4::cal_get(a.cal_file, "run", q4::cal_model_key(a.model), a.backend, q4::engine_version(),
                                     measured, &warn);
@@ -1169,27 +1287,111 @@ int run(int argc, char ** argv) {
 #else
     const std::string gpu_name;
 #endif
+    if (a.backend != "cpu" && a.backend != gpu_name) {
+        return fail("the " + a.backend + " backend is not built into this maya-qwen4moe yet; --backend cpu runs the "
+                    "CPU reference", 2);
+    }
+    // Probe GPU devices once after model validation so calibration records are keyed by the real GPU set and driver
+    // version; the first GPU backend creation reuses this q4_dev_ops without recreating contexts.
+    std::string                 host_gpu, host_driver;
+    std::unique_ptr<q4_dev_ops> probed_ops;
     // the GPU backend of this build (q4_dev.h), or the CPU reference
     const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL)
         if (a.backend == gpu_name) {
             q4::gpu_backend_options g;
             g.n_ctx         = n_ctx;
-            if (a.prefill_chunk_given && a.prefill_chunk > 0) {
-                g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
+            if (!a.prefill_chunk_given && cal_chunk == 0 && mm.file().is_fitq() && !a.repeatable) {
+                a.prefill_chunk = 2048;
+            }
+            if (a.prefill_chunk > 0) {
+                g.n_ubatch = (uint32_t) std::min<int64_t>(std::max<int64_t>(a.prefill_chunk, 512), 4096);
             }
             g.n_seq_max     = std::max(1, a.parallel);
             g.kv_type       = a.kv;  // (the backend refuses a KV type it does not build yet)
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
             g.verify_window = with_win ? 8 : 0;
-            if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
+            if (a.vram_gb > 0.0) {  // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
-            // the card this start computes on: the first id of --gpus (the whole device); the rest of the ids are
-            // not opened at all - nothing is placed on them, and the start's line says so (#1559)
-            if (!a.gpus_wanted.empty()) {
-                g.devices.assign(1, a.gpus_wanted.front());
+            g.devices       = a.gpus;  // two or more: expert parallel, tensor parallel, or layer split
+            g.kv_streaming  = a.kv_streaming;
+            g.tp            = a.tp;
+            if (a.tp > 1 && a.layer_split && !a.layer_split_vals.empty()) {
+                throw q4::error("--layer-split with explicit layers cannot be combined with --tp");
+            }
+            if (a.layer_split && a.tp <= 1) {
+                const int n_g = !a.gpus.empty() ? (int) a.gpus.size() : (probed_ops ? probed_ops->n_devices() : 1);
+                if (n_g > 1) {
+                    g.layer_split = true;
+                    const int nl  = (int) mm.hp().n_layer;
+                    if (!a.layer_split_vals.empty()) {
+                        if ((int) a.layer_split_vals.size() == n_g - 1) {
+                            int prev = 0;
+                            for (double val : a.layer_split_vals) {
+                                const int c = (int) val;
+                                if ((double) c != val || c <= prev || c >= nl) {
+                                    throw q4::error("--layer-split: expected " + std::to_string(n_g - 1) +
+                                                    " strictly increasing first layers in 1 .. " +
+                                                    std::to_string(nl - 1));
+                                }
+                                g.layer_cuts.push_back(c);
+                                prev = c;
+                            }
+                        } else if ((int) a.layer_split_vals.size() == n_g) {
+                            bool all_int = true;
+                            int  sum_int = 0;
+                            for (double val : a.layer_split_vals) {
+                                const int c = (int) val;
+                                if ((double) c != val || c < 1) {
+                                    all_int = false;
+                                } else {
+                                    sum_int += c;
+                                }
+                            }
+                            if (all_int && sum_int == nl) {
+                                int acc = 0;
+                                for (int i = 0; i < n_g - 1; ++i) {
+                                    acc += (int) a.layer_split_vals[(size_t) i];
+                                    g.layer_cuts.push_back(acc);
+                                }
+                            } else {
+                                for (double val : a.layer_split_vals) {
+                                    g.split.push_back((float) val);
+                                }
+                            }
+                        } else {
+                            throw q4::error("--layer-split: expected auto, off, " + std::to_string(n_g - 1) +
+                                            " first-layer cutpoints, or " + std::to_string(n_g) +
+                                            " proportions/counts for " + std::to_string(n_g) + " GPUs");
+                        }
+                    }
+                }
+            }
+            g.kv_resident   = a.kv_resident;
+            g.adapt_every   = a.adapt_every;
+            g.profile       = a.profile;
+            // what this run's routing learns, beside the calibration store (tools/qwen4moe_cal.py profile_path: the
+            // store qwen4moe-calibration[-<quant>].txt, the profile expert-profile[-<quant>].bin)
+            if (!a.ignore_cal && !a.cal_file.empty()) {
+                const std::string dir  = a.cal_file.find('/') != std::string::npos
+                                             ? a.cal_file.substr(0, a.cal_file.rfind('/') + 1)
+                                             : std::string();
+                std::string       stem = a.cal_file.substr(dir.size());
+                stem                   = stem.substr(0, stem.rfind('.'));
+                const std::string base = "qwen4moe-calibration";
+                g.profile_out = dir + (stem.rfind(base + "-", 0) == 0
+                                           ? "expert-profile-" + stem.substr(base.size() + 1) + ".bin"
+                                           : std::string("expert-profile.bin"));
+            }
+            g.graphs       = a.graph;
+            g.adapt_swaps  = a.adapt_swaps;
+            g.lane_threads = a.cpu_threads;
+            g.cpu_lane     = a.cpu_lane;
+            g.direct_io    = a.direct_io;
+            if (probed_ops) {
+                return q4::make_dev_backend(mm, g, std::move(probed_ops));
             }
             return q4::make_gpu_backend(mm, g);
         }
@@ -1201,10 +1403,6 @@ int run(int argc, char ** argv) {
         c.mtp       = mtp;  // (the block runs over every input: only when it drafts)
         return q4::make_cpu_backend(mm, c);
     };
-    if (a.backend != "cpu" && a.backend != gpu_name) {
-        return fail("the " + a.backend + " backend is not built into this maya-qwen4moe yet; --backend cpu runs the "
-                    "CPU reference", 2);
-    }
 
     // what the file is: anything but a Qwen4 MoE model is refused with exit code 2
     try {
@@ -1247,13 +1445,15 @@ int run(int argc, char ** argv) {
     std::unique_ptr<q4::model> m;
     const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty()) {
+        if (a.ple.empty() && a.mtp_file.empty() && !a.mtp_off) {
             m = q4::model::load(a.model);
-        } else {                                     // (--ple: the table file is one of the model's files)
+        } else {
             q4::model_files files;
             files.model.push_back(a.model);
-            files.ple = a.ple;
-            m = q4::model::load(files);
+            files.ple      = a.ple;
+            files.mtp      = a.mtp_file;
+            files.discover = !a.mtp_off;
+            m              = q4::model::load(files);
         }
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
@@ -1312,10 +1512,27 @@ int run(int argc, char ** argv) {
         ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
     }
 
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+    if (a.backend == gpu_name) {
+        try {
+            q4::gpu_backend_options pg;
+            pg.devices  = a.gpus;
+            probed_ops  = q4::make_gpu_dev_ops(pg);
+            host_gpu    = q4::gpu_cal_device_key(*probed_ops);
+            host_driver = q4::cal_gpu_driver(gpu_name);
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+#endif
+
     if (a.info) {
         std::cout << "maya-qwen4moe " << q4::engine_version() << "\n";
         std::cout << "file " << a.model << ": " << m->file().n_parts() << " part(s), "
-                  << strf("%.3f GiB", (double) m->file().file_bytes() / (1u << 30)) << ", GGUF v" << m->file().version()
+                  << strf("%.3f GiB", (double) m->file().file_bytes() / (1u << 30))
+                  << (m->file().is_exl3()   ? std::string(", an EXL3 directory (safetensors)")
+                      : m->file().is_fitq() ? std::string(", a FITQ folder (its .fitq file)")
+                                            : ", GGUF v" + std::to_string(m->file().version()))
                   << ", " << m->file().tensors().size() << " tensors\n";
         for (const std::string & l : m->describe()) {
             std::cout << l << "\n";
@@ -1323,7 +1540,8 @@ int run(int argc, char ** argv) {
         std::cout << "types " << m->type_summary() << "\n";
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
-        std::cout << "cal_host " << q4::cal_host_key() << " (" << q4::cal_host_text() << ")\n";
+        std::cout << "cal_host " << q4::cal_host_key(host_gpu, host_driver) << " ("
+                  << q4::cal_host_text(host_gpu, host_driver) << ")\n";
         std::cout << "cpu_threads_default " << q4::physical_core_count() << "\n";  // (the tool measures against this default)
         std::cout << "end ids " << (a.eos_given ? id_list(ends) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         for (const std::string & o : odd) {
@@ -1379,11 +1597,23 @@ int run(int argc, char ** argv) {
     const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     bool          mib_given = false;
     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
-    if (!a.profile.empty()) {
-        say("maya-qwen4moe: --profile " + a.profile + ": this build keeps no expert profile (the setup names the "
+    if (!a.gpu_only.empty() && a.backend != gpu_name) {
+        std::string s;
+        for (const std::string & g : a.gpu_only) {
+            s += (s.empty() ? "" : ", ") + g;
+        }
+        say("maya-qwen4moe: " + s + ": unused, the CPU backend places nothing on a GPU");
+    }
+    if (!a.profile.empty() && a.backend != gpu_name) {
+        say("maya-qwen4moe: --profile " + a.profile + ": the CPU backend keeps no expert profile (the setup names the "
             "one a GPU backend learns beside the calibration store), ignored");
     }
     for (const std::string & g : a.glm_only) {
+        if (a.backend == gpu_name && (g.rfind("--kv-streaming ", 0) == 0 || g.rfind("--kv-resident ", 0) == 0 ||
+                                      g.rfind("--adapt-", 0) == 0 || g == "--no-promote" || g == "--graph" ||
+                                      g == "--no-graph")) {
+            continue;  // the GPU backend's own (KV streaming, the hot cache)
+        }
         say("maya-qwen4moe: " + g + ": a GLM engine's flag (the Models page writes it into a config it takes for "
             "GLM's), ignored");
     }
@@ -1392,8 +1622,11 @@ int run(int argc, char ** argv) {
     }
 
     // drafting (q4_draft_cal.h): what this start drafts with, measured once on this PC for auto
-    q4::drafting_choice dc;
+    q4::drafting_choice               dc;
     dc.min_p = a.spec_min_p;
+    std::unique_ptr<q4::backend>      be;
+    bool                              be_mtp = false;
+    std::vector<std::vector<int32_t>> cal_reqs;
     if (a.serve) {
         q4::drafting_request rq;
         rq.mode         = a.drafting;
@@ -1403,33 +1636,69 @@ int run(int argc, char ** argv) {
         rq.cal_file     = a.ignore_cal ? std::string() : a.cal_file;
         rq.backend_name = a.backend;  // (the backend this start runs on: its own default, and its own cal record)
         rq.engine       = q4::engine_version();
+        rq.host_gpu     = host_gpu;
+        rq.host_driver  = host_driver;
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
         rq.model_key    = q4::cal_model_key(a.model);
+        rq.strict_match = (a.backend != gpu_name) || a.repeatable;
         std::string ids_path = a.draft_ids;
         if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
             ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");
         }
-        if (a.drafting == "auto" && !ids_path.empty()) {
+        if (!ids_path.empty() && (a.drafting == "auto" || a.backend == gpu_name)) {
             size_t      skipped = 0;
             std::string err;
-            rq.requests = q4::read_ids_file(ids_path, hp.n_vocab, &skipped, &err);
+            cal_reqs = q4::read_ids_file(ids_path, hp.n_vocab, &skipped, &err);
             if (!err.empty() || skipped > 0) {
                 say("maya-qwen4moe: WARNING - draft ids " + ids_path + ": " +
                     (err.empty() ? strf("%zu lines are not ids of the vocabulary (left out)", skipped) : err));
             }
+            if (a.drafting == "auto") {
+                rq.requests = cal_reqs;
+            }
         }
         const q4::backend_factory make = [&](bool mtp) { return make_backend(*m, threads, ctx, mtp); };
-        dc = q4::choose_drafting(rq, make, std::cerr);
+        dc = q4::choose_drafting(rq, make, std::cerr, &be, &be_mtp);
         std::cerr.flush();
+        if (be && be_mtp != dc.mtp) {
+            be.reset();
+        }
     }
 
-    // the backend
-    std::unique_ptr<q4::backend> be;
-    try {
-        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup);  // (CPU: n_seq_max = --parallel, as before)
-    } catch (const std::exception & e) {
-        return fail(e.what(), 1);
+    // the backend (reuses the winning backend from drafting calibration when available)
+    if (!be) {
+        try {
+            be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup);  // (CPU: n_seq_max = --parallel, as before)
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+    // In-place GPU hybrid CPU-lane auto-calibration (zero weight reload): skips when --ignore-cal, --repeatable, or
+    // user forced --cpu-lane / MAYA_Q4_GPU_CPU_LANE to on/off.
+    if (a.backend == gpu_name && !a.ignore_cal && !a.repeatable && a.cpu_lane < 0 && be->cpu_lane_tunable()) {
+        bool env_forced = false;
+        if (const char * ev = std::getenv("MAYA_Q4_GPU_CPU_LANE"); ev != nullptr && *ev != '\0') {
+            const std::string sv(ev);
+            env_forced = (sv == "0" || sv == "off" || sv == "false" || sv == "1" || sv == "on" || sv == "true");
+        }
+        if (!env_forced) {
+            q4::gpu_lane_cal_request lq;
+            lq.cal_file       = a.cal_file;
+            lq.model_key      = q4::cal_model_key(a.model);
+            lq.backend_name   = gpu_name;
+            lq.engine         = q4::engine_version();
+            lq.host_gpu       = host_gpu;
+            lq.host_driver    = host_driver;
+            lq.forced_threads = a.cpu_threads;
+            lq.remeasure      = a.recalibrate;
+            lq.allow_measure  = a.serve || a.recalibrate;
+            if (!cal_reqs.empty()) {
+                lq.prompt = cal_reqs[0];
+            }
+            q4::calibrate_gpu_lane(*be, lq, std::cerr);
+            std::cerr.flush();
+        }
     }
     const q4::backend_info   bi = be->info();
     const q4::backend_memory bm = be->memory();
@@ -1445,11 +1714,8 @@ int run(int argc, char ** argv) {
         if (bi.name == "cpu") {
             say("maya-qwen4moe: " + gave + (a.backend == "cpu" ? ": unused, --backend cpu places nothing on a GPU" :
                                                                ": unused, this build has no GPU backend"));
-        } else if (a.gpus_wanted.size() > 1) {
-            const std::string card = bi.description.substr(0, bi.description.find(", "));   // (its name and arch)
-            say(strf("maya-qwen4moe: %s: the GPU backend of this build places everything on one device, card %d "
-                     "(%s); the other %zu card(s) are not opened - the layer split over cards is not built yet",
-                     gave.c_str(), a.gpus_wanted.front(), card.c_str(), a.gpus_wanted.size() - 1));
+        } else if (bi.gpus > 1) {
+            say(strf("maya-qwen4moe: %s: the GPU backend places the model across %d GPU(s)", gave.c_str(), bi.gpus));
         } else {
             say("maya-qwen4moe: " + gave + ": the GPU backend places the model on this card (one device)");
         }
@@ -1754,8 +2020,11 @@ int run(int argc, char ** argv) {
         }
     }
     if (keep_on) {
-        std::error_code ec;
-        const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
+        // an EXL3 model directory (q4_exl3.h) or a FITQ folder (q4_fitq.h): its name, and its first safetensors file's
+        // (its .fitq file's) size and bytes
+        const std::string id_file = m->file().is_exl3() || m->file().is_fitq() ? m->file().part_path(0) : a.model;
+        std::error_code   ec;
+        const uintmax_t   fsz = std::filesystem::file_size(std::filesystem::u8path(id_file), ec);
         so.keep_max        = keep_cap;
         so.keep_min        = keep_min;
         so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
@@ -1766,7 +2035,7 @@ int run(int argc, char ** argv) {
         so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::engine_version(),
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
-                           file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
+                           file_fingerprint(id_file, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
                            bi.kv_type.c_str(), bi.mtp ? 1 : 0);
     }
 

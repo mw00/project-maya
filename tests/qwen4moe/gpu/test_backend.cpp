@@ -29,6 +29,12 @@
 //            K/V type's are refused and leave a sequence that holds state of its own as it was
 //   kept     a whole conversation set aside, written to its file and read back by the next start (q4_convo, the serve
 //            contract's test_32 without the protocol): the next prompt continues it with the reference's token
+//   ep       expert parallel (gpu_backend_options::devices {0, 1}: the routed experts spread over two devices, half
+//            of each layer's on the second), then with tp 2 (the attention and gated DeltaNet heads split over the
+//            two, each with its heads' K/V and state, and the output head's rows): the prompt rows and greedy decode
+//            rows bit for bit those of one device (the same kernels on the same rows), and with tp 2 the sequence
+//            state written, read, copied and restored the same bytes; the emulation runs it with two devices
+//            (Q4_EMU_DEVICES, set to 2 here unless given), a GPU build when the machine has two
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>; through
@@ -59,6 +65,8 @@
 #    include "gpu/q4g_attn_fast.cu"
 #    include "gpu/q4g_decode.cu"
 #    include "gpu/q4g_elem.cu"
+#    include "gpu/q4g_exl3.cu"
+#    include "gpu/q4g_fitq.cu"
 #    include "gpu/q4g_gdn.cu"
 #    include "gpu/q4g_gdn_fast.cu"
 #    include "gpu/q4g_gemm_tc.cu"
@@ -89,6 +97,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -814,8 +824,296 @@ void test_budget(const std::string & name) {
 
 }  // namespace
 
+// Expert parallel on two devices (and with tp 2, tensor parallel too) against one device: the same bits (the header).
+void run_ep(const std::string & name, int n_prompt, int n_dec, int tp) {
+    int n_dev = 0;
+    Q4G_CHECK(Q4G(GetDeviceCount)(&n_dev));
+    if (n_dev < 2) {
+        std::printf("expert parallel: skipped (one device; the emulation runs it with Q4_EMU_DEVICES=2)\n");
+        return;
+    }
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    q4::gpu_backend_options    go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 2;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto one      = q4::make_gpu_backend(*m, go);
+    go.devices    = {0, 1};
+    go.tp         = tp;
+    auto two      = q4::make_gpu_backend(*m, go);
+    std::printf("expert parallel%s (%s): %s\n", tp > 1 ? " and tensor parallel" : "", name.c_str(),
+                two->info().description.c_str());
+    CHECK(two->info().description.find("expert parallel") != std::string::npos,
+          "%s: two devices given, no expert parallel in the description", name.c_str());
+    CHECK(tp <= 1 || two->info().description.find("tensor parallel") != std::string::npos,
+          "%s: --tp 2 given, no tensor parallel in the description", name.c_str());
+    const std::vector<int32_t> p  = tokens(n_prompt, (uint32_t) V, 11);
+    const int32_t              s1 = one->seq_new(), s2 = two->seq_new();
+    std::vector<float>         r1 = append(*one, s1, p, q4::logits_mode::all);
+    std::vector<float>         r2 = append(*two, s2, p, q4::logits_mode::all);
+    CHECK(r1.size() == r2.size() && std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0,
+          "%s: expert parallel's prompt rows differ from one device's", name.c_str());
+    for (int i = 0; i < n_dec; ++i) {
+        const int32_t t = greedy(r1, V);
+        r1              = append(*one, s1, {t}, q4::logits_mode::last);
+        r2              = append(*two, s2, {t}, q4::logits_mode::last);
+        CHECK(r1.size() == r2.size() && std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0,
+              "%s: expert parallel's decode row %d differs from one device's", name.c_str(), i);
+    }
+    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits\n", tp > 1 ? "tensor parallel" : "expert parallel",
+                n_prompt, n_dec);
+    if (tp < 2) {
+        return;
+    }
+    // the heads split: the state the devices hold together is one device's, byte for byte (written, read, copied,
+    // a restore point taken and put back)
+    std::vector<uint8_t> b1, b2;
+    one->seq_write(s1, b1);
+    two->seq_write(s2, b2);
+    CHECK(b1 == b2, "%s: tensor parallel's sequence state (%zu bytes) differs from one device's (%zu)", name.c_str(),
+          b2.size(), b1.size());
+    const q4::restore_point rp1 = one->rp_take(s1), rp2 = two->rp_take(s2);
+    const int32_t           t2  = greedy(r1, V);
+    const int32_t           c2  = two->seq_new();
+    two->seq_copy(s2, c2);
+    r1                       = append(*one, s1, {t2, 5}, q4::logits_mode::all);
+    std::vector<float> rc    = append(*two, c2, {t2, 5}, q4::logits_mode::all);
+    CHECK(r1 == rc, "%s: tensor parallel's copied sequence differs from one device's", name.c_str());
+    r2 = append(*two, s2, {7, 3, 1}, q4::logits_mode::all);  // (another way: the point puts it back)
+    two->seq_restore(s2, rp2.id);
+    one->seq_restore(s1, rp1.id);
+    r1 = append(*one, s1, {t2}, q4::logits_mode::last);
+    r2 = append(*two, s2, {t2}, q4::logits_mode::last);
+    CHECK(r1 == r2, "%s: tensor parallel's restored sequence differs from one device's", name.c_str());
+    two->seq_read(c2, b1.data(), b1.size());  // one device's state into the split one
+    r1 = append(*one, s1, {9}, q4::logits_mode::last);
+    rc = append(*two, c2, {t2, 9}, q4::logits_mode::last);
+    CHECK(r1 == rc, "%s: tensor parallel, one device's state read in, differs", name.c_str());
+    // more restore points than device slots (two a sequence; the points above still hold theirs): the oldest move
+    // to the host, each heads' share gathered; every one restored in turn gives one device's rows. (s1 and c2 hold
+    // the same inputs now)
+    {
+        std::vector<q4::restore_point> p1, p2;
+        for (int i = 0; i < 5; ++i) {
+            p1.push_back(one->rp_take(s1));
+            p2.push_back(two->rp_take(c2));
+            r1 = append(*one, s1, {11 + i}, q4::logits_mode::last);
+            r2 = append(*two, c2, {11 + i}, q4::logits_mode::last);
+        }
+        for (int i = 4; i >= 0; --i) {
+            one->seq_restore(s1, p1[(size_t) i].id);
+            two->seq_restore(c2, p2[(size_t) i].id);
+            r1 = append(*one, s1, {40 + i}, q4::logits_mode::last);
+            r2 = append(*two, c2, {40 + i}, q4::logits_mode::last);
+            CHECK(r1 == r2, "%s: restore point %d of 5 (device slots and the host) differs", name.c_str(), i);
+        }
+        for (size_t i = 0; i < p1.size(); ++i) {
+            one->rp_free(p1[i].id);
+            two->rp_free(p2[i].id);
+        }
+    }
+    std::printf("  %-28s state written, read, copied and restored: the same bits\n", "tensor parallel (heads)");
+}
+
+// Pictures (embedding rows with M-RoPE positions, then text at the position after them): text, a 3 x 2 grid of rows,
+// text again, on the GPU backend against the CPU reference's rows (the F32 bar), and the next decode row
+void run_pictures(const std::string & name) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab, E = m->hp().n_embd;
+    q4::cpu_backend_options    co;
+    co.n_ctx     = 512;
+    co.n_seq_max = 1;
+    co.n_threads = 4;
+    auto                    cpu = q4::make_cpu_backend(*m, co);
+    q4::gpu_backend_options go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto gpu      = q4::make_gpu_backend(*m, go);
+    CHECK(gpu->info().embd_input, "%s: the GPU backend takes no embedding rows", name.c_str());
+    const std::vector<int32_t> a = tokens(5, (uint32_t) V, 21), b = tokens(4, (uint32_t) V, 22);
+    const int                  nx = 3, ny = 2, np = nx * ny;
+    std::vector<float>         rows((size_t) (np * E));
+    uint32_t                   seed = 5;
+    for (float & v : rows) {
+        seed = seed * 1664525u + 1013904223u;
+        v    = (float) ((seed >> 8) & 0xffff) / 65536.0f - 0.5f;
+    }
+    std::vector<int32_t> ppos;  // (t, y, x, z) a row: the picture at t = 5, y and x its grid
+    for (int y = 0; y < ny; ++y) {
+        for (int x = 0; x < nx; ++x) {
+            ppos.insert(ppos.end(), {5, 5 + y, 5 + x, 0});
+        }
+    }
+    std::vector<int32_t> bpos;  // the text after it continues at 5 + max(nx, ny)
+    for (size_t i = 0; i < b.size(); ++i) {
+        bpos.push_back(5 + std::max(nx, ny) + (int32_t) i);
+    }
+    const auto run = [&](q4::backend & be) {
+        const int32_t      s = be.seq_new();
+        std::vector<float> out, all;
+        q4::append_options o;
+        o.logits     = q4::logits_mode::all;
+        o.logits_out = &out;
+        q4::seq_input in;
+        in.n      = (int64_t) a.size();
+        in.tokens = a.data();
+        be.append(s, in, o);
+        all.insert(all.end(), out.begin(), out.end());
+        q4::seq_input pic;
+        pic.n    = np;
+        pic.embd = rows.data();
+        pic.pos  = ppos.data();
+        be.append(s, pic, o);
+        all.insert(all.end(), out.begin(), out.end());
+        q4::seq_input txt;
+        txt.n      = (int64_t) b.size();
+        txt.tokens = b.data();
+        txt.pos    = bpos.data();
+        be.append(s, txt, o);
+        all.insert(all.end(), out.begin(), out.end());
+        be.seq_free(s);
+        return all;
+    };
+    const std::vector<float> g = run(*gpu), c = run(*cpu);
+    check_n("picture rows (text, rows, text)", compare(g, c, V), 2e-5);
+}
+
+// Steering (q4_backend.h steer_table): a control vector (projected, and added) and a refusal direction, random unit
+// directions with scales on most layers, on the GPU backend against the CPU reference's rows (the same arithmetic,
+// q4_steer.h; the rest within the F32 bar), and the steered rows unlike the plain ones
+void run_steer(const std::string & name, int n_prompt) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const q4::hparams &        hp = m->hp();
+    const int64_t              V  = hp.n_vocab, E = hp.n_embd, nl = hp.n_layer;
+    q4::cpu_backend_options    co;
+    co.n_ctx     = 512;
+    co.n_seq_max = 1;
+    co.n_threads = 4;
+    auto                    cpu = q4::make_cpu_backend(*m, co);
+    q4::gpu_backend_options go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    auto gpu      = q4::make_gpu_backend(*m, go);
+    CHECK(gpu->steering(q4::steer_kind::control_vector) && gpu->steering(q4::steer_kind::ablation),
+          "%s: the GPU backend does not steer", name.c_str());
+    uint32_t   seed = 7;
+    const auto rnd  = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    };
+    const auto table = [&](q4::steer_kind kind, bool add, float scale) {
+        q4::steer_table t;
+        t.kind   = kind;
+        t.n_embd = (int32_t) E;
+        t.add    = add;
+        t.dir.assign((size_t) (nl * E), 0.0f);
+        t.scale.assign((size_t) nl, 0.0f);
+        for (int64_t l = 0; l < nl; ++l) {
+            double n2 = 0.0;
+            for (int64_t i = 0; i < E; ++i) {
+                t.dir[(size_t) (l * E + i)] = rnd();
+                n2 += (double) t.dir[(size_t) (l * E + i)] * t.dir[(size_t) (l * E + i)];
+            }
+            for (int64_t i = 0; i < E; ++i) {
+                t.dir[(size_t) (l * E + i)] /= (float) std::sqrt(n2);
+            }
+            t.scale[(size_t) l] = l % 3 == 2 ? 0.0f : scale;  // (some layers not steered)
+        }
+        return t;
+    };
+    const std::vector<int32_t> p = tokens(n_prompt, (uint32_t) V, 17);
+    const auto rows = [&](q4::backend & b, bool cvec, bool ablate) {
+        const int32_t s = b.seq_new();
+        q4::seq_input in;
+        in.n      = (int64_t) p.size();
+        in.tokens = p.data();
+        q4::append_options o;
+        o.logits = q4::logits_mode::all;
+        std::vector<float> out;
+        o.logits_out = &out;
+        o.cvec       = cvec;
+        o.ablate     = ablate;
+        b.append(s, in, o);
+        b.seq_free(s);
+        return out;
+    };
+    for (int mode = 0; mode < 2; ++mode) {  // the control vector projected, then added
+        const q4::steer_table cv = table(q4::steer_kind::control_vector, mode == 1, mode == 1 ? 0.5f : 0.8f);
+        const q4::steer_table ab = table(q4::steer_kind::ablation, false, 1.0f);
+        for (q4::backend * b : {cpu.get(), gpu.get()}) {
+            b->set_steer(cv);
+            b->set_steer(ab);
+        }
+        const std::vector<float> plain = rows(*gpu, false, false);
+        const std::vector<float> g     = rows(*gpu, true, true);
+        const std::vector<float> c     = rows(*cpu, true, true);
+        const row_cmp            cc    = compare(g, c, V);
+        check_n(mode == 0 ? "steered rows (project)" : "steered rows (add)", cc, 2e-5);
+        const row_cmp dp = compare(g, plain, V);
+        CHECK(dp.rel > 1e-3, "%s: the steered rows are the plain ones (rel %.3e)", name.c_str(), dp.rel);
+    }
+    gpu->clear_steer(q4::steer_kind::control_vector);
+    gpu->clear_steer(q4::steer_kind::ablation);
+}
+
+// Decode graphs (gpu_backend_options::graphs; ops seg_begin) and copies between devices without peer access (the
+// bounce slots, MAYA_Q4_GPU_NO_PEER=1): one device with graphs, and two devices with both, against one device eager -
+// prompt rows and n_dec greedy decode rows bit for bit (from the third decode step on a segment's graph replays)
+void run_graphs(const std::string & name, int n_prompt, int n_dec) {
+    int n_dev = 0;
+    Q4G_CHECK(Q4G(GetDeviceCount)(&n_dev));
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    q4::gpu_backend_options    go;
+    go.n_ctx      = 512;
+    go.n_seq_max  = 1;
+    go.n_ubatch   = 64;
+    go.kv_type    = "f32";
+    go.repeatable = true;
+    go.adapt_every = 0;
+    auto eager    = q4::make_gpu_backend(*m, go);
+    go.graphs     = true;
+    auto graphs   = q4::make_gpu_backend(*m, go);
+    std::unique_ptr<q4::backend> two;
+    if (n_dev >= 2) {
+        setenv("MAYA_Q4_GPU_NO_PEER", "1", 1);
+        go.devices = {0, 1};
+        go.tp      = 2;
+        two        = q4::make_gpu_backend(*m, go);
+        unsetenv("MAYA_Q4_GPU_NO_PEER");
+    }
+    const std::vector<int32_t> p  = tokens(n_prompt, (uint32_t) V, 13);
+    const int32_t              s0 = eager->seq_new(), s1 = graphs->seq_new(), s2 = two ? two->seq_new() : -1;
+    std::vector<float>         r0 = append(*eager, s0, p, q4::logits_mode::all);
+    std::vector<float>         r1 = append(*graphs, s1, p, q4::logits_mode::all);
+    std::vector<float>         r2 = two ? append(*two, s2, p, q4::logits_mode::all) : r0;
+    CHECK(r1 == r0 && r2 == r0, "%s: graphs / bounce prompt rows differ", name.c_str());
+    for (int i = 0; i < n_dec; ++i) {
+        const int32_t t = greedy(r0, V);
+        r0              = append(*eager, s0, {t}, q4::logits_mode::last);
+        r1              = append(*graphs, s1, {t}, q4::logits_mode::last);
+        r2              = two ? append(*two, s2, {t}, q4::logits_mode::last) : r0;
+        CHECK(r1 == r0, "%s: decode graphs' row %d differs from eager", name.c_str(), i);
+        CHECK(r2 == r0, "%s: two devices without peer access (and graphs), row %d differs", name.c_str(), i);
+    }
+    std::printf("  %-28s %d prompt rows, %d decode rows: the same bits (graphs%s)\n", "decode graphs", n_prompt, n_dec,
+                two ? "; two devices, heads split, bounce copies" : "");
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(Q4_GPU_EMU)
+    setenv("Q4_EMU_DEVICES", "2", 0);  // expert parallel needs a second device (a value given wins)
+#endif
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
     std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     if (argc > 1) {
@@ -831,6 +1129,31 @@ int main(int argc, char ** argv) {
         CHECK(false, "budget: %s", e.what());
     }
 #endif
+    try {
+        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 1);
+        run_ep(names[0], std::getenv("Q4T_N") ? std::atoi(std::getenv("Q4T_N")) : 10, 3, 2);
+    } catch (const std::exception & e) {
+        CHECK(false, "expert parallel: %s", e.what());
+    }
+    try {
+        run_pictures(names[0]);
+    } catch (const std::exception & e) {
+        CHECK(false, "pictures: %s", e.what());
+    }
+    try {
+        run_steer(names[0], 8);
+    } catch (const std::exception & e) {
+        CHECK(false, "steering: %s", e.what());
+    }
+    try {
+        run_graphs(names[0], 6, 5);
+    } catch (const std::exception & e) {
+        CHECK(false, "decode graphs: %s", e.what());
+    }
+    if (std::getenv("Q4T_EP_ONLY")) {  // (the two-device checks alone)
+        std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
     for (const std::string & n : names) {
         try {
             const bool full = full_all || n == names[0];

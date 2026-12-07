@@ -80,7 +80,7 @@ struct draft_params {
     bool    lookup       = false;  // the prompt lookup drafts (GEN suffix_draft)
     int32_t window       = 8;      // GEN spec: inputs a round checks, 1..16 (1: no drafts)
     int32_t n_min        = 0;      // GEN spec_n_min: drafts offered whatever their confidence, 0..15
-    float   min_p        = 0.5f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
+    float   min_p        = 0.1f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
     int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust
@@ -260,6 +260,7 @@ class spec_decoder {
     struct plan {
         std::vector<int32_t> input;
         logits_mode          logits        = logits_mode::last;
+        bool                 spec_cut      = false;  // verify step uses backend::seq_cut instead of rp_take + replay
         bool                 verify_window = false;
     };
     const plan & prepare();
@@ -279,9 +280,9 @@ class spec_decoder {
 
   private:
     bool   consume(const float * row, int64_t at);
-    // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
-    // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
+    // The rest of a step whose token is known: sampled, forced, a draft kept by the verify step, or a residual's draw.
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
+    void   finish_argmax(const std::vector<int32_t> & ids);
     bool   forced_now() const;  // the thinking budget is spent, or WRAP came
     void   flush_carry();
     // the positions of the first append after a prompt that ended at a picture (nullptr otherwise, and from the second
@@ -314,6 +315,8 @@ class spec_decoder {
     draft_proposal       prop_, lk_;
     draft_source         src_   = draft_source::none;
     int32_t              n_cur_ = 2;
+    uint64_t             mtp_pos_off_[SPEC_MAX] = {};
+    uint64_t             mtp_pos_acc_[SPEC_MAX] = {};
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

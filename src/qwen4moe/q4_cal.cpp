@@ -262,6 +262,80 @@ std::string cal_host_key(const std::string & gpu, const std::string & driver) {
     return b;
 }
 
+std::string cal_gpu_driver(const std::string & backend_name) {
+    if (backend_name.empty() || backend_name == "cpu") {
+        return std::string();
+    }
+#if defined(__linux__)
+    auto first_line = [](const char * p) -> std::string {
+        std::ifstream f(p);
+        std::string   l;
+        if (f && std::getline(f, l)) {
+            return trim(l);
+        }
+        return std::string();
+    };
+    if (backend_name == "cuda") {
+        const std::string v = first_line("/sys/module/nvidia/version");
+        if (!v.empty()) {
+            return v;
+        }
+        std::ifstream pf("/proc/driver/nvidia/version");
+        std::string   l;
+        while (pf && std::getline(pf, l)) {
+            if (l.find("NVRM version:") == std::string::npos) {
+                continue;
+            }
+            // Match the numeric driver release token (e.g. 595.58 or 620.70.06)
+            std::istringstream is(l);
+            std::string        w;
+            while (is >> w) {
+                if (!w.empty() && w[0] >= '0' && w[0] <= '9' && w.find('.') != std::string::npos &&
+                    w.find_first_not_of("0123456789.") == std::string::npos) {
+                    return w;
+                }
+            }
+        }
+    } else if (backend_name == "hip") {
+        const std::string v = first_line("/sys/module/amdgpu/version");
+        if (!v.empty()) {
+            return v;
+        }
+        const std::string sv = first_line("/sys/module/amdgpu/srcversion");
+        if (!sv.empty()) {
+            return sv;
+        }
+    }
+#endif
+    return "unknown";
+}
+
+std::string cal_gpu_desc(const std::vector<std::string> & devices) {
+    std::vector<std::pair<std::string, int>> runs;
+    for (const std::string & raw : devices) {
+        const std::string s = trim(raw);
+        if (s.empty()) {
+            continue;
+        }
+        if (!runs.empty() && runs.back().first == s) {
+            ++runs.back().second;
+        } else {
+            runs.emplace_back(s, 1);
+        }
+    }
+    std::string out;
+    for (const auto & r : runs) {
+        if (!out.empty()) {
+            out += "+";
+        }
+        out += r.first;
+        if (r.second > 1) {
+            out += " x" + std::to_string(r.second);
+        }
+    }
+    return out;
+}
+
 std::string cal_model_key(const std::string & path) {
     std::error_code ec;
     const uintmax_t bytes = std::filesystem::file_size(std::filesystem::u8path(path), ec);
@@ -385,6 +459,13 @@ bool cal_put(const std::string & path, const cal_record & in, std::string * warn
     }
     text += rec.line();
     text += '\n';
+
+    const std::filesystem::path p_dst    = std::filesystem::u8path(path);
+    const std::filesystem::path p_parent = p_dst.parent_path();
+    if (!p_parent.empty()) {
+        std::error_code dir_ec;
+        std::filesystem::create_directories(p_parent, dir_ec);
+    }
 
     const std::string tmp = path + ".tmp." + std::to_string(process_id());
 #if defined(_WIN32)

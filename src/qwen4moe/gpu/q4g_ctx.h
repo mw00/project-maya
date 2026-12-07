@@ -56,6 +56,10 @@ class q4g_ops_base : public q4_dev_ops {
     int  graph_end(const q4_launch & l) override;
     void graph_launch(const q4_launch & l, int graph) override;
     void graph_free(int graph) override;
+    void seg_begin(const q4_launch & l, int key) override;
+    void seg_end(const q4_launch & l) override;
+    void seg_abort(const q4_launch & l) override;
+    uint64_t seg_graphs() const override;
 
     // ---- for the launchers (G12) and the tests
     void * stream(const q4_launch & l) const;  // the native stream; also makes l.dev the current device

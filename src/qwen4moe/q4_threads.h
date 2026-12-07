@@ -33,7 +33,8 @@ public:
     // on a machine with two or more NUMA nodes the threads are pinned per node, otherwise they are left to the system.
     explicit thread_pool(int n_threads = 0);
     // A pool whose placement is given (the tests and q4_bench_cpu_lane; numa::mode::interleave pins per node).
-    thread_pool(int n_threads, numa::mode pin);
+    // pin_caller=false pins only the worker threads, leaving the caller thread's affinity untouched.
+    thread_pool(int n_threads, numa::mode pin, bool pin_caller = true);
 
     ~thread_pool();
 

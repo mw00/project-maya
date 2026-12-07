@@ -67,10 +67,10 @@ CONTEXT_TESTED_DEFAULT = 262144
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
-QWEN4MOE_OFF = {"parallel": 1, "images": False}
-QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
-                    "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "parallel", "kv", "draft", "reserve_gb", "prefill_chunk",
+                 "cpu_threads")
+QWEN4MOE_OFF = {"images": False}
+QWEN4MOE_NOT_YET = {"images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
                               "yet)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
@@ -276,11 +276,18 @@ def trained_context(model_dir) -> int | None:
         from gguf_reader import GGUFFile                # (tools/, on the path above)
         p = Path(model_dir)
         shards = [p] if p.is_file() else (sorted(p.glob("*-00001-of-*.gguf")) or sorted(p.glob("*.gguf")))
-        if not shards:
-            return None
-        md = GGUFFile(shards[0]).metadata
-        n = md.get(f"{md.get('general.architecture', '')}.context_length")
-        return int(n) if isinstance(n, int) and n > 0 else None
+        if shards:
+            md = GGUFFile(shards[0]).metadata
+            n = md.get(f"{md.get('general.architecture', '')}.context_length")
+            return int(n) if isinstance(n, int) and n > 0 else None
+        # FITQ / EXL3 / HF model folders carry config.json instead of a GGUF shard
+        cfg_p = (p / "config.json") if p.is_dir() else None
+        if cfg_p and cfg_p.is_file():
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+            n = cfg.get("max_position_embeddings") or tc.get("max_position_embeddings")
+            return int(n) if isinstance(n, int) and n > 0 else None
+        return None
     except Exception:  # noqa: BLE001 - a header it can't read: the fallback range
         return None
 
@@ -320,6 +327,8 @@ def trained_context_of(cfg: dict) -> int | None:
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
+        if gp.is_dir():                                # (Qwen4's EXL3 / FITQ quant: its folder's config.json says it)
+            key, read_it = ("exl3", str(gp)), Q4S.folder_trained_context
     else:
         return None
     if key not in _trained:
@@ -470,9 +479,12 @@ _q4_mtp: dict = {}
 
 
 def qwen4moe_has_mtp(cfg: dict) -> bool | None:
-    """Whether a Qwen4-35B-A3B config's GGUF has its MTP layer - the drafter maya-qwen4moe's --drafting mtp runs (every
-    unsloth GGUF has it: nextn_predict_layers 1, blk.40) - by tools/qwen4moe_detect.py's reading of its header; None
-    when that cannot be read (the file not here yet).  Kept per file and its size and time."""
+    """Whether a Qwen4-35B-A3B config's GGUF (or explicit --mtp external drafter file) has an MTP layer - the drafter
+    maya-qwen4moe's --drafting mtp runs - by tools/qwen4moe_detect.py's reading of its header; None when that cannot be
+    read (the file not here yet).  Kept per file and its size and time."""
+    ext_mtp = flag(cfg.get("args") or [], "--mtp")
+    if ext_mtp and ext_mtp not in ("off", "none") and Path(ext_mtp).is_file():
+        return True
     p = qwen4moe_gguf(cfg)
     try:
         st = p.stat() if p is not None else None
@@ -675,7 +687,7 @@ def settings_of(cfg: dict) -> dict:
         #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
+        out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -877,6 +889,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  maya-hy4's and maya-ling's; the cache's format; drafting where it changes; the VRAM kept free, the prompt
         #  chunk and the CPU threads - empty: the engine's own.  Nothing else: it stops at a flag it does not know)
         args = drop_flag(args, "--ctx")
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
@@ -988,6 +1002,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, "--kv-streaming", "auto")   # (streams only where nothing else fits, as the setup's)
     elif fam == "ling":
         args = drop_flag(args, "--ctx")
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
@@ -2194,8 +2210,9 @@ def delete_plan(root: Path, path: Path) -> dict:
             #  its own folder of the model's where no other config has a file in it, and its calibration file)
             if family(cfg) == "qwen4moe":
                 q = _res(qwen4moe_gguf(cfg))
-                if q is not None and q.parent != folder and _within(q.parent, folder) and not users(q.parent):
-                    add(q.parent, "folder")
+                q = q.parent if q is not None and not q.is_dir() else q   # (an EXL3 quant: --model is its folder)
+                if q is not None and q != folder and _within(q, folder) and not users(q):
+                    add(q, "folder")
                 try:
                     import qwen4moe_setup as Q4S
                     cal = _res(Q4S.cal_file(cfg))

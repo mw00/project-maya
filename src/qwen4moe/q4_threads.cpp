@@ -22,6 +22,12 @@
 #elif defined(__linux__)
 #    include <sched.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#    include <immintrin.h>
+#    define Q4_CPU_PAUSE() _mm_pause()
+#else
+#    define Q4_CPU_PAUSE() ((void) 0)
+#endif
 
 namespace q4 {
 
@@ -83,19 +89,26 @@ struct thread_pool::impl {
     // the calling thread's affinity, put back when the pool goes away (same thread, as documented)
     std::unique_ptr<os::affinity_guard> caller_guard;
 
+    struct alignas(64) worker_slot {
+        std::atomic<uint64_t> done{0};
+    };
+    std::unique_ptr<worker_slot[]> slots;
+
     std::mutex              mtx;
     std::condition_variable cv_start;
     std::condition_variable cv_done;
-    uint64_t                generation = 0;
-    bool                    stop       = false;
-    int                     active     = 0;  // workers that have not finished the current job
+    alignas(64) std::atomic<uint64_t> generation{0};
+    std::atomic<bool>                 stop{false};
+    alignas(64) std::atomic<int>      n_sleeping{0};       // workers parked on cv_start
+    alignas(64) std::atomic<bool>     caller_sleeping{false};
 
-    // the current job
-    const std::function<void(int64_t, int64_t)> * fn = nullptr;
-    int64_t              n        = 0;
-    int64_t              chunk    = 1;
-    int64_t              n_chunks = 0;
-    std::atomic<int64_t> next{0};
+    // the current job (read-only by workers after generation release)
+    alignas(64) const std::function<void(int64_t, int64_t)> * fn = nullptr;
+    int64_t                           n        = 0;
+    int64_t                           chunk    = 1;
+    int64_t                           n_chunks = 0;
+    int64_t                           n_static = 0;
+    alignas(64) std::atomic<int64_t>  next{0};
 
     std::mutex         err_mtx;
     std::exception_ptr err;
@@ -109,9 +122,25 @@ struct thread_pool::impl {
         os::set_thread_affinity(plan.cpus[(size_t) i], &why);
     }
 
-    void run_chunks() {
+    void run_chunks(int tid) {
+        // Static first chunk avoids atomic fetch_add contention across NUMA sockets when n_chunks <= n_threads.
+        if ((int64_t) tid < n_static) {
+            const int64_t b = (int64_t) tid * chunk;
+            const int64_t e = std::min(n, b + chunk);
+            try {
+                (*fn)(b, e);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!err) {
+                    err = std::current_exception();
+                }
+            }
+        }
+        if (n_static >= n_chunks) {
+            return;
+        }
         for (;;) {
-            const int64_t c = next.fetch_add(1);
+            const int64_t c = next.fetch_add(1, std::memory_order_relaxed);
             if (c >= n_chunks) {
                 break;
             }
@@ -128,23 +157,40 @@ struct thread_pool::impl {
         }
     }
 
-    void worker_loop() {
+    void worker_loop(int tid) {
         uint64_t seen = 0;
         for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_start.wait(lk, [&] { return stop || generation != seen; });
-                if (stop) {
-                    return;
+            // Brief spin (~300-600 us) catches consecutive layer calls in ~1 us without futex wake latency,
+            // then parks cleanly on cv_start so idle servers use 0% CPU.
+            uint64_t g = generation.load(std::memory_order_acquire);
+            if (g == seen && !stop.load(std::memory_order_relaxed)) {
+                for (int sp = 0; sp < 16384; ++sp) {
+                    Q4_CPU_PAUSE();
+                    g = generation.load(std::memory_order_acquire);
+                    if (g != seen || stop.load(std::memory_order_relaxed)) {
+                        break;
+                    }
                 }
-                seen = generation;
             }
-            run_chunks();
-            {
+            if (g == seen && !stop.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mtx);
+                n_sleeping.fetch_add(1, std::memory_order_seq_cst);
+                cv_start.wait(lk, [&] {
+                    return stop.load(std::memory_order_seq_cst) ||
+                           generation.load(std::memory_order_seq_cst) != seen;
+                });
+                n_sleeping.fetch_sub(1, std::memory_order_relaxed);
+                g = generation.load(std::memory_order_acquire);
+            }
+            if (stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            seen = g;
+            run_chunks(tid);
+            slots[(size_t) tid].done.store(seen, std::memory_order_seq_cst);
+            if (caller_sleeping.load(std::memory_order_seq_cst)) {
                 std::lock_guard<std::mutex> lk(mtx);
-                if (--active == 0) {
-                    cv_done.notify_one();
-                }
+                cv_done.notify_one();
             }
         }
     }
@@ -152,7 +198,7 @@ struct thread_pool::impl {
 
 thread_pool::thread_pool(int n_threads) : thread_pool(n_threads, numa::mode_from_env()) {}
 
-thread_pool::thread_pool(int n_threads, numa::mode pin) : p_(new impl) {
+thread_pool::thread_pool(int n_threads, numa::mode pin, bool pin_caller) : p_(new impl) {
     if (n_threads <= 0) {
         n_threads = physical_core_count();
     }
@@ -170,24 +216,25 @@ thread_pool::thread_pool(int n_threads, numa::mode pin) : p_(new impl) {
 
     // the caller takes slot 0: pin it now, for as long as the pool lives (the pool's constructor runs on the thread
     // that calls parallel_for: q4_ref and the bench do)
-    if (pinned_ > 0 && !p_->plan.cpus.empty() && !p_->plan.cpus[0].empty()) {
+    if (pin_caller && pinned_ > 0 && !p_->plan.cpus.empty() && !p_->plan.cpus[0].empty()) {
         p_->caller_guard = std::make_unique<os::affinity_guard>();
         p_->pin(0);
     }
 
+    p_->slots.reset(new impl::worker_slot[(size_t) n_threads_]);
     p_->workers.reserve((size_t) n_threads_ - 1);
     for (int i = 1; i < n_threads_; ++i) {
         p_->workers.emplace_back([this, i] {
             p_->pin(i);
-            p_->worker_loop();
+            p_->worker_loop(i);
         });
     }
 }
 
 thread_pool::~thread_pool() {
+    p_->stop.store(true, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> lk(p_->mtx);
-        p_->stop = true;
     }
     p_->cv_start.notify_all();
     for (auto & t : p_->workers) {
@@ -215,24 +262,42 @@ void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int6
     // CPUs are busy leave work to the others (one queue, no per-thread share)
     const int64_t target = (n + (int64_t) n_threads_ * 4 - 1) / ((int64_t) n_threads_ * 4);
     const int64_t chunk  = std::max(min_chunk, target);
-    {
+    p_->fn       = &fn;
+    p_->n        = n;
+    p_->chunk    = chunk;
+    p_->n_chunks = (n + chunk - 1) / chunk;
+    p_->n_static = std::min<int64_t>((int64_t) n_threads_, p_->n_chunks);
+    p_->next.store(p_->n_static, std::memory_order_relaxed);
+    p_->err = nullptr;
+    const uint64_t g = p_->generation.fetch_add(1, std::memory_order_seq_cst) + 1u;
+    if (p_->n_sleeping.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(p_->mtx);
-        p_->fn       = &fn;
-        p_->n        = n;
-        p_->chunk    = chunk;
-        p_->n_chunks = (n + chunk - 1) / chunk;
-        p_->next.store(0);
-        p_->active = (int) p_->workers.size();
-        p_->err    = nullptr;
-        ++p_->generation;
+        p_->cv_start.notify_all();
     }
-    p_->cv_start.notify_all();
-    p_->run_chunks();
-    {
+    p_->run_chunks(0);
+    auto all_done = [&](std::memory_order mo) {
+        for (int i = 1; i < n_threads_; ++i) {
+            if (p_->slots[(size_t) i].done.load(mo) != g) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!all_done(std::memory_order_acquire)) {
+        for (int sp = 0; sp < 16384; ++sp) {
+            if (all_done(std::memory_order_acquire)) {
+                break;
+            }
+            Q4_CPU_PAUSE();
+        }
+    }
+    if (!all_done(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lk(p_->mtx);
-        p_->cv_done.wait(lk, [&] { return p_->active == 0; });
-        p_->fn = nullptr;
+        p_->caller_sleeping.store(true, std::memory_order_seq_cst);
+        p_->cv_done.wait(lk, [&] { return all_done(std::memory_order_seq_cst); });
+        p_->caller_sleeping.store(false, std::memory_order_relaxed);
     }
+    p_->fn = nullptr;
     if (p_->err) {
         std::exception_ptr e = p_->err;
         p_->err = nullptr;

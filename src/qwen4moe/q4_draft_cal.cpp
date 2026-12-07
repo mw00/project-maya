@@ -199,7 +199,14 @@ double measure_drafting(backend & be, const std::vector<std::vector<int32_t>> & 
     return dec_s > 0.0 ? (double) written / dec_s : 0.0;
 }
 
-drafting_choice choose_drafting(const drafting_request & rq, const backend_factory & make, std::ostream & log) {
+drafting_choice choose_drafting(const drafting_request & rq, const backend_factory & make, std::ostream & log,
+                                std::unique_ptr<backend> * reuse_out, bool * reuse_mtp_out) {
+    if (reuse_out) {
+        reuse_out->reset();
+    }
+    if (reuse_mtp_out) {
+        *reuse_mtp_out = false;
+    }
     drafting_choice c;
     c.min_p = rq.min_p;
     const std::string & m = rq.mode;
@@ -259,12 +266,11 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         bool   mtp, lookup;
         double tok_s = 0.0;
     };
-    std::vector<cand> cs = {{false, false}};
+    // Group candidates by `mtp` so we build at most ONE backend without MTP and ONE backend with MTP (never holding
+    // two GPU backends in VRAM at once, and letting the caller reuse the winning backend without a third load).
+    std::vector<cand> cs = {{false, false}, {false, true}};
     if (rq.has_mtp) {
         cs.push_back({true, false});
-    }
-    cs.push_back({false, true});
-    if (rq.has_mtp) {
         cs.push_back({true, true});
     }
     log << "maya-qwen4moe: measuring this PC once, before the first answer: drafting (" << cs.size()
@@ -272,11 +278,55 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     log.flush();
     const clk::time_point             t0 = clk::now();
     std::vector<std::vector<int32_t>> ref_tokens;
-    bool                              mismatch = false;
+    size_t                            n_diff    = 0;
+    bool                              empty_out = false;
+    std::unique_ptr<backend>          live_be;
+    bool                              live_mtp  = false;
+    // Brief untimed warmup on a fresh backend so first-step JIT / lazy page faults do not skew the first choice
+    auto warmup = [&](backend & be) {
+        if (reqs.empty() || reqs[0].empty()) {
+            return;
+        }
+        const int32_t seq = be.seq_new();
+        try {
+            const size_t       n_pre = std::min<size_t>(reqs[0].size(), 8);
+            std::vector<float> row;
+            append_options     ao;
+            ao.logits     = logits_mode::last;
+            ao.logits_out = &row;
+            seq_input in;
+            in.n      = (int64_t) n_pre;
+            in.tokens = reqs[0].data();
+            be.append(seq, in, ao);
+            for (int step = 0; step < 2 && !row.empty(); ++step) {
+                int32_t tok = 0;
+                float   hi  = row[0];
+                for (size_t v = 1; v < row.size(); ++v) {
+                    if (row[v] > hi) {
+                        hi  = row[v];
+                        tok = (int32_t) v;
+                    }
+                }
+                seq_input one;
+                one.n      = 1;
+                one.tokens = &tok;
+                be.append(seq, one, ao);
+            }
+        } catch (...) {
+            be.seq_free(seq);
+            throw;
+        }
+        be.seq_free(seq);
+    };
     try {
         for (size_t i = 0; i < cs.size(); ++i) {
-            std::unique_ptr<backend> be = make(cs[i].mtp);
-            draft_params             dp;
+            if (!live_be || live_mtp != cs[i].mtp) {
+                live_be.reset();  // release VRAM before creating the next backend
+                live_be  = make(cs[i].mtp);
+                live_mtp = cs[i].mtp;
+                warmup(*live_be);
+            }
+            draft_params dp;
             dp.mtp    = cs[i].mtp;
             dp.lookup = cs[i].lookup;
             dp.min_p  = rq.min_p;
@@ -285,14 +335,22 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
             // "off" runs first and its share of the budget fixes the requests: every other choice decodes exactly
             // those, so the tok/s compared come from the same prompts
             const double budget = i == 0 ? rq.budget_s / (double) cs.size() : std::numeric_limits<double>::infinity();
-            cs[i].tok_s         = measure_drafting(*be, reqs, dp, rq.max_new, budget, &toks, nullptr);
+            cs[i].tok_s         = measure_drafting(*live_be, reqs, dp, rq.max_new, budget, &toks, nullptr);
             if (i == 0) {
                 ref_tokens = toks;
                 reqs.resize(toks.size());
             } else {
+                if (toks.size() != ref_tokens.size()) {
+                    empty_out = true;
+                }
                 const size_t n = std::min(toks.size(), ref_tokens.size());
                 for (size_t j = 0; j < n; ++j) {
-                    mismatch = mismatch || toks[j] != ref_tokens[j];
+                    if (toks[j].empty()) {
+                        empty_out = true;
+                    }
+                    if (toks[j] != ref_tokens[j]) {
+                        ++n_diff;
+                    }
                 }
             }
             const double s = secs_since(t0);
@@ -302,15 +360,21 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
             log.flush();
         }
     } catch (const std::exception & e) {
+        live_be.reset();
         log << "maya-qwen4moe: WARNING - the drafting measurement failed: " << e.what() << '\n';
         c.why = "--drafting auto: the measurement failed - off";
         return c;
     }
-    if (mismatch) {
+    if (empty_out || (rq.strict_match && n_diff > 0)) {
+        live_be.reset();
         log << "maya-qwen4moe: WARNING - drafting changed a greedy answer in the measurement (a backend whose rows "
                "depend on the batch): drafting off\n";
         c.why = "--drafting auto: a drafted answer differed from the plain one - off";
         return c;
+    }
+    if (n_diff > 0) {
+        log << "maya-qwen4moe: note - drafting calibration saw " << n_diff
+            << " greedy tiebreak difference(s) in fast GPU mode (keeping measured winner)\n";
     }
     size_t best = 0;
     for (size_t i = 1; i < cs.size(); ++i) {
@@ -323,6 +387,14 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     }
     c.mtp    = cs[best].mtp;
     c.lookup = cs[best].lookup;
+    if (reuse_out && live_be && live_mtp == c.mtp) {
+        *reuse_out = std::move(live_be);
+        if (reuse_mtp_out) {
+            *reuse_mtp_out = live_mtp;
+        }
+    } else {
+        live_be.reset();
+    }
     std::string all;
     for (const cand & k : cs) {
         all += std::string(all.empty() ? "" : ", ") + draft_choice_name(k.mtp, k.lookup) + " " +

@@ -49,6 +49,10 @@ struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
     int32_t         nkv, hd;
     const int32_t * cell_pos;      // [n_seq_max][n_ctx][3]: t, y, x of every cell (dense mask, pool RoPE rows)
     int32_t         n_ctx;
+    // KV streaming (q4_kv_pages): pages n_dev_pages and up live in pinned host memory the device reads in place, page
+    // p at pages_host + (p - n_dev_pages)*page_bytes; nullptr: every page is at pages
+    uint8_t *       pages_host  = nullptr;
+    int32_t         n_dev_pages = 0;
 };
 
 // The KV types, numbered as the GGUF type ids (q4::T_F32, q4::T_F16, q4::T_Q8_0; q4_dev_step.cpp checks the match).
@@ -123,17 +127,24 @@ Q4A_HD int32_t q4a_page(const q4a_kv & kv, int32_t s, int32_t c) {
     return kv.page_tab[(int64_t) s * kv.max_pages + c / kv.page_cells];
 }
 
+// page p's first byte: in VRAM, or (KV streaming) in pinned host memory
+Q4A_HD uint8_t * q4a_page_base(const q4a_kv & kv, int32_t p) {
+    return kv.pages_host == nullptr || p < kv.n_dev_pages
+               ? kv.pages + (uint64_t) p * kv.page_bytes
+               : kv.pages_host + (uint64_t) (p - kv.n_dev_pages) * kv.page_bytes;
+}
+
 // cell c's K row of kv head h: pages + page*page_bytes + k_off + ((c % page_cells)*nkv + h)*row_bytes(kv_type, hd)
 Q4A_HD uint8_t * q4a_k_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
-    return kv.pages + (uint64_t) p * kv.page_bytes + kv.k_off +
+    return q4a_page_base(kv, p) + kv.k_off +
            ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
 }
 
 // cell c's V row of kv head h (the same arithmetic at v_off)
 Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
-    return kv.pages + (uint64_t) p * kv.page_bytes + kv.v_off +
+    return q4a_page_base(kv, p) + kv.v_off +
            ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
 }
 
@@ -142,7 +153,7 @@ Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
 Q4A_HD uint8_t * q4a_pool_key(const q4a_kv & kv, int32_t s, int32_t k, int32_t kp, int32_t idim) {
     const int32_t c0 = k * kp;
     const int32_t p  = q4a_page(kv, s, c0);
-    return kv.pages + (uint64_t) p * kv.page_bytes + kv.kp_off +
+    return q4a_page_base(kv, p) + kv.kp_off +
            (uint64_t) ((c0 % kv.page_cells) / kp) * q4a_kv_row_bytes(kv.kv_type, idim);
 }
 

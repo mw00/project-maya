@@ -1,0 +1,87 @@
+// Project Maya - qwen4moe
+//
+// q4_exl3.h - EXL3 weights (exllamav3's trellis format) on the CPU, and an EXL3 model directory read as the GGUF it
+// stands for (docs/qwen4moe/EXL3.md).
+//
+// Specification: exllamav3 (MIT, Copyright (c) 2025 turboderp) - the tile bitstream, the codebooks and the Hadamard
+// transforms of exllamav3/modules/quant/exl3.py and exllamav3_ext/quant/{codebook,exl3_dq}.cuh, and the n-gram rings
+// of exllamav3/modules/quant/exl3_lib/ngram_codec.py, as docs/qwen4moe/EXL3.md states them in our words. The code is
+// written for this engine.
+//
+// An EXL3 matrix of n_in inputs and n_out outputs (both multiples of 128) is
+//     y = H( H(x * suh) . Wq ) * svh
+// with Wq [n_in][n_out] the decoded trellis, H the orthonormal 128-point Walsh-Hadamard transform applied to every
+// block of 128 values, and suh / svh FP16 vectors. Its gguf_tensor has type T_EXL3_BASE + K (K bits a weight), ne[0]
+// = n_in, ne[1] = n_out, ne[2] = slices (experts), data = the slices' trellises back to back, and x3 = its side data.
+#pragma once
+
+#include "q4_gguf.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+// The per-tensor side data of an EXL3 matrix (or of an n-gram ring table).
+struct exl3_side {
+    int              K  = 0;        // bits a weight
+    int              cb = 2;        // codebook: 0 3INST, 1 MCG, 2 MUL1
+    const uint16_t * suh = nullptr; // FP16 [slices][n_in]
+    const uint16_t * svh = nullptr; // FP16 [slices][n_out]
+    // n-gram ring tables (T_EXL3_RING): the per-head bias rows and the head each row range belongs to
+    const uint16_t * head_bias = nullptr;  // FP16 [n_heads][dim]
+    std::vector<uint64_t> head_offsets;    // first row of each head
+};
+
+// The tile layout (docs/qwen4moe/EXL3.md 2): bytes of one 16 x 16 tile, and of a whole matrix slice.
+inline uint64_t exl3_tile_bytes(int K) { return 32u * (uint64_t) K; }
+inline uint64_t exl3_slice_bytes(int K, int64_t n_in, int64_t n_out) {
+    return (uint64_t) (n_in / 16) * (uint64_t) (n_out / 16) * exl3_tile_bytes(K);
+}
+
+// The 65536 values of a codebook (FP16 values held as floats), built once.
+const float * exl3_codebook(int cb);
+
+// One tile: its 256 values in row-major order (row = input within the tile, column = output), as floats.
+void exl3_decode_tile(const uint8_t * tile, int K, const float * codebook, float * out256);
+
+// The orthonormal 128-point Walsh-Hadamard transform (Sylvester order) of x, in place.
+void exl3_had128(float * x);
+
+// y[t * ys + o] = the matrix applied to x[t * xs + i], for T inputs; slice: which slice (expert) of a 3-D tensor.
+// n_threads > 1 spreads the output tiles over that many threads.
+void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
+                 int n_threads = 1);
+
+// The same with the output tile columns spread by par(n, fn), which runs fn(a, b) over [0, n) in parts (a thread pool's
+// parallel_for): the input and output transforms run on the calling thread.
+void exl3_matmul_parts(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y,
+                       int64_t ys,
+                       const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par);
+
+// The full matrix of one slice as FP32 [n_out][n_in] (rows of outputs, as a GGUF matrix), for tests and small tensors.
+void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out);
+
+// One n-gram ring row (T_EXL3_RING) decoded into out[dim]: codebook(state) * scale + the head's bias.
+void exl3_ring_row(const gguf_tensor & t, uint64_t row, float * out);
+
+// An EXL3 model directory read as a qwen4exp GGUF (gguf_model_file::open_exl3 holds the result)
+struct exl3_model {
+    std::string              dir;
+    std::vector<std::string> paths;  // the safetensors files
+    std::vector<gguf_kv>     kvs;
+    std::vector<gguf_tensor> tensors;
+    std::vector<std::string> notes;
+    uint64_t                 file_bytes = 0, data_bytes = 0;
+    std::shared_ptr<void>    keep;   // the mappings and buffers the tensors point into
+};
+exl3_model exl3_read_dir(const std::string & path);  // throws q4::error
+
+// True when path is an EXL3 model directory (or its config.json): a config.json whose quantization_config names
+// quant_method "exl3". Never throws.
+bool is_exl3_model(const std::string & path);
+
+}  // namespace q4

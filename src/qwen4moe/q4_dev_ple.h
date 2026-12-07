@@ -35,6 +35,10 @@ class thread_pool;
 }  // namespace q4
 
 // The PLE table as the loader maps it.
+namespace q4 {
+struct gguf_tensor;  // q4_gguf.h
+}
+
 struct q4_ple_table {
     const uint8_t * data      = nullptr;  // row r at data + r * row_bytes
     uint64_t        n_rows    = 0;
@@ -43,6 +47,9 @@ struct q4_ple_table {
     int32_t         head_dim  = 0;        // values per row
     bool            has_scale = false;    // the file has the optional scale tensor
     float           scale     = 1.0f;
+    // a FITQ table (q4_fitq.h): its rows have no fixed size (row_bytes 0); q4_ple_decode_row decodes them by index
+    const q4::gguf_tensor * fitq = nullptr;
+    const q4::gguf_tensor * ring = nullptr;  // an EXL3 n-gram ring table (q4_exl3.h): rows decoded by exl3_ring_row
 };
 
 // Throws q4::error when the model has no PLE table or its type cannot be decoded.
@@ -50,6 +57,8 @@ q4_ple_table q4_ple_table_of(const q4::model & m);
 
 // One row: head_dim floats, decoded as the reference does (q4_ref.cpp:1722-1729).
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst);
+// Row `row` of the table decoded the same way, a FITQ table's included.
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst);
 
 // The open-addressing index of the cache: row id -> slot, for at most `cap` slots.
 class q4_row_index {

@@ -968,6 +968,22 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
+    if (bi.kv_streaming) {  // KV streaming (a GPU backend's): the cells a sequence keeps in VRAM, the pages' RAM
+        l += strf(" kv_streaming=1 kv_resident=%lld kv_host_gb=", (long long) bi.kv_resident) +
+             num((double) bi.kv_host_bytes / 1e9, 3);
+    }
+    if (bi.gpus > 0) {  // a GPU backend: its devices, tensor parallel, decode graphs, the hot cache, expert tiers
+        constexpr double k_gib = (double) (1ull << 30);
+        l += strf(" gpus=%d vram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s", bi.gpus,
+                  (unsigned long long) bi.experts_vram, num((double) bi.experts_vram_bytes / k_gib, 2).c_str(),
+                  num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
+                  num((double) bi.experts_file_bytes / k_gib, 2).c_str());
+        if (bi.tp > 1) {
+            l += strf(" tp=%d tp_heads=%d", bi.tp, bi.tp_heads ? 1 : 0);
+        }
+        l += strf(" graphs=%d hot_cache=%d cpu_lane=%d direct_io=%d", bi.graphs ? 1 : 0, bi.hot_cache ? 1 : 0,
+                  bi.cpu_lane ? 1 : 0, bi.direct_io ? 1 : 0);
+    }
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
     l += " path=" + token_safe(opt.path);
     if (!opt.end_ids.empty()) {
@@ -1356,7 +1372,7 @@ struct serve_session::impl {
         int64_t n = 0, n_gen = 0, reused = 0, read = 0, off = 0;  // prompt length, written, reused, read, read here
         double  prompt_ms = 0.0, decode_ms = 0.0;
         clk::time_point  t0, t_dec;
-        backend_counters c0;
+        backend_counters c0, c0_dec;
         std::string      finish   = "cancel";
         std::string      err;
         halt             stopped_by = halt::none;
@@ -1550,6 +1566,45 @@ struct serve_session::impl {
         }
         return " kv_used=" + num((double) (m.sequences + m.restore_points + kept) / (1u << 20), 3) +
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
+    }
+
+    // STAT's GPU expert-tier keys (PROTOCOL.md 10.3): hit rate, RAM/file fetches and promotions per token, tier
+    // counts and GiB. Empty on the CPU backend (keeps the Monitor's tier card hidden on CPU).
+    std::string tier_stat(const backend_counters & c0_dec, int64_t n_gen) const {
+        const backend_info & bi = be.info();
+        if (bi.gpus <= 0) {
+            return {};
+        }
+        constexpr double       k_gib = (double) (1ull << 30);
+        const backend_counters c     = be.counters();
+        const uint64_t         dh    = c.vram_hits - c0_dec.vram_hits;
+        const uint64_t         dl    = c.vram_lookups - c0_dec.vram_lookups;
+        const uint64_t         dram  = c.ram_fetches - c0_dec.ram_fetches;
+        const uint64_t         ddsk  = c.disk_fetches - c0_dec.disk_fetches;
+        const uint64_t         dpro  = c.promotions - c0_dec.promotions;
+        const double           inv   = n_gen > 0 ? 1.0 / (double) n_gen : 0.0;
+        const double           hit   = dl > 0 ? (double) dh / (double) dl
+                                              : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
+        return strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu vram_slots=%llu ram_used=%llu "
+                    "ram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
+                    num(hit, 4).c_str(), num((double) dram * inv, 2).c_str(), num((double) ddsk * inv, 2).c_str(),
+                    num((double) dpro * inv, 2).c_str(), (unsigned long long) bi.experts_vram,
+                    (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                    (unsigned long long) bi.experts_ram, num((double) bi.experts_vram_bytes / k_gib, 2).c_str(),
+                    num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
+                    num((double) bi.experts_file_bytes / k_gib, 2).c_str());
+    }
+
+    static std::pair<uint64_t, uint64_t> done_hits_lookups(const backend_counters & c0,
+                                                           const backend_counters & c0_dec,
+                                                           const backend_counters & c1) {
+        if (c1.vram_lookups > c0_dec.vram_lookups) {
+            return {c1.vram_hits - c0_dec.vram_hits, c1.vram_lookups - c0_dec.vram_lookups};
+        }
+        if (c1.vram_lookups > c0.vram_lookups) {
+            return {c1.vram_hits - c0.vram_hits, c1.vram_lookups - c0.vram_lookups};
+        }
+        return {c1.expert_hits - c0.expert_hits, c1.expert_lookups - c0.expert_lookups};
     }
 
     void say(const std::string & s) {
@@ -1812,6 +1867,7 @@ struct serve_session::impl {
 
         const int64_t          n = (int64_t) r.ids.size();
         const backend_counters c0 = be.counters();
+        backend_counters       c0_dec = c0;
         int64_t                n_gen = 0, reused = 0, read = 0;
         double                 prompt_ms = 0.0, decode_ms = 0.0;
         const char *           finish = "cancel";
@@ -1887,6 +1943,7 @@ struct serve_session::impl {
                 }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
+                c0_dec    = be.counters();
                 last_picture_sig = plan.signature;
 
                 if (stopped_by == halt::none && !out_broken && read == n - reused) {
@@ -1915,6 +1972,7 @@ struct serve_session::impl {
                     // reasoning (a PAUSE slice, the loop guard, a fair slice) has that predecessor in the prompt
                     int32_t think_prev    = live.empty() ? -1 : live.back();
                     int64_t think_written = 0;
+                    int64_t dec_gen       = 0;
                     decode_setup ds;
                     ds.be           = &be;
                     ds.seq          = seq;
@@ -1939,10 +1997,13 @@ struct serve_session::impl {
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
                     ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
-                    ds.shape = [&](const float * row) -> const float * {
-                        return st_on ? starts_mask(r, row) : row;
-                    };
+                    if (st_on) {
+                        ds.shape = [&](const float * row) -> const float * {
+                            return st_on ? starts_mask(r, row) : row;
+                        };
+                    }
                     ds.wrote = [&](int32_t tok) {
+                        ++dec_gen;
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
                             think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
@@ -1957,7 +2018,7 @@ struct serve_session::impl {
                             st_written.push_back(tok);
                         }
                     };
-                    ds.stat_extra = [&]() { return kv_stat(); };
+                    ds.stat_extra = [&]() { return kv_stat() + tier_stat(c0_dec, dec_gen); };
                     // the conversation state follows what the sequence holds; its written-token points need the
                     // sequence at their own length, so no round holds past one of them but at its end
                     ds.sync_every = opt.snapshot_written;
@@ -2037,11 +2098,11 @@ struct serve_session::impl {
         } else if (drafted) {
             tail = dst.dp_line("") + "\n";  // what the drafting did (4.7), right before the DONE
         }
+        const auto hl = done_hits_lookups(c0, c0_dec, c1);
         tail += strf("DONE %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) n_gen, (long long) n,
                      num(prompt_ms, 1).c_str(), num(decode_ms, 1).c_str(), finish,
                      (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(), (long long) reused,
-                     (unsigned long long) (c1.expert_hits - c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
+                     (unsigned long long) hl.first, (unsigned long long) hl.second);
         emit(tail);
         ch->done(idx);
     }
@@ -2172,10 +2233,10 @@ struct serve_session::impl {
             say("maya-qwen4moe: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
         }
+        const auto hl = done_hits_lookups(s.c0, s.c0_dec, c1);
         tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
-                     (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
+                     (long long) s.reused, (unsigned long long) hl.first, (unsigned long long) hl.second);
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
@@ -2285,8 +2346,9 @@ struct serve_session::impl {
         if (s.off < total) {
             return;  // the rest at its next turn: another conversation's step in between
         }
-        s.read  = s.off;
-        s.t_dec = clk::now();
+        s.read   = s.off;
+        s.t_dec  = clk::now();
+        s.c0_dec = be.counters();
         if (s.logits.size() != n_vocab) {
             throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
         }
@@ -2347,7 +2409,11 @@ struct serve_session::impl {
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + tier_stat(s.c0_dec, s.n_gen);
+            if (be.info().gpus <= 0 && be.info().hot_cache) {
+                b += " promo=" + num((double) (be.counters().promotions - s.c0.promotions) / (double) s.n_gen, 3);
+            }
+            b += "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {
@@ -2516,6 +2582,7 @@ struct serve_session::impl {
         s.t0        = clk::now();
         s.t_dec     = s.t0;
         s.c0        = be.counters();
+        s.c0_dec    = s.c0;
         s.finish    = "cancel";
         s.err.clear();
         s.stopped_by = halt::none;
@@ -2608,6 +2675,24 @@ int serve_session::run() {
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
+    }
+    const backend_info & bi = P.be.info();
+    if (!bi.vram.empty()) {
+        constexpr double k_gib = (double) (1ull << 30);
+        const char *     tag   = bi.name == "hip" ? "HIP" : "CUDA";
+        for (const backend_vram & v : bi.vram) {
+            P.say(strf("%s%d VRAM before the expert pool: total %s GB, weights %s GB, state/KV (%lld ctx) %s GB",
+                       tag, v.dev, num((double) v.total / k_gib, 2).c_str(),
+                       num((double) (v.weights + v.drafter) / k_gib, 2).c_str(), (long long) v.ctx,
+                       num((double) v.kv / k_gib, 2).c_str()));
+            s += strf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
+                      "drafter=%llu window=0 pool=%llu tp=%llu slots=%llu layers=%d-%d ctx=%lld tp_n=%d\n",
+                      v.dev, v.pci.empty() ? "-" : v.pci.c_str(), (unsigned long long) v.total,
+                      (unsigned long long) v.free, (unsigned long long) v.weights, (unsigned long long) v.kv,
+                      (unsigned long long) v.kv_ram, (unsigned long long) v.act, (unsigned long long) v.drafter,
+                      (unsigned long long) v.pool, (unsigned long long) v.tp, (unsigned long long) v.slots,
+                      v.layer_a, v.layer_b, (long long) v.ctx, v.tp_n);
+        }
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
     P.emit(s);

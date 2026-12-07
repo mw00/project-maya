@@ -56,6 +56,26 @@ namespace q4 {
 
 class model;
 
+// Per-GPU VRAM breakdown after load, for stdout VRAM lines (serve/gpu_map.py: "What fills the GPU").
+struct backend_vram {
+    int32_t     dev     = 0;
+    std::string pci;              // "0000:01:00.0", or empty ("-")
+    uint64_t    total   = 0;
+    uint64_t    free    = 0;
+    uint64_t    weights = 0;      // dense trunk weights
+    uint64_t    kv      = 0;      // KV cache + state slots + raw indexer keys in VRAM
+    uint64_t    kv_ram  = 0;      // KV pages pinned in RAM (KV streaming)
+    uint64_t    act     = 0;      // working buffers / scratch / record / logits
+    uint64_t    drafter = 0;      // MTP block weights
+    uint64_t    pool    = 0;      // routed expert pool on this device
+    uint64_t    tp      = 0;      // TP buffers / mirrored weights (when tp > 1)
+    uint64_t    slots   = 0;      // routed expert slots on this device
+    int32_t     layer_a = 0;      // first layer (inclusive)
+    int32_t     layer_b = 0;      // end layer (exclusive: [layer_a, layer_b))
+    int64_t     ctx     = 0;
+    int32_t     tp_n    = 0;      // TP group size (>1 when tensor parallel)
+};
+
 // What a backend is and holds, for the engine's start lines and INFO keys (docs/qwen4moe/PROTOCOL.md section 2).
 struct backend_info {
     std::string name;                // "cpu", "cuda", "hip", "sycl"
@@ -66,11 +86,27 @@ struct backend_info {
     int32_t     n_seq_max = 1;       // sequences that can exist at once
     int32_t     n_threads = 0;       // CPU threads it computes with (INFO cpu_threads)
     std::string kv_type;             // what its attention cache stores: "f32", "f16", "q8"
-    uint64_t    experts_total = 0;   // routed experts over every trunk MoE layer (INFO experts)
-    uint64_t    experts_vram  = 0;   // of those, held in VRAM (INFO expert_slots)
-    uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
+    uint64_t    experts_total      = 0;  // routed experts over every trunk MoE layer (INFO experts)
+    uint64_t    experts_vram       = 0;  // of those, held in VRAM (INFO expert_slots / vram_slots)
+    uint64_t    experts_ram        = 0;  // held in RAM (INFO ram_slots); the rest are read from the SSD
+    uint64_t    experts_vram_bytes = 0;  // trunk routed experts in VRAM, bytes (INFO / STAT vram_gb)
+    uint64_t    experts_ram_bytes  = 0;  // trunk routed experts in pinned RAM, bytes (INFO / STAT ram_gb)
+    uint64_t    experts_file_bytes = 0;  // trunk routed experts on disk/model file, bytes (INFO / STAT disk_gb)
     bool        embd_input    = false;  // append() takes embedding rows (pictures)
     bool        mtp           = false;  // draft() works
+    // KV streaming (a GPU backend's): every sequence's newest kv_resident cells in VRAM, the rest in pinned RAM
+    bool        kv_streaming  = false;
+    int64_t     kv_resident   = 0;      // cells a sequence keeps in VRAM
+    uint64_t    kv_host_bytes = 0;      // the KV pages' pinned RAM
+    // a GPU backend's devices and how it uses them (INFO gpus, tp, tp_heads, graphs, hot_cache): 0 GPUs on the CPU
+    int32_t     gpus          = 0;
+    int32_t     tp            = 1;      // tensor parallel over that many
+    bool        tp_heads      = false;  // by heads (else by the large matrices' rows)
+    bool        graphs        = false;  // decode graphs
+    bool        hot_cache     = false;  // experts move up a tier as the routing shows them hot
+    bool        cpu_lane      = false;  // hybrid CPU compute lane for non-VRAM experts
+    bool        direct_io     = false;  // Direct I/O (O_DIRECT / NO_BUFFERING) SSD reads for drive-tier experts
+    std::vector<backend_vram> vram;     // per-GPU memory breakdown (empty on CPU backend)
     int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
 };
 
@@ -87,9 +123,14 @@ struct backend_memory {
 
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
-    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
-    uint64_t expert_lookups = 0;  // expert-cache lookups
+    uint64_t expert_hits    = 0;  // drive-ring hits (GPU) or backend-reported cache hits (tests)
+    uint64_t expert_lookups = 0;  // drive-ring lookups (GPU) or backend-reported cache lookups (tests)
     uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t promotions     = 0;  // experts the hot cache moved up a tier (0 without one)
+    uint64_t vram_hits      = 0;  // routed expert picks served from VRAM
+    uint64_t vram_lookups   = 0;  // total routed expert picks (VRAM + RAM + file)
+    uint64_t ram_fetches    = 0;  // routed expert picks served from pinned RAM
+    uint64_t disk_fetches   = 0;  // routed expert picks read from the model file (drive ring misses)
 };
 
 enum class logits_mode : uint8_t {
@@ -154,6 +195,7 @@ struct append_options {
                                                 // smaller steps, never larger ones
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate        = false; // ... with the refusal direction projected out of the writes
+    bool                 spec_cut      = false; // speculative verify: backend may snapshot per-input states for seq_cut()
     bool                 verify_window = false; // keep intermediate device state for window_keep()
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
@@ -231,6 +273,19 @@ class backend {
         }
     }
 
+    // Optional fast path for pure-greedy decoding/verification: appends `in` and computes each requested output row's
+    // greedy argmax (lower-id tie-break, with non-finite check) directly on the device, avoiding multi-MB logits DtoH
+    // transfers. Returns false when unsupported (caller falls back to append() with logits_out).
+    virtual bool append_argmax(int32_t seq, const seq_input & in, const append_options & opt,
+                               std::vector<int32_t> & ids_out, append_result & res_out) {
+        (void) seq;
+        (void) in;
+        (void) opt;
+        (void) ids_out;
+        (void) res_out;
+        return false;
+    }
+
     // --- restore points -----------------------------------------------------------------------------------------
     // A restore point at seq's current length (> 0).
     virtual restore_point rp_take(int32_t seq) = 0;
@@ -239,6 +294,15 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+    // Fast speculative rollback: when append() ran with opt.spec_cut = true on T > 1 tokens and captured per-input
+    // intermediate states, seq_cut() rolls seq directly back to new_len (len0 < new_len < len0 + T) without a restore
+    // point or replaying the kept tokens. Returns true if cut; false falls back to seq_restore().
+    virtual int32_t       seq_cut_max() const { return 0; }
+    virtual bool          seq_cut(int32_t seq, int64_t new_len) {
+        (void) seq;
+        (void) new_len;
+        return false;
+    }
 
     // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
     // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
@@ -275,6 +339,15 @@ class backend {
         (void) p_min;
         out.clear();
         return 0;
+    }
+
+    // --- runtime tuning hooks (optional; used by GPU auto-calibration without reloading weights) -----------------
+    // True when a GPU backend has non-VRAM experts that can be toggled between GPU zero-copy and CPU compute lane.
+    virtual bool cpu_lane_tunable() const { return false; }
+    // Switches the hybrid CPU compute lane on or off in place (threads > 0 resizes its pool; 0 keeps current).
+    virtual void set_cpu_lane(bool on, int threads = 0) {
+        (void) on;
+        (void) threads;
     }
 
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------

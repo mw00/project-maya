@@ -3,6 +3,8 @@
 // GGUF reader: see q4_gguf.h.
 
 #include "q4_gguf.h"
+#include "q4_exl3.h"
+#include "q4_fitq.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -237,6 +239,28 @@ const char * gv_name(gv t) {
 }
 
 const type_info * get_type_info(uint32_t type) {
+    // EXL3 (q4_exl3.h): a nominal block of 16 values in 2K bytes (row_bytes() special-cases the rings' scale)
+    static const type_info k_exl3[8]  = {{"exl3_k1", 16, 2},  {"exl3_k2", 16, 4},  {"exl3_k3", 16, 6},
+                                         {"exl3_k4", 16, 8},  {"exl3_k5", 16, 10}, {"exl3_k6", 16, 12},
+                                         {"exl3_k7", 16, 14}, {"exl3_k8", 16, 16}};
+    static const type_info k_rings[8] = {{"exl3_ring_k1", 16, 2},  {"exl3_ring_k2", 16, 4},
+                                         {"exl3_ring_k3", 16, 6},  {"exl3_ring_k4", 16, 8},
+                                         {"exl3_ring_k5", 16, 10}, {"exl3_ring_k6", 16, 12},
+                                         {"exl3_ring_k7", 16, 14}, {"exl3_ring_k8", 16, 16}};
+    if (is_exl3_type(type)) {
+        return &k_exl3[type - T_EXL3_BASE - 1];
+    }
+    if (is_exl3_ring_type(type)) {
+        return &k_rings[type - T_EXL3_RING - 1];
+    }
+    // FITQ (q4_fitq.h): a name only; rows have no fixed size (row_bytes() refuses them, the callers use fq)
+    static const type_info k_fitq[2] = {{"fitq", 16, 0}, {"fitq_table", 32, 0}};
+    if (is_fitq_type(type)) {
+        return &k_fitq[0];
+    }
+    if (is_fitq_table_type(type)) {
+        return &k_fitq[1];
+    }
     if (type >= T_COUNT || k_types[type].name == nullptr) {
         return nullptr;
     }
@@ -255,6 +279,9 @@ uint64_t row_bytes(uint32_t type, int64_t ne0) {
     }
     if (ne0 < 0 || ne0 % ti->block != 0) {
         throw error(fmt("a row of %" PRId64 " elements is not a whole number of %s blocks", ne0, ti->name));
+    }
+    if (is_exl3_ring_type(type)) {
+        return 2 + (uint64_t) (ne0 / ti->block) * (uint64_t) ti->bytes;  // the FP16 scale, then the ring
     }
     return (uint64_t) (ne0 / ti->block) * (uint64_t) ti->bytes;
 }
@@ -615,7 +642,8 @@ parsed_file parse_file(const std::string & path) {
         if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
             throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
         }
-        ti.data = mf.data() + data_off + ti.offset;
+        ti.data        = mf.data() + data_off + ti.offset;
+        ti.file_offset = data_off + ti.offset;
     }
     return pf;
 }
@@ -661,7 +689,57 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path)
     return open(std::vector<std::string>{path});
 }
 
+std::unique_ptr<gguf_model_file> gguf_model_file::open_fitq(const std::string & dir) {
+    fitq_model                       m = fitq_read_dir(dir);
+    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
+    f->path_       = m.path;
+    f->version_    = 3;
+    f->fitq_       = true;
+    f->file_bytes_ = m.file_bytes;
+    f->data_bytes_ = m.data_bytes;
+    f->part_paths_ = {m.path};
+    f->notes_      = m.notes;
+    for (gguf_kv & k : m.kvs) {
+        f->kv_index_[k.key] = f->kvs_.size();
+        f->kvs_.push_back(std::move(k));
+    }
+    for (gguf_tensor & t : m.tensors) {
+        f->tensor_index_[t.name] = f->tensors_.size();
+        f->tensors_.push_back(std::move(t));
+    }
+    f->keep_ = std::move(m.keep);
+    return f;
+}
+
+std::unique_ptr<gguf_model_file> gguf_model_file::open_exl3(const std::string & dir) {
+    exl3_model                       m = exl3_read_dir(dir);
+    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
+    f->path_       = m.dir;
+    f->version_    = 3;
+    f->exl3_       = true;
+    f->file_bytes_ = m.file_bytes;
+    f->data_bytes_ = m.data_bytes;
+    f->part_paths_ = m.paths.empty() ? std::vector<std::string>{m.dir} : m.paths;
+    f->notes_      = m.notes;
+    for (gguf_kv & k : m.kvs) {
+        f->kv_index_[k.key] = f->kvs_.size();
+        f->kvs_.push_back(std::move(k));
+    }
+    for (gguf_tensor & t : m.tensors) {
+        f->tensor_index_[t.name] = f->tensors_.size();
+        f->tensors_.push_back(std::move(t));
+    }
+    f->keep_ = std::move(m.keep);
+    return f;
+}
+
 std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
+    if (is_exl3_model(path)) {
+        return open_exl3(path);
+    }
+    if (is_fitq_model(path)) {
+        return open_fitq(path);
+    }
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());
     parsed_file pf = parse_file(path);
     f->path_    = path;
@@ -683,6 +761,18 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & 
 
 // Specification: src/llama-model-loader.cpp, the llama_model_loader constructor (the file set rules; SPEC.md 1.6).
 std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::string> & given) {
+    if (!given.empty() && is_exl3_model(given[0])) {  // an EXL3 directory is the whole model: nothing joins it
+        if (given.size() > 1) {
+            throw error(given[0] + " is an EXL3 model directory: it takes no further files (" + given[1] + ")");
+        }
+        return open_exl3(given[0]);
+    }
+    if (!given.empty() && is_fitq_model(given[0])) {  // a FITQ folder is the whole model: nothing joins it
+        if (given.size() > 1) {
+            throw error(given[0] + " is a FITQ model folder: it takes no further files (" + given[1] + ")");
+        }
+        return open_fitq(given[0]);
+    }
     // the same path twice counts once, as common_params::get_paths() lists them
     std::vector<std::string> paths;
     for (const std::string & p : given) {

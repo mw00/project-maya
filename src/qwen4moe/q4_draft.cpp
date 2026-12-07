@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <ostream>
@@ -148,11 +149,16 @@ int32_t spec_residual(const std::vector<std::pair<int32_t, double>> & p, const f
 
 // The row a step reads must be finite: a NaN there is the conversation's state dropped.
 void check_row(const float * row, uint32_t n_vocab, int64_t at) {
+    // IEEE-754 float is non-finite iff all 8 exponent bits (0x7f800000) are set; branchless scan vectorizes cleanly.
+    uint32_t bad = 0u;
     for (uint32_t i = 0; i < n_vocab; ++i) {
-        if (!std::isfinite(row[i])) {
-            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
-                             "dropped", (long long) at));
-        }
+        uint32_t u = 0u;
+        std::memcpy(&u, row + i, sizeof(u));
+        bad |= ((u & 0x7f800000u) == 0x7f800000u) ? 1u : 0u;
+    }
+    if (bad != 0u) {
+        throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
+                         "dropped", (long long) at));
     }
 }
 
@@ -600,9 +606,11 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
         const double ms = ms_since(t0_);
         buf_ += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) n_gen_ * 1000.0 / ms : 0.0, 2).c_str(),
                      num(ms / (double) n_gen_, 3).c_str());
-        if (dp_.window > 1) {  // the drafting of the interval since the last STAT
+        if (dp_.window > 1) {  // the drafting of the interval since the last STAT, and cumulative kept/offered
             const uint64_t r = st_.rounds_all();
-            buf_ += strf(" draft_rounds=%llu draft_ms=%s verify_ms=%s", (unsigned long long) (r - stat_rounds0_),
+            buf_ += strf(" draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%s verify_ms=%s",
+                         (unsigned long long) (r - stat_rounds0_),
+                         (unsigned long long) st_.kept_all(), (unsigned long long) st_.offered_all(),
                          num(st_.draft_ms - stat_draft0_, 3).c_str(), num(st_.verify_ms - stat_verify0_, 3).c_str());
             stat_rounds0_ = r;
             stat_draft0_  = st_.draft_ms;
@@ -739,7 +747,31 @@ const spec_decoder::plan & spec_decoder::prepare() {
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
             if (!lk_first && dp_.mtp) {
                 flush_carry();  // the head reads the sequence's last hidden state
-                mtp_.propose(q, prop_);
+                int32_t       mtp_cap = n;
+                const int32_t cut_max = s_.be->seq_cut_max();
+                if (cut_max >= 3 && carry_.empty()) {
+                    // Never exceed the backend's zero-replay spec_cut depth with MTP: a rejection past cut_max
+                    // forces rp_take + seq_restore + a full-trunk flush_carry() replay.
+                    mtp_cap = std::min<int32_t>(mtp_cap, cut_max - 1);
+                }
+                const int32_t p0 = std::max<int32_t>(2, dp_.n_min);
+                for (int32_t p = p0; p < mtp_cap && p < SPEC_MAX; ++p) {
+                    if (mtp_pos_off_[p] >= 4 &&
+                        (double) mtp_pos_acc_[p] / (double) mtp_pos_off_[p] < 0.35) {
+                        mtp_cap = p;
+                        if ((st_.rounds[(int) draft_source::mtp] & 31u) == 31u) {
+                            mtp_cap = std::min<int32_t>(n, p + 1);
+                            if (cut_max >= 3 && carry_.empty()) {
+                                mtp_cap = std::min<int32_t>(mtp_cap, cut_max - 1);
+                            }
+                        }
+                        break;
+                    }
+                }
+                draft_query qm = q;
+                qm.n_max       = mtp_cap;
+                qm.n_free      = std::min(dp_.n_min, mtp_cap);
+                mtp_.propose(qm, prop_);
                 cut(prop_, false);
                 if (!prop_.tokens.empty()) {
                     src_ = draft_source::mtp;
@@ -770,12 +802,15 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.insert(plan_.input.end(), prop_.tokens.begin(), prop_.tokens.end());
     if (prop_.tokens.empty()) {
         plan_.logits        = logits_mode::last;
+        plan_.spec_cut      = false;
         plan_.verify_window = false;
     } else {
-        plan_.logits = logits_mode::all;
-        const int32_t vw    = s_.be->info().verify_window;
-        plan_.verify_window = vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
-        if (plan_.verify_window) {
+        plan_.logits          = logits_mode::all;
+        const int32_t cut_max = s_.be->seq_cut_max();
+        plan_.spec_cut        = carry_.empty() && cut_max >= 2 && (int64_t) plan_.input.size() <= (int64_t) cut_max;
+        const int32_t vw      = s_.be->info().verify_window;
+        plan_.verify_window   = !plan_.spec_cut && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
+        if (plan_.spec_cut || plan_.verify_window) {
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
             rp_drop();
@@ -811,6 +846,13 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     ++st_.rounds[si];
     for (size_t i = 0; i < k && i < (size_t) SPEC_MAX; ++i) {
         ++st_.pos_offered[i];
+        if (src_ == draft_source::mtp) {
+            if (mtp_pos_off_[i] >= 24) {
+                mtp_pos_off_[i] >>= 1;
+                mtp_pos_acc_[i] >>= 1;
+            }
+            ++mtp_pos_off_[i];
+        }
     }
     // row base_ + j follows the pending token and j drafts
     // The verify step. Greedy, and a request whose drafts are point masses, write the plain draw of each row and
@@ -860,6 +902,9 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             ++st_.kept[si];
             if (j < (size_t) SPEC_MAX) {
                 ++st_.pos_kept[j];
+                if (src_ == draft_source::mtp) {
+                    ++mtp_pos_acc_[j];
+                }
             }
         }
         if (!go || !hit) {
@@ -877,17 +922,116 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             ++st_.rollbacks;
         }
     } else if (keep < n_in) {
-        s_.be->seq_restore(s_.seq, rp_.id);
-        s_.live->resize((size_t) rp_.pos);
-        carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
-        ++st_.rollbacks;
+        if (plan_.spec_cut && keep > 0 && s_.be->seq_cut(s_.seq, len0 + (int64_t) keep)) {
+            s_.live->resize((size_t) (len0 + (int64_t) keep));
+            carry_.clear();
+            ++st_.rollbacks;
+        } else {
+            s_.be->seq_restore(s_.seq, rp_.id);
+            s_.live->resize((size_t) rp_.pos);
+            carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+            ++st_.rollbacks;
+        }
     } else {
         carry_.clear();
     }
     if (s_.held) {
         s_.held(*s_.live);
     }
-    n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
+    if (kept == k) {
+        n_cur_ = src_ == draft_source::mtp ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ + 1)
+                                           : std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2);
+    } else {
+        n_cur_ = std::max<int32_t>(1, (int32_t) kept + 1);
+    }
+}
+
+void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
+    const size_t k    = prop_.tokens.size();
+    const size_t n_in = plan_.input.size();
+    const size_t want = k > 0 ? n_in : 1;
+    if (ids.size() != want) {
+        throw error(strf("the backend gave %zu argmax ids for %zu rows", ids.size(), want));
+    }
+    const int64_t len0 = (int64_t) s_.live->size();
+    s_.live->insert(s_.live->end(), plan_.input.begin(), plan_.input.end());
+    ++st_.appends;
+    st_.replayed += base_;
+    if (k == 0) {
+        carry_.clear();
+        rp_drop();
+        if (s_.held) {
+            s_.held(*s_.live);
+        }
+        const int32_t tok = forced_now() ? s_.think_end : ids[0];
+        write_token(nullptr, len0 + (int64_t) n_in, tok, /*lp_done=*/true);
+        return;
+    }
+    const int si = (int) src_;
+    st_.offered[si] += k;
+    ++st_.rounds[si];
+    for (size_t i = 0; i < k && i < (size_t) SPEC_MAX; ++i) {
+        ++st_.pos_offered[i];
+        if (src_ == draft_source::mtp) {
+            if (mtp_pos_off_[i] >= 24) {
+                mtp_pos_off_[i] >>= 1;
+                mtp_pos_acc_[i] >>= 1;
+            }
+            ++mtp_pos_off_[i];
+        }
+    }
+    size_t j = 0, kept = 0;
+    for (;;) {
+        const int64_t at  = len0 + (int64_t) (base_ + 1 + j);
+        const int32_t tok = forced_now() ? s_.think_end : ids[base_ + j];
+        const bool    go  = write_token(nullptr, at, tok, /*lp_done=*/true);
+        const bool    hit = j < k && last_tok_ == prop_.tokens[j];
+        if (hit) {
+            ++kept;
+            ++st_.kept[si];
+            if (j < (size_t) SPEC_MAX) {
+                ++st_.pos_kept[j];
+                if (src_ == draft_source::mtp) {
+                    ++mtp_pos_acc_[j];
+                }
+            }
+        }
+        if (!go || !hit) {
+            break;
+        }
+        ++j;
+    }
+    const size_t keep = base_ + 1 + j;
+    if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) {
+            ++st_.rollbacks;
+        }
+    } else if (keep < n_in) {
+        if (plan_.spec_cut && keep > 0 && s_.be->seq_cut(s_.seq, len0 + (int64_t) keep)) {
+            s_.live->resize((size_t) (len0 + (int64_t) keep));
+            carry_.clear();
+            ++st_.rollbacks;
+        } else {
+            s_.be->seq_restore(s_.seq, rp_.id);
+            s_.live->resize((size_t) rp_.pos);
+            carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+            ++st_.rollbacks;
+        }
+    } else {
+        carry_.clear();
+    }
+    if (s_.held) {
+        s_.held(*s_.live);
+    }
+    if (kept == k) {
+        n_cur_ = src_ == draft_source::mtp ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ + 1)
+                                           : std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2);
+    } else {
+        n_cur_ = std::max<int32_t>(1, (int32_t) kept + 1);
+    }
 }
 
 void spec_decoder::round() {
@@ -901,7 +1045,18 @@ void spec_decoder::round() {
     ao.logits_out    = &rows_;
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
+    ao.spec_cut      = p.spec_cut;
     ao.verify_window = p.verify_window;
+    if (s_.smp->pure_greedy() && !s_.want_lp && !s_.shape) {
+        std::vector<int32_t> ids;
+        append_result        ar;
+        const clk::time_point t = clk::now();
+        if (s_.be->append_argmax(s_.seq, in, ao, ids, ar)) {
+            st_.verify_ms += ms_since(t);
+            finish_argmax(ids);
+            return;
+        }
+    }
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
