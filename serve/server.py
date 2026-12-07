@@ -1476,6 +1476,13 @@ class StrataEngine:
                 return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
                         f"the next request. Its log line: {hit[:600]} - please report it at "
                         "github.com/mw00/project-maya/issues.")
+        if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - a crash, not a lack of RAM)
+            kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
+                    "next request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
+                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    "maya-report.txt.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -2306,8 +2313,11 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
+        gpu = cfg.get("gpu")   # "gpu": <n> means GPU <n>: still --gpu ("gpu": false is a bool, not GPU 0)
+        if gpu is True or type(gpu) is int:
             args.append("--gpu")
+        else:   # on the CPU with CUDA hidden: no context on a GPU either (as the on-demand CPU start)
+            env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):
@@ -8773,7 +8783,7 @@ def main() -> int:
                   if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
-        if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
+        if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "qwen4moe"):
             print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
         mixed = mixed_gpus.config_of(cfg)   # (opt-in: an NVIDIA card beside the AMD GPU runs the first layers)

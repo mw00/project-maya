@@ -1630,9 +1630,11 @@ the sampling settings), which starts at the model's default. Off by default ever
 The switch is there only when the model has a direction file and its engine projects one: DeepSeek (`maya-ds4`),
 MiniMax (`maya-mm3`, not with `--tp`: the tensor-parallel path does not project), and GLM-5.3-Flash and GLM-5.3
 (`maya --glm-pack ... --ablate FILE`, a control vector of the model's hidden size; not on the Mac engine) and
-Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card). Qwen has
+Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card) and
+Qwen4-35B-A3B (`maya-qwen4moe`, on its CPU, CUDA, HIP and SYCL backends). Qwen has
 none. Maya's own direction files are published for DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, GLM-5.3-Flash, GLM-5.3 and
-Inkling-2-Mini (the setup downloads them, see below); for another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
+Inkling-2-Mini, and Qwen4-35B-A3B's is fetched the same way from its repo (the setup downloads them, see below); for
+another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
 main layers on every path - the decode token, the verify windows, the batched rows of `--parallel` (each row by its
 own conversation), the prompt chunks, every card of a split and the experts the CPU lane computes (they join the FFN
 output before it is projected; the lossy `MAYA_GLM_DEFER_CPU` deferral is skipped for a projecting conversation). The
@@ -1642,7 +1644,15 @@ visit - the attention's (the short conv's output, before it joins the stream or 
 three passes of the looped core each project their own: the token path, the verify windows, the prompt chunks, the
 batched rows of `--parallel` (each row by its own conversation), two GPUs and the offload path with the experts in RAM.
 The drafter (the DSpark model and the prompt lookup) only proposes: the main layers check every draft, so drafting
-on and off give the same tokens with the direction on. Without a file, the Models page
+on and off give the same tokens with the direction on. On Qwen4-35B-A3B the projection covers the two writes of
+every layer - the attention's or Gated DeltaNet's output and the MoE's, before they join the four hyper-connection
+streams - on every path: the token, the verify windows, the prompt chunks and the batched rows of `--parallel`, on the
+CPU and on the CUDA, HIP and SYCL backends. The streams also carry the token's embedding and the per-layer embeddings
+(PLE), which no write projection reaches, so removing the component once (scale 1) leaves most refusals in place; the
+model's file sets `maya.ablate.scale` 1.75 (an over-projection: each write's component along r is turned past zero),
+measured on UD-Q4_K_XL and UD-IQ1_S. The MTP drafter only proposes and the projecting trunk checks every draft, so the
+tokens kept are the ablated model's; as without a direction, a verify window's rows can round differently from
+one-token steps, so a long answer with drafting on can be worded differently from one with drafting off. Without a file, the Models page
 and the Chat show no switch, `/health` and `/props` say `"ablate": {"available":
 false, ...}`, and a request with `"ablate": true` gets a 400 (an answer that came back unchanged could not be told from
 one that was ablated).
@@ -1669,7 +1679,7 @@ at), `maya.ablate.model`, `maya.ablate.fitted_on` (the quant it was fitted on) a
 names it as `"ablate": {"file": "<path>", "fitted_on": "<quant>"}` (optional `"scale"`), with `--ablate FILE
 --ablate-default off` in its engine `args`. The setup downloads the file from the `refusal-directions/` folder of the
 model's own Maya repo, or from the repo's top when that folder has none (`GLM-5.3-Flash`, `GLM-5.3`,
-`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash` and `Inkling-2-Mini-refusal-direction.gguf`, a few KB, into
+`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash`, `Inkling-2-Mini` and `Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, into
 `<models folder>/refusal-directions/`), and writes both; when the repo has none yet, there is no connection or the file
 is not a direction for that model, the setup goes on without it and the switch stays off. A file named by hand (outside
 that folder) is kept as it is.
@@ -1689,6 +1699,13 @@ candidates) and the direction of the best one is written (`maya.ablate.fit_layer
 sum of the writes up to a visit stands in for the stream there, as the streams' mean does on DeepSeek. The file's one
 direction is then projected out at every visit's writes, as on the other models. A prompt is read in one chunk for the
 fit (up to 512 tokens: the fitting sets' prompts are well below that).
+
+On Qwen4-35B-A3B (hyper-connections, four streams) `collect` sums the plain writes as everywhere else, and
+`MAYA_ABLATE_CAPTURE_MODE=res` reads the streams' mean of the residual each mixer reads instead (two records a layer,
+already the residual: not for `collect`'s sum). The shipped direction is the writes' sum entering layer 26 (of 40),
+thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer whose direction separates the held-out
+prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
+from measured refusal rates, not from the separation score.
 
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
@@ -1761,6 +1778,7 @@ against the host's sums on two GPUs and times them.
 `DS4_AR_P2P=1` puts a group's all-reduce buffers and flags in the memory of its first GPU, the other members reaching them by peer access, where the host-mapped rows were a round trip through RAM. The buffers are moved at the end of the load (peer access enabled earlier broke the load's other kernels). A group of up to four members takes it only when every member's BAR1 is at least 1 GiB (ReBAR on: the kernels' loads and stores through a 256 MiB window hung, even for 64 KB); other groups, and a buffer the first GPU has no room for (raise `--reserve-mib`), stay host-mapped. On AMD (HIP builds) the buffers stay host-mapped whatever the BAR (the peer buffers hung the first request on a pair of RX 7900 XTX, #809); the BAR size in the log is read from the card's largest BAR there. Measured on 6x RTX 3090 (tensor parallel 2, three pairs), 12K real-text prompt: prefill 1041 -> 1290 tokens/s, 24K: 1116 -> 1399, decode 96 -> 103 (one stream); tensor parallel 3: no change. The output of this engine is not bit-for-bit repeatable with or without it (last-row logits differ by up to ~4 between two runs of the same setup); the sums themselves are the same.
 | `MAYA_DS4_HIP_PEER_AR` | off (0) | a tensor-parallel pair's prompt-chunk all-reduces straight between the two GPUs' VRAM, exact (member 0's partial plus member 1's): HIP, and NVIDIA built with `DS4_CUDA_PEER_AR` (on; NVLink pairs ~1.3x faster long prompts on 8x RTX 3090). `auto` compares host, AR2 (when unset) and peer once at startup for eligible TP2 prompt groups; `0`/unset: the existing transport, no probing; `1` forces compatible P2P without timing. Requires bidirectional peer access and spare VRAM; explicit AR2 and flow groups retain their paths. `DS4_PEER_AR_TIMEOUT_S` (60) bounds a rank's wait for its partner. See [HIP_PEER_PREFILL.md](HIP_PEER_PREFILL.md) |
 | `MAYA_DS4_PEER_VMM` | off (0) | `1` (CUDA builds): a tensor-parallel pair's peer buffers - the exact peer prompt all-reduce's receive rows and flags (`MAYA_DS4_HIP_PEER_AR`) and `DS4_AR_P2P`'s - are VMM allocations (`cuMemCreate` + `cuMemSetAccess`) granted to the partner alone, instead of `cudaDeviceEnablePeerAccess`, which maps the partner's whole context through its BAR1 aperture and fails wherever the engine holds more than BAR1 on each GPU (RTX 4090 D 48 GB: a 32 GiB BAR1 against 45-48 GB of DeepSeek EXL3 a GPU, #1202). The same transport and the same sums (member 0's partial plus member 1's), so the same answers; nothing else of either GPU's memory is mapped for the other. On 2x RTX 4090 D (EXL3 2.9 bpw, `--tp 2`) the prompt-chunk all-reduce is several times faster and a long prompt is read faster, decode is the same, and almost none of BAR1 is in use. `init_peer_ar` needs about three chunk rows free when it runs (544 MiB at chunk 8192 with `auto`): a fresh pack at the default reserve can come out short and keep the host transport (the log's `peer prefill all-reduce unavailable` line), so give it `--reserve-mib` (1000 there). With the peer prompt all-reduce on, `DS4_AR_P2P` leaves the unused chunk rows host-mapped. The driver entry points are looked up at run time (no libcuda link). HIP builds: unchanged |
+| `MAYA_DS4_BAR1_GB` | off (read from sysfs) | the BAR1 aperture size in GB, given by hand where no sysfs table says it (Windows; `nvidia-smi -q` shows it under "BAR1 Memory Usage"). The load's BAR1 line also says whether each GPU has peer access to the group's first |
 | `DS4_PEER_AR_PROBE_MS` | 3000 | `MAYA_DS4_HIP_PEER_AR=auto`: each pair's startup measurement budget in ms, from after its setup; a probe that does not finish in time keeps the host transport |
 
 ## DeepSeek: helper memory in the Monitor

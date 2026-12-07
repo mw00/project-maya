@@ -2025,13 +2025,26 @@ Scratch* scratch(cudaStream_t s) {
         std::fprintf(stderr, "exl3: scratch for a stream first seen inside a graph capture (call exl3::prepare)\n");
         return nullptr;
     }
+    // an error left by an earlier call (a failed launch, a sticky fault) makes the allocations below fail too, and
+    // their "out of memory" would hide it: name it first
+    const cudaError_t pend = cudaGetLastError();
+    if (pend != cudaSuccess)
+        std::fprintf(stderr, "exl3: a CUDA error was pending before the scratch allocation on GPU %d: %s\n", dev,
+                     cudaGetErrorString(pend));
     Scratch sc;
-    if (cudaMalloc(&sc.part, kPartFloats * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.cnt, kCounters * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&sc.h, kHFloats * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.u, kUFloats * sizeof(float)) != cudaSuccess ||
-        cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s) != cudaSuccess) {
-        std::fprintf(stderr, "exl3: scratch did not allocate\n");
+    const char* what = nullptr;
+    cudaError_t e = cudaSuccess;
+    if ((e = cudaMalloc(&sc.part, kPartFloats * sizeof(float))) != cudaSuccess) what = "cudaMalloc(part, 16 MB)";
+    else if ((e = cudaMalloc(&sc.cnt, kCounters * sizeof(unsigned))) != cudaSuccess) what = "cudaMalloc(counters)";
+    else if ((e = cudaMalloc(&sc.h, kHFloats * sizeof(float))) != cudaSuccess) what = "cudaMalloc(h)";
+    else if ((e = cudaMalloc(&sc.u, kUFloats * sizeof(float))) != cudaSuccess) what = "cudaMalloc(u)";
+    else if ((e = cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s)) != cudaSuccess) what = "cudaMemsetAsync(counters)";
+    if (what != nullptr) {
+        std::fprintf(stderr, "exl3: scratch did not allocate on GPU %d: %s failed: %s\n", dev, what,
+                     cudaGetErrorString(e));
+        cudaGetLastError();
+        for (void* p : {(void*) sc.part, (void*) sc.cnt, (void*) sc.h, (void*) sc.u})
+            if (p != nullptr) cudaFree(p);
         return nullptr;
     }
     cudaStreamSynchronize(s);

@@ -67,3 +67,15 @@ struct q4a_elem {
     int32_t       rows = 0, n = 0;
     float         alpha = 1.0f;                   // q4_elem_scale
 };
+
+// The refusal-direction projection of one residual write (q4_dev_ops::steer, gpu/q4k_elem.h q4k_steer; the engine's
+// --ablate, q4_steer.h): every row y of rows x n values becomes
+//   d = canonical dot(y, dir) (5.3: the bits of q4_dot16 / q4c_dot16), k = scale * d, y[i] = y[i] - k * dir[i]
+// (a product and a difference, two roundings, as q4::steer_row writes it). The dot's order depends on n only, so a
+// row gets the same bits whatever the step's row count (a prompt chunk, a decode step, a verify window). In place.
+struct q4a_steer {
+    float *       y = nullptr;  int32_t ldy = 0;  // rows of n values, rewritten in place
+    int32_t       rows = 0, n = 0;
+    const float * dir = nullptr;                  // n values (a unit direction)
+    float         scale = 0.0f;                   // 0: nothing to do (the launcher queues nothing)
+};

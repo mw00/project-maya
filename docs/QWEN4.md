@@ -238,6 +238,11 @@ and `/health`.
 - **The conversation cache**: restore points at the prompt's turn boundaries, so a repeated prompt reuses what the
   engine holds (the `qwen4moe serve:` log line's `reused`), and the kept conversations are written when the engine
   quits (`MAYA_Q4_SLOT_KEEP=1`).
+- **Refusal ablation** (`"ablate": true` on a request, or the Models page's switch): the setup downloads the model's
+  direction file (`Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, from Maya's repo's `refusal-directions/`;
+  `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends
+  ([SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). A request without it gets the same tokens as
+  with no direction file loaded.
 - The **loop guard** is on by default, as for every model; one answer at a time; audio is refused with a 400 ("audio
   is not supported for Qwen4"), and pictures until the vision file reaches the engine.
 
@@ -264,7 +269,7 @@ and `/health`.
 
 - one answer at a time (`--parallel` takes a number; this build runs one conversation);
 - tensor parallel and expert parallel (`--tp`, `--ep`);
-- control vectors (`cvec`) and the refusal-ablation flags;
+- control vectors (`cvec`);
 - prompt-lookup (suffix n-gram) drafting;
 - another engram table, or the Q8_0 MTP file: `--qwen4moe-engram` and `--qwen4moe-mtp q8` need `--ple` and `--mtp` in
   the engine's `--help`, and it has neither, so it reads the table in the quant's own last part and the MTP block of

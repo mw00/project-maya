@@ -18,6 +18,7 @@
 #include "q4_route.h"
 #include "q4_threads.h"
 
+#include "q4_ablate_capture.h"
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
@@ -39,6 +40,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -142,6 +144,59 @@ struct runner {
     float * inj_buf(int which) const { return B(which == 0 ? B_INJ : B_INJ2); }
     bool    is_batched() const { return !f.b_slot.empty(); }
     const q4w_views & views() const { return f.dev_ov != nullptr ? *f.dev_ov : f.plan->dev; }
+
+    // ---- the refusal direction (q4_fwd::ablate) and the fitting read-out (q4_ablate_capture.h)
+    bool               capturing = false;  // this ablating step reads the plain model out (MAYA_ABLATE_CAPTURE)
+    bool               cap_res   = false;  // ... the streams' means (MAYA_ABLATE_CAPTURE_MODE=res), not the writes
+    std::vector<float> cap_row   = {};
+
+    // one record: the device row `row` (d.E floats) of this step's last input. The destination is pageable, so the
+    // copy is synchronous on every backend (q4_dev_ops::copy) and the records follow the layers in running order.
+    void capture_row(const float * row) {
+        cap_row.resize((size_t) d.E);
+        f.ops->copy(f.L, cap_row.data(), row, (size_t) d.E * sizeof(float));
+        q4::ablate_capture_record(T, cap_row.data(), d.E);
+    }
+
+    // after the attention / GDN block and after the MoE block, while B_BLK holds the write the combine reads next:
+    // the record of the write (capture), or its projection (ablate, a layer whose scale is not 0), or nothing at all
+    void ablate_write(uint32_t il) {
+        if (!f.ablate) {
+            return;
+        }
+        if (capturing) {
+            if (!cap_res) {
+                capture_row(B(B_BLK) + (T - 1) * d.E);
+            }
+            return;
+        }
+        if (f.abl_dir == nullptr || il >= f.abl_scale.size() || f.abl_scale[il] == 0.0f) {
+            return;
+        }
+        q4a_steer a{};
+        a.y     = B(B_BLK);
+        a.ldy   = (int32_t) d.E;
+        a.rows  = (int32_t) T;
+        a.n     = (int32_t) d.E;
+        a.dir   = f.abl_dir + (int64_t) il * d.E;
+        a.scale = f.abl_scale[il];
+        f.ops->steer(f.L, a);
+    }
+
+    // capture, res mode: the mean of the hc streams of B_RES (q4fb_tap) into B_CUR, which the mixer that follows
+    // writes before anything reads it, and its last row out
+    void ablate_res() {
+        if (!capturing || !cap_res) {
+            return;
+        }
+        q4a_fb tp = fb0(q4fb_tap);
+        tp.n      = (int32_t) d.E;
+        tp.a      = B(B_RES);
+        tp.y      = B(B_CUR);
+        tp.alpha  = 1.0f / (float) d.hc;
+        f.fb->fb(f.L, tp);
+        capture_row(B(B_CUR) + (T - 1) * d.E);
+    }
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
@@ -2349,6 +2404,8 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path)
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
         pre_normed = false;
+        capturing  = f.ablate && q4::ablate_capture_on();
+        cap_res    = capturing && q4::ablate_capture_res();
         if (f.first) {  // (a later part of a layer split gets B_RES from the part before)
             if (f.head_fast) {
                 q4a_head ha{};
@@ -2389,6 +2446,11 @@ struct runner {
             pre_normed = false;
             ple(L);
         }
+        if (cap_res) {
+            flush_combine();
+            pre_normed = false;
+            ablate_res();  // (capture, res mode: the residual the attention mixer reads)
+        }
         hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, L.hc_attn_n_lo,
                B(B_CUR), true, pre_normed);
         pre_normed = false;
@@ -2401,16 +2463,15 @@ struct runner {
 
     void run_layer_moe(uint32_t il) {
         const q4w_layer & L = views().layers[il];
-        if (f.steer_ablate_on) {
-            apply_steer(f.steer_ablate_dir, f.steer_ablate_scale, false, il, B(B_BLK), 1);
-        }
-        if (f.hc_fused && q4_hc_site_fusable(L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
-                                             d.hc, d.E)) {
+        ablate_write(il);  // the attention / GDN write, before it joins the streams
+        if (f.hc_fused && !cap_res &&
+            q4_hc_site_fusable(L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo, d.hc, d.E)) {
             defer_combine();
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
                    B(B_CUR), true, false);
         } else {
             hc_combine_norm(L.hc_ffn_norm);
+            ablate_res();  // (capture, res mode: the residual the FFN mixer reads)
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
                    B(B_CUR), true, true);
         }
@@ -2420,19 +2481,17 @@ struct runner {
     void run_layer_post(uint32_t il) {
         const q4w_views & V      = views();
         const uint32_t    il_end = f.il1 < 0 ? hp.n_layer : (uint32_t) f.il1;
-        if (f.steer_ablate_on) {
-            apply_steer(f.steer_ablate_dir, f.steer_ablate_scale, false, il, B(B_BLK), 1);
-        }
+        ablate_write(il);  // the MoE write
         if (f.steer_cvec_on && f.steer_cvec_dir != nullptr && il < f.steer_cvec_scale.size() &&
             f.steer_cvec_scale[il] != 0.0f) {
             hc_combine();
             apply_steer(f.steer_cvec_dir, f.steer_cvec_scale, f.steer_cvec_add, il, B(B_RES), d.hc);
             pre_normed = false;
-        } else if (f.hc_fused) {
+        } else if (f.hc_fused && !cap_res) {
             defer_combine();
             pre_normed = false;
         } else {
-            bool fuse_next = (il + 1 < il_end) && !V.layers[il + 1].ple;
+            bool fuse_next = (il + 1 < il_end) && !V.layers[il + 1].ple && !cap_res;
             if (fuse_next) {
                 for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                     if (f.tap_layers[k] == (int32_t) (il + 1)) {

@@ -1178,6 +1178,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span pf(*this, l, PF_ELEM, a.rows > 8);
         q4g_elem(st(l), a);
     }
+    void steer(const q4_launch & l, const q4a_steer & a) override {
+        pf_span pf(*this, l, PF_ELEM, a.rows > 8);
+        q4g_steer(st(l), a);
+    }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
         pf_span pf(*this, l, PF_HC_MIX, a.mix.T > 8);
 #if defined(Q4_GPU_HIP)

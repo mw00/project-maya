@@ -19,11 +19,18 @@
 // window, the last hidden state, and the MTP block's memory. A file written here loads on the reference and one
 // written there loads here. Every length, the geometry and the MTP flag are checked before anything changes, and a
 // record of another K/V type has another size and is refused.
+//
+// STEERING: the refusal direction (--ablate; q4_backend.h steer_kind::ablation) on the device: set_steer uploads the
+// table's rows, an append with append_options::ablate projects them out of the trunk's two writes of every layer
+// (q4_dev_forward.h q4_fwd::ablate, q4_dev_ops::steer). A captured decode graph is keyed on the setting, and a new or
+// cleared table drops every graph (they hold its rows and scales as launch arguments). Control vectors are not built
+// here (steering(control_vector) is false: the engine refuses one before it starts).
 
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
 #include "gpu/q4a_head.h"
 #include "gpu/q4a_moe_exl3.h"
+#include "q4_ablate_capture.h"
 #include "q4_dev_forward.h"
 #include "q4_dev_tiers.h"
 #include "q4_dev_tp.h"
@@ -1281,8 +1288,8 @@ class dev_backend final : public q4::backend {
             S.has_3d_pos = true;
         }
         for (int p = 0; p < n_parts(); ++p) {
-            pf(p).steer_cvec_on   = do_cvec;
-            pf(p).steer_ablate_on = do_ablate;
+            pf(p).steer_cvec_on = do_cvec;
+            pf(p).ablate        = do_ablate;
             pf(p).pcie_share      = step_pcie;
             pf(p).has_3d_pos      = S.has_3d_pos;
         }
@@ -1516,8 +1523,8 @@ class dev_backend final : public q4::backend {
         const int32_t flags = opt_.repeatable ? q4_step_repeatable : 0;
 
         for (int p = 0; p < n_parts(); ++p) {
-            pf(p).steer_cvec_on   = false;
-            pf(p).steer_ablate_on = false;
+            pf(p).steer_cvec_on = false;
+            pf(p).ablate        = false;
             pf(p).pcie_share      = opt_.pcie_share;
         }
 
@@ -2080,7 +2087,7 @@ class dev_backend final : public q4::backend {
 
     void set_steer(const q4::steer_table & table) override {
         const q4::hparams & hp = m_.hp();
-        if (table.n_embd != (int32_t) hp.n_embd) {
+        if (table.n_embd <= 0 || table.n_embd != (int32_t) hp.n_embd) {
             throw error("steering: a direction of " + std::to_string(table.n_embd) +
                         " values; the model's hidden size is " + std::to_string(hp.n_embd));
         }
@@ -2091,6 +2098,11 @@ class dev_backend final : public q4::backend {
         const uint64_t need = (uint64_t) hp.n_layer * (uint64_t) hp.n_embd;
         if ((uint64_t) table.dir.size() < need) {
             throw error("steering: the table's directions are shorter than its layers and hidden size");
+        }
+        for (float v : table.scale) {
+            if (!std::isfinite(v)) {
+                throw error("steering: a layer's scale is not a finite number");
+            }
         }
         const int    k     = (int) table.kind;
         const size_t bytes = (size_t) (need * sizeof(float));
@@ -2109,8 +2121,8 @@ class dev_backend final : public q4::backend {
                 pf(p).steer_cvec_scale = table.scale;
                 pf(p).steer_cvec_add   = table.add;
             } else {
-                pf(p).steer_ablate_dir   = steer_dev_[k][(size_t) p];
-                pf(p).steer_ablate_scale = table.scale;
+                pf(p).abl_dir   = steer_dev_[k][(size_t) p];
+                pf(p).abl_scale = table.scale;
             }
         }
         steer_set_[k] = true;
@@ -2129,9 +2141,9 @@ class dev_backend final : public q4::backend {
                 pf(p).steer_cvec_add = false;
                 pf(p).steer_cvec_on  = false;
             } else {
-                pf(p).steer_ablate_dir = nullptr;
-                pf(p).steer_ablate_scale.clear();
-                pf(p).steer_ablate_on = false;
+                pf(p).abl_dir = nullptr;
+                pf(p).abl_scale.clear();
+                pf(p).ablate = false;
             }
         }
     }
@@ -4198,9 +4210,10 @@ class dev_backend final : public q4::backend {
     // a step over the parts in layer order: each part's layers (captured as a CUDA graph per part for decode/verify
     // T <= 8 when graphs are active), the residual over to the next part's device between graphs
     void run_step(const q4_step & st, int32_t steer_mask = 0) {
+        const bool ablate_cap = (steer_mask & 2) != 0 && q4::ablate_capture_on();
         if (tp_n_ > 1) {
-            const bool can_graph = tp_n_ == 2 && use_graphs_ && f_.tp_ar_data != nullptr && tap_ids_.empty() &&
-                                   f_.b_slot.empty() && st.T >= 1 && st.T <= 8;
+            const bool can_graph = tp_n_ == 2 && use_graphs_ && !ablate_cap && f_.tp_ar_data != nullptr &&
+                                   tap_ids_.empty() && f_.b_slot.empty() && st.T >= 1 && st.T <= 8;
             if (can_graph) {
                 check_graph_gen();
                 const int32_t        qmp = qsa_bucket(st.n_pools);
@@ -4266,15 +4279,16 @@ class dev_backend final : public q4::backend {
             }
             return;
         }
-        const bool can_graph = use_graphs_ && tap_ids_.empty() && f_.b_slot.empty() && st.T >= 1 && st.T <= 8 &&
-                               (st.flags & q4_step_window) == 0;
+        const bool can_graph = use_graphs_ && !ablate_cap && tap_ids_.empty() && f_.b_slot.empty() && st.T >= 1 &&
+                               st.T <= 8 && (st.flags & q4_step_window) == 0;
         if (can_graph) {
             check_graph_gen();
         }
-        if (!can_graph && graphs_ && n_parts() == 1 && tap_ids_.empty() && f_.b_slot.empty() && st.T >= 1 &&
-            st.T <= 8 && !f_.host_sel && !f_.droute && f_.helpers.empty() && steer_mask == 0) {
+        if (!can_graph && graphs_ && !ablate_cap && n_parts() == 1 && tap_ids_.empty() && f_.b_slot.empty() &&
+            st.T >= 1 && st.T <= 8 && !f_.host_sel && !f_.droute && f_.helpers.empty() && (steer_mask & 1) == 0) {
             const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
-                                 (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32;
+                                 (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
+                                 ((steer_mask & 2) != 0 ? 1ull << 63 : 0ull);
             auto it = graphs_map_.find(key);
             if (it == graphs_map_.end()) {
                 ops_->graph_begin(L_);
@@ -4655,6 +4669,10 @@ class dev_backend final : public q4::backend {
         fast_verify_ok_  = false;
         alloc_bytes_     = 0;
         kv_host_bytes_   = 0;
+        steer_dev_[0].clear();
+        steer_dev_[1].clear();
+        steer_set_[0]    = false;
+        steer_set_[1]    = false;
         f_               = q4_fwd();
         if (tiers_) {
             try {
@@ -4882,6 +4900,7 @@ class dev_backend final : public q4::backend {
             ops_->copy(pf(p).L, slot_ptr_p(p, seq), src, (size_t) sl_.slot_bytes);
         }
     }
+
     static uint8_t * align16(uint8_t * p) { return (uint8_t *) (((uintptr_t) p + 15) & ~(uintptr_t) 15); }
     uint8_t *        slot_ptr(int32_t s) const { return f_.state + (uint64_t) s * sl_.slot_bytes; }
     uint8_t *        kraw_ptr(int32_t s, int32_t il) const {  // (on the layer's part)

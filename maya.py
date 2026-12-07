@@ -1082,8 +1082,15 @@ def venv_tool(name: str):
 
 
 def pick_cmake():
-    """CMake 3.24 or newer: the one pip put into .venv first, then the system's."""
-    for c in (venv_tool("cmake"), shutil.which("cmake")):
+    """CMake 3.24 or newer: the one pip put into .venv first, then the system's, then Visual Studio's on Windows."""
+    candidates = [venv_tool("cmake"), shutil.which("cmake")]
+    if WIN:
+        vcvars = S.find_vcvars(cuda=False)
+        if vcvars is not None:
+            vs_cmake = vcvars.parents[3] / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+            if vs_cmake.is_file():
+                candidates.append(str(vs_cmake))
+    for c in candidates:
         if c and tool_version(c) >= (3, 24):
             return c
     return None
@@ -5176,7 +5183,8 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "glm-dsa": ("GLM-5.3", "peasantsmith/GLM-5.3-Maya-GGUF"),
                      "deepseek": ("DeepSeek-V4.1-Flash", "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"),
                      "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
-                     "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF")}
+                     "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
+                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
 ABLATE_MAX_BYTES = 1 << 20
 
@@ -5235,13 +5243,16 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
+ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST}
+
+
 def ablate_pin(key: str, name: str):
-    """(revision, size, sha256) of a direction file the model's manifest pins (tools/ik2/download.json's "ablate"),
-    or None: no entry, or its revision / sha256 still a PLACEHOLDER (the file is not uploaded yet: the repo's main,
-    checked by its shape alone, as every other model's)."""
-    if key != "ik2":
+    """(revision, size, sha256) of a direction file the model's manifest pins (the "ablate" of tools/ik2/download.json
+    and tools/qwen4/download.json), or None: no entry, or its revision / sha256 still a PLACEHOLDER (the file is not
+    uploaded yet: the repo's main, checked by its shape alone, as every other model's)."""
+    if key not in ABLATE_MANIFESTS:
         return None
-    ent = read_json(IK2_MANIFEST).get("ablate") or {}
+    ent = read_json(ABLATE_MANIFESTS[key]).get("ablate") or {}
     f = (ent.get("files") or {}).get(name)
     rev = ent.get("revision")
     if not (isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev) and isinstance(f, list) and len(f) == 2 and
@@ -14092,8 +14103,23 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                              "not on Intel GPUs yet" if intel else
                              "this engine reads no pictures yet" if not Q4S.serves_pictures(flags) else
                              "no vision file beside the model") + ": the model reads text only")
-    return write_config_qwen4moe(a, pc, meta, first, tok, ctx, kv, drafting, models_root, home, prev, key, options,
-                                 files)
+    cfg_path = write_config_qwen4moe(a, pc, meta, first, tok, ctx, kv, drafting, models_root, home, prev, key,
+                                     options, files)
+    if own is None or qwen4_hidden(first) == QWEN4_HIDDEN:   # (a GGUF of the user's own: of the model's hidden size)
+        ablate_step(cfg_path, "qwen4moe", models_root, a)   # (its refusal direction, loaded and off by default)
+    return cfg_path
+
+
+QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction
+
+
+def qwen4_hidden(first: Path) -> int | None:
+    """A Qwen4 GGUF's hidden size (<arch>.embedding_length), None when it cannot be read."""
+    try:
+        h = QD.GGUFHeader(first)
+        return h.int_value(f"{h.str_value('general.architecture')}.embedding_length")
+    except Exception:  # noqa: BLE001  (an unreadable header: no direction)
+        return None
 
 
 def set_up_and_serve(a, prev: dict) -> tuple | None:

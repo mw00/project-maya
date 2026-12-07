@@ -520,12 +520,11 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # The engines that project a direction out per request (GEN ablate=1; loaded with --ablate FILE --ablate-default off):
 # maya-ds4, maya-mm3, maya-ik2 (Inkling-2-Mini), the `maya` engine's GLM models (GLM-5.3-Flash, GLM-5.3; not on the
 # Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
-# shows no switch.  maya-qwen4moe projects on its CPU backend so far: its GPU backends do not steer yet, and the engine
-# refuses --ablate there rather than running unsteered, so those configs are offered neither the switch nor the flags
-# (lift the gate as each backend learns to).
+# shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
+# a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
 ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
-# and the backends it projects on: maya-qwen4moe's CPU backend only so far (see above)
-QWEN4MOE_ABLATE_BACKENDS = ("cpu",)
+# and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
+QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
 # GGUF (general.architecture "controlvector", direction.1 F32 [n_embd]) with maya.ablate.scale / .fit_layer / .model
 # / .fitted_on / .version metadata; the setup downloads it with the model and records it as cfg["ablate"]["file"]
@@ -545,7 +544,7 @@ def ablate_choice(cfg: dict) -> dict:
     fam = family(cfg)
     if fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or (
             fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS):
-        why = ("not on this backend yet (maya-qwen4moe's CPU backend projects a direction; its GPU backends do not)"
+        why = ("not on this backend (maya-qwen4moe projects a direction on the CPU, CUDA, HIP and SYCL)"
                if fam == "qwen4moe" else "not available for this model")
         return {"available": False, "why": why}
     if ablate_file(cfg) is None:

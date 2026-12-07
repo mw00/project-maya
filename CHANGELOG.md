@@ -4,6 +4,43 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.5 - 2026-12-07
+
+Qwen4-35B-A3B gains per-request refusal ablation on CPU and GPU (NVIDIA, AMD and Intel Arc), together with fixes
+across Inkling 2 Mini, DeepSeek-V4.1-Flash, Hy4-Flash, MiniMax-M3.1-Flash, pictures and Windows setup.
+
+### Qwen4-35B-A3B: refusal ablation (new, off by default)
+- **Refusal ablation on every backend** (CPU, CUDA, HIP and SYCL): turn it on with `--ablation on` in setup, the
+  switch on the Models page or in Chat, or `"ablate": true` on an API request. Off by default everywhere.
+- **Direction file included in setup:** setup downloads `Qwen4-35B-A3B-refusal-direction.gguf` (a few KB) from Maya's
+  Qwen4 model repo (`peasantsmith/Qwen4-35B-A3B-Maya-GGUF`).
+- **Unchanged when off:** requests without `"ablate": true` produce the exact same answers and speed as v1.2.4.
+- **Per-conversation `--parallel` steering:** each conversation carries its own steering setting when running
+  multiple conversations together.
+
+### Fixes
+- **Inkling 2 Mini: crash at start at very long context with experts in RAM (#1582).** When one expert format fit
+  completely in VRAM while the other spilled to RAM (such as 960K–1M context on a 32 GB card), startup calibration
+  could read an unmapped host buffer. Fixed.
+- **Pictures (vision encoder): CPU fallback no longer touches the GPU (#1570).** Setting `"gpu": false` (or falling
+  back to CPU when VRAM is full) now runs the vision encoder strictly on CPU without `--gpu` or CUDA env variables.
+- **Windows setup: bundled Visual Studio CMake fallback (#1523).** When `cmake` is not on `PATH`, setup now falls
+  back to Visual Studio's bundled `cmake.exe`.
+- **Server diagnostics: engine crashes are no longer reported as out-of-RAM (#1533).** Windows access violations
+  (`0xC0000005`) and Linux `SIGSEGV` exits now report as crashes instead of suggesting a lack of RAM.
+- **MiniMax-M3.1-Flash diagnostics (#1556):** failed CUDA scratch allocations now name the GPU, failing CUDA call,
+  and error string.
+- **Qwen4-35B-A3B server startup (#1576):** stops printing a misleading multi-GPU layer-split line on multi-GPU
+  machines (the engine computes on one GPU).
+- **Hy4-Flash (#1355):** fixes a synchronization lock issue when combining `HY4_PP` with `HY4_STREAM_PIPE`.
+- **DeepSeek-V4.1-Flash (#1555, #1549):** fixes a deadlock in diagnostic `DS4_PROF` builds on tensor-parallel
+  setups, reports the failing step and CUDA error when an expert fails to load, and adds `MAYA_DS4_BAR1_GB` to set
+  the BAR1 size manually.
+- **Docs (#1484):** corrects the 4x V100-SXM2 + RTX 3060 README row to name the V100 NVLink 2.0 mesh.
+
+Thanks to @woodsonl (#1570), @cobra91 (#1523), @gappoi001-droid (#1355), @yeze (#1555) and @dodamih (#1549) for
+their contributions.
+
 ## v1.2.4 - 2026-12-06
 
 Qwen4-35B-A3B gets much faster on NVIDIA RTX 30-series cards, with kernels written for them by @alesha-pro

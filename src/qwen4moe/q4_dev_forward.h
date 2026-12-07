@@ -155,6 +155,17 @@ struct q4_fwd {
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
+    // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
+    // residual writes of every layer whose abl_scale is not 0 (the attention / GDN output, the MoE output, in B_BLK
+    // before the combine reads them) become y -= abl_scale[l] * (y . dir_l) * dir_l (q4_dev_ops::steer), dir_l the
+    // device row abl_dir + l * n_embd. A prompt chunk, a decode step and a verify window project each row the same
+    // way (q4k_steer's dot depends on n_embd only); the MTP block (a drafter) never projects, the trunk that checks its
+    // drafts does. Without `ablate` (or with every scale 0) the step queues exactly the kernels it queues without a
+    // direction. Under MAYA_ABLATE_CAPTURE (q4_ablate_capture.h) an ablating step reads the plain writes (or the
+    // streams' means) out to the host instead and projects nothing; such a step runs eagerly.
+    bool                    ablate = false;
+    const float *           abl_dir = nullptr;      // device [n_layer][n_embd] unit rows (nullptr: none loaded)
+    std::vector<float>      abl_scale;              // host [n_layer]: a launch argument (0: the layer is not projected)
     bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
@@ -211,15 +222,13 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
-    // residual steering (set_steer / append_options::cvec, ::ablate): per-layer direction rows [n_layer][E] on this
-    // device, per-layer scales, and per-step active switches set by dev_backend::append().
-    const float *        steer_cvec_dir   = nullptr;
+    // control-vector residual steering (set_steer / append_options::cvec): per-layer direction rows [n_layer][E] on
+    // this device, per-layer scales, and per-step active switch set by dev_backend::append() (refusal ablation uses
+    // ablate / abl_dir / abl_scale above).
+    const float *        steer_cvec_dir = nullptr;
     std::vector<float>   steer_cvec_scale;
-    bool                 steer_cvec_add   = false;
-    bool                 steer_cvec_on    = false;
-    const float *        steer_ablate_dir = nullptr;
-    std::vector<float>   steer_ablate_scale;
-    bool                 steer_ablate_on  = false;
+    bool                 steer_cvec_add = false;
+    bool                 steer_cvec_on  = false;
     // host scratch
     std::vector<float>   h_f;
     std::vector<int32_t> h_i;
