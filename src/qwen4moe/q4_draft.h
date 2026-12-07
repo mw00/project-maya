@@ -109,8 +109,9 @@ struct draft_query {
     const int32_t * hist   = nullptr;  // the conversation: the prompt and what was written; hist[n_hist - 1] is the
     size_t          n_hist = 0;        // pending token, which the drafts follow
     int32_t         n_max  = 0;        // drafts wanted at most
-    int32_t         n_free = 0;        // the first n_free drafts are wanted whatever their confidence
-    float           p_min  = 0.0f;     // after them, the floor of one draft's confidence
+    int32_t         n_free      = 0;      // the first n_free drafts are wanted whatever their confidence
+    float           p_min       = 0.0f;   // after them, the floor of one draft's confidence
+    float           p_min_first = -1.0f;  // optional softer keep floor for step 0 (>= 0) while stopping step 1+ on p_min
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
@@ -184,6 +185,66 @@ class lookup_drafter final : public drafter {
     int32_t                               match_ = 0;
 };
 
+// External draft-model drafter (--draft-model <file|dir> or --dflash <model>): runs a secondary q4::backend
+// synchronized incrementally with the target conversation via restore points, proposing greedy or sampled drafts.
+class model_drafter final : public drafter {
+  public:
+    model_drafter(std::unique_ptr<model> own_model, std::unique_ptr<backend> own_be, std::string label = "draft_model");
+    explicit model_drafter(backend & borrowed_be, std::string label = "draft_model");
+    ~model_drafter() override;
+
+    draft_source source() const override { return draft_source::trained; }
+    const char * name() const override { return label_.c_str(); }
+    bool         reads_sequence() const override { return false; }
+    void         begin(const int32_t * prompt, size_t n) override;
+    void         wrote(int32_t tok) override;
+    void         propose(const draft_query & q, draft_proposal & out) override;
+
+  private:
+    void drop_rp();
+
+    std::unique_ptr<model>   own_m_;
+    std::unique_ptr<backend> own_be_;
+    backend *                be_     = nullptr;
+    int32_t                  seq_    = -1;
+    restore_point            rp_;
+    int64_t                  rp_len_ = 0;
+    std::vector<int32_t>     synced_;
+    std::vector<float>       logits_;
+    std::string              label_;
+};
+
+// Hidden-state-conditioned external drafter (--dflash <drafter.gguf>): attaches layer taps via backend::tap_layers(),
+// reads trunk hidden states via backend::tap_read(), fuses tapped features through fc + norm + output head(s).
+class tap_drafter final : public drafter {
+  public:
+    // Loads drafter GGUF and attaches taps on target_be. target_m supplies shared output.weight / n_embd / n_vocab
+    // when the drafter file omits its own head. Throws q4::error on invalid file or incompatible target.
+    tap_drafter(const std::string & path, const model & target_m, backend & target_be);
+    ~tap_drafter() override;
+
+    draft_source                source() const override { return draft_source::trained; }
+    const char *                name() const override { return label_.c_str(); }
+    bool                        reads_sequence() const override { return true; }
+    void                        propose(const draft_query & q, draft_proposal & out) override;
+    const std::vector<int32_t> & layers() const { return tap_layers_; }
+
+  private:
+    std::unique_ptr<gguf_model_file> file_;
+    backend *                        target_be_ = nullptr;
+    const model *                    target_m_  = nullptr;
+    std::vector<int32_t>             tap_layers_;
+    int64_t                          n_embd_    = 0;
+    int64_t                          n_vocab_   = 0;
+    float                            eps_       = 1e-6f;
+    const gguf_tensor *              fc_w_      = nullptr;
+    const gguf_tensor *              fc_b_      = nullptr;
+    const gguf_tensor *              norm_w_    = nullptr;
+    std::vector<const gguf_tensor *> heads_;  // output.weight or head.0.weight .. head.<k>.weight
+    std::vector<float>               tapped_, h_in_, h_proj_, logits_;
+    std::string                      label_;
+};
+
 // --- what drafting did ---------------------------------------------------------------------------------------------
 
 struct draft_stats {
@@ -224,6 +285,7 @@ struct decode_setup {
     bool                   want_lp      = false;
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
+    float                  pcie_frac    = -1.0f;  // >= 0: per-request PCIe share override for hybrid CPU expert lane
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type
@@ -264,7 +326,8 @@ class spec_decoder {
     // logits_mode::last, input.size() for logits_mode::all) after the append. round() does both.
     struct plan {
         std::vector<int32_t> input;
-        logits_mode          logits = logits_mode::last;
+        logits_mode          logits      = logits_mode::last;
+        bool                 spec_verify = false;
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
@@ -279,10 +342,12 @@ class spec_decoder {
     const char *        finish_word() const { return finish_; }  // "stop", "length", or "cancel" (a halt)
     int                 halt_code() const { return halt_; }
     const draft_stats & stats() const { return st_; }
-    bool                drafting() const { return dp_.on(); }
+    bool                drafting() const { return dp_.window > 1 && (dp_.mtp || dp_.lookup || !s_.more.empty()); }
 
   private:
     bool   consume(const float * row, int64_t at);
+    bool   consume_greedy(int32_t tok, int64_t at);
+    void   finish_greedy(const std::vector<int32_t> & toks);
     // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
     // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
@@ -324,9 +389,11 @@ class spec_decoder {
     // mtp_len's measurements: per draft position, the MTP drafts the verify reached and those it kept; the time of
     // an append of T inputs (a moving average, 0: none yet) and of one MTP draft step
     uint32_t mtp_seen_[SPEC_MAX] = {}, mtp_kept_[SPEC_MAX] = {};
-    double   append_ms_[SPEC_MAX + 1] = {};
-    double   draft_step_ms_ = 0.0;
-    uint64_t mtp_rounds_    = 0;
+    double   append_ms_[SPEC_MAX + 1]   = {};
+    uint32_t append_cnt_[SPEC_MAX + 1]  = {};
+    double   draft_step_ms_             = 0.0;
+    uint32_t draft_cnt_                 = 0;
+    uint64_t mtp_rounds_                = 0;
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;
@@ -339,6 +406,7 @@ class spec_decoder {
     uint64_t                        stat_rounds0_ = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
+    std::vector<int32_t>            greedy_toks_;
     std::chrono::steady_clock::time_point t0_;
 };
 

@@ -633,6 +633,7 @@ parsed_file parse_file(const std::string & path) {
         if (ti.offset > data_size || ti.nbytes > data_size - ti.offset) {
             throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
         }
+        ti.file_offset = data_off + ti.offset;
         ti.data = mf.data() + data_off + ti.offset;
     }
     return pf;
@@ -950,6 +951,21 @@ const gguf_kv * gguf_model_file::kv(const std::string & key) const {
 const gguf_tensor * gguf_model_file::tensor(const std::string & name) const {
     auto it = tensor_index_.find(name);
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
+}
+
+bool gguf_model_file::locate_expert(const gguf_tensor & t, uint64_t e, uint64_t eb,
+                                    uint32_t & part_out, uint64_t & file_off_out) const {
+    if (t.x3 != nullptr && e < t.x3->expert_part.size() && e < t.x3->expert_file_off.size()) {
+        part_out     = t.x3->expert_part[(size_t) e];
+        file_off_out = t.x3->expert_file_off[(size_t) e];
+        return part_out < part_paths_.size();
+    }
+    if (!exl3_ && t.part < part_paths_.size() && t.file_offset > 0) {
+        part_out     = t.part;
+        file_off_out = t.file_offset + e * eb;
+        return true;
+    }
+    return false;
 }
 
 bool gguf_model_file::get(const std::string & key, uint32_t & out) const {

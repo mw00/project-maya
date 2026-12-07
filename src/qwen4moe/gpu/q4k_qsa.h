@@ -97,6 +97,23 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
         }
         q4_sync(it);
     }
+    if (a.ka.base != nullptr) {
+        for (int cb = st.n0; cb < c1; cb += NT / 16) {
+            const int  c  = cb + g;
+            const bool on = c < c1;
+            if (on) {
+                const float * src = a.kraw + (int64_t) (c - st.n0) * a.ldk;
+                for (int i = l; i < n; i += 16) {
+                    buf[i] = src[i];
+                }
+            }
+            q4_sync(it);
+            if (on) {
+                q4k_kv_store(it, buf, q4a_pool_raw_key(a.ka, st.slot, c, a.kv.kv_type, n), a.kv.kv_type, n);
+            }
+            q4_sync(it);
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------------------------

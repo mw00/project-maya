@@ -235,11 +235,14 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             set_caps(di, pr.major, pr.minor);
-#if defined(__linux__) && !defined(Q4_GPU_EMU)
-            char pci[64];
-            std::snprintf(pci, sizeof pci, "/sys/bus/pci/devices/%04x:%02x:%02x.0/", (unsigned) pr.pciDomainID,
+#if !defined(Q4_GPU_EMU)
+            char pci_id[32];
+            std::snprintf(pci_id, sizeof pci_id, "%04x:%02x:%02x.0", (unsigned) pr.pciDomainID,
                           (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
-            d.sysfs = pci;
+            di.pci = pci_id;
+#if defined(__linux__)
+            d.sysfs = std::string("/sys/bus/pci/devices/") + pci_id + "/";
+#endif
 #endif
             for (int k = 0; k < q4_n_queues; ++k) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));

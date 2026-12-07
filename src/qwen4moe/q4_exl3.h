@@ -34,6 +34,9 @@ struct exl3_side {
     // n-gram ring tables (T_EXL3_RING): the per-head bias rows and the head each row range belongs to
     const uint16_t * head_bias = nullptr;  // FP16 [n_heads][dim]
     std::vector<uint64_t> head_offsets;    // first row of each head
+    // per-expert safetensors file index and byte offset for O_DIRECT drive-tier reads (stacked routed experts)
+    std::vector<uint32_t> expert_part;
+    std::vector<uint64_t> expert_file_off;
 };
 
 // The tile layout (docs/qwen4moe/EXL3.md 2): bytes of one 16 x 16 tile, and of a whole matrix slice.
@@ -79,6 +82,33 @@ struct exl3_job {
 void exl3_matmul_batch(const std::vector<exl3_job> & jobs,
                        const std::function<void(int64_t, const std::function<void(int64_t, int64_t)> &)> & par,
                        int simd = -1);
+
+// Fused single-expert K=4 MUL1 MoE block on AVX-512 reading pre-resident trellis pointers directly (pinned RAM).
+// Returns false if AVX-512 is unavailable on this CPU/build.
+bool exl3_moe_expert_k4_mul1(const uint8_t * gate_tr, const uint16_t * gate_suh, const uint16_t * gate_svh,
+                             const uint8_t * up_tr, const uint16_t * up_suh, const uint16_t * up_svh,
+                             const uint8_t * down_tr, const uint16_t * down_suh, const uint16_t * down_svh,
+                             int64_t n_embd, int64_t n_ff, int64_t T, const float * h_x, const int32_t * tok_ids,
+                             const float * wts, uint16_t * out_f16);
+
+// Fine-grained column-strip K=4 MUL1 wrappers for multi-core hybrid MoE prefill (AVX-512):
+void exl3_in_gather_k4(const float * h_x, const int32_t * tok_ids, const uint16_t * suh, int64_t n_in, int64_t T,
+                       float * xh);
+void exl3_k4_mul1_strip_out(const uint8_t * trellis, const uint16_t * svh, int64_t n_in, int64_t n_out,
+                            const float * xh, int64_t T, int64_t nb0, int64_t nb1, float * y_out);
+void exl3_swiglu_in_k4(const float * g_in, const float * u_in, const uint16_t * down_suh, int64_t n_ff, int64_t T,
+                       float * xh_down);
+void exl3_k4_mul1_down_strip_f16(const uint8_t * trellis, const uint16_t * svh, int64_t n_in, int64_t n_out,
+                                 const float * xh, int64_t T, int64_t nb0, int64_t nb1, const float * wts,
+                                 uint16_t * out_f16);
+
+// Zero-allocation tile/chunk K=4 MUL1 wrappers for low-latency CPU RPC MoE decode (AVX-512):
+void exl3_in_chunk128_k4(const float * x128, const uint16_t * suh128, float * xh128);
+void exl3_k4_mul1_raw(const uint8_t * trellis, int64_t n_in, int64_t n_out, const float * xh, int64_t T, int64_t nb0,
+                      int64_t nb1, float * yr);
+void exl3_gu_swiglu_chunk128_k4(const float * yr_g128, const uint16_t * g_svh128, const float * yr_u128,
+                                const uint16_t * u_svh128, const uint16_t * d_suh128, float * xh_d128);
+void exl3_down_out_chunk128_k4(const float * yr_d128, const uint16_t * d_svh128, float wt, bool first, float * out128);
 
 // The full matrix of one slice as FP32 [n_out][n_in] (rows of outputs, as a GGUF matrix), for tests and small tensors.
 void exl3_dequantize(const gguf_tensor & w, int64_t slice, float * out);

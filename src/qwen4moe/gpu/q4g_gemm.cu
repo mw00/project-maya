@@ -44,6 +44,11 @@ template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemm_m
 #endif
 }
 
+template <int NT, bool IS_F16> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemm_thin_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemm_thin<NT, IS_F16>(q4_item(), lds, a);
+}
+
 namespace {
 
 // the tiles of the paths: the canonical one of q4k_gemm.h, and the design's 64 x 64 for the F16 and matrix-unit bodies
@@ -175,6 +180,21 @@ void q4g_gemm_mma(q4g_stream_t s, const q4a_mm & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_gemm_thin(q4g_stream_t s, const q4a_mm & a) {
+    if (a.T <= 0 || a.w.n_out <= 0) {
+        return;
+    }
+    const unsigned gx = (unsigned) ((a.T + 7) / 8);
+    if (a.w.type == q4::T_F16) {
+        auto * k = &q4k_gemm_thin_entry<Q4_GEMM_NT, true>;
+        Q4_LAUNCH(k, dim3(gx, (unsigned) a.w.n_out, 1u), dim3((unsigned) Q4_GEMM_NT), 16u * sizeof(float), s, a);
+    } else {
+        auto * k = &q4k_gemm_thin_entry<Q4_GEMM_NT, false>;
+        Q4_LAUNCH(k, dim3(gx, (unsigned) a.w.n_out, 1u), dim3((unsigned) Q4_GEMM_NT), 16u * sizeof(float), s, a);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_gemm_check() {
 #define Q4_CHECK(T) \
     q4g_check_kernel(&q4k_gemm_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm<256, " #T ">");
@@ -184,8 +204,11 @@ void q4g_gemm_check() {
     q4g_check_kernel(&q4k_gemm_f16_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm_f16<256, " #T ">");
     Q4_WTYPES(Q4_CHECK)
 #undef Q4_CHECK
-#define Q4_CHECK(T) \
-    q4g_check_kernel(&q4k_gemm_mma_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm_mma<256, " #T ">");
+#define Q4_CHECK(T)                                                                                       \
+    q4g_check_kernel(&q4k_gemm_mma_entry<Q4_GEMM_NT, q4::T_##T>, Q4_GEMM_NT, "q4k_gemm_mma<256, " #T ">"); \
+    q4g_prefer_smem(&q4k_gemm_mma_entry<Q4_GEMM_NT, q4::T_##T>);
     Q4_WTYPES(Q4_CHECK)
 #undef Q4_CHECK
+    q4g_check_kernel(&q4k_gemm_thin_entry<Q4_GEMM_NT, true>, Q4_GEMM_NT, "q4k_gemm_thin<256, F16>");
+    q4g_check_kernel(&q4k_gemm_thin_entry<Q4_GEMM_NT, false>, Q4_GEMM_NT, "q4k_gemm_thin<256, F32>");
 }

@@ -300,6 +300,97 @@ int exl3_simd_best() {
     return simd_level(-1);
 }
 
+bool exl3_moe_expert_k4_mul1(const uint8_t * gate_tr, const uint16_t * gate_suh, const uint16_t * gate_svh,
+                             const uint8_t * up_tr, const uint16_t * up_suh, const uint16_t * up_svh,
+                             const uint8_t * down_tr, const uint16_t * down_suh, const uint16_t * down_svh,
+                             int64_t n_embd, int64_t n_ff, int64_t T, const float * h_x, const int32_t * tok_ids,
+                             const float * wts, uint16_t * out_f16) {
+#if defined(Q4_EXL3_SIMD)
+    if (simd_level(-1) == 2) {
+        cpu::exl3_moe_expert_k4_mul1_avx512(gate_tr, gate_suh, gate_svh, up_tr, up_suh, up_svh, down_tr, down_suh,
+                                            down_svh, n_embd, n_ff, T, h_x, tok_ids, wts, out_f16);
+        return true;
+    }
+#endif
+    (void) gate_tr; (void) gate_suh; (void) gate_svh;
+    (void) up_tr;   (void) up_suh;   (void) up_svh;
+    (void) down_tr; (void) down_suh; (void) down_svh;
+    (void) n_embd;  (void) n_ff;     (void) T;
+    (void) h_x;     (void) tok_ids;  (void) wts; (void) out_f16;
+    return false;
+}
+
+void exl3_in_gather_k4(const float * h_x, const int32_t * tok_ids, const uint16_t * suh, int64_t n_in, int64_t T,
+                       float * xh) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_in_gather_avx512(h_x, tok_ids, suh, n_in, T, xh);
+#else
+    (void) h_x; (void) tok_ids; (void) suh; (void) n_in; (void) T; (void) xh;
+#endif
+}
+
+void exl3_k4_mul1_strip_out(const uint8_t * trellis, const uint16_t * svh, int64_t n_in, int64_t n_out,
+                            const float * xh, int64_t T, int64_t nb0, int64_t nb1, float * y_out) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_k4_mul1_strip_out_avx512(trellis, svh, n_in, n_out, xh, T, nb0, nb1, y_out);
+#else
+    (void) trellis; (void) svh; (void) n_in; (void) n_out; (void) xh; (void) T; (void) nb0; (void) nb1; (void) y_out;
+#endif
+}
+
+void exl3_swiglu_in_k4(const float * g_in, const float * u_in, const uint16_t * down_suh, int64_t n_ff, int64_t T,
+                       float * xh_down) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_swiglu_in_avx512(g_in, u_in, down_suh, n_ff, T, xh_down);
+#else
+    (void) g_in; (void) u_in; (void) down_suh; (void) n_ff; (void) T; (void) xh_down;
+#endif
+}
+
+void exl3_k4_mul1_down_strip_f16(const uint8_t * trellis, const uint16_t * svh, int64_t n_in, int64_t n_out,
+                                 const float * xh, int64_t T, int64_t nb0, int64_t nb1, const float * wts,
+                                 uint16_t * out_f16) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_k4_mul1_down_strip_f16_avx512(trellis, svh, n_in, n_out, xh, T, nb0, nb1, wts, out_f16);
+#else
+    (void) trellis; (void) svh; (void) n_in; (void) n_out; (void) xh; (void) T; (void) nb0; (void) nb1; (void) wts; (void) out_f16;
+#endif
+}
+
+void exl3_in_chunk128_k4(const float * x128, const uint16_t * suh128, float * xh128) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_in_chunk128_avx512(x128, suh128, xh128);
+#else
+    (void) x128; (void) suh128; (void) xh128;
+#endif
+}
+
+void exl3_k4_mul1_raw(const uint8_t * trellis, int64_t n_in, int64_t n_out, const float * xh, int64_t T, int64_t nb0,
+                      int64_t nb1, float * yr) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_k4_mul1_raw_avx512(trellis, n_in, n_out, xh, T, nb0, nb1, yr);
+#else
+    (void) trellis; (void) n_in; (void) n_out; (void) xh; (void) T; (void) nb0; (void) nb1; (void) yr;
+#endif
+}
+
+void exl3_gu_swiglu_chunk128_k4(const float * yr_g128, const uint16_t * g_svh128, const float * yr_u128,
+                                const uint16_t * u_svh128, const uint16_t * d_suh128, float * xh_d128) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_gu_swiglu_chunk128_avx512(yr_g128, g_svh128, yr_u128, u_svh128, d_suh128, xh_d128);
+#else
+    (void) yr_g128; (void) g_svh128; (void) yr_u128; (void) u_svh128; (void) d_suh128; (void) xh_d128;
+#endif
+}
+
+void exl3_down_out_chunk128_k4(const float * yr_d128, const uint16_t * d_svh128, float wt, bool first, float * out128) {
+#if defined(Q4_EXL3_SIMD)
+    cpu::exl3_down_out_chunk128_avx512(yr_d128, d_svh128, wt, first, out128);
+#else
+    (void) yr_d128; (void) d_svh128; (void) wt; (void) first; (void) out128;
+#endif
+}
+
 void exl3_matmul(const gguf_tensor & w, int64_t slice, const float * x, int64_t xs, int64_t T, float * y, int64_t ys,
                  int n_threads, int simd) {
     if (T <= 0) {
@@ -359,13 +450,21 @@ void exl3_matmul_batch(const std::vector<exl3_job> & jobs,
     if (ncols == 0) {
         return;
     }
-    std::vector<float> xh((size_t) nx), yr((size_t) ny);
-    const bool         wide = nx > (int64_t) 1 << 16;  // (the transforms on the pool only when they are not small)
-    auto               in   = [&](int64_t a, int64_t b) {
+    thread_local std::vector<float> xh, yr;
+    if (xh.size() < (size_t) nx) {
+        xh.resize((size_t) nx);
+    }
+    if (yr.size() < (size_t) ny) {
+        yr.resize((size_t) ny);
+    }
+    float * const xh_p = xh.data();
+    float * const yr_p = yr.data();
+    const bool    wide = nx > (int64_t) 1 << 16;  // (the transforms on the pool only when they are not small)
+    auto          in   = [&](int64_t a, int64_t b) {
         for (int64_t k = a; k < b; ++k) {
             if (jobs[(size_t) k].T > 0) {
                 input_transform(d[(size_t) k], jobs[(size_t) k].x, jobs[(size_t) k].xs, jobs[(size_t) k].T,
-                                xh.data() + x_off[(size_t) k]);
+                                xh_p + x_off[(size_t) k]);
             }
         }
     };
@@ -378,15 +477,15 @@ void exl3_matmul_batch(const std::vector<exl3_job> & jobs,
             }
             const int64_t lo = std::max(a, nt_off[k]), hi = std::min(b, nt_off[k] + d[k].nt);
             if (lo < hi) {
-                tile_columns(d[k], xh.data() + x_off[k], jobs[k].T, lo - nt_off[k], hi - nt_off[k],
-                             yr.data() + y_off[k]);
+                tile_columns(d[k], xh_p + x_off[k], jobs[k].T, lo - nt_off[k], hi - nt_off[k],
+                             yr_p + y_off[k]);
             }
         }
     });
     auto out = [&](int64_t a, int64_t b) {
         for (int64_t k = a; k < b; ++k) {
             if (jobs[(size_t) k].T > 0) {
-                output_transform(d[(size_t) k], yr.data() + y_off[(size_t) k], jobs[(size_t) k].T, jobs[(size_t) k].y,
+                output_transform(d[(size_t) k], yr_p + y_off[(size_t) k], jobs[(size_t) k].T, jobs[(size_t) k].y,
                                  jobs[(size_t) k].ys);
             }
         }
@@ -421,28 +520,44 @@ void exl3_ring_row(const gguf_tensor & t, uint64_t row, float * out) {
     const float   scale = fp16f(sc);
     const int64_t words = dim * K / 16;
     // the symbol of every position: K bits at bit i K of the little-endian 16-bit words, read through two words
-    std::vector<uint32_t> sym((size_t) dim);
-    auto                  word = [&](int64_t i) {
+    uint32_t              sym_stk[512];
+    std::vector<uint32_t> sym_heap;
+    uint32_t *            sym = sym_stk;
+    if (dim > 512) {
+        sym_heap.resize((size_t) dim);
+        sym = sym_heap.data();
+    }
+    const uint32_t mask = (1u << K) - 1u;
+    auto           word = [&](int64_t i) -> uint32_t {
+        if (i >= words) {
+            i -= words;
+        }
         uint16_t v;
-        std::memcpy(&v, p + 2 + 2 * (i % words), 2);
+        std::memcpy(&v, p + 2 + 2 * i, 2);
         return (uint32_t) v;
     };
     for (int64_t i = 0; i < dim; ++i) {
         const int64_t  bit = i * K;
-        const uint32_t win = word(bit >> 4) | (word((bit >> 4) + 1) << 16);
-        sym[(size_t) i]    = (win >> (bit & 15)) & ((1u << K) - 1u);
+        const int64_t  w0  = bit >> 4;
+        const uint32_t win = word(w0) | (word(w0 + 1) << 16);
+        sym[i]             = (win >> (bit & 15)) & mask;
     }
-    const auto &   off  = t.x3->head_offsets;
-    const int64_t  head = (int64_t) (std::upper_bound(off.begin(), off.end(), row) - off.begin()) - 1;
-    const float *  cb   = exl3_codebook(t.x3->cb);
-    const int      nj   = (15 + K) / K;
+    const auto &     off  = t.x3->head_offsets;
+    const int64_t    head = (int64_t) (std::upper_bound(off.begin(), off.end(), row) - off.begin()) - 1;
+    const float *    cb   = exl3_codebook(t.x3->cb);
+    const uint16_t * hb   = head >= 0 ? (t.x3->head_bias + (uint64_t) head * (uint64_t) dim) : nullptr;
+    const int        nj   = (15 + K) / K;
     for (int64_t i = 0; i < dim; ++i) {
-        uint32_t s = 0;
+        uint32_t s   = 0;
+        int64_t  idx = i;
         for (int j = 0; j < nj; ++j) {
-            s |= sym[(size_t) ((i - j + dim * nj) % dim)] << (j * K);
+            s |= sym[idx] << (j * K);
+            if (--idx < 0) {
+                idx += dim;
+            }
         }
         s &= 0xffffu;
-        const float bias = head >= 0 ? fp16f(t.x3->head_bias[(uint64_t) head * (uint64_t) dim + (uint64_t) i]) : 0.0f;
+        const float bias = hb != nullptr ? fp16f(hb[i]) : 0.0f;
         out[i]           = cb[s] * scale + bias;
     }
 }

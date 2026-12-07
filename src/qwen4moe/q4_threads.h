@@ -56,6 +56,9 @@ public:
     // Threads the system agreed to pin (0: none).
     int pinned() const { return pinned_; }
 
+    // Sets how long idle workers poll before sleeping (in microseconds); returns the previous value.
+    int64_t set_spin_us(int64_t us);
+
 private:
     struct impl;
     std::unique_ptr<impl> p_;

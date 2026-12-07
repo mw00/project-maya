@@ -61,6 +61,8 @@ struct q4a_gdn {
     float * y;   int32_t ld_y;  // [T][ld_y]: the gated norm (gdn_out)
     float * wy;             // the WY scratch (gdn_wy): q4a_gdn_wy_floats(Hv, S, T_cap) floats
     uint64_t wy_floats;     // its size
+    float *   conv_snaps   = nullptr;  // optional [T-1][cd][dc-1] conv-state snapshots after tokens 0..T-2
+    uint8_t * ssm_src_base = nullptr;  // optional pre-step single-slot state base (reads ssm_src_base + ssm_off, writes st.base)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -89,3 +91,16 @@ Q4A_HD float * q4a_gdn_conv_state(const q4a_gdn & a, int32_t s) {
 Q4A_HD float * q4a_gdn_ssm(const q4a_gdn & a, int32_t s) {
     return reinterpret_cast<float *>(a.st.base + (uint64_t) s * a.st.slot_bytes + a.ssm_off);
 }
+
+// Fast fused GDN decode/verify path (repeatable off, S == 128, F16 or F32 beta/alpha projections):
+// merges beta+alpha GEMV with sigmoid/softplus, fuses conv1d+silu+Q/K L2-norm, runs coalesced float4
+// warp-shuffle scan with zero barriers, and runs per-head gated RMSNorm.
+struct q4a_gdn_fast {
+    q4a_gdn       g{};
+    const float * x_in      = nullptr;  // [T][ld_x]: layer input (B_CUR) for beta/alpha projections
+    int32_t       ld_x      = 0;
+    int32_t       n_embd    = 0;        // E (multiple of 8)
+    const void *  beta_w    = nullptr;  // [Hv][n_embd] F16 or F32
+    const void *  alpha_w   = nullptr;  // [Hv][n_embd] F16 or F32
+    int32_t       ba_is_f32 = 0;        // 1: F32 weights, 0: F16 weights
+};

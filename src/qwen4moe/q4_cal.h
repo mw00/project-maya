@@ -37,11 +37,14 @@
 #pragma once
 
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace q4 {
+
+class backend;
 
 // One line of the store: its kind and its `key=value` fields, in the file's order.
 struct cal_record {
@@ -94,5 +97,29 @@ bool cal_put(const std::string & path, const cal_record & in, std::string * warn
 
 // The store's lines (the file's text; empty when it is not there). For a tool that shows or edits it as text.
 std::vector<std::string> cal_lines(const std::string & path);
+
+// GPU auto-calibration (`gpu_run` record): measures & caches optimal prefill_chunk and hybrid PCIe/CPU expert split
+// (when RAM-tier experts exist), keyed by model, backend, engine version, and GPU/driver host hash.
+struct gpu_cal_options {
+    std::string cal_file;
+    std::string model_key;
+    bool        recalibrate         = false;
+    bool        prefill_chunk_given = false;
+    int64_t     prefill_chunk       = 512;
+    bool        pcie_share_given    = false;
+    float       pcie_share          = 1.0f;
+};
+
+struct gpu_cal_result {
+    bool    loaded        = false;  // loaded from fresh cached gpu_run record
+    bool    measured      = false;  // measured on this start
+    bool    saved         = false;  // persisted atomically to cal_file
+    int64_t prefill_chunk = 512;
+    float   pcie_share    = 1.0f;
+    double  decode_tok_s  = 0.0;
+    double  prefill_tok_s = 0.0;
+};
+
+gpu_cal_result run_gpu_calibration(backend & be, const gpu_cal_options & opt, std::ostream & log);
 
 }  // namespace q4

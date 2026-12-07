@@ -105,6 +105,8 @@ struct st_tensor {
     std::string          dtype;
     std::vector<int64_t> shape;
     uint64_t             nbytes = 0;
+    uint32_t             file_idx = 0;
+    uint64_t             file_off = 0;
     int64_t              numel() const {
         int64_t n = 1;
         for (int64_t d : shape) {
@@ -217,8 +219,10 @@ class builder {
                     (uint64_t) off.a[1].i > size - data0) {
                     throw error("EXL3: " + path + ": tensor " + kv.first + " lies outside the file");
                 }
-                t.p      = base + data0 + (uint64_t) off.a[0].i;
-                t.nbytes = (uint64_t) (off.a[1].i - off.a[0].i);
+                t.p        = base + data0 + (uint64_t) off.a[0].i;
+                t.nbytes   = (uint64_t) (off.a[1].i - off.a[0].i);
+                t.file_idx = (uint32_t) store_->maps.size();
+                t.file_off = data0 + (uint64_t) off.a[0].i;
                 if (!st_.emplace(kv.first, t).second) {
                     throw error("EXL3: tensor " + kv.first + " is in two files of " + dir_);
                 }
@@ -457,8 +461,14 @@ class builder {
         j.dst_tr          = buffer(sb * (uint64_t) n_expert);
         j.dst_suh         = (uint16_t *) buffer((uint64_t) n_expert * (uint64_t) j.n_in * 2);
         j.dst_svh         = (uint16_t *) buffer((uint64_t) n_expert * (uint64_t) j.n_out * 2);
-        add(gname, {j.n_in, j.n_out, n_expert}, T_EXL3_BASE + (uint32_t) K, j.dst_tr, sb * (uint64_t) n_expert,
-            side(K, cb, j.dst_suh, j.dst_svh));
+        exl3_side * sd = const_cast<exl3_side *>(side(K, cb, j.dst_suh, j.dst_svh));
+        sd->expert_part.reserve((size_t) n_expert);
+        sd->expert_file_off.reserve((size_t) n_expert);
+        for (const st_tensor * tr : j.tr) {
+            sd->expert_part.push_back(tr->file_idx);
+            sd->expert_file_off.push_back(tr->file_off);
+        }
+        add(gname, {j.n_in, j.n_out, n_expert}, T_EXL3_BASE + (uint32_t) K, j.dst_tr, sb * (uint64_t) n_expert, sd);
         jobs_.push_back(std::move(j));
     }
 

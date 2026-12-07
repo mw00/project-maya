@@ -81,6 +81,7 @@ struct q4a_qsa_pool {
     q4a_seq       seq;
     q4a_kv        kv;
     q4a_state     st;                                  // the layer's unfinished block: [kp] rows of idim, kv_type
+    q4a_state     ka{};                                // optional: whole-cell raw keys [n_ctx][idim], kv_type (state_io)
     const float * kraw   = nullptr;  int32_t ldk = 0;  // [T][ldk]: idx_k output (raw keys, FP32)
     const float * k_norm = nullptr;                    // [idim]
     int32_t       kp = 0, idim = 0, n_rot = 0;

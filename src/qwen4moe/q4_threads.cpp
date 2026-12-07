@@ -99,7 +99,7 @@ struct thread_pool::impl {
     // how long a thread polls for the next job (a worker) or for the job's end (the caller) before it sleeps:
     // MAYA_Q4_POOL_SPIN_US, 50 by default (0: sleep at once). A decode step's products come microseconds apart, and a
     // wake-up through the condition variable costs tens of microseconds a thread; past the spin nothing polls.
-    int64_t                 spin_ns = 50000;
+    std::atomic<int64_t>    spin_ns{50000};
 
     // the current job
     const std::function<void(int64_t, int64_t)> * fn = nullptr;
@@ -150,7 +150,8 @@ struct thread_pool::impl {
 
     // polls cond for up to spin_ns; true when it held
     template <class F> bool spin_for(F cond) const {
-        if (spin_ns <= 0) {
+        const int64_t lim = spin_ns.load(std::memory_order_relaxed);
+        if (lim <= 0) {
             return cond();
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -159,7 +160,7 @@ struct thread_pool::impl {
                 return true;
             }
             if ((i & 63) == 63 && std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now() - t0).count() > spin_ns) {
+                                      std::chrono::steady_clock::now() - t0).count() > lim) {
                 return cond();
             }
             relax();
@@ -201,7 +202,7 @@ thread_pool::thread_pool(int n_threads, numa::mode pin) : p_(new impl) {
         char *    end = nullptr;
         const long v  = std::strtol(e, &end, 10);
         if (end != e && *end == '\0' && v >= 0 && v <= 1000000) {
-            p_->spin_ns = (int64_t) v * 1000;
+            p_->spin_ns.store((int64_t) v * 1000, std::memory_order_relaxed);
         }
     }
 
@@ -247,6 +248,11 @@ int thread_pool::worker_cpu(int i) const {
         return -1;
     }
     return p_->plan.cpus[(size_t) i].front();
+}
+
+int64_t thread_pool::set_spin_us(int64_t us) {
+    const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(1000000, us));
+    return p_->spin_ns.exchange(clamped * 1000, std::memory_order_relaxed) / 1000;
 }
 
 void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk) {

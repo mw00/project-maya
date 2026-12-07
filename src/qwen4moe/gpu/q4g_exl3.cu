@@ -229,3 +229,209 @@ void q4g_exl3_check() {
     }
     q4g_check_kernel(&q4k_exl3_out_g_entry<q4k_exl3_had_nt>, q4k_exl3_had_nt, "q4k_exl3_out_g<128>");
 }
+
+template <int NT, int K, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_fast_mm_entry(const q4a_exl3_fast a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_fast_mm<NT, K, TC>(q4_item(), lds, a);
+}
+
+using q4k_exl3_fast_fn = void (*)(const q4a_exl3_fast);
+template <int K> q4k_exl3_fast_fn q4k_exl3_fast_kernel_k(int tc) {
+    switch (tc) {
+        case 1: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 1>;
+        case 2: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 2>;
+        case 4: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 4>;
+        default: return &q4k_exl3_fast_mm_entry<q4k_exl3_fast_nt, K, 8>;
+    }
+}
+
+q4k_exl3_fast_fn q4k_exl3_fast_kernel(int K, int tc) {
+    switch (K) {
+        case 1: return q4k_exl3_fast_kernel_k<1>(tc);
+        case 2: return q4k_exl3_fast_kernel_k<2>(tc);
+        case 3: return q4k_exl3_fast_kernel_k<3>(tc);
+        case 4: return q4k_exl3_fast_kernel_k<4>(tc);
+        case 5: return q4k_exl3_fast_kernel_k<5>(tc);
+        case 6: return q4k_exl3_fast_kernel_k<6>(tc);
+        case 7: return q4k_exl3_fast_kernel_k<7>(tc);
+        case 8: return q4k_exl3_fast_kernel_k<8>(tc);
+    }
+    throw q4::error("q4g_exl3_fast_mm: only K = 1..8 are built");
+}
+
+int q4g_exl3_fast_max_kc_cap(int tc) {
+    return tc <= 2 ? 8 : 4;
+}
+
+int q4g_exl3_fast_ksplit(int n_in, int total_blk, int n_cu, int tc) {
+    (void) tc;
+    const int kchunks = n_in >> 7;
+    const int max_ks  = kchunks < 16 ? kchunks : 16;
+    const int target  = 3 * (n_cu > 0 ? n_cu : 32);
+    if (total_blk >= target) {
+        return 1;
+    }
+    int ks_want = (target + total_blk - 1) / (total_blk > 0 ? total_blk : 1);
+    if (ks_want > max_ks) {
+        ks_want = max_ks;
+    }
+    const int mc = (kchunks + ks_want - 1) / ks_want;
+    int       ks = (kchunks + mc - 1) / mc;
+    if (ks < max_ks && (kchunks % ks) != 0 && (kchunks % (ks + 1)) == 0) {
+        ++ks;
+    }
+    if (ks > max_ks) {
+        ks = max_ks;
+    }
+    return ks < 1 ? 1 : ks;
+}
+
+void q4g_exl3_fast_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, const q4_wdesc * ws, float * const * ys,
+                      const int32_t * ldys, int32_t n_mat, int ksplit, int32_t * counters, float * partials) {
+    if (T <= 0 || n_mat <= 0) {
+        return;
+    }
+    if (n_mat > q4k_exl3_fast_max_mats || ws == nullptr || ys == nullptr || ldys == nullptr || x == nullptr) {
+        throw q4::error("q4g_exl3_fast_mm: bad matrix list");
+    }
+    const int K    = q4::exl3_bits(ws[0].type);
+    const int n_in = ws[0].n_in;
+    if (K < 1 || K > 8 || ws[0].cb != 2 || n_in <= 0 || (n_in & 127) != 0) {
+        throw q4::error("q4g_exl3_fast_mm: requires EXL3 MUL1 (cb == 2), K = 1..8, n_in % 128 == 0");
+    }
+    q4a_exl3_fast base{};
+    base.ldx    = ldx;
+    base.n_in   = n_in;
+    base.ksplit = ksplit;
+    base.n_mat  = n_mat;
+    int32_t blk = 0;
+    for (int i = 0; i < n_mat; ++i) {
+        const q4_wdesc & w = ws[i];
+        if (!q4::is_exl3_type(w.type) || q4::exl3_bits(w.type) != K || w.cb != 2 || w.n_in != n_in || w.n_out <= 0 ||
+            (w.n_out & 127) != 0 || w.data == nullptr || w.suh == nullptr || w.svh == nullptr || ys[i] == nullptr) {
+            throw q4::error("q4g_exl3_fast_mm: incompatible matrix in multi-matrix batch");
+        }
+        q4a_exl3_mat & m = base.m[i];
+        m.data           = w.data;
+        m.suh            = w.suh;
+        m.svh            = w.svh;
+        m.y              = ys[i];
+        m.ldy            = ldys[i];
+        m.n_out          = w.n_out;
+        m.blk0           = blk;
+        m.nblk           = w.n_out >> 7;
+        blk += m.nblk;
+    }
+    base.total_blk = blk;
+    if (ksplit > 1 && (counters == nullptr || partials == nullptr)) {
+        throw q4::error("q4g_exl3_fast_mm: split-K requires counters and partials");
+    }
+    base.counters   = counters;
+    base.partials   = partials;
+    const int kch   = n_in >> 7;
+    const int sl_kc = (kch + ksplit - 1) / ksplit;
+    for (int32_t t0 = 0; t0 < T; t0 += q4k_exl3_tmax) {
+        const int32_t tn = T - t0 < q4k_exl3_tmax ? T - t0 : q4k_exl3_tmax;
+        const int     tc = q4k_exl3_tc(tn);
+        const int     mc = q4g_exl3_fast_max_kc_cap(tc);
+        q4a_exl3_fast a  = base;
+        a.x              = x + (int64_t) t0 * ldx;
+        a.T              = tn;
+        a.max_kc         = sl_kc < mc ? sl_kc : mc;
+        if (a.max_kc < 1) {
+            a.max_kc = 1;
+        }
+        for (int i = 0; i < n_mat; ++i) {
+            a.m[i].y = ys[i] + (int64_t) t0 * ldys[i];
+        }
+        auto *       km  = q4k_exl3_fast_kernel(K, tc);
+        const size_t lds = q4k_exl3_fast_lds_bytes(a.max_kc, tc);
+        Q4_LAUNCH(km, dim3((unsigned) (base.total_blk * ksplit), 1u, 1u), dim3((unsigned) q4k_exl3_fast_nt), lds, s,
+                  a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_had_in_f16_entry(const q4a_exl3_tc a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_had_in_f16<NT>(q4_item(), lds, a);
+}
+
+template <int NT, int K> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_exl3_tc_mm_entry(const q4a_exl3_tc a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_exl3_tc_mm<NT, K>(q4_item(), lds, a);
+}
+
+using q4k_exl3_tc_fn = void (*)(const q4a_exl3_tc);
+q4k_exl3_tc_fn q4k_exl3_tc_kernel(int K) {
+    switch (K) {
+        case 1: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 1>;
+        case 2: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 2>;
+        case 3: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 3>;
+        case 4: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 4>;
+        case 5: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 5>;
+        case 6: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 6>;
+        case 7: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 7>;
+        case 8: return &q4k_exl3_tc_mm_entry<q4k_exl3_tc_nt, 8>;
+    }
+    throw q4::error("q4g_exl3_tc_mm: only K = 1..8 are built");
+}
+
+bool q4g_exl3_tc_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    int dev = 0, maj = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    if (Q4G(DeviceGetAttribute)(&maj, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success)) {
+        return false;
+    }
+    return maj >= 7;
+#else
+    return false;
+#endif
+}
+
+void q4g_exl3_tc_mm(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, const q4_wdesc * ws, float * const * ys,
+                    const int32_t * ldys, int32_t n_mat, uint16_t * xh, float * xsc) {
+    if (T <= 0 || n_mat <= 0) {
+        return;
+    }
+    const size_t had_lds = 16u * sizeof(float) + (size_t) q4k_exl3_tc_nt * sizeof(float4);
+    const size_t mm_lds  = q4k_exl3_tc_mm_lds();
+    const int    K       = q4::exl3_bits(ws[0].type);
+    auto *       kh      = &q4k_exl3_had_in_f16_entry<q4k_exl3_tc_nt>;
+    auto *       km      = q4k_exl3_tc_kernel(K);
+    for (int i = 0; i < n_mat; ++i) {
+        const q4_wdesc & w = ws[i];
+        q4a_exl3_tc      a{};
+        a.x     = x;
+        a.ldx   = ldx;
+        a.n_in  = w.n_in;
+        a.T     = T;
+        a.data  = w.data;
+        a.suh   = w.suh;
+        a.svh   = w.svh;
+        a.y     = ys[i];
+        a.ldy   = ldys[i];
+        a.n_out = w.n_out;
+        a.xh    = xh;
+        a.xsc   = xsc;
+        Q4_LAUNCH(kh, dim3((unsigned) T, 1u, 1u), dim3((unsigned) q4k_exl3_tc_nt), had_lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        Q4_LAUNCH(km, dim3((unsigned) (w.n_out >> 7), (unsigned) ((T + 63) / 64), 1u), dim3((unsigned) q4k_exl3_tc_nt),
+                  mm_lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+}
+
+void q4g_exl3_fast_check() {
+    for (int K = 1; K <= 8; ++K) {
+        for (int tc : {1, 2, 4, 8}) {
+            q4g_check_kernel(q4k_exl3_fast_kernel(K, tc), q4k_exl3_fast_nt, "q4k_exl3_fast_mm<128, K, TC>");
+        }
+        q4g_check_kernel(q4k_exl3_tc_kernel(K), q4k_exl3_tc_nt, "q4k_exl3_tc_mm<256, K>");
+        q4g_prefer_smem(q4k_exl3_tc_kernel(K));
+    }
+    q4g_check_kernel(&q4k_exl3_had_in_f16_entry<q4k_exl3_tc_nt>, q4k_exl3_tc_nt, "q4k_exl3_had_in_f16<256>");
+}
