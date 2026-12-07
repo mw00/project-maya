@@ -405,6 +405,11 @@ public:
     void set_images(std::vector<Image> images);
 
     void save_profile() const;
+    /// MAYA_DS4_KV_GROW_IDLE: while idle between requests, map finished fills and start the next bounded batch of
+    /// profile-hot non-resident experts into empty usable KV-grow slots (false: off, or nothing left to fill or wait for).
+    bool kg_idle_step();
+    /// Leave idle pre-fill mode before starting a request (stops opening non-head copy windows outside decode).
+    void kg_idle_pause();
     /// The pool's part server: answers one front at a time on port (never returns unless the port cannot be used).
     bool part_serve(int port, std::string& err);
     /// MAYA_MIXED_HELPER (DS4_RHELPER_SERVE=<name>): computes a lead engine's experts its VRAM leaves over, until it ends.

@@ -242,6 +242,19 @@ struct Lines {
         q.pop_front();
         return true;
     }
+    // 1: got a line, 0: timed out (ms >= 0), -1: EOF
+    int next_for(std::string& l, int ms) {
+        std::unique_lock<std::mutex> lk(mu);
+        const auto ready = [&] { return !q.empty() || eof; };
+        if (ms < 0) cv.wait(lk, ready);
+        else if (ms > 0) cv.wait_for(lk, std::chrono::milliseconds(ms), ready);
+        if (!q.empty()) {
+            l = q.front();
+            q.pop_front();
+            return 1;
+        }
+        return eof ? -1 : 0;
+    }
 };
 
 // DS4_PROF: the GPU's time by stage between two snapshots - the CLI's run, or a serve request's decode (one line a
@@ -1956,7 +1969,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
-        if (!in.next(line) || line == "QUIT") break;
+        {
+            int nr = 0;
+            for (;;) {
+                const bool more = m.kg_idle_step();
+                nr = in.next_for(line, more ? 0 : -1);
+                if (nr == 0) continue;
+                m.kg_idle_pause();
+                break;
+            }
+            if (nr < 0 || line == "QUIT") break;
+        }
         static const bool turn_trace = std::getenv("DS4_TURN_TRACE") != nullptr;   // (one line a request: this clock's times)
         const double tr_got = now_ms();
         double tr_first = 0;
@@ -2413,8 +2436,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // turn, so every request that came is admitted before the next one; nothing polls: with no request running
         // the engine waits for a line
         enum : int { kTurn = 1, kLine = 2 };
-        maya::ds4::evt::Engine eng;
         bool quit = false;
+        maya::ds4::evt::Engine eng([&] {
+            if (acts.empty() && waiting.empty() && !quit) {
+                if (!m.kg_idle_step()) eng.set_idle(-1);
+            } else {
+                eng.set_idle(-1);
+            }
+        }, -1);
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece, and their time; the last piece's time)
         double rounds_ms = 0, piece_ms = 0;
@@ -2906,12 +2935,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (waiting.empty()) {
                 g_busy.store(false);   // (waiting for a request: no watchdog)
                 m.save_profile();
+                eng.set_idle(m.kg_idle_step() ? 0 : -1);
             }
         };
         // a line: a request (admitted when a conversation is free), QUIT (every request stopped, the engine's end once
         // they are), anything else answered at once (STOP <rid> is the reader's)
         const auto on_line = [&](const std::string& ln) {
             ++lines_taken;
+            m.kg_idle_pause();
+            eng.set_idle(-1);
             g_busy.store(true);
             beat();
             if (ln == "QUIT") {
@@ -2944,7 +2976,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 eng.add([&] { on_line("QUIT"); }, kLine);
             }
         });
+        if (m.kg_idle_step()) eng.set_idle(0);
         eng.run();
+        m.kg_idle_pause();
         reader.join();
         // Each idle sequence still owns its conversation when the parallel scheduler exits.
         if (slot_max > 0) {
