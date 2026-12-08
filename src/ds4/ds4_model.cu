@@ -24248,6 +24248,27 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        // DS4_TRUNK_HOST_TIMING=1 (off by default): the host's time in a step, without a profiler - pre (the plan and the
+        // window's setup), launch (the layers' launches), sync (the wait for the step's GPU work), tick (cache_tick), and
+        // the gap since the previous step ended (the drafter, the sampler, the host between steps); every 50 steps one line
+        static const bool host_timing = [] {
+            const char* v = ds4_env("DS4_TRUNK_HOST_TIMING");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        struct HostTiming {
+            double last = 0, pre = 0, launch = 0, sync = 0, tick = 0, gap = 0, rows = 0;
+            int count = 0, gaps = 0;
+        };
+        static thread_local HostTiming timing;
+        const double ht_entry = host_timing ? now_ms() : 0;
+        const double ht_gap = host_timing && timing.last != 0 ? ht_entry - timing.last : 0;
+        struct HostExit {
+            bool enabled;
+            HostTiming& timing;
+            ~HostExit() { if (enabled) timing.last = now_ms(); }
+        } ht_exit{host_timing, timing};
+        double ht_pre = 0, ht_launch = 0, ht_sync = 0, ht_tick = 0;
+
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -24333,6 +24354,7 @@ struct Model::Impl {
         prof_T = T;
         n_logits = T;
         logits_all = false;
+        if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
         ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
@@ -24347,7 +24369,10 @@ struct Model::Impl {
             Dev& d = devs[(size_t) head_dev];
             cudaSetDevice(d.id);
             const double th = now_ms();
+            if (host_timing) ht_launch = now_ms() - ht_entry - ht_pre;
+            const double ht_sync_start = host_timing ? now_ms() : 0;
             const cudaError_t se = cudaStreamSynchronize(d.st);
+            if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
@@ -24359,7 +24384,9 @@ struct Model::Impl {
             prof_collect(false);
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
+            const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
+            if (host_timing) ht_tick = now_ms() - ht_tick_start;
             // each row's conversation's drafter rings, from its row's taps (its own step's seeding, a row at a time;
             // a verify window's: verify_multi, with the rows it keeps)
             for (int t = 0; ok && !spec && t < T && g.n_mtp > 0; ++t) {
@@ -24375,6 +24402,19 @@ struct Model::Impl {
             }
             mruns.clear();
         }
+        if (host_timing && ok) {
+            timing.pre += ht_pre; timing.launch += ht_launch; timing.sync += ht_sync; timing.tick += ht_tick;
+            timing.rows += T; ++timing.count;
+            if (ht_gap > 0) { timing.gap += ht_gap; ++timing.gaps; }
+            if (timing.count == 50) {
+                std::fprintf(stderr, "ds4: trunk host timing n=50 pre_ms=%.3f launch_ms=%.3f sync_ms=%.3f tick_ms=%.3f gap_ms=%.3f rows=%.2f\n",
+                             timing.pre / 50, timing.launch / 50, timing.sync / 50, timing.tick / 50,
+                             timing.gaps ? timing.gap / timing.gaps : 0, timing.rows / 50);
+                timing.pre = timing.launch = timing.sync = timing.tick = timing.gap = timing.rows = 0;
+                timing.count = timing.gaps = 0;
+            }
+        }
+
         mrows.assign(wp.rseq, wp.rseq + T);
         wp.nrow = 0;
         seq_unpark();
