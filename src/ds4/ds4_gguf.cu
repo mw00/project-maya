@@ -743,7 +743,7 @@ __global__ void __launch_bounds__(256) q8_mv_tc_kernel(const BfJobs J) {
     pdl_trigger();
 #if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
     extern __shared__ __align__(16) uint8_t tc_sm[];
-    constexpr int R = 16 * MT, NT = NC > 8 ? 2 : 1;   // (NT: 8-column tiles, 9..16 columns two)
+    constexpr int R = 16 * MT, NT = (NC + 7) / 8;   // one tile per eight columns
     const BfJob& b = J.j[blockIdx.y];
     const int row0 = blockIdx.x * R;
     if (row0 >= b.n) return;
@@ -1647,10 +1647,20 @@ bool tc_ok() {
 // ---------------------------------------------------------------- scratch
 constexpr int kMaxEmbd = 8192;
 constexpr int kMaxQK = 32768;   // a Q8_0 GEMV's inputs at most
+bool q8_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8MV_NC32");
+        if (v == nullptr) v = std::getenv("DS4_Q8MV_NC32");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 struct Scratch {
     float* part = nullptr;   // [8][kMaxEmbd]: a token's experts' down outputs
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
+    int mv_cols = x3::kMaxMvCols;
 };
 std::mutex g_mu;
 // (by device and stream: the default stream is one handle on every device, and a destroyed stream's handle may come
@@ -1664,8 +1674,9 @@ Scratch* scratch(cudaStream_t s) {
     auto it = g_scratch.find({dev, s});
     if (it != g_scratch.end()) return &it->second;
     Scratch sc;
+    sc.mv_cols = q8_wide_on() ? kMaxMvColsWide : x3::kMaxMvCols;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
-                 nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+                 nm = (size_t) x3::kMaxMvJobs * sc.mv_cols * kMaxQK;
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
@@ -1977,12 +1988,12 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     return true;
 }
 // the tensor-core q8_mv's terms: whole 8-block pieces a row (16-byte chunks), the rows 16-byte aligned, 4-byte int8
-// activations and scales, at most 16 columns
+// activations and scales, at most kMaxMvColsWide columns
 bool q8_tc_ok(const BfJobs& J, int nj) {
     for (int i = 0; i < nj; ++i) {
         const BfJob& b = J.j[i];
         if (b.k % 256 != 0 || b.ld % 16 != 0 || ((uintptr_t) b.w & 15) != 0 || ((uintptr_t) b.xq & 3) != 0 ||
-            ((uintptr_t) b.xd & 3) != 0 || b.ncol > 16)
+            ((uintptr_t) b.xd & 3) != 0 || b.ncol > kMaxMvColsWide)
             return false;
     }
     return true;
@@ -2090,6 +2101,18 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
 }
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
+    if (f == 2 && max_c > x3::kMaxMvCols) {   // (mv_can_wide32's jobs, 17..32 columns: one tile of eight columns each)
+        const bool ch16 = (max_n + 15) / 16 * nj >= 170;
+        const dim3 wide_grid((unsigned) ((max_n + 15) / 16), (unsigned) nj);
+        if (max_c <= 24) {
+            if (ch16) pdl_launch(q8_mv_tc_kernel<24, 1, 2, 16>, wide_grid, 256, (size_t) q8_tc_smem<1, 2, 16>(), s, J);
+            else pdl_launch(q8_mv_tc_kernel<24, 1, 2, 32>, wide_grid, 256, (size_t) q8_tc_smem<1, 2, 32>(), s, J);
+        } else {
+            if (ch16) pdl_launch(q8_mv_tc_kernel<32, 1, 2, 16>, wide_grid, 256, (size_t) q8_tc_smem<1, 2, 16>(), s, J);
+            else pdl_launch(q8_mv_tc_kernel<32, 1, 2, 32>, wide_grid, 256, (size_t) q8_tc_smem<1, 2, 32>(), s, J);
+        }
+        return;
+    }
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);
@@ -2097,6 +2120,20 @@ void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cuda
     else mv_launch<16>(f, J, nj, max_n, vec, s);
 }
 }  // namespace
+
+bool mv_can_wide32(const x3::MvJob* jobs, int n) {
+    if (!q8_wide_on() || jobs == nullptr || n < 1 || n > x3::kMaxMvJobs || !q8_tc_dev()) return false;
+    int max_cols = 0;
+    for (int i = 0; i < n; ++i) {
+        const x3::MvJob& j = jobs[i];
+        if (j.m == nullptr || j.m->fmt != kFmtQ8_0 || j.m->raw == nullptr || j.xf == nullptr || j.y == nullptr ||
+            j.ncol < 1 || j.ncol > kMaxMvColsWide || j.m->k <= 0 || j.m->k > kMaxQK || j.m->n <= 0 ||
+            j.m->k % 256 != 0 || row_stride(*j.m) % 16 != 0 || ((uintptr_t) j.m->raw & 15) != 0 ||
+            ((uintptr_t) j.xf & 3) != 0 || ((uintptr_t) j.y & 3) != 0) return false;
+        max_cols = std::max(max_cols, j.ncol);
+    }
+    return max_cols > x3::kMaxMvCols;
+}
 
 x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
@@ -2112,6 +2149,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) { return mv(jobs, n, s, nu
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
+    const bool wide = mv_can_wide32(jobs, n);
     BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
     int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
     bool vec[3] = {true, true, true};
@@ -2132,7 +2170,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
                 g_errors.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * sc->mv_cols * kMaxQK;
             // (per 32: a dense matrix - the CPU lane computes only experts, so Q8_K's rounding, a scale per 256, would only
             //  lose precision here)
             iq::MvJob& b = IJ[nij++];
@@ -2152,7 +2190,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         }
         const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : 0;
         if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || m.raw == nullptr || q.xf == nullptr ||
-            q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
+            q.y == nullptr || q.ncol < 1 || q.ncol > (wide ? kMaxMvColsWide : x3::kMaxMvCols) || m.k <= 0 || m.n <= 0 ||
             (f != 0 && m.k % kMxBlock != 0)) {
             std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (fmt %d k %d n %d, %d activations)\n", i, m.fmt, m.k,
                          m.n, q.ncol);
@@ -2185,7 +2223,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
                 fail("mv: Q8_0 inputs past the scratch");
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * sc->mv_cols * kMaxQK;
             QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
                    s);
             vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
@@ -2194,6 +2232,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         }
     }
     QR.flush(s);
+    if (wide && (!vec[2] || !q8_tc_ok(J[2], nj[2]))) return false;   // (the wide kernel's terms, as the 16-column one's)
     for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
     if (nij > 0 && !iq::mv(IJ, nij, s)) {
         fail("mv: a low-bit job not covered");
