@@ -9363,7 +9363,10 @@ struct Model::Impl {
             CK(mem_info(&fr, &tot));
             const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             const size_t need = lay_chunk(c, chunk, nullptr, 2);
-            if (!mixed && room_e >= 2.0 * (double) need) continue;   // (the chunk default's bound: at most half the room)
+            // (DS4_BORROW=1 asked for lending: the chunk shrinks to the lent tail's size below, the room stays lent)
+            const char* bv = std::getenv("DS4_BORROW");
+            const bool force_borrow = bv != nullptr && std::atoi(bv) != 0;
+            if (!mixed && (force_borrow || room_e >= 2.0 * (double) need)) continue;   // (the chunk default's bound: at most half the room)
             c.borrow = false;
             uint8_t* rows = nullptr;
             if (!dalloc(d, rows, need, err)) return false;
