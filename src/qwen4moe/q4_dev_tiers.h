@@ -142,6 +142,31 @@ class q4_expert_tiers {
     const void * lane_table(const void * table) const;
     q4w_tier     tier(int il, int64_t e) const;
 
+    // PLACEMENT BY USE WHILE RUNNING. The most used experts belong in VRAM, and use shifts with what is being
+    // written, so the tiers keep a count of the picks and move experts as it changes:
+    //   note_picks  counts the picks of planned layer il in one step (sel: n expert ids; an id out of range, such
+    //               as the filler of an unwritten log row, is skipped) for the profile and for the recent use;
+    //   rebalance   for the RAM-held experts among those picks, swaps one with the least recently used VRAM-held
+    //               expert of the same layer and the same byte sizes when its recent use is ahead by more than a
+    //               swap costs in picks (the measured time of a swap over the measured time the bus takes for one
+    //               expert). The two experts trade places exactly: the VRAM slot takes the hot one, its RAM slot the
+    //               other, the tables are rewritten. No weight changes, so no answer does. The queue must be idle
+    //               (after a step). Stops when budget_s seconds are used; returns the swaps done;
+    //   cool        halves the recent use (the caller's rhythm), so that old use fades.
+    // The device reads an expert's bytes wherever they are, so a swap is invisible to the kernels and to a captured
+    // graph (their argument is the table, whose address stays).
+    void     note_picks(int il, const int32_t * sel, int64_t n);
+    void     note_counts(int il, const int32_t * per_expert, int64_t n_expert);  // a prompt chunk's picks, by expert
+    int      rebalance(const q4_launch & l, int il, const int32_t * sel, int64_t n, double budget_s);
+    void     cool();
+    uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
+    uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
+    uint64_t swaps() const { return swaps_; }
+    double   swap_seconds() const { return swap_s_; }
+    // the profile's counts of `path` added to the routing counts at half weight (a start that goes on from what
+    // earlier sessions learned); a file that does not fit these tiers is ignored
+    void     seed_counts(const std::string & path);
+
     bool     has_drive() const { return ring_slots_ > 0; }
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
@@ -194,4 +219,10 @@ class q4_expert_tiers {
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
+    // placement by use
+    bool     swap_pair(const q4_launch & l, int il, uint32_t a_ram, uint32_t b_vram);
+    std::vector<float>                    heat_;        // [n_planned * n_expert] recent use
+    std::vector<uint8_t>                  swap_tmp_;
+    uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
+    double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
 };

@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -510,10 +511,19 @@ class dev_backend final : public q4::backend {
             info_.description += "; " + n;
         }
         try {
+            if (swap_on_) {  // every log row reads "no pick" until a step writes it
+                for (dev_part & pt : parts_) {
+                    ops_->fill(pt.L, q4_dev_forward_sel_log(pt.f), 0xff,
+                               (size_t) q4_dev_forward_sel_log_ints(m_) * sizeof(int32_t));
+                }
+            }
             setup_ram_experts();
         } catch (...) {
             free_all();
             throw;
+        }
+        if (swap_on_ && tiers_->n_ram() > 0 && !use_note_.empty()) {
+            info_.description += "; " + use_note_ + " and moved between VRAM and RAM as use shifts";
         }
         if (!ram_note_.empty()) {
             info_.description += "; " + ram_note_;
@@ -531,6 +541,9 @@ class dev_backend final : public q4::backend {
                              d, (unsigned long long) l.n_slots, (unsigned long long) l.n_layers, l.s_read, l.s_cpu,
                              l.s_up);
             }
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0 && tiers_) {
+            use_line("at the end");
         }
         free_all();
     }
@@ -982,6 +995,7 @@ class dev_backend final : public q4::backend {
                     tr.resize(old + (size_t) (T * info_.n_embd));
                     ops_->copy(pt.L, tr.data() + old, src, (size_t) (T * info_.n_embd) * sizeof(float));
                 }
+                use_step(T);
                 done += T;
                 counters_.inputs += (uint64_t) T;
                 res.n_done = done;
@@ -1967,8 +1981,26 @@ class dev_backend final : public q4::backend {
     std::vector<std::string> place(const q4_step_layout & lay, const std::vector<q4_dev_info> & dis, uint64_t extra) {
         const q4::hparams & hp    = m_.hp();
         const int64_t       k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
-        const q4_mem_knobs  knobs = q4_mem_knobs_env();
+        q4_mem_knobs        knobs = q4_mem_knobs_env();
         const q4::os::memory_info mi = q4::os::query_memory();
+        // Placement by use (q4_dev_tiers.h): without a profile named in the environment, the one this PC learned
+        // for this model is read for the first placement and written back when the backend closes. It lives beside
+        // the calibration store, under the name the setup gives it (tools/qwen4moe_cal.py profile_path).
+        swap_on_ = expert_swap_wanted();
+        use_note_.clear();
+        if (swap_on_ && knobs.profile.empty() && knobs.profile_out.empty()) {
+            const std::string pp = profile_beside_store();
+            if (!pp.empty()) {
+                knobs.profile_out = pp;
+                if (profile_fits(pp, mtp_ ? hp.n_layer_all : hp.n_layer, hp.n_expert)) {
+                    knobs.profile = pp;
+                }
+            }
+        }
+        if (swap_on_) {
+            use_note_ = knobs.profile.empty() ? "experts placed by position for this first start, then by use"
+                                              : "experts placed by the use this PC has seen";
+        }
 
         // Determine per-device trunk layer counts.
         std::vector<int> layer_counts((size_t) n_dev_, 0);
@@ -2149,7 +2181,12 @@ class dev_backend final : public q4::backend {
         }
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
         tiers_->profile_out = knobs.profile_out;
-        const bool host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
+        if (swap_on_ && !knobs.profile.empty()) {
+            tiers_->seed_counts(knobs.profile);  // the profile goes on from what earlier sessions counted
+        }
+        // the picks reach the host through the selection log when experts are placed by use: only the drive tier
+        // (or a profile asked for without it) needs them inside the step
+        const bool host_sel = tiers_->has_drive() || (!tiers_->profile_out.empty() && !swap_on_);
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
@@ -2187,6 +2224,7 @@ class dev_backend final : public q4::backend {
             pt.f.kernels2  = kernels2_on;
             pt.f.prefill   = prefill_;
             pt.f.host_sel  = host_sel;
+            pt.f.sel_log   = swap_on_;
 
             // Raw indexer keys for QSA layers owned by this device.
             uint64_t kraw_at = 0;
@@ -2347,6 +2385,164 @@ class dev_backend final : public q4::backend {
         return p;
     }
 
+    // ---- experts placed by use ---------------------------------------------------------------------------------
+    //
+    // The most used experts live in VRAM, and they are moved as use shifts (q4_dev_tiers.h, "placement by use while
+    // running"). Every step of up to q4_sel_log_rows inputs leaves its picks in a device log (q4_dev_forward.h);
+    // after the step the host reads the log, counts, and swaps RAM-held experts that have become hotter than a
+    // VRAM-held one of the same sizes. The time a step may spend swapping is the share of its picks that were not
+    // served from VRAM, of the step's own time: a model whose picks all hit VRAM spends nothing, one that has just
+    // changed subject spends up to what the misses cost it anyway. The counts are the expert profile, written
+    // beside the calibration store when the backend closes and read at the next start.
+    //   MAYA_Q4_GPU_EXPERT_SWAP=auto|on|off   auto (default): on
+    // A --repeatable run keeps the placement it started with.
+    bool expert_swap_wanted() const {
+        if (opt_.repeatable) {
+            return false;
+        }
+        if (const char * v = std::getenv("MAYA_Q4_GPU_EXPERT_SWAP"); v != nullptr && *v != 0) {
+            return std::string(v) != "off" && std::string(v) != "0";
+        }
+        return true;
+    }
+
+    // tools/qwen4moe_cal.py profile_path: beside the store; "expert-profile-<quant>.bin" for a store named
+    // "qwen4moe-calibration-<quant>.<ext>", else "expert-profile.bin". Empty without a store.
+    std::string profile_beside_store() const {
+        if (opt_.cal_file.empty()) {
+            return std::string();
+        }
+        const size_t      cut  = opt_.cal_file.find_last_of("/\\");
+        const std::string dir  = cut == std::string::npos ? std::string() : opt_.cal_file.substr(0, cut + 1);
+        std::string       stem = cut == std::string::npos ? opt_.cal_file : opt_.cal_file.substr(cut + 1);
+        const size_t      dot  = stem.find_last_of('.');
+        if (dot != std::string::npos) {
+            stem.resize(dot);
+        }
+        const std::string base = "qwen4moe-calibration-";
+        const std::string q    = stem.compare(0, base.size(), base) == 0 ? stem.substr(base.size()) : std::string();
+        return dir + (q.empty() ? std::string("expert-profile.bin") : "expert-profile-" + q + ".bin");
+    }
+
+    static bool profile_fits(const std::string & path, uint32_t n_planned, uint32_t n_expert) {
+        std::ifstream f(path, std::ios::binary);
+        std::string   tag;
+        uint64_t      np = 0, ne = 0;
+        return f && (f >> tag >> np >> ne) && tag == "q4-expert-profile" && np == n_planned && ne == n_expert;
+    }
+
+    void use_line(const char * when) const {
+        const uint64_t v = tiers_->picks_vram(), o = tiers_->picks_other();
+        std::fprintf(stderr,
+                     "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s\n",
+                     when, v + o > 0 ? 100.0 * (double) v / (double) (v + o) : 100.0, (unsigned long long) v,
+                     (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds());
+    }
+
+    void use_step(int64_t T) {
+        if (!swap_on_ || !tiers_ || tiers_->n_ram() == 0) {
+            return;
+        }
+        const bool chunk = T > q4_sel_log_rows;  // a prompt chunk: its picks come as counts by expert
+        using clk = std::chrono::steady_clock;
+        const auto          now  = clk::now();
+        const double        gap  = std::chrono::duration<double>(now - use_last_).count();
+        const double        step = use_step_s_ > 0.0 ? std::min(use_step_s_, gap) : gap;  // (a pause is not a step)
+        const q4::hparams & hp   = m_.hp();
+        const int64_t       k0   = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const size_t        n    = (size_t) q4_dev_forward_sel_log_ints(m_);
+        const uint64_t      v0 = tiers_->picks_vram(), o0 = tiers_->picks_other();
+        sel_host_.resize(n);
+        struct seen_layer {
+            dev_part * pt;
+            int        il;
+        };
+        std::vector<seen_layer> layers;
+        for (dev_part & pt : parts_) {
+            int32_t * const log = q4_dev_forward_sel_log(pt.f);
+            ops_->copy(pt.L, sel_host_.data(), log, n * sizeof(int32_t));  // (done when it returns)
+            ops_->fill(pt.L, log, 0xff, n * sizeof(int32_t));
+            for (uint32_t il = 0; il < hp.n_layer_all && il < plan_.layer_dev.size(); ++il) {
+                if (&parts_[(size_t) plan_.layer_dev[il]] != &pt) {
+                    continue;
+                }
+                if (chunk) {
+                    int32_t * const cnt = sel_host_.data() + (size_t) q4_dev_forward_sel_rows_ints(m_) +
+                                          (size_t) il * (size_t) hp.n_expert;
+                    if (cnt[0] >= 0) {  // (the layer wrote them: the batched path ran)
+                        tiers_->note_counts((int) il, cnt, hp.n_expert);
+                        // its picked experts as a list, for the swaps below
+                        int32_t * const rows = sel_host_.data() + (size_t) il * q4_sel_log_rows * (size_t) k0;
+                        int64_t         m    = 0;
+                        std::vector<std::pair<int32_t, int32_t>> hot;
+                        for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                            if (cnt[e] > 0) {
+                                hot.emplace_back(-cnt[e], (int32_t) e);
+                            }
+                        }
+                        std::sort(hot.begin(), hot.end());
+                        for (int64_t q = 0; q < q4_sel_log_rows * k0; ++q) {
+                            rows[q] = q < (int64_t) hot.size() ? hot[(size_t) q].second : -1;
+                            m += rows[q] >= 0 ? 1 : 0;
+                        }
+                        if (m > 0) {
+                            layers.push_back({&pt, (int) il});
+                        }
+                    }
+                    continue;
+                }
+                const int64_t   k_il = std::min<int64_t>(k0, il < hp.n_expert_used.size() ? hp.n_expert_used[il] : k0);
+                int32_t * const rows = sel_host_.data() + (size_t) il * q4_sel_log_rows * (size_t) k0;
+                bool            any  = false;
+                for (int64_t t = 0; t < q4_sel_log_rows; ++t) {
+                    for (int64_t j = k_il; j < k0; ++j) {
+                        rows[t * k0 + j] = -1;  // slots past the layer's own count hold no pick
+                    }
+                    any = any || rows[t * k0] >= 0;
+                }
+                if (any) {
+                    tiers_->note_picks((int) il, rows, q4_sel_log_rows * k0);
+                    layers.push_back({&pt, (int) il});
+                }
+            }
+            // this part's swaps, within the time the misses of this step are worth
+            const uint64_t dv = tiers_->picks_vram() - v0, d_o = tiers_->picks_other() - o0;
+            double budget     = dv + d_o > 0 ? step * (double) d_o / (double) (dv + d_o) : 0.0;
+            for (const seen_layer & sl : layers) {
+                if (sl.pt != &pt || budget <= 0.0) {
+                    continue;
+                }
+                const auto t0 = clk::now();
+                tiers_->rebalance(pt.L, sl.il, sel_host_.data() + (size_t) sl.il * q4_sel_log_rows * (size_t) k0,
+                                  q4_sel_log_rows * k0, budget);
+                budget -= std::chrono::duration<double>(clk::now() - t0).count();
+            }
+        }
+        use_win_[0] += tiers_->picks_vram() - v0;
+        use_win_[1] += tiers_->picks_other() - o0;
+        // old use fades: the recent counts are halved every sixteen turns of a layer's experts through its picks
+        const uint64_t every = (uint64_t) std::max<int64_t>(1, (int64_t) hp.n_expert / std::max<int64_t>(k0, 1)) * 16;
+        ++use_steps_;
+        // MAYA_Q4_GPU_RAM_EXPERTS_STATS=2: the share of the last 64 counted steps, as the model runs
+        if (use_steps_ % 64 == 0) {
+            if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) >= 2) {
+                std::fprintf(stderr,
+                             "maya-qwen4moe: expert picks, steps %llu to %llu: %.1f%% served from VRAM, %llu swaps so far\n",
+                             (unsigned long long) (use_steps_ - 63), (unsigned long long) use_steps_,
+                             use_win_[0] + use_win_[1] > 0
+                                 ? 100.0 * (double) use_win_[0] / (double) (use_win_[0] + use_win_[1])
+                                 : 100.0,
+                             (unsigned long long) tiers_->swaps());
+            }
+            use_win_[0] = use_win_[1] = 0;
+        }
+        if (use_steps_ % every == 0) {
+            tiers_->cool();
+        }
+        use_step_s_ = gap;
+        use_last_   = clk::now();
+    }
+
     // ---- RAM-held FITQ experts: read by the device over the bus, or computed by the host --------------------------
     //
     // A routed expert the plan left in the RAM tier can reach a step two ways: the device reads its weights from host
@@ -2419,7 +2615,7 @@ class dev_backend final : public q4::backend {
             const q4w_layer & H = plan_.host.layers[il];
             const q4w_layer & D = plan_.dev.layers[il];
             for (size_t e = 0; e < H.expert_tier.size(); ++e) {
-                if (tiers_->tier((int) il, (int64_t) e) != q4w_tier::ram) {
+                if (tiers_->tier((int) il, (int64_t) e) == q4w_tier::file) {  // (VRAM and RAM trade places with use)
                     continue;
                 }
                 if (H.gate_up_exps.type != q4::T_FITQ || H.gate_up_exps.fitq == nullptr ||
@@ -2692,8 +2888,9 @@ class dev_backend final : public q4::backend {
         for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
             const q4w_layer & H = plan_.host.layers[il];
             for (size_t e = 0; e < H.expert_tier.size(); ++e) {
-                if (tiers_->tier((int) il, (int64_t) e) != q4w_tier::ram) {
-                    continue;
+                if (tiers_->tier((int) il, (int64_t) e) == q4w_tier::file || H.gate_up_exps.fitq == nullptr ||
+                    H.down_exps.fitq == nullptr) {
+                    continue;  // (an expert in VRAM today may be in RAM tomorrow: placement follows use)
                 }
                 for (const q4_wdesc * w : {&H.gate_up_exps, &H.down_exps}) {
                     const uint32_t * sg = w->fitq[e].in_signs;
@@ -3577,6 +3774,13 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_lane_pool>    lane_pool_;
     std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
     std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
+    // experts placed by use (use_step)
+    bool                             swap_on_ = false;
+    std::string                      use_note_;
+    std::vector<int32_t>             sel_host_;
+    std::chrono::steady_clock::time_point use_last_ = std::chrono::steady_clock::now();
+    double                           use_step_s_ = 0.0;        // a recent step's time (the smaller of the last two)
+    uint64_t                         use_steps_ = 0, use_win_[2] = {0, 0};  // steps; the window's picks: VRAM, other
     bool                             lane_t_[9] = {};    // [T]: steps of T inputs (1 .. 8) leave them to the host
     bool                             lane_any_  = false;
     std::string                      ram_note_;    // what was decided, for the start line
