@@ -208,11 +208,14 @@ uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
     const int64_t moe_up  = slots * (max_k + 2 * max_nff);
     const int64_t moe_dn  = slots * (max_nff + (int64_t) hp.n_embd);
     const int64_t grp     = 64 * max_k;
-    // Fast A8 dp4a / FP16 TC scratch: xq + xh + split-K / pre-FWHT partials (zero bytes for GGUF models)
+    // Fast A8 dp4a / FP16 TC / HIP dense int8 scratch: xq + xh + split-K / materialized int8 weights (FITQ-only)
     const int64_t fast_dn = 256 * (max_k + max_n);
     const int64_t fast_ks = 8 * 8 * max_n;  // T <= 8 with ks up to 8
-    int64_t       need    = std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn));
-    need                  = std::max<int64_t>(need, std::max<int64_t>(fast_dn, fast_ks));
+    const int64_t fast_w8 =
+        std::max<int64_t>(max_n * ((int64_t) hp.n_embd / 4), (int64_t) hp.n_embd * (max_k / 4)) +
+        t_eff * (max_k / 4 + 8);
+    int64_t need = std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn));
+    need         = std::max<int64_t>(need, std::max<int64_t>(fast_dn, std::max<int64_t>(fast_ks, fast_w8)));
     return (uint64_t) need + 4096ull;
 }
 

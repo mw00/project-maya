@@ -2,9 +2,9 @@
 // Project Maya - qwen4moe
 //
 // gpu/q4k_fitq_amd_rot.h - Fast AMD HIP input rotation + symmetric A8 quantization for FITQ 1.0:
-//   - K = rot_in = 512:  1 wave32 per row, 16 floats/lane, 0 LDS, 0 barriers (8 rows per 256-thread WG)
-//   - K = rot_in = 2048: 256 threads, 8 floats/thread, 3 barriers, bank-conflict-free 8.4 KiB LDS
-//   - K = rot_in = 4096: 256 threads, 16 floats/thread, 3 barriers, bank-conflict-free 16.9 KiB LDS
+//   - K = rot_in = 512: 1 wave per row, 0 LDS, 0 barriers (wave32 and wave64)
+//   - K = rot_in in {1024, 2048, 4096, 8192} (when LDS fits caps->smem_per_block): 256 threads, 3 barriers,
+//     bank-conflict-free padded LDS
 //   - Parallel grouped-tile rotation (mode == 2): all up to 64 columns of a tile run in parallel instead of serially
 // Produces exact bit-identical Sylvester FWHT order to q4k_fitq_rot_a8. Zero host-side arch-name checks, zero FP64.
 
@@ -33,21 +33,16 @@ Q4_DEV int32_t q4k_fitq_amd_sidx(int32_t k) {
     return k + (k >> 5);
 }
 
+Q4_DEV void q4k_fitq_amd_fwht4_reg(float * v) {
+    const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+    const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+    v[0] = a0 + a1; v[2] = a0 - a1;
+    v[1] = b0 + b1; v[3] = b0 - b1;
+}
+
 Q4_DEV void q4k_fitq_amd_fwht8_reg(float * v) {
-    // Stage h = 1
-    Q4_UNROLL for (int i = 0; i < 8; i += 2) {
-        const float a = v[i] + v[i + 1];
-        const float b = v[i] - v[i + 1];
-        v[i]          = a;
-        v[i + 1]      = b;
-    }
-    // Stage h = 2
-    Q4_UNROLL for (int i = 0; i < 8; i += 4) {
-        const float a0 = v[i + 0] + v[i + 2], b0 = v[i + 0] - v[i + 2];
-        const float a1 = v[i + 1] + v[i + 3], b1 = v[i + 1] - v[i + 3];
-        v[i + 0] = a0; v[i + 2] = b0;
-        v[i + 1] = a1; v[i + 3] = b1;
-    }
+    q4k_fitq_amd_fwht4_reg(v);
+    q4k_fitq_amd_fwht4_reg(v + 4);
     // Stage h = 4
     Q4_UNROLL for (int i = 0; i < 4; ++i) {
         const float a = v[i] + v[i + 4];
@@ -66,6 +61,18 @@ Q4_DEV void q4k_fitq_amd_fwht16_reg(float * v) {
         const float b = v[i] - v[i + 8];
         v[i]          = a;
         v[i + 8]      = b;
+    }
+}
+
+Q4_DEV void q4k_fitq_amd_fwht32_reg(float * v) {
+    q4k_fitq_amd_fwht16_reg(v);
+    q4k_fitq_amd_fwht16_reg(v + 16);
+    // Stage h = 16
+    Q4_UNROLL for (int i = 0; i < 16; ++i) {
+        const float a = v[i] + v[i + 16];
+        const float b = v[i] - v[i + 16];
+        v[i]          = a;
+        v[i + 16]     = b;
     }
 }
 
@@ -228,7 +235,7 @@ Q4_DEV void q4k_fitq_amd_rot512(const q4_item & it, const q4a_fitq_rot_a8 & a) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Kernel 2: K = rot_in = 2048 or 4096 (256 threads, 8 or 16 floats/thread, 3 barriers total)
+// Kernel 2: K = rot_in in {1024, 2048, 4096, 8192} (256 threads, 4/8/16/32 floats/thread, 3 barriers total)
 // Grid:
 //   mode 0: (T, 1, 1)
 //   mode 1: (T * k_il, 1, 1)
@@ -236,7 +243,8 @@ Q4_DEV void q4k_fitq_amd_rot512(const q4_item & it, const q4a_fitq_rot_a8 & a) {
 template <int NT, int K_FIXED>
 Q4_DEV void q4k_fitq_amd_rot_wide(const q4_item & it, unsigned char * lds, const q4a_fitq_rot_a8 & a) {
     static_assert(NT == 256, "q4k_fitq_amd_rot_wide: NT must be 256");
-    static_assert(K_FIXED == 2048 || K_FIXED == 4096, "q4k_fitq_amd_rot_wide: K_FIXED must be 2048 or 4096");
+    static_assert(K_FIXED == 1024 || K_FIXED == 2048 || K_FIXED == 4096 || K_FIXED == 8192,
+                  "q4k_fitq_amd_rot_wide: K_FIXED must be 1024, 2048, 4096, or 8192");
 
     constexpr int s_elems = K_FIXED + (K_FIXED >> 5);
     float * const s       = q4_lds_take<float>(lds, (size_t) s_elems);
@@ -281,10 +289,14 @@ Q4_DEV void q4k_fitq_amd_rot_wide(const q4_item & it, unsigned char * lds, const
         }
     }
 
-    if constexpr (ept == 8) {
+    if constexpr (ept == 4) {
+        q4k_fitq_amd_fwht4_reg(v);
+    } else if constexpr (ept == 8) {
         q4k_fitq_amd_fwht8_reg(v);
-    } else {
+    } else if constexpr (ept == 16) {
         q4k_fitq_amd_fwht16_reg(v);
+    } else {
+        q4k_fitq_amd_fwht32_reg(v);
     }
     Q4_UNROLL for (int m = 1; m < Q4_WARP; m <<= 1) {
         const bool hi = (lane & m) != 0;
@@ -299,32 +311,30 @@ Q4_DEV void q4k_fitq_amd_rot_wide(const q4_item & it, unsigned char * lds, const
     q4_sync(it);  // Barrier #1
 
     // Phase 2: Cross-wave FWHT (nw = 8 waves on wave32 -> 8-pt reg FWHT; nw = 4 waves on wave64 -> 4-pt reg FWHT)
-    constexpr int stride_w = K_FIXED / nw;  // 256 (K=2048 w32) or 512 (K=4096 w32 / K=2048 w64) or 1024 (K=4096 w64)
-    constexpr int passes   = stride_w / NT;  // 1 for K=2048 w32, 2 for K=4096 w32 & K=2048 w64, 4 for K=4096 w64
+    constexpr int stride_w = K_FIXED / nw;
+    constexpr int passes   = (stride_w + NT - 1) / NT;
     const float   inv_sqrt = q4k_fitq_inv_sqrt_pow2(K_FIXED);
     float         local_mx = 0.0f;
 
     Q4_UNROLL for (int p = 0; p < passes; ++p) {
         const int off = p * NT + tid;
-        float     u[nw];
-        Q4_UNROLL for (int w = 0; w < nw; ++w) {
-            u[w] = s[q4k_fitq_amd_sidx(w * stride_w + off)];
-        }
-        if constexpr (nw == 8) {
-            q4k_fitq_amd_fwht8_reg(u);
-        } else {
-            // 4-pt FWHT for wave64
-            const float a0 = u[0] + u[1], b0 = u[0] - u[1];
-            const float a1 = u[2] + u[3], b1 = u[2] - u[3];
-            u[0] = a0 + a1; u[2] = a0 - a1;
-            u[1] = b0 + b1; u[3] = b0 - b1;
-        }
-        Q4_UNROLL for (int w = 0; w < nw; ++w) {
-            const float val = u[w] * inv_sqrt;
-            s[q4k_fitq_amd_sidx(w * stride_w + off)] = val;
-            const float av                           = q4_fabsf(val);
-            if (av > local_mx) {
-                local_mx = av;
+        if (off < stride_w) {
+            float u[nw];
+            Q4_UNROLL for (int w = 0; w < nw; ++w) {
+                u[w] = s[q4k_fitq_amd_sidx(w * stride_w + off)];
+            }
+            if constexpr (nw == 8) {
+                q4k_fitq_amd_fwht8_reg(u);
+            } else {
+                q4k_fitq_amd_fwht4_reg(u);
+            }
+            Q4_UNROLL for (int w = 0; w < nw; ++w) {
+                const float val = u[w] * inv_sqrt;
+                s[q4k_fitq_amd_sidx(w * stride_w + off)] = val;
+                const float av                           = q4_fabsf(val);
+                if (av > local_mx) {
+                    local_mx = av;
+                }
             }
         }
     }

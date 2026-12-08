@@ -95,6 +95,10 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                         const q4_gpu_caps * caps);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_fitq_amd_set_sk(int32_t * acc_i32, uint32_t * done_cnt, int32_t max_slabs, int32_t max_tc,
+                         int32_t ** prev_acc, uint32_t ** prev_cnt, int32_t * prev_slabs, int32_t * prev_tc);
+#endif
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
@@ -332,6 +336,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q8_n_.assign((size_t) n_devices(), 0);
         fitq_.assign((size_t) n_devices(), nullptr);
         fitq_n_.assign((size_t) n_devices(), 0);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        fitq_sk_.assign((size_t) n_devices(), nullptr);
+        fitq_sk_slabs_.assign((size_t) n_devices(), 0);
+#endif
         tls() = tls_hints{};
     }
     ~q4g_ops() override {
@@ -347,6 +355,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             } catch (...) {
             }
         }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        for (size_t d = 0; d < fitq_sk_.size(); ++d) {
+            try {
+                release((int) d, fitq_sk_[d], q4_mem::device);
+            } catch (...) {
+            }
+        }
+#endif
         for (size_t d = 0; d < tc_.size(); ++d) {
             try {
                 release((int) d, tc_[d].w16, q4_mem::device);
@@ -417,6 +433,23 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             fitq_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             fitq_n_[(size_t) dev] = floats;
         }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if ((size_t) dev >= fitq_sk_.size()) {
+            fitq_sk_.resize((size_t) dev + 1, nullptr);
+            fitq_sk_slabs_.resize((size_t) dev + 1, 0);
+        }
+        if (fitq_sk_[(size_t) dev] == nullptr) {
+            const int32_t eff_cu    = gpu_caps(dev).n_cu > 0 ? gpu_caps(dev).n_cu : 1;
+            const int32_t max_slabs = eff_cu * 4;
+            const size_t  acc_ints  = (size_t) max_slabs * 8u * 128u;
+            const size_t  tot_bytes = (acc_ints + (size_t) max_slabs) * sizeof(int32_t);
+            void *        p         = alloc(dev, tot_bytes, q4_mem::device);
+            Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
+            Q4G_CHECK(Q4G(Memset)(p, 0, tot_bytes));
+            fitq_sk_[(size_t) dev]       = static_cast<int32_t *>(p);
+            fitq_sk_slabs_[(size_t) dev] = max_slabs;
+        }
+#endif
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
@@ -457,19 +490,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
                                                 : (uint64_t) std::min<int32_t>(a.T, 64) *
                                                       (uint64_t) (a.w.n_in + a.w.n_out);
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-            if (use_fast && a.tiles == nullptr && a.T >= 128 && a.w.fitq_rot_out == 128 && (a.w.n_out & 127) == 0 &&
-                (a.w.n_in & 127) == 0) {
-                const uint64_t need_i8 =
-                    (uint64_t) a.w.n_out * (uint64_t) (a.w.n_in / 4) +
-                    (uint64_t) std::min<int32_t>(a.T, 2048) * (uint64_t) (a.w.n_in / 4 + 16) + 256ull;
-                if (need_i8 > min_f) {
-                    min_f = need_i8;
-                }
-            }
-#endif
             uint64_t       cap_f = 0;
             float *        buf   = fitq_buf(l.dev, min_f, cap_f);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            fitq_sk_guard sk_g(*this, l.dev);
+#endif
             q4g_fitq_mm(s, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
             return;
         }
@@ -1009,6 +1034,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 4 * a.n_ff);
             uint64_t cap_f = 0;
             float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            fitq_sk_guard sk_g(*this, l.dev);
+#endif
             q4g_fitq_moe_up(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
             return;
         }
@@ -1101,6 +1129,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + 2 * a.n_embd);
             uint64_t cap_f = 0;
             float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            fitq_sk_guard sk_g(*this, l.dev);
+#endif
             q4g_fitq_moe_down(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
             return;
         }
@@ -1563,6 +1594,30 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     std::vector<uint64_t> q8_n_;
     std::vector<float *>  fitq_;
     std::vector<uint64_t> fitq_n_;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    std::vector<int32_t *> fitq_sk_;
+    std::vector<int32_t>   fitq_sk_slabs_;
+    struct fitq_sk_guard {
+        int32_t *  prev_acc   = nullptr;
+        uint32_t * prev_cnt   = nullptr;
+        int32_t    prev_slabs = 0;
+        int32_t    prev_tc    = 0;
+        fitq_sk_guard(q4g_ops & self, int dev) {
+            int32_t *  acc = nullptr;
+            uint32_t * cnt = nullptr;
+            int32_t    ms  = 0;
+            if ((size_t) dev < self.fitq_sk_.size() && self.fitq_sk_[(size_t) dev] != nullptr) {
+                ms  = self.fitq_sk_slabs_[(size_t) dev];
+                acc = self.fitq_sk_[(size_t) dev];
+                cnt = reinterpret_cast<uint32_t *>(acc + (size_t) ms * 8u * 128u);
+            }
+            q4g_fitq_amd_set_sk(acc, cnt, ms, ms > 0 ? 8 : 0, &prev_acc, &prev_cnt, &prev_slabs, &prev_tc);
+        }
+        ~fitq_sk_guard() {
+            q4g_fitq_amd_set_sk(prev_acc, prev_cnt, prev_slabs, prev_tc, nullptr, nullptr, nullptr, nullptr);
+        }
+    };
+#endif
 };
 
 }  // namespace

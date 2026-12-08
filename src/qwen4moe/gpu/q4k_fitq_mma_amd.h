@@ -265,6 +265,8 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
     const int lane = (int) q4_lane(it);
     const int row  = lane & 15;
     const int hi   = lane >> 4;
+    (void) row;
+    (void) hi;
 
 #    if defined(Q4_FITQ_AMD_I8_WMMA)
     const int  warp_m = wv >> 2;  // 0..1
@@ -755,6 +757,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
     int32_t * const xs_buf0 = q4_lds_take<int32_t>(p, 64u * 16u);
     int32_t * const xs_buf1 = q4_lds_take<int32_t>(p, 64u * 16u);
     int32_t * const ws_i    = q4_lds_take<int32_t>(p, 128u * 16u);
+    (void) xs_buf1;
 
     const int32_t         xc0   = tid >> 2;  // 0..63
     const int32_t         xseg  = tid & 3;   // 0..3
@@ -768,6 +771,8 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
     const int             lane  = (int) q4_lane(it);
     const int             row   = lane & 15;
     const int             hi    = lane >> 4;
+    (void) row;
+    (void) hi;
 
 #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
     q4_fitq_i8 acc[4];
@@ -874,6 +879,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
             : nullptr;
     const int4    z4    = {0, 0, 0, 0};
     const int32_t nstep = (nc + 15) >> 4;
+    (void) nstep;
 
 #        if defined(Q4_FITQ_AMD_I8_WMMA)
     q4_fitq_i8 acc[4];
