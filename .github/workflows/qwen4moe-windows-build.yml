@@ -187,7 +187,9 @@ jobs:
       needs.gate.outputs.run == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cuda')
     runs-on: windows-2022
-    timeout-minutes: 40
+    # (two architectures: about 32 minutes of build and kernel checks on 4 Linux cores, plus the toolkit's download;
+    #  Windows compiles slower, so the limit leaves room)
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
