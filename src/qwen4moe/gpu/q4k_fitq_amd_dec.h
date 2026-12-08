@@ -295,6 +295,117 @@ template <int CODE, int TC, int KG_STEP>
 Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, int32_t kg, int32_t rr, int32_t kt0,
                                           int32_t kt1, const int32_t * xq_base, int32_t k4_str, int32_t tc_n,
                                           int32_t (&acc)[TC]) {
+    if constexpr (TC <= 4 && (CODE == 4 || CODE == 5 || CODE == 6)) {
+        // 2-stage software pipeline for TC<=4 Q3+fine codes: prefetch next K-tile words before decoding current tile
+        // to overlap 300-cycle DRAM latency with the 8-mul trellis decode ALU.
+        int32_t kt = kt0 + kg;
+        if (kt >= kt1) {
+            return;
+        }
+        auto load_raw = [&](const uint32_t * w, uint32_t & c0, uint32_t & c1, uint32_t & f0, uint32_t & f1,
+                            uint32_t & f2) {
+            c0 = w[(rr - 1) & 15];
+            c1 = w[rr];
+            if constexpr (CODE == 4) {
+                f0 = w[16 + rr];
+                f1 = 0u;
+                f2 = 0u;
+            } else if constexpr (CODE == 5) {
+                const uint32_t * wf = w + 16 + 3 * (rr >> 1);
+                f0                  = wf[0];
+                f1                  = wf[1];
+                f2                  = (rr & 1) ? wf[2] : 0u;
+            } else {
+                f0 = w[16 + (rr << 1)];
+                f1 = w[16 + (rr << 1) + 1];
+                f2 = 0u;
+            }
+        };
+        auto decode_raw = [&](uint32_t c0, uint32_t c1, uint32_t f0, uint32_t f1, uint32_t f2, uint32_t & q0,
+                              uint32_t & q1, uint32_t & q2, uint32_t & q3) {
+            const uint32_t x0  = (c0 << 8) | (c1 >> 24);
+            const uint32_t x1  = (c0 << 16) | (c1 >> 16);
+            const uint32_t x2  = (c0 << 24) | (c1 >> 8);
+            const uint32_t x3  = c1;
+            const uint32_t a0  = x0 * 0xA4B0A0D3u, b0 = x0 * 0xCA260199u;
+            const uint32_t a1  = x1 * 0x56A38BFBu, b1 = x1 * 0xE0A3BAE7u;
+            const uint32_t a2  = x2 * 0x67BC822Du, b2 = x2 * 0x30541CA5u;
+            const uint32_t a3  = x3 * 0xED744423u, b3 = x3 * 0x6764AA37u;
+            const uint32_t cv0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + (b0 & 0x0F0F0F0Fu);
+            const uint32_t cv1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + (b1 & 0x0F0F0F0Fu);
+            const uint32_t cv2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + (b2 & 0x0F0F0F0Fu);
+            const uint32_t cv3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + (b3 & 0x0F0F0F0Fu);
+            if constexpr (CODE == 4) {
+                q0 = cv0 + 4u * (f0 & 0x03030303u);
+                q1 = cv1 + 4u * ((f0 >> 2) & 0x03030303u);
+                q2 = cv2 + 4u * ((f0 >> 4) & 0x03030303u);
+                q3 = cv3 + 4u * ((f0 >> 6) & 0x03030303u);
+            } else if constexpr (CODE == 5) {
+                uint32_t g0, g1, g2, g3;
+                if ((rr & 1) == 0) {
+                    g0 = f0 & 0x07070707u;
+                    g1 = (f0 >> 3) & 0x07070707u;
+                    g2 = f1 & 0x07070707u;
+                    g3 = (f1 >> 3) & 0x07070707u;
+                } else {
+                    g0 = f2 & 0x07070707u;
+                    g1 = (f2 >> 3) & 0x07070707u;
+                    g2 = ((f0 >> 6) & 0x03030303u) | ((f1 >> 4) & 0x04040404u);
+                    g3 = ((f1 >> 7) & 0x01010101u) | ((f2 >> 5) & 0x06060606u);
+                }
+                q0 = 4u * cv0 + 7u * g0;
+                q1 = 4u * cv1 + 7u * g1;
+                q2 = 4u * cv2 + 7u * g2;
+                q3 = 4u * cv3 + 7u * g3;
+            } else {
+                q0 = 4u * cv0 + 3u * (f0 & 0x0F0F0F0Fu);
+                q1 = 4u * cv1 + 3u * ((f0 >> 4) & 0x0F0F0F0Fu);
+                q2 = 4u * cv2 + 3u * (f1 & 0x0F0F0F0Fu);
+                q3 = 4u * cv3 + 3u * ((f1 >> 4) & 0x0F0F0F0Fu);
+            }
+        };
+
+        uint32_t c0, c1, f0, f1, f2;
+        load_raw(reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb), c0, c1, f0, f1, f2);
+        for (; kt < kt1; kt += KG_STEP) {
+            const int32_t kn = kt + KG_STEP;
+            uint32_t      nc0 = 0u, nc1 = 0u, nf0 = 0u, nf1 = 0u, nf2 = 0u;
+            if (kn < kt1) {
+                load_raw(reinterpret_cast<const uint32_t *>(streams + (uint64_t) kn * (uint64_t) tb), nc0, nc1, nf0,
+                         nf1, nf2);
+            }
+            uint32_t q0, q1, q2, q3;
+            decode_raw(c0, c1, f0, f1, f2, q0, q1, q2, q3);
+            const int32_t qs0 = (int32_t) (q0 ^ 0x80808080u);
+            const int32_t qs1 = (int32_t) (q1 ^ 0x80808080u);
+            const int32_t qs2 = (int32_t) (q2 ^ 0x80808080u);
+            const int32_t qs3 = (int32_t) (q3 ^ 0x80808080u);
+            const int32_t k4  = kt << 2;
+            if constexpr (TC == 1) {
+                const int4 xv = *reinterpret_cast<const int4 *>(xq_base + k4);
+                int32_t    s  = acc[0];
+                s             = q4_dp4a(qs0, xv.x, s);
+                s             = q4_dp4a(qs1, xv.y, s);
+                s             = q4_dp4a(qs2, xv.z, s);
+                s             = q4_dp4a(qs3, xv.w, s);
+                acc[0]        = s;
+            } else {
+                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                    if (ti < tc_n) {
+                        const int4 xv = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_str + k4);
+                        int32_t    s  = acc[ti];
+                        s             = q4_dp4a(qs0, xv.x, s);
+                        s             = q4_dp4a(qs1, xv.y, s);
+                        s             = q4_dp4a(qs2, xv.z, s);
+                        s             = q4_dp4a(qs3, xv.w, s);
+                        acc[ti]       = s;
+                    }
+                }
+            }
+            c0 = nc0; c1 = nc1; f0 = nf0; f1 = nf1; f2 = nf2;
+        }
+        return;
+    }
     for (int32_t kt = kt0 + kg; kt < kt1; kt += KG_STEP) {
         const uint32_t * tw = reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb);
         uint32_t         q0, q1, q2, q3;
