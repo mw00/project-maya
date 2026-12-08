@@ -1024,7 +1024,13 @@ struct runner {
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
             const q4_wdesc & out_w =
                 f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
-            mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            if (f.draft_vocab > 0 && f.draft_vocab < out_w.n_out) {
+                q4_wdesc w_sub = out_w;
+                w_sub.n_out    = f.draft_vocab;
+                mmc(q4fast_head, w_sub, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            } else {
+                mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            }
         }
     }
 };

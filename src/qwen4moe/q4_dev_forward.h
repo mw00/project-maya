@@ -150,6 +150,7 @@ struct q4_fwd {
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     bool                    kernels2 = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2; off for GGUF in auto)
+    int32_t                 draft_vocab = 0;   // draft-step head prefix rows (0: full n_vocab)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
     // residual writes of every layer whose abl_scale is not 0 (the attention / GDN output, the MoE output, in B_BLK

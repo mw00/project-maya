@@ -26,6 +26,7 @@
 #include "q4_cal.h"
 #include "q4_fitq_scratch.h"
 #include "q4_dev_forward.h"
+#include "q4_fitq.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
@@ -669,7 +670,12 @@ class dev_backend final : public q4::backend {
                            reinterpret_cast<const uint8_t *>(pt.f.cell_pos) + (size_t) src * cp, cp);
             }
         }
-        seqs_[(size_t) dst].cells = seqs_[(size_t) src].cells;
+        seqs_[(size_t) dst].cells       = seqs_[(size_t) src].cells;
+        seqs_[(size_t) dst].recent_toks = seqs_[(size_t) src].recent_toks;
+        seqs_[(size_t) dst].recent_pos  = seqs_[(size_t) src].recent_pos;
+        seqs_[(size_t) dst].draft_vocab = seqs_[(size_t) src].draft_vocab;
+        seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
+        seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
         if (win_seq_ == dst) {
             win_seq_ = -1;
         }
@@ -820,6 +826,9 @@ class dev_backend final : public q4::backend {
             for (int64_t i = 0; i < in.n; ++i) {
                 if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
                     throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
+                }
+                if (mtp_head_prefix_ok_) {
+                    record_tok(S, in.tokens[i]);
                 }
                 if (in.pos != nullptr) {
                     const int32_t t = in.pos[i];
@@ -1306,6 +1315,12 @@ class dev_backend final : public q4::backend {
             pages_->truncate(seq, len);
             upload_pages(false);
         };
+        const int32_t v_draft = choose_draft_vocab(S, last, (int32_t) V);
+        struct draft_vocab_guard {
+            int32_t & field;
+            explicit draft_vocab_guard(int32_t & f, int32_t v) : field(f) { field = v; }
+            ~draft_vocab_guard() { field = 0; }
+        } dvg(hp_dev.f.draft_vocab, v_draft < (int32_t) V ? v_draft : 0);
         try {
             float *        h0 = q4_dev_mtp_h(hp_dev.f, 0);
             const uint64_t D  = m_.hp().hc_dim();
@@ -1326,7 +1341,7 @@ class dev_backend final : public q4::backend {
                 ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                 q4a_head ha{};
                 ha.logits  = hp_dev.f.logits;
-                ha.n_vocab = (int32_t) V;
+                ha.n_vocab = v_draft;
                 ha.k       = Q4A_DRAFT_K;
                 ha.p_min   = p_min;
                 ha.i       = 0;
@@ -1390,8 +1405,13 @@ class dev_backend final : public q4::backend {
     };
 
     struct seq_t {
-        bool     used = false;
-        q4_cells cells;
+        bool                 used = false;
+        q4_cells             cells;
+        std::vector<int32_t> recent_toks;
+        size_t               recent_pos  = 0;
+        int32_t              draft_vocab = 0;
+        int32_t              miss_floor  = 0;
+        int32_t              hit_streak  = 0;
     };
     struct rp_t {
         int64_t                           pos  = 0;
@@ -2140,6 +2160,26 @@ class dev_backend final : public q4::backend {
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
 
         const bool kernels2_on = q4_gpu_kernels2_active(q4_gpu_kernels2_env(), m_.file().is_fitq(), opt_.repeatable);
+        draft_vocab_env_       = q4_gpu_draft_vocab_env();
+        {
+            const q4::gguf_tensor * ht = m_.w().mtp_output != nullptr ? m_.w().mtp_output : m_.w().output;
+            const bool row_indep = ht != nullptr &&
+                                   (ht->type != q4::T_FITQ ||
+                                    (ht->fq != nullptr && ht->fq->n_slices() == 1 &&
+                                     ht->fq->slice(0).code == q4::FITQ_PLAIN8 && ht->fq->slice(0).rot_out == 1 &&
+                                     ht->fq->slice(0).rows_map == nullptr));
+            mtp_head_prefix_ok_ = mtp_ && kernels2_on && !opt_.repeatable && draft_vocab_env_ != 0 && row_indep &&
+                                  hp.n_vocab >= 512;
+            if (mtp_head_prefix_ok_) {
+                std::vector<int32_t> ttype;
+                if (m_.file().get_arr("tokenizer.ggml.token_type", ttype) && !ttype.empty()) {
+                    tok_is_normal_.resize(ttype.size(), 0);
+                    for (size_t i = 0; i < ttype.size(); ++i) {
+                        tok_is_normal_[i] = (ttype[i] == 1) ? 1u : 0u;
+                    }
+                }
+            }
+        }
         for (int d = 0; d < n_dev_; ++d) {
             dev_part & pt  = parts_[(size_t) d];
             pt.f           = q4_fwd();
@@ -3262,8 +3302,10 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return;
         }
-        const uint64_t key = (uint64_t) (uint32_t) st.slot | ((uint64_t) (uint32_t) parity << 32) |
-                             ((uint64_t) (uint32_t) st.flags << 40);
+        const uint64_t dv_tag = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
+        const uint64_t key    = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
+                                (((uint64_t) (uint32_t) parity & 1ull) << 16) |
+                                (((uint64_t) (uint32_t) st.flags & 0xffffull) << 24) | (dv_tag << 40);
         auto it = mtp_graphs_.find(key);
         if (it == mtp_graphs_.end()) {
             ops_->graph_begin(hp_dev.L);
@@ -3340,6 +3382,11 @@ class dev_backend final : public q4::backend {
             win_seq_ = -1;
         }
         seqs_[(size_t) s].cells.clear();
+        seqs_[(size_t) s].recent_toks.clear();
+        seqs_[(size_t) s].recent_pos  = 0;
+        seqs_[(size_t) s].draft_vocab = 0;
+        seqs_[(size_t) s].miss_floor  = 0;
+        seqs_[(size_t) s].hit_streak  = 0;
         pages_->truncate(s, 0);
         upload_pages(false);
         for (const dev_part & pt : parts_) {
@@ -3423,7 +3470,85 @@ class dev_backend final : public q4::backend {
     uint32_t                         kv_type_   = q4::T_F16;
     uint32_t                         fast_mask_ = 0;
     int32_t                          prefill_   = -1;
-    bool                             mtp_       = false;
+    bool tok_is_normal(int32_t tok) const {
+        if (tok < 0) {
+            return false;
+        }
+        return tok_is_normal_.empty() || ((size_t) tok < tok_is_normal_.size() && tok_is_normal_[(size_t) tok] != 0);
+    }
+
+    void record_tok(seq_t & S, int32_t tok) const {
+        if (!tok_is_normal(tok)) {
+            return;
+        }
+        constexpr size_t k_win = 256;
+        if (S.recent_toks.size() < k_win) {
+            S.recent_toks.push_back(tok);
+        } else {
+            S.recent_toks[S.recent_pos] = tok;
+            S.recent_pos                = (S.recent_pos + 1) % k_win;
+        }
+    }
+
+    // Adaptive draft-head vocabulary prefix (zero fixed ladder): derived from V = n_vocab and the observed
+    // recent normal token-id distribution of this sequence (special/control tokens excluded via model metadata),
+    // quantized to 16 coarse slab-aligned steps and widened on a miss.
+    int32_t choose_draft_vocab(seq_t & S, int32_t last, int32_t V) const {
+        if (!mtp_head_prefix_ok_ || V <= 0) {
+            return V;
+        }
+        constexpr int32_t k_align = 128;
+        if (draft_vocab_env_ > 0) {
+            const int32_t aligned = ((draft_vocab_env_ + k_align - 1) / k_align) * k_align;
+            return aligned < V ? std::max(k_align, aligned) : V;
+        }
+        const int32_t step = (((V / 16) + k_align - 1) / k_align) * k_align;
+        if (step <= 0 || 2 * step >= V) {
+            return V;
+        }
+        auto round_step = [&](int32_t x) -> int32_t {
+            if (x <= 0) {
+                return step;
+            }
+            const int64_t r = ((int64_t) x + step - 1) / step * step;
+            return r >= V ? V : (int32_t) r;
+        };
+        const bool norm_last = tok_is_normal(last);
+        if (norm_last) {
+            record_tok(S, last);
+        }
+        if (S.draft_vocab > 0 && S.draft_vocab < V && norm_last) {
+            if (last >= S.draft_vocab) {
+                S.miss_floor = std::max(S.miss_floor, round_step(last + 1));
+                S.hit_streak = 0;
+            } else if (S.miss_floor > 0) {
+                if (++S.hit_streak >= 64) {
+                    S.miss_floor = 0;
+                    S.hit_streak = 0;
+                }
+            }
+        }
+        const int32_t floor_v = std::min(V, 2 * step);
+        int32_t       want    = floor_v;
+        if (!S.recent_toks.empty()) {
+            std::vector<int32_t> tmp = S.recent_toks;
+            const size_t         idx = std::min(tmp.size() - 1, (tmp.size() * 96) / 100);
+            std::nth_element(tmp.begin(), tmp.begin() + (ptrdiff_t) idx, tmp.end());
+            const int32_t p96 = tmp[idx];
+            want              = round_step(p96 + (step / 2));
+        }
+        int32_t chosen = std::max({floor_v, want, S.miss_floor});
+        if (chosen > V) {
+            chosen = V;
+        }
+        S.draft_vocab = chosen;
+        return chosen;
+    }
+
+    bool                             mtp_                = false;
+    bool                             mtp_head_prefix_ok_ = false;
+    int32_t                          draft_vocab_env_    = -1;
+    std::vector<uint8_t>             tok_is_normal_;
     bool                             graphs_    = false;
     bool                             has_steer_ = false;
     std::vector<int>                 manual_counts_;

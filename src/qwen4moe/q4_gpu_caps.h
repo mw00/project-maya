@@ -97,6 +97,20 @@ inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool re
     return is_fitq;
 }
 
+// Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),
+// "0" / "off" -> 0 (disabled, always full n_vocab), positive N -> explicit prefix length.
+inline int32_t q4_gpu_draft_vocab_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_DRAFT_VOCAB");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return -1;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return 0;
+    }
+    const int v = std::atoi(e);
+    return v > 0 ? (int32_t) v : 0;
+}
+
 struct q4_gpu_caps {
     int               n_cu              = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
     int               hw_n_cu           = 0;      // real hardware compute units / SMs reported by the runtime
