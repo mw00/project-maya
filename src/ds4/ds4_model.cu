@@ -1219,10 +1219,10 @@ struct Model::Impl {
                 if (c.hand_ack != nullptr)
                     for (int sl = 0; sl < 2; ++sl) {
                         std::snprintf(f, sizeof f, " %u,%u,%u,%u,%u,%u,%u,%u",
-                            c.hand_ack[(size_t)(sl*8+0)*8], c.hand_ack[(size_t)(sl*8+1)*8],
-                            c.hand_ack[(size_t)(sl*8+2)*8], c.hand_ack[(size_t)(sl*8+3)*8],
-                            c.hand_ack[(size_t)(sl*8+4)*8], c.hand_ack[(size_t)(sl*8+5)*8],
-                            c.hand_ack[(size_t)(sl*8+6)*8], c.hand_ack[(size_t)(sl*8+7)*8]);
+                            c.hand_ack[((size_t) sl*8+0)*32], c.hand_ack[((size_t) sl*8+1)*32],
+                            c.hand_ack[((size_t) sl*8+2)*32], c.hand_ack[((size_t) sl*8+3)*32],
+                            c.hand_ack[((size_t) sl*8+4)*32], c.hand_ack[((size_t) sl*8+5)*32],
+                            c.hand_ack[((size_t) sl*8+6)*32], c.hand_ack[((size_t) sl*8+7)*32]);
                         s += f;
                     }
             }
@@ -1232,9 +1232,11 @@ struct Model::Impl {
                               sr.x_flag ? *sr.x_flag : 0u, sr.x_flag1 ? *sr.x_flag1 : 0u);
                 s += f;
                 if (sr.x_ack != nullptr)
-                    for (size_t r = 0; r < devs.size(); ++r) {
-                        std::snprintf(f, sizeof f, " %u", sr.x_ack[(size_t) r * 8]);
-                        s += f;
+                    for (size_t sl = 0; sl < 2; ++sl) {   // [slot][device], 32 apart, as the engine writes it
+                        for (size_t r = 0; r < devs.size(); ++r) {
+                            std::snprintf(f, sizeof f, " %u", sr.x_ack[(sl * devs.size() + r) * 32]);
+                            s += f;
+                        }
                     }
             }
         }
