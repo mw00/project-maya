@@ -44,14 +44,26 @@ constexpr int q4k_fitq_tc_bm = 128;
 constexpr int q4k_fitq_tc_bn = 64;
 constexpr int q4k_fitq_tc_bk = 64;
 
-Q4_HD size_t q4k_fitq_tc_f16_lds_str(int32_t str) {
-    // Double-buffered K-loop: 2 * (128*str + 64*str) * 2 B (49152 B for str=64, 55296 B for str=72).
-    // Epilogue uses float c_lds[64][128] (32 KiB) + int16 lo_lds[64][128] (16 KiB) = 48 KiB <= lds.
-    return (size_t) (2 * (128 + 64) * str) * 2u;
+Q4_HD size_t q4k_fitq_tc_f16_lds_str(int32_t str, int32_t bn = 64) {
+    // Double-buffered K-loop: 2 * (128*str + bn*str) * 2 B.
+    //   bn=64: 49152 B (str=64) / 55296 B (str=72); epilogue c_lds[64][128]+lo_lds[64][128] = 48 KiB.
+    //   bn=32: 40960 B (str=64) / 46080 B (str=72); epilogue c_lds[32][128]+lo_lds[32][128] = 24 KiB.
+    return (size_t) (2 * (128 + bn) * str) * 2u;
 }
 
 Q4_HD size_t q4k_fitq_tc_f16_lds() {
-    return q4k_fitq_tc_f16_lds_str(64);
+    return q4k_fitq_tc_f16_lds_str(64, 64);
+}
+
+// Adaptive token-tile width BN in {32, 64} chosen from q4_gpu_caps (R7): shrinks BN to 32 when BN=64 would
+// under-populate the device's units (doubles CTAs and fits 2 CTAs/SM in 96 KiB SMEM); integer sums are bit-identical.
+inline int32_t q4k_fitq_tc_pick_bn(int32_t N, int32_t T, const q4_gpu_caps * caps) {
+    if (T <= 32) {
+        return 32;
+    }
+    const int32_t eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
+    const int64_t ctas64 = (int64_t) ((N + 127) / 128) * (int64_t) ((T + 63) / 64);
+    return ctas64 < (int64_t) eff_cu ? 32 : 64;
 }
 
 inline int32_t q4k_fitq_tc_plan_str(const q4_gpu_caps * caps) {
@@ -177,21 +189,23 @@ static __device__ __forceinline__ void q4k_fitq_tc_stage_chunk(
 #endif  // CUDA >= 700
 
 // Grid:
-//   grouped == 0: (ceil(N/128) * ceil(t_count/64), 1, 1)  [swizzled by gm]
-//   grouped == 1: (ceil(N/128), t_count, 1)               [each tile has nc <= 64 columns]
-template <int NT, int STR, bool FOLD>
+//   grouped == 0: (ceil(N/128) * ceil(t_count/BN), 1, 1)  [swizzled by gm]
+//   grouped == 1: (ceil(N/128), t_count, 1)               [BN=64; each tile has nc <= 64 columns]
+template <int NT, int STR, bool FOLD, int BN = 64>
 Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, const q4a_fitq_tc_f16 & a) {
     static_assert(NT == 256, "q4k_fitq_tc_f16_gemm: requires NT == 256 (8 warps)");
+    static_assert(BN == 32 || BN == 64, "q4k_fitq_tc_f16_gemm: BN must be 32 or 64");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
+    constexpr int WM_N = (BN == 32) ? 1 : 2;
     const int32_t N    = a.mm.w.n_out;
     const int32_t K    = a.mm.w.n_in;
     const int32_t n_m  = (N + 127) >> 7;
     const int32_t tid  = it.tid();
     const int32_t wid  = tid >> 5;
     const int32_t lane = tid & 31;
-    const int32_t wm   = (wid >> 1) * 32;  // 0, 32, 64, 96
-    const int32_t wn   = (wid & 1) * 32;   // 0, 32
+    const int32_t wm   = (BN == 32) ? (wid * 16) : ((wid >> 1) * 32);
+    const int32_t wn   = (BN == 32) ? 0 : ((wid & 1) * 32);
 
     int32_t            mb       = 0;
     int32_t            col_base = 0;
@@ -201,12 +215,12 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
     q4_fitq_slice_desc d{};
 
     if (a.grouped == 0) {
-        const int32_t n_n = (a.t_count + 63) >> 6;
+        const int32_t n_n = (a.t_count + BN - 1) / BN;
         const int32_t bid = it.bx();
         if (bid >= n_m * n_n) {
             return;
         }
-        const int32_t gm        = a.gm > 0 ? a.gm : 4;
+        const int32_t gm        = a.gm > 0 ? a.gm : 1;
         const int32_t grp_tiles = gm * n_n;
         const int32_t grp       = bid / grp_tiles;
         const int32_t first_m   = grp * gm;
@@ -214,8 +228,8 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         const int32_t rem       = bid - grp * grp_tiles;
         mb                      = first_m + (rem % gm_cur);
         const int32_t nb        = rem / gm_cur;
-        col_base                = nb * 64;
-        col_n                   = (a.t_count - col_base) < 64 ? (a.t_count - col_base) : 64;
+        col_base                = nb * BN;
+        col_n                   = (a.t_count - col_base) < BN ? (a.t_count - col_base) : BN;
         out_col0                = a.t_off + col_base;
         base                    = a.mm.w.data;
         d                       = a.mm.w.fitq[0];
@@ -258,13 +272,14 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
     const int32_t my_stage_raw_r0 = strip_raw_r0(tid >> 5);
     const int32_t ep_strip_raw_r0 = strip_raw_r0(lane >> 2);
 
-    // Double-buffered SMEM layout: ws_lds[2][128*STR] + xh_lds[2][64*STR]
+    // Double-buffered SMEM layout: ws_lds[2][128*STR] + xh_lds[2][BN*STR]
     __half * const ws_lds = reinterpret_cast<__half *>(lds);
     __half * const xh_lds = ws_lds + 2 * (128 * STR);
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2][2];
-    int32_t                                              acc_i[2][2][8];
-    Q4_UNROLL for (int i = 0; i < 2; ++i) {
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[WM_N][2];
+    int32_t                                              acc_i[WM_N][2][8];
+    (void) acc_i;
+    Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
         Q4_UNROLL for (int j = 0; j < 2; ++j) {
             wmma::fill_fragment(c_frag[i][j], 0.0f);
             if constexpr (FOLD) {
@@ -290,22 +305,25 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         const int      cur    = ks64 & 1;
         const int      nxt    = cur ^ 1;
         const __half * ws_cur = ws_lds + cur * (128 * STR);
-        const __half * xh_cur = xh_lds + cur * (64 * STR);
+        const __half * xh_cur = xh_lds + cur * (BN * STR);
 
         if (warp_on) {
             Q4_UNROLL for (int kk = 0; kk < 32; kk += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[2];
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[WM_N];
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag0;
-                wmma::load_matrix_sync(a_frag[0], ws_cur + (wm + 0) * STR + kk, STR);
-                wmma::load_matrix_sync(a_frag[1], ws_cur + (wm + 16) * STR + kk, STR);
+                Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                    wmma::load_matrix_sync(a_frag[i], ws_cur + (wm + i * 16) * STR + kk, STR);
+                }
                 wmma::load_matrix_sync(b_frag0, xh_cur + (wn + 0) * STR + kk, STR);
-                wmma::mma_sync(c_frag[0][0], a_frag[0], b_frag0, c_frag[0][0]);
-                wmma::mma_sync(c_frag[1][0], a_frag[1], b_frag0, c_frag[1][0]);
+                Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                    wmma::mma_sync(c_frag[i][0], a_frag[i], b_frag0, c_frag[i][0]);
+                }
                 if (col1_on) {
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag1;
                     wmma::load_matrix_sync(b_frag1, xh_cur + (wn + 16) * STR + kk, STR);
-                    wmma::mma_sync(c_frag[0][1], a_frag[0], b_frag1, c_frag[0][1]);
-                    wmma::mma_sync(c_frag[1][1], a_frag[1], b_frag1, c_frag[1][1]);
+                    Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                        wmma::mma_sync(c_frag[i][1], a_frag[i], b_frag1, c_frag[i][1]);
+                    }
                 }
             }
         }
@@ -313,30 +331,33 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         if (ks64 + 1 < n_k64) {
             q4k_fitq_tc_stage_chunk<STR>(tid, (ks64 + 1) * 64, K, n_kt, col_base, col_n, col_pad16, code, tb, base,
                                          d.off_streams, my_stage_raw_r0, a.xq, ws_lds + nxt * (128 * STR),
-                                         xh_lds + nxt * (64 * STR));
+                                         xh_lds + nxt * (BN * STR));
         }
 
         if (warp_on) {
             Q4_UNROLL for (int kk = 32; kk < 64; kk += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[2];
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag[WM_N];
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag0;
-                wmma::load_matrix_sync(a_frag[0], ws_cur + (wm + 0) * STR + kk, STR);
-                wmma::load_matrix_sync(a_frag[1], ws_cur + (wm + 16) * STR + kk, STR);
+                Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                    wmma::load_matrix_sync(a_frag[i], ws_cur + (wm + i * 16) * STR + kk, STR);
+                }
                 wmma::load_matrix_sync(b_frag0, xh_cur + (wn + 0) * STR + kk, STR);
-                wmma::mma_sync(c_frag[0][0], a_frag[0], b_frag0, c_frag[0][0]);
-                wmma::mma_sync(c_frag[1][0], a_frag[1], b_frag0, c_frag[1][0]);
+                Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                    wmma::mma_sync(c_frag[i][0], a_frag[i], b_frag0, c_frag[i][0]);
+                }
                 if (col1_on) {
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag1;
                     wmma::load_matrix_sync(b_frag1, xh_cur + (wn + 16) * STR + kk, STR);
-                    wmma::mma_sync(c_frag[0][1], a_frag[0], b_frag1, c_frag[0][1]);
-                    wmma::mma_sync(c_frag[1][1], a_frag[1], b_frag1, c_frag[1][1]);
+                    Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                        wmma::mma_sync(c_frag[i][1], a_frag[i], b_frag1, c_frag[i][1]);
+                    }
                 }
             }
         }
 
         if constexpr (FOLD) {
             if (warp_on && (((ks64 + 1) & 15) == 0 || ks64 + 1 == n_k64)) {
-                Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
                     Q4_UNROLL for (int e = 0; e < 8; ++e) {
                         acc_i[i][0][e] += __float2int_rn(c_frag[i][0].x[e]);
                         c_frag[i][0].x[e] = 0.0f;
@@ -357,23 +378,25 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
     }
     q4_sync(it);
 
-    // Epilogue: reuse SMEM as float c_lds[64][128] (32 KiB) + int16 lo_lds[64][128] (16 KiB) — zero spills!
+    // Epilogue: reuse SMEM as float c_lds[BN][128] + int16 lo_lds[BN][128] — zero spills!
     float * const   c_lds  = reinterpret_cast<float *>(lds);
-    int16_t * const lo_lds = reinterpret_cast<int16_t *>(lds + 32768u);
+    int16_t * const lo_lds = reinterpret_cast<int16_t *>(lds + (size_t) BN * 128u * sizeof(float));
+    (void) lo_lds;
 
     if constexpr (!FOLD) {
         if (warp_on) {
-            wmma::store_matrix_sync(c_lds + (wn + 0) * 128 + (wm + 0), c_frag[0][0], 128, wmma::mem_col_major);
-            wmma::store_matrix_sync(c_lds + (wn + 0) * 128 + (wm + 16), c_frag[1][0], 128, wmma::mem_col_major);
-            if (col1_on) {
-                wmma::store_matrix_sync(c_lds + (wn + 16) * 128 + (wm + 0), c_frag[0][1], 128, wmma::mem_col_major);
-                wmma::store_matrix_sync(c_lds + (wn + 16) * 128 + (wm + 16), c_frag[1][1], 128, wmma::mem_col_major);
+            Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
+                wmma::store_matrix_sync(c_lds + (wn + 0) * 128 + (wm + i * 16), c_frag[i][0], 128, wmma::mem_col_major);
+                if (col1_on) {
+                    wmma::store_matrix_sync(c_lds + (wn + 16) * 128 + (wm + i * 16), c_frag[i][1], 128,
+                                            wmma::mem_col_major);
+                }
             }
         }
         q4_sync(it);
     } else {
         if (warp_on) {
-            Q4_UNROLL for (int i = 0; i < 2; ++i) {
+            Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
                 Q4_UNROLL for (int e = 0; e < 8; ++e) {
                     c_frag[i][0].x[e] = (float) (int32_t) (int16_t) (acc_i[i][0][e] & 0xFFFF);
                 }
@@ -394,7 +417,7 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         }
         q4_sync(it);
         if (warp_on) {
-            Q4_UNROLL for (int i = 0; i < 2; ++i) {
+            Q4_UNROLL for (int i = 0; i < WM_N; ++i) {
                 Q4_UNROLL for (int e = 0; e < 8; ++e) {
                     const int32_t v   = acc_i[i][0][e];
                     const int32_t lo  = (int32_t) (int16_t) (v & 0xFFFF);
@@ -432,7 +455,6 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
     const float            centre_s8 = (is_plain ? 128.0f : ((float) d.centre256 * (1.0f / 256.0f))) - 128.0f;
     const float            unit      = is_plain ? 1.0f : d.unit;
     const bool             fused_128 = (a.direct_out != 0 && d.rot_out == 128 && m_valid == 128);
-    const float            inv_s128  = q4k_fitq_inv_sqrt_pow2(128);
     const uint32_t * const out_signs =
         (fused_128 && d.off_out_signs != UINT64_MAX) ? reinterpret_cast<const uint32_t *>(base + d.off_out_signs) : nullptr;
     uint32_t sign_mask = 0u;
@@ -461,40 +483,11 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         const float us     = unit * xs;
         const float bias   = centre_s8 * xsum_f;
 
-        float v0 = ((float) d0 - bias) * (us * sr[0]);
-        float v1 = ((float) d1 - bias) * (us * sr[1]);
-        float v2 = ((float) d2 - bias) * (us * sr[2]);
-        float v3 = ((float) d3 - bias) * (us * sr[3]);
+        float v0, v1, v2, v3;
+        q4k_fitq_epi_128_warp32(lane, d0, d1, d2, d3, bias, us, sr[0], sr[1], sr[2], sr[3], fused_128, sign_mask, v0,
+                                v1, v2, v3);
 
         if (fused_128) {
-            {
-                const float a0 = v0 + v1, a1 = v0 - v1;
-                const float a2 = v2 + v3, a3 = v2 - v3;
-                v0 = a0 + a2;
-                v2 = a0 - a2;
-                v1 = a1 + a3;
-                v3 = a1 - a3;
-            }
-            Q4_UNROLL for (int s = 1; s <= 16; s <<= 1) {
-                const bool  hi = (lane & s) != 0;
-                const float o0 = __shfl_xor_sync(0xffffffffu, v0, s);
-                const float o1 = __shfl_xor_sync(0xffffffffu, v1, s);
-                const float o2 = __shfl_xor_sync(0xffffffffu, v2, s);
-                const float o3 = __shfl_xor_sync(0xffffffffu, v3, s);
-                v0             = hi ? (o0 - v0) : (v0 + o0);
-                v1             = hi ? (o1 - v1) : (v1 + o1);
-                v2             = hi ? (o2 - v2) : (v2 + o2);
-                v3             = hi ? (o3 - v3) : (v3 + o3);
-            }
-            v0 *= inv_s128;
-            v1 *= inv_s128;
-            v2 *= inv_s128;
-            v3 *= inv_s128;
-            if (sign_mask & 1u) v0 = -v0;
-            if (sign_mask & 2u) v1 = -v1;
-            if (sign_mask & 4u) v2 = -v2;
-            if (sign_mask & 8u) v3 = -v3;
-
             const int32_t oc = out_col0 + t;
             q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
             q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);

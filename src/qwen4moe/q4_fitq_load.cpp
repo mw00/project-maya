@@ -969,8 +969,10 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_fitq(const std::string & 
     }
     const std::string ctx = ff->path() + " config";
 
+    // Structural architecture keys are required from config.json; only upstream HF Qwen4 defaults
+    // (rms_norm_eps, partial_rotary_factor, rope_theta, full_attention_interval, bos/image ids) remain optional.
     const uint32_t vocab_size  = cfg_u32(*tc, "vocab_size", 0, true, ctx);
-    const uint32_t max_pos     = cfg_u32(*tc, "max_position_embeddings", 32768, false, ctx);
+    const uint32_t max_pos     = cfg_u32(*tc, "max_position_embeddings", 0, true, ctx);
     const uint32_t hidden_size = cfg_u32(*tc, "hidden_size", 0, true, ctx);
     const uint32_t n_layers    = cfg_u32(*tc, "num_hidden_layers", 0, true, ctx);
     const float    rms_eps     = cfg_f32(*tc, "rms_norm_eps", 1e-6f, false, ctx);
@@ -984,22 +986,22 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_fitq(const std::string & 
     const uint32_t n_head_kv = cfg_u32(*tc, "num_key_value_heads", n_head, false, ctx);
     const uint32_t head_dim  = cfg_u32(*tc, "head_dim", hidden_size / std::max(1u, n_head), false, ctx);
 
-    const uint32_t hc_mult     = cfg_u32(*tc, "hc_count", 4, false, ctx);
-    const uint32_t hc_low_rank = cfg_u32(*tc, "hc_lowrank", 256, false, ctx);
+    const uint32_t hc_mult     = cfg_u32(*tc, "hc_count", 0, true, ctx);
+    const uint32_t hc_low_rank = cfg_u32(*tc, "hc_lowrank", 0, true, ctx);
 
-    const uint32_t ssm_d_conv = cfg_u32(*tc, "linear_conv_kernel_dim", 4, false, ctx);
-    const uint32_t ssm_d_k    = cfg_u32(*tc, "linear_key_head_dim", 128, false, ctx);
+    const uint32_t ssm_d_conv = cfg_u32(*tc, "linear_conv_kernel_dim", 0, true, ctx);
+    const uint32_t ssm_d_k    = cfg_u32(*tc, "linear_key_head_dim", 0, true, ctx);
     const uint32_t ssm_d_v    = cfg_u32(*tc, "linear_value_head_dim", ssm_d_k, false, ctx);
-    const uint32_t ssm_n_kh   = cfg_u32(*tc, "linear_num_key_heads", 16, false, ctx);
-    const uint32_t ssm_n_vh   = cfg_u32(*tc, "linear_num_value_heads", 32, false, ctx);
+    const uint32_t ssm_n_kh   = cfg_u32(*tc, "linear_num_key_heads", 0, true, ctx);
+    const uint32_t ssm_n_vh   = cfg_u32(*tc, "linear_num_value_heads", 0, true, ctx);
     if (ssm_d_k != ssm_d_v) {
         throw error(ctx + ": linear_key_head_dim != linear_value_head_dim");
     }
 
-    const uint32_t idx_heads  = cfg_u32(*tc, "indexer_n_heads", 4, false, ctx);
-    const uint32_t idx_dim    = cfg_u32(*tc, "indexer_head_dim", 128, false, ctx);
-    const uint32_t idx_budget = cfg_u32(*tc, "indexer_budget", 2048, false, ctx);
-    const uint32_t idx_ratio  = cfg_u32(*tc, "indexer_compress_ratio", 4, false, ctx);
+    const uint32_t idx_heads  = cfg_u32(*tc, "indexer_n_heads", 0, true, ctx);
+    const uint32_t idx_dim    = cfg_u32(*tc, "indexer_head_dim", 0, true, ctx);
+    const uint32_t idx_budget = cfg_u32(*tc, "indexer_budget", 0, true, ctx);
+    const uint32_t idx_ratio  = cfg_u32(*tc, "indexer_compress_ratio", 0, true, ctx);
 
     // RoPE parameters
     float                 partial_rot = cfg_f32(*tc, "partial_rotary_factor", 0.25f, false, ctx);

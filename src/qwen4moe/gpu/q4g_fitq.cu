@@ -111,10 +111,10 @@ void q4g_fitq_cu_launch_slab128(q4g_stream_t s, const q4a_fitq_cu_dec & arg, int
     q4g_fitq_check_err("fitq_cu_slab128");
 }
 
-template <int STR, bool FOLD>
+template <int STR, bool FOLD, int BN = 64>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_nt) q4g_fitq_tc_f16_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_tc_f16_gemm_impl<q4k_fitq_tc_nt, STR, FOLD>(q4_item(), lds, a);
+    q4k_fitq_tc_f16_gemm_impl<q4k_fitq_tc_nt, STR, FOLD, BN>(q4_item(), lds, a);
 }
 
 // Per-device cached capability probe following v1.2.8 q4g_cuda_kernel_capable_dev: checks device CC, entry
@@ -153,17 +153,20 @@ bool q4g_fitq_tc_f16_capable_cur() {
             return s == 2;
         }
     }
-    const size_t          lds64 = q4k_fitq_tc_f16_lds_str(64);
+    const size_t          lds64 = q4k_fitq_tc_f16_lds_str(64, 64);
+    const size_t          lds32 = q4k_fitq_tc_f16_lds_str(64, 32);
     const q4g_device_info di    = q4g_query_device(dev);
     const size_t          sblk  = di.caps.smem_per_block;
     const size_t          avail = di.caps.smem_optin > sblk ? di.caps.smem_optin : sblk;
     bool                  ok    = (avail >= lds64) &&
-                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false>, 70, lds64) &&
-                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true>, 70, lds64);
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 64>, 70, lds64) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 64>, 70, lds64) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 32>, 70, lds32) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 32>, 70, lds32);
     if (ok && lds64 > sblk) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false>,
+        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false, 64>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true>,
+        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true, 64>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
         if (e0 != cudaSuccess || e1 != cudaSuccess) {
             (void) cudaGetLastError();
@@ -188,16 +191,19 @@ bool q4g_fitq_tc_f16_str72_capable_cur() {
             return s == 2;
         }
     }
-    const size_t          lds72 = q4k_fitq_tc_f16_lds_str(72);
-    const q4g_device_info di    = q4g_query_device(dev);
-    const size_t          s_sm  = di.caps.smem_per_sm;
-    bool                  ok    = (s_sm >= lds72) &&
-                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false>, 70, lds72) &&
-                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true>, 70, lds72);
+    const size_t          lds72   = q4k_fitq_tc_f16_lds_str(72, 64);
+    const size_t          lds72_3 = q4k_fitq_tc_f16_lds_str(72, 32);
+    const q4g_device_info di      = q4g_query_device(dev);
+    const size_t          s_sm    = di.caps.smem_per_sm;
+    bool                  ok      = (s_sm >= lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 64>, 70, lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 64>, 70, lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 32>, 70, lds72_3) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 32>, 70, lds72_3);
     if (ok) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false>,
+        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false, 64>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true>,
+        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true, 64>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
         if (e0 != cudaSuccess || e1 != cudaSuccess) {
             (void) cudaGetLastError();
@@ -210,16 +216,25 @@ bool q4g_fitq_tc_f16_str72_capable_cur() {
     return ok;
 }
 
-void q4g_fitq_launch_tc_f16(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, const q4_gpu_caps * caps) {
+void q4g_fitq_launch_tc_f16(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, int32_t bn,
+                            const q4_gpu_caps * caps) {
     const int32_t want_str = q4k_fitq_tc_plan_str(caps);
     const int32_t str      = (want_str == 72 && q4g_fitq_tc_f16_str72_capable_cur()) ? 72 : 64;
-    const size_t  lds      = q4k_fitq_tc_f16_lds_str(str);
+    const size_t  lds      = q4k_fitq_tc_f16_lds_str(str, bn);
     const dim3    nt((unsigned) q4k_fitq_tc_nt);
     void (*k)(const q4a_fitq_tc_f16) = nullptr;
-    if (str == 72) {
-        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false> : &q4g_fitq_tc_f16_entry<72, true>;
+    if (bn == 32) {
+        if (str == 72) {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false, 32> : &q4g_fitq_tc_f16_entry<72, true, 32>;
+        } else {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false, 32> : &q4g_fitq_tc_f16_entry<64, true, 32>;
+        }
     } else {
-        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false> : &q4g_fitq_tc_f16_entry<64, true>;
+        if (str == 72) {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false, 64> : &q4g_fitq_tc_f16_entry<72, true, 64>;
+        } else {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false, 64> : &q4g_fitq_tc_f16_entry<64, true, 64>;
+        }
     }
     Q4_LAUNCH(k, grid, nt, lds, s, ta);
 }
@@ -402,7 +417,15 @@ bool q4g_fitq_has_mma_amd() {
 #endif
 }
 
-// Launch Stage 1 (rot_a8): uses single-pass fused kernel when K <= 4096, else 2-pass rot_in + quant_row_a8.
+bool q4g_fitq_rot_a8_fits_smem(int32_t K, const q4_gpu_caps * caps) {
+    if (K > q4k_fitq_a8_max_fused_k) {
+        return false;
+    }
+    const size_t blk_smem = (caps != nullptr && caps->smem_per_block > 0) ? caps->smem_per_block : 49152u;
+    return q4k_fitq_rot_a8_lds(K, q4k_fitq_nt) <= blk_smem;
+}
+
+// Launch Stage 1 (rot_a8): uses single-pass fused kernel when K fits block SMEM (<= 4096), else 2-pass rot_in + quant_row_a8.
 void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot_in, int32_t n_rows, unsigned gx,
                          float * xrot_tmp, const q4_gpu_caps * caps) {
     const dim3 nt((unsigned) q4k_fitq_nt);
@@ -435,7 +458,7 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
         return;
     }
 #endif
-    if (ra.K <= q4k_fitq_a8_max_fused_k) {
+    if (q4g_fitq_rot_a8_fits_smem(ra.K, caps)) {
         const dim3 grid = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
         Q4_LAUNCH(q4g_fitq_rot_a8_entry, grid, nt, q4k_fitq_rot_a8_lds(ra.K, q4k_fitq_nt), s, ra);
         q4g_fitq_check_err("fitq_rot_a8");
@@ -490,7 +513,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    use_hip       = q4g_fitq_has_mma_amd() && (a.tiles != nullptr || a.T > hip_tc_min_t);
     const bool    use_hip_fused = use_hip && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0;
     const bool    use_mma       = use_tc || use_hip;
-    const bool    big_k         = K > q4k_fitq_a8_max_fused_k;
+    const bool    big_k         = !q4g_fitq_rot_a8_fits_smem(K, caps);
     const auto    sk_view       = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
     const uint64_t work_base    = sk_view.reserved_floats;
     const uint64_t work_cap     = scratch_floats > work_base ? (scratch_floats - work_base) : 0ull;
@@ -548,8 +571,9 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 const bool    direct_out = tc_fused;
                 float *       part_f32   = direct_out ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
                 const int32_t gm         = q4k_fitq_plan_swizzle(K, caps);
+                const int32_t bn         = q4k_fitq_tc_pick_bn(N, tn, caps);
                 const int32_t n_m        = (N + 127) / 128;
-                const int32_t n_n        = (tn + 63) / 64;
+                const int32_t n_n        = (tn + bn - 1) / bn;
                 q4a_fitq_tc_f16 ta{};
                 ta.mm         = a;
                 ta.xq         = xq;
@@ -561,7 +585,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 ta.gm         = gm;
                 ta.grouped    = 0;
                 ta.direct_out = direct_out ? 1 : 0;
-                q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) (n_m * n_n), 1u, 1u), caps);
+                q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) (n_m * n_n), 1u, 1u), bn, caps);
                 q4g_fitq_check_err("fitq_tc_f16");
                 if (!direct_out) {
                     q4a_fitq_fin fa{};
@@ -801,7 +825,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             ta.t_count    = bt;
             ta.grouped    = 1;
             ta.direct_out = direct_out ? 1 : 0;
-            q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) n_m, (unsigned) bt, 1u), caps);
+            q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) n_m, (unsigned) bt, 1u), 64, caps);
             q4g_fitq_check_err("fitq_tc_f16_grouped");
             if (!direct_out) {
                 q4a_fitq_fin fa{};
@@ -910,7 +934,7 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
     const int32_t  k_il    = a.k_il;
     const bool     shared0 = (w0.fitq_shared_in != 0);
     const bool     shared1 = (!mr && a.up.fitq_shared_in != 0);
-    const bool     big_k   = K > q4k_fitq_a8_max_fused_k;
+    const bool     big_k   = !q4g_fitq_rot_a8_fits_smem(K, caps);
     const int32_t  x_mult  = mr ? (shared0 ? 1 : k_il) : ((!shared0 || !shared1) ? k_il : 1);
     const int32_t  proj_n  = w0.n_out;
     const auto     sk_view    = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
@@ -1086,7 +1110,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
     const int32_t  blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t  n_blocks = E / blk_rows;
     const int32_t  n_strips = E / 16;
-    const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
+    const bool     big_k    = !q4g_fitq_rot_a8_fits_smem(K, caps);
     const auto     sk_view    = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
     const uint64_t work_base  = sk_view.reserved_floats;
     const uint64_t work_cap   = scratch_floats > work_base ? (scratch_floats - work_base) : 0ull;
@@ -1593,12 +1617,16 @@ void q4g_fitq_check() {
         q4g_check_kernel(&q4g_fitq_cu_slab128_entry<8>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_8");
     }
     if (q4g_fitq_tc_f16_supported()) {
-        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0");
-        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0_bn32");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1_bn32");
     }
     if (q4g_fitq_tc_f16_str72_supported()) {
-        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0");
-        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0_bn32");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1_bn32");
     }
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)

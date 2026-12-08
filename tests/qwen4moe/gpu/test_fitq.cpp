@@ -700,14 +700,18 @@ Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {
         }
     }
 
-    // 2. Dense matrix-unit prefill (T=64 on real GPU): swizzle differs AND row 0 matches decode T=1 bit-for-bit.
+    // 2. Dense matrix-unit prefill (T=192 on real GPU): BN tile AND swizzle BOTH differ (c36->BN=64, c170->BN=32)
+    //    AND row 0 matches decode T=1 bit-for-bit!
 #if !defined(Q4_GPU_EMU)
     {
-        const int32_t m_K = 2048, m_N = 2048, m_T = 64;
+        const int32_t m_K = 2048, m_N = 2048, m_T = 192;
 #    if defined(Q4_GPU_CUDA)
         const int32_t swz36  = q4k_fitq_plan_swizzle(m_K, &c36);
         const int32_t swz170 = q4k_fitq_plan_swizzle(m_K, &c170);
         Q4T_CHECK(swz36 != swz170, "L2 swizzle plan must differ between 2 MiB and 64 MiB L2");
+        const int32_t bn36  = q4k_fitq_tc_pick_bn(m_N, m_T, &c36);
+        const int32_t bn170 = q4k_fitq_tc_pick_bn(m_N, m_T, &c170);
+        Q4T_CHECK(bn36 == 64 && bn170 == 32, "TC BN tile must adapt between n_cu=36 (BN=64) and n_cu=170 (BN=32)");
 #    endif
         synth_fitq         sf = make_synth_matrix(r, q4::FITQ_T4, m_K, m_N, m_K, 128);
         std::vector<float> h_x((size_t) m_T * (size_t) m_K);
@@ -906,6 +910,85 @@ Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {
         q4t::check_bits("canon_exact_36_vs_170", yc_170.data(), yc_36.data(), yc_36.size());
     }
 }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// Regression test for first-step decode graph capture (T=1 with atomic split-K):
+// launching q4g_fitq_mm (fast=true, T=1) inside cudaStreamBeginCapture MUST succeed with zero
+// runtime allocations during capture and replay bit-identically to eager execution.
+Q4T_CASE(cuda_graph_capture_first_step_t1) {
+    q4t::rng      r(0xF170C497ull);
+    const int32_t K = 2048, N = 2048, T = 1;
+    synth_fitq    sf = make_synth_matrix(r, q4::FITQ_T4, K, N, K, 128);
+    std::vector<float> h_x((size_t) K);
+    for (float & v : h_x) {
+        v = r.uniform();
+    }
+    q4t::dev_buf<uint8_t>            d_span(sf.span);
+    q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+    q4_fitq_slice_desc               dd = sf.sdesc;
+    dd.in_signs                         = d_ins.p;
+    q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+    q4t::dev_buf<float>              d_x(h_x);
+    q4t::dev_buf<float>              d_y_eager((size_t) N);
+    q4t::dev_buf<float>              d_y_graph((size_t) N);
+    const uint64_t                   scr_n = 4ull << 20;
+    q4t::dev_buf<float>              d_scr(std::vector<float>((size_t) scr_n, 0.0f));
+
+    q4_gpu_caps caps{};
+    caps.n_cu           = 80;
+    caps.cc             = 70;
+    caps.smem_per_block = 49152;
+    caps.smem_per_sm    = 98304;
+    caps.smem_optin     = 98304;
+    caps.fitq_tc_min_t  = 16;
+
+    // Probe capability caches at init time (mirroring q4g_ops constructor) before stream capture begins.
+    (void) q4g_fitq_cu_dec_supported();
+    (void) q4g_fitq_tc_f16_supported();
+
+    q4a_mm a{};
+    a.w.type         = q4::T_FITQ;
+    a.w.n_in         = K;
+    a.w.n_out        = N;
+    a.w.data         = d_span.p;
+    a.w.fitq         = d_sd.p;
+    a.w.fitq_rot_in  = K;
+    a.w.fitq_rot_out = 128;
+    a.x              = d_x.p;
+    a.ldx            = K;
+    a.y              = d_y_graph.p;
+    a.ldy            = N;
+    a.T              = T;
+
+    cudaStream_t st = nullptr;
+    Q4G_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    Q4G_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    q4g_fitq_mm(st, a, d_scr.p, scr_n, &caps, true);
+    cudaGraph_t graph = nullptr;
+    Q4G_CHECK(cudaStreamEndCapture(st, &graph));
+    cudaGraphExec_t exec = nullptr;
+    Q4G_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    Q4G_CHECK(cudaGraphLaunch(exec, st));
+    Q4G_CHECK(cudaStreamSynchronize(st));
+    const std::vector<float> y_graph = d_y_graph.download();
+
+    // Replay a second time to verify self-zeroing atomic split-K works cleanly across replays!
+    Q4G_CHECK(cudaGraphLaunch(exec, st));
+    Q4G_CHECK(cudaStreamSynchronize(st));
+    const std::vector<float> y_graph2 = d_y_graph.download();
+
+    Q4G_CHECK(cudaGraphExecDestroy(exec));
+    Q4G_CHECK(cudaGraphDestroy(graph));
+    Q4G_CHECK(cudaStreamDestroy(st));
+
+    a.y = d_y_eager.p;
+    run_fitq_mm_dev(a, d_scr.p, scr_n, &caps, true);
+    const std::vector<float> y_eager = d_y_eager.download();
+
+    q4t::check_bits("cuda_graph_t1_vs_eager", y_graph.data(), y_eager.data(), y_eager.size());
+    q4t::check_bits("cuda_graph_t1_replay2", y_graph2.data(), y_eager.data(), y_eager.size());
+}
+#endif
 
 }  // namespace
 

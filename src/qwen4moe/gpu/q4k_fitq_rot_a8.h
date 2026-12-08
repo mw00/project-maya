@@ -237,7 +237,94 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
 
     float local_mx = 0.0f;
 
-    if (NT == 256 && K == 2048 && rot_in == 2048) {
+    if (NT == 256 && K == 1024 && rot_in == 1024) {
+        // Fast 3-barrier radix path for K = rot_in = 1024 (4 values/thread)
+        float          v[4];
+        const int      base = tid << 2;
+        const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[base >> 5] : 0u;
+        const int      sb   = base & 31;
+        if (d.in_perm == nullptr) {
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                float x = x_row[base + k];
+                if ((sw >> (sb + k)) & 1u) {
+                    x = -x;
+                }
+                v[k] = x;
+            }
+        } else {
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                float x = x_row[d.in_perm[base + k]];
+                if ((sw >> (sb + k)) & 1u) {
+                    x = -x;
+                }
+                v[k] = x;
+            }
+        }
+        // Stages h = 1, 2 in registers
+        {
+            const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+            const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+            v[0] = a0 + a2;
+            v[2] = a0 - a2;
+            v[1] = a1 + a3;
+            v[3] = a1 - a3;
+        }
+        // Stages h = 4, 8, 16, 32 (s = 1, 2, 4, 8) + h = 64 (s = 16 when Q4_WARP >= 32)
+        constexpr int max_s = (Q4_WARP >= 32) ? 16 : 8;
+        Q4_UNROLL for (int st = 1; st <= max_s; st <<= 1) {
+            const bool hi = (tid & st) != 0;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                const float o = q4_shfl_xor(it, v[k], st);
+                v[k]          = hi ? (o - v[k]) : (v[k] + o);
+            }
+        }
+        Q4_UNROLL for (int k = 0; k < 4; ++k) {
+            s[base + k] = v[k];
+        }
+        q4_sync(it);
+        if constexpr (Q4_WARP < 32) {
+            // Stage h = 64 in LDS for 16-wide sub-groups
+            for (int p = tid; p < 512; p += 256) {
+                const int   lo = p & 63;
+                const int   i0 = ((p - lo) << 1) + lo;
+                const float u  = s[i0];
+                const float w  = s[i0 + 64];
+                s[i0]          = u + w;
+                s[i0 + 64]     = u - w;
+            }
+            q4_sync(it);
+        }
+        // Stage h = 128 in LDS, then final stages h = 256, 512 in registers
+        for (int p = tid; p < 512; p += 256) {
+            const int   lo = p & 127;
+            const int   i0 = ((p - lo) << 1) + lo;
+            const float u  = s[i0];
+            const float w  = s[i0 + 128];
+            s[i0]          = u + w;
+            s[i0 + 128]    = u - w;
+        }
+        q4_sync(it);
+        Q4_UNROLL for (int k = 0; k < 4; ++k) {
+            v[k] = s[tid + (k << 8)];
+        }
+        {
+            const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+            const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+            v[0] = a0 + a2;
+            v[2] = a0 - a2;
+            v[1] = a1 + a3;
+            v[3] = a1 - a3;
+        }
+        const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(1024);
+        Q4_UNROLL for (int k = 0; k < 4; ++k) {
+            const float val   = v[k] * inv_sqrt;
+            s[tid + (k << 8)] = val;
+            const float a     = q4_fabsf(val);
+            if (a > local_mx) {
+                local_mx = a;
+            }
+        }
+    } else if (NT == 256 && K == 2048 && rot_in == 2048) {
         // Fast 3-barrier radix path for K = rot_in = 2048 (8 values/thread)
         float          v[8];
         const int      base = tid << 3;

@@ -48,29 +48,11 @@ Q4_HD size_t q4k_fitq_cu_slab_lds(int32_t tc) {
 inline int32_t q4k_fitq_cu_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_gpu_caps * caps, int32_t max_slabs) {
     const int32_t n_slabs = N / 128;
     const int32_t n_kt    = K / 16;
-    if (n_slabs <= 0 || n_slots <= 0 || n_kt < 16 || (int64_t) n_slabs * (int64_t) n_slots > (int64_t) max_slabs) {
+    const int64_t active  = (int64_t) n_slabs * (int64_t) n_slots;
+    if (n_slabs <= 0 || n_slots <= 0 || active > (int64_t) max_slabs) {
         return 1;
     }
-    const int     eff_cu      = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const int64_t target_ctas = (int64_t) eff_cu * 2;
-    const int64_t active      = (int64_t) n_slabs * (int64_t) n_slots;
-    if (active >= target_ctas) {
-        return 1;
-    }
-    int32_t ks     = (int32_t) ((target_ctas + active - 1) / active);
-    int32_t max_ks = n_kt / 8;  // >= 8 K-tiles (4 iterations per K-half) per split
-    if (max_ks > 16) {
-        max_ks = 16;
-    }
-    if (max_ks < 1) {
-        max_ks = 1;
-    }
-    if (ks < 1) {
-        ks = 1;
-    } else if (ks > max_ks) {
-        ks = max_ks;
-    }
-    return ks;
+    return q4k_fitq_plan_ks_core(active, n_kt, 8, 16, 2, q4k_fitq_cu_slab_lds(8), caps);
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -420,45 +402,14 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     const float us        = unit * xs;
     const float bias      = centre_s8 * xsum_f;
 
-    float v0 = ((float) dv.x - bias) * (us * sr0);
-    float v1 = ((float) dv.y - bias) * (us * sr1);
-    float v2 = ((float) dv.z - bias) * (us * sr2);
-    float v3 = ((float) dv.w - bias) * (us * sr3);
-
-    if (d.rot_out == 128) {
-        {
-            const float a0 = v0 + v1, a1 = v0 - v1;
-            const float a2 = v2 + v3, a3 = v2 - v3;
-            v0 = a0 + a2;
-            v2 = a0 - a2;
-            v1 = a1 + a3;
-            v3 = a1 - a3;
-        }
-        Q4_UNROLL for (int s = 1; s <= 16; s <<= 1) {
-            const bool  hi = (lane & s) != 0;
-            const float o0 = __shfl_xor_sync(0xffffffffu, v0, s);
-            const float o1 = __shfl_xor_sync(0xffffffffu, v1, s);
-            const float o2 = __shfl_xor_sync(0xffffffffu, v2, s);
-            const float o3 = __shfl_xor_sync(0xffffffffu, v3, s);
-            v0             = hi ? (o0 - v0) : (v0 + o0);
-            v1             = hi ? (o1 - v1) : (v1 + o1);
-            v2             = hi ? (o2 - v2) : (v2 + o2);
-            v3             = hi ? (o3 - v3) : (v3 + o3);
-        }
-        const float inv_s128 = q4k_fitq_inv_sqrt_pow2(128);
-        v0 *= inv_s128;
-        v1 *= inv_s128;
-        v2 *= inv_s128;
-        v3 *= inv_s128;
-        if (d.off_out_signs != UINT64_MAX) {
-            const uint32_t * const out_signs = reinterpret_cast<const uint32_t *>(base + d.off_out_signs);
-            const uint32_t         sm        = (out_signs[raw_ep >> 5] >> (raw_ep & 31)) & 0xFu;
-            if (sm & 1u) v0 = -v0;
-            if (sm & 2u) v1 = -v1;
-            if (sm & 4u) v2 = -v2;
-            if (sm & 8u) v3 = -v3;
-        }
+    uint32_t sign_mask = 0u;
+    if (d.rot_out == 128 && d.off_out_signs != UINT64_MAX) {
+        const uint32_t * const out_signs = reinterpret_cast<const uint32_t *>(base + d.off_out_signs);
+        sign_mask                        = (out_signs[raw_ep >> 5] >> (raw_ep & 31)) & 0xFu;
     }
+    float v0, v1, v2, v3;
+    q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3, d.rot_out == 128, sign_mask,
+                            v0, v1, v2, v3);
 
     const int32_t oc = out_col0 + wid;
     if (use_mm) {
