@@ -10,8 +10,8 @@
 #
 #   job     toolchain                                                    targets
 #   cpu     MSVC (Visual Studio 2022), Ninja                             -
-#   cuda12  CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
-#   cuda13  CUDA 13.5, the same way                                      sm_75 sm_80 sm_86 sm_89 sm_90 sm_100 sm_120
+#   cuda12  CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_120
+#   cuda13  CUDA 13.5, the same way                                      sm_80 sm_100
 #   hip     ROCm 10.0.0 for Windows (the HIP SDK, AMD's wheels), Ninja   gfx1151 gfx1100 gfx1201
 #   sycl    oneAPI DPC++/C++ 2026.2 (icx), Intel's installer, cached     spir64
 #
@@ -22,7 +22,8 @@
 # dynamic CRT, which MAYA_PORTABLE makes static for MSVC only, not for the HIP job's clang or the SYCL job's icx), so
 # the zip starts on a PC that has neither the toolkit nor the Visual C++ redistributable installed.
 # maya-qwen4moe-windows-<job>.zip is uploaded as a workflow artifact for 30 days - long enough for a release to be cut
-# from the run - and is the release's Windows binary for the backend, taken from the run's page (Actions, the run,
+# from the run - and is the release's Windows binary for the backend (not for CUDA: those jobs build two
+# architectures, see below), taken from the run's page (Actions, the run,
 # Artifacts) or with `gh run download`.
 #
 # Each toolchain is installed as llama.cpp's Windows workflows install it (ggml-org/llama.cpp c1ba741:
@@ -186,7 +187,9 @@ jobs:
       needs.gate.outputs.run == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cuda')
     runs-on: windows-2022
-    timeout-minutes: 40
+    # (two architectures: about 32 minutes of build and kernel checks on 4 Linux cores, plus the toolkit's download;
+    #  Windows compiles slower, so the limit leaves room)
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write  # upload-artifact (the release's binary); a job's permissions replace the workflow's set
@@ -197,17 +200,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # the archives as llama.cpp's windows-setup-cuda names them: <directory>/<version>. CUDA 12.9 is the last
-          # 12.x line with both sm_70 and sm_120, so its exe is the release's single CUDA binary for sm_70 to sm_120
-          # (CUDA 13 dropped Volta); the 13.5 job proves the newer line.
+          # the archives as llama.cpp's windows-setup-cuda names them: <directory>/<version>. Two architectures a job
+          # (8 Dec 2026): all eight of CUDA 12.9 could not finish in the job's 40 minutes on the 4-vCPU runner
+          # (cancelled at 52 of 114 steps, v1.2.7 and v1.2.8), and each architecture adds the GPU kernels' whole
+          # compile again (on 4 cores: about 20 minutes for one architecture with the test programs). Every
+          # architecture is still compiled on Linux by qwen4moe-gpu-build.yml; these jobs prove
+          # MSVC + nvcc on Windows for the oldest and newest of each line: 12.9 the last with sm_70, 13.5 the newer
+          # line. The release's Windows CUDA binary (sm_70 to sm_120 in one exe) is built on the release PC with all
+          # eight, as for v1.2.7 and v1.2.8; this job's zip carries the two it built.
           - name: cuda12
             cuda: "12.9"
-            targets: "70;75;80;86;89;90;100;120"
+            targets: "70;120"
             archives: >-
               cuda_cudart/12.9.79 cuda_nvcc/12.9.86 cuda_cccl/12.9.27
           - name: cuda13
             cuda: "13.5"
-            targets: "75;80;86;89;90;100;120"
+            targets: "80;100"
             archives: >-
               cuda_crt/13.5.37 cuda_cudart/13.5.37 cuda_nvcc/13.5.37 libnvvm/13.5.37 cccl/13.3.5.0.6
     env:

@@ -85,6 +85,7 @@ struct q4_gpu_caps {
     bool              fitq_cu_dec       = false;  // probed per device: CUDA FITQ slab128 decode entry valid
     bool              fitq_tc_f16       = false;  // probed per device: CUDA FITQ FP16 TC entry valid & SMEM fits
     bool              fitq_tc_f16_str72 = false;  // probed per device: CUDA FITQ FP16 TC STR=72 opt-in SMEM set ok
+    int8_t            fitq_imma_state   = 0;      // FITQ IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
     int               fitq_tc_min_t     = 0;      // dense FITQ matrix-unit cross-over T (derived from caps or env)
     q4_gpu_scale_mode scale_mode        = q4_gpu_scale_mode::off;
     bool              scale_enabled     = false;  // true when adaptive scaling is active on this device

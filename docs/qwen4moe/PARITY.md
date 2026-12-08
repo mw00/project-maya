@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 722 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 615 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (615).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 19, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 142, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -450,7 +450,7 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
 - docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
-- Branches: 7 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
+- Branches: 8 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
 
@@ -532,7 +532,7 @@ Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
 - docs/SETTINGS.md: 6 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`
-- Branches: 7 in `serve/server.py:engine_args`, `serve/server.py:main`
+- Branches: 8 in `serve/server.py:engine_args`, `serve/server.py:main`
 
 ### ling-ab
 
@@ -2406,6 +2406,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `intel_glm_asked` | `family == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `intel_glm_cfg` | `config_family(cfg) == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `choose_intel_model` | `len(picks) > 2 and config_family(prev) == "qwen4moe" [family]` | qwen4moe | intel-sycl |
+| `maya.py` | `choose_intel_model` | `config_family(prev) == "qwen4moe" or (runs and not prev) [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
@@ -2558,6 +2559,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ling" [family]` | ling | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | layer-split |
+| `serve/server.py` | `main` | `models.family(cfg) == "qwen4moe" [family]` | qwen4moe | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "deepseek" [family]` | ds4 | layer-split |
 | `serve/models.py` | `pack_of` | `family(cfg) in ("ling", "qwen4moe") [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |

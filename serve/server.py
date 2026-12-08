@@ -2687,6 +2687,19 @@ def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple
 
 
 trained_context = models.trained_context            # (the context a model was trained for: serve/models.py)
+
+
+def start_trained_context(svc, cfg: dict) -> threading.Thread | None:
+    """Qwen4-35B-A3B's trained context (its GGUF's qwen4exp.context_length, a FITQ file's max_position_embeddings:
+    serve/models.py trained_context_of), read in the background into svc.trained_context - the top of the dashboard's
+    Context size slider; the config's own --max-context and everything else stay as they are.  None: no model file
+    named."""
+    args = [str(x) for x in cfg.get("args") or []]
+    if not any(f in args[:-1] for f in ("--model", "--gguf", "-m")):
+        return None
+    t = threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True)
+    t.start()
+    return t
 trained_context_ds4 = models.trained_context_ds4
 
 
@@ -8966,6 +8979,8 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
+    elif models.family(cfg) == "qwen4moe":              # (Qwen4: the GGUF or FITQ file it reads in place, --model -
+        start_trained_context(svc, cfg)                 #  the slider's top was the fallback before; nothing else moves)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent

@@ -1055,9 +1055,15 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 continue;
             }
             e.expert_ptrs.assign(n_expert, nullptr);
-            if (e.is_fitq()) {
-                // Pack VRAM-resident variable-span FITQ experts into contiguous chunks <= dev_max_alloc
-                // (avoids 20K+ small device allocations while preserving per-expert aligned device pointers).
+            {
+                // The resident experts of a tensor are packed into contiguous allocations of at most dev_max_alloc,
+                // each expert at its own aligned address inside one. One allocation an expert would be what the
+                // plan counted only if the device gave out exactly the bytes asked for; a device allocator rounds
+                // every allocation up to its own granule, and an expert just above a granule then takes up to twice
+                // its size (a Q8_0 expert matrix of 1.0625 MiB took 2 MiB a piece: tens of thousands of them ran a
+                // card out of memory that the plan had filled only to its budget). Packed, the device holds what
+                // the plan counted, whatever the granule. FITQ experts (variable spans) and GGUF experts (one size)
+                // go the same way.
                 const uint64_t chunk_lim = std::max<uint64_t>(dev_max_alloc, e.max_expert_bytes());
                 size_t         x         = 0;
                 while (x < n_expert) {
@@ -1089,13 +1095,6 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                         off += round_up(sb, k_align);
                     }
                     x = x1;
-                }
-            } else {
-                for (size_t x = 0; x < n_expert; ++x) {
-                    if (L.expert_tier[x] == q4w_tier::vram) {
-                        e.expert_ptrs[x] = take(d, e.expert_bytes);
-                        st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
-                    }
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);

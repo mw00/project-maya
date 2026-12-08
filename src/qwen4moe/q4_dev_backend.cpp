@@ -412,6 +412,11 @@ class dev_backend final : public q4::backend {
         guard.armed = false;
 
         seqs_.resize((size_t) n_s_);
+        if (m_.file().is_fitq()) {
+            for (int d = 0; d < n_dev_; ++d) {
+                parts_[(size_t) d].di.caps.fitq_imma_state = ops_->info(d).caps.fitq_imma_state;
+            }
+        }
         info_.name = di0.backend;
         auto fmt_caps = [&](const q4_dev_info & di) {
             std::string s = di.arch;
@@ -437,10 +442,17 @@ class dev_backend final : public q4::backend {
             if (di.caps.scale_mode == q4_gpu_scale_mode::auto_mode) {
                 s += di.caps.scale_enabled ? ":on" : ":off";
             }
+            if (m_.file().is_fitq() && di.caps.fitq_imma_state != 0) {
+                const char * im = di.caps.fitq_imma_state == 2 ? "on"
+                                  : di.caps.fitq_imma_state == 3 ? "off"
+                                  : di.caps.fitq_imma_state == 4 ? "force_unchecked"
+                                                                 : "fallback";
+                s += std::string(", fitq-imma:") + im;
+            }
             return s;
         };
         if (n_dev_ == 1) {
-            info_.description = di0.name + " (" + fmt_caps(di0) + "), " + opt.kv_type + " KV, weights " +
+            info_.description = di0.name + " (" + fmt_caps(parts_[0].di) + "), " + opt.kv_type + " KV, weights " +
                                 fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
@@ -877,7 +889,7 @@ class dev_backend final : public q4::backend {
         }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
-        const bool any_host_sel = parts_[0].f.host_sel || lane_on_;
+        const bool any_host_sel = parts_[0].f.host_sel || lane_any_;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
                               !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
                               tap_ids_.empty();
@@ -2325,11 +2337,26 @@ class dev_backend final : public q4::backend {
         return ram_side::automatic;
     }
 
-    void set_lane(bool on) {
-        lane_on_ = on;
-        for (q4_fwd_lane & l : lanes_) {
-            l.on = on;
+    // Which steps leave the RAM-held experts to the host, by their number of inputs (the two sides give the same
+    // bits, so each step size takes the side that is faster for it).
+    void set_lane_steps(const bool * on) {
+        lane_any_ = false;
+        for (int t = 1; t <= 8; ++t) {
+            lane_t_[t] = on[t];
+            lane_any_  = lane_any_ || on[t];
         }
+    }
+    void set_lane(bool on) {
+        const bool all[9] = {false, on, on, on, on, on, on, on, on};
+        set_lane_steps(all);
+    }
+    bool lane_for(int64_t T) const { return T >= 1 && T <= 8 && lane_t_[T]; }
+    bool lane_step(dev_part & pt, int64_t T) {  // sets the part's lane for a step of T inputs
+        const bool on = pt.f.lane != nullptr && lane_for(T);
+        if (pt.f.lane != nullptr) {
+            pt.f.lane->on = on;
+        }
+        return on;
     }
 
     // Empty when the host can compute this start's RAM-held experts, else why not.
@@ -2385,56 +2412,62 @@ class dev_backend final : public q4::backend {
     }
 
     struct lane_times {
-        double      gpu_s = 0.0, cpu_s = 0.0;  // the best pass of each side, seconds for n tokens
-        int64_t     n     = 0;
-        bool        same  = true;  // every token's logits had the same bits both ways
-        std::string err;           // a pass that threw
+        double      gpu1 = 0.0, cpu1 = 0.0;  // seconds a step of one input (decode without drafts), best pass
+        double      gpuw = 0.0, cpuw = 0.0;  // seconds a step of w inputs (a verify window), best pass; 0: not run
+        int32_t     w    = 0;
+        int64_t     n    = 0;                // tokens of the measured continuation
+        bool        same = true;             // every row of logits had the same bits both ways
+        std::string err;                     // a pass that threw
     };
 
-    // One pass over the measured continuation: with `toks` empty it writes it (greedy from one token, until the
-    // time is up) and records a sum of every row's bits; otherwise it reads the same tokens again and compares.
-    double lane_pass(int32_t seq, bool lane, std::vector<int32_t> & toks, std::vector<uint64_t> & sums, bool & same) {
+    // One pass over the measured continuation in steps of `tstep` inputs. With `toks` empty (tstep 1) it writes the
+    // continuation, greedy from one token, until the time is up. With `sums` empty it records a sum of every row's
+    // bits, else it compares. Returns the seconds a step took.
+    double lane_pass(int32_t seq, bool lane, int32_t tstep, std::vector<int32_t> & toks, std::vector<uint64_t> & sums,
+                     bool & same) {
         using clk = std::chrono::steady_clock;
-        const bool          record = toks.empty();
-        const int64_t       n_most = record ? std::min<int64_t>(48, std::max<int64_t>(1, opt_.n_ctx - 1))
-                                            : (int64_t) toks.size();
-        const double        budget_s = 1.5;  // of the recording pass: a slow PC measures fewer tokens, at least 6
-        std::vector<float>  row;
+        const bool          record_toks = toks.empty();
+        const bool          record_sums = sums.empty();
+        const int64_t       n_most = record_toks ? std::min<int64_t>(48, std::max<int64_t>(1, opt_.n_ctx - 1))
+                                                 : (int64_t) toks.size() / tstep * tstep;
+        const double        budget_s = 1.5;  // of the recording pass: a slow PC measures fewer tokens, at least 8
+        std::vector<float>  rows;
         q4::append_options  ao;
-        ao.logits     = q4::logits_mode::last;
-        ao.logits_out = &row;
+        ao.logits     = tstep > 1 ? q4::logits_mode::all : q4::logits_mode::last;
+        ao.logits_out = &rows;
         clear(seq);
         set_lane(lane);
         double  spent = 0.0;
-        int32_t tok   = record ? (int32_t) std::min<uint32_t>(1u, m_.hp().n_vocab - 1) : toks[0];
-        for (int64_t i = 0; i < n_most; ++i) {
+        int64_t steps = 0;
+        int32_t tok   = record_toks ? (int32_t) std::min<uint32_t>(1u, m_.hp().n_vocab - 1) : 0;
+        for (int64_t i = 0; i < n_most; i += tstep) {
             q4::seq_input in;
-            in.n      = 1;
-            in.tokens = &tok;
+            in.n      = tstep;
+            in.tokens = record_toks ? &tok : toks.data() + i;
             const auto t0 = clk::now();
             append(seq, in, ao);
             spent += std::chrono::duration<double>(clk::now() - t0).count();
+            ++steps;
             uint64_t h = 1469598103934665603ull;
-            for (const float v : row) {
+            for (const float v : rows) {
                 uint32_t u;
                 std::memcpy(&u, &v, sizeof(u));
                 h = (h ^ u) * 1099511628211ull;
             }
-            if (record) {
-                toks.push_back(tok);
+            if (record_sums) {
                 sums.push_back(h);
-                tok = (int32_t) (std::max_element(row.begin(), row.end()) - row.begin());
-                if (i + 1 >= 6 && spent > budget_s) {
-                    break;
-                }
             } else {
-                same = same && h == sums[(size_t) i];
-                if (i + 1 < n_most) {
-                    tok = toks[(size_t) (i + 1)];
+                same = same && h == sums[(size_t) (i / tstep)];
+            }
+            if (record_toks) {
+                toks.push_back(tok);
+                tok = (int32_t) (std::max_element(rows.begin(), rows.end()) - rows.begin());
+                if (i + 1 >= 8 && spent > budget_s) {
+                    break;
                 }
             }
         }
-        return spent;
+        return steps > 0 ? spent / (double) steps : 0.0;
     }
 
     lane_times measure_ram_experts() {
@@ -2444,17 +2477,28 @@ class dev_backend final : public q4::backend {
         try {
             seq = seq_new();
             std::vector<int32_t>  toks;
-            std::vector<uint64_t> sums;
-            // the host's side first: its steps are not captured, so whatever a device sets up at its first launch is
-            // set up before the device side's first step is captured in a graph (that pass also pays the capture,
-            // which is why each side runs twice and its best pass counts)
-            const double c0 = lane_pass(seq, true, toks, sums, r.same);
-            const double g0 = lane_pass(seq, false, toks, sums, r.same);
-            const double c1 = lane_pass(seq, true, toks, sums, r.same);
-            const double g1 = lane_pass(seq, false, toks, sums, r.same);
-            r.gpu_s = std::min(g0, g1);
-            r.cpu_s = std::min(c0, c1);
-            r.n     = (int64_t) toks.size();
+            std::vector<uint64_t> sums1, sumsw;
+            // The host's side first: its steps are not captured, so whatever a device sets up at its first launch is
+            // set up before the device side's first step is captured in a graph. That pass also pays the capture,
+            // which is why each side runs twice and its best pass counts.
+            const double c0 = lane_pass(seq, true, 1, toks, sums1, r.same);
+            const double g0 = lane_pass(seq, false, 1, toks, sums1, r.same);
+            const double c1 = lane_pass(seq, true, 1, toks, sums1, r.same);
+            const double g1 = lane_pass(seq, false, 1, toks, sums1, r.same);
+            r.cpu1 = std::min(c0, c1);
+            r.gpu1 = std::min(g0, g1);
+            r.n    = (int64_t) toks.size();
+            // the steps drafting runs: a verify window of up to win_cap_ inputs, the same continuation in windows
+            const int32_t w = (int32_t) std::min<int64_t>(std::min<int32_t>(win_cap_, 8), r.n);
+            if (w >= 2) {
+                const double cw0 = lane_pass(seq, true, w, toks, sumsw, r.same);
+                const double gw0 = lane_pass(seq, false, w, toks, sumsw, r.same);
+                const double cw1 = lane_pass(seq, true, w, toks, sumsw, r.same);
+                const double gw1 = lane_pass(seq, false, w, toks, sumsw, r.same);
+                r.cpuw = std::min(cw0, cw1);
+                r.gpuw = std::min(gw0, gw1);
+                r.w    = w;
+            }
         } catch (const std::exception & e) {
             r.err = e.what();
         }
@@ -2467,6 +2511,52 @@ class dev_backend final : public q4::backend {
         }
         counters_ = keep;
         return r;
+    }
+
+    // The side of every step size from the two measured ones: a step's time is taken to grow evenly from one input
+    // to w inputs on each side (a line through the two measurements), and each size takes the faster side. Without
+    // a window measurement every size follows the one-input result.
+    static void lane_sides(const lane_times & t, bool * on) {
+        for (int T = 1; T <= 8; ++T) {
+            double cpu = t.cpu1, gpu = t.gpu1;
+            if (t.w >= 2) {
+                const double f = (double) (T - 1) / (double) (t.w - 1);
+                cpu            = t.cpu1 + (t.cpuw - t.cpu1) * f;
+                gpu            = t.gpu1 + (t.gpuw - t.gpu1) * f;
+            }
+            on[T] = t.same && cpu < gpu;
+        }
+        on[0] = false;
+    }
+
+    // "00011111": the sides as text for the store, one digit a step size from 1 input to 8 (1: the host)
+    static std::string lane_sides_text(const bool * on) {
+        std::string s;
+        for (int T = 1; T <= 8; ++T) {
+            s += on[T] ? '1' : '0';
+        }
+        return s;
+    }
+
+    std::string lane_sides_say() const {
+        int n_on = 0, first = 0, last = 0;
+        for (int T = 1; T <= 8; ++T) {
+            if (lane_t_[T]) {
+                ++n_on;
+                first = first == 0 ? T : first;
+                last  = T;
+            }
+        }
+        const std::string th = std::to_string(lane_pool_->size()) + " threads";
+        if (n_on == 0) {
+            return "experts held in RAM are read by the GPU";
+        }
+        if (n_on == 8) {
+            return "experts held in RAM are computed on the CPU, " + th;
+        }
+        return "experts held in RAM are computed on the CPU (" + th + ") in steps of " + std::to_string(first) +
+               (last > first ? " to " + std::to_string(last) : std::string()) +
+               " inputs and read by the GPU in the others";
     }
 
     // How many of the pool's threads the host's side uses: timed here on one layer's own RAM-held experts (as many
@@ -2592,29 +2682,38 @@ class dev_backend final : public q4::backend {
             ram_note_ = "experts held in RAM are computed on the CPU, " + th() + " (MAYA_Q4_GPU_RAM_EXPERTS=cpu)";
             return;
         }
-        // auto: the store's record for this PC, model, backend, engine, tiers and cores, else a measurement
-        const std::string tiers_key = std::to_string(tiers_->n_vram()) + "/" + std::to_string(tiers_->n_ram()) + "/" +
-                                      std::to_string(tiers_->n_file());
+        // auto: the store's record for this PC, model, backend and engine, else a measurement. A record also
+        // names what it was measured for and is stale without it: the share of the routed experts that is in RAM, in
+        // sixteenths (so a start whose plan moved a few experts reuses it, and one with another context or cap that
+        // moves the share measures again), whether any are left to the drive, the cores, and the largest window.
+        const uint64_t    n_all     = (uint64_t) tiers_->n_vram() + tiers_->n_ram() + tiers_->n_file();
+        const std::string share_key = std::to_string((uint64_t) tiers_->n_ram() * 16 / std::max<uint64_t>(n_all, 1)) +
+                                      "of16" + (tiers_->n_file() > 0 ? "+drive" : "");
         const std::string cores_key = std::to_string(lane_pool_->max_size());
+        const std::string win_key   = std::to_string(std::min<int32_t>(win_cap_, 8));
         std::string gpu_key;
         for (const dev_part & pt : parts_) {
             gpu_key += (gpu_key.empty() ? "" : "+") + pt.di.name;
         }
         const std::string model_key = opt_.cal_model.empty() ? std::string("model") : opt_.cal_model;
-        const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key + "|" + tiers_key + "|" + cores_key;
-        static std::mutex                                  mu;
-        static std::map<std::string, std::pair<bool, int>> decided;  // this process: the side and its threads
-        auto                                               said = [&](bool cpu, const std::string & how) {
-            return std::string("experts held in RAM are ") +
-                   (cpu ? "computed on the CPU, " + th() : std::string("read by the GPU")) + " (" + how + ")";
+        const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key + "|" + share_key + "|" + cores_key +
+                                      "|" + win_key;
+        static std::mutex                                         mu;
+        static std::map<std::string, std::pair<std::string, int>> decided;  // this process: the sides, the threads
+        const auto apply = [&](const std::string & sides, int threads) {
+            bool on[9] = {};
+            for (int T = 1; T <= 8 && (size_t) T <= sides.size(); ++T) {
+                on[T] = sides[(size_t) (T - 1)] == '1';
+            }
+            lane_pool_->set_active(threads);
+            set_lane_steps(on);
         };
         {
             std::lock_guard<std::mutex> lk(mu);
             const auto                  it = decided.find(mem_key);
             if (it != decided.end() && !opt_.cal_remeasure) {
-                lane_pool_->set_active(it->second.second);
-                set_lane(it->second.first);
-                ram_note_ = said(it->second.first, "as measured on this PC at this start");
+                apply(it->second.first, it->second.second);
+                ram_note_ = lane_sides_say() + " (as measured on this PC at this start)";
                 return;
             }
         }
@@ -2623,43 +2722,48 @@ class dev_backend final : public q4::backend {
             std::string    warn;
             int64_t        threads = 0;
             if (q4::cal_get(opt_.cal_file, "ram_experts", model_key, info_.name, opt_.cal_engine, rec, &warn, gpu_key) &&
-                rec.str("tiers") == tiers_key && rec.str("cores") == cores_key && rec.integer("threads", threads) &&
-                threads >= 1 && threads <= lane_pool_->max_size() &&
-                (rec.str("choice") == "cpu" || rec.str("choice") == "gpu")) {
-                const bool cpu = rec.str("choice") == "cpu";
-                lane_pool_->set_active((int) threads);
-                set_lane(cpu);
-                ram_note_ = said(cpu, "measured on this PC earlier: " + rec.str("cpu_tok_s", "?") +
-                                          " tok/s on the CPU, " + rec.str("gpu_tok_s", "?") + " through the GPU");
+                rec.str("ram_share") == share_key && rec.str("cores") == cores_key && rec.str("window") == win_key &&
+                rec.integer("threads", threads) && threads >= 1 && threads <= lane_pool_->max_size() &&
+                rec.str("cpu_steps").size() == 8 &&
+                rec.str("cpu_steps").find_first_not_of("01") == std::string::npos) {
+                apply(rec.str("cpu_steps"), (int) threads);
+                ram_note_ = lane_sides_say() + " (measured on this PC earlier: a token in " + rec.str("cpu_ms_1", "?") +
+                            " ms on the CPU and " + rec.str("gpu_ms_1", "?") + " ms through the GPU)";
                 std::lock_guard<std::mutex> lk(mu);
-                decided[mem_key] = {cpu, (int) threads};
+                decided[mem_key] = {rec.str("cpu_steps"), (int) threads};
                 return;
             }
         }
         pick_lane_threads();
         const lane_times t = measure_ram_experts();
-        if (!t.err.empty() || t.n <= 0 || t.gpu_s <= 0.0 || t.cpu_s <= 0.0) {
+        if (!t.err.empty() || t.n <= 0 || t.gpu1 <= 0.0 || t.cpu1 <= 0.0) {
             set_lane(false);
             ram_note_ = "experts held in RAM are read by the GPU (the CPU side could not be measured" +
                         (t.err.empty() ? std::string() : ": " + t.err) + ")";
             return;
         }
-        char cpu_ts[32], gpu_ts[32];
-        std::snprintf(cpu_ts, sizeof(cpu_ts), "%.1f", (double) t.n / t.cpu_s);
-        std::snprintf(gpu_ts, sizeof(gpu_ts), "%.1f", (double) t.n / t.gpu_s);
-        const bool cpu = t.same && t.cpu_s < t.gpu_s;
-        set_lane(cpu);
+        const auto ms = [](double sec) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%.2f", sec * 1e3);
+            return std::string(b);
+        };
+        bool on[9] = {};
+        lane_sides(t, on);
+        set_lane_steps(on);
         if (!t.same) {
             ram_note_ = "experts held in RAM are read by the GPU (WARNING - the CPU side did not give this GPU's "
                         "bits on " + std::to_string(t.n) + " measured tokens, so it stays off)";
         } else {
-            ram_note_ = said(cpu, std::string("measured on this PC once: ") + cpu_ts + " tok/s on the CPU with " + th() +
-                                      ", " + gpu_ts + " through the GPU, same bits on " + std::to_string(t.n) +
-                                      " tokens");
+            ram_note_ = lane_sides_say() + " (measured on this PC once: a token in " + ms(t.cpu1) + " ms on the CPU and " +
+                        ms(t.gpu1) + " ms through the GPU" +
+                        (t.w >= 2 ? ", a window of " + std::to_string(t.w) + " in " + ms(t.cpuw) + " and " + ms(t.gpuw) +
+                                        " ms"
+                                  : std::string()) +
+                        ", same bits on " + std::to_string(t.n) + " tokens)";
         }
         {
             std::lock_guard<std::mutex> lk(mu);
-            decided[mem_key] = {cpu, lane_pool_->size()};
+            decided[mem_key] = {lane_sides_text(on), lane_pool_->size()};
         }
         if (!opt_.cal_file.empty()) {
             q4::cal_record rec;
@@ -2667,12 +2771,17 @@ class dev_backend final : public q4::backend {
             rec.set("model", model_key);
             rec.set("backend", info_.name);
             rec.set("engine", opt_.cal_engine);
-            rec.set("tiers", tiers_key);
-            rec.set("threads", std::to_string(lane_pool_->size()));
+            rec.set("ram_share", share_key);
             rec.set("cores", cores_key);
-            rec.set("choice", cpu ? "cpu" : "gpu");
-            rec.set("cpu_tok_s", cpu_ts);
-            rec.set("gpu_tok_s", gpu_ts);
+            rec.set("window", win_key);
+            rec.set("threads", std::to_string(lane_pool_->size()));
+            rec.set("cpu_steps", lane_sides_text(on));
+            rec.set("cpu_ms_1", ms(t.cpu1));
+            rec.set("gpu_ms_1", ms(t.gpu1));
+            if (t.w >= 2) {
+                rec.set("cpu_ms_w", ms(t.cpuw));
+                rec.set("gpu_ms_w", ms(t.gpuw));
+            }
             rec.set("same_bits", t.same ? "1" : "0");
             std::string warn;
             q4::cal_put(opt_.cal_file, rec, &warn, gpu_key);
@@ -2682,7 +2791,8 @@ class dev_backend final : public q4::backend {
     // ---- execution -----------------------------------------------------------------------------------------------
 
     void run_stage(dev_part & pt, const q4_step & st) {
-        if (!graphs_ || st.T > 8 || pt.f.host_sel || lane_on_ || (pt.f.ablate && q4::ablate_capture_on())) {
+        const bool host_lane = lane_step(pt, st.T);
+        if (!graphs_ || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             return;
         }
@@ -3145,7 +3255,8 @@ class dev_backend final : public q4::backend {
 
     void run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity) {
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
-        if (!graphs_ || hp_dev.f.host_sel || lane_on_) {
+        const bool host_lane = lane_step(hp_dev, st.T);
+        if (!graphs_ || hp_dev.f.host_sel || host_lane) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return;
         }
@@ -3339,7 +3450,8 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_lane_pool>    lane_pool_;
     std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
     std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
-    bool                             lane_on_ = false;
+    bool                             lane_t_[9] = {};    // [T]: steps of T inputs (1 .. 8) leave them to the host
+    bool                             lane_any_  = false;
     std::string                      ram_note_;    // what was decided, for the start line
 };
 
