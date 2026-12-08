@@ -56,31 +56,53 @@ Q4_DEV int32_t q4k_fitq_clamp_i8(float v) {
 }
 
 // Fused input rotation + A8 quantization for one row of K <= 4096 elements inside a single work-group of NT threads.
+// Uses portable sub-group/warp shuffles (valid for all Q4_WARP >= 16) for FWHT stages h = 1, 2, 4, 8 and for
+// amax / x_sum reductions, cutting work-group barriers from 27 down to 9 while staying bit-identical.
 template <int NT>
 Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, const float * x_row,
                                 int32_t * xq_row, float * scale_out, int32_t * sum_out, uint16_t * xh_row,
                                 const q4_fitq_slice_desc & d, int32_t K) {
     const int tid    = it.tid();
     const int rot_in = d.rot_in > 1 ? d.rot_in : 1;
+    const int lane   = (int) q4_lane(it);
+    const int wid    = q4_warp_id(it);
+    const int nw     = NT / Q4_WARP;
 
-    // 1. Load with optional in_perm + in_signs into LDS
-    for (int i = tid; i < K; i += NT) {
-        const int col = d.in_perm != nullptr ? d.in_perm[i] : i;
-        float     v   = x_row[col];
-        if (rot_in > 1 && d.in_signs != nullptr) {
-            const uint32_t sw = d.in_signs[i >> 5];
-            if ((sw >> (i & 31)) & 1u) {
-                v = -v;
+    // 1. Load with optional in_perm + in_signs; when rot_in >= 16, run FWHT stages h = 1, 2, 4, 8 in registers
+    const bool reg_fwht = (rot_in >= 16);
+    for (int base = 0; base < K; base += NT) {
+        const int i = base + tid;
+        float     v = 0.0f;
+        if (i < K) {
+            const int col = d.in_perm != nullptr ? d.in_perm[i] : i;
+            v             = x_row[col];
+            if (rot_in > 1 && d.in_signs != nullptr) {
+                const uint32_t sw = d.in_signs[i >> 5];
+                if ((sw >> (i & 31)) & 1u) {
+                    v = -v;
+                }
             }
         }
-        s[i] = v;
+        if (reg_fwht) {
+            const float o1 = q4_shfl_xor(it, v, 1);
+            v              = (tid & 1) ? (o1 - v) : (v + o1);
+            const float o2 = q4_shfl_xor(it, v, 2);
+            v              = (tid & 2) ? (o2 - v) : (v + o2);
+            const float o4 = q4_shfl_xor(it, v, 4);
+            v              = (tid & 4) ? (o4 - v) : (v + o4);
+            const float o8 = q4_shfl_xor(it, v, 8);
+            v              = (tid & 8) ? (o8 - v) : (v + o8);
+        }
+        if (i < K) {
+            s[i] = v;
+        }
     }
 
-    // 2. Orthonormal Sylvester FWHT on every rot_in sub-block in parallel
+    // 2. Remaining orthonormal Sylvester FWHT stages in LDS
     if (rot_in > 1) {
         const int half_b      = rot_in >> 1;
         const int total_pairs = K >> 1;
-        for (int h = 1; h < rot_in; h <<= 1) {
+        for (int h = reg_fwht ? 16 : 1; h < rot_in; h <<= 1) {
             q4_sync(it);
             for (int p = tid; p < total_pairs; p += NT) {
                 const int   bi = p / half_b;
@@ -99,7 +121,7 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
         q4_sync(it);
     }
 
-    // 3. Apply 1/sqrt(rot_in) and find per-row amax
+    // 3. Apply 1/sqrt(rot_in) and find per-row amax via warp/sub-group shuffle reduction
     const float inv_sqrt = rot_in > 1 ? q4k_fitq_inv_sqrt_pow2(rot_in) : 1.0f;
     float       local_mx = 0.0f;
     for (int i = tid; i < K; i += NT) {
@@ -110,18 +132,17 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
             local_mx = a;
         }
     }
-    red_f[tid] = local_mx;
-    q4_sync(it);
-    for (int off = NT >> 1; off > 0; off >>= 1) {
-        if (tid < off) {
-            const float o = red_f[tid + off];
-            if (o > red_f[tid]) {
-                red_f[tid] = o;
-            }
-        }
-        q4_sync(it);
+    const float wmx = q4_warp_max(it, local_mx);
+    if (lane == 0) {
+        red_f[wid] = wmx;
     }
-    const float amax  = red_f[0];
+    q4_sync(it);
+    float amax = 0.0f;
+    for (int w = 0; w < nw; ++w) {
+        if (red_f[w] > amax) {
+            amax = red_f[w];
+        }
+    }
     const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
 
@@ -129,11 +150,11 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
     const int k4_n      = K >> 2;
     int32_t   local_sum = 0;
     for (int k4 = tid; k4 < k4_n; k4 += NT) {
-        const int   b  = k4 << 2;
-        const float v0 = s[b + 0] * inv_s;
-        const float v1 = s[b + 1] * inv_s;
-        const float v2 = s[b + 2] * inv_s;
-        const float v3 = s[b + 3] * inv_s;
+        const int     b  = k4 << 2;
+        const float   v0 = s[b + 0] * inv_s;
+        const float   v1 = s[b + 1] * inv_s;
+        const float   v2 = s[b + 2] * inv_s;
+        const float   v3 = s[b + 3] * inv_s;
         const int32_t q0 = q4k_fitq_clamp_i8(v0);
         const int32_t q1 = q4k_fitq_clamp_i8(v1);
         const int32_t q2 = q4k_fitq_clamp_i8(v2);
@@ -152,19 +173,24 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
         }
     }
 
+    // Exact int32 warp/sub-group sum reduction (1 barrier instead of 8)
+    int32_t wsum = local_sum;
+    for (int off = Q4_WARP >> 1; off > 0; off >>= 1) {
+        wsum += q4_shfl_xor(it, wsum, off);
+    }
     int32_t * const red_i = reinterpret_cast<int32_t *>(red_f);
     q4_sync(it);
-    red_i[tid] = local_sum;
-    q4_sync(it);
-    for (int off = NT >> 1; off > 0; off >>= 1) {
-        if (tid < off) {
-            red_i[tid] += red_i[tid + off];
-        }
-        q4_sync(it);
+    if (lane == 0) {
+        red_i[wid] = wsum;
     }
+    q4_sync(it);
     if (tid == 0) {
+        int32_t total = 0;
+        for (int w = 0; w < nw; ++w) {
+            total += red_i[w];
+        }
         *scale_out = scale;
-        *sum_out   = red_i[0];
+        *sum_out   = total;
     }
 }
 

@@ -333,7 +333,9 @@ Q4_DEV void q4k_fitq_dp4a_strip_run(const q4_item & it, int32_t * red_i, const u
                 part_i32[((int64_t) ks_idx * total_rows + rid) * N + log_r0 + r] = sum;
             }
         }
-        q4_sync(it);
+        if (ti + 1 < tc_n) {
+            q4_sync(it);
+        }
     }
 }
 
@@ -452,6 +454,70 @@ Q4_DEV void q4k_fitq_a8_finalize(const q4_item & it, unsigned char * lds, const 
         const int32_t log_blk = (d.row_block > 0) ? (log_r0 / d.row_block) : 0;
         const int32_t raw_blk = (d.rows_map != nullptr) ? d.rows_map[log_blk] : log_blk;
         const int32_t raw_r0  = (d.row_block > 0) ? (raw_blk * d.row_block + (log_r0 - log_blk * d.row_block)) : log_r0;
+
+        // Fast path for the common rot_out == NT == 128 case: stages h = 1, 2, 4, 8 run in sub-group registers
+        // via q4_shfl_xor (valid for all Q4_WARP >= 16), cutting barriers from 9 down to 4 with bit-identical math.
+        if (a.blk_rows == NT && d.rot_out == NT) {
+            float v = 0.0f;
+            if (a.part_i32 != nullptr) {
+                const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+                const bool             is_plain  = (d.code < 0);
+                const float            centre_s8 = (is_plain ? 128.0f : ((float) d.centre256 * (1.0f / 256.0f))) - 128.0f;
+                const float            unit      = is_plain ? 1.0f : d.unit;
+                const float            xs        = a.x_scale[x_rid];
+                const float            xsum_f    = (float) a.x_sum[x_rid];
+                const float            us        = unit * xs;
+                int32_t                dot       = 0;
+                for (int32_t s = 0; s < a.ks; ++s) {
+                    dot += a.part_i32[((int64_t) s * a.total_rows + rid) * N + log_r0 + tid];
+                }
+                const float sr = q4_f16_to_f32(s_row_ptr[raw_r0 + tid]);
+                v              = ((float) dot - centre_s8 * xsum_f) * (us * sr);
+            } else {
+                v = a.part_f32[(int64_t) rid * N + log_r0 + tid];
+            }
+            const float o1 = q4_shfl_xor(it, v, 1);
+            v              = (tid & 1) ? (o1 - v) : (v + o1);
+            const float o2 = q4_shfl_xor(it, v, 2);
+            v              = (tid & 2) ? (o2 - v) : (v + o2);
+            const float o4 = q4_shfl_xor(it, v, 4);
+            v              = (tid & 4) ? (o4 - v) : (v + o4);
+            const float o8 = q4_shfl_xor(it, v, 8);
+            v              = (tid & 8) ? (o8 - v) : (v + o8);
+            y_lds[tid]     = v;
+            q4_sync(it);
+
+            constexpr int32_t half_b = NT >> 1;
+            for (int32_t h = 16; h < NT; h <<= 1) {
+                if (tid < half_b) {
+                    const int32_t lo = tid & (h - 1);
+                    const int32_t i0 = ((tid - lo) << 1) + lo;
+                    const int32_t i1 = i0 + h;
+                    const float   u  = y_lds[i0];
+                    const float   w  = y_lds[i1];
+                    y_lds[i0]        = u + w;
+                    y_lds[i1]        = u - w;
+                }
+                q4_sync(it);
+            }
+            const float            inv_sqrt  = q4k_fitq_inv_sqrt_pow2(NT);
+            const uint32_t * const out_signs =
+                d.off_out_signs != UINT64_MAX ? reinterpret_cast<const uint32_t *>(base + d.off_out_signs) : nullptr;
+            float out = y_lds[tid] * inv_sqrt;
+            if (out_signs != nullptr) {
+                const int32_t  b  = raw_r0 + tid;
+                const uint32_t sw = out_signs[b >> 5];
+                if ((sw >> (b & 31)) & 1u) {
+                    out = -out;
+                }
+            }
+            if (use_mm_epi) {
+                q4k_fitq_store_epi(a.mm, log_r0 + tid, out_col, out);
+            } else {
+                a.y[(int64_t) out_col * a.ldy + log_r0 + tid] = out;
+            }
+            return;
+        }
 
         if (a.part_i32 != nullptr) {
             const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
