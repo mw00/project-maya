@@ -42,7 +42,7 @@ typedef uint32_t q4_attnpf_v4u __attribute__((ext_vector_type(4)));
 #define Q4_ATTNPF_PSTR 40   // 32 + 8 halfs (16-byte aligned)
 #define Q4_ATTNPF_VSTR 40   // 32 + 8 halfs for transposed Vt[256][40] (16-byte aligned)
 
-template <bool Q_SPLIT>
+template <bool Q_SPLIT, bool FAST_P = false>
 constexpr size_t q4k_attn_pf_lds() {
 #if defined(Q4_GPU_HIP)
     // AMD wave32 WMMA keeps Q_hi in registers; KV_f16 holds K[32][264] or Vt[256][40] (10240 halfs),
@@ -56,9 +56,10 @@ constexpr size_t q4k_attn_pf_lds() {
            (size_t) (Q4_ATTNPF_BK * 3 + Q4_ATTNPF_BQ * 3 + Q4_ATTNPF_BQ * 3 + 4) * sizeof(int32_t) +
            (size_t) Q4_ATTNPF_BK + (size_t) (2 * Q4_ATTNPF_BK + Q4_ATTNPF_BQ) * sizeof(void *) + 160u;
 #else
-    // Q_hi[32][264] (+ Q_lo[32][264] if Q_SPLIT) + KV_f16[32][264] + P_hi[32][40] + P_lo[32][40] + wbuf + scalars
+    // Q_hi[32][264] (+ Q_lo[32][264] if Q_SPLIT) + KV_f16[32][264] + P_hi[32][40] (+ P_lo if Q_SPLIT || !FAST_P)
     constexpr int n_qkv = Q_SPLIT ? 3 : 2;
-    return (size_t) (n_qkv * Q4_ATTNPF_BM * Q4_ATTNPF_QSTR + 2 * Q4_ATTNPF_BM * Q4_ATTNPF_PSTR) * sizeof(uint16_t) +
+    constexpr int n_p   = (Q_SPLIT || !FAST_P) ? 2 : 1;
+    return (size_t) (n_qkv * Q4_ATTNPF_BM * Q4_ATTNPF_QSTR + n_p * Q4_ATTNPF_BM * Q4_ATTNPF_PSTR) * sizeof(uint16_t) +
            (size_t) (8 * 256 + 3 * Q4_ATTNPF_BM) * sizeof(float) +
            (size_t) (Q4_ATTNPF_BK * 3 + Q4_ATTNPF_BQ * 3 + Q4_ATTNPF_BQ + 4) * sizeof(int32_t) +
            (size_t) (2 * Q4_ATTNPF_BK) * sizeof(void *) + 128u;
@@ -67,6 +68,7 @@ constexpr size_t q4k_attn_pf_lds() {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
+template <bool FAST_P = false>
 Q4_DEV void q4k_attnpf_load_kv_row(uint16_t * dst_row, const uint8_t * src_row, uint32_t kt, int b) {
     // b in [0..7]: loads 32 elements [b*32 .. b*32+31] into dst_row + b*32
     __half * out = reinterpret_cast<__half *>(dst_row) + b * 32;
@@ -81,14 +83,26 @@ Q4_DEV void q4k_attnpf_load_kv_row(uint16_t * dst_row, const uint8_t * src_row, 
     }
     if (kt == q4a_kv_q8_0) {
         const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
-        const float      d    = __half2float(__ushort_as_half(bp16[0]));
         __half2 *        o2   = reinterpret_cast<__half2 *>(out);
-        Q4_UNROLL
-        for (int j = 0; j < 16; ++j) {
-            const uint16_t p = bp16[1 + j];
-            const int      x0 = (int) (int8_t) (p & 0xffu);
-            const int      x1 = (int) (int8_t) (p >> 8);
-            o2[j]             = __floats2half2_rn((float) x0 * d, (float) x1 * d);
+        if constexpr (FAST_P) {
+            const __half2 dh2   = __half2half2(__ushort_as_half(bp16[0]));
+            const __half2 c1152 = __float2half2_rn(1152.0f);
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t u  = (uint32_t) bp16[1 + j] ^ 0x8080u;
+                const uint32_t hb = __byte_perm(u, 0x0064u, 0x4140u);
+                const __half2  h2 = *reinterpret_cast<const __half2 *>(&hb);
+                o2[j]             = __hmul2(__hsub2(h2, c1152), dh2);
+            }
+        } else {
+            const float d = __half2float(__ushort_as_half(bp16[0]));
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                const uint16_t p  = bp16[1 + j];
+                const int      x0 = (int) (int8_t) (p & 0xffu);
+                const int      x1 = (int) (int8_t) (p >> 8);
+                o2[j]             = __floats2half2_rn((float) x0 * d, (float) x1 * d);
+            }
         }
     } else if (kt == q4a_kv_f16) {
         const uint4 * s4 = reinterpret_cast<const uint4 *>(src_row + b * 64);
@@ -783,7 +797,7 @@ Q4_DEV void q4k_attnpf_sm80_tile(const q4_item & it, const q4a_attn & a, uint32_
 
 #endif  // __CUDA_ARCH__ >= 800
 
-template <int NT, bool Q_SPLIT>
+template <int NT, bool Q_SPLIT, bool FAST_P = false>
 Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
     static_assert(NT == Q4_ATTNPF_NT, "q4k_attn_pf: NT is 256");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1190,12 +1204,13 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
     const float    ninf = q4k_ninf();
 
     // Carve SMEM (16-byte aligned)
-    unsigned char *  p      = lds;
-    uint16_t *       Q_hi   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
-    uint16_t *       Q_lo   = Q_SPLIT ? q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR) : nullptr;
-    uint16_t *       KV_f16 = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
-    uint16_t *       P_hi   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR);
-    uint16_t *       P_lo   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR);
+    constexpr bool   use_p_lo = Q_SPLIT || !FAST_P;
+    unsigned char *  p        = lds;
+    uint16_t *       Q_hi     = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
+    uint16_t *       Q_lo     = Q_SPLIT ? q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR) : nullptr;
+    uint16_t *       KV_f16   = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_QSTR);
+    uint16_t *       P_hi     = q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR);
+    uint16_t *       P_lo     = use_p_lo ? q4_lds_take<uint16_t>(p, (size_t) Q4_ATTNPF_BM * Q4_ATTNPF_PSTR) : nullptr;
     float *          wbuf   = q4_lds_take<float>(p, 8u * 256u);
     float *          row_m  = q4_lds_take<float>(p, Q4_ATTNPF_BM);
     float *          row_l  = q4_lds_take<float>(p, Q4_ATTNPF_BM);
@@ -1325,7 +1340,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
             q4_sync(it);
 
             // 1. Load K_hi[32][256] into KV_f16
-            q4k_attnpf_load_kv_row(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, kr[tid >> 3], kt, tid & 7);
+            q4k_attnpf_load_kv_row<FAST_P>(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, kr[tid >> 3], kt, tid & 7);
             q4_sync(it);
 
             // 2. QK^T via split-K=2 WMMA -> wbuf[warp][256]
@@ -1380,7 +1395,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
             q4_sync(it);
 
             // 3. Load V_hi[32][256] into KV_f16 (K is no longer needed!)
-            q4k_attnpf_load_kv_row(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, vr[tid >> 3], kt, tid & 7);
+            q4k_attnpf_load_kv_row<FAST_P>(KV_f16 + (tid >> 3) * Q4_ATTNPF_QSTR, vr[tid >> 3], kt, tid & 7);
 
             // 4. Online softmax in FP32 -> FP22 P (P_hi + P_lo)
             {
@@ -1429,9 +1444,11 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                     }
                     const float  ps = pv * 32768.0f;
                     const __half ph = __float2half_rn(ps);
-                    const __half pl = __float2half_rn((ps - __half2float(ph)) * 2048.0f);
                     reinterpret_cast<__half *>(P_hi + r * Q4_ATTNPF_PSTR)[lane] = ph;
-                    reinterpret_cast<__half *>(P_lo + r * Q4_ATTNPF_PSTR)[lane] = pl;
+                    if constexpr (use_p_lo) {
+                        const __half pl = __float2half_rn((ps - __half2float(ph)) * 2048.0f);
+                        reinterpret_cast<__half *>(P_lo + r * Q4_ATTNPF_PSTR)[lane] = pl;
+                    }
                     if (lane == 0) {
                         row_m[r] = m_new;
                         row_l[r] = row_l[r] * alpha + l_tile;
@@ -1441,12 +1458,12 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
             }
             q4_sync(it);
 
-            // 5. FP22 PV via 8-warp WMMA: warp owns d = warp*32 .. warp*32+31 across all 32 rows
+            // 5. PV via 8-warp WMMA: warp owns d = warp*32 .. warp*32+31 across all 32 rows
             {
                 const int      d_base  = warp * 32;
                 float *        wb      = wbuf + warp * 256;
                 const __half * ph_base = reinterpret_cast<const __half *>(P_hi);
-                const __half * pl_base = reinterpret_cast<const __half *>(P_lo);
+                const __half * pl_base = use_p_lo ? reinterpret_cast<const __half *>(P_lo) : nullptr;
                 const __half * v_base  = reinterpret_cast<const __half *>(KV_f16);
 
                 Q4_UNROLL
@@ -1458,26 +1475,34 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                     Q4_UNROLL
                     for (int rm = 0; rm < 2; ++rm) {
                         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa0, fa1;
-                        wmma::fragment<wmma::accumulator, 16, 16, 16, float>                acc_hi, acc_lo;
+                        wmma::fragment<wmma::accumulator, 16, 16, 16, float>                acc_hi;
                         wmma::fill_fragment(acc_hi, 0.0f);
-                        wmma::fill_fragment(acc_lo, 0.0f);
 
                         wmma::load_matrix_sync(fa0, ph_base + (rm * 16) * Q4_ATTNPF_PSTR + 0, Q4_ATTNPF_PSTR);
                         wmma::load_matrix_sync(fa1, ph_base + (rm * 16) * Q4_ATTNPF_PSTR + 16, Q4_ATTNPF_PSTR);
                         wmma::mma_sync(acc_hi, fa0, fb0, acc_hi);
                         wmma::mma_sync(acc_hi, fa1, fb1, acc_hi);
 
-                        wmma::load_matrix_sync(fa0, pl_base + (rm * 16) * Q4_ATTNPF_PSTR + 0, Q4_ATTNPF_PSTR);
-                        wmma::load_matrix_sync(fa1, pl_base + (rm * 16) * Q4_ATTNPF_PSTR + 16, Q4_ATTNPF_PSTR);
-                        wmma::mma_sync(acc_lo, fa0, fb0, acc_lo);
-                        wmma::mma_sync(acc_lo, fa1, fb1, acc_lo);
+                        if constexpr (use_p_lo) {
+                            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_lo;
+                            wmma::fill_fragment(acc_lo, 0.0f);
+                            wmma::load_matrix_sync(fa0, pl_base + (rm * 16) * Q4_ATTNPF_PSTR + 0, Q4_ATTNPF_PSTR);
+                            wmma::load_matrix_sync(fa1, pl_base + (rm * 16) * Q4_ATTNPF_PSTR + 16, Q4_ATTNPF_PSTR);
+                            wmma::mma_sync(acc_lo, fa0, fb0, acc_lo);
+                            wmma::mma_sync(acc_lo, fa1, fb1, acc_lo);
 
-                        Q4_UNROLL
-                        for (int t = 0; t < acc_hi.num_elements; ++t) {
-                            acc_hi.x[t] = (acc_hi.x[t] + acc_lo.x[t] * (1.0f / 2048.0f)) * (1.0f / 32768.0f);
+                            Q4_UNROLL
+                            for (int t = 0; t < acc_hi.num_elements; ++t) {
+                                acc_hi.x[t] = (acc_hi.x[t] + acc_lo.x[t] * (1.0f / 2048.0f)) * (1.0f / 32768.0f);
+                            }
+                        } else {
+                            Q4_UNROLL
+                            for (int t = 0; t < acc_hi.num_elements; ++t) {
+                                acc_hi.x[t] = acc_hi.x[t] * (1.0f / 32768.0f);
+                            }
                         }
                         wmma::store_matrix_sync(wb, acc_hi, 16, wmma::mem_row_major);
-                        q4_sync(it);
+                        __syncwarp();
 
                         Q4_UNROLL
                         for (int k = 0; k < 8; ++k) {
@@ -1485,7 +1510,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                             const int r      = rm * 16 + (idx >> 4);
                             o_reg[rm][cn][k] = o_reg[rm][cn][k] * row_a[r] + wb[idx];
                         }
-                        q4_sync(it);
+                        __syncwarp();
                     }
                 }
 
@@ -2063,6 +2088,6 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
 #endif
 }
 
-bool q4g_attn_pf_supported(const q4a_attn & a);
-void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a);
+bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2 = false);
+void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2 = false);
 void q4g_attn_pf_check();

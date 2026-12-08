@@ -1660,7 +1660,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
         pf_span pf(*this, l, PF_QSA_SEL, a.sel.seq.T_cap > 8);
-        if (tls().prompt_fast && gemmtc_ && a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel)) {
+        const bool qsa_tc_base =
+            tls().prompt_fast && gemmtc_ && a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel, false);
+        const bool qsa_tc_k2 = !qsa_tc_base && tls().prompt_fast && gemmtc_ && tls().kernels2 &&
+                               a.sel.seq.T_cap > 8 && q4g_qsa_tc_supported(a.sel, true);
+        if (qsa_tc_base || qsa_tc_k2) {
+            if (qsa_tc_k2) {
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+            }
             const uint64_t need_f = (uint64_t) a.sel.seq.T_cap * (uint64_t) a.sel.ld_score;
             const uint64_t req_w  = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
@@ -1686,8 +1694,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_attn_fast(st(l), a);
             return;
         }
-        if (tls().prompt_fast && gemmtc_ && q4g_attn_pf_supported(a)) {
-            q4g_attn_pf(st(l), a);
+        if (tls().prompt_fast && gemmtc_ && q4g_attn_pf_supported(a, tls().kernels2)) {
+            if (tls().kernels2 && a.kv.kv_type != q4a_kv_f32) {
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+            }
+            q4g_attn_pf(st(l), a, tls().kernels2);
             return;
         }
         q4g_attn(st(l), a);
