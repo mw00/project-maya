@@ -83,20 +83,21 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_wmma_entry(const q4a_tc_g
 #endif
 }
 
-template <int BM, int BN>
+template <int BM, int BN, bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_v70_bf16_entry(const q4a_tc_gemm a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_tc_hgemm_v70_bf16<BM, BN>(q4_item(), lds, a);
+    q4k_tc_hgemm_v70_bf16<BM, BN, IS_I8>(q4_item(), lds, a);
 #else
     (void) a;
 #endif
 }
 
+template <bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_v70_bf16_entry(const q4a_tc_gemm a, const float * xn, int ldx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_tc_mix4_v70_bf16(q4_item(), lds, a, xn, ldx);
+    q4k_tc_mix4_v70_bf16<IS_I8>(q4_item(), lds, a, xn, ldx);
 #else
     (void) a;
     (void) xn;
@@ -104,11 +105,12 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_v70_bf16_entry(const q4a_
 #endif
 }
 
+template <bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hc_down_v70_bf16_entry(
     const q4a_mm a0, const q4a_mm a1, const uint16_t * x16, const float * inv_cs, int32_t ldk) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_tc_hc_down_v70_bf16(q4_item(), lds, a0, a1, x16, inv_cs, ldk);
+    q4k_tc_hc_down_v70_bf16<IS_I8>(q4_item(), lds, a0, a1, x16, inv_cs, ldk);
 #else
     (void) a0;
     (void) a1;
@@ -131,32 +133,31 @@ bool q4g_tc_v70_bf16_capable() {
         }
     }
     const q4g_device_info di = q4g_query_device(dev);
-    bool                  ok =
-        (di.caps.cc == 70) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_hgemm_v70_bf16_entry<128, 128>, 70,
-                                    q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_hgemm_v70_bf16_entry<128, 64>, 70,
-                                    q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_hgemm_v70_bf16_entry<64, 128>, 70,
-                                    q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_hgemm_v70_bf16_entry<64, 64>, 70,
-                                    q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_mix4_v70_bf16_entry, 70, q4k_tc_v70_mix4_bf16_lds()) &&
-        q4g_cuda_kernel_capable_dev(dev, &q4k_tc_hc_down_v70_bf16_entry, 70, q4k_tc_v70_hc_down_bf16_lds());
-    if (ok) {
-        Q4G(FuncAttributes) a0{}, a1{}, a2{}, a3{}, am{}, ad{};
-        if (Q4G(FuncGetAttributes)(&a0, &q4k_tc_hgemm_v70_bf16_entry<128, 128>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a1, &q4k_tc_hgemm_v70_bf16_entry<128, 64>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a2, &q4k_tc_hgemm_v70_bf16_entry<64, 128>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a3, &q4k_tc_hgemm_v70_bf16_entry<64, 64>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&am, &q4k_tc_mix4_v70_bf16_entry) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&ad, &q4k_tc_hc_down_v70_bf16_entry) != Q4G(Success) ||
-            a0.binaryVersion != 70 || a1.binaryVersion != 70 || a2.binaryVersion != 70 ||
-            a3.binaryVersion != 70 || am.binaryVersion != 70 || ad.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            ok = false;
+    auto check_v70 = [&](const void * fn, size_t sm) {
+        if (!q4g_cuda_kernel_capable_dev(dev, fn, 70, sm)) {
+            return false;
         }
-    }
+        Q4G(FuncAttributes) attr{};
+        if (Q4G(FuncGetAttributes)(&attr, fn) != Q4G(Success) || attr.binaryVersion != 70) {
+            (void) Q4G(GetLastError)();
+            return false;
+        }
+        return true;
+    };
+    const bool ok =
+        (di.caps.cc == 70) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, false>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, false>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, false>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, false>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
+        check_v70((const void *) &q4k_tc_mix4_v70_bf16_entry<false>, q4k_tc_v70_mix4_bf16_lds()) &&
+        check_v70((const void *) &q4k_tc_hc_down_v70_bf16_entry<false>, q4k_tc_v70_hc_down_bf16_lds()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, true>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, true>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, true>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
+        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, true>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
+        check_v70((const void *) &q4k_tc_mix4_v70_bf16_entry<true>, q4k_tc_v70_mix4_bf16_lds()) &&
+        check_v70((const void *) &q4k_tc_hc_down_v70_bf16_entry<true>, q4k_tc_v70_hc_down_bf16_lds());
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -164,8 +165,15 @@ bool q4g_tc_v70_bf16_capable() {
 }
 
 bool q4g_tc_bf16_direct_ok(const q4_wdesc & w) {
-    return w.type == q4::T_BF16 && w.data != nullptr && w.n_in > 0 && (w.n_in % 32) == 0 &&
-           ((uintptr_t) w.data & 15u) == 0u && (w.row_bytes & 15u) == 0u;
+    if (w.type == q4::T_BF16) {
+        return w.data != nullptr && w.n_in > 0 && (w.n_in % 32) == 0 &&
+               ((uintptr_t) w.data & 15u) == 0u && (w.row_bytes & 15u) == 0u;
+    }
+    if (w.type == q4::T_I8G128) {
+        return w.data != nullptr && w.n_in > 0 && (w.n_in % 128) == 0 &&
+               ((uintptr_t) w.data & 7u) == 0u && (w.row_bytes & 7u) == 0u;
+    }
+    return false;
 }
 
 bool q4g_tc_ampere_supported() {
@@ -284,6 +292,7 @@ q4g_tc_tile q4g_tc_pick_tile(int m, int n, int n_cu, bool allow_128x128) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 void q4g_tc_launch_hgemm_v70_bf16(q4g_stream_t s, const q4a_tc_gemm & g, int n_cu) {
     const int   eff_cu = n_cu > 0 ? n_cu : 32;
+    const bool  is_i8  = (g.mm.w.type == q4::T_I8G128);
     q4g_tc_tile tile   = q4g_tc_pick_tile(g.n_rows, g.mm.T, eff_cu, true);
     // Avoid halving BM (which doubles x16 HBM reads) when BM=128, BN=64 already covers >= half the device units.
     if (tile.bm == 64 && tile.bn == 64 && g.n_rows >= 128 && g.mm.T >= 128 &&
@@ -291,22 +300,22 @@ void q4g_tc_launch_hgemm_v70_bf16(q4g_stream_t s, const q4a_tc_gemm & g, int n_c
         tile = {128, 64};
     }
     if (tile.bm == 128 && tile.bn == 128) {
-        auto *       k  = &q4k_tc_hgemm_v70_bf16_entry<128, 128>;
+        auto *       k  = is_i8 ? &q4k_tc_hgemm_v70_bf16_entry<128, 128, true> : &q4k_tc_hgemm_v70_bf16_entry<128, 128, false>;
         const size_t sm = q4k_tc_v70_hgemm_bf16_lds<128, 128>();
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 127) / 128), 1u);
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else if (tile.bm == 128 && tile.bn == 64) {
-        auto *       k  = &q4k_tc_hgemm_v70_bf16_entry<128, 64>;
+        auto *       k  = is_i8 ? &q4k_tc_hgemm_v70_bf16_entry<128, 64, true> : &q4k_tc_hgemm_v70_bf16_entry<128, 64, false>;
         const size_t sm = q4k_tc_v70_hgemm_bf16_lds<128, 64>();
         const dim3   gr((unsigned) ((g.n_rows + 127) / 128), (unsigned) ((g.mm.T + 63) / 64), 1u);
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else if (tile.bm == 64 && tile.bn == 128) {
-        auto *       k  = &q4k_tc_hgemm_v70_bf16_entry<64, 128>;
+        auto *       k  = is_i8 ? &q4k_tc_hgemm_v70_bf16_entry<64, 128, true> : &q4k_tc_hgemm_v70_bf16_entry<64, 128, false>;
         const size_t sm = q4k_tc_v70_hgemm_bf16_lds<64, 128>();
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 127) / 128), 1u);
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
     } else {
-        auto *       k  = &q4k_tc_hgemm_v70_bf16_entry<64, 64>;
+        auto *       k  = is_i8 ? &q4k_tc_hgemm_v70_bf16_entry<64, 64, true> : &q4k_tc_hgemm_v70_bf16_entry<64, 64, false>;
         const size_t sm = q4k_tc_v70_hgemm_bf16_lds<64, 64>();
         const dim3   gr((unsigned) ((g.n_rows + 63) / 64), (unsigned) ((g.mm.T + 63) / 64), 1u);
         Q4_LAUNCH(k, gr, dim3((unsigned) Q4_TC_NT), sm, s, g);
@@ -588,7 +597,8 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         wa.row_off = r0;
         wa.n_rows  = nr;
         wa.ldk     = ldk;
-        const bool w_split = fp22 && !q4g_tc_w_exact_f16(a.w.type) && !(kernels2 && a.w.type == q4::T_BF16);
+        const bool w_split =
+            fp22 && !q4g_tc_w_exact_f16(a.w.type) && !(kernels2 && (a.w.type == q4::T_BF16 || a.w.type == q4::T_I8G128));
         wa.w16             = b.w16;
         wa.w16_lo          = w_split ? b.w16_lo : nullptr;
         wa.inv_wr          = b.inv_wr;
@@ -625,7 +635,8 @@ bool q4g_hc_down_v70_bf16_supported(const q4a_mm & a0, const q4a_mm & a1) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     return a0.cols == nullptr && a0.tiles == nullptr && a1.cols == nullptr && a1.tiles == nullptr &&
            a0.T > 0 && a1.T == a0.T && a0.x != nullptr && a1.x == a0.x && a1.ldx == a0.ldx &&
-           a0.w.n_in == a1.w.n_in && a0.w.n_out > 0 && a1.w.n_out > 0 && a1.w.n_out <= 16 &&
+           a0.w.n_in == a1.w.n_in && a0.w.type == a1.w.type &&
+           a0.w.n_out > 0 && a1.w.n_out > 0 && a1.w.n_out <= 16 &&
            q4g_tc_bf16_direct_ok(a0.w) && q4g_tc_bf16_direct_ok(a1.w) && q4g_tc_v70_bf16_capable();
 #else
     (void) a0;
@@ -651,7 +662,9 @@ void q4g_hc_down_v70_bf16(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, 
     Q4G_CHECK(Q4G(GetLastError)());
     const dim3   gr((unsigned) ((a0.w.n_out + 127) / 128), (unsigned) ((a0.T + 63) / 64), 1u);
     const size_t sm = q4k_tc_v70_hc_down_bf16_lds();
-    Q4_LAUNCH((&q4k_tc_hc_down_v70_bf16_entry), gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, b.x16, b.inv_cs, ldk);
+    auto *       kd = (a0.w.type == q4::T_I8G128) ? &q4k_tc_hc_down_v70_bf16_entry<true>
+                                                  : &q4k_tc_hc_down_v70_bf16_entry<false>;
+    Q4_LAUNCH(kd, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, b.x16, b.inv_cs, ldk);
     Q4G_CHECK(Q4G(GetLastError)());
 #else
     (void) s;
@@ -787,7 +800,9 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
             if (use_v70_bf16) {
                 const dim3   grid128((unsigned) a.n_embd / 32, (unsigned) (ts + 127) / 128);
                 const size_t sm = q4k_tc_v70_mix4_bf16_lds();
-                Q4_LAUNCH((&q4k_tc_mix4_v70_bf16_entry), grid128, dim3(Q4_TC_NT), sm, s, ga, xn, a.ldx);
+                auto *       km = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_v70_bf16_entry<true>
+                                                                : &q4k_tc_mix4_v70_bf16_entry<false>;
+                Q4_LAUNCH(km, grid128, dim3(Q4_TC_NT), sm, s, ga, xn, a.ldx);
             } else if (q4g_tc_ampere_supported()) {
                 constexpr size_t sm = 2 * (128 + 64) * Q4_TC_BK * sizeof(uint16_t);
                 auto *           k  = &q4k_tc_mix4_entry;
@@ -881,24 +896,22 @@ void q4g_gemm_tc_check() {
     q4g_check_kernel(&q4k_tc_hgemm_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm<128,64>");
     q4g_check_kernel(&q4k_tc_hgemm_entry<64, 128>, Q4_TC_NT, "q4k_tc_hgemm<64,128>");
     if (q4g_tc_v70_bf16_capable()) {
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128>,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64>,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128>,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64>,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_mix4_v70_bf16_entry,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_tc_hc_down_v70_bf16_entry,
-                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        q4g_check_kernel(&q4k_tc_hgemm_v70_bf16_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_v70_bf16<128,128>");
-        q4g_check_kernel(&q4k_tc_hgemm_v70_bf16_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_v70_bf16<128,64>");
-        q4g_check_kernel(&q4k_tc_hgemm_v70_bf16_entry<64, 128>, Q4_TC_NT, "q4k_tc_hgemm_v70_bf16<64,128>");
-        q4g_check_kernel(&q4k_tc_hgemm_v70_bf16_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm_v70_bf16<64,64>");
-        q4g_check_kernel(&q4k_tc_mix4_v70_bf16_entry, Q4_TC_NT, "q4k_tc_mix4_v70_bf16");
-        q4g_check_kernel(&q4k_tc_hc_down_v70_bf16_entry, Q4_TC_NT, "q4k_tc_hc_down_v70_bf16");
+        auto prep = [](const void * fn, const char * nm) {
+            (void) Q4G(FuncSetAttribute)(fn, Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+            q4g_check_kernel(fn, Q4_TC_NT, nm);
+        };
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, false>, "q4k_tc_hgemm_v70_bf16<128,128>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, false>, "q4k_tc_hgemm_v70_bf16<128,64>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, false>, "q4k_tc_hgemm_v70_bf16<64,128>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, false>, "q4k_tc_hgemm_v70_bf16<64,64>");
+        prep((const void *) &q4k_tc_mix4_v70_bf16_entry<false>, "q4k_tc_mix4_v70_bf16");
+        prep((const void *) &q4k_tc_hc_down_v70_bf16_entry<false>, "q4k_tc_hc_down_v70_bf16");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, true>, "q4k_tc_hgemm_v70_i8<128,128>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, true>, "q4k_tc_hgemm_v70_i8<128,64>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, true>, "q4k_tc_hgemm_v70_i8<64,128>");
+        prep((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, true>, "q4k_tc_hgemm_v70_i8<64,64>");
+        prep((const void *) &q4k_tc_mix4_v70_bf16_entry<true>, "q4k_tc_mix4_v70_i8");
+        prep((const void *) &q4k_tc_hc_down_v70_bf16_entry<true>, "q4k_tc_hc_down_v70_i8");
     }
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (q4g_gemm_tc_supported()) {

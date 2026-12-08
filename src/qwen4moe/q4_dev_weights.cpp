@@ -504,7 +504,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         p.ple_scale     = w.ple_scale;
     }
 
-    // ---- load-time dense INT8 (MAYA_Q4_GPU_DENSE8=on, default off): mark eligible raw 2-D BF16 tensors and
+    // ---- load-time dense INT8 (MAYA_Q4_GPU_DENSE8=auto|off|on; auto = on for FITQ, off for GGUF / --repeatable):
+    // mark eligible raw 2-D BF16 tensors and
     // update their device byte budget before placement so VRAM budgeting reflects the halved footprint.
     if (opt.dense8) {
         for (q4w_tensor & e : p.tensors) {

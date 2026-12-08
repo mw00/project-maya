@@ -1501,11 +1501,22 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->release(0, dm2, q4_mem::device);
     }
 
-    // DENSE8 (T_I8G128): default OFF when MAYA_Q4_GPU_DENSE8 is unset, plus bit-exact n_cu=36 vs 170 and T=1 vs T=4
-    // parity for both q4g_dec_i8g128 and q4g_hc_up_mix_i8g128.
+    // DENSE8 (T_I8G128): default AUTO when MAYA_Q4_GPU_DENSE8 is unset (ON for FITQ, OFF for GGUF, NEVER under
+    // --repeatable), plus bit-exact n_cu=36 vs 170 and T=1 vs T=4 parity for dec_i8g128, dec_i8g128_f32x,
+    // dec_mixed_v2_multi, and hc_up_mix_i8g128.
     if (std::getenv("MAYA_Q4_GPU_DENSE8") == nullptr) {
-        CHECK(!q4_gpu_dense8_env(), "DENSE8: MAYA_Q4_GPU_DENSE8 must default to off");
+        CHECK(q4_gpu_dense8_env() == q4_gpu_scale_mode::auto_mode,
+              "DENSE8: MAYA_Q4_GPU_DENSE8 must default to auto");
     }
+    CHECK(q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/false),
+          "DENSE8: auto must be active for FITQ models");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
+          "DENSE8: auto must be inactive for GGUF models");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/true) &&
+              !q4_gpu_dense8_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true) &&
+              !q4_gpu_dense8_active(q4_gpu_scale_mode::on, /*is_fitq=*/false, /*repeatable=*/true) &&
+              !q4_gpu_dense8_active(q4_gpu_scale_mode::off, /*is_fitq=*/true, /*repeatable=*/false),
+          "DENSE8: must never be active under --repeatable or when off");
     auto quant_bf16_to_i8g128 = [](const std::vector<uint16_t> & hw, int64_t n_out, int64_t n_in) {
         const uint64_t       rb = q4_i8g128_row_bytes(n_in);
         std::vector<uint8_t> out((size_t) n_out * (size_t) rb, 0u);
@@ -1617,6 +1628,53 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->sync(L);
         CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
               "dec_i8g128: T=1 vs T=4 tok0 must be bit-identical");
+
+        // Direct-FP32-x G32 decode path (q4g_dec_i8g128_f32x) & mixed BF16/T_I8G128 multi path:
+        // bit-identical n_cu=36 vs 170 and T=1 vs T=4, and accurate vs BF16 reference.
+        aq.y = dy1;
+        q4g_dec_i8g128_f32x(st, aq, 36);
+        aq.y = dy2;
+        q4g_dec_i8g128_f32x(st, aq, 170);
+        std::vector<float> f36(ref.size()), f170(ref.size());
+        ops->copy(L, f36.data(), dy1, ref.size() * 4);
+        ops->copy(L, f170.data(), dy2, ref.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(f36.data(), f170.data(), ref.size() * 4) == 0,
+              "dec_i8g128_f32x: n_cu=36 vs 170 must be bit-identical");
+        double f_max_rel = 0.0, f_sum_sq = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs((double) f36[i] - (double) ref[i]);
+            f_max_rel      = std::max(f_max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            f_sum_sq += d * d;
+        }
+        const double f_rms_rel = std::sqrt(f_sum_sq / std::max(1.0, ref_sq));
+        CHECK(f_rms_rel <= 1e-2 && f_max_rel <= 4e-2, "dec_i8g128_f32x: rms_rel %.3e max_rel %.3e", f_rms_rel,
+              f_max_rel);
+        q4a_mm af1 = aq;
+        af1.T      = 1;
+        af1.y      = dy2;
+        q4g_dec_i8g128_f32x(st, af1, 36);
+        std::vector<float> fy1((size_t) N_OUT);
+        ops->copy(L, fy1.data(), dy2, fy1.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(fy1.data(), f36.data(), fy1.size() * 4) == 0,
+              "dec_i8g128_f32x: T=1 vs T=4 tok0 must be bit-identical");
+
+        q4a_mm mix_ops[2] = {aref, aq};
+        mix_ops[0].y      = dy1;
+        mix_ops[1].y      = dy2;
+        q4g_dec_mixed_v2_multi(st, mix_ops, 2, 36);
+        std::vector<float> m0_36(ref.size()), m1_36(ref.size());
+        ops->copy(L, m0_36.data(), dy1, ref.size() * 4);
+        ops->copy(L, m1_36.data(), dy2, ref.size() * 4);
+        q4g_dec_mixed_v2_multi(st, mix_ops, 2, 170);
+        std::vector<float> m0_170(ref.size()), m1_170(ref.size());
+        ops->copy(L, m0_170.data(), dy1, ref.size() * 4);
+        ops->copy(L, m1_170.data(), dy2, ref.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(m0_36.data(), m0_170.data(), ref.size() * 4) == 0 &&
+                  std::memcmp(m1_36.data(), m1_170.data(), ref.size() * 4) == 0,
+              "dec_mixed_v2_multi: n_cu=36 vs 170 must be bit-identical");
 
         ops->release(0, dwb, q4_mem::device);
         ops->release(0, dwq, q4_mem::device);

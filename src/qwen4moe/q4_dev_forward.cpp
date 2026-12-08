@@ -633,8 +633,10 @@ struct runner {
             const int64_t nsh = L.up_sh.n_out;
             if (f.kernels2 && f.fast != 0 && T <= 8 &&
                 (L.gate_inp.type == q4::T_BF16 || L.gate_inp.type == q4::T_I8G128) &&
-                L.shexp_gate_inp.type == L.gate_inp.type && L.gate_sh.type == L.gate_inp.type &&
-                L.up_sh.type == L.gate_inp.type && L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E &&
+                (L.shexp_gate_inp.type == q4::T_BF16 || L.shexp_gate_inp.type == q4::T_I8G128) &&
+                (L.gate_sh.type == q4::T_BF16 || L.gate_sh.type == q4::T_I8G128) &&
+                (L.up_sh.type == q4::T_BF16 || L.up_sh.type == q4::T_I8G128) &&
+                L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E &&
                 L.gate_sh.n_in == d.E && L.up_sh.n_in == d.E) {
                 q4a_mm rg_gu[4] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
                                    mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1),
