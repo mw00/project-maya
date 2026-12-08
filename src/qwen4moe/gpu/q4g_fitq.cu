@@ -579,7 +579,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         uint64_t  w_i8_floats = 0;
         int32_t * w_i8_buf    = nullptr;
         constexpr int32_t hip_dense_tn = 128;  // N-tile width of dense128x128 (at least one full output tile)
-        if (use_hip_fused && a.T >= hip_dense_tn && (K & 127) == 0 &&
+        if (use_hip_fused && a.T >= hip_dense_tn && (K & 63) == 0 &&
             hip_smem_lim >= q4k_fitq_mma_amd_dense128x128_lds()) {
             const uint64_t need_w = q4g_fitq_align4((uint64_t) N * (uint64_t) (K / 4));
             if (scratch_floats >= need_w + (uint64_t) hip_dense_tn * per_row_act + 128ull) {
