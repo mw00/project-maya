@@ -3218,7 +3218,13 @@ Chi two_sample(const std::vector<int>& a, const std::vector<int>& b) {
 // (checkpoint 1, its last token fed again).  The two samples are compared with a chi-square test for four sampling
 // chains, the last with penalties (its drafts are the argmax: points); a p-value under 0.001 is a mismatch (exit 1).
 // The plain draws' two halves are the test's own reference.  A prompt whose next token is nearly certain is said: the
-// test then sees little
+// test then sees little.
+// The plain draws all come from ONE pass's row, the drafted rounds each from a window computed afresh.  Where a pass's
+// logits differ run to run (the PCIe lane: which of a token's experts the GPU computes is decided token by token, and
+// the GPU and the CPU round differently - an RTX 4070 Ti with Maya-XS saw a logit move 1.37 between two steps of the same
+// token, 0 with MAYA_DS4_STREAM=0), the two samples differ by that alone and a correct verify reads as a mismatch.
+// DS4_SAMPLER_FRESH=1: N plain draws more, each from a step computed afresh as the rounds' windows are, and the verdict
+// is theirs against the drafted rounds (the one row's draws against them, and against the fresh ones, said too)
 int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsigned long long seed) {
     if (m.draft_block() <= 0) {
         std::fprintf(stderr, "maya-ds4: --sampler-test needs the DSpark drafter (a pack with it, --dspark on)\n");
@@ -3271,8 +3277,17 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
         for (const auto& kv : seen) top = std::max(top, kv.second);
         long long first_kept = 0, no_draft = 0;
         bool drawn = false;
+        const bool fresh_on = std::getenv("DS4_SAMPLER_FRESH") != nullptr;
+        std::vector<int> fresh;   // (DS4_SAMPLER_FRESH) a plain draw a round, from a step computed afresh
         for (int i = 0; i < n; ++i) {
             const uint64_t ctr = (1ull << 32) + (uint64_t) i * 64;   // (apart from the plain draws' and each other's)
+            if (fresh_on) {
+                if (!back() || !m.step(y, true, err)) {
+                    std::fprintf(stderr, "maya-ds4: --sampler-test: %s\n", err.c_str());
+                    return 1;
+                }
+                fresh.push_back(m.sample(c.t, c.top_p, c.top_k, c.min_p, seed, (2ull << 32) + (uint64_t) i));
+            }
             std::vector<int> drafts;
             std::vector<float> conf;
             int acc = 0, next = -1;
@@ -3297,17 +3312,25 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
         const std::vector<int> h0(plain.begin(), plain.begin() + (long) (plain.size() / 2)),
             h1(plain.begin() + (long) (plain.size() / 2), plain.end());
         const Chi ref = two_sample(h0, h1);
-        const bool ok = x.p >= 1e-3;
+        const Chi fx = fresh_on ? two_sample(fresh, spec) : Chi{};
+        const bool ok = (fresh_on ? fx.p : x.p) >= 1e-3;
         ++cases;
         bad += !ok;
         std::printf("sampler-test T %.2f top_k %d top_p %.2f min_p %.2f%s: %zu plain draws of %zu tokens (the most drawn "
                     "%.0f%%%s), %zu drafted rounds (%s drafts, the first kept %lld times%s): chi-square %.1f over %d "
-                    "groups, p %.4f (the plain halves: p %.4f) - %s\n",
+                    "groups, p %.4f (the plain halves: p %.4f)%s\n",
                     c.t, c.top_k, c.top_p, c.min_p, c.pen_n > 0 ? " penalties" : "", plain.size(), seen.size(),
                     100.0 * top / (double) plain.size(), top > 0.95 * (double) plain.size() ? ": nearly certain" : "",
                     spec.size(), drawn ? "drawn" : "argmax", first_kept,
                     no_draft > 0 ? (", " + std::to_string(no_draft) + " without drafts").c_str() : "", x.x, x.groups,
-                    x.p, ref.p, ok ? "the same distribution" : "MISMATCH");
+                    x.p, ref.p, fresh_on ? "" : (ok ? " - the same distribution" : " - MISMATCH"));
+        if (fresh_on) {
+            const Chi fp = two_sample(fresh, plain);
+            std::printf("sampler-test   %zu plain draws each from a step computed afresh: against the drafted rounds "
+                        "chi-square %.1f over %d groups, p %.4f; against the one row's draws p %.4f (a low p: the passes' "
+                        "logits differ run to run) - %s\n",
+                        fresh.size(), fx.x, fx.groups, fx.p, fp.p, ok ? "the same distribution" : "MISMATCH");
+        }
         std::fflush(stdout);
     }
     m.set_penalties(0, 1.0f, 0.0f, 0.0f);
