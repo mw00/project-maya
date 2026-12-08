@@ -99,6 +99,7 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
 bool q4g_fitq_cu_dec_supported();
 bool q4g_fitq_tc_f16_supported();
 bool q4g_fitq_tc_f16_str72_supported();
+void q4g_fitq_prepare_imma(q4_gpu_caps * caps);
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
@@ -381,6 +382,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_ops_base::sync(l);
         pf_fold();
     }
+    q4_dev_info info(int dev) const override {
+        q4_dev_info di = q4g_ops_base::info(dev);
+        if (dev >= 0 && (size_t) dev < caps_.size()) {
+            di.caps.fitq_cu_dec       = caps_[(size_t) dev].gpu.fitq_cu_dec;
+            di.caps.fitq_tc_f16       = caps_[(size_t) dev].gpu.fitq_tc_f16;
+            di.caps.fitq_tc_f16_str72 = caps_[(size_t) dev].gpu.fitq_tc_f16_str72;
+            di.caps.fitq_imma_state   = caps_[(size_t) dev].gpu.fitq_imma_state;
+        }
+        return di;
+    }
     void reserve_fast(int dev, uint64_t floats) override {
         if ((size_t) dev >= q8_.size()) {
             q8_.resize((size_t) dev + 1, nullptr);
@@ -429,6 +440,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
                 Q4G_CHECK(Q4G(Memset)(fitq_[(size_t) dev], 0, (size_t) sk_f * sizeof(float)));
             }
+        }
+        if (dev >= 0 && (size_t) dev < caps_.size()) {
+            Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
+            q4g_fitq_prepare_imma(&caps_[(size_t) dev].gpu);
         }
     }
 
