@@ -4,7 +4,7 @@
 // sycl/q4s_fitq.cpp - Intel SYCL launchers for FITQ 1.0 kernels:
 //   - Canonical exact FP32 (--repeatable): gpu/q4k_fitq_canon.h
 //   - Fast A8 dp4a decode/verify & non-XMX fallback: gpu/q4k_fitq_rot_a8.h, gpu/q4k_fitq_dp4a.h
-//   - Fast Intel Xe2+ INT8 XMX prompt prefill (2-D dense T > 32 and grouped MoE tiles): sycl/q4s_fitq_xmx.h
+//   - Fast Intel Xe2+ INT8 XMX prompt & verify GEMM (T > caps->fitq_tc_min_t and grouped MoE tiles): sycl/q4s_fitq_xmx.h
 // Never uses Q4_WARP; sizes token chunks, split-K, and L2 swizzle from q4_gpu_caps.
 
 #include "q4s_ctx.h"
@@ -141,7 +141,9 @@ void q4s_fitq_launch_rot_a8(sycl::queue & q, const q4a_fitq_rot_a8 & ra, int32_t
         });
         return;
     }
-    const size_t smem = (caps != nullptr && caps->smem_per_block > 0u) ? caps->smem_per_block : 32768u;
+    const size_t smem = (caps != nullptr && caps->smem_per_block > 0u)
+                            ? caps->smem_per_block
+                            : (size_t) q.get_device().get_info<sycl::info::device::local_mem_size>();
     if constexpr (Q4_SYCL_SG == 16) {
         if (ra.K == 2048 && rot_in == 2048 && ra.xh == nullptr && smem >= q4s_fitq_rot2048_lds()) {
             const size_t gy = (ra.mode == 2) ? 64u : 1u;
@@ -325,8 +327,9 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
     const int32_t n_blocks = N / blk_rows;
     const int32_t n_strips = N / 16;
     // INT8 XMX produces bit-identical int32 dot products to dp4a and shares q4s_fitq_epi128_sg,
-    // so dense verify windows (T > 8, e.g. hc=4 T=12..32) and grouped MoE use XMX with exact off == mtp == on parity.
-    const bool    use_xmx    = q4s_fitq_xmx_ready(q, caps) && (a.tiles != nullptr || a.T > 8);
+    // so dense windows above caps->fitq_tc_min_t and grouped MoE use XMX with exact off == mtp == on parity.
+    const int32_t tc_min_t   = (caps != nullptr && caps->fitq_tc_min_t > 0) ? caps->fitq_tc_min_t : 8;
+    const bool    use_xmx    = (a.tiles != nullptr || a.T > tc_min_t) && q4s_fitq_xmx_ready(q, caps);
     const bool    xmx_direct = use_xmx && (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0));
     const bool    big_k      = K > q4k_fitq_a8_max_fused_k;
 
@@ -635,7 +638,8 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
 
         const bool use_slab128 = (ks == 1) && q4s_fitq_use_slab128(w.n_out, slots, rot_out, caps);
         if (use_slab128) {
-            const bool do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
+            const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
+            const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
             if (do_grp) {
                 q4a_fitq_moe_grp ga{};
                 ga.sel        = a.sel;
@@ -646,6 +650,7 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
                 ga.tn         = tn;
                 ga.k_il       = k_il;
                 ga.lsel       = a.lsel;
+                ga.max_grp    = tc_grp;
                 q4s_fitq_launch_moe_grp(q, ga);
             }
             q4a_fitq_dec dec{};
@@ -664,7 +669,6 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
             dec.lsel       = a.lsel;
             dec.mode       = 1;
             dec.shared_x   = is_shared ? 1 : 0;
-            const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
             q4s_fitq_launch_dec_slab128_tc(q, dec, tc_grp, (size_t) n_blocks, (size_t) slots);
             return;
         }
@@ -813,7 +817,8 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
 
         const bool use_slab_run = (ks == 1) && q4s_fitq_use_slab128(E, slots, rot_out, caps);
         if (use_slab_run) {
-            const bool do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
+            const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
+            const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
             if (do_grp) {
                 q4a_fitq_moe_grp ga{};
                 ga.sel        = a.sel;
@@ -824,6 +829,7 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
                 ga.tn         = tn;
                 ga.k_il       = k_il;
                 ga.lsel       = a.lsel;
+                ga.max_grp    = tc_grp;
                 q4s_fitq_launch_moe_grp(q, ga);
             }
             q4a_fitq_dec dec{};
@@ -842,7 +848,6 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
             dec.lsel       = a.lsel;
             dec.mode       = 1;
             dec.shared_x   = 0;
-            const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
             q4s_fitq_launch_dec_slab128_tc(q, dec, tc_grp, (size_t) n_blocks, (size_t) slots);
         } else {
             const bool use_blk128 = q4k_fitq_use_blk128(E, slots, ks, rot_out, caps);
@@ -1192,23 +1197,6 @@ void q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint
     }
 }
 
-uint64_t q4s_fitq_mm_min_floats(const q4a_mm & a, bool fast) {
-    const int32_t K       = a.w.n_in;
-    const int32_t N       = a.w.n_out;
-    const int32_t rot_out = a.w.fitq_rot_out > 1 ? a.w.fitq_rot_out : 1;
-    if (!fast) {
-        return a.tiles != nullptr ? (64ull * (uint64_t) K) : ((uint64_t) std::min<int32_t>(a.T, 64) * (uint64_t) K);
-    }
-    const bool     big_k     = K > q4k_fitq_a8_max_fused_k;
-    const uint64_t row_act   = q4s_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull;
-    const bool     no_part   = (rot_out <= 1) || (rot_out == 128 && (N & 127) == 0);
-    const uint64_t per_row   = row_act + (no_part ? 0ull : q4s_fitq_align4((uint64_t) N));
-    if (a.tiles != nullptr) {
-        return 64ull * per_row + 64ull;
-    }
-    return (uint64_t) std::min<int32_t>(a.T, 64) * per_row + 64ull;
-}
-
 void q4s_fitq_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fitq_rot_in>(q, q4k_fitq_nt, "q4s_fitq_rot_in");
     q4s_check_kernel<q4s_k_fitq_mm_canon<1>>(q, q4k_fitq_nt, "q4s_fitq_mm_canon<1>");
@@ -1239,4 +1227,5 @@ void q4s_fitq_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fitq_dec_slab128<8>>(q, q4s_fitq_slab128_nt, "q4s_fitq_dec_slab128<8>");
     q4s_check_kernel<q4s_k_fitq_moe_grp>(q, q4s_fitq_moe_grp_nt, "q4s_fitq_moe_grp");
     q4s_check_kernel<q4s_k_fitq_fin>(q, q4k_fitq_fin_nt, "q4s_fitq_fin");
+    q4s_fitq_xmx_check(q);
 }

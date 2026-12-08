@@ -37,6 +37,7 @@
 #include "q4s_dec_mm.h"
 #include "q4s_decode_fast.h"
 #include "q4s_ctx.h"
+#include "q4s_fitq_xmx.h"
 #include "q4s_xmx.h"
 
 #include <algorithm>
@@ -355,7 +356,13 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_dec_mm_check(q);
                 q4s_fitq_check(q);
             });
-            caps_.push_back(info(d).caps);
+            q4_gpu_caps c = info(d).caps;
+            if (q4_fitq_tc_min_t_env() == 0 && q4s_fitq_xmx_ready(q, &c)) {
+                // INT8 XMX 8x16x32 computes 16 tokens per B-tile; cross over above half a tile (8)
+                // unless MAYA_Q4_FITQ_TC_MIN_T overrides it.
+                c.fitq_tc_min_t = 8;
+            }
+            caps_.push_back(c);
         }
     }
     ~q4s_ops() override {
@@ -417,7 +424,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             fitq_n_[(size_t) dev] = floats;
             const uint64_t sk_f = std::min<uint64_t>(q4_fitq_splitk_floats(&gpu_caps(dev)), floats);
             if (sk_f > 0) {
-                q_of(dev, q4_queue_compute).memset(fitq_[(size_t) dev], 0, (size_t) sk_f * sizeof(float)).wait();
+                queue(q4_launch{dev, q4_queue_compute}).memset(fitq_[(size_t) dev], 0, (size_t) sk_f * sizeof(float)).wait();
             }
         }
     }

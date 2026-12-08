@@ -18,6 +18,7 @@
 #include "../gpu/q4_gpu.h"
 #include "../gpu/q4k_fitq_canon.h"
 #include "../gpu/q4k_fitq_dp4a.h"
+#include "../q4_fitq_scratch.h"
 #include "q4s_ctx.h"
 #include "q4s_fitq_xmx.h"  // q4s_fitq_epi128_sg
 
@@ -44,6 +45,7 @@ struct q4a_fitq_moe_grp {
     int32_t                 tn         = 0;
     int32_t                 k_il       = 0;
     int32_t                 lsel       = 0;
+    int32_t                 max_grp    = 8;
 };
 
 struct q4a_fitq_dec {
@@ -76,7 +78,7 @@ inline bool q4s_fitq_use_slab128(int32_t N, int32_t n_slots, int32_t rot_out, co
     if (rot_out != 128 || (N & 127) != 0 || n_slots <= 0) {
         return false;
     }
-    const int     eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 16;
+    const int     eff_cu = q4_fitq_eff_cu(caps);
     const int64_t ctas   = (int64_t) (N / 128) * (int64_t) n_slots;
     return ctas >= (int64_t) eff_cu * 2;
 }
@@ -158,8 +160,9 @@ inline void q4s_fitq_moe_group_slots_body(const q4_item & it, const q4a_fitq_moe
     if (it.tid() != 0) {
         return;
     }
-    const int32_t slots = a.tn * a.k_il;
-    int32_t       ng    = 0;
+    const int32_t slots   = a.tn * a.k_il;
+    const int32_t max_grp = (a.max_grp > 0 && a.max_grp <= 8) ? a.max_grp : 8;
+    int32_t       ng      = 0;
     for (int32_t s = 0; s < slots; ++s) {
         const int32_t lt = s / a.k_il;
         const int32_t j  = s - lt * a.k_il;
@@ -169,7 +172,7 @@ inline void q4s_fitq_moe_group_slots_body(const q4_item & it, const q4a_fitq_moe
         }
         int32_t found = -1;
         for (int32_t g = 0; g < ng; ++g) {
-            if (a.groups[g].expert == e && a.groups[g].count < 8) {
+            if (a.groups[g].expert == e && a.groups[g].count < max_grp) {
                 found = g;
                 break;
             }

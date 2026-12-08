@@ -16,6 +16,7 @@
 #include "../gpu/q4k_fitq_dp4a.h"
 #include "../gpu/q4k_fitq_rot_a8.h"
 #include "../gpu/q4k_fitq_tc_f16.h"  // q4k_fitq_plan_swizzle
+#include "../q4_fitq_scratch.h"
 #include "q4s_ctx.h"
 
 #include <cstddef>
@@ -55,7 +56,7 @@ inline int32_t q4s_fitq_xmx_pick_bn(int32_t N, int32_t tn, bool grouped, const q
         return 32;
     }
     const int32_t n_m    = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
-    const int32_t eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 16;
+    const int32_t eff_cu = q4_fitq_eff_cu(caps);
     const int64_t cta64  = (int64_t) n_m * (int64_t) ((tn + 63) / 64);
     if (cta64 < (int64_t) eff_cu * 2) {
         return 32;
@@ -149,11 +150,13 @@ Q4_DEV void q4s_fitq_epi128_sg(const q4_item & it, const int32_t dot[R_PER_LANE]
 #if defined(Q4_SYCL_HAS_XMX) || defined(Q4_SYCL_XMX)
 bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps = nullptr);
 void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx, size_t gy);
+void q4s_fitq_xmx_check(sycl::queue & q);
 #else
 inline bool q4s_fitq_xmx_ready(sycl::queue &, const q4_gpu_caps * = nullptr) { return false; }
 inline void q4s_fitq_xmx_launch(sycl::queue &, const q4a_fitq_xmx &, int32_t, size_t, size_t) {
     throw q4::error("q4s_fitq_xmx_launch: XMX not built");
 }
+inline void q4s_fitq_xmx_check(sycl::queue &) {}
 #endif
 
 #if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
