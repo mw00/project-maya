@@ -11864,6 +11864,15 @@ struct Model::Impl {
         return std::clamp(per_job / unit * unit, unit, 64);
     }
 
+    // (DS4_LANE_PAR_QUANT=1) the inputs' quantization to Q8_K split over the lane's pool by blocks (each block's bytes
+    // depend on its 256 values alone, so the same bytes): the experts' input, and each slot's h before the down
+    static bool lane_par_quant() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_PAR_QUANT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
@@ -11899,15 +11908,33 @@ struct Model::Impl {
             const int t = en.tok[i];
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
+        const bool par_q = lane_par_quant() && !pools.empty();
         {
+            struct QaItem {
+                const float* src;
+                uint8_t* dst;
+            };
+            std::vector<QaItem> qa;
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
                     if (t < kWin && done[t]) continue;
                     if (t < kWin) done[t] = true;
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    qa.push_back({x + (size_t) t * ldx, x_act(en, i)});
                 }
+            const int nqa = (int) qa.size(), nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
+            if (par_q && nb > 0 && nqa * nb > 1) {   // (jobs of bpb blocks of one row each)
+                const int W = std::max(1, pools[0]->size());
+                const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
+                pools[0]->run(nqa * jpt, [&](int j) {
+                    const int it = j / jpt, b0 = (j % jpt) * bpb, cnt = std::min(bpb, nb - b0);
+                    gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
+                                     qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
+                });
+            } else {
+                for (const QaItem& q : qa) gg::iq_cpu_quant(fm.gu_act, q.src, E, q.dst);
+            }
         }
         std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
@@ -11926,10 +11953,24 @@ struct Model::Impl {
                                    r0 - X * FFh, r1 - X * FFh, lim);
             };
         run_nodes(ne * GB, f);
-        for (const Ent& en : ents)
-            for (int i = 0; i < en.n; ++i)
-                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
-                                 aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        {
+            std::vector<int> slots;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i) slots.push_back(en.slot0 + i);
+            const int nsl = (int) slots.size(), nb = fm.d_blk > 0 ? FF / fm.d_blk : 0;
+            if (par_q && nb > 0 && nsl * nb > 1) {   // (jobs of 2 blocks of one slot's h each)
+                constexpr int kBpb = 2;
+                const int jpt = (nb + kBpb - 1) / kBpb;
+                pools[0]->run(nsl * jpt, [&](int j) {
+                    const int sl = slots[(size_t) (j / jpt)], b0 = (j % jpt) * kBpb, cnt = std::min(kBpb, nb - b0);
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) b0 * fm.d_blk,
+                                     cnt * fm.d_blk, aq + (size_t) (kWin + sl) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                });
+            } else {
+                for (int sl : slots)
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, aq + (size_t) (kWin + sl) * E * 4);
+            }
+        }
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
