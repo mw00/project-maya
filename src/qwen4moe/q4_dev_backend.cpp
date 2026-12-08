@@ -2372,9 +2372,11 @@ class dev_backend final : public q4::backend {
     void use_line(const char * when) const {
         const uint64_t v = tiers_->picks_vram(), o = tiers_->picks_other();
         std::fprintf(stderr,
-                     "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s\n",
+                     "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s "
+                     "(%.3f s on the bus), %llu counted steps\n",
                      when, v + o > 0 ? 100.0 * (double) v / (double) (v + o) : 100.0, (unsigned long long) v,
-                     (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds());
+                     (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds(),
+                     tiers_->swap_bus_seconds(), (unsigned long long) use_steps_);
     }
 
     void use_step(int64_t T) {

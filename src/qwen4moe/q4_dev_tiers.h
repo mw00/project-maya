@@ -147,11 +147,13 @@ class q4_expert_tiers {
     //   note_picks  counts the picks of planned layer il in one step (sel: n expert ids; an id out of range, such
     //               as the filler of an unwritten log row, is skipped) for the profile and for the recent use;
     //   rebalance   for the RAM-held experts among those picks, swaps one with the least recently used VRAM-held
-    //               expert of the same layer and the same byte sizes when its recent use is ahead by more than a
-    //               swap costs in picks (the measured time of a swap over the measured time the bus takes for one
-    //               expert). The two experts trade places exactly: the VRAM slot takes the hot one, its RAM slot the
-    //               other, the tables are rewritten. No weight changes, so no answer does. The queue must be idle
-    //               (after a step). Stops when budget_s seconds are used; returns the swaps done;
+    //               expert of the same byte sizes, of its own layer or, when that layer has none cold enough, of
+    //               any layer on the same device, when its recent use is ahead by more than a swap costs in picks
+    //               (the measured time of a swap over the measured time the bus takes for one expert). The two
+    //               experts trade places exactly: the VRAM slot takes the hot one, its RAM slot the other, the
+    //               tables are rewritten. A layer that is used more thus ends up with more of its experts in VRAM.
+    //               No weight changes, so no answer does. The queue must be idle (after a step). Stops when
+    //               budget_s seconds are used; returns the swaps done;
     //   cool        halves the recent use (the caller's rhythm), so that old use fades.
     // The device reads an expert's bytes wherever they are, so a swap is invisible to the kernels and to a captured
     // graph (their argument is the table, whose address stays).
@@ -163,6 +165,7 @@ class q4_expert_tiers {
     uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
     uint64_t swaps() const { return swaps_; }
     double   swap_seconds() const { return swap_s_; }
+    double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
     // the profile's counts of `path` added to the routing counts at half weight (a start that goes on from what
     // earlier sessions learned); a file that does not fit these tiers is ignored
     void     seed_counts(const std::string & path);
@@ -220,7 +223,8 @@ class q4_expert_tiers {
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
     // placement by use
-    bool     swap_pair(const q4_launch & l, int il, uint32_t a_ram, uint32_t b_vram);
+    bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
+    bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);
     std::vector<float>                    heat_;        // [n_planned * n_expert] recent use
     std::vector<uint8_t>                  swap_tmp_;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;

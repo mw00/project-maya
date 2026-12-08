@@ -6,6 +6,7 @@
 #include "q4_dev_tiers.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
@@ -775,37 +776,57 @@ void q4_expert_tiers::seed_counts(const std::string & path) {
     }
 }
 
-bool q4_expert_tiers::swap_pair(const q4_launch & l, int il, uint32_t a, uint32_t b) {
+bool q4_expert_tiers::same_sizes(int ia, uint32_t a, int ib, uint32_t b) const {
+    const std::vector<size_t> & ta = layer_tabs_[(size_t) ia];
+    const std::vector<size_t> & tb = layer_tabs_[(size_t) ib];
+    if (ta.size() != tb.size()) {
+        return false;
+    }
+    for (size_t k = 0; k < ta.size(); ++k) {
+        if (tabs_[ta[k]].dev != tabs_[tb[k]].dev || tabs_[ta[k]].t->expert_size(a) != tabs_[tb[k]].t->expert_size(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib, uint32_t b) {
     using clk = std::chrono::steady_clock;
-    const size_t xa = (size_t) il * n_expert_ + a, xb = (size_t) il * n_expert_ + b;
-    for (size_t ti : layer_tabs_[(size_t) il]) {
-        const table & tb = tabs_[ti];
-        if (tb.t->expert_size(a) != tb.t->expert_size(b) || tb.addr[a] == nullptr || tb.addr[b] == nullptr) {
+    const size_t xa = (size_t) ia * n_expert_ + a, xb = (size_t) ib * n_expert_ + b;
+    const std::vector<size_t> & ta = layer_tabs_[(size_t) ia];
+    const std::vector<size_t> & tb = layer_tabs_[(size_t) ib];
+    if (!same_sizes(ia, a, ib, b)) {
+        return false;
+    }
+    for (size_t k = 0; k < ta.size(); ++k) {
+        if (tabs_[ta[k]].addr[a] == nullptr || tabs_[tb[k]].addr[b] == nullptr || tabs_[ta[k]].dev != l.dev) {
             return false;
         }
     }
     const auto t0     = clk::now();
     double     upload = 0.0;
-    for (size_t ti : layer_tabs_[(size_t) il]) {
-        table &         tb   = tabs_[ti];
-        const uint64_t  sb   = tb.t->expert_size(a);
-        uint8_t * const ram  = const_cast<uint8_t *>(tb.addr[a]);  // pinned host memory of the tiers
-        uint8_t * const vram = const_cast<uint8_t *>(tb.addr[b]);
-        const auto u0 = clk::now();
+    for (size_t k = 0; k < ta.size(); ++k) {
+        table &         A    = tabs_[ta[k]];
+        table &         B    = tabs_[tb[k]];
+        const uint64_t  sb   = A.t->expert_size(a);
+        uint8_t * const ram  = const_cast<uint8_t *>(A.addr[a]);  // pinned host memory of the tiers
+        uint8_t * const vram = const_cast<uint8_t *>(B.addr[b]);
+        const auto      u0   = clk::now();
         ops_.copy(l, vram, ram, (size_t) sb);  // a's bytes over the bus, from the pinned RAM slot
         ops_.sync(l);                          // (the slot is rewritten next)
         upload += std::chrono::duration<double>(clk::now() - u0).count();
-        std::memcpy(ram, tb.t->expert_host_src(b), (size_t) sb);  // b's bytes, as the mapped file has them
-        tb.addr[a] = vram;
-        tb.addr[b] = ram;
+        std::memcpy(ram, B.t->expert_host_src(b), (size_t) sb);  // b's bytes, as the mapped file has them
+        A.addr[a] = vram;
+        B.addr[b] = ram;
     }
     tier_[xa] = q4w_tier::vram;
     tier_[xb] = q4w_tier::ram;
     for (q4w_views * v : {&plan_.host, &plan_.dev}) {
-        if ((size_t) il < v->layers.size() && a < v->layers[(size_t) il].expert_tier.size() &&
-            b < v->layers[(size_t) il].expert_tier.size()) {
-            v->layers[(size_t) il].expert_tier[a] = q4w_tier::vram;
-            v->layers[(size_t) il].expert_tier[b] = q4w_tier::ram;
+        if ((size_t) ia < v->layers.size() && a < v->layers[(size_t) ia].expert_tier.size()) {
+            v->layers[(size_t) ia].expert_tier[a] = q4w_tier::vram;
+        }
+        if ((size_t) ib < v->layers.size() && b < v->layers[(size_t) ib].expert_tier.size()) {
+            v->layers[(size_t) ib].expert_tier[b] = q4w_tier::ram;
         }
     }
     ++swaps_;
@@ -820,42 +841,70 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
         return 0;
     }
     // what a swap costs in picks: its measured time over the time the bus takes for one expert (the bus part of a
-    // swap is exactly one expert's bytes). Before the first swap: 2, a swap being one upload and one read-back.
+    // swap is exactly one expert's bytes). Before the first swap: 2, a swap being one upload and one copy in RAM.
     const double ratio = swaps_ > 0 && upload_s_ > 0.0 ? std::max(1.0, swap_s_ / upload_s_) : 2.0;
     const size_t x0    = (size_t) il * n_expert_;
     const auto   t0    = clk::now();
     int          done  = 0;
+    std::vector<uint8_t>  dirty(n_planned_, 0);
+    std::vector<uint32_t> hopeless;  // experts of this call whose sizes have no partner cold enough anywhere
     for (int64_t s = 0; s < n; ++s) {
         if (sel[s] < 0 || (uint32_t) sel[s] >= n_expert_ || tier_[x0 + (size_t) sel[s]] != q4w_tier::ram) {
             continue;
         }
         const uint32_t a    = (uint32_t) sel[s];
-        int64_t        best = -1;
-        for (uint32_t b = 0; b < n_expert_; ++b) {
-            if (tier_[x0 + b] != q4w_tier::vram || (best >= 0 && heat_[x0 + b] >= heat_[x0 + (size_t) best])) {
-                continue;
-            }
-            bool same = true;
-            for (size_t ti : layer_tabs_[(size_t) il]) {
-                same = same && tabs_[ti].t->expert_size(a) == tabs_[ti].t->expert_size(b);
-            }
-            if (same) {
-                best = b;
-            }
-        }
-        if (best < 0 || (double) heat_[x0 + a] - (double) heat_[x0 + (size_t) best] <= ratio) {
+        const double   need = (double) heat_[x0 + a] - ratio;  // a partner must be colder than this
+        if (need <= 0.0) {
             continue;
         }
-        if (swap_pair(l, il, a, (uint32_t) best)) {
+        bool skip = false;
+        for (uint32_t h : hopeless) {
+            skip = skip || same_sizes(il, a, il, h);
+        }
+        if (skip) {
+            continue;
+        }
+        // the coldest VRAM-held expert of the same sizes: this layer first, then the other layers of the device
+        int     best_l = -1;
+        int64_t best_e = -1;
+        float   best_h = 0.0f;
+        for (uint32_t off = 0; off < n_planned_; ++off) {
+            const int ib = (int) (((uint32_t) il + off) % n_planned_);
+            if (layer_tabs_[(size_t) ib].empty()) {
+                continue;
+            }
+            const size_t y0 = (size_t) ib * n_expert_;
+            for (uint32_t b = 0; b < n_expert_; ++b) {
+                if (tier_[y0 + b] != q4w_tier::vram || (best_e >= 0 && heat_[y0 + b] >= best_h) ||
+                    !same_sizes(il, a, ib, b)) {
+                    continue;
+                }
+                best_l = ib;
+                best_e = b;
+                best_h = heat_[y0 + b];
+            }
+            if (best_e >= 0 && (double) best_h < need) {
+                break;  // cold enough: nearer layers are preferred to the coldest of all
+            }
+        }
+        if (best_e < 0 || (double) best_h >= need) {
+            hopeless.push_back(a);
+            continue;
+        }
+        if (swap_pair(l, il, a, best_l, (uint32_t) best_e)) {
             ++done;
+            dirty[(size_t) il]     = 1;
+            dirty[(size_t) best_l] = 1;
         }
         if (std::chrono::duration<double>(clk::now() - t0).count() >= budget_s) {
             break;
         }
     }
-    if (done > 0) {
-        for (size_t ti : layer_tabs_[(size_t) il]) {
-            write_table(l, tabs_[ti]);
+    for (uint32_t d = 0; d < n_planned_; ++d) {
+        if (dirty[d]) {
+            for (size_t ti : layer_tabs_[d]) {
+                write_table(l, tabs_[ti]);
+            }
         }
     }
     return done;
