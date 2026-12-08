@@ -31,12 +31,13 @@ template <int RPB, int TC> class q4s_k_shexp_gu_swiglu_q5k_sg16;
 namespace {
 
 #if Q4_SYCL_SG == 16
-// Choose rows per work-group (8 -> NT=128, 4 -> NT=64, 2 -> NT=32) from effective unit count.
-// Level Zero reports 160 XVEs on Arc B580 (20 Xe-cores), so n_cu <= 160 keeps rpb = 8 (unchanged on B580).
-// On larger Intel GPUs (n_cu > 160 when scaling is enabled), step rpb down to 4 or 2 when grid < n_cu so
+// Choose rows per work-group (8 -> NT=128, 4 -> NT=64, 2 -> NT=32) from effective unit count (Xe-cores).
+// q4s_ctx normalizes Intel GPUs to Xe-cores (20 on Arc B580, 32 on Arc A770), matching the uniform >80-unit
+// threshold across CUDA/HIP/SYCL so GPUs <= 80 units stay on rpb = 8 (unchanged on Arc B580).
+// On larger Intel GPUs (n_cu > 80 when scaling is enabled), step rpb down to 4 or 2 when grid < n_cu so
 // smaller projections saturate all units without changing arithmetic or reduction order.
 inline int q4s_sg16_rpb(int rows, int n_cu) {
-    if (n_cu <= 160) {
+    if (n_cu <= 80) {
         return 8;
     }
     if ((rows + 7) / 8 >= n_cu) {
@@ -659,7 +660,7 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a, int n_cu) {
     q4a_check_mm(a, "gemv");
     const int    tc      = q4_gemv_tc(a.T);
     const size_t lds     = (size_t) (16 * tc) * sizeof(float);
-    const int    min_f32 = n_cu > 160 ? std::max(2048, 8 * n_cu) : 2048;
+    const int    min_f32 = n_cu > 80 ? std::max(2048, 8 * n_cu) : 2048;
     if (a.w.type == q4::T_F32) {
         const int    g32  = a.w.n_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
@@ -705,7 +706,7 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a, int n_cu) {
 #    undef Q4S_DQ4K_SG16
 #else
         const int    nb     = a.w.n_in / 256;
-        const int    min_qk = n_cu > 160 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
         const int    g32    = a.w.n_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb    = 8 / g32;
         const size_t grid   = (size_t) ((a.w.n_out + rpb - 1) / rpb);
@@ -747,7 +748,7 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a, int n_cu) {
 #    undef Q4S_DQ5K_SG16
 #else
         const int    nb     = a.w.n_in / 256;
-        const int    min_qk = n_cu > 160 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
         const int    g32    = a.w.n_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb    = 8 / g32;
         const size_t grid   = (size_t) ((a.w.n_out + rpb - 1) / rpb);
@@ -808,7 +809,7 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n, int n_cu) {
     const uint32_t ty      = a[0].w.type;
     const int      tc      = q4_gemv_tc(a[0].T);
     const size_t   lds     = (size_t) (16 * tc) * sizeof(float);
-    const int      min_f32 = n_cu > 160 ? std::max(2048, 8 * n_cu) : 2048;
+    const int      min_f32 = n_cu > 80 ? std::max(2048, 8 * n_cu) : 2048;
     if (ty == q4::T_F32) {
         const int    g32  = tot_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
@@ -863,7 +864,7 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n, int n_cu) {
 #    undef Q4S_DM_Q4K_SG16
 #else
         const int    nb     = a[0].w.n_in / 256;
-        const int    min_qk = n_cu > 160 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
         const int    g32    = tot_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb    = 8 / g32;
         const int    s0     = (b[0].w.n_out + rpb - 1) / rpb;
@@ -911,7 +912,7 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n, int n_cu) {
 #    undef Q4S_DM_Q5K_SG16
 #else
         const int    nb     = a[0].w.n_in / 256;
-        const int    min_qk = n_cu > 160 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
         const int    g32    = tot_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb  = 8 / g32;
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
