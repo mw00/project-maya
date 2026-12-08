@@ -11,9 +11,10 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_fast_entry(const
 }
 
 template <int NT>
-__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_norm_entry(const q4a_hc_combine c, const q4a_norm n) {
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_norm_entry(const q4a_hc_combine c, const q4a_norm n,
+                                                               uint16_t * x16, int32_t ldk) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_hc_combine_norm<NT>(q4_item(), lds, c, n);
+    q4k_hc_combine_norm<NT>(q4_item(), lds, c, n, x16, ldk);
 }
 
 template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_entry(const q4a_hc_mix a) {
@@ -48,12 +49,13 @@ void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n) {
+void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
+                         uint16_t * x16, int32_t ldk) {
     q4a_check_hc_combine(c);
     q4a_check_norm(n);
     auto *         k  = &q4k_hc_combine_norm_entry<q4k_hcfast_nt>;
     const unsigned gx = (c.hc == 4 && c.T > 8) ? (unsigned) c.T : (unsigned) n.rows;
-    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n);
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n, x16, ldk);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 

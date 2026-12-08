@@ -179,9 +179,33 @@ Q4_DEV void q4k_norm_fast(const q4_item & it, unsigned char * lds, const q4a_nor
     }
 }
 
+Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool wa16, int e, float scale, float v0,
+                                  float v1, float v2, float v3, uint16_t * x16_row) {
+    float o0 = v0 * scale, o1 = v1 * scale, o2 = v2 * scale, o3 = v3 * scale;
+    if (wr != nullptr) {
+        float w0, w1, w2, w3;
+        q4h_ld4(wr + e, wa16, w0, w1, w2, w3);
+        o0 = o0 * w0;
+        o1 = o1 * w1;
+        o2 = o2 * w2;
+        o3 = o3 * w3;
+    }
+    q4h_st4(yr + e, ya16, o0, o1, o2, o3);
+    if (x16_row != nullptr) {
+        const uint32_t u0 = q4_as_u32(o0), u1 = q4_as_u32(o1), u2 = q4_as_u32(o2), u3 = q4_as_u32(o3);
+        const uint32_t p0 = ((u0 + 0x7fffu + ((u0 >> 16) & 1u)) >> 16) |
+                            (((u1 + 0x7fffu + ((u1 >> 16) & 1u)) >> 16) << 16);
+        const uint32_t p1 = ((u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16) |
+                            (((u3 + 0x7fffu + ((u3 >> 16) & 1u)) >> 16) << 16);
+        uint32_t * dst = reinterpret_cast<uint32_t *>(x16_row + e);
+        dst[0]         = p0;
+        dst[1]         = p1;
+    }
+}
+
 template <int NT>
 Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
-                                const q4a_norm & n) {
+                                const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0) {
     static_assert(NT == 256, "q4k_hc_combine_norm: NT is 256");
     const int tid = it.tid();
     const int E   = c.n_embd;
@@ -242,14 +266,21 @@ Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q
             }
             const float ss    = q4h_block_sum256(it, red, acc);
             const float scale = 1.0f / q4_sqrtf(ss / (float) E + n.eps);
+            uint16_t * x16_s = x16 != nullptr ? (x16 + (int64_t) t * ldk + (int64_t) s * E) : nullptr;
             if (ok0) {
-                q4h_scale_store4(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3);
+                q4h_scale_store4_bf16(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3, x16_s);
             }
             if (ok1) {
-                q4h_scale_store4(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7);
+                q4h_scale_store4_bf16(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7, x16_s);
             }
             if (s < 3) {
                 q4_sync(it);
+            }
+        }
+        if (x16 != nullptr && ldk > 4 * E) {
+            uint16_t * row16 = x16 + (int64_t) t * ldk;
+            for (int k = 4 * E + tid; k < ldk; k += NT) {
+                row16[k] = 0u;
             }
         }
         return;
@@ -1084,7 +1115,8 @@ inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per
 }
 
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
-void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n);
+void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
+                         uint16_t * x16 = nullptr, int32_t ldk = 0);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
 void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
 void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
