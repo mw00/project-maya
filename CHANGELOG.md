@@ -9,7 +9,7 @@ only what changed and starts; the model is not downloaded again.
 Hotfix for Windows NVIDIA builds of Qwen4-35B-A3B (`maya-qwen4moe`).
 
 ### Fixes
-- **Windows NVIDIA build fix for Qwen4-35B-A3B:** removed GNU-only `__builtin_memcpy` calls in `src/qwen4moe/gpu/q4k_attn_fast.h` (using the engine's portable `q4d_le16` and `q4q_ld32h` device loaders) and guarded the AMD-only `ext_vector_type` typedef in `src/qwen4moe/gpu/q4k_pf_tc.h` under `#elif defined(Q4_GPU_HIP)`, unblocking `nvcc` + MSVC builds on Windows with identical token IDs and speed on NVIDIA and AMD.
+- **Windows NVIDIA build fix for Qwen4-35B-A3B:** removed GNU-only `__builtin_memcpy` calls in `src/qwen4moe/gpu/q4k_attn_fast.h` (using the engine's portable `q4d_le16` and `q4q_ld32h` device loaders), guarded the AMD-only `ext_vector_type` typedef in `src/qwen4moe/gpu/q4k_pf_tc.h` under `#elif defined(Q4_GPU_HIP)`, and fixed an unused-local `/W4 /WX` error (`gx`) in `src/qwen4moe/gpu/q4g_qsa.cu`, unblocking `nvcc` + MSVC (CUDA 12.9 and 13.5) builds on Windows with identical token IDs and speed on NVIDIA and AMD.
 
 ## v1.2.6 - 2026-12-07
 
