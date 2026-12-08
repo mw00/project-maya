@@ -2042,6 +2042,8 @@ model's files (each read again, so those prompts are not timed); a difference fa
 | `MAYA_DS4_HELPER_RECENT_WIN` | 8 | the decode steps a layer's uses are counted over (1-64) |
 | `MAYA_DS4_HELPER_RECENT_RR` | off (0) | `1`: when the fill queue is full, the next step looks at the layers starting after the last layer that got a fill, instead of always from layer 0, so the late layers are not always the ones turned away |
 | `MAYA_DS4_HELPER_RECENT_FILLS` | 2 | new recent slots a layer a step at most (1-16) |
+| `MAYA_DS4_HELPER_RECENT_QUEUE` | 8 | recent-slot fills queued or under way at most, across all layers (1-256; out of range is clamped); a higher cap lets later layers keep filling when the queue is full |
+| `MAYA_DS4_HELPER_RECENT_DMA` | off (0) | `1`: a recent-slot fill is copied to the helper straight from the expert's pinned RAM copy (GGUF, in-place copy, one NUMA part, layer on one device) instead of through a staging buffer; other fills use the stage as before |
 
 ## DeepSeek: where the measured hipBLASLt picks are kept (AMD)
 
