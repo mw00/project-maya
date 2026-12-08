@@ -46,7 +46,7 @@ void fail(const char* what) {
 }
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
-constexpr int kMaxEnt = 16;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kMaxEnt = 32;   // a group's entries in one pass (a window's tokens at most)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)

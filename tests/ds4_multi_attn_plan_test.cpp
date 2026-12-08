@@ -151,6 +151,10 @@ int main() {
     check_plan({1}, {0}, win, false);
     check_plan({1, 1, 1, 1}, {0, 5, 127, 128}, win, false);
     check_plan(std::vector<int>(16, 1), std::vector<long long>(16, 70000), win, false);
+    check_plan(std::vector<int>(32, 1), std::vector<long long>(32, 70000), win, false);
+    check_plan({17, 15}, {120, 70000}, win, false);
+    check_plan({32}, {3}, win, false);
+    check_plan({17, 15}, {120, 70000}, win, true);
     // verify windows (spec rows), a long one, a window that crosses position 128
     check_plan({3, 3, 3, 3}, {10, 200, 125, 4096}, win, false);
     check_plan({9, 1}, {120, 7}, win, false);

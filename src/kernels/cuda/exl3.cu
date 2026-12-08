@@ -3580,7 +3580,7 @@ constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
 constexpr size_t kCounters = 16384;
 constexpr size_t kCntGU = 8192;                    // the counters from here on: the experts' gate / up pairs
 constexpr size_t kHFloats = (size_t) 8 * 8192;     // the experts' h
-constexpr size_t kUFloats = (size_t) 128 * 4096;   // the experts' up values: a window's 16 tokens x 8, n_ff <= 4096
+constexpr size_t kUFloats = (size_t) 256 * 4096;   // up values: 32 tokens x 8 experts, n_ff <= 4096
 #if defined(MAYA_USE_HIP)
 constexpr size_t kXPFloats = (size_t) 6 << 20;     // the experts' input split partials (xsplit, AMD): 24 MB
 // the split EXL3_XSPLIT asks for (1: none) - on gfx942 / gfx950 only (sep_sums: elsewhere the device code has no split)

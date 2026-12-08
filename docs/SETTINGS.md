@@ -708,7 +708,7 @@ taken from the experts' VRAM at the start (the log's `ds4: --parallel` line give
 context shares the memory beside the model among the N conversations.
 - **A request alone** decodes as with one conversation: the DSpark drafter and the prompt lookup as configured.
 - **Two or more:** their rounds go through the model together. Each request's DSpark drafter guesses its next tokens
-  (its share of a 16-row window: up to 7 drafts for two at once, 3 for four), and every request's token and drafts
+  (its share of a 32-row window: up to 15 drafts for two at once, 7 for four, as far as the drafter and the prompt lookup propose them), and every request's token and drafts
   are verified in one step; a request whose drafts are rejected undoes only its own rows. A round with no drafts
   (the drafter's confidence too low, or `--dspark off`) is a token of each. With `MAYA_DS4_DRAFT_COST=1` (opt-in, the
   [row](#deepseek-long-prompts-read-without-the-second-halfs-work) beside `MAYA_DS4_DSPARK_CUM`'s) the windows are
@@ -2592,7 +2592,7 @@ Engine options, in the config's `"args"`:
 | `--no-prefill-tune` | - | the engine's defaults instead of this PC's prefill calibration (`--prefill-tune FILE`: another file than the pack's `prefill-tune.txt`) |
 | `--staging` | 48 | expert staging slots a GPU |
 | `--profile` | `data/expert-profile-mm3.bin` | the routing profile: the most-routed experts are placed in VRAM |
-| `--parallel` | 1 | up to N conversations at once (1-8): a KV cache each (the context the engine fits is for every one of them), a token of each running conversation through the model together - the dense matrices read once for all of them, each conversation's attention over its own cache, so each answer is the one it gets alone (greedy, the CPU lane off). On a layer split the GPUs work as a pipeline, each on a different group of the conversations. Above 1: no DSpark drafting, no KV streaming, and `--tp` runs the layer split |
+| `--parallel` | 1 | up to N conversations at once (1-32): a KV cache each (the context the engine fits is for every one of them), a token of each running conversation through the model together - the dense matrices read once for all of them, each conversation's attention over its own cache, so each answer is the one it gets alone (greedy, the CPU lane off). On a layer split the GPUs work as a pipeline, each on a different group of the conversations. Above 1: no DSpark drafting, no KV streaming, and `--tp` runs the layer split |
 
 **Maya's GGUF quants.** `./maya.sh --setup --model minimax-maya-xs` (or `minimax-maya-s`; before:
 `--model MiniMax-M3.1-Flash --mm3-quant gguf-xs`, which still works) sets up Project Maya's own quants instead of the

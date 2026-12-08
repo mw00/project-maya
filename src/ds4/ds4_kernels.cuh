@@ -13,13 +13,12 @@
 
 #include "maya/kernels/sampler.hpp"
 #include "ds4_logprobs.hpp"
+#include "ds4_limits.hpp"
 
 #include <vector>
 
 namespace maya::ds4 {
 
-constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
-constexpr int kPicks = 8;     // routed experts a token can take at most
 
 /// The caches' rows: DeepSeek's own roundings kept as codes and scales - lossless, the values are on those grids already
 /// (the numbers are Finish::quant's; a finish with that quant and a pdst writes the format), a row of d values in
