@@ -127,8 +127,9 @@ struct q4a_attn {
     int32_t         ld_pools = 0;
     const int32_t * n_sel = nullptr;     // QSA: [T]
     int32_t         t0 = 0;              // the sub-batch's first token
-    int32_t         ns_max = 0;          // grid x (<= 64)
-    float *         part = nullptr;      // [Ta][nh][64][hd + 2]
+    int32_t         ns_max = 0;          // canonical grid x (<= 64)
+    int32_t         fast_slots = 0;      // fast decode attention slots_max (0 -> q4a_attn_slots; graph-safe per device)
+    float *         part = nullptr;      // [Ta][nh][max(64, fast_slots)][hd + 2]
     float *         out  = nullptr;      // [T][nh][hd]: att*sigmoid(gate)
     float *         pregate = nullptr;   // [T][nh][hd]: att, when set
 };

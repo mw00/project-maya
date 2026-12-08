@@ -1634,7 +1634,7 @@ inline bool q4g_shexp_gu_swiglu_supported(const q4a_mm & gate, const q4a_mm & up
            gate.x == up.x && gate.ldx == up.ldx && gate.cols == nullptr && up.cols == nullptr;
 }
 
-void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a);
-void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n);
-void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y);
+void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0);
+void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu = 0);
+void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu = 0);
 void q4g_dec_mm_check();

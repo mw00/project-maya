@@ -1011,6 +1011,7 @@ inline void q4x_check(const q4a_mm & a, const char * what, const q4f_plan * p = 
     }
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0, bool tiled_decode = false);
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0, bool tiled_decode = false,
+                    int scale_cu = 0);
 bool q4g_gemv_exact_supported(uint32_t type);
 void q4g_gemv_exact_check();  // at context creation (rule R4)

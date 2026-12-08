@@ -246,15 +246,15 @@ class dev_backend final : public q4::backend {
         }
         // graphs: enabled only when every participating device supports them (not HIP RDNA)
         bool all_graphs = true;
-        bool any_cc80   = false;
+        bool any_cc80_split = false;
         for (const q4_dev_info & di : dis) {
             all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-            const int cuda_cc =
-                (di.backend == "cuda" && di.arch.rfind("sm_", 0) == 0) ? std::atoi(di.arch.c_str() + 3) : 0;
-            any_cc80 = any_cc80 || (cuda_cc >= 80);
+            // When scaling is enabled on CUDA, q4g_norm_fast handles rows > 8 directly so verify windows do not need
+            // per-token norm splitting; keep the v1.2.6 cc >= 80 split when scaling is off.
+            any_cc80_split = any_cc80_split || (di.backend == "cuda" && !di.caps.scale_enabled && di.caps.cc >= 80);
         }
         graphs_   = all_graphs;
-        win_rows_ = any_cc80;
+        win_rows_ = any_cc80_split;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             bool hw_graphs = true;
             for (const q4_dev_info & di : dis) {
@@ -1388,6 +1388,10 @@ class dev_backend final : public q4::backend {
         throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
     }
 
+    static int32_t dev_attn_slots(const q4_dev_info & di) {
+        return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
+    }
+
     uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -1402,7 +1406,8 @@ class dev_backend final : public q4::backend {
         if (d > 0 && hop_cap_ > 0) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true)) {
+        const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
             fixed += 4 * x + 256;
         }
         if (fast_mask_ != 0) {
@@ -1429,7 +1434,8 @@ class dev_backend final : public q4::backend {
         if (pt.dev > 0 && hop_cap_ > 0) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple)) {
+        const int32_t attn_slots = dev_attn_slots(pt.di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots)) {
             n.fixed += 4 * x + 256;
         }
         n.fixed += pt.kraw_need;
@@ -2063,11 +2069,12 @@ class dev_backend final : public q4::backend {
             pt.f.sl        = &pt.sl;
             pt.f.kl        = &pt.kl;
             pt.f.L         = pt.L;
-            pt.f.T_cap     = Tc_;
-            pt.f.n_ctx     = (int32_t) opt_.n_ctx;
-            pt.f.max_pages = max_pg_;
-            pt.f.n_slots   = n_s_;
-            pt.f.il0       = pt.il0;
+            pt.f.T_cap          = Tc_;
+            pt.f.n_ctx          = (int32_t) opt_.n_ctx;
+            pt.f.max_pages      = max_pg_;
+            pt.f.n_slots        = n_s_;
+            pt.f.attn_slots_max = dev_attn_slots(pt.di);
+            pt.f.il0            = pt.il0;
             pt.f.il1       = pt.il1;
             pt.f.do_embed  = (d == 0);
             pt.f.do_head   = pt.has_head;
@@ -2110,7 +2117,8 @@ class dev_backend final : public q4::backend {
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
             }
-            const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple);
+            const std::vector<uint64_t> b_bufs =
+                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
             for (uint64_t n : b_bufs) {
                 pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
             }
