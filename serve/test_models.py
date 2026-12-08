@@ -244,7 +244,7 @@ class Settings(unittest.TestCase):
             M.apply(cfg, {"prefill_chunk": 8})
 
     def test_deepseek_answers_at_once(self):
-        """maya-ds4 --parallel: read (1 where the config names none), written where it changes, 1-8."""
+        """maya-ds4 --parallel: read (1 where the config names none), written where it changes, 1-32."""
         cfg = M.read(ds4_cfg(self.d))
         self.assertEqual(M.settings_of(cfg)["parallel"], 1)
         self.assertNotIn("--parallel", M.apply(cfg, {"cpu_threads": 8})["args"])   # (an older config: as it was)
@@ -252,7 +252,8 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.flag(new["args"], "--parallel"), "4")
         self.assertEqual(M.settings_of(new)["parallel"], 4)
         self.assertEqual(M.flag(M.apply(new, {"parallel": 1})["args"], "--parallel"), "1")
-        for bad in (0, 9):
+        self.assertEqual(M.flag(M.apply(cfg, {"parallel": 32})["args"], "--parallel"), "32")
+        for bad in (0, 33):
             with self.assertRaisesRegex(ValueError, "Answers at once"):
                 M.apply(cfg, {"parallel": bad})
 

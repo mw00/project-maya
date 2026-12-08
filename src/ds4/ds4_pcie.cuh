@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include "ds4_limits.hpp"
 
 namespace maya::ds4::pcie {
 
@@ -15,7 +16,7 @@ namespace maya::ds4::pcie {
 /// expert in pinned memory (0: not streamed), laid out as its blob (gate, up, down at the layer's offsets);
 /// ready[i][r] == seq once its matrix r is read (bad[i]: a read failed - the pick is left out, its weight lost); done ==
 /// seq once the device pulled every one (the host times the stream lane by it).
-constexpr int kPullEnt = 16 * 8;   // a window's entries (kWin tokens x 8 picks)
+constexpr int kPullEnt = kWin * kPicks;   // a window's entries
 constexpr int kSlots = 16;          // a pull's streamed experts at most (a window's; a token's: its picks)
 struct Pull {
     unsigned seq;

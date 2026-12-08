@@ -1113,6 +1113,7 @@ struct Group {
 };
 
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
+static_assert(kWin <= gf::kMaxWinTokens, "expert grouping must cover every window row");
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
@@ -1764,7 +1765,7 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
-    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
+    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : kWin;   // all windows by default
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
     // layer).  DS4_HOST_FREE=0: every layer through the host as before (the same tokens either way)
@@ -4694,7 +4695,7 @@ struct Model::Impl {
                       dalloc(d, d.sh_out, W * D, err) && dalloc(d, d.cpu_part, W * D, err) &&
                       dalloc(d, d.freqs_win, 64, err) && dalloc(d, d.freqs_comp, 64, err) &&
                       dalloc(d, d.topk, W * topk_stride(), err) && dalloc(d, d.cand, W * cand_stride(), err) &&
-                      dalloc(d, d.tok, 16, err) && dalloc(d, d.emb_rows, W * D, err) &&
+                      dalloc(d, d.tok, kWin, err) && dalloc(d, d.emb_rows, W * D, err) &&
                       dalloc(d, d.ext, ((size_t) g.win + W) * g.hd, err) && dalloc(d, d.xe, P * D, err) &&
                       dalloc(d, d.xg, P * g.ff, err) && dalloc(d, d.xu, P * g.ff, err) && dalloc(d, d.xhh, P * g.ff, err) &&
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err) && dalloc(d, d.cpu_any, 1, err) &&
@@ -4732,7 +4733,7 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 3 * kWin, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -17775,6 +17776,36 @@ struct Model::Impl {
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
+        int max_cols = 0;
+        for (int i = 0; i < n; ++i) max_cols = std::max(max_cols, j[i].ncol);
+        if (max_cols > x3::kMaxMvCols) {
+            if (n > x3::kMaxMvJobs) return false;
+            for (int base = 0; base < max_cols; base += x3::kMaxMvCols) {
+                x3::MvJob part[x3::kMaxMvJobs];
+                int count = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (j[i].ncol <= base) continue;
+                    x3::MvJob& q = part[count++];
+                    q = j[i];
+                    if (q.xf != nullptr) q.xf += (size_t) base * q.xf_cs;
+                    if (q.xq != nullptr) q.xq = (const uint8_t*) q.xq + (size_t) base * q.xq_cs;
+                    if (q.y != nullptr) q.y += (size_t) base * q.y_cs;
+                    q.ncol = std::min(x3::kMaxMvCols, j[i].ncol - base);
+                }
+                gg::PreQ8 sliced;
+                const gg::PreQ8* use_pre = nullptr;
+                if (pre != nullptr && pre->x != nullptr && pre->q != nullptr && pre->d != nullptr && pre->rows > base) {
+                    sliced = *pre;
+                    sliced.x += (size_t) base * pre->k;
+                    sliced.q += (size_t) base * pre->k;
+                    sliced.d += (size_t) base * (pre->k / 32);
+                    sliced.rows = std::min(x3::kMaxMvCols, pre->rows - base);
+                    use_pre = &sliced;
+                }
+                if (!mv_any(part, count, s, use_pre)) return false;
+            }
+            return true;
+        }
         bool g = false;
         for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
         return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
@@ -18661,8 +18692,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
@@ -18683,7 +18714,7 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -18695,8 +18726,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 2 * kWin, d_ints + kWin, hd.st, hr, h);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = m < n ? h_idx[m]
@@ -22402,8 +22433,7 @@ struct Model::Impl {
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
         wp.par = par;
-        // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
-        //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
+        // A multi step always uses the async path; by default DS4_ASYNC_T covers all single-request windows too.
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
@@ -22456,7 +22486,7 @@ struct Model::Impl {
         } else
             split128(g.vocab, nm, mi, v0, vn);
     }
-    // the head over `rows` (<= 16) normed rows xn on member mi of the head group (device d): its share of each row's
+    // the head over `rows` (<= kWin) normed rows xn on member mi of the head group (device d): its share of each row's
     // logits (columns [v0, v0 + vn), head_cols); the lead gathers the others' into d.logits (rows V apart) - two
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
@@ -24412,8 +24442,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
@@ -24436,11 +24466,11 @@ struct Model::Impl {
                 }
                 CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 2 * kWin, d_ints + kWin, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             }

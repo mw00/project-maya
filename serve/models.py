@@ -1084,7 +1084,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
     elif ds4:
         # (maya-ds4 --parallel: n conversations at once - each its own context's caches in VRAM; written where it changes)
-        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        par = _num(s, "parallel", 1, 32, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no DSpark drafter" if s.get("draft") == "dspark"

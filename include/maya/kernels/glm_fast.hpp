@@ -503,7 +503,7 @@ struct MoeWin {
     float limit = 0.0f;
     size_t down_off = 0;
 };
-constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
+constexpr int kMaxWinTokens = 32;   // grouping capacity (the GEMV column limit remains kMaxMvCols)
 /// par_group: the grouping with a thread an entry (moe_win_group's par), the same arrays
 bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, bool par_group = false);
 /// moe_win_experts' grouping alone (w's plan_ptr, T, k -> grp_ptr / grp_start / grp_ent / n_groups), for kernels of

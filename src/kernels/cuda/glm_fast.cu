@@ -8503,7 +8503,7 @@ __global__ void moe_win_combine_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
 }  // namespace
 
 bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, bool par_group) {
-    if (w.T < 1 || w.T > kMaxWinTokens || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;
+    if (w.T < 1 || w.T > kMaxMvCols || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;
     if (par_group) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     const int G = w.T * w.k;   // groups at most (the blocks past the real count return at once)
