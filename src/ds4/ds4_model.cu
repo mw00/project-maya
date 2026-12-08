@@ -1818,6 +1818,15 @@ struct Model::Impl {
     uint8_t* hr_stage = nullptr;     // pinned: a fill's blob on its way
     size_t hr_host = 0;              // the recent slots' pinned host bytes (the staging, the layers' mirrors)
     std::atomic<bool> hr_busy{false};      // a fill's copy that did not finish: no more fills, the stage and pool kept
+    // DS4_HELPER_RECENT_RR=1: hr_tick's layers from a rotating start (hr_rr_cur), so a full fill queue (kHrQueued)
+    // does not always turn away the same late layers; hr_tick's scratch is the decode thread's
+    const bool hr_rr = [] {
+        const char* v = ds4_env("DS4_HELPER_RECENT_RR");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    size_t hr_rr_cur = 0;
+    std::vector<int> hr_cnt_buf, hr_want_buf;
+    std::vector<char> hr_seen_buf;
     std::atomic<bool> hr_tab_rec{true};    // the last 'tables' job has run (recorded hr_tab_ev); false while queued
     std::vector<int> hr_tables;      // (hq_mu) the layers whose hr_mirror the next 'tables' job copies
     std::thread helper_th;
@@ -16333,6 +16342,9 @@ struct Model::Impl {
         if (hr_bytes > 0) {
             int layers = 0;
             for (const Layer& l : L) layers += l.hr_n > 0;
+            if (hr_rr)
+                std::fprintf(stderr, "ds4: the recent slots' tick starts after the last layer that got a fill when the "
+                                     "fill queue was full (DS4_HELPER_RECENT_RR)\n");
             std::fprintf(stderr,
                          "ds4: helper CUDA%d recent slots: %d a layer on %d layers (%.2f GB of its pool), each a "
                          "CPU-lane expert the layer used %d times in its last %d ticks, %d new a layer a tick at most "
@@ -16554,20 +16566,30 @@ struct Model::Impl {
             queued = (int) hr_q.size();
         }
         std::vector<HrFill> fills;
-        for (Layer& l : L) {
+        // (DS4_HELPER_RECENT_RR: every layer still has its turn each tick - only the order turns)
+        const size_t nL = L.size();
+        const size_t rr0 = hr_rr && hr_rr_cur < nL ? hr_rr_cur : 0;
+        size_t rr_last = nL;   // the last layer a fill was queued for
+        bool rr_full = false;  // a layer was turned away by the full queue
+        for (size_t li = 0; li < nL; ++li) {
+            Layer& l = L[(rr0 + li) % nL];
             if (l.hr_n <= 0) continue;
             l.hr_hist.push_back(l.cpu_hits);   // (this window's CPU-lane experts: cache_queue takes them after this)
             while ((int) l.hr_hist.size() > hr_win) l.hr_hist.pop_front();
             if (!o.expert_cache || cache_ths.empty()) l.cpu_hits.clear();   // (no cache_queue to take them)
+            if (queued >= kHrQueued) rr_full = true;
             if (!free_mirrors || hr_busy.load() || queued >= kHrQueued || lend_held.load(std::memory_order_relaxed))
                 continue;   // (none while a prompt's room is kept between its parts: its experts go back to VRAM)
-            std::vector<int> n((size_t) l.n_exp, 0);
+            std::vector<int>& n = hr_cnt_buf;
+            n.assign((size_t) l.n_exp, 0);
             for (const auto& h : l.hr_hist) {
-                std::vector<char> seen((size_t) l.n_exp, 0);   // (a window's tokens: one use of an expert a tick)
+                std::vector<char>& seen = hr_seen_buf;   // (a window's tokens: one use of an expert a tick)
+                seen.assign((size_t) l.n_exp, 0);
                 for (int e : h)
                     if (e >= 0 && e < l.n_exp && !seen[(size_t) e]) seen[(size_t) e] = 1, ++n[(size_t) e];
             }
-            std::vector<int> want;
+            std::vector<int>& want = hr_want_buf;
+            want.clear();
             for (int e = 0; e < l.n_exp; ++e)
                 if (n[(size_t) e] >= hr_need && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && e != l.sw_in &&
                     !hr_filling(l, e))
@@ -16592,8 +16614,11 @@ struct Model::Impl {
                 fills.push_back({l.il, s, u, false});
                 ++made;
                 ++queued;
+                rr_last = (size_t) l.il;
+                if (queued >= kHrQueued) rr_full = true;
             }
         }
+        if (hr_rr && rr_full && rr_last < nL) hr_rr_cur = (rr_last + 1) % nL;
         if (!fills.empty()) {
             {
                 std::lock_guard<std::mutex> lk(hr_mu);
