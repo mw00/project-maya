@@ -27,6 +27,7 @@
 #include "q4_test_util.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -713,6 +714,38 @@ void cpu_fitq_a8_int_ref(const q4::fitq_matrix_desc & md, const int8_t * xq_byte
     }
 }
 
+Q4T_CASE(imma_gguf_startup_launches_zero_imma_kernels) {
+    // q4g_fitq_check() already ran in main() (the same kernel check q4g_ops runs at start-up for every model,
+    // including GGUF). Prove that start-up launches ZERO IMMA kernels and leaves the self-check cache untouched.
+    const uint64_t launches_after_check = q4g_fitq_imma_launch_count();
+    Q4T_CHECK(launches_after_check == 0ull, "q4g_fitq_check() / GGUF start-up must launch zero IMMA kernels");
+    int dev = 0;
+    Q4G_CHECK(Q4G(GetDevice)(&dev));
+    if (dev >= 0 && dev < 64) {
+        Q4T_CHECK(q4g_fitq_imma_sc_cache().state[dev].load(std::memory_order_acquire) == 0,
+                  "q4g_fitq_check() must not run or populate the IMMA self-check cache");
+    }
+    // Non-capable card (cc < 8.0) and explicit MAYA_Q4_FITQ_IMMA=off must also launch zero IMMA kernels.
+    q4_gpu_caps c70{};
+    c70.n_cu         = 80;
+    c70.cc           = 70;
+    c70.cc_major     = 7;
+    c70.has_sm80_mma = false;
+    q4g_fitq_prepare_imma_mode(&c70, q4g_fitq_imma_mode::auto_mode, false);
+    Q4T_CHECK(c70.fitq_imma_state == 0 && !q4g_fitq_has_imma(nullptr, &c70), "cc < 8.0 stays off in auto");
+    q4g_fitq_prepare_imma_mode(&c70, q4g_fitq_imma_mode::on, false);
+    Q4T_CHECK(c70.fitq_imma_state == 1 && !q4g_fitq_has_imma(nullptr, &c70), "cc < 8.0 falls back even with on");
+    q4_gpu_caps c86{};
+    c86.n_cu         = 80;
+    c86.cc           = 86;
+    c86.cc_major     = 8;
+    c86.cc_minor     = 6;
+    c86.has_sm80_mma = true;
+    q4g_fitq_prepare_imma_mode(&c86, q4g_fitq_imma_mode::off, false);
+    Q4T_CHECK(c86.fitq_imma_state == 3 && !q4g_fitq_has_imma(nullptr, &c86), "off mode disables IMMA cleanly");
+    Q4T_CHECK(q4g_fitq_imma_launch_count() == 0ull, "off and cc < 8.0 prepare must launch zero IMMA kernels");
+}
+
 Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     {
@@ -1301,31 +1334,159 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
         }
     }
 #    endif
-    // 1) Normal start-up self-check must pass on all variants (decode, verify, grouped MoE, gemm64, gemm128, all 8 codes).
-    Q4T_CHECK(q4g_fitq_imma_run_selfcheck(false, true), "start-up IMMA self-check must pass");
+    int dev = 0;
+    Q4G_CHECK(Q4G(GetDevice)(&dev));
+
+    // 1) Switch parser check (X3): auto, off/0, on/1, force_unchecked.
+    Q4T_CHECK(q4g_fitq_imma_parse_mode(nullptr) == q4g_fitq_imma_mode::auto_mode, "null -> auto");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("") == q4g_fitq_imma_mode::auto_mode, "empty -> auto");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("auto") == q4g_fitq_imma_mode::auto_mode, "auto -> auto");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("off") == q4g_fitq_imma_mode::off, "off -> off");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("0") == q4g_fitq_imma_mode::off, "0 -> off");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("on") == q4g_fitq_imma_mode::on, "on -> on");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("1") == q4g_fitq_imma_mode::on, "1 -> on");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked") == q4g_fitq_imma_mode::force_unchecked,
+              "force_unchecked -> force_unchecked");
+
+    // 2) Full start-up self-check + declarative coverage-enforcement guard (X2):
+    //    Fails immediately if ANY dispatchable (kernel, mode, code) or shape/feature class has no self-check case.
+    q4k_imma_chk::imma_selftest_coverage cov{};
+    const auto t_start = std::chrono::steady_clock::now();
+    const q4k_imma_chk::imma_chk_status st_ok = q4g_fitq_imma_run_selfcheck(false, true, &cov, false);
+    const double sc_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    std::printf("  [imma_selftest] verified %u cases in %.1f ms (codes=7x8, rot_out=0x%02x, epi=0x%02x, feat=0x%08x)\n",
+                cov.cases_verified, sc_ms, (unsigned) cov.rot_out_mask, (unsigned) cov.epi_mask, cov.features);
+    Q4T_CHECK(st_ok == q4k_imma_chk::imma_chk_status::passed, "start-up IMMA self-check must pass");
+    std::string missing;
+    Q4T_CHECK(cov.complete(&missing), "self-check coverage manifest must be 100% complete");
+    for (int k = 0; k < q4k_imma_chk::cov_kernel_count; ++k) {
+        Q4T_CHECK(cov.codes[k] == q4k_imma_chk::imma_cov_all_codes,
+                  "every dispatchable IMMA kernel/mode must verify all 8 FITQ codes");
+    }
+    Q4T_CHECK(cov.rot_out_mask == q4k_imma_chk::imma_cov_all_rots, "all 8 power-of-2 rot_out sizes covered");
+    Q4T_CHECK(cov.epi_mask == q4k_imma_chk::imma_cov_all_epis, "all 5 epilogue forms covered");
+    Q4T_CHECK((cov.features & q4k_imma_chk::cov_feat_all_required) == q4k_imma_chk::cov_feat_all_required,
+              "all dispatchable IMMA shape and mode feature classes covered");
+
+    // Negative check on the coverage manifest guard itself: dropping ANY code, rot, epi, or feature bit must fail.
+    {
+        auto drop_code = cov;
+        drop_code.codes[q4k_imma_chk::cov_mv1_moe_slot] &= (uint8_t) ~q4k_imma_chk::imma_cov_code_bit(q4::FITQ_T3);
+        Q4T_CHECK(!drop_code.complete(), "coverage guard must fail if a (kernel, code) pair is missing");
+        auto drop_feat = cov;
+        drop_feat.features &= ~q4k_imma_chk::cov_feat_gemm64_8kchunks;
+        Q4T_CHECK(!drop_feat.complete(), "coverage guard must fail if a shape/feature class is missing");
+        auto drop_rot = cov;
+        drop_rot.rot_out_mask &= (uint8_t) ~q4k_imma_chk::imma_cov_rot_bit(32);
+        Q4T_CHECK(!drop_rot.complete(), "coverage guard must fail if a rot_out size is missing");
+    }
+
+    // 3) Once-per-device caching + dev_caps fast path (X7): second prepare must launch ZERO additional kernels.
     q4_gpu_caps caps{};
     caps.n_cu           = 80;
+    caps.cc             = 86;
+    caps.cc_major       = 8;
+    caps.cc_minor       = 6;
     caps.smem_per_block = 49152;
     caps.smem_optin     = 49152;
     caps.has_sm80_mma   = true;
-    Q4T_CHECK(q4g_fitq_has_imma(nullptr, &caps), "IMMA enabled after self-check pass");
+    const uint64_t l_before_cached = q4g_fitq_imma_launch_count();
+    q4g_fitq_prepare_imma_mode(&caps, q4g_fitq_imma_mode::auto_mode, false);
+    Q4T_CHECK(caps.fitq_imma_state == 2 && q4g_fitq_has_imma(nullptr, &caps), "IMMA active in dev_caps after pass");
+    Q4T_CHECK(q4g_fitq_imma_launch_count() == l_before_cached, "cached per-device result must not re-run self-check");
 
-    // 2) Fault-injected self-check must detect a 1-bit mismatch and disable IMMA (falling back cleanly to shared path).
-    Q4T_CHECK(!q4g_fitq_imma_run_selfcheck(true, false), "fault-injected self-check must detect 1-bit mismatch");
-    int dev = 0;
-    Q4G_CHECK(Q4G(GetDevice)(&dev));
+    // 4) Switch semantics (X3): MAYA_Q4_FITQ_IMMA=on MUST still run/honor self-check (never skip it!).
     {
-        auto &                      cache = q4g_fitq_imma_sc_cache();
-        std::lock_guard<std::mutex> lk(cache.mu);
-        cache.state[dev] = 1;  // simulate failed self-check
+        q4_gpu_caps c_on = caps;
+        c_on.fitq_imma_state = 0;
+        q4g_fitq_prepare_imma_mode(&c_on, q4g_fitq_imma_mode::on, /*inject_fault=*/true);
+        Q4T_CHECK(c_on.fitq_imma_state == 1 && !q4g_fitq_has_imma(nullptr, &c_on),
+                  "MAYA_Q4_FITQ_IMMA=on must fall back when self-check fails");
     }
-    Q4T_CHECK(!q4g_fitq_has_imma(nullptr, &caps), "failed self-check must disable IMMA and fall back");
-
-    // Restore passed state for any subsequent tests
+    // Simulate cached failure on device: both auto and on must refuse IMMA; force_unchecked bypasses check.
     {
-        auto &                      cache = q4g_fitq_imma_sc_cache();
-        std::lock_guard<std::mutex> lk(cache.mu);
-        cache.state[dev] = 2;
+        auto & cache = q4g_fitq_imma_sc_cache();
+        {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            cache.state[dev].store(1, std::memory_order_release);
+        }
+        q4_gpu_caps c_auto = caps;
+        c_auto.fitq_imma_state = 0;
+        q4g_fitq_prepare_imma_mode(&c_auto, q4g_fitq_imma_mode::auto_mode, false);
+        Q4T_CHECK(c_auto.fitq_imma_state == 1 && !q4g_fitq_has_imma(nullptr, &c_auto),
+                  "cached failure disables IMMA in auto");
+        q4_gpu_caps c_on = caps;
+        c_on.fitq_imma_state = 0;
+        q4g_fitq_prepare_imma_mode(&c_on, q4g_fitq_imma_mode::on, false);
+        Q4T_CHECK(c_on.fitq_imma_state == 1 && !q4g_fitq_has_imma(nullptr, &c_on),
+                  "cached failure disables IMMA even under MAYA_Q4_FITQ_IMMA=on");
+
+        const uint64_t l_before_force = q4g_fitq_imma_launch_count();
+        q4_gpu_caps    c_force        = caps;
+        c_force.fitq_imma_state       = 0;
+        q4g_fitq_prepare_imma_mode(&c_force, q4g_fitq_imma_mode::force_unchecked, false);
+        Q4T_CHECK(c_force.fitq_imma_state == 4 && q4g_fitq_has_imma(nullptr, &c_force),
+                  "force_unchecked enables IMMA on capable device without self-check");
+        Q4T_CHECK(q4g_fitq_imma_launch_count() == l_before_force, "force_unchecked launches zero self-check kernels");
+
+        // Temporary allocation failure (X4): falls back for THIS load, must NOT poison the process-wide cache.
+        {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            cache.state[dev].store(0, std::memory_order_release);
+        }
+        q4_gpu_caps c_oom = caps;
+        c_oom.fitq_imma_state = 0;
+        q4g_fitq_prepare_imma_mode(&c_oom, q4g_fitq_imma_mode::auto_mode, false, /*inject_alloc_fail=*/true);
+        Q4T_CHECK(c_oom.fitq_imma_state == 1 && !q4g_fitq_has_imma(nullptr, &c_oom),
+                  "temporary alloc failure falls back for current load");
+        Q4T_CHECK(cache.state[dev].load(std::memory_order_acquire) == 0,
+                  "temporary alloc failure must NOT be cached process-wide");
+
+        // Restore passed state for subsequent tests.
+        {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            cache.state[dev].store(2, std::memory_order_release);
+        }
+    }
+
+    // 5) Cross-over override check (X5): caps.fitq_tc_min_t = 8 routes T=11 to imma_gemm<64>, bit-identical to mv<2>.
+    {
+        q4t::rng   r(0xF170C505ull);
+        const int32_t K = 128, N = 128, T = 11;
+        synth_fitq sf = make_synth_matrix(r, q4::FITQ_T4, K, N, 128, 128);
+        std::vector<float> h_x((size_t) T * K);
+        for (float & v : h_x) v = r.uniform();
+        q4t::dev_buf<uint8_t>            d_sp(sf.span);
+        q4t::dev_buf<uint32_t>           d_is(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_is.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x), d_y_mv((size_t) T * N), d_y_gm((size_t) T * N), d_sc(262144u);
+        q4_gpu_caps c_mv = caps;
+        c_mv.fitq_imma_state = 2;
+        c_mv.fitq_tc_min_t   = 16;  // T=11 -> imma_mv<2>
+        q4_gpu_caps c_gm = c_mv;
+        c_gm.fitq_tc_min_t   = 8;   // T=11 -> imma_gemm<64>
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = K;
+        a.w.n_out        = N;
+        a.w.data         = d_sp.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = 128;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_x.p;
+        a.ldx            = K;
+        a.ldy            = N;
+        a.T              = T;
+        a.y              = d_y_mv.p;
+        run_fitq_mm_dev(a, d_sc.p, 262144ull, &c_mv, true);
+        a.y = d_y_gm.p;
+        run_fitq_mm_dev(a, d_sc.p, 262144ull, &c_gm, true);
+        const std::vector<float> y_mv = d_y_mv.download();
+        const std::vector<float> y_gm = d_y_gm.download();
+        q4t::check_bits("imma_crossover_mv2_vs_gemm64", y_gm.data(), y_mv.data(), y_mv.size());
     }
 }
 #endif

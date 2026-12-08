@@ -412,6 +412,11 @@ class dev_backend final : public q4::backend {
         guard.armed = false;
 
         seqs_.resize((size_t) n_s_);
+        if (m_.file().is_fitq()) {
+            for (int d = 0; d < n_dev_; ++d) {
+                parts_[(size_t) d].di.caps.fitq_imma_state = ops_->info(d).caps.fitq_imma_state;
+            }
+        }
         info_.name = di0.backend;
         auto fmt_caps = [&](const q4_dev_info & di) {
             std::string s = di.arch;
@@ -437,10 +442,17 @@ class dev_backend final : public q4::backend {
             if (di.caps.scale_mode == q4_gpu_scale_mode::auto_mode) {
                 s += di.caps.scale_enabled ? ":on" : ":off";
             }
+            if (m_.file().is_fitq() && di.caps.fitq_imma_state != 0) {
+                const char * im = di.caps.fitq_imma_state == 2 ? "on"
+                                  : di.caps.fitq_imma_state == 3 ? "off"
+                                  : di.caps.fitq_imma_state == 4 ? "force_unchecked"
+                                                                 : "fallback";
+                s += std::string(", fitq-imma:") + im;
+            }
             return s;
         };
         if (n_dev_ == 1) {
-            info_.description = di0.name + " (" + fmt_caps(di0) + "), " + opt.kv_type + " KV, weights " +
+            info_.description = di0.name + " (" + fmt_caps(parts_[0].di) + "), " + opt.kv_type + " KV, weights " +
                                 fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
