@@ -1,3 +1,8 @@
+// Portions of this file are derived from HyperLing v0.2.0
+// (https://github.com/neyisyavuz-afk/hyperling, commit 01c396c), MIT-licensed.
+// Copyright (c) 2026 the HyperLing contributors.
+// SPDX-License-Identifier: MIT
+// See NOTICE.md for the full copyright and permission notice.
 // src/ling/ling_mla_pf.hpp - the fused (flash) MLA prefill attention's option and its arithmetic on the host.
 // Host code only: tests/ling_unit_test.cpp runs the emulation against a double reference.
 //

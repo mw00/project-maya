@@ -1,3 +1,8 @@
+// Portions of this file are derived from HyperLing v0.2.0
+// (https://github.com/neyisyavuz-afk/hyperling, commit 01c396c), MIT-licensed.
+// Copyright (c) 2026 the HyperLing contributors.
+// SPDX-License-Identifier: MIT
+// See NOTICE.md for the full copyright and permission notice.
 // src/ling/ling_mla_plan.hpp - the MLA decode attention's launch plan (ling_kernels.cu, mla_dec_wmma): which kernel,
 // how many splits of the cache, which tile.  Host code only: tests/ling_unit_test.cpp runs it.
 //

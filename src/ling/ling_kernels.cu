@@ -1,3 +1,8 @@
+// Portions of this file are derived from HyperLing v0.2.0
+// (https://github.com/neyisyavuz-afk/hyperling, commit 01c396c), MIT-licensed.
+// Copyright (c) 2026 the HyperLing contributors.
+// SPDX-License-Identifier: MIT
+// See NOTICE.md for the full copyright and permission notice.
 // src/ling/ling_kernels.cu - Ling-3.2-air (bailingmoe3) CUDA kernels.
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"

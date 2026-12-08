@@ -1,3 +1,8 @@
+// Portions of this file are derived from HyperLing v0.2.0
+// (https://github.com/neyisyavuz-afk/hyperling, commit 01c396c), MIT-licensed.
+// Copyright (c) 2026 the HyperLing contributors.
+// SPDX-License-Identifier: MIT
+// See NOTICE.md for the full copyright and permission notice.
 // src/ling/ling_kernels.cuh - Ling-3.2-air (bailingmoe3) CUDA kernels (ling_kernels.cu).
 // Activations are F32 in ggml order (features fastest) unless noted otherwise.
 #pragma once
