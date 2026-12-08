@@ -79,12 +79,12 @@ inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_
         return 1;
     }
     const int     eff_cu      = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const int64_t target_ctas = (int64_t) (eff_cu * 4 > 128 ? eff_cu * 4 : 128);
+    const int64_t target_ctas = (int64_t) eff_cu * 4;
     const int64_t active      = (int64_t) n_strips * (int64_t) n_slots;
     int32_t       ks          = (int32_t) ((target_ctas + active - 1) / active);
     int32_t       max_ks      = n_kt / 16;  // >= 16 K-tiles (1 full 16-tile iteration) per split
-    if (max_ks > 8) {
-        max_ks = 8;
+    if (max_ks > 16) {
+        max_ks = 16;
     }
     if (total_rows > 0 && N > 0) {
         const uint64_t per_ks = (uint64_t) total_rows * (uint64_t) N;

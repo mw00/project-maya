@@ -30,6 +30,7 @@
 #include "../gpu/q4k_pfil.h"
 #include "../gpu/q4k_ple.h"
 #include "../gpu/q4k_qsa.h"
+#include "../q4_fitq_scratch.h"
 #include "../q4_dev_forward.h"
 #include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
@@ -414,6 +415,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             fitq_n_[(size_t) dev] = 0;
             fitq_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             fitq_n_[(size_t) dev] = floats;
+            const uint64_t sk_f = std::min<uint64_t>(q4_fitq_splitk_floats(&gpu_caps(dev)), floats);
+            if (sk_f > 0) {
+                q_of(dev, q4_queue_compute).memset(fitq_[(size_t) dev], 0, (size_t) sk_f * sizeof(float)).wait();
+            }
         }
     }
 
@@ -431,14 +436,14 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             pf_x_valid_ = false;
             pf_span sp(q, a.tiles != nullptr ? PF_GEMM_GROUP : (a.T > 8 ? PF_GEMM : PF_GEMV));
             q4s_run("fitq_mm", [&] {
-                const bool     use_fast =
+                const bool          use_fast =
                     fitq_fast_ && (fast_ || (a.T > 8 && prompt_fast_) || ((fast_cls_ & q4fast_gdn) != 0 && any_fast_));
-                const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
-                                                          : (uint64_t) std::min<int32_t>(a.T, 64) *
-                                                                (uint64_t) (a.w.n_in + a.w.n_out);
-                uint64_t       cap_f = 0;
-                float *        buf   = fitq_buf(l.dev, min_f, cap_f);
-                q4s_fitq_mm(q, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
+                const q4_gpu_caps & gc       = gpu_caps(l.dev);
+                const uint64_t      min_f    = q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out,
+                                                                     a.tiles != nullptr, use_fast, &gc);
+                uint64_t            cap_f    = 0;
+                float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_mm(q, a, buf, cap_f, &gc, use_fast);
             });
             return;
         }
@@ -735,11 +740,12 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
             if (q4a_moe_gu_type(a) == q4::T_FITQ) {
-                const uint64_t min_f =
-                    (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 4 * a.n_ff);
-                uint64_t cap_f = 0;
-                float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-                q4s_fitq_moe_up(q, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && fast_);
+                const bool          use_fast = fitq_fast_ && fast_;
+                const q4_gpu_caps & gc       = gpu_caps(l.dev);
+                const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_embd, 2 * a.n_ff, use_fast, &gc);
+                uint64_t            cap_f    = 0;
+                float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_moe_up(q, a, buf, cap_f, &gc, use_fast);
                 return;
             }
             if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_up_supported(a)) {
@@ -806,11 +812,12 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
             if (a.down.type == q4::T_FITQ) {
-                const uint64_t min_f =
-                    (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + 2 * a.n_embd);
-                uint64_t cap_f = 0;
-                float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-                q4s_fitq_moe_down(q, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && fast_);
+                const bool          use_fast = fitq_fast_ && fast_;
+                const q4_gpu_caps & gc       = gpu_caps(l.dev);
+                const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_ff, a.n_embd, use_fast, &gc);
+                uint64_t            cap_f    = 0;
+                float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_moe_down(q, a, buf, cap_f, &gc, use_fast);
                 return;
             }
             if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_down_supported(a)) {
@@ -1039,9 +1046,11 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return (size_t) dev < caps_.size() ? caps_[(size_t) dev] : empty;
     }
 
-    float * fitq_buf(int dev, uint64_t min_floats, uint64_t & out_cap) {
+    float * fitq_buf(int dev, uint64_t min_floats, uint64_t & out_cap) {  // reserve_fitq took it at creation
         if ((size_t) dev >= fitq_.size() || fitq_n_[(size_t) dev] < min_floats) {
-            reserve_fitq(dev, min_floats);
+            throw q4::error("SYCL backend: FITQ scratch buffer was not reserved for " + std::to_string(min_floats) +
+                            " floats (reserved " +
+                            std::to_string((size_t) dev < fitq_n_.size() ? fitq_n_[(size_t) dev] : 0ull) + ")");
         }
         out_cap = fitq_n_[(size_t) dev];
         return fitq_[(size_t) dev];
