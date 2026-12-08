@@ -878,8 +878,17 @@ std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const 
         same_u("rope.dimension_sections", (uint64_t) (int64_t) hp.rope_sections[i], (uint64_t) (int64_t) mhp.rope_sections[i]);
     }
     same_f("rope.freq_base", hp.rope_freq_base, mhp.rope_freq_base);
-    same_f("rope.scaling.factor", hp.rope_freq_scale, mhp.rope_freq_scale);
-    same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+    // What must agree is the arithmetic, not the label: the positions depend on the type only through the frequency
+    // scale it gives ("none": 1, as the forward reads it) and through yarn's own factors. "none" and "linear" with a
+    // factor of 1 are the same positions, and a model can say either (a FITQ checkpoint's view says "none", the
+    // GGUF files "linear").
+    const auto freq_scale = [](const hparams & h) {
+        return h.rope_scale_type == rope_scaling::none ? 1.0f : h.rope_freq_scale;
+    };
+    same_f("rope.scaling.factor", freq_scale(hp), freq_scale(mhp));
+    if ((hp.rope_scale_type == rope_scaling::yarn) != (mhp.rope_scale_type == rope_scaling::yarn)) {
+        same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+    }
     {
         const std::string mine = str_key(f, a + "rope.section_order", "tyxz");
         const std::string theirs = str_key(*mf, a + "rope.section_order", "tyxz");

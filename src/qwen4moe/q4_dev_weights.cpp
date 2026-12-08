@@ -547,6 +547,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
             fixed[(size_t) e.layer] +=
                 round_up(8 * (uint64_t) e.t->ne[2], k_align) + k_align + e.fitq_meta_bytes;  // table, alignment, meta
+            if (e.is_fitq()) {
+                fixed[(size_t) e.layer] += round_up(8 * (uint64_t) e.t->ne[2], k_align);  // the lane's table
+            }
         } else {
             fixed[(size_t) e.layer] += n;
         }
@@ -772,6 +775,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 // per-expert slots and a table of their pointers (plus FITQ metadata if applicable)
                 p.dev_bytes[(size_t) e.dev] +=
                     res_slots + round_up(8 * (uint64_t) L.expert_tier.size(), k_align) + e.fitq_meta_bytes;
+                if (e.is_fitq()) {
+                    p.dev_bytes[(size_t) e.dev] += round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+                }
                 continue;
             }
         } else if (e.kind == q4w_kind::raw && e.bytes > max_alloc) {
@@ -1098,6 +1104,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             e.dtable = take(d, 8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
+            if (e.is_fitq()) {  // the same entries until the tiers are built (q4_expert_tiers writes both)
+                e.lane_dtable = take(d, 8 * (uint64_t) n_expert);
+                st.put(e.lane_dtable, table.data(), 8 * (uint64_t) n_expert);
+            }
         }
         st.finish();
     }
@@ -1178,6 +1188,7 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     for (q4w_tensor & e : p.tensors) {
         e.dptr   = nullptr;
         e.dtable = nullptr;
+        e.lane_dtable = nullptr;
         e.dfitq  = nullptr;
         e.expert_ptrs.clear();
     }

@@ -311,6 +311,10 @@ struct gpu_backend_options {
     int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
     int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
+    // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and
+    // the engine's parts of a record's key there. An empty cal_file: measured at every start, kept nowhere.
+    std::string        cal_file, cal_model, cal_engine;
+    bool               cal_remeasure = false;         // measure again what the store has
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

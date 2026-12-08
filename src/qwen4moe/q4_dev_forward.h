@@ -15,9 +15,11 @@
 #pragma once
 #include "gpu/q4a_common.h"
 #include "q4_dev.h"
+#include "q4_dev_lane_fitq.h"
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
@@ -105,6 +107,29 @@ constexpr uint32_t q4_fast_default = q4fast_head | q4fast_shexp | q4fast_attn | 
 constexpr uint32_t q4_fast_prec2_default = q4_fast_default;
 
 // What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
+// The host's side of a step for the routed FITQ experts the RAM tier holds (q4_dev_lane_fitq.h; design 6.2). With
+// `on`, an MoE layer of a step of at most t_max inputs reads its expert selection and its input rows back, has the
+// host compute the down rows of the RAM-held experts it picked while the device computes the others, and uploads
+// those rows for the down pass to add in slot order. The host's rows have the device's bits, so `on` may change from
+// one step to the next and a result never depends on it; such a step is never captured in a graph. The backend makes
+// one of these per device part (q4_dev_backend.cpp) and decides `on`.
+struct q4_fwd_lane {
+    bool              on    = false;
+    int32_t           t_max = 0;
+    q4_lane_pool *    pool  = nullptr;
+    // the input signs of the RAM-held experts' matrices, copied from the mapped file (keyed by their address there)
+    const std::unordered_map<const uint32_t *, std::vector<uint32_t>> * signs = nullptr;
+    // a layer's scratch: the selection [T][k0], the input rows [T][n_embd], the down rows [T * k0][n_embd]
+    std::vector<int32_t>           sel;
+    std::vector<float>             cur, rows;
+    std::vector<q4_lane_fitq_slot> slots;
+    std::vector<int64_t>           at;           // per slot: its row t * k0 + j
+    // since the backend was made: slots computed on the host, MoE layers that had some, and the seconds spent
+    // reading the selection and the rows back, computing, and uploading
+    uint64_t                       n_slots = 0, n_layers = 0;
+    double                         s_read = 0.0, s_cpu = 0.0, s_up = 0.0;
+};
+
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -136,6 +161,7 @@ struct q4_fwd {
     bool                    host_sel = false;  // a step reads its expert selection back to the host (the routing
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
+    q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
