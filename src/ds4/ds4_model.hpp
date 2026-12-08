@@ -468,4 +468,8 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
+/// maya-ds4 --miss-stream-selftest <CUDA id> (ds4_miss_stream.inc): DS4_MISS_STREAM's jobs beside a kernel that does
+/// not end, on one GPU, no model - with the load's launches (warm) or without.  0: no job was late; 1: some; 2: no test.
+int miss_stream_selftest(int dev, bool warm);
+
 }  // namespace maya::ds4
