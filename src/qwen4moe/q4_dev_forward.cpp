@@ -321,9 +321,21 @@ struct runner {
         if (!normed) {
             norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
         }
+        bool did_inj = false;
         if (di.data != nullptr) {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc, nullptr,
                q4fast_hc);
+            did_inj = true;
+        } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr && down.type == q4::T_BF16 &&
+                   inj.type == q4::T_BF16 && Tn <= 8) {
+            q4a_mm di2[2] = {mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo), mka(inj, B(B_XN), d.D, Tn, inject, d.hc)};
+            di2[0].epi    = q4_epi_scale_silu_lo;
+            di2[0].alpha  = inv_hc;
+            di2[0].n_lo   = (int32_t) n_lo;
+            di2[1].epi    = q4_epi_scale;
+            di2[1].alpha  = inv_hc;
+            mm_multi(q4fast_hc, di2, 2);
+            did_inj = true;
         } else {
             mm(down, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, nullptr, 0, nullptr,
                q4fast_hc);
@@ -340,7 +352,7 @@ struct runner {
         h.mix.hc     = (int32_t) d.hc;
         h.mix.n_embd = (int32_t) d.E;
         f.ops->hc_up_mix(f.L, h);
-        if (di.data == nullptr && inj.data != nullptr && inject != nullptr) {
+        if (!did_inj && inj.data != nullptr && inject != nullptr) {
             mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc, 0, nullptr, 0, nullptr, q4fast_hc);
         }
     }
@@ -422,6 +434,10 @@ struct runner {
         }
         if (L.ba.data != nullptr) {
             mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
+        } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16 && T <= 8) {
+            q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                             mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+            mm_multi(q4fast_gdn, ba2, 2);
         } else {
             mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
             mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
@@ -849,9 +865,15 @@ struct runner {
         // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
         struct win_guard {
             q4_dev_fb * fb;
-            explicit win_guard(q4_dev_fb * p, bool on) : fb(p) { fb->set_verify_window(on); }
-            ~win_guard() { fb->set_verify_window(false); }
-        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0);
+            explicit win_guard(q4_dev_fb * p, bool on, bool k2) : fb(p) {
+                fb->set_verify_window(on);
+                fb->set_kernels2(k2);
+            }
+            ~win_guard() {
+                fb->set_verify_window(false);
+                fb->set_kernels2(false);
+            }
+        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0, f.kernels2 && f.fast != 0);
         if (f.do_embed) {
             if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
                 throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
@@ -1089,7 +1111,14 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
-    f.fb->set_verify_window(false);
+    struct mtp_k2_guard {
+        q4_dev_fb * fb;
+        explicit mtp_k2_guard(q4_dev_fb * p, bool k2) : fb(p) {
+            fb->set_verify_window(false);
+            fb->set_kernels2(k2);
+        }
+        ~mtp_k2_guard() { fb->set_kernels2(false); }
+    } kg(f.fb, f.kernels2 && f.fast != 0);
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);

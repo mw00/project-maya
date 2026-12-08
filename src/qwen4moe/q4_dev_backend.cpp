@@ -2139,12 +2139,14 @@ class dev_backend final : public q4::backend {
         const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
 
+        const bool kernels2_on = q4_gpu_kernels2_active(q4_gpu_kernels2_env(), m_.file().is_fitq(), opt_.repeatable);
         for (int d = 0; d < n_dev_; ++d) {
-            dev_part & pt = parts_[(size_t) d];
-            pt.f          = q4_fwd();
-            pt.f.fast     = fast_mask_;
-            pt.f.prefill  = prefill_;
-            pt.f.host_sel = host_sel;
+            dev_part & pt  = parts_[(size_t) d];
+            pt.f           = q4_fwd();
+            pt.f.fast      = fast_mask_;
+            pt.f.kernels2  = kernels2_on;
+            pt.f.prefill   = prefill_;
+            pt.f.host_sel  = host_sel;
 
             // Raw indexer keys for QSA layers owned by this device.
             uint64_t kraw_at = 0;

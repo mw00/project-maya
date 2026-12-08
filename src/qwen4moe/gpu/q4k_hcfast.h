@@ -19,7 +19,24 @@ constexpr int q4k_hcfast_nt = 256;
 #if defined(Q4_GPU_HIP)
 typedef uint32_t q4h_v4u_hip __attribute__((ext_vector_type(4)));
 typedef float    q4h_v4f_hip __attribute__((ext_vector_type(4)));
+#    if defined(__HIP_DEVICE_COMPILE__)
+typedef const q4h_v4u_hip __attribute__((address_space(1))) * q4h_gptr_v4u_hip;
+#    endif
 #endif
+
+Q4_DEV q4f_w4 q4h_ld16_g(const void * p) {
+#if defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const q4h_v4u_hip uv = *reinterpret_cast<q4h_gptr_v4u_hip>(reinterpret_cast<uintptr_t>(p));
+    q4f_w4            out;
+    out.v[0] = uv[0];
+    out.v[1] = uv[1];
+    out.v[2] = uv[2];
+    out.v[3] = uv[3];
+    return out;
+#else
+    return q4f_ld16(p);
+#endif
+}
 
 Q4_DEV void q4h_ld4(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
@@ -670,9 +687,156 @@ inline bool q4g_hc_up_mix_q4k_supported(const q4a_hc_mix & a) {
            a.n_embd > 0 && a.w_up.data != nullptr && a.xn != nullptr && a.lo != nullptr && a.mixed != nullptr;
 }
 
+// Rebuilt 16-bit BF16 HC up-mix (MAYA_Q4_GPU_KERNELS2): one 32-lane sub-group per output element
+// (4 streams x 8 lanes/stream; at wave64, 2 elements per 64-lane wave), all weight loads issued before the
+// barrier, bottleneck staged once per work-group into bank-conflict-free shared memory and reused across all
+// TC tokens, zero-LDS shuffle reduction over lanes and streams. Invariant to T and n_cu.
+template <int NT, int TC>
+Q4_DEV void q4k_hc_up_mix_bf16_v2(const q4_item & it, unsigned char * lds, const q4a_hc_mix & a) {
+    static_assert(NT == 128 || NT == 256, "q4k_hc_up_mix_bf16_v2: NT is 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_hc_up_mix_bf16_v2: TC is 1, 2, 4 or 8");
+    const int  tid    = it.tid();
+    const int  g32    = tid >> 5;
+    const int  lane32 = tid & 31;
+    const int  s      = lane32 >> 3;
+    const int  l8     = lane32 & 7;
+    const int  ch     = it.bx() * (NT / 32) + g32;
+    const bool live   = ch < a.n_embd;
+    float *    xs     = (float *) lds;
+
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    if (a.w_up.n_in == 256) {
+        // Phase 0: issue all 4 16-byte global weight loads up front (staggered by (ch + s) & 3) before staging lo.
+        q4f_w4 w[4];
+        if (live) {
+            const uint8_t * row = a.w_up.data + (uint64_t) (s * a.n_embd + ch) * a.w_up.row_bytes;
+            const int       p0  = (ch + s) & 3;
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                const int p = (p0 + k) & 3;
+                w[p]        = q4h_ld16_g(row + 16 * (8 * p + l8));
+            }
+        }
+        // Phase 1: cooperatively stage lo[0..a.T-1][0..255] with 4-float bank padding per 32 floats (288 floats/tok).
+        for (int idx = tid; idx < a.T * 256; idx += NT) {
+            const int t                       = idx >> 8;
+            const int k                       = idx & 255;
+            xs[t * 288 + k + ((k >> 5) << 2)] = a.lo[(int64_t) t * a.ldl + k];
+        }
+        q4_sync(it);
+        // Phase 2: unpack each weight vector once and multiply across all TC tokens in ascending order.
+        if (live) {
+            Q4_UNROLL
+            for (int p = 0; p < 4; ++p) {
+                const float w0 = q4_as_f32((w[p].v[0] & 0xffffu) << 16);
+                const float w1 = q4_as_f32(w[p].v[0] & 0xffff0000u);
+                const float w2 = q4_as_f32((w[p].v[1] & 0xffffu) << 16);
+                const float w3 = q4_as_f32(w[p].v[1] & 0xffff0000u);
+                const float w4 = q4_as_f32((w[p].v[2] & 0xffffu) << 16);
+                const float w5 = q4_as_f32(w[p].v[2] & 0xffff0000u);
+                const float w6 = q4_as_f32((w[p].v[3] & 0xffffu) << 16);
+                const float w7 = q4_as_f32(w[p].v[3] & 0xffff0000u);
+                const int   xb = 64 * p + 8 * l8;
+                const int   xp = xb + ((xb >> 5) << 2);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < a.T) {
+                        const float * xsp = xs + t * 288 + xp;
+                        float         x0, x1, x2, x3, x4, x5, x6, x7;
+                        q4h_ld4(xsp, true, x0, x1, x2, x3);
+                        q4h_ld4(xsp + 4, true, x4, x5, x6, x7);
+                        acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                        acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+                    }
+                }
+            }
+        }
+    } else {
+        // General path for any n_in % 64 == 0: 64-wide chunks staged in shared memory.
+        const uint8_t * row = live ? (a.w_up.data + (uint64_t) (s * a.n_embd + ch) * a.w_up.row_bytes) : nullptr;
+        for (int k0 = 0; k0 < a.w_up.n_in; k0 += 64) {
+            q4f_w4 u{};
+            if (live) {
+                u = q4h_ld16_g(row + 2 * (k0 + 8 * l8));
+            }
+            for (int idx = tid; idx < a.T * 64; idx += NT) {
+                const int t                      = idx >> 6;
+                const int k                      = idx & 63;
+                xs[t * 72 + k + ((k >> 5) << 2)] = a.lo[(int64_t) t * a.ldl + k0 + k];
+            }
+            q4_sync(it);
+            if (live) {
+                const float w0 = q4_as_f32((u.v[0] & 0xffffu) << 16);
+                const float w1 = q4_as_f32(u.v[0] & 0xffff0000u);
+                const float w2 = q4_as_f32((u.v[1] & 0xffffu) << 16);
+                const float w3 = q4_as_f32(u.v[1] & 0xffff0000u);
+                const float w4 = q4_as_f32((u.v[2] & 0xffffu) << 16);
+                const float w5 = q4_as_f32(u.v[2] & 0xffff0000u);
+                const float w6 = q4_as_f32((u.v[3] & 0xffffu) << 16);
+                const float w7 = q4_as_f32(u.v[3] & 0xffff0000u);
+                const int   xb = 8 * l8;
+                const int   xp = xb + ((xb >> 5) << 2);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < a.T) {
+                        const float * xsp = xs + t * 72 + xp;
+                        float         x0, x1, x2, x3, x4, x5, x6, x7;
+                        q4h_ld4(xsp, true, x0, x1, x2, x3);
+                        q4h_ld4(xsp + 4, true, x4, x5, x6, x7);
+                        acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                        acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+                    }
+                }
+            }
+            q4_sync(it);
+        }
+    }
+
+    // Phase 3: 3-shuffle gate sum per stream + 2-shuffle sum over the 4 streams, zero LDS / barrier.
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        float g = acc[t];
+        g       = g + q4_shfl_xor(it, g, 4);
+        g       = g + q4_shfl_xor(it, g, 2);
+        g       = g + q4_shfl_xor(it, g, 1);
+        float v = 0.0f;
+        if (live && l8 == 0 && (TC == 1 || t < a.T)) {
+            const float gate = g * a.w_up.scale;
+            v                = a.xn[(int64_t) t * a.ldx + (int64_t) s * a.n_embd + ch] * q4x_sigmoid(gate);
+        }
+        v = v + q4_shfl_xor(it, v, 8);
+        v = v + q4_shfl_xor(it, v, 16);
+        if (live && lane32 == 0 && (TC == 1 || t < a.T)) {
+            a.mixed[(int64_t) t * a.ldm + ch] = v * 0.25f;
+        }
+    }
+}
+
+inline bool q4g_hc_up_mix_bf16_v2_supported(const q4a_hc_mix & a, size_t smem_per_block = 0) {
+    if (a.w_up.type != q4::T_BF16 || a.T < 1 || a.T > 8 || a.hc != 4 || a.w_up.n_in <= 0 || (a.w_up.n_in % 64) != 0 ||
+        a.n_embd <= 0 || a.w_up.data == nullptr || a.xn == nullptr || a.lo == nullptr || a.mixed == nullptr) {
+        return false;
+    }
+    if (((uintptr_t) a.w_up.data & 15u) != 0u || (a.w_up.row_bytes & 15u) != 0u) {
+        return false;
+    }
+    const int    tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const size_t lds = (size_t) tc * (a.w_up.n_in == 256 ? 288u : 72u) * sizeof(float);
+    if (smem_per_block > 0 && lds > smem_per_block) {
+        return false;
+    }
+    return true;
+}
+
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
+void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
 #if defined(Q4_GPU_CUDA)
 inline bool q4g_hc_rank256_supported(const q4a_hc_mix & a) {
     return a.T >= 1 && a.T <= 8 && a.hc == 4 && a.w_up.n_in == 256 && a.n_embd > 0 && a.n_embd % 4 == 0 &&
