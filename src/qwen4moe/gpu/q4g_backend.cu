@@ -73,7 +73,7 @@ constexpr bool q4g_nv_only = false;
 #endif
 bool q4g_gdn_wy_tc_supported(const q4a_gdn & a);
 void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats,
-                   const q4_gpu_caps * caps = nullptr);
+                   const q4_gpu_caps * caps);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
 

@@ -155,7 +155,7 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a) {
 }
 
 void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats,
-                   const q4_gpu_caps * caps = nullptr) {
+                   const q4_gpu_caps * caps) {
     q4a_check_gdn(a, "scan");
     const uint64_t per_ch = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
     if (wy_buf == nullptr || wy_floats < per_ch || !q4k_gdn_wy_s_ok(a.S) || a.Hv > 65535) {
