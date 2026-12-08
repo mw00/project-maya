@@ -7,6 +7,7 @@
 //   - Shared SG=16 F16 prep & MoE slab dequant kernels in q4s_xmx_prep.cpp (compiled for all Q4_SYCL_TARGETS).
 
 #include "q4s_xmx.h"
+#include "q4s_fitq_xmx.h"
 
 #include <algorithm>
 #include <string>
@@ -22,6 +23,7 @@ template <bool FP22> class q4s_k_xmx_hgemm;
 class q4s_k_xmx_hcmix4;
 class q4s_k_xmx_pf_hgemm;
 template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
+class q4s_k_fitq_xmx;
 #    endif
 
 namespace {
@@ -714,6 +716,34 @@ void q4s_xmx_pf_gemm(sycl::queue & q, const q4a_mm & a) {
 #    endif
 }
 
+bool q4s_fitq_xmx_ready(sycl::queue & q) {
+#    if defined(Q4_SYCL_XMX)
+    return q4s_xmx_xe2_ready(q);
+#    else
+    (void) q;
+    return false;
+#    endif
+}
+
+void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx, size_t gy) {
+#    if defined(Q4_SYCL_XMX)
+    const size_t lds_bytes = q4k_fitq_xmx_lds();
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
+        h.parallel_for<q4s_k_fitq_xmx>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
+                                       [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
+                                           q4s_fitq_xmx_body<q4k_fitq_xmx_nt>(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                       });
+    });
+#    else
+    (void) q;
+    (void) a;
+    (void) gx;
+    (void) gy;
+    throw q4::error("q4s_fitq_xmx_launch: XMX not compiled");
+#    endif
+}
+
 void q4s_xmx_check(sycl::queue & q) {
     if (!q4s_xmx_ready(q)) {
         return;
@@ -727,6 +757,7 @@ void q4s_xmx_check(sycl::queue & q) {
         q4s_check_kernel<q4s_k_xmx_pf_hgemm>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
         q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
         q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
+        q4s_check_kernel<q4s_k_fitq_xmx>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx");
 #        define Q4_CHECK(T)                                                                                             \
             q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");        \
             q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");
@@ -761,5 +792,9 @@ void   q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
     throw q4::error("q4s_xmx_attn_pf: not built for this sub-group size");
 }
 void q4s_xmx_check(sycl::queue &) {}
+bool q4s_fitq_xmx_ready(sycl::queue &) { return false; }
+void q4s_fitq_xmx_launch(sycl::queue &, const q4a_fitq_xmx &, size_t, size_t) {
+    throw q4::error("q4s_fitq_xmx_launch: not built for this sub-group size");
+}
 
 #endif

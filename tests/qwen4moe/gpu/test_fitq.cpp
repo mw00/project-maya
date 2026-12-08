@@ -149,9 +149,8 @@ synth_fitq make_synth_matrix(q4t::rng & r, int8_t code, int32_t K, int32_t N, in
 void run_fitq_mm_dev(const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                      bool fast = false) {
 #if defined(Q4_GPU_SYCL)
-    (void) fast;
     sycl::queue & q = q4t::queue();
-    q4s_fitq_mm(q, a, scratch, scratch_floats, caps);
+    q4s_fitq_mm(q, a, scratch, scratch_floats, caps, fast);
     q.wait_and_throw();
 #else
     q4g_fitq_mm(nullptr, a, scratch, scratch_floats, caps, fast);
@@ -162,9 +161,8 @@ void run_fitq_mm_dev(const q4a_mm & a, float * scratch, uint64_t scratch_floats,
 void run_fitq_moe_up_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                          bool fast = false) {
 #if defined(Q4_GPU_SYCL)
-    (void) fast;
     sycl::queue & q = q4t::queue();
-    q4s_fitq_moe_up(q, a, scratch, scratch_floats, caps);
+    q4s_fitq_moe_up(q, a, scratch, scratch_floats, caps, fast);
     q.wait_and_throw();
 #else
     q4g_fitq_moe_up(nullptr, a, scratch, scratch_floats, caps, fast);
@@ -175,9 +173,8 @@ void run_fitq_moe_up_dev(const q4a_moe & a, float * scratch, uint64_t scratch_fl
 void run_fitq_moe_down_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                            bool fast = false) {
 #if defined(Q4_GPU_SYCL)
-    (void) fast;
     sycl::queue & q = q4t::queue();
-    q4s_fitq_moe_down(q, a, scratch, scratch_floats, caps);
+    q4s_fitq_moe_down(q, a, scratch, scratch_floats, caps, fast);
     q.wait_and_throw();
 #else
     q4g_fitq_moe_down(nullptr, a, scratch, scratch_floats, caps, fast);
