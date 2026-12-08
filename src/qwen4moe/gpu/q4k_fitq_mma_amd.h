@@ -1113,7 +1113,7 @@ Q4_DEV void q4k_fitq_mma_amd_gemm(const q4_item & it, unsigned char * lds, const
             const int32_t log_blk = (d.row_block > 0) ? (gr / d.row_block) : 0;
             const int32_t raw_blk = (d.rows_map != nullptr) ? d.rows_map[log_blk] : log_blk;
             const int32_t raw_r   = (d.row_block > 0) ? (raw_blk * d.row_block + (gr - log_blk * d.row_block)) : gr;
-            sr_s[tid]             = q4_bf16_to_f32(s_row_ptr[raw_r]);
+            sr_s[tid]             = q4_f16_to_f32(s_row_ptr[raw_r]);
         } else {
             sr_s[tid] = 0.0f;
         }

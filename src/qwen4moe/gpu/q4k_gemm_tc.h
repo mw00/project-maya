@@ -592,6 +592,87 @@ Q4_DEV void q4k_tc_w_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
         }
     }
 
+    if constexpr (TYPE == q4::T_I8G128) {
+        const int8_t * qs = reinterpret_cast<const int8_t *>(row);
+        const float *  sc = reinterpret_cast<const float *>(row + n);
+        if (n <= 8192 && (n & 3) == 0) {
+            float rv[32];
+            float m  = 0.0f;
+            int   ni = 0;
+            for (int k = tid * 4; k < n; k += NT * 4) {
+                const float sg = sc[k >> 7];
+                const float v0 = (float) qs[k + 0] * sg;
+                const float v1 = (float) qs[k + 1] * sg;
+                const float v2 = (float) qs[k + 2] * sg;
+                const float v3 = (float) qs[k + 3] * sg;
+                rv[ni + 0]     = v0;
+                rv[ni + 1]     = v1;
+                rv[ni + 2]     = v2;
+                rv[ni + 3]     = v3;
+                m = q4_max(m, q4_max(q4_max(q4_fabsf(v0), q4_fabsf(v1)), q4_max(q4_fabsf(v2), q4_fabsf(v3))));
+                ni += 4;
+            }
+            const float amax = q4k_tc_block_max(it, sm, m);
+            const int   expo = SPLIT ? q4k_tc_f16_expo(amax) : q4k_f16_expo(amax);
+            const float rsc  = q4k_pow2(-expo);
+            if (tid == 0) {
+                a.inv_wr[rl] = q4k_pow2(expo);
+            }
+            int idx = 0;
+            for (int k = tid * 4; k < n; k += NT * 4) {
+                const float v0 = expo != 0 ? rv[idx + 0] * rsc : rv[idx + 0];
+                const float v1 = expo != 0 ? rv[idx + 1] * rsc : rv[idx + 1];
+                const float v2 = expo != 0 ? rv[idx + 2] * rsc : rv[idx + 2];
+                const float v3 = expo != 0 ? rv[idx + 3] * rsc : rv[idx + 3];
+                if constexpr (SPLIT) {
+                    q4k_tc_split_f16(v0, dst[k + 0], dst_lo[k + 0]);
+                    q4k_tc_split_f16(v1, dst[k + 1], dst_lo[k + 1]);
+                    q4k_tc_split_f16(v2, dst[k + 2], dst_lo[k + 2]);
+                    q4k_tc_split_f16(v3, dst[k + 3], dst_lo[k + 3]);
+                } else {
+                    dst[k + 0] = q4_f32_to_f16(v0);
+                    dst[k + 1] = q4_f32_to_f16(v1);
+                    dst[k + 2] = q4_f32_to_f16(v2);
+                    dst[k + 3] = q4_f32_to_f16(v3);
+                }
+                idx += 4;
+            }
+            for (int k = n + tid; k < ldk; k += NT) {
+                dst[k] = 0;
+                if constexpr (SPLIT) {
+                    dst_lo[k] = 0;
+                }
+            }
+            return;
+        }
+        float m = 0.0f;
+        for (int k = tid; k < n; k += NT) {
+            const float v = (float) qs[k] * sc[k >> 7];
+            m             = q4_max(m, q4_fabsf(v));
+        }
+        const float amax = q4k_tc_block_max(it, sm, m);
+        const int   expo = SPLIT ? q4k_tc_f16_expo(amax) : q4k_f16_expo(amax);
+        const float rsc  = q4k_pow2(-expo);
+        if (tid == 0) {
+            a.inv_wr[rl] = q4k_pow2(expo);
+        }
+        for (int k = tid; k < n; k += NT) {
+            const float v = (float) qs[k] * sc[k >> 7] * (expo != 0 ? rsc : 1.0f);
+            if constexpr (SPLIT) {
+                q4k_tc_split_f16(v, dst[k], dst_lo[k]);
+            } else {
+                dst[k] = q4_f32_to_f16(v);
+            }
+        }
+        for (int k = n + tid; k < ldk; k += NT) {
+            dst[k] = 0;
+            if constexpr (SPLIT) {
+                dst_lo[k] = 0;
+            }
+        }
+        return;
+    }
+
     if constexpr (TYPE == q4::T_BF16) {
         const uint16_t * src = reinterpret_cast<const uint16_t *>(row);
         if (n <= 8192 && (n & 3) == 0) {
@@ -708,6 +789,7 @@ Q4_DEV void q4k_tc_w_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
         }
     }
 
+    if constexpr (TYPE != q4::T_I8G128) {
     using D = q4d<TYPE>;
     float m = 0.0f;
     if constexpr (D::QK == 1) {
@@ -761,6 +843,7 @@ Q4_DEV void q4k_tc_w_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
         if constexpr (SPLIT) {
             dst_lo[k] = 0;
         }
+    }
     }
 }
 

@@ -44,9 +44,10 @@ enum ggml_type_id : uint32_t {
     T_IQ4_XS = 23, T_I8 = 24, T_I16 = 25, T_I32 = 26, T_I64 = 27, T_F64 = 28, T_IQ1_M = 29, T_BF16 = 30,
     T_TQ1_0 = 34, T_TQ2_0 = 35, T_MXFP4 = 39, T_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42, T_F8_E4M3 = 43,
     T_COUNT = 44,
-    // Engine-internal tensor type ids for FITQ 1.0 views (outside ggml's 0..T_COUNT-1 range).
+    // Engine-internal tensor type ids for FITQ 1.0 views and load-time dense INT8 (outside ggml's 0..T_COUNT-1 range).
     T_FITQ       = 0x120,
     T_FITQ_TABLE = 0x121,
+    T_I8G128     = 0x122,
 };
 
 struct type_info {
@@ -197,3 +198,11 @@ std::vector<std::string> list_files(const std::string & dir);
 bool file_exists(const std::string & path);
 
 }  // namespace q4
+
+// Row stride in bytes for T_I8G128: n_in signed int8 codes followed by (n_in / 128) float scales, padded to 16 B.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr uint64_t q4_i8g128_row_bytes(int64_t n_in) {
+    return (((uint64_t) n_in + (uint64_t) (n_in / 128) * 4ull) + 15ull) & ~15ull;
+}

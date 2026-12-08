@@ -119,6 +119,7 @@ struct q4w_tensor {
     int                     dev   = -1;  // its device; -1: the host only
     int                     layer = -1;  // -1: a global tensor (embedding, output, head, PLE table)
     bool                    experts = false;     // a 3-D routed expert tensor (per-expert tiers of its layer)
+    bool                    dense8  = false;     // raw 2-D BF16 converted at load to T_I8G128 (MAYA_Q4_GPU_DENSE8)
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
@@ -156,6 +157,7 @@ struct q4w_options {
     std::vector<uint32_t> hot;
     bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
                                                   // with every expert resident (tests: the tables' path)
+    bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
