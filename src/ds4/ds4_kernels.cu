@@ -1,6 +1,11 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
+#if !defined(MAYA_USE_HIP)
+#include <cuda/atomic>
+#endif
+#include <cstddef>
+#include <cstdio>
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
@@ -3223,6 +3228,122 @@ __device__ __forceinline__ unsigned route_keep(const float* sc, const int* pick,
     return m;
 }
 
+
+namespace {
+static_assert(sizeof(P2pHelHdr) % 16 == 0 && offsetof(P2pHelHdr, ids) % 16 == 0 && offsetof(P2pHelHdr, w) % 16 == 0,
+              "P2pHelHdr vec4 layout alignment");
+
+__device__ __forceinline__ unsigned sys_load_acquire_u32_dev(const unsigned* p) {
+#if defined(MAYA_USE_HIP)
+    return sys_load_acquire_u32(p);
+#elif defined(__CUDA_ARCH__)
+    return cuda::atomic_ref<const unsigned, cuda::thread_scope_system>(*p).load(cuda::memory_order_acquire);
+#else
+    return *(volatile const unsigned*) p;
+#endif
+}
+
+__device__ __forceinline__ unsigned long long p2p_clock_ns() {
+#if defined(MAYA_USE_HIP)
+    return (unsigned long long) wall_clock64() * 10ULL;
+#elif defined(__CUDA_ARCH__)
+    unsigned long long t = 0ULL;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ void p2p_timeout_abort(P2pTimeoutRec* rec, unsigned kind, const char* tag, int gpu_id,
+                                                  int peer_idx, int slot, unsigned want_seq, unsigned got_val,
+                                                  unsigned long long elapsed_ns) {
+    if (rec != nullptr && *(volatile const unsigned*) &rec->fired == 0u) {
+        rec->want_seq = want_seq;
+        rec->got_val = got_val;
+        rec->slot = slot;
+        rec->gpu_id = gpu_id;
+        rec->peer_idx = peer_idx;
+        rec->kind = kind;
+        rec->elapsed_ns = elapsed_ns;
+        __threadfence_system();
+        *(volatile unsigned*) &rec->fired = 1u;
+        __threadfence_system();
+    }
+    printf("ds4: FATAL P2P TIMEOUT %s kind=%u gpu=CUDA%d peer=%d slot=%d want_seq=%u got=%u elapsed_ms=%.1f\n",
+           tag, kind, gpu_id, peer_idx, slot, want_seq, got_val, (double) elapsed_ns / 1e6);
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+// Dual-peer SM stores from one kernel stall on separate PCIe root ports (69-321 us at T=3..6),
+// so x uses one Copy-Engine stream (cudaMemcpyPeerAsync) and header vec4 stores run one peer at a time.
+__device__ __forceinline__ void p2p_pub_store_hdr_vec4(const P2pPub& p2p, int t, int lane, unsigned peer_mask,
+                                                       const int s_ids[kMaxP2p][kPicks],
+                                                       const float s_w[kMaxP2p][kPicks]) {
+    __syncwarp();
+    const unsigned active = peer_mask & (unsigned) p2p.peer_mask;
+    for (int pp = 0; pp < p2p.n_p2p; ++pp) {
+        if (((active >> pp) & 1u) == 0u) continue;
+        if (lane < 2) {
+            ((int4*) p2p.hdr[pp]->ids[t])[lane] = ((const int4*) s_ids[pp])[lane];
+        } else if (lane < 4) {
+            ((float4*) p2p.hdr[pp]->w[t])[lane - 2] = ((const float4*) s_w[pp])[lane - 2];
+        }
+    }
+    __threadfence_system();
+}
+
+__device__ __forceinline__ void p2p_pub_copy_host_x(int t, int tid, int nthreads, const float* xt, int dim, Req* req,
+                                                    int copy_host) {
+    if (!copy_host || req == nullptr) return;
+    if ((((uintptr_t) xt | (uintptr_t) req->x[t]) & 15u) == 0 && (dim & 3) == 0) {
+        const int d4 = dim >> 2;
+        float4* dst4 = (float4*) req->x[t];
+        const float4* src4 = (const float4*) xt;
+        for (int i = tid; i < d4; i += nthreads) dst4[i] = src4[i];
+    } else {
+        for (int i = tid; i < dim; i += nthreads) req->x[t][i] = xt[i];
+    }
+}
+
+__device__ __forceinline__ void p2p_pub_finalize(const P2pPub& p2p, Req* req, int T, unsigned seq, int na0, int na1) {
+    uint64_t h_tmask[kMaxHlpSlots];
+    for (int hi = 0; hi < kMaxHlpSlots; ++hi) h_tmask[hi] = 0ull;
+    uint8_t host_cpu = 0u, host_hlp = 0u;
+    const volatile P2pStepScratch* sc = p2p.scratch;
+    for (int t = 0; t < T; ++t) {
+        const uint32_t hm = sc->tok_hmask[t];
+        for (int hi = 0; hi < p2p.nh; ++hi)
+            if ((hm >> hi) & 1u) h_tmask[hi] |= (1ull << t);
+        host_cpu |= sc->tok_cpu[t];
+        host_hlp |= sc->tok_hlp[t];
+    }
+    p2p.meta->seq = seq;
+    p2p.meta->host_cpu = host_cpu;
+    p2p.meta->host_hlp = host_hlp;
+    p2p.meta->peer_mask = p2p.peer_mask;
+    for (int hi = 0; hi < kMaxHlpSlots; ++hi) p2p.meta->h_tmask[hi] = h_tmask[hi];
+    for (int hi = 0; hi < p2p.nh; ++hi) {
+        const int pp = p2p.h_to_p2p[hi];
+        if (pp < 0 || ((p2p.peer_mask >> pp) & 1u) == 0u) continue;
+        p2p.hdr[pp]->T = T;
+        p2p.hdr[pp]->tmask = h_tmask[hi];
+        p2p.hdr[pp]->peer_mask = p2p.peer_mask;
+    }
+    if (req != nullptr) {
+        req->na[0] = na0;
+        req->na[1] = na1;
+        req->T = T;
+    }
+    __threadfence_system();
+    for (int pp = 0; pp < p2p.n_p2p; ++pp)
+        if ((p2p.peer_mask >> pp) & 1u) *(volatile unsigned*) &p2p.hdr[pp]->seq = seq;
+    if (req != nullptr) *(volatile unsigned*) &req->seq = seq;
+}
+}  // namespace
+
 __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restrict__ logits,
                                                             const float* __restrict__ bias, int n, int k,
                                                             float route_scale, const unsigned long long* __restrict__ vram,
@@ -3230,7 +3351,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             unsigned long long* plan_ptr, Req* req,
                                                             const float* __restrict__ bias_vl, unsigned vl,
                                                             int* cpu_any, float rs_w, int rs_k,
-                                                            unsigned* count) {
+                                                            unsigned* count, const P2pPub p2p) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -3238,6 +3359,9 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __shared__ int bi[32];
     __shared__ int pick[16];
     __shared__ int on_cpu;
+    __shared__ unsigned s_pmask;
+    __shared__ alignas(16) int s_pids[kMaxP2p][kPicks];
+    __shared__ alignas(16) float s_pw[kMaxP2p][kPicks];
     const int t = blockIdx.x;
     logits += (size_t) t * 1024;
     if (bias_vl != nullptr && ((vl >> t) & 1u)) bias = bias_vl;
@@ -3277,29 +3401,68 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         float s = 0.0f;
         for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
         int cpu = 0;
+        uint32_t hmask = 0u;
+        unsigned pmask = 0u;
+        uint8_t t_cpu = 0u, t_hlp = 0u;
         float sk;
         const unsigned keep = route_keep(sc, pick, k, s, rs_w, rs_k, sk) & ~nf;   // (a pick with no score: dropped)
         for (int r = 0; r < k; ++r) {
             const bool kept = (keep >> r) & 1u;   // (a dropped pick: no weight, off the device, not on the CPU lane)
             const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * route_scale : 0.0f;
-            idx[(size_t) t * kPicks + r] = pick[r];
+            const int e = pick[r];
+            const bool off = kept && vram[e] == 0ull;
+            idx[(size_t) t * kPicks + r] = e;
             w[(size_t) t * kPicks + r] = wv;
-            plan_ptr[(size_t) t * kPicks + r] = kept ? vram[pick[r]] : 0ull;
-            cpu |= kept && vram[pick[r]] == 0ull;
-            if (count != nullptr && kept) atomicAdd(count + pick[r], 1u);   // (the profile's routes: the lane's rule)
+            plan_ptr[(size_t) t * kPicks + r] = kept ? vram[e] : 0ull;
+            if (count != nullptr && kept) atomicAdd(count + e, 1u);   // (the profile's routes: the lane's rule)
             if (req != nullptr) {
-                req->ids[t][r] = kept ? pick[r] : -1;
+                req->ids[t][r] = kept ? e : -1;
                 req->w[t][r] = wv;
             }
+            if (p2p.meta != nullptr) {
+                const uint8_t ho = off && p2p.hown != nullptr ? p2p.hown[e] : (uint8_t) 255;
+                const int p_dst = (off && ho < (uint8_t) p2p.nh) ? p2p.h_to_p2p[ho] : -1;
+                for (int pp = 0; pp < p2p.n_p2p; ++pp) {
+                    s_pids[pp][r] = (pp == p_dst) ? e : -1;
+                    s_pw[pp][r] = (pp == p_dst) ? wv : 0.0f;
+                }
+                if (p_dst >= 0) pmask |= (1u << p_dst);
+                if (off) {
+                    if (ho < (uint8_t) p2p.nh) {
+                        hmask |= (1u << ho);
+                        if (p_dst < 0) t_hlp = 1u;
+                    } else {
+                        t_cpu = 1u;
+                    }
+                }
+            } else {
+                cpu |= off;
+            }
         }
-        on_cpu = cpu;
-        if (cpu && cpu_any != nullptr) atomicOr(cpu_any, 1);
+        if (p2p.meta != nullptr) {
+            for (int r = k; r < kPicks; ++r)
+                for (int pp = 0; pp < p2p.n_p2p; ++pp) s_pids[pp][r] = -1, s_pw[pp][r] = 0.0f;
+            p2p.scratch->tok_hmask[t] = hmask;
+            p2p.scratch->tok_cpu[t] = t_cpu;
+            p2p.scratch->tok_hlp[t] = t_hlp;
+            s_pmask = pmask;
+            on_cpu = (t_cpu || t_hlp) ? 1 : 0;
+        } else {
+            s_pmask = 0u;
+            on_cpu = cpu;
+        }
+        if ((p2p.meta != nullptr ? on_cpu : cpu) && cpu_any != nullptr) atomicOr(cpu_any, 1);
     }
+    __syncthreads();
+    if (p2p.meta != nullptr && wp == 0) p2p_pub_store_hdr_vec4(p2p, t, lane, s_pmask, s_pids, s_pw);
     // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): each row
     // 20 KB over PCIe, where most windows have none
     __syncthreads();
-    if (req != nullptr && on_cpu)
+    if (p2p.meta != nullptr) {
+        p2p_pub_copy_host_x(t, (int) threadIdx.x, (int) blockDim.x, x + (size_t) t * dim, dim, req, on_cpu);
+    } else if (req != nullptr && on_cpu) {
         for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    }
 }
 
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
@@ -3374,6 +3537,9 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         __shared__ int bi[32];
         __shared__ int pick[16];
         __shared__ int on_cpu;
+        __shared__ unsigned s_pmask;
+        __shared__ alignas(16) int s_pids[kMaxP2p][kPicks];
+        __shared__ alignas(16) float s_pw[kMaxP2p][kPicks];
         const int t = blockIdx.y, n = a.n, k = a.k;
         const float* logits = a.logits + (size_t) t * 1024;
         const float* bias = a.bias;
@@ -3436,25 +3602,64 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
             float s = 0.0f;
             for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
             int cpu = 0;
+            uint32_t hmask = 0u;
+            unsigned pmask = 0u;
+            uint8_t t_cpu = 0u, t_hlp = 0u;
             float sk;
             const unsigned keep = route_keep(sc, pick, k, s, a.rs_w, a.rs_k, sk) & ~nf;   // (a pick with no score: dropped)
             for (int r = 0; r < k; ++r) {
                 const bool kept = (keep >> r) & 1u;
                 const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * a.route_scale : 0.0f;
-                a.idx[(size_t) t * kPicks + r] = pick[r];
+                const int e = pick[r];
+                const bool off = kept && a.vram[e] == 0ull;
+                a.idx[(size_t) t * kPicks + r] = e;
                 a.w[(size_t) t * kPicks + r] = wv;
-                a.plan_ptr[(size_t) t * kPicks + r] = kept ? a.vram[pick[r]] : 0ull;
-                cpu |= kept && a.vram[pick[r]] == 0ull;
+                a.plan_ptr[(size_t) t * kPicks + r] = kept ? a.vram[e] : 0ull;
                 if (a.req != nullptr) {
-                    a.req->ids[t][r] = kept ? pick[r] : -1;
+                    a.req->ids[t][r] = kept ? e : -1;
                     a.req->w[t][r] = wv;
                 }
+                if (a.p2p.meta != nullptr) {
+                    const uint8_t ho = off && a.p2p.hown != nullptr ? a.p2p.hown[e] : (uint8_t) 255;
+                    const int p_dst = (off && ho < (uint8_t) a.p2p.nh) ? a.p2p.h_to_p2p[ho] : -1;
+                    for (int pp = 0; pp < a.p2p.n_p2p; ++pp) {
+                        s_pids[pp][r] = (pp == p_dst) ? e : -1;
+                        s_pw[pp][r] = (pp == p_dst) ? wv : 0.0f;
+                    }
+                    if (p_dst >= 0) pmask |= (1u << p_dst);
+                    if (off) {
+                        if (ho < (uint8_t) a.p2p.nh) {
+                            hmask |= (1u << ho);
+                            if (p_dst < 0) t_hlp = 1u;
+                        } else {
+                            t_cpu = 1u;
+                        }
+                    }
+                } else {
+                    cpu |= off;
+                }
             }
-            on_cpu = cpu;
+            if (a.p2p.meta != nullptr) {
+                for (int r = k; r < kPicks; ++r)
+                    for (int pp = 0; pp < a.p2p.n_p2p; ++pp) s_pids[pp][r] = -1, s_pw[pp][r] = 0.0f;
+                a.p2p.scratch->tok_hmask[t] = hmask;
+                a.p2p.scratch->tok_cpu[t] = t_cpu;
+                a.p2p.scratch->tok_hlp[t] = t_hlp;
+                s_pmask = pmask;
+                on_cpu = (t_cpu || t_hlp) ? 1 : 0;
+            } else {
+                s_pmask = 0u;
+                on_cpu = cpu;
+            }
         }
         __syncthreads();
-        if (a.req != nullptr && on_cpu && a.x_sent == 0)
+        if (a.p2p.meta != nullptr && wp == 0) p2p_pub_store_hdr_vec4(a.p2p, t, lane, s_pmask, s_pids, s_pw);
+        __syncthreads();
+        if (a.p2p.meta != nullptr) {
+            p2p_pub_copy_host_x(t, (int) threadIdx.x, (int) blockDim.x, a.x + (size_t) t * a.dim, a.dim, a.req, on_cpu);
+        } else if (a.req != nullptr && on_cpu && a.x_sent == 0) {
             for (int i = threadIdx.x; i < a.dim; i += blockDim.x) a.req->x[t][i] = a.x[(size_t) t * a.dim + i];
+        }
         route_pair_arrive(a);
         return;
     }
@@ -3519,10 +3724,14 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
 }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
-                               const unsigned* host_done) {
+                               const unsigned* host_done, const P2pPub p2p) {
     pdl_wait();
     pdl_trigger();
     __threadfence_system();
+    if (p2p.meta != nullptr) {
+        p2p_pub_finalize(p2p, req, T, seq, na0, na1);
+        return;
+    }
     req->na[0] = na0;
     req->na[1] = na1;
     req->T = T;
@@ -3535,6 +3744,141 @@ __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, 
     for (int t = 0; t < T; ++t) resp->cpu[t] = 0, resp->pmask[t] = 0;
     __threadfence_system();
     *(volatile unsigned*) &resp->seq = seq;
+}
+
+__global__ void wait_seq_p2p_kernel(const P2pWaitArgs a) {
+    pdl_wait();
+    if (threadIdx.x != 0) return;
+    const P2pStepMeta m = *a.meta;
+    const unsigned active = (unsigned) m.peer_mask;
+    const bool need_host = a.host_seq != nullptr &&
+                           (m.host_cpu != 0u || m.host_hlp != 0u ||
+                            (int) (a.seq - *(volatile const unsigned*) a.host_done) >= a.k_ring_half);
+    for (int p = 0; p < a.n_p2p; ++p) {
+        if (((active >> p) & 1u) == 0u) continue;
+        const unsigned* fp = a.p2p_flags[p];
+        unsigned spin = 0u;
+        unsigned long long t0 = 0ULL;
+        unsigned fv;
+        while ((fv = sys_load_acquire_u32_dev(fp)) != a.seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+            if ((++spin & 4095u) == 0u) {
+                const unsigned long long now = p2p_clock_ns();
+                if (t0 == 0ULL) t0 = now;
+                else if (now - t0 >= a.flag_timeout_ns)
+                    p2p_timeout_abort(a.timeout, 1u, "wait_seq_p2p_flag", a.gpu_id, p, a.slot, a.seq, fv, now - t0);
+            }
+        }
+    }
+    if (need_host) {
+        const volatile unsigned* hp = a.host_seq;
+        unsigned spin = 0u;
+        unsigned long long t0 = 0ULL;
+        unsigned hv;
+        while ((hv = *hp) != a.seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+            if ((++spin & 4095u) == 0u) {
+                const unsigned long long now = p2p_clock_ns();
+                if (t0 == 0ULL) t0 = now;
+                else if (now - t0 >= a.host_timeout_ns)
+                    p2p_timeout_abort(a.timeout, 2u, "wait_seq_p2p_host", a.gpu_id, -1, a.slot, a.seq, hv, now - t0);
+            }
+        }
+    }
+    __threadfence_system();
+    pdl_trigger();
+}
+
+__global__ void __launch_bounds__(256) p2p_helper_take_kernel(const P2pHelHdr* hdr, const unsigned* p2p_x_seq,
+                                                              const float* __restrict__ p2p_x, size_t x_stride,
+                                                              unsigned seq, int k, int dim,
+                                                              const unsigned long long* __restrict__ tab, int n,
+                                                              unsigned long long* plan, float* w,
+                                                              uint64_t* p2p_state, unsigned* p2p_flag,
+                                                              unsigned* ack, const unsigned* quit, int slot,
+                                                              int gpu_id, int peer_idx, P2pTimeoutRec* timeout,
+                                                              unsigned long long hdr_timeout_ns,
+                                                              unsigned long long xseq_timeout_ns) {
+    __shared__ int live;
+    __shared__ int s_T;
+    __shared__ uint64_t s_tmask;
+    if (threadIdx.x == 0) {
+        unsigned v;
+        unsigned spin = 0u;
+        unsigned long long t0 = 0ULL;
+        while ((int) ((v = sys_load_acquire_u32_dev(&hdr->seq)) - seq) < 0 &&
+               *(volatile const unsigned*) quit == 0u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+            if ((++spin & 4095u) == 0u) {
+                const unsigned long long now = p2p_clock_ns();
+                if (t0 == 0ULL) t0 = now;
+                else if (now - t0 >= hdr_timeout_ns)
+                    p2p_timeout_abort(timeout, 5u, "p2p_take_hdr", gpu_id, peer_idx, slot, seq, v, now - t0);
+            }
+        }
+        __threadfence_system();
+        const int lv = (v == seq);
+        live = lv;
+        const int T = lv ? min(max(hdr->T, 1), kWin) : 0;
+        const bool active_peer = lv && peer_idx >= 0 && ((hdr->peer_mask >> peer_idx) & 1u) != 0u;
+        const uint64_t tm = active_peer ? hdr->tmask : 0ull;
+        s_T = T;
+        s_tmask = tm;
+        if (lv && tm != 0u && p2p_x_seq != nullptr) {
+            unsigned xs = 0u;
+            unsigned xspin = 0u;
+            unsigned long long xt0 = 0ULL;
+            while ((int) ((xs = sys_load_acquire_u32_dev(p2p_x_seq)) - seq) < 0 &&
+                   *(volatile const unsigned*) quit == 0u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+#endif
+                if ((++xspin & 4095u) == 0u) {
+                    const unsigned long long now = p2p_clock_ns();
+                    if (xt0 == 0ULL) xt0 = now;
+                    else if (now - xt0 >= xseq_timeout_ns)
+                        p2p_timeout_abort(timeout, 6u, "p2p_take_xseq", gpu_id, peer_idx, slot, seq, xs, now - xt0);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const int T = s_T;
+    const uint64_t tmask = s_tmask;
+    for (int j = threadIdx.x; j < kWin * kPicks; j += blockDim.x) {
+        const int t = j / kPicks, i = j % kPicks;
+        unsigned long long p = 0ull;
+        if (t < T && i < k && ((tmask >> t) & 1ull)) {
+            const int e = hdr->ids[t][i];
+            if (e >= 0 && e < n) p = tab[e];
+        }
+        plan[j] = p;
+        w[j] = p != 0ull ? hdr->w[t][i] : 0.0f;
+    }
+    (void) p2p_x;
+    (void) x_stride;
+    (void) dim;
+    __syncthreads();
+    if (threadIdx.x == 0 && live) {
+        p2p_state[0] = (uint64_t) seq;   // (two words a slot: the request, its rows' mask)
+        p2p_state[1] = tmask;
+        __threadfence_system();
+        if (tmask == 0ull) *(volatile unsigned*) p2p_flag = seq;
+        if (ack != nullptr) *(volatile unsigned*) ack = seq;
+    }
+}
+
+__global__ void p2p_signal_seq_kernel(unsigned* p2p_flag, unsigned seq, const uint64_t* p2p_state) {
+    if (threadIdx.x != 0) return;
+    if ((unsigned) p2p_state[0] == seq && p2p_state[1] == 0ull) return;
+    __threadfence_system();
+    *(volatile unsigned*) p2p_flag = seq;
 }
 
 __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
@@ -4332,13 +4676,14 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count) {
+                   unsigned* count, const P2pPub* p2p) {
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
+    const P2pPub p2pv = (p2p != nullptr && p2p->meta != nullptr && req != nullptr) ? *p2p : P2pPub{};
     const ResidentSkip rs = resident_skip();
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count);
-    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
+               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, p2pv);
+    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done, p2pv);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
@@ -4364,7 +4709,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
-    publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
+    publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr, b.p2p);
     return cudaGetLastError() == cudaSuccess;
 }
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) { pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq); }
@@ -4433,6 +4778,19 @@ void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned lo
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
+void wait_seq_p2p(const P2pWaitArgs& a, cudaStream_t s) { pdl_launch(wait_seq_p2p_kernel, 1, 32, 0, s, a); }
+void p2p_helper_take(const P2pHelHdr* hdr, const unsigned* p2p_x_seq, const float* p2p_x, size_t x_stride, unsigned seq,
+                     int k, int dim, const unsigned long long* tab, int n, unsigned long long* plan, float* w,
+                     uint64_t* p2p_state, unsigned* p2p_flag, unsigned* ack, const unsigned* quit, int slot,
+                     int gpu_id, int peer_idx, P2pTimeoutRec* timeout, unsigned long long hdr_timeout_ns,
+                     unsigned long long xseq_timeout_ns, cudaStream_t s) {
+    p2p_helper_take_kernel<<<1, 256, 0, s>>>(hdr, p2p_x_seq, p2p_x, x_stride, seq, k, dim, tab, n, plan, w, p2p_state,
+                                             p2p_flag, ack, quit, slot, gpu_id, peer_idx, timeout, hdr_timeout_ns,
+                                             xseq_timeout_ns);
+}
+void p2p_signal_seq(unsigned* p2p_flag, unsigned seq, const uint64_t* p2p_state, cudaStream_t s) {
+    p2p_signal_seq_kernel<<<1, 1, 0, s>>>(p2p_flag, seq, p2p_state);
+}
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }
 
 void embed(const uint16_t* rows, int T, float* h, int dim, int hc, cudaStream_t s) {

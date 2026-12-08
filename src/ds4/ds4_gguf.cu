@@ -1,6 +1,9 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
 #include "ds4_pdl.cuh"
+#if !defined(MAYA_USE_HIP)
+#include <cuda/atomic>
+#endif
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
@@ -930,6 +933,7 @@ struct CombArgs {
     float* out;
     size_t out_stride;
     int k, n_embd;
+    P2pComb p2p{};
 };
 // grid (n_embd / 128, T): each token's outputs - the experts in plan order (an expert off the device adds 0, or its
 // CPU-lane part when cpu_pmask says the lane answered it: the same place in the sum either way), then the CPU lane's
@@ -938,12 +942,25 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     pdl_wait();
     pdl_trigger();
     const int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
+    if (a.p2p.p2p_state != nullptr) {
+        const int htok = a.p2p.p2p_tok >= 0 ? a.p2p.p2p_tok : t;
+        if ((unsigned) a.p2p.p2p_state[0] == a.p2p.p2p_seq && ((a.p2p.p2p_state[1] >> htok) & 1ull) == 0ull)
+            return;
+    }
     // (the pick mask from the host's answer, read once a block: host-mapped, every thread's own read of it cost the
     //  kernel ~10x its time on two RTX PRO 6000s)
     __shared__ int s_pm, s_cf;
+    __shared__ unsigned s_hm;
     if (threadIdx.x == 0) {
         s_pm = a.cpu_pmask != nullptr ? a.cpu_pmask[t] : 0;
-        s_cf = a.cpu_flag != nullptr ? a.cpu_flag[t] : 0;
+        const bool hc = a.p2p.h_tmask != nullptr ? (a.p2p.host_cpu != nullptr && *a.p2p.host_cpu != 0u) : true;
+        s_cf = (hc && a.cpu_flag != nullptr) ? a.cpu_flag[t] : 0;
+        unsigned hm = 0u;
+        if (a.p2p.h_tmask != nullptr) {
+            for (int hi = 0; hi < a.p2p.nh; ++hi)
+                if ((a.p2p.h_tmask[hi] >> t) & 1ull) hm |= (1u << hi);
+        }
+        s_hm = hm;
     }
     __syncthreads();
     if (r >= a.n_embd) return;
@@ -955,9 +972,27 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                : (pm >> i) & 1  ? a.cpu_picks[(size_t) e * a.cpu_pick_stride + r]
                                 : 0.0f;
     }
+    float cp_sum = 0.0f;
+    const float* cp_ptr = nullptr;
+    if (a.p2p.h_tmask != nullptr) {
+        bool has_cp = false;
+        if (s_cf) {
+            cp_sum = a.cpu_part[(size_t) t * a.cpu_stride + r];
+            has_cp = true;
+        }
+        const unsigned hm = s_hm;
+        for (int hi = 0; hi < a.p2p.nh; ++hi) {
+            if (((hm >> hi) & 1u) == 0u) continue;
+            const float hv = a.p2p.h_ptr[hi][(size_t) t * a.p2p.h_stride[hi] + r];
+            cp_sum = has_cp ? __fadd_rn(cp_sum, hv) : hv;
+            has_cp = true;
+        }
+        if (has_cp) cp_ptr = &cp_sum;
+    } else if (s_cf) {
+        cp_ptr = a.cpu_part + (size_t) t * a.cpu_stride + r;
+    }
     a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                s_cf ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
+        combine(a.plan_w + t * 8, p, a.k, cp_ptr,
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
@@ -971,6 +1006,97 @@ __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     }
     __threadfence_system();
     pdl_trigger();   // (only after the wait: ds4_pdl.cuh)
+}
+
+__device__ __forceinline__ unsigned p2p_gguf_acq_u32(const unsigned* p) {
+#if defined(MAYA_USE_HIP)
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(__CUDA_ARCH__)
+    return cuda::atomic_ref<const unsigned, cuda::thread_scope_system>(*p).load(cuda::memory_order_acquire);
+#else
+    return *(volatile const unsigned*) p;
+#endif
+}
+
+__device__ __forceinline__ unsigned long long p2p_gguf_clock_ns() {
+#if defined(MAYA_USE_HIP)
+    return (unsigned long long) wall_clock64() * 10ULL;
+#elif defined(__CUDA_ARCH__)
+    unsigned long long t = 0ULL;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ void p2p_gguf_timeout_abort(P2pTimeoutSlot* rec, unsigned kind, const char* tag,
+                                                       int gpu_id, int peer_idx, int slot, unsigned want_seq,
+                                                       unsigned got_val, unsigned long long elapsed_ns) {
+    if (rec != nullptr && *(volatile const unsigned*) &rec->fired == 0u) {
+        rec->want_seq = want_seq;
+        rec->got_val = got_val;
+        rec->slot = slot;
+        rec->gpu_id = gpu_id;
+        rec->peer_idx = peer_idx;
+        rec->kind = kind;
+        rec->elapsed_ns = elapsed_ns;
+        __threadfence_system();
+        *(volatile unsigned*) &rec->fired = 1u;
+        __threadfence_system();
+    }
+    printf("ds4: FATAL P2P TIMEOUT %s kind=%u gpu=CUDA%d peer=%d slot=%d want_seq=%u got=%u elapsed_ms=%.1f\n",
+           tag, kind, gpu_id, peer_idx, slot, want_seq, got_val, (double) elapsed_ns / 1e6);
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+__global__ void mx_wait_p2p_kernel(const P2pWait a) {
+    pdl_wait();
+    if (threadIdx.x != 0) return;
+    const bool hc = a.host_cpu != nullptr && *(volatile const uint8_t*) a.host_cpu != 0u;
+    const bool hh = a.host_hlp != nullptr && *(volatile const uint8_t*) a.host_hlp != 0u;
+    const unsigned active = a.peer_mask_dev != nullptr ? (unsigned) *(volatile const uint8_t*) a.peer_mask_dev : 0u;
+    const bool need_host = a.host_seq != nullptr &&
+                           (hc || hh || (int) (a.seq - *(volatile const unsigned*) a.host_done) >= a.k_ring_half);
+    for (int p = 0; p < a.n_p2p; ++p) {
+        if (((active >> p) & 1u) == 0u) continue;
+        const unsigned* fp = a.p2p_flags[p];
+        unsigned spin = 0u;
+        unsigned long long t0 = 0ULL;
+        unsigned fv;
+        while ((fv = p2p_gguf_acq_u32(fp)) != a.seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+            if ((++spin & 4095u) == 0u) {
+                const unsigned long long now = p2p_gguf_clock_ns();
+                if (t0 == 0ULL) t0 = now;
+                else if (now - t0 >= a.flag_timeout_ns)
+                    p2p_gguf_timeout_abort(a.timeout, 3u, "mx_wait_p2p_flag", a.gpu_id, p, a.slot, a.seq, fv, now - t0);
+            }
+        }
+    }
+    if (need_host) {
+        const volatile unsigned* hp = a.host_seq;
+        unsigned spin = 0u;
+        unsigned long long t0 = 0ULL;
+        unsigned hv;
+        while ((hv = *hp) != a.seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+            if ((++spin & 4095u) == 0u) {
+                const unsigned long long now = p2p_gguf_clock_ns();
+                if (t0 == 0ULL) t0 = now;
+                else if (now - t0 >= a.host_timeout_ns)
+                    p2p_gguf_timeout_abort(a.timeout, 4u, "mx_wait_p2p_host", a.gpu_id, -1, a.slot, a.seq, hv, now - t0);
+            }
+        }
+    }
+    __threadfence_system();
+    pdl_trigger();
 }
 
 // ---------------------------------------------------------------- the prompt path's expert sets
@@ -1931,7 +2057,8 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+static void moe_down_impl(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, const P2pComb& p2p,
+                          cudaStream_t s) {
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
@@ -1969,11 +2096,19 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.out_stride = (size_t) a.n_embd;
     c.k = a.k;
     c.n_embd = a.n_embd;
+    c.p2p = p2p;
     pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
     check("moe_down");
 }
+void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+    moe_down_impl(a, h, sh_out, out, P2pComb{}, s);
+}
+void moe_down_p2p(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, const P2pComb& p2p,
+                  cudaStream_t s) {
+    moe_down_impl(a, h, sh_out, out, p2p, s);
+}
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+static bool win_experts_impl(const x3::WinArgs& a, const P2pWait& pw, const P2pComb& p2p, cudaStream_t s) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -2019,7 +2154,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
-    if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+    if (pw.h_tmask != nullptr) pdl_launch(mx_wait_p2p_kernel, 1, 32, 0, s, pw);
+    else if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
@@ -2035,9 +2171,16 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     c.out_stride = a.out_stride;
     c.k = a.k;
     c.n_embd = a.n_embd;
+    c.p2p = p2p;
     pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
     check("win_experts");
     return true;
+}
+bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+    return win_experts_impl(a, P2pWait{}, P2pComb{}, s);
+}
+bool win_experts_p2p(const x3::WinArgs& a, const P2pWait& pw, const P2pComb& p2p, cudaStream_t s) {
+    return win_experts_impl(a, pw, p2p, s);
 }
 
 namespace {

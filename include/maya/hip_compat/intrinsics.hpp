@@ -188,6 +188,10 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #else
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::maya::hip_compat::syncwarp(__VA_ARGS__))
+
+__device__ __forceinline__ unsigned sys_load_acquire_u32(const unsigned* p) {
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
 #endif
 // AMD's sleep instruction accepts only 0..15; the synchronization loops use it as a
 // backoff hint, so use its smallest portable delay independently of CUDA cycle counts.

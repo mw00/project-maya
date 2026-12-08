@@ -95,8 +95,55 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
 /// roles' types in lay.gg_type, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
+constexpr int kP2pMaxHlp = 8;
+constexpr int kP2pWaitMax = 4;
+
+struct P2pComb {
+    const uint64_t* h_tmask = nullptr;
+    const uint8_t* host_cpu = nullptr;
+    const float* h_ptr[kP2pMaxHlp] = {};
+    size_t h_stride[kP2pMaxHlp] = {};
+    int nh = 0;
+    const uint64_t* p2p_state = nullptr;
+    unsigned p2p_seq = 0;
+    int p2p_tok = -1;
+};
+
+struct P2pTimeoutSlot {
+    unsigned fired;
+    unsigned want_seq;
+    unsigned got_val;
+    int slot;
+    int gpu_id;
+    int peer_idx;
+    unsigned kind;
+    unsigned pad;
+    unsigned long long elapsed_ns;
+};
+
+struct P2pWait {
+    const uint64_t* h_tmask = nullptr;
+    const uint8_t* host_cpu = nullptr;
+    const uint8_t* host_hlp = nullptr;
+    const uint8_t* peer_mask_dev = nullptr;
+    const unsigned* host_seq = nullptr;
+    const unsigned* host_done = nullptr;
+    unsigned seq = 0;
+    int k_ring_half = 32;
+    int n_p2p = 0;
+    int slot = -1;
+    int gpu_id = 0;
+    const unsigned* p2p_flags[kP2pWaitMax] = {};
+    P2pTimeoutSlot* timeout = nullptr;
+    unsigned long long flag_timeout_ns = 2000000000ULL;
+    unsigned long long host_timeout_ns = 15000000000ULL;
+};
+
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+void moe_down_p2p(const x3::MoeArgs& ma, const float* h, const float* sh_out, float* out, const P2pComb& p2p,
+                  cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
+bool win_experts_p2p(const x3::WinArgs& a, const P2pWait& pw, const P2pComb& p2p, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
