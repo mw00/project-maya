@@ -1878,7 +1878,7 @@ lead's requests take them and each pick's sum joins the lead's CPU part once, be
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_HELPER` | off | the helper's visible GPU index (or comma-separated indices, up to 8, outside `--gpus` unless shared mode is enabled); with `MAYA_DS4_HELPER_GB`. Multiple helpers split experts across pools by routing share and cannot be combined with `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, `MAYA_DS4_HELPER_RECENT*`, or `MAYA_DS4_RHELPER`. Linux only (tested); Windows + AMD untested |
+| `MAYA_DS4_HELPER` | off | the helper's visible GPU index (or comma-separated indices, up to 8, outside `--gpus` unless shared mode is enabled); with `MAYA_DS4_HELPER_GB`. Multiple helpers split experts across pools by routing share and cannot be combined with `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, or `MAYA_DS4_RHELPER`. Linux only (tested); Windows + AMD untested |
 | `MAYA_DS4_HELPER_GB` | - | its experts' pool, GB (or comma-separated GB list matching `MAYA_DS4_HELPER`) |
 | `MAYA_DS4_WARM_CAP_GB` | - | required with the helper: the load's experts in host RAM, GB, beside the pool (an integrated GPU's pool is host RAM too); ignored under `DS4_REQUIRE_ALL_RAM=1` (every expert in RAM) |
 | `MAYA_DS4_HELPER_CHECK` | off | `1`: at load, two tokens per expert format through the helper against the CPU lane, and its grouped window path against its per-token one, bit for bit |
@@ -1916,7 +1916,7 @@ model's files (each read again, so those prompts are not timed); a difference fa
 | --- | --- | --- |
 | `MAYA_DS4_FLOW_HELPER` | off | `1`: a prompt's streamed experts the helper's pool holds copied out of it instead of read from the files (the same bytes) |
 | `MAYA_DS4_FLOW_HELPER_CHECK` | 0 | N: the load's first N prompts compare every expert copied out of the pool with the model's files; a difference fails the prompt |
-| `MAYA_DS4_HELPER_RECENT` | 0 (off) | N (up to 64): N slots a layer in the helper's pool (inside `MAYA_DS4_HELPER_GB`, carved first) for the CPU lane's experts the layer used lately - one used `MAYA_DS4_HELPER_RECENT_NEED` times in the layer's last `MAYA_DS4_HELPER_RECENT_WIN` decode steps is copied in, the least recently used goes; such an expert is summed on the helper, so the answers can differ in the last bits |
+| `MAYA_DS4_HELPER_RECENT` | 0 (off) | N (up to 64): N slots a layer in the helper's pool (inside `MAYA_DS4_HELPER_GB`, carved first) for the CPU lane's experts the layer used lately - one used `MAYA_DS4_HELPER_RECENT_NEED` times in the layer's last `MAYA_DS4_HELPER_RECENT_WIN` decode steps is copied in, the least recently used goes; such an expert is summed on the helper, so the answers can differ in the last bits. With several helpers (`MAYA_DS4_HELPER` list) the recent slots are in the first helper's pool and the experts in them are served by it |
 | `MAYA_DS4_HELPER_RECENT_NEED` | 2 | its uses in the window that bring an expert to a recent slot (1-64, at most `_WIN`) |
 | `MAYA_DS4_HELPER_RECENT_WIN` | 8 | the decode steps a layer's uses are counted over (1-64) |
 | `MAYA_DS4_HELPER_RECENT_FILLS` | 2 | new recent slots a layer a step at most (1-16) |

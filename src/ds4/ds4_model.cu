@@ -15375,18 +15375,7 @@ struct Model::Impl {
             err = "DS4_HELPER_RECENT: EXL3 helpers currently support the static pool only";
             return false;
         }
-        if (nh > 1 && hr_want > 0) {
-            err = "DS4_HELPER_RECENT: one helper GPU only";
-            return false;
-        }
-        if (nh > 1) {
-            for (const char* k : {"DS4_HELPER_RECENT_NEED", "DS4_HELPER_RECENT_WIN", "DS4_HELPER_RECENT_FILLS"}) {
-                if (ds4_env(k) != nullptr) {
-                    err = std::string(k) + ": one helper GPU only";
-                    return false;
-                }
-            }
-        }
+        // (several helpers: the recent slots are helper 0's - its pool, stream, stage and table)
         hlp.clear();
         for (size_t i = 0; i < nh; ++i) {
             hlp.emplace_back();
@@ -15499,8 +15488,8 @@ struct Model::Impl {
         std::stable_sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.share > b.share; });
         const size_t nh = hlp.size();
         // DS4_HELPER_RECENT: hr_want slots of each layer it takes experts of, carved first (the profile's coldest of
-        // its pool give way) - all of them inside DS4_HELPER_GB, refused before any upload if they do not fit (one
-        // helper only: helper_parse)
+        // its pool give way) - all of them inside DS4_HELPER_GB, refused before any upload if they do not fit (with
+        // several helpers the recent slots are the first helper's, in its pool)
         size_t hr_bytes = 0;
         if (hr_want > 0)
             for (const Layer& l : L)
