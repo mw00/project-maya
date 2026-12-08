@@ -161,12 +161,12 @@ bool q4g_fitq_tc_v70_capable_cur() {
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry, 70, q4k_fitq_tc_v70_bn128_lds());
     if (ok) {
-        cudaFuncAttributes a64_0{}, a64_1{}, a128{};
-        if (cudaFuncGetAttributes(&a64_0, &q4g_fitq_tc_v70_bn64_entry<false>) != cudaSuccess ||
-            cudaFuncGetAttributes(&a64_1, &q4g_fitq_tc_v70_bn64_entry<true>) != cudaSuccess ||
-            cudaFuncGetAttributes(&a128, &q4g_fitq_tc_v70_bn128_entry) != cudaSuccess ||
+        Q4G(FuncAttributes) a64_0{}, a64_1{}, a128{};
+        if (Q4G(FuncGetAttributes)(&a64_0, (const void *) &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a64_1, (const void *) &q4g_fitq_tc_v70_bn64_entry<true>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a128, (const void *) &q4g_fitq_tc_v70_bn128_entry) != Q4G(Success) ||
             a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 || a128.binaryVersion != 70) {
-            (void) cudaGetLastError();
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }
