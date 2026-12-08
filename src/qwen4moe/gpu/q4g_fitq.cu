@@ -58,6 +58,10 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_entry(const q4a_fi
     q4k_fitq_rot_a8<q4k_fitq_nt>(q4_item(), lds, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_w512_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_rot_a8_w512<q4k_fitq_nt>(q4_item(), nullptr, a);
+}
+
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_quant_row_a8_entry(const q4a_fitq_rot_a8 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_quant_row_a8<q4k_fitq_nt>(q4_item(), lds, a);
@@ -354,10 +358,16 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
         return;
     }
 #else
-    (void) caps;
+    if (ra.xh == nullptr && ra.K == 512 && rot_in == 512 && caps != nullptr && caps->warp == 32) {
+        const dim3 grid = (ra.mode == 2) ? dim3(gx, 8u, 1u) : dim3((gx + 7u) / 8u, 1u, 1u);
+        Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, grid, nt, 0, s, ra);
+        q4g_fitq_check_err("fitq_rot_a8_w512");
+        return;
+    }
 #endif
     if (ra.K <= q4k_fitq_a8_max_fused_k) {
-        Q4_LAUNCH(q4g_fitq_rot_a8_entry, dim3(gx, 1u, 1u), nt, q4k_fitq_rot_a8_lds(ra.K, q4k_fitq_nt), s, ra);
+        const dim3 grid = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
+        Q4_LAUNCH(q4g_fitq_rot_a8_entry, grid, nt, q4k_fitq_rot_a8_lds(ra.K, q4k_fitq_nt), s, ra);
         q4g_fitq_check_err("fitq_rot_a8");
         return;
     }
@@ -419,9 +429,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, (scratch_floats - 64ull) / per_row);
         if (a.T <= 32 && max_t > 32) {
             max_t = 32;
+        } else if (tc_fused && max_t > 2048) {
+            max_t = 2048;
         } else if (use_hip_fused && max_t > 512) {
             max_t = 512;
-        } else if (!use_hip_fused && max_t > 256) {
+        } else if (!tc_fused && !use_hip_fused && max_t > 256) {
             max_t = 256;
         }
         if (max_t < 1) {
@@ -1362,6 +1374,7 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_moe_swiglu_entry, q4k_fitq_nt, "q4g_fitq_moe_swiglu");
     q4g_check_kernel(&q4g_fitq_moe_down_comb_entry, q4k_fitq_nt, "q4g_fitq_moe_down_comb");
     q4g_check_kernel(&q4g_fitq_rot_a8_entry, q4k_fitq_nt, "q4g_fitq_rot_a8");
+    q4g_check_kernel(&q4g_fitq_rot_a8_w512_entry, q4k_fitq_nt, "q4g_fitq_rot_a8_w512");
     q4g_check_kernel(&q4g_fitq_quant_row_a8_entry, q4k_fitq_nt, "q4g_fitq_quant_row_a8");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<1>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<1>");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<2>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<2>");

@@ -123,9 +123,10 @@ void q4s_fitq_launch_rot_a8(sycl::queue & q, const q4a_fitq_rot_a8 & ra, int32_t
                             float * xrot_tmp) {
     if (ra.K <= q4k_fitq_a8_max_fused_k) {
         const size_t lds_bytes = q4k_fitq_rot_a8_lds(ra.K, q4k_fitq_nt);
+        const size_t gy        = (ra.mode == 2) ? 64u : 1u;
         q.submit([&](sycl::handler & h) {
             q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
-            h.parallel_for<q4s_k_fitq_rot_a8>(q4s_range(gx, 1, 1, q4k_fitq_nt),
+            h.parallel_for<q4s_k_fitq_rot_a8>(q4s_range(gx, gy, 1, q4k_fitq_nt),
                                               [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_nt) {
                                                   q4k_fitq_rot_a8<q4k_fitq_nt>(q4_item(ndi), q4s_lds_ptr(lds), ra);
                                               });
