@@ -2287,6 +2287,76 @@ Q4T_CASE(host_lane_matches_fast_path) {
     lane_vs_fast("lane_vs_fast_model_plain8", 2048, 512, 128, 512, 128, 0xF1701A03ull);
 }
 
+Q4T_CASE(wide_rot_in_8192_and_multistage_fwht) {
+    // Exact hyper-connection down shape from wide FITQ files: 256 x 8192 plain8 with rot_in = 8192, rot_out = 128.
+    // Exercises both single-launch SMEM (smem_per_block = 49152 -> sub_rot = 8192) and multi-stage global FWHT
+    // continuation (smem_per_block = 8192 -> sub_rot = 2048, global h = 2048, 4096).
+    q4t::rng      r(0x8192F170ull);
+    const int32_t K = 8192, N = 256, T = 4;
+    synth_fitq    sf = make_synth_matrix(r, q4::FITQ_PLAIN8, K, N, 8192, 128);
+    std::vector<float> h_x((size_t) T * K);
+    for (float & v : h_x) {
+        v = r.uniform();
+    }
+    std::vector<float> h_ref((size_t) T * N, 0.0f);
+    q4::fitq_matmul_f32(nullptr, sf.hdesc, h_x.data(), K, T, h_ref.data(), N);
+
+    q4t::dev_buf<uint8_t>            d_span(sf.span);
+    q4t::dev_buf<uint32_t>           d_is(sf.in_signs);
+    q4_fitq_slice_desc               dd = sf.sdesc;
+    dd.in_signs                         = d_is.p;
+    q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+    q4t::dev_buf<float>              d_x(h_x), d_y_smem((size_t) T * N), d_y_glob((size_t) T * N);
+    q4t::dev_buf<float>              d_y_fast_smem((size_t) T * N), d_y_fast_glob((size_t) T * N);
+    const uint64_t                   sc_n = 262144ull;
+    q4t::dev_buf<float>              d_sc(std::vector<float>((size_t) sc_n, 0.0f));
+
+    q4a_mm a{};
+    a.w.type         = q4::T_FITQ;
+    a.w.n_in         = K;
+    a.w.n_out        = N;
+    a.w.data         = d_span.p;
+    a.w.fitq         = d_sd.p;
+    a.w.fitq_rot_in  = 8192;
+    a.w.fitq_rot_out = 128;
+    a.x              = d_x.p;
+    a.ldx            = K;
+    a.ldy            = N;
+    a.T              = T;
+
+    q4_gpu_caps c_smem{}, c_glob{};
+    c_smem.n_cu           = 80;
+    c_smem.warp           = 32;
+    c_smem.smem_per_block = 49152;
+    c_glob                = c_smem;
+    c_glob.smem_per_block = 8192;  // forces sub_rot = 2048 + global butterfly stages h = 2048, 4096
+
+    a.y = d_y_smem.p;
+    run_fitq_mm_dev(a, d_sc.p, sc_n, &c_smem, false);
+    a.y = d_y_glob.p;
+    run_fitq_mm_dev(a, d_sc.p, sc_n, &c_glob, false);
+    const std::vector<float> y_smem = d_y_smem.download();
+    const std::vector<float> y_glob = d_y_glob.download();
+    q4t::check_bits("rot8192_canon_smem_vs_cpu", y_smem.data(), h_ref.data(), h_ref.size());
+    q4t::check_bits("rot8192_canon_glob_vs_cpu", y_glob.data(), h_ref.data(), h_ref.size());
+
+    a.y = d_y_fast_smem.p;
+    run_fitq_mm_dev(a, d_sc.p, sc_n, &c_smem, true);
+    a.y = d_y_fast_glob.p;
+    run_fitq_mm_dev(a, d_sc.p, sc_n, &c_glob, true);
+    const std::vector<float> yf_smem = d_y_fast_smem.download();
+    const std::vector<float> yf_glob = d_y_fast_glob.download();
+    q4t::check_bits("rot8192_fast_smem_vs_glob", yf_smem.data(), yf_glob.data(), yf_glob.size());
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        const double d = (double) yf_smem[i] - (double) h_ref[i];
+        num += d * d;
+        den += (double) h_ref[i] * (double) h_ref[i];
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    Q4T_CHECK(rel < 0.03, "rot8192 fast path matches CPU reference");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {

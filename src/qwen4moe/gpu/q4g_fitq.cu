@@ -36,6 +36,10 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_in_entry(const q4a_fi
     q4k_fitq_rot_in<q4k_fitq_nt>(q4_item(), lds, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_fwht_stage_entry(const q4a_fitq_fwht_stage a) {
+    q4k_fitq_fwht_stage_global<q4k_fitq_nt>(q4_item(), a);
+}
+
 template <int TC>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_mm_canon_entry(const q4a_fitq_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -161,12 +165,12 @@ bool q4g_fitq_tc_v70_capable_cur() {
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry, 70, q4k_fitq_tc_v70_bn128_lds());
     if (ok) {
-        cudaFuncAttributes a64_0{}, a64_1{}, a128{};
-        if (cudaFuncGetAttributes(&a64_0, &q4g_fitq_tc_v70_bn64_entry<false>) != cudaSuccess ||
-            cudaFuncGetAttributes(&a64_1, &q4g_fitq_tc_v70_bn64_entry<true>) != cudaSuccess ||
-            cudaFuncGetAttributes(&a128, &q4g_fitq_tc_v70_bn128_entry) != cudaSuccess ||
+        Q4G(FuncAttributes) a64_0{}, a64_1{}, a128{};
+        if (Q4G(FuncGetAttributes)(&a64_0, &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a64_1, &q4g_fitq_tc_v70_bn64_entry<true>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a128, &q4g_fitq_tc_v70_bn128_entry) != Q4G(Success) ||
             a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 || a128.binaryVersion != 70) {
-            (void) cudaGetLastError();
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }
@@ -864,6 +868,36 @@ bool q4g_fitq_rot_a8_fits_smem(int32_t K, const q4_gpu_caps * caps) {
     return q4k_fitq_rot_a8_lds(K, q4k_fitq_nt) <= blk_smem;
 }
 
+// Launch canonical input rotation for any power-of-2 rot_in dividing K: fits sub_rot <= rot_in into block SMEM
+// (caps->smem_per_block) and completes any wider butterflies in global memory with bit-identical Sylvester order.
+void q4g_fitq_launch_rot_in(q4g_stream_t s, const q4a_fitq_rot & r_in, int32_t n_rows, unsigned gx,
+                            const q4_gpu_caps * caps, const char * tag) {
+    const dim3    nt((unsigned) q4k_fitq_nt);
+    const int32_t rot_in   = r_in.rot_in > 1 ? r_in.rot_in : 1;
+    const size_t  blk_smem = (caps != nullptr && caps->smem_per_block > 0) ? caps->smem_per_block : 49152u;
+    const int32_t sub_rot  = q4k_fitq_max_smem_rot(rot_in, blk_smem);
+    const int32_t rot_by   = rot_in > 1 ? (r_in.K / sub_rot) : ((r_in.K + q4k_fitq_nt - 1) / q4k_fitq_nt);
+    q4a_fitq_rot  ra       = r_in;
+    ra.rot_in              = rot_in;
+    ra.sub_rot             = sub_rot;
+    Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3(gx, (unsigned) rot_by, 1u), nt, q4k_fitq_rot_lds(sub_rot), s, ra);
+    q4g_fitq_check_err(tag);
+    if (sub_rot < rot_in && n_rows > 0) {
+        const unsigned fgx = (unsigned) (((r_in.K / 2) + q4k_fitq_nt - 1) / q4k_fitq_nt);
+        for (int32_t h = sub_rot; h < rot_in; h <<= 1) {
+            q4a_fitq_fwht_stage st{};
+            st.y      = r_in.y;
+            st.n_rows = n_rows;
+            st.K      = r_in.K;
+            st.rot_in = rot_in;
+            st.h      = h;
+            st.scale  = (h == (rot_in >> 1)) ? q4k_fitq_inv_sqrt_pow2(rot_in) : 1.0f;
+            Q4_LAUNCH(q4g_fitq_fwht_stage_entry, dim3(fgx, (unsigned) n_rows, 1u), nt, 0, s, st);
+            q4g_fitq_check_err("fitq_fwht_stage");
+        }
+    }
+}
+
 // Launch Stage 1 (rot_a8): uses single-pass fused kernel when K fits block SMEM (<= 4096), else 2-pass rot_in + quant_row_a8.
 void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot_in, int32_t n_rows, unsigned gx,
                          float * xrot_tmp, const q4_gpu_caps * caps) {
@@ -910,8 +944,7 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
         q4g_fitq_check_err("fitq_rot_a8");
         return;
     }
-    const int32_t rot_by = rot_in > 1 ? (ra.K / rot_in) : ((ra.K + q4k_fitq_nt - 1) / q4k_fitq_nt);
-    q4a_fitq_rot  r0{};
+    q4a_fitq_rot r0{};
     r0.x      = ra.x;
     r0.y      = xrot_tmp;
     r0.fitq   = ra.fitq;
@@ -927,8 +960,7 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
     r0.lsel   = ra.lsel;
     r0.rot_in = rot_in;
     r0.mode   = ra.mode;
-    Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3(gx, (unsigned) rot_by, 1u), nt, q4k_fitq_rot_lds(rot_in), s, r0);
-    q4g_fitq_check_err("fitq_rot_in_a8");
+    q4g_fitq_launch_rot_in(s, r0, n_rows, gx, caps, "fitq_rot_in_a8");
 
     q4a_fitq_rot_a8 q1 = ra;
     q1.xrot_in         = xrot_tmp;
@@ -2320,9 +2352,6 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
     const int32_t rot_out  = a.w.fitq_rot_out > 1 ? a.w.fitq_rot_out : 1;
     const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t n_blocks = N / blk_rows;
-    const int32_t rot_by   = rot_in > 1 ? (K / rot_in) : ((K + q4k_fitq_nt - 1) / q4k_fitq_nt);
-    const size_t  rot_lds  = q4k_fitq_rot_lds(rot_in);
-    const dim3    nt((unsigned) q4k_fitq_nt);
 
     const uint64_t sk_off = (scratch_floats > q4_fitq_splitk_floats(caps)) ? q4_fitq_splitk_floats(caps) : 0ull;
     float *        work   = scratch != nullptr ? (scratch + sk_off) : nullptr;
@@ -2348,8 +2377,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
             ra.t0     = t0;
             ra.rot_in = rot_in;
             ra.mode   = 0;
-            Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3((unsigned) tn, (unsigned) rot_by, 1u), nt, rot_lds, s, ra);
-            q4g_fitq_check_err("fitq_rot_in");
+            q4g_fitq_launch_rot_in(s, ra, tn, (unsigned) tn, caps, "fitq_rot_in");
 
             q4a_fitq_mm ma{};
             ma.mm       = a;
@@ -2391,8 +2419,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
         ra.t0     = t0;
         ra.rot_in = rot_in;
         ra.mode   = 2;
-        Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3((unsigned) bt, (unsigned) rot_by, 1u), nt, rot_lds, s, ra);
-        q4g_fitq_check_err("fitq_rot_in_grouped");
+        q4g_fitq_launch_rot_in(s, ra, bt * 64, (unsigned) bt, caps, "fitq_rot_in_grouped");
 
         q4a_fitq_mm ma{};
         ma.mm       = a;
@@ -2443,7 +2470,6 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
         const int32_t rot_out  = w.fitq_rot_out > 1 ? w.fitq_rot_out : 1;
         const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
         const int32_t n_blocks = w.n_out / blk_rows;
-        const int32_t rot_by   = rot_in > 1 ? (K / rot_in) : ((K + q4k_fitq_nt - 1) / q4k_fitq_nt);
 
         q4a_fitq_rot ra{};
         ra.x      = a.cur;
@@ -2459,9 +2485,8 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
         ra.lsel   = a.lsel;
         ra.rot_in = rot_in;
         ra.mode   = is_shared ? 0 : 1;
-        const unsigned r_gx = (unsigned) (is_shared ? tn : tn * k_il);
-        Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3(r_gx, (unsigned) rot_by, 1u), nt, q4k_fitq_rot_lds(rot_in), s, ra);
-        q4g_fitq_check_err("fitq_moe_up_rot");
+        const int32_t  r_rows = is_shared ? tn : tn * k_il;
+        q4g_fitq_launch_rot_in(s, ra, r_rows, (unsigned) r_rows, caps, "fitq_moe_up_rot");
 
         q4a_fitq_moe_mat ma{};
         ma.w        = w;
@@ -2530,7 +2555,6 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
     const int32_t  rot_out  = a.down.fitq_rot_out > 1 ? a.down.fitq_rot_out : 1;
     const int32_t  blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t  n_blocks = E / blk_rows;
-    const int32_t  rot_by   = rot_in > 1 ? (K / rot_in) : ((K + q4k_fitq_nt - 1) / q4k_fitq_nt);
     const uint64_t x_per_t  = (uint64_t) k_il * (uint64_t) K;
     const uint64_t d_per_t  = (uint64_t) k_il * (uint64_t) E;
     const uint64_t need_1   = x_per_t + d_per_t;
@@ -2560,9 +2584,7 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
         ra.lsel   = a.lsel;
         ra.rot_in = rot_in;
         ra.mode   = 1;
-        Q4_LAUNCH(q4g_fitq_rot_in_entry, dim3((unsigned) (tn * k_il), (unsigned) rot_by, 1u), nt,
-                  q4k_fitq_rot_lds(rot_in), s, ra);
-        q4g_fitq_check_err("fitq_moe_down_rot");
+        q4g_fitq_launch_rot_in(s, ra, tn * k_il, (unsigned) (tn * k_il), caps, "fitq_moe_down_rot");
 
         q4a_fitq_moe_mat ma{};
         ma.w        = a.down;
@@ -2790,6 +2812,7 @@ uint64_t q4g_fitq_imma_launch_count() {
 
 void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_rot_in_entry, q4k_fitq_nt, "q4g_fitq_rot_in");
+    q4g_check_kernel(&q4g_fitq_fwht_stage_entry, q4k_fitq_nt, "q4g_fitq_fwht_stage");
     q4g_check_kernel(&q4g_fitq_mm_canon_entry<1>, q4k_fitq_nt, "q4g_fitq_mm_canon<1>");
     q4g_check_kernel(&q4g_fitq_mm_canon_entry<2>, q4k_fitq_nt, "q4g_fitq_mm_canon<2>");
     q4g_check_kernel(&q4g_fitq_mm_canon_entry<4>, q4k_fitq_nt, "q4g_fitq_mm_canon<4>");

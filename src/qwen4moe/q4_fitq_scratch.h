@@ -155,7 +155,11 @@ inline uint64_t q4_fitq_reserve_floats(int64_t max_k, int64_t max_n, int64_t n_e
     const uint64_t moe_dn      = slots * (nff + embd);
     const uint64_t grp         = 64ull * (mk + mn);
 
+    // FITQ hyper-connection up-mix strip: gate[ts][D] carved at the tail of fitq_buf + mm workspace for ts tokens.
+    const uint64_t hc_strip    = (uint64_t) std::min<int64_t>(t_eff, 128);
+    const uint64_t hc_up_need  = hc_strip * (mn + q4_fitq_fast_act_per_row((int32_t) max_k) + mn);
+
     uint64_t work = std::max(std::max(dense_canon, dense_fast), std::max(dense_dp4a, dense_w8));
-    work          = std::max(work, std::max(head_need, std::max(std::max(moe_up, moe_dn), grp)));
+    work          = std::max(work, std::max(hc_up_need, std::max(head_need, std::max(std::max(moe_up, moe_dn), grp))));
     return sk + work + 4096ull;
 }

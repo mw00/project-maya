@@ -203,14 +203,104 @@ uint64_t fast_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
 }
 
 uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0, const q4_gpu_caps * caps) {
-    const int64_t max_k   = std::max<int64_t>(fast_n_in(hp), (int64_t) hp.n_embd);
+    const int64_t hc_d    = (int64_t) hp.hc_dim();
+    const int64_t max_k   = std::max<int64_t>(std::max<int64_t>(fast_n_in(hp), (int64_t) hp.n_embd), hc_d);
     int64_t       max_nff = hp.n_ff_shexp;
     for (uint32_t f : hp.n_ff_exp) {
         max_nff = std::max<int64_t>(max_nff, (int64_t) f);
     }
-    const int64_t max_n =
-        std::max<int64_t>(std::max<int64_t>(max_k, 2 * max_nff), (int64_t) hp.gdn_conv_dim() + (int64_t) hp.gdn_value_dim());
+    const int64_t max_n = std::max<int64_t>(
+        std::max<int64_t>(max_k, 2 * max_nff),
+        std::max<int64_t>(hc_d, (int64_t) hp.gdn_conv_dim() + (int64_t) hp.gdn_value_dim()));
     return q4_fitq_reserve_floats(max_k, max_n, (int64_t) hp.n_embd, max_nff, (int64_t) hp.n_vocab, tc, k0, caps);
+}
+
+bool gpu_weight_type_supported(uint32_t t) {
+    if (t == q4::T_FITQ) {
+        return true;
+    }
+    switch (t) {
+#define Q4_CASE_SUP(T) \
+    case q4::T_##T:    \
+        return true;
+        Q4_WTYPES(Q4_CASE_SUP)
+#undef Q4_CASE_SUP
+        default:
+            return false;
+    }
+}
+
+void validate_gpu_weights(const q4w_views & dv) {
+    auto is_pow2 = [](int32_t v) { return v >= 1 && (v & (v - 1)) == 0; };
+    auto check   = [&](const q4_wdesc & w, const std::string & name) {
+        if (w.data == nullptr && w.experts == nullptr) {
+            return;
+        }
+        if (!gpu_weight_type_supported(w.type)) {
+            throw error("GPU backend: unsupported weight type " + std::string(q4::type_name(w.type)) + " (" +
+                        std::to_string(w.type) + ") for tensor \"" + name + "\" (refused at load)");
+        }
+        if (w.type == q4::T_FITQ) {
+            if (w.fitq == nullptr) {
+                throw error("GPU backend: FITQ tensor \"" + name + "\" is missing device slice metadata");
+            }
+            const int32_t ri = w.fitq_rot_in > 0 ? w.fitq_rot_in : 1;
+            const int32_t ro = w.fitq_rot_out > 0 ? w.fitq_rot_out : 1;
+            if (!is_pow2(ri) || w.n_in <= 0 || (w.n_in % ri) != 0) {
+                throw error("GPU backend: FITQ tensor \"" + name + "\" has unsupported rot_in=" + std::to_string(ri) +
+                            " for n_in=" + std::to_string(w.n_in));
+            }
+            if (!is_pow2(ro) || ro > 128 || w.n_out <= 0 || (w.n_out % ro) != 0) {
+                throw error("GPU backend: FITQ tensor \"" + name + "\" has unsupported rot_out=" +
+                            std::to_string(ro) + " for n_out=" + std::to_string(w.n_out));
+            }
+        }
+    };
+    check(dv.output, "output.weight");
+    check(dv.mtp_output, "mtp.output.weight");
+    check(dv.head_down, "head.hc_down");
+    check(dv.head_up, "head.hc_up");
+    for (size_t il = 0; il < dv.layers.size(); ++il) {
+        const q4w_layer & L = dv.layers[il];
+        const std::string p = "blk." + std::to_string(il) + ".";
+        check(L.hc_attn_up, p + "hc_attn_up");
+        check(L.hc_attn_di, p + "hc_attn_di");
+        check(L.hc_attn_down, p + "hc_attn_down");
+        check(L.hc_attn_inj, p + "hc_attn_inj");
+        check(L.hc_ffn_up, p + "hc_ffn_up");
+        check(L.hc_ffn_di, p + "hc_ffn_di");
+        check(L.hc_ffn_down, p + "hc_ffn_down");
+        check(L.hc_ffn_inj, p + "hc_ffn_inj");
+        check(L.wq, p + "attn_q");
+        check(L.wk, p + "attn_k");
+        check(L.wv, p + "attn_v");
+        check(L.wo, p + "attn_output");
+        check(L.idx_q, p + "idx_q");
+        check(L.idx_k, p + "idx_k");
+        check(L.qkvz, p + "ssm_in");
+        check(L.qkv, p + "ssm_qkv");
+        check(L.z, p + "ssm_z");
+        check(L.ba, p + "ssm_ba");
+        check(L.beta, p + "ssm_beta");
+        check(L.alpha, p + "ssm_alpha");
+        check(L.ssm_out, p + "ssm_out");
+        check(L.ple_key, p + "ple_key");
+        check(L.ple_value, p + "ple_value");
+        check(L.gate_inp, p + "ffn_gate_inp");
+        check(L.gate_up_exps, p + "ffn_gate_up_exps");
+        check(L.gate_exps, p + "ffn_gate_exps");
+        check(L.up_exps, p + "ffn_up_exps");
+        check(L.down_exps, p + "ffn_down_exps");
+        check(L.shexp_gate_inp, p + "ffn_gate_inp_shexp");
+        check(L.gate_sh, p + "ffn_gate_shexp");
+        check(L.up_sh, p + "ffn_up_shexp");
+        check(L.down_sh, p + "ffn_down_shexp");
+        check(L.eh_proj, p + "mtp_eh_proj");
+        check(L.eh_proj_embd, p + "mtp_eh_proj_embd");
+        check(L.eh_proj_hidden, p + "mtp_eh_proj_hidden");
+        check(L.head_down, p + "mtp_head_down");
+        check(L.head_up, p + "mtp_head_up");
+    }
 }
 
 class dev_backend final : public q4::backend {
@@ -2180,6 +2270,7 @@ class dev_backend final : public q4::backend {
         } catch (const std::exception & e) {
             throw error(std::string("GPU backend: while placing the weights: ") + e.what());
         }
+        validate_gpu_weights(plan_.dev);
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
         tiers_->profile_out = knobs.profile_out;
         if (swap_on_ && !knobs.profile.empty()) {
