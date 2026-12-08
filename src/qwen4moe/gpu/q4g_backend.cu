@@ -403,6 +403,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void reserve_fitq(int dev, uint64_t floats) override {
+        fitq_active_.store(true, std::memory_order_relaxed);
         if ((size_t) dev >= fitq_.size()) {
             fitq_.resize((size_t) dev + 1, nullptr);
             fitq_n_.resize((size_t) dev + 1, 0);
@@ -808,8 +809,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
         pf_span pf(*this, l, PF_NORM, a.rows > 8);
+        const bool fitq_win = fitq_active_.load(std::memory_order_relaxed) && a.rows <= 32;
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
-            q4g_norm_fast_supported(a, gpu_caps(l.dev).scale_enabled)) {
+            q4g_norm_fast_supported(a, gpu_caps(l.dev).scale_enabled || fitq_win)) {
             q4g_norm_fast(st(l), a);
             return;
         }
@@ -1402,7 +1404,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         bool        pf_tc    = false;
     };
     std::vector<dev_caps> caps_;
-    std::atomic<bool>     any_fast_{false};  // set_fast(true) was called (never under --repeatable)
+    std::atomic<bool>     any_fast_{false};     // set_fast(true) was called (never under --repeatable)
+    std::atomic<bool>     fitq_active_{false};  // true only when a T_FITQ model is loaded (never for GGUF)
     bool                  multi_    = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_MULTI");
         return e == nullptr || std::atoi(e) != 0;
