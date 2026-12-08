@@ -2020,6 +2020,27 @@ With shared mode, select the helper in `--gpus`, place DSpark there with `MAYA_D
 choose its budget to leave room for the drafter, context buffers, scratch and the normal VRAM reserve. Without
 shared mode, the existing rule remains: the helper must be outside `--gpus`.
 
+`MAYA_DS4_P2P_HELPER=1` (off by default) lets the helpers of a one-GPU lead exchange a decode window's data with the
+lead GPU directly, GPU to GPU, instead of through host-mapped memory. The lead copies the window's routing
+and input rows into each helper's buffers over the peer link; a helper takes the request from there, computes its
+experts, and writes its sums straight into the lead's buffers and raises a flag there, which the lead's combine
+kernel waits on, so the host no longer has to relay the helper's answers. A helper without peer access to the lead
+(or whose buffers do not fit) keeps the host path, and a line at load says so; the others are used together. It
+needs one lead GPU, one or more helpers (`MAYA_DS4_HELPER`, not `MAYA_DS4_HELPER_SHARED`) and a GGUF model, and it
+applies to layers whose experts are MXFP4 and to windows of up to as many rows as the decode window holds. Other
+layers and windows are unchanged. The sums are the same arithmetic in the same order, and
+`MAYA_DS4_P2P_VERIFY=1` checks that at load: each helper expert format's sums on both paths over random inputs, then
+a stress run of full forward steps with each step run on both paths, then the recent-slot fills; a difference fails
+the load. A wait that outlasts its limit is not retried: the engine reports the slot and stops (a device `trap` or an
+`abort`), so a stuck peer link cannot go unnoticed.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_P2P_HELPER` | off (0) | `1`: the helpers' requests and sums GPU to GPU on the peer link, where the helper and the lead can reach each other |
+| `MAYA_DS4_P2P_TIMEOUT_MS` | 2000 | how long a wait on a peer flag may last, ms; waits for a request's header and for the host's answer are given at least 10 s and 15 s |
+| `MAYA_DS4_P2P_VERIFY` | off (0) | `1`: at load, check the peer path against the host path as above, and stop the load on a difference (it also sets the peer path up when `MAYA_DS4_P2P_HELPER` is off) |
+| `MAYA_DS4_P2P_VERIFY_STEPS` | 160 | the full forward steps of the verify's stress run |
+
 `MAYA_DS4_WARM_CAP_GB` remains required with either helper mode. It caps warm copies in mmap mode, not total
 process RAM with `--mmap-experts off`. `MAYA_DS4_HELPER_CHECK=1` also verifies uploaded EXL3 bytes and retained
 CPU fallback. The helper is disabled unless requested; no GPU ID, pool size, CPU thread count or cache policy

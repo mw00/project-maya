@@ -413,6 +413,76 @@ struct Resp {
     int pmask[kWin];   // (DS4_LANE_PARITY) bit i: token t's pick i answered on its own in the picks buffer
     float part[kWin][kMaxDim];
 };
+
+constexpr int kMaxP2p = 4;
+constexpr int kMaxHlpSlots = 8;
+
+struct P2pTimeoutRec {
+    unsigned fired;
+    unsigned want_seq;
+    unsigned got_val;
+    int slot;
+    int gpu_id;
+    int peer_idx;
+    unsigned kind;
+    unsigned pad;
+    unsigned long long elapsed_ns;
+};
+
+struct alignas(16) P2pHelHdr {
+    unsigned seq;
+    int T;
+    uint64_t tmask;   // bit t: row t has a pick of this helper's (kWin <= 64)
+    uint8_t peer_mask;
+    uint8_t pad[15];   // (ids at 32: the publish stores them 16 bytes at a time)
+    int ids[kWin][kPicks];
+    float w[kWin][kPicks];
+};
+static_assert(kWin <= 64 && offsetof(P2pHelHdr, ids) % 16 == 0 && offsetof(P2pHelHdr, w) % 16 == 0,
+              "P2pHelHdr: a 64-bit row mask, 16-byte rows");
+
+struct P2pStepMeta {
+    unsigned seq;
+    uint64_t h_tmask[kMaxHlpSlots];
+    uint8_t host_cpu;
+    uint8_t host_hlp;
+    uint8_t peer_mask;
+    uint8_t pad;
+};
+
+struct P2pStepScratch {
+    unsigned done_cnt;
+    uint32_t tok_hmask[kWin];
+    uint8_t tok_cpu[kWin];
+    uint8_t tok_hlp[kWin];
+    uint8_t tok_host[kWin];
+};
+
+struct P2pPub {
+    P2pStepMeta* meta = nullptr;
+    P2pStepScratch* scratch = nullptr;
+    const uint8_t* hown = nullptr;
+    int nh = 0;
+    int n_p2p = 0;
+    uint8_t peer_mask = 0u;
+    int h_to_p2p[kMaxHlpSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    P2pHelHdr* hdr[kMaxP2p] = {};
+};
+
+struct P2pWaitArgs {
+    const P2pStepMeta* meta = nullptr;
+    const unsigned* host_seq = nullptr;
+    const unsigned* host_done = nullptr;
+    unsigned seq = 0;
+    int k_ring_half = kRing / 2;
+    int n_p2p = 0;
+    int slot = -1;
+    int gpu_id = 0;
+    const unsigned* p2p_flags[kMaxP2p] = {};
+    P2pTimeoutRec* timeout = nullptr;
+    unsigned long long flag_timeout_ns = 2000000000ULL;
+    unsigned long long host_timeout_ns = 15000000000ULL;
+};
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).  resp given
 /// (with cpu_any, a device int left 0, and host_done, the host's last answered seq): when no pick of the window is on
@@ -426,7 +496,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, const P2pPub* p2p = nullptr,
+                   float prior = 0.0f);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -460,6 +531,7 @@ struct RoutePair {
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    P2pPub p2p{};   // (DS4_P2P_HELPER: meta null = off; with it the publish is publish_kernel's - pub_cnt null)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
@@ -489,6 +561,13 @@ void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned lo
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s);
 /// *flag = seq after a system fence: the stream's work before it (the helper's answer) is in place.
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s);
+void wait_seq_p2p(const P2pWaitArgs& a, cudaStream_t s);
+void p2p_helper_take(const P2pHelHdr* hdr, const unsigned* p2p_x_seq, const float* p2p_x, size_t x_stride, unsigned seq,
+                     int k, int dim, const unsigned long long* tab, int n, unsigned long long* plan, float* w,
+                     uint64_t* p2p_state, unsigned* p2p_flag, unsigned* ack, const unsigned* quit, int slot,
+                     int gpu_id, int peer_idx, P2pTimeoutRec* timeout, unsigned long long hdr_timeout_ns,
+                     unsigned long long xseq_timeout_ns, cudaStream_t s);
+void p2p_signal_seq(unsigned* p2p_flag, unsigned seq, const uint64_t* p2p_state, cudaStream_t s);
 /// A chunk's routed experts as sorted rows: the picks (t, i < k) of T tokens (idx rows kPicks apart) by the virtual
 /// slot vs[expert] (n_vs of them: the VRAM slots, then the experts streamed in), each slot's rows in token order:
 /// bounds[n_vs + 1], row_tok[r], pos[t][i] (the pick's sorted row, rows kPicks apart).
