@@ -586,10 +586,12 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
     const int32_t  x_mult  = mr ? (shared0 ? 1 : k_il) : ((!shared0 || !shared1) ? k_il : 1);
     const int32_t  proj_n  = w0.n_out;
     const int32_t  rot_out0  = w0.fitq_rot_out > 1 ? w0.fitq_rot_out : 1;
-    const bool     slab128_0 = q4s_fitq_use_slab128(proj_n, k_il, rot_out0, caps);
+    // Device-grouped slab128 deduplicates experts across multi-token verify windows (T >= 2);
+    // single-token decode (T == 1) keeps 128-thread dp4a_blk128 for higher WG/CU latency hiding.
+    const bool     slab128_0 = (a.T >= 2) && q4s_fitq_use_slab128(proj_n, k_il, rot_out0, caps);
     const bool     slab128_1 = mr ? slab128_0
-                                  : q4s_fitq_use_slab128(a.up.n_out, k_il,
-                                                         a.up.fitq_rot_out > 1 ? a.up.fitq_rot_out : 1, caps);
+                                  : ((a.T >= 2) && q4s_fitq_use_slab128(a.up.n_out, k_il,
+                                                                        a.up.fitq_rot_out > 1 ? a.up.fitq_rot_out : 1, caps));
     const bool     all_slab  = slab128_0 && slab128_1;
     const uint64_t act_per_t = (uint64_t) x_mult * (q4s_fitq_align4((uint64_t) (K / 4)) +
                                                     (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
@@ -636,7 +638,7 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
         ra.mode    = is_shared ? 0 : 1;
         q4s_fitq_launch_rot_a8(q, ra, rot_in, x_rows, (size_t) x_rows, xrot_tmp, caps);
 
-        const bool use_slab128 = (ks == 1) && q4s_fitq_use_slab128(w.n_out, slots, rot_out, caps);
+        const bool use_slab128 = (tn >= 2) && (ks == 1) && q4s_fitq_use_slab128(w.n_out, slots, rot_out, caps);
         if (use_slab128) {
             const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
             const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
@@ -767,7 +769,7 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
     const int32_t  n_blocks = E / blk_rows;
     const int32_t  n_strips = E / 16;
     const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
-    const bool     use_slab  = q4s_fitq_use_slab128(E, k_il, rot_out, caps);
+    const bool     use_slab  = (a.T >= 2) && q4s_fitq_use_slab128(E, k_il, rot_out, caps);
     const uint64_t act_per_t = (uint64_t) k_il * (q4s_fitq_align4((uint64_t) (K / 4)) +
                                                   (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
     const uint64_t dn_per_t  = (uint64_t) k_il * q4s_fitq_align4((uint64_t) E);
@@ -815,7 +817,7 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
         ra.mode    = 1;
         q4s_fitq_launch_rot_a8(q, ra, rot_in, slots, (size_t) slots, xrot_tmp, caps);
 
-        const bool use_slab_run = (ks == 1) && q4s_fitq_use_slab128(E, slots, rot_out, caps);
+        const bool use_slab_run = (tn >= 2) && (ks == 1) && q4s_fitq_use_slab128(E, slots, rot_out, caps);
         if (use_slab_run) {
             const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
             const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
