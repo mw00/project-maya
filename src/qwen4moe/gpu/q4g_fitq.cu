@@ -71,6 +71,16 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_w512_entry(const q
     q4k_fitq_rot_a8_w512<q4k_fitq_nt>(q4_item(), nullptr, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(32) q4g_fitq_rot_a8_w512_1w_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_rot_a8_w512_1w<32>(q4_item(), nullptr, a);
+}
+
+template <int K_SPEC, int NT_K>
+__global__ void Q4_LAUNCH_BOUNDS(NT_K) q4g_fitq_rot_a8_fast_k_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_fast_k<K_SPEC>(q4_item(), lds, a);
+}
+
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_quant_row_a8_entry(const q4a_fitq_rot_a8 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_quant_row_a8<q4k_fitq_nt>(q4_item(), lds, a);
@@ -961,10 +971,39 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
     }
 #else
     if (ra.xh == nullptr && ra.K == 512 && rot_in == 512 && caps != nullptr && caps->warp == 32) {
-        const dim3 grid = (ra.mode == 2) ? dim3(gx, 8u, 1u) : dim3((gx + 7u) / 8u, 1u, 1u);
-        Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, grid, nt, 0, s, ra);
-        q4g_fitq_check_err("fitq_rot_a8_w512");
+        if (ra.mode == 2) {
+            Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, dim3(gx, 8u, 1u), nt, 0, s, ra);
+            q4g_fitq_check_err("fitq_rot_a8_w512");
+        } else {
+            const size_t lds512 = q4k_fitq_rot_a8_lds(512, 128);
+            const size_t sm_lim = (caps->smem_per_block > 0) ? caps->smem_per_block : (size_t) 49152u;
+            if (lds512 <= sm_lim) {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<512, 128>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(128u), lds512, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_fast_k512");
+            } else {
+                Q4_LAUNCH(q4g_fitq_rot_a8_w512_1w_entry, dim3(gx, 1u, 1u), dim3(32u), 0, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_w512_1w");
+            }
+        }
         return;
+    }
+    if (ra.xh == nullptr && rot_in == ra.K && (ra.K == 2048 || ra.K == 4096) && caps != nullptr && caps->warp == 32) {
+        const dim3   grid   = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
+        const int    nt_k   = 512;
+        const size_t lds_k  = q4k_fitq_rot_a8_lds(ra.K, nt_k);
+        const size_t sm_lim = (caps->smem_per_block > 0) ? caps->smem_per_block : (size_t) 49152u;
+        if (lds_k <= sm_lim) {
+            if (ra.K == 2048) {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<2048, 512>;
+                Q4_LAUNCH(k, grid, dim3(512u), lds_k, s, ra);
+            } else {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<4096, 512>;
+                Q4_LAUNCH(k, grid, dim3(512u), lds_k, s, ra);
+            }
+            q4g_fitq_check_err("fitq_rot_a8_fast_k");
+            return;
+        }
     }
 #endif
     if (q4g_fitq_rot_a8_fits_smem(ra.K, caps)) {
@@ -2849,6 +2888,10 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_moe_down_comb_entry, q4k_fitq_nt, "q4g_fitq_moe_down_comb");
     q4g_check_kernel(&q4g_fitq_rot_a8_entry, q4k_fitq_nt, "q4g_fitq_rot_a8");
     q4g_check_kernel(&q4g_fitq_rot_a8_w512_entry, q4k_fitq_nt, "q4g_fitq_rot_a8_w512");
+    q4g_check_kernel(&q4g_fitq_rot_a8_w512_1w_entry, 32, "q4g_fitq_rot_a8_w512_1w");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<512, 128>, 128, "q4g_fitq_rot_a8_fast_k<512,128>");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<2048, 512>, 512, "q4g_fitq_rot_a8_fast_k<2048,512>");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<4096, 512>, 512, "q4g_fitq_rot_a8_fast_k<4096,512>");
     q4g_check_kernel(&q4g_fitq_quant_row_a8_entry, q4k_fitq_nt, "q4g_fitq_quant_row_a8");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<1>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<1>");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<2>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<2>");

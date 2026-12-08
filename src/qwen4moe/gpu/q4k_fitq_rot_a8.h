@@ -92,22 +92,43 @@ Q4_DEV void q4k_fitq_fwht16(float v[16]) {
     }
 }
 
+Q4_DEV void q4k_fitq_ld4_x(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a16) {
+        const float4 fv = *reinterpret_cast<const float4 *>(p);
+        v0              = fv.x;
+        v1              = fv.y;
+        v2              = fv.z;
+        v3              = fv.w;
+        return;
+    }
+#else
+    (void) a16;
+#endif
+    v0 = p[0];
+    v1 = p[1];
+    v2 = p[2];
+    v3 = p[3];
+}
+
 // Zero-barrier, zero-SMEM warp-per-row 512-pt FWHT + A8 quantization (requires Q4_WARP == 32, K == rot_in == 512).
 Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row, int32_t * xq_row, float * scale_out,
                                         int32_t * sum_out, const q4_fitq_slice_desc & d) {
     const int lane = (int) q4_lane(it);
     const int base = lane << 4;
     float     v[16];
-    const uint32_t sw = (d.in_signs != nullptr) ? d.in_signs[lane >> 1] : 0u;
-    const int      sb = (lane & 1) << 4;
+    const uint32_t sw  = (d.in_signs != nullptr) ? d.in_signs[lane >> 1] : 0u;
+    const int      sb  = (lane & 1) << 4;
 
     if (d.in_perm == nullptr) {
-        Q4_UNROLL for (int k = 0; k < 16; ++k) {
-            float x = x_row[base + k];
-            if ((sw >> (sb + k)) & 1u) {
-                x = -x;
-            }
-            v[k] = x;
+        const bool a16 = (((uintptr_t) x_row) & 15u) == 0u;
+        Q4_UNROLL for (int g = 0; g < 4; ++g) {
+            float x0, x1, x2, x3;
+            q4k_fitq_ld4_x(x_row + base + g * 4, a16, x0, x1, x2, x3);
+            v[g * 4 + 0] = ((sw >> (sb + g * 4 + 0)) & 1u) ? -x0 : x0;
+            v[g * 4 + 1] = ((sw >> (sb + g * 4 + 1)) & 1u) ? -x1 : x1;
+            v[g * 4 + 2] = ((sw >> (sb + g * 4 + 2)) & 1u) ? -x2 : x2;
+            v[g * 4 + 3] = ((sw >> (sb + g * 4 + 3)) & 1u) ? -x3 : x3;
         }
     } else {
         Q4_UNROLL for (int k = 0; k < 16; ++k) {
@@ -145,17 +166,27 @@ Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row,
     const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
 
     int32_t local_sum = 0;
+    int32_t pk[4];
     Q4_UNROLL for (int g = 0; g < 4; ++g) {
         const int32_t q0 = q4k_fitq_clamp_i8(v[g * 4 + 0] * inv_s);
         const int32_t q1 = q4k_fitq_clamp_i8(v[g * 4 + 1] * inv_s);
         const int32_t q2 = q4k_fitq_clamp_i8(v[g * 4 + 2] * inv_s);
         const int32_t q3 = q4k_fitq_clamp_i8(v[g * 4 + 3] * inv_s);
-        const uint32_t pk = (uint32_t) (uint8_t) (int8_t) q0 |
-                            ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
-                            ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
-                            ((uint32_t) (uint8_t) (int8_t) q3 << 24);
-        xq_row[lane * 4 + g] = (int32_t) pk;
+        pk[g]            = (int32_t) ((uint32_t) (uint8_t) (int8_t) q0 |
+                                      ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
+                                      ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
+                                      ((uint32_t) (uint8_t) (int8_t) q3 << 24));
         local_sum += (q0 + q1 + q2 + q3);
+    }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if ((((uintptr_t) xq_row) & 15u) == 0u) {
+        reinterpret_cast<int4 *>(xq_row)[lane] = make_int4(pk[0], pk[1], pk[2], pk[3]);
+    } else
+#endif
+    {
+        Q4_UNROLL for (int g = 0; g < 4; ++g) {
+            xq_row[lane * 4 + g] = pk[g];
+        }
     }
 
     int32_t wsum = local_sum;
@@ -165,6 +196,37 @@ Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row,
     if (lane == 0) {
         *scale_out = scale;
         *sum_out   = wsum;
+    }
+}
+
+// Kernel body: 1-warp-per-CTA 512-pt FWHT + A8 quantization for mode 0 / mode 1 (spreads small row counts across SMs).
+template <int NT>
+Q4_DEV void q4k_fitq_rot_a8_w512_1w(const q4_item & it, unsigned char * /*lds*/, const q4a_fitq_rot_a8 & a) {
+    static_assert(NT == 32, "q4k_fitq_rot_a8_w512_1w: requires NT == 32");
+    if constexpr (Q4_WARP == 32) {
+        const int k4 = 128;  // 512 / 4
+        if (a.mode == 0) {
+            const int r = it.bx();
+            if (r >= a.T) {
+                return;
+            }
+            const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
+            const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
+            q4k_fitq_rot_a8_warp512_one(it, x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r, a.fitq[0]);
+            return;
+        }
+        const int slot = it.bx();
+        if (slot >= a.T * a.k_il) {
+            return;
+        }
+        const int     lt    = slot / a.k_il;
+        const int     j     = slot - lt * a.k_il;
+        const int     t     = a.t0 + lt;
+        const int     e     = a.sel[(int64_t) t * a.lsel + j];
+        const int     xr    = a.k0 > 0 ? (t * a.k0 + j) : t;
+        const float * x_row = a.x + (int64_t) xr * a.ldx;
+        q4k_fitq_rot_a8_warp512_one(it, x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot, a.x_sum + slot,
+                                    a.fitq[e]);
     }
 }
 
@@ -574,6 +636,417 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
         *scale_out = scale;
         *sum_out   = total;
     }
+}
+
+// Specialized zero-spill, zero-bank-conflict, in-register quantize+pack K = rot_in in {512, 2048, 4096}
+// (requires Q4_WARP == 32, xh == nullptr; NT = 128 for K=512, NT = 256 for K=2048, NT = 512 for K=4096).
+// Uses XOR-swizzled SMEM transpose (0 bank conflicts) and 2-shuffle quad byte packing directly from registers.
+template <int K_SPEC>
+Q4_DEV void q4k_fitq_rot_a8_fast_k_one(const q4_item & it, float * s, float * red_f, const float * x_row,
+                                       int32_t * xq_row, float * scale_out, int32_t * sum_out,
+                                       const q4_fitq_slice_desc & d) {
+    static_assert(K_SPEC == 512 || K_SPEC == 2048 || K_SPEC == 4096,
+                  "q4k_fitq_rot_a8_fast_k_one: K_SPEC must be 512, 2048, or 4096");
+    if constexpr (Q4_WARP == 32) {
+        const int  tid  = it.tid();
+        const int  lane = (int) q4_lane(it);
+        const int  wid  = q4_warp_id(it);
+        const bool a16  = (((uintptr_t) x_row) & 15u) == 0u;
+
+        if constexpr (K_SPEC == 512) {
+            // NT = 128 (4 warps x 32 lanes x 4 elems): 1 warp per V100 SM sub-core, 20 SHFL total, 0 bank conflicts
+            int32_t *      red_i = reinterpret_cast<int32_t *>(red_f + 128);
+            float          v[4];
+            const int      base = tid << 2;
+            const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[base >> 5] : 0u;
+            const int      sb   = base & 31;
+            if (d.in_perm == nullptr) {
+                float x0, x1, x2, x3;
+                q4k_fitq_ld4_x(x_row + base, a16, x0, x1, x2, x3);
+                v[0] = ((sw >> (sb + 0)) & 1u) ? -x0 : x0;
+                v[1] = ((sw >> (sb + 1)) & 1u) ? -x1 : x1;
+                v[2] = ((sw >> (sb + 2)) & 1u) ? -x2 : x2;
+                v[3] = ((sw >> (sb + 3)) & 1u) ? -x3 : x3;
+            } else {
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    float x = x_row[d.in_perm[base + k]];
+                    if ((sw >> (sb + k)) & 1u) {
+                        x = -x;
+                    }
+                    v[k] = x;
+                }
+            }
+            {
+                const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+                const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+                v[0] = a0 + a2;
+                v[2] = a0 - a2;
+                v[1] = a1 + a3;
+                v[3] = a1 - a3;
+            }
+            Q4_UNROLL for (int st = 1; st <= 16; st <<= 1) {
+                const bool hi = (lane & st) != 0;
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    const float o = q4_shfl_xor(it, v[k], st);
+                    v[k]          = hi ? (o - v[k]) : (v[k] + o);
+                }
+            }
+            const int w_off = wid << 7;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                s[w_off + (k << 5) + (lane ^ (k << 3))] = v[k];
+            }
+            q4_sync(it);
+
+            const int orig_lane = tid >> 2;
+            const int orig_k    = tid & 3;
+            const int rd_off    = (orig_k << 5) + (orig_lane ^ (orig_k << 3));
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                v[k] = s[(k << 7) + rd_off];
+            }
+            {
+                const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+                const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+                v[0] = a0 + a2;
+                v[2] = a0 - a2;
+                v[1] = a1 + a3;
+                v[3] = a1 - a3;
+            }
+            const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(512);
+            float       local_mx = 0.0f;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                v[k] *= inv_sqrt;
+                const float av = q4_fabsf(v[k]);
+                if (av > local_mx) {
+                    local_mx = av;
+                }
+            }
+            const float wmx = q4_warp_max(it, local_mx);
+            if (lane == 0) {
+                red_f[wid] = wmx;
+            }
+            q4_sync(it);
+            float amax = 0.0f;
+            Q4_UNROLL for (int w = 0; w < 4; ++w) {
+                if (red_f[w] > amax) {
+                    amax = red_f[w];
+                }
+            }
+            const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+            int32_t    local_sum = 0;
+            const bool q_lead    = (tid & 3) == 0;
+            const int  q_col     = tid >> 2;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                const int32_t  qk  = q4k_fitq_clamp_i8(v[k] * inv_s);
+                local_sum += qk;
+                const uint32_t b0  = (uint32_t) (uint8_t) (int8_t) qk;
+                const uint32_t b1  = (uint32_t) q4_shfl_xor(it, (int) b0, 1);
+                const uint32_t p16 = b0 | (b1 << 8);
+                const uint32_t p32 = p16 | ((uint32_t) q4_shfl_xor(it, (int) p16, 2) << 16);
+                if (q_lead) {
+                    xq_row[(k << 5) + q_col] = (int32_t) p32;
+                }
+            }
+            int32_t wsum = local_sum;
+            Q4_UNROLL for (int off = 16; off > 0; off >>= 1) {
+                wsum += q4_shfl_xor(it, wsum, off);
+            }
+            if (lane == 0) {
+                red_i[wid] = wsum;
+            }
+            q4_sync(it);
+            if (tid == 0) {
+                int32_t total = 0;
+                Q4_UNROLL for (int w = 0; w < 4; ++w) {
+                    total += red_i[w];
+                }
+                *scale_out = scale;
+                *sum_out   = total;
+            }
+        } else if constexpr (K_SPEC == 2048) {
+            // NT = 512 (16 warps x 32 lanes x 4 elems): 1x float4 load, 20 SHFL + 2 cross-side SHFL, 0 bank conflicts
+            int32_t *      red_i = reinterpret_cast<int32_t *>(red_f + 512);
+            float          v[4];
+            const int      base = tid << 2;
+            const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[base >> 5] : 0u;
+            const int      sb   = base & 31;
+            if (d.in_perm == nullptr) {
+                float x0, x1, x2, x3;
+                q4k_fitq_ld4_x(x_row + base, a16, x0, x1, x2, x3);
+                v[0] = ((sw >> (sb + 0)) & 1u) ? -x0 : x0;
+                v[1] = ((sw >> (sb + 1)) & 1u) ? -x1 : x1;
+                v[2] = ((sw >> (sb + 2)) & 1u) ? -x2 : x2;
+                v[3] = ((sw >> (sb + 3)) & 1u) ? -x3 : x3;
+            } else {
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    float x = x_row[d.in_perm[base + k]];
+                    if ((sw >> (sb + k)) & 1u) {
+                        x = -x;
+                    }
+                    v[k] = x;
+                }
+            }
+            {
+                const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+                const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+                v[0] = a0 + a2;
+                v[2] = a0 - a2;
+                v[1] = a1 + a3;
+                v[3] = a1 - a3;
+            }
+            Q4_UNROLL for (int st = 1; st <= 16; st <<= 1) {
+                const bool hi = (lane & st) != 0;
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    const float o = q4_shfl_xor(it, v[k], st);
+                    v[k]          = hi ? (o - v[k]) : (v[k] + o);
+                }
+            }
+            const int w_off = wid << 7;
+            const int g_bit = (wid >> 2) << 1;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                s[w_off + (k << 5) + (lane ^ (k << 3) ^ g_bit)] = v[k];
+            }
+            q4_sync(it);
+
+            const int pos       = tid >> 2;
+            const int side      = tid & 3;
+            const int orig_lane = pos >> 2;
+            const int orig_k    = pos & 3;
+            const int rd_off    = (orig_k << 5) + (orig_lane ^ (orig_k << 3) ^ (side << 1));
+            const int w_base    = side << 2;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                v[k] = s[((w_base + k) << 7) + rd_off];
+            }
+            {
+                const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+                const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+                v[0] = a0 + a2;
+                v[2] = a0 - a2;
+                v[1] = a1 + a3;
+                v[3] = a1 - a3;
+            }
+            // Final stages h = 512 and h = 1024 across adjacent 4 lanes (side = 0..3) with zero extra barrier!
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                const float o1 = q4_shfl_xor(it, v[k], 1);
+                v[k]           = (side & 1) ? (o1 - v[k]) : (v[k] + o1);
+                const float o2 = q4_shfl_xor(it, v[k], 2);
+                v[k]           = (side & 2) ? (o2 - v[k]) : (v[k] + o2);
+            }
+            const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(2048);
+            float       local_mx = 0.0f;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                v[k] *= inv_sqrt;
+                const float av = q4_fabsf(v[k]);
+                if (av > local_mx) {
+                    local_mx = av;
+                }
+            }
+            const float wmx = q4_warp_max(it, local_mx);
+            if (lane == 0) {
+                red_f[wid] = wmx;
+            }
+            q4_sync(it);
+            float amax = 0.0f;
+            Q4_UNROLL for (int w = 0; w < 16; ++w) {
+                if (red_f[w] > amax) {
+                    amax = red_f[w];
+                }
+            }
+            const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+            int32_t    local_sum = 0;
+            const bool q_lead    = (pos & 3) == 0;
+            const int  q_col     = pos >> 2;
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                const int32_t  qk  = q4k_fitq_clamp_i8(v[k] * inv_s);
+                local_sum += qk;
+                const uint32_t b0  = (uint32_t) (uint8_t) (int8_t) qk;
+                const uint32_t b1  = (uint32_t) q4_shfl_xor(it, (int) b0, 4);
+                const uint32_t p16 = b0 | (b1 << 8);
+                const uint32_t p32 = p16 | ((uint32_t) q4_shfl_xor(it, (int) p16, 8) << 16);
+                if (q_lead) {
+                    xq_row[((w_base + k) << 5) + q_col] = (int32_t) p32;
+                }
+            }
+            int32_t wsum = local_sum;
+            Q4_UNROLL for (int off = 16; off > 0; off >>= 1) {
+                wsum += q4_shfl_xor(it, wsum, off);
+            }
+            if (lane == 0) {
+                red_i[wid] = wsum;
+            }
+            q4_sync(it);
+            if (tid == 0) {
+                int32_t total = 0;
+                Q4_UNROLL for (int w = 0; w < 16; ++w) {
+                    total += red_i[w];
+                }
+                *scale_out = scale;
+                *sum_out   = total;
+            }
+        } else {
+            // K_SPEC == 4096, NT = 512 (16 warps x 32 lanes x 8 elems): half the serial work/thread, 0 bank conflicts
+            int32_t *      red_i = reinterpret_cast<int32_t *>(red_f + 512);
+            float          v[8];
+            const int      base = tid << 3;
+            const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[base >> 5] : 0u;
+            const int      sb   = base & 31;
+            if (d.in_perm == nullptr) {
+                Q4_UNROLL for (int g = 0; g < 2; ++g) {
+                    float x0, x1, x2, x3;
+                    q4k_fitq_ld4_x(x_row + base + g * 4, a16, x0, x1, x2, x3);
+                    v[g * 4 + 0] = ((sw >> (sb + g * 4 + 0)) & 1u) ? -x0 : x0;
+                    v[g * 4 + 1] = ((sw >> (sb + g * 4 + 1)) & 1u) ? -x1 : x1;
+                    v[g * 4 + 2] = ((sw >> (sb + g * 4 + 2)) & 1u) ? -x2 : x2;
+                    v[g * 4 + 3] = ((sw >> (sb + g * 4 + 3)) & 1u) ? -x3 : x3;
+                }
+            } else {
+                Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                    float x = x_row[d.in_perm[base + k]];
+                    if ((sw >> (sb + k)) & 1u) {
+                        x = -x;
+                    }
+                    v[k] = x;
+                }
+            }
+            q4k_fitq_fwht8(v);
+            Q4_UNROLL for (int st = 1; st <= 16; st <<= 1) {
+                const bool hi = (lane & st) != 0;
+                Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                    const float o = q4_shfl_xor(it, v[k], st);
+                    v[k]          = hi ? (o - v[k]) : (v[k] + o);
+                }
+            }
+            const int w_off    = wid << 8;
+            const int w_hi_bit = (wid >> 3) << 1;
+            Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                s[w_off + (k << 5) + (lane ^ (k << 2) ^ w_hi_bit)] = v[k];
+            }
+            q4_sync(it);
+
+            const int pos       = tid >> 1;
+            const int side      = tid & 1;
+            const int orig_lane = pos >> 3;
+            const int orig_k    = pos & 7;
+            const int rd_off    = (orig_k << 5) + (orig_lane ^ (orig_k << 2) ^ (side << 1));
+            const int w_base    = side << 3;
+            Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                v[k] = s[((w_base + k) << 8) + rd_off];
+            }
+            q4k_fitq_fwht8(v);
+            // Final stage h = 2048 across adjacent lanes (side = 0 vs 1) with zero extra barrier!
+            Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                const float o = q4_shfl_xor(it, v[k], 1);
+                v[k]          = side ? (o - v[k]) : (v[k] + o);
+            }
+            const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(4096);
+            float       local_mx = 0.0f;
+            Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                v[k] *= inv_sqrt;
+                const float av = q4_fabsf(v[k]);
+                if (av > local_mx) {
+                    local_mx = av;
+                }
+            }
+            const float wmx = q4_warp_max(it, local_mx);
+            if (lane == 0) {
+                red_f[wid] = wmx;
+            }
+            q4_sync(it);
+            float amax = 0.0f;
+            Q4_UNROLL for (int w = 0; w < 16; ++w) {
+                if (red_f[w] > amax) {
+                    amax = red_f[w];
+                }
+            }
+            const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+            int32_t    local_sum = 0;
+            const bool q_lead    = (pos & 3) == 0;
+            const int  q_col     = pos >> 2;
+            Q4_UNROLL for (int k = 0; k < 8; ++k) {
+                const int32_t  qk  = q4k_fitq_clamp_i8(v[k] * inv_s);
+                local_sum += qk;
+                const uint32_t b0  = (uint32_t) (uint8_t) (int8_t) qk;
+                const uint32_t b1  = (uint32_t) q4_shfl_xor(it, (int) b0, 2);
+                const uint32_t p16 = b0 | (b1 << 8);
+                const uint32_t p32 = p16 | ((uint32_t) q4_shfl_xor(it, (int) p16, 4) << 16);
+                if (q_lead) {
+                    xq_row[((w_base + k) << 6) + q_col] = (int32_t) p32;
+                }
+            }
+            int32_t wsum = local_sum;
+            Q4_UNROLL for (int off = 16; off > 0; off >>= 1) {
+                wsum += q4_shfl_xor(it, wsum, off);
+            }
+            if (lane == 0) {
+                red_i[wid] = wsum;
+            }
+            q4_sync(it);
+            if (tid == 0) {
+                int32_t total = 0;
+                Q4_UNROLL for (int w = 0; w < 16; ++w) {
+                    total += red_i[w];
+                }
+                *scale_out = scale;
+                *sum_out   = total;
+            }
+        }
+    }
+}
+
+template <int K_SPEC>
+Q4_DEV void q4k_fitq_rot_a8_fast_k(const q4_item & it, unsigned char * lds, const q4a_fitq_rot_a8 & a) {
+    constexpr int nt_k  = (K_SPEC == 512) ? 128 : 512;
+    float * const s     = q4_lds_take<float>(lds, (size_t) K_SPEC);
+    float * const red_f = q4_lds_take<float>(lds, (size_t) (nt_k + 64));
+    constexpr int k4    = K_SPEC >> 2;
+    if (a.mode == 0) {
+        const int r = it.bx();
+        if (r >= a.T) {
+            return;
+        }
+        const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
+        const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
+        q4k_fitq_rot_a8_fast_k_one<K_SPEC>(it, s, red_f, x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r,
+                                           a.fitq[0]);
+        return;
+    }
+    if (a.mode == 1) {
+        const int slot = it.bx();
+        if (slot >= a.T * a.k_il) {
+            return;
+        }
+        const int     lt    = slot / a.k_il;
+        const int     j     = slot - lt * a.k_il;
+        const int     t     = a.t0 + lt;
+        const int     e     = a.sel[(int64_t) t * a.lsel + j];
+        const int     xr    = a.k0 > 0 ? (t * a.k0 + j) : t;
+        const float * x_row = a.x + (int64_t) xr * a.ldx;
+        q4k_fitq_rot_a8_fast_k_one<K_SPEC>(it, s, red_f, x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot,
+                                           a.x_sum + slot, a.fitq[e]);
+        return;
+    }
+    const int lti = it.bx();
+    const int j   = it.by();
+    if (lti >= a.T) {
+        return;
+    }
+    const int ti = a.t0 + lti;
+    const int e  = a.tiles[3 * ti + 0];
+    const int c0 = a.tiles[3 * ti + 1];
+    const int nc = a.tiles[3 * ti + 2];
+    if (e < 0 || j >= nc) {
+        return;
+    }
+    const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
+    const int     dst_row = lti * 64 + j;
+    const float * x_row   = a.x + (int64_t) src_col * a.ldx;
+    q4k_fitq_rot_a8_fast_k_one<K_SPEC>(it, s, red_f, x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row,
+                                       a.x_sum + dst_row, a.fitq[e]);
 }
 
 // Kernel body: fused input rotation + A8 quantization for K <= 4096 (all 3 modes: dense, per-slot MoE, grouped tiles).
