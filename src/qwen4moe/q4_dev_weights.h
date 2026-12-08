@@ -130,6 +130,8 @@ struct q4w_tensor {
     uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
+    void *                  lane_dtable = nullptr;  // T_FITQ experts: a second table for the steps that leave the
+                                                    // RAM-held experts to the host (q4_dev_tiers.h lane_table)
     q4_fitq_slice_desc *    dfitq  = nullptr;    // T_FITQ: device slice descriptors ([1] or [n_expert])
 
     bool            is_fitq() const;

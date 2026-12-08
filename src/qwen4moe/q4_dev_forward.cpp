@@ -16,6 +16,7 @@
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
 #include "q4_dev_hcfast.h"
+#include "q4_dev_lane_fitq.h"
 #include "q4_dev_mm_multi.h"
 #include "q4_dev_tiers.h"
 #include "gpu/q4a_mm.h"
@@ -25,6 +26,7 @@
 #include "q4_model.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -649,6 +651,7 @@ struct runner {
                         ((e.down.experts == nullptr && e.down.data != nullptr) ||
                          (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
+        int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
         int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles  = counts + ne;
         int32_t * const bucket = tiles + 3 * (int64_t) q4a_moe_tile_cap(f.T_cap, (int32_t) k0, (int32_t) ne);
@@ -691,6 +694,7 @@ struct runner {
                 elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
             }
         } else {
+            n_lane = lane_begin(il, e, k0, k_il);
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);
             f.ops->moe_up(f.L, e);
@@ -744,8 +748,96 @@ struct runner {
             c.lwt    = (int32_t) k0;
             f.fb->fb(f.L, c);
         } else {
+            if (n_lane > 0) {
+                lane_end(k0);
+            }
             f.ops->moe_down(f.L, e);
         }
+    }
+
+    // The RAM-held FITQ experts of this layer's step go to the host (q4_fwd_lane): the selection and the input rows
+    // come back, `e` gets the tables whose RAM-tier entries are empty, and the slots to compute are listed. Returns
+    // how many (0: the layer runs as without a lane, `e` untouched). The copies wait for the router, which is done by
+    // then, and nothing else of the layer is queued yet.
+    int32_t lane_begin(int il, q4a_moe & e, int64_t k0, int64_t k_il) {
+        q4_fwd_lane * const ln = f.lane;
+        if (ln == nullptr || !ln->on || T > ln->t_max || f.tiers == nullptr || (f.fast & q4fast_experts) == 0 ||
+            e.gate_up.type != q4::T_FITQ || e.down.type != q4::T_FITQ || e.gate_up.experts == nullptr ||
+            e.down.experts == nullptr || (size_t) il >= f.plan->host.layers.size()) {
+            return 0;
+        }
+        const void * const gt = f.tiers->lane_table(e.gate_up.experts);
+        const void * const dt = f.tiers->lane_table(e.down.experts);
+        if (gt == nullptr || dt == nullptr) {
+            return 0;
+        }
+        const q4w_layer & H = f.plan->host.layers[(size_t) il];
+        if (H.gate_up_exps.fitq == nullptr || H.down_exps.fitq == nullptr) {
+            return 0;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        ln->sel.resize((size_t) (T * k0));
+        f.ops->copy(f.L, ln->sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+        ln->slots.clear();
+        ln->at.clear();
+        auto host_signs = [&](q4_fitq_slice_desc & sd) {
+            if (ln->signs != nullptr) {
+                const auto it = ln->signs->find(sd.in_signs);
+                if (it != ln->signs->end()) {
+                    sd.in_signs = it->second.data();
+                }
+            }
+        };
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t j = 0; j < k_il; ++j) {
+                const int32_t x = ln->sel[(size_t) (t * k0 + j)];
+                if (x < 0 || x >= e.n_expert || f.tiers->tier(il, x) != q4w_tier::ram) {
+                    continue;
+                }
+                q4_lane_fitq_slot s;
+                s.gate_up.d     = H.gate_up_exps.fitq[x];
+                s.gate_up.base  = f.tiers->expert(e.gate_up.experts, x);
+                s.gate_up.n_in  = e.gate_up.n_in;
+                s.gate_up.n_out = e.gate_up.n_out;
+                s.down.d        = H.down_exps.fitq[x];
+                s.down.base     = f.tiers->expert(e.down.experts, x);
+                s.down.n_in     = e.down.n_in;
+                s.down.n_out    = e.down.n_out;
+                host_signs(s.gate_up.d);
+                host_signs(s.down.d);
+                ln->slots.push_back(s);
+                ln->at.push_back(t * k0 + j);
+            }
+        }
+        if (ln->slots.empty()) {
+            ln->s_read += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return 0;
+        }
+        ln->cur.resize((size_t) (T * d.E));
+        ln->rows.resize((size_t) (T * k0 * d.E));
+        f.ops->copy(f.L, ln->cur.data(), B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+        for (size_t i = 0; i < ln->slots.size(); ++i) {
+            ln->slots[i].x = ln->cur.data() + (size_t) (ln->at[i] / k0) * (size_t) d.E;
+            ln->slots[i].d = ln->rows.data() + (size_t) ln->at[i] * (size_t) d.E;
+        }
+        e.gate_up.experts = static_cast<const uint8_t * const *>(gt);
+        e.down.experts    = static_cast<const uint8_t * const *>(dt);
+        ln->s_read += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return (int32_t) ln->slots.size();
+    }
+
+    // The host computes its slots (the device is busy with the others and the shared expert meanwhile) and uploads
+    // the rows into the lane buffer the down pass reads for an expert that is not on the device.
+    void lane_end(int64_t k0) {
+        q4_fwd_lane * const ln = f.lane;
+        const auto t0 = std::chrono::steady_clock::now();
+        q4_lane_fitq_slots(ln->slots.data(), (int32_t) ln->slots.size(), ln->pool);
+        const auto t1 = std::chrono::steady_clock::now();
+        f.ops->copy(f.L, B(B_DOWN), ln->rows.data(), (size_t) (T * k0 * d.E) * sizeof(float));
+        ln->n_slots += ln->slots.size();
+        ln->n_layers += 1;
+        ln->s_cpu += std::chrono::duration<double>(t1 - t0).count();
+        ln->s_up += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
     }
 
     void run() {
