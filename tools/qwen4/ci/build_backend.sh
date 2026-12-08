@@ -39,7 +39,10 @@
 #   sycl  $Q4_SYCL_HOME/bin/icpx, icpx on PATH, else after sourcing /opt/intel/oneapi/setvars.sh
 #
 # Environment: Q4_CI_JOBS (parallel jobs; default the CPU count), Q4_CI_TEST=1 (run the tests),
-#   Q4_CI_ENTRY=auto|top|standalone (which CMakeLists.txt; default auto, as above).
+#   Q4_CI_ENTRY=auto|top|standalone (which CMakeLists.txt; default auto, as above),
+#   Q4_CI_CTEST_EXCLUDE (a ctest -E regular expression: the tests left out of this run, said in the summary; the
+#   public runners leave out the GPU-kernel emulation programs, q4_gpu_test_*, which take hours on 4 vCPUs and run in
+#   full on the test PCs).
 #
 # Output: the log of each step (also kept in BUILD_DIR/q4-ci-<step>.log), then one summary line, which is written to
 # BUILD_DIR/q4-ci-summary.txt as well and, under GitHub Actions, to the step outputs `summary` and `engine` (the path
@@ -469,13 +472,25 @@ if [ "$RUN_TESTS" = 1 ]; then
     if [ "$ST_BUILD" = ok ]; then
         group "tests (ctest)"
         t=$SECONDS
-        ctest --test-dir "$BUILD" --output-on-failure --timeout 900 --no-tests=error 2>&1 | tee "$BUILD/q4-ci-tests.log"
+        excl=()
+        if [ -n "${Q4_CI_CTEST_EXCLUDE:-}" ]; then
+            excl=(-E "$Q4_CI_CTEST_EXCLUDE")
+            say "tests left out of this run (Q4_CI_CTEST_EXCLUDE): $Q4_CI_CTEST_EXCLUDE"
+        fi
+        ctest --test-dir "$BUILD" --output-on-failure --timeout 900 --no-tests=error ${excl[@]+"${excl[@]}"} 2>&1 \
+            | tee "$BUILD/q4-ci-tests.log"
         rc=${PIPESTATUS[0]}
         D_TESTS=$((SECONDS - t))
         endgroup
         TESTS_DESC=$(sed -n 's/.*tests passed, \([0-9]*\) tests* failed out of \([0-9]*\).*/\1 of \2 failed/p' \
             "$BUILD/q4-ci-tests.log" | tail -n 1)
         case "$TESTS_DESC" in "0 of "*) TESTS_DESC="${TESTS_DESC#0 of } passed" ;; esac
+        if [ -z "$TESTS_DESC" ]; then                  # (newer ctest: "100% tests passed out of 47", no failure count)
+            TESTS_DESC=$(sed -n 's/.*tests passed out of \([0-9]*\).*/\1 passed/p' "$BUILD/q4-ci-tests.log" | tail -n 1)
+        fi
+        if [ -n "${Q4_CI_CTEST_EXCLUDE:-}" ]; then
+            TESTS_DESC="${TESTS_DESC:+$TESTS_DESC; }left out: $Q4_CI_CTEST_EXCLUDE"
+        fi
         if [ "$rc" = 0 ]; then
             ST_TESTS=ok
         else

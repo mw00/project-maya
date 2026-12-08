@@ -88,6 +88,8 @@ def _note(fam: str, key: str, backend: str) -> str:
     elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
     elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place)
+        if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (a FITQ quant: one file with its drafter and table)
+            out.append("FITQ format: its MTP layer and n-gram table are in the one model file")
         out.append(f"{Q.qwen4_bits(key):.2f} bits a weight in its experts" +
                    ("" if _qwen4_pictures(backend) else "; text only") + "; one answer at a time" +
                    ("; computed on the CPU for now (its GPU kernels are on the way)" if _qwen4_on_cpu(backend) else
@@ -153,13 +155,29 @@ def _nvidia_ccs(backend: str) -> list:
     return found
 
 
+def _qwen4_fitq_runs(cfg: dict | None = None) -> tuple:
+    """(whether the setup's one recommendation rule recommends the FITQ quant on this PC, its reason), asked as the
+    setup asks it - maya.qwen4_recommend with maya.qwen4_host's figures (each GPU's memory, the RAM, the free disk of
+    the models folder) - so the page and the setup never disagree.  (False, "") when they cannot be read."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
+        import qwen4moe_setup as S                     # (tools/)
+        rec = maya.qwen4_recommend(S.load_manifest(), model_dir=maya.qwen4_models_dir(cfg))
+        return bool(rec["fitq_runs"]), rec["why"]
+    except (Exception, SystemExit):  # noqa: BLE001 - no figures: not recommended, nothing said
+        return False, ""
+
+
 def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, ccs: list | None = None,
-            other_sizes: dict | None = None) -> list:
+            other_sizes: dict | None = None, fitq_runs: tuple | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id, or one of OTHER's), "family", "name" (as
     users see it), "group" ("maya": Maya's own quants and CYBER-FROST; "other": the other files the setup offers, by
     their makers), "by", "note", "installed" (a config here runs it), "size_gb" (None when the setup tells it at its
     start)}].  cfg: the running model's config (its backend picks the other files offered); ccs: the NVIDIA GPUs'
-    compute capabilities (None: read)."""
+    compute capabilities (None: read).  The FITQ quant of Qwen4-35B-A3B, once offered, is the FIRST row ("top": True)
+    and carries "recommended": whether this PC runs it (fitq_runs: (bool, why), None: _qwen4_fitq_runs reads the PC) -
+    the setup's one rule, so the page and the setup never disagree."""
     have = set()
     for p in models.config_paths(root):
         c = models.read(p)
@@ -182,9 +200,17 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS):
         if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
             if key in q4:
-                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
-                            "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
-                            "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None})
+                row = {"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
+                       "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                       "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None}
+                if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (FITQ: the first row, recommended where it runs)
+                    runs, why = fitq_runs if fitq_runs is not None else _qwen4_fitq_runs(cfg)
+                    row.update(top=True, recommended=bool(runs))
+                    if not runs and why:
+                        row["note"] = "; ".join(x for x in (why, row["note"]) if x)
+                    out.insert(0, row)
+                else:
+                    out.append(row)
             continue
         if fam == "ling":                              # (a size not uploaded, or not made yet: no row)
             if key in ling:

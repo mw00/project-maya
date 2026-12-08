@@ -878,15 +878,20 @@ std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const 
         same_u("rope.dimension_sections", (uint64_t) (int64_t) hp.rope_sections[i], (uint64_t) (int64_t) mhp.rope_sections[i]);
     }
     same_f("rope.freq_base", hp.rope_freq_base, mhp.rope_freq_base);
-    // What must agree is the arithmetic, not the label: the positions depend on the type only through the frequency
-    // scale it gives ("none": 1, as the forward reads it) and through yarn's own factors. "none" and "linear" with a
-    // factor of 1 are the same positions, and a model can say either (a FITQ checkpoint's view says "none", the
-    // GGUF files "linear").
-    const auto freq_scale = [](const hparams & h) {
-        return h.rope_scale_type == rope_scaling::none ? 1.0f : h.rope_freq_scale;
-    };
-    same_f("rope.scaling.factor", freq_scale(hp), freq_scale(mhp));
-    if ((hp.rope_scale_type == rope_scaling::yarn) != (mhp.rope_scale_type == rope_scaling::yarn)) {
+    if (f.is_fitq()) {
+        // A FITQ checkpoint's view names its rope scaling "none" where the GGUF files of the same model say "linear"
+        // with a factor of 1: the same positions. For a FITQ model what must agree is the arithmetic, not the label:
+        // the frequency scale the type gives ("none": 1, as the forward reads it), and yarn against not yarn. A GGUF
+        // model keeps the check by name it has always had.
+        const auto freq_scale = [](const hparams & h) {
+            return h.rope_scale_type == rope_scaling::none ? 1.0f : h.rope_freq_scale;
+        };
+        same_f("rope.scaling.factor", freq_scale(hp), freq_scale(mhp));
+        if ((hp.rope_scale_type == rope_scaling::yarn) != (mhp.rope_scale_type == rope_scaling::yarn)) {
+            same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+        }
+    } else {
+        same_f("rope.scaling.factor", hp.rope_freq_scale, mhp.rope_freq_scale);
         same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
     }
     {
