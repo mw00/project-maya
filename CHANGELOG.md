@@ -4,6 +4,27 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.8 - 2026-12-08
+
+Qwen4-35B-A3B (`maya-qwen4moe`) gets faster decode on wider quants (such as `UD-IQ4_XS` and `UD-Q4_K_XL`) on NVIDIA and AMD Radeon, fixes Volta/Turing (`sm_70` / `sm_75`) drafting parity on long answers, adds unified hardware capability probing and multi-GPU fixes across NVIDIA, AMD and Intel, and introduces experimental large-GPU scaling (`MAYA_Q4_GPU_SCALE`, off by default).
+
+### Qwen4-35B-A3B: faster decode on wider quants (`MAYA_Q4_GPU_MOE_WIDE`)
+Measured with `./maya.sh --bench` on `UD-IQ4_XS` (32K context, 8-bit KV) against v1.2.7 on the same machine.
+
+| Hardware | Drafting | Decode vs v1.2.7 |
+| --- | --- | ---: |
+| **Tesla V100 32 GB** (CUDA, Linux) | off | **+25.5%** |
+| **Tesla V100 32 GB** (CUDA, Linux) | on (`--mtp`) | **+35.3%** |
+| **AMD Radeon 8065S** (Gorgon Halo, 192 GB unified, HIP, Linux) | off | **+4.7%** |
+| **AMD Radeon 8065S** (Gorgon Halo, 192 GB unified, HIP, Linux) | on (`--mtp`) | **+6.8%** |
+
+- **Wide-row fast MoE decode on by default:** routed-expert gate/up and down decode kernels are decoupled from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`, `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels on NVIDIA CUDA and AMD HIP. On `UD-IQ1_S` with the Q8_0 `--mtp` drafter on Tesla V100, this also lifts drafted decode speed by **+3.5%** on 1 card and **+3.9%** on 3 cards with identical greedy tokens. Set `MAYA_Q4_GPU_MOE_WIDE=0` to revert to the previous path; `--repeatable` remains bit-identical to v1.2.7.
+
+### Qwen4-35B-A3B: GPU probing, drafting parity and experimental large-GPU scaling
+- **Volta and Turing (`sm_70` / `sm_75`) drafting parity fix:** fixed a pre-existing issue (since v1.2.2) where `--drafting mtp` or `--drafting on` could diverge from `--drafting off` on long answers on V100-class NVIDIA cards. Verify-window RMSNorm now runs in a single fast launch across all CUDA compute capabilities, giving identical greedy tokens for `off`, `mtp` and `on` while reducing per-step verify-window launch overhead on Ampere and newer GPUs as well.
+- **Unified GPU capability probing and backend fixes:** each GPU's compute units (SMs on CUDA, CUs on HIP, Xe-cores on Intel SYCL), L2/MALL cache size, shared memory and scaling mode are probed once per device and printed at start-up. On AMD HIP, capability caches are now per-device (fixing shared static state across mixed AMD GPUs), architecture checks are family-based, and MALL budgets follow the reported cache size. On Intel SYCL, tile slab budgets follow L2 size and compute units report Xe-cores cleanly. On NVIDIA CUDA, tensor-core prompt scratch sizing adapts to free VRAM.
+- **Experimental large-GPU scaling (`MAYA_Q4_GPU_SCALE`, off by default):** compute-unit-adaptive launch sizing for GPUs with more than 80 compute units (prompt GEMM tiles and L2 swizzle, Gated DeltaNet state splitting, decode projections and attention slot budgets). Ships off by default (`MAYA_Q4_GPU_SCALE=off`); set `MAYA_Q4_GPU_SCALE=auto` (activates above 80 units) or `on` to try it (compiled across all NVIDIA, AMD and Intel targets and tested in emulation; not yet run on a real >80-unit GPU here).
+
 ## v1.2.7 - 2026-12-07
 
 Hotfix for Windows NVIDIA builds of Qwen4-35B-A3B (`maya-qwen4moe`).
