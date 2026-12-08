@@ -108,13 +108,15 @@
 .tierbar > span { flex: 0 1 0; min-width: 0; transition: flex-grow 400ms var(--st-ease); }
 .tierbar__vram { background: var(--st-accent); }
 .tierbar__ram { background: var(--st-info); }
+.tierbar__helper { background: var(--st-ok); }
 .tierbar__disk { background: var(--st-warn); }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 .legend--sm { gap: 6px 20px; font-size: var(--st-fs-sm); }
 .legend > span, .legend__item { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .legend b { color: var(--st-ink); font-weight: 600; }
 .sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
-.sw--vram { background: var(--st-accent); } .sw--ram { background: var(--st-info); } .sw--disk { background: var(--st-warn); }
+.sw--vram { background: var(--st-accent); } .sw--ram { background: var(--st-info); } .sw--helper { background: var(--st-ok); }
+.sw--disk { background: var(--st-warn); }
 .sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .tiles--4 { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }

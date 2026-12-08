@@ -390,6 +390,17 @@ busiest second 1.8 MB/s received and 18.3 posted (in a frame of another run 94 r
 directions follow what the cards move for a prompt or for a token). Without helpers the page is as before, with the cards' names and readings under their
 rows; on the HIP backend an AMD card's line has its traffic too.
 
+**The Monitor counts the experts on the helpers where they are.** "Where the experts live" took every expert outside
+the lead cards' pools and RAM tier as "on the SSD only", the helpers' among them: with Maya-M and an MI50 beside
+each B60 it said 7,411 experts on the SSD while the two helpers held 7,699 in their VRAM and a token read no disk
+(2026-12-07, the server's own figures). The server now reads the engine's start lines for what each helper holds
+(`glm helper: CUDA99 owns N complementary experts in ... VRAM`, a part's each) and the card has a fourth stretch,
+`Helper GPUs`. With `helper_prompt` `ssd`, `p2p` or `helper` no RAM-tier slot keeps a copy of them, so VRAM, the
+helpers, pinned RAM and the SSD alone are the model's experts, each once (3,806, 7,699, 879 and 0 on that start,
+the drafter's layer included). With `ram` the tier keeps second copies of a share of them that the engine does not
+name, so there the experts in no VRAM are one stretch, pinned RAM or the SSD. The installer's dashboard draws the
+same tiers.
+
 **On this PC the helper changes some answers, and beside one B60 it makes the decode slower, not faster.**
 
 - Answers: of the 15 known-answer patterns, three that the HIP build gets right came out differently with one

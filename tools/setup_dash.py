@@ -225,12 +225,27 @@ def tiers(m: dict, width: int):
         vu, ru = n.get("vram_used") or 0, n.get("ram_used") or 0
         total = eng.get("experts") or max(1, vu + ru)
         disk = max(0, total - vu - ru)
-    whole = max(total, vu + ru)                         # (the RAM tier can hold experts VRAM has too: never wider)
+    # a GLM engine's helper GPUs (its start lines: serve/server.py StrataEngine._helper_held) hold their experts in their
+    # own VRAM.  ssd, p2p, helper: no RAM-tier slot keeps a copy of them, a stretch of their own; ram: the tier keeps
+    # second copies of a share of them the engine does not name, so the experts in no VRAM are one stretch there
+    helper = 0 if ds4 or hy4 or q4 else int(eng.get("helper_slots") or 0)
+    helper_alone = helper > 0 and eng.get("helper_prompt", "ram") != "ram"
+    if helper > 0:
+        total = max(total, vu + helper + (ru if helper_alone else 0))
+        disk = max(0, total - vu - helper - (ru if helper_alone else 0))
+    whole = max(total, vu + ru + helper)             # (the RAM tier can hold experts VRAM has too: never wider)
+    ram = 0 if helper > 0 and not helper_alone else ru   # (ram: the tier's slots are second copies of the helpers', not a stretch)
     cols = [round(width * vu / whole)]
-    cols.append(min(width - cols[0], round(width * ru / whole)))
-    line = Text.assemble(gradient("█" * cols[0]), ("█" * cols[1], INFO_TEXT), ("█" * max(0, width - sum(cols)), WARN))
+    cols.append(min(width - cols[0], round(width * helper / whole)) if helper > 0 else 0)
+    cols.append(min(width - sum(cols), round(width * ram / whole)))
+    line = Text.assemble(gradient("█" * cols[0]), *([("█" * cols[1], OK)] if helper > 0 else []),
+                         ("█" * cols[2], INFO_TEXT), ("█" * max(0, width - sum(cols)), WARN))
     legend = Table.grid(padding=(0, 1))
-    parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
+    parts = (((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
+              (OK, "Helper GPUs", helper, f" · {fmt(eng.get('helper_gb'), 1)} GB"))
+             + (((INFO_TEXT, "Pinned RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"),) if helper_alone else ())
+             + ((WARN, "SSD only" if helper_alone else "Pinned RAM or SSD", disk, ""),)) if helper > 0 else \
+        ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
              ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
         ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),

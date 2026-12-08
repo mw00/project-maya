@@ -257,6 +257,13 @@ CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_T
 # the engine log's lines a report carries (maya.py's --report reads the same ones)
 REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|^maya-ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|ERR|error|"
                           r"failed|out of memory|WARNING|^maya-qwen4moe:|^qwen4moe serve: ", re.I)
+# the GLM engine's start lines on its helper GPUs (src/core/glm_fast_path.cu, fast_helper_setup: a discrete card beside
+# a trunk GPU, the experts it holds in its own VRAM; a layer split prints one a part).  StrataEngine._helper_held reads
+# them for the dashboard's "Where the experts live".  The second line comes with MAYA_GLM_HELPER_PROMPT=ssd, p2p or helper
+# only: there no RAM-tier slot keeps a copy of a helper's expert
+HELPER_OWNS = re.compile(r"\bglm helper: CUDA\d+ owns (\d+) complementary experts in ([\d.]+) GiB of VRAM")
+HELPER_ALONE = re.compile(r"\bglm helper: CUDA\d+'s helper holds its \d+ experts in its VRAM alone - no tier slot has a "
+                          r"copy: a prompt takes them [^\n]*?\(MAYA_GLM_HELPER_PROMPT=(\w+)\)")
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
@@ -1340,6 +1347,7 @@ class StrataEngine:
             self.info["version"] = str(self.info["engine"])
         if log:
             self._context_cost(log_start)
+            self._helper_held(log_start)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
@@ -1360,6 +1368,26 @@ class StrataEngine:
         if per:
             self.info["kv_ctx"] = max(c for c, _ in per.values())
             self.info["kv_gb"] = round(sum(g for _, g in per.values()), 3)
+
+    def _helper_held(self, offset: int):
+        """The experts the GLM engine's helper GPUs hold, from its start lines (HELPER_OWNS: a discrete card's, in its
+        own VRAM - a layer split's one a part): info helper_slots and helper_gb.  helper_prompt is the prompt mode they
+        were taken in: ssd, p2p or helper (HELPER_ALONE: no RAM-tier slot keeps a copy of a helper's expert), else "ram",
+        where the tier keeps second copies of a share of them that the engine does not name.  A helper that reads
+        mapped RAM (an integrated one) holds tier experts, already counted: not counted here."""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(offset)
+                text = f.read(8 << 20).decode("utf-8", "replace")
+        except OSError:
+            return
+        held = HELPER_OWNS.findall(text)
+        if not held:
+            return
+        self.info["helper_slots"] = sum(int(n) for n, _ in held)
+        self.info["helper_gb"] = round(sum(float(gb) for _, gb in held), 2)
+        modes = set(HELPER_ALONE.findall(text))
+        self.info["helper_prompt"] = modes.pop() if len(modes) == 1 else "ram"
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
