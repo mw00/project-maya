@@ -1718,3 +1718,95 @@ read in batches, the processor lane off), one after the other through this tree'
 own compile-only jobs build the Qwen4 engine for RDNA targets, and the lines this branch adds are host code). The other
 engines were built and not run. In a configure with the tests on, `main`'s own `tests/qwen4moe/gpu/test_backend.cpp`
 does not compile (`::getpid` without `<unistd.h>`): not fixed.
+
+## The decode's host side (2026-12-08)
+
+### 33. A two-card decode's round is bound by one host thread: the lead's speculative pass handed to its card from a thread of its own (2026-12-08); kept as opt-in (`MAYA_GLM_SPEC_ENQUEUE_PAR=1`)
+
+**Why.** The person's choice after the HIP build, 2026-12-08: "then carry on with the decodes host side". With the kernels of
+items 31 and 32 on, Maya-M on two B60s with an MI50 beside each decodes a token in 34.0 ms (29.4 tokens/s), and item 32
+named what was left: the host's experts and the second card's round.
+
+**Where a token waits for the host.** The engine's own phase profile of a speculative step (`MAYA_GLM_SPEC_PROF=1`, the
+kernel profile off; one run of 420 tokens through the server, `--parallel 2`, the split at 24), ms a step: the tail's
+token waited for 2.72 | the draft 2.57 | the redo 0.27 | **the tail's pass enqueued 16.57** | **the lead's speculative
+pass enqueued 10.29** | the token emitted 0.00 - 32.42 of a token of 32.75. So one host thread spends 26.9 ms of a 32.75 ms
+token handing the launches of two passes to two cards, one after the other: 0.63 ms a layer on the tail's side, 0.34 on
+the lead's. By the device's own events a pass is 22.97 ms on the lead card and 20.28 on the tail's (each from its first
+record to its last, a wait for the other card or for the host included), and the lead's card stands idle 9.69 ms between
+passes. The thread is at work, not waiting: its state read running in 97 of 100 samples while it decoded (`perf` cannot
+attach to the engine on this machine - `perf_event_paranoid` is 2 and the engine is the server's child - so its threads'
+states were read from `/proc` instead). From the code (`decode_spec`, `src/core/glm_fast_path.cu`, the branch for a split
+of two parts): each round the host takes the tail's token, waits for the draft (the draft block and the whole head, on the
+tail's card), enqueues the tail's next pass (`spec_tail`: a sync of the tail's stream, a wait on the lead's hop event, its
+layers, the head, the argmax), then saves the lead's recurrent state and enqueues the lead's next speculative pass
+(`spec_head`: a sync of the lead's stream, its layers, the hop to the tail's card). No pass can start a layer earlier: a
+layer's experts are computed by the helper from a plan the host writes when it enqueues the layer (`fast_moe_experts`),
+and the port launches the layers directly (the graphs are off since 12-01, entry 2). The two passes are nearly equal on
+the device, so moving the split gains nothing.
+
+**The step.** `MAYA_GLM_SPEC_ENQUEUE_PAR=1`, off by default, a split of two parts only: the lead's next speculative pass -
+the state backup, the speculative flag and `spec_head` - is enqueued from a thread of its own while the main thread
+enqueues the tail's pass, and joined before anything is reported; what that thread throws is thrown again on the main
+thread. Nothing is computed elsewhere: the tail's pass reads the lead's hop slot of the position before (the slots are by
+position parity, the two of a round different), the lead's enqueue records the other slot, and the backup and the flag
+are the lead's own. The lead's enqueue opens with a wait for the lead's own previous pass; with the setting on that
+wait is the thread's, beside the tail's enqueue, where before it was the main thread's after it. The skip flag the heavy
+kernels read under `MAYA_GLM_SPEC_CANCEL` is one per thread in Maya's source and in the port, as the pipelined window's
+enqueue threads need. **The ceiling, written before the build:** the smaller enqueue, 10.29 ms of 32.75 (31 %), if nothing
+else moved; the round then tends to the longer of the two chains, the tail's and the lead's: 24 to 28 ms by arithmetic,
+36 to 42 tokens/s.
+
+**Measured.** The engine `67b18405afd7` (built from the tree with the change; the one before it `c57ea12543dc`),
+Maya-M on two B60s with an MI50 beside each, `--parallel 2`, the split at 24, the kernels of items 31 and 32 on in
+both arms, one engine and the setting the only difference, 420 tokens of a list of integers through the server, the
+engine's own clock, three interleaved runs a side (off, on, off, on, off, on), 16:13 to 16:29 UTC, each run placed by
+its engine log's clock and every one between the end of the agent's turn (16:04:00 UTC) and its next cell (18:36:12
+UTC), nothing of the agent's beside them:
+
+| ms a token | run 1 | run 2 | run 3 | the median | tokens/s |
+|---|---|---|---|---|---|
+| the setting off | 33.084 | 32.862 | 32.730 | 32.862 | 30.4 |
+| the setting on | 27.241 | 27.263 | 27.812 | 27.263 | 36.7 |
+
+Every run with the setting on is below every run with it off, by at least 4.9 ms; the median 5.60 ms less (17.0 %),
+a fifth more tokens a second. The arms' spreads are 0.35 and 0.57 ms; the quiet band of one binary in this
+configuration was 33.87 to 34.18 the same morning (the gate of the merge of v1.2.7). The ceiling written before the
+build was 24 to 28 ms: 27.26 measured.
+
+**The round with the setting on** (`MAYA_GLM_SPEC_PROF=1`, 28.42 ms a token profiled): the host waits 9.91 ms for the
+tail's token (2.72 before) | the draft 2.57 | the redo 0.27 | the tail's pass enqueued 13.62 (16.57 before) | the
+lead's, joined, 1.71 (10.29 before). So the host's own work in a round fell from 29.7 to 18.2 ms, and what it got back
+it waits: the round is bound by the tail card's chain now. The lead's card: 24.89 ms of device time a pass with
+3.42 ms idle before it (22.97 and 9.69 before); its enqueue opens with a 2.06 ms wait for its own previous pass, which
+the thread reaches 9.4 ms earlier in the round than the main thread did.
+
+**Verified.**
+- The fifteen known-answer patterns on the two cards with the setting off and on, one engine: 11 of 15 both ways in
+  the comparison of the card work, none lost, the same four failed on both, and the fifteen answer texts identical
+  (`G015 a0/host-side/patterns2-judge.out`). The same comparison as the tree's own test, `sycl/tests/enqueue_par.py`,
+  on the same engine at 19:41 to 19:48 UTC: exit 0, 12 of 15 both ways - a counting pattern that fails in one engine
+  run and passes in another, the same on both arms of each - and the texts identical again.
+- The seven 420-token answers of the profile and the bench: one text (one digest), 417 of 418 drafts accepted in
+  each.
+- The teacher-forced logits were not compared, on purpose: the dump drives the plain single-position forward and
+  never enters the two-card loop, so it reads the same whichever thread hands a pass over.
+- The twin made by the translator, never by hand: `migrate.sh` over the one source, the twin alone changed, its diff
+  against the committed one the translation of the change; the repair tool over the whole tree, 0 files changed; the
+  pipeline's selftests 3 of 3.
+- `sycl/tests/enqueue_par_test.py`, 8 tests; the map's 30 (`tools/test_qwen4_parity.py`); `parity_inventory.py
+  --check` clean, the setting in the row `sycl-port-internals` (1746 items).
+- Not run for this step: the port's label on each card and the rest of the gate. No kernel changed; the gate runs on
+  the next merge.
+
+**Not done.**
+- Off by default, and measured on the port only: on a CUDA build a launch costs microseconds, so the step has
+  nothing to hand over there, and it was not tried.
+- What bounds the round now: the tail card's chain - its pass behind the lead's hop and the draft, the host waiting
+  9.9 ms of 28 for its token - and the handing itself is still dear: 13.6 ms for the tail's pass, 9.1 for the lead's.
+  Either the handing gets cheaper (launches batched where no wait for the host stands between them) or the tail's
+  chain gets shorter; neither is designed.
+- A thread is started and joined every round (about 420 times in a 420-token answer); its cost is inside the 1.71 ms
+  the join measures.
+- With the setting on: one prompt (a list of integers) and the fifteen patterns. Nothing longer, and no two
+  conversations at once.

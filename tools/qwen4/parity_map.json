@@ -2445,7 +2445,7 @@
   },
   {
    "id": "sycl-port-internals",
-   "feature": "The SYCL port's own switches: its host memory, its arena checks, its fills and spins, the cards the runtime sees, its kernel paths (the prompt's expert products, the copy lane, the attention, the recurrence, the decode's dense mat-vecs and the experts of its own card) and its profiling queues",
+   "feature": "The SYCL port's own switches: its host memory, its arena checks, its fills and spins, the cards the runtime sees, its kernel paths (the prompt's expert products, the copy lane, the attention, the recurrence, the decode's dense mat-vecs, the experts of its own card and the hand-over of its two cards' decode passes) and its profiling queues",
    "covers": [
     "setting:MAYA_HOST_HELD",
     "setting:MAYA_ARENA_ALIAS_CHECK",
@@ -2459,6 +2459,7 @@
     "setting:MAYA_SYCL_KDA_CHUNK",
     "setting:MAYA_SYCL_MV_Q6",
     "setting:MAYA_SYCL_MOE",
+    "setting:MAYA_GLM_SPEC_ENQUEUE_PAR",
     "setting:ONEAPI_DEVICE_SELECTOR",
     "setting:*_KPROF"
    ],

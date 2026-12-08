@@ -103,6 +103,7 @@ tokens at a time on the prompt path, off by default), `MAYA_SYCL_MV_Q6` (the dec
 Maya-M's dense weights, in the port's kernel, on by default: `0` keeps the twin's kernel),
 `MAYA_SYCL_MOE` (the decode path's experts that sit in the card's own pool: IQ2_S gate and up rows, IQ3_XXS and IQ3_S
 down rows, in the port's kernels, on by default: `0` keeps the twin's kernels),
+`MAYA_GLM_SPEC_ENQUEUE_PAR` (a decode on two cards: each card's pass handed to it from a thread of its own, off by default),
 `MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
@@ -276,6 +277,19 @@ None of the three is reached by the port's defaults. What bounds each, by measur
   port's kernels (`sycl/native/moe_experts.cpp`) keep the twin's sums and read the signs from tables in local memory,
   and give the same bits (`moe_parity`). In the engine on two B60s with an MI50 beside each: the lead card's own expert
   marks 3.37 against 6.47 ms a token by the engine's own profile, and a decode 29.4 against 28.2 tokens/s.
+- **The two cards' decode passes handed to each card from a thread of its own** (off by default;
+  `MAYA_GLM_SPEC_ENQUEUE_PAR=1`; Maya's engine, measured on the port). With the two kernels above on, a decode on two
+  B60s with an MI50 beside each was bound by the host: by the engine's own phase profile of a speculative step
+  (`MAYA_GLM_SPEC_PROF=1`), one thread spent 26.9 of 32.75 ms a token handing the launches of the two passes to the two
+  cards one after the other (16.57 ms for the tail's, 10.29 for the lead's; the thread's state read running in 97 of 100
+  samples), while a pass is 23.0 and 20.3 ms on the cards. The setting hands the lead's next speculative pass to its
+  card from a thread of its own while the main thread hands the tail's: each card receives the same launches in the
+  same order, so the answers are the same - the fifteen known-answer patterns word for word (`sycl/tests/enqueue_par.py`,
+  given the two-card configuration, the pack and an output directory), and three 420-token answers with their drafts.
+  A token 27.26 against 32.86 ms by the engine's clock (36.7 against 30.4 tokens/s; three interleaved runs a side,
+  every run with the setting below every run without). With the setting the host's own work in a round is 18.2 ms and
+  it waits 9.9 ms for the tail's token: the round is bound by the tail card's chain then, and the lead's card stands
+  idle 3.4 ms between passes (9.7 before).
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes

@@ -63,6 +63,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -9756,6 +9757,11 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
     // a two-GPU split (RTX PRO 5000 + RTX 4090, Windows) decoded at 0.1 tok/s and then failed with an illegal memory
     // access, where v1.1.51 and MAYA_GLM_NO_SPEC=1 did not.
     const bool v51 = n_parts_ == 2;
+    // MAYA_GLM_SPEC_ENQUEUE_PAR=1 (a two-GPU split): the head's next speculative pass is enqueued from a thread of
+    // its own while this one enqueues the tail's (step 4 of the loop below).  One thread hands the launches of both
+    // passes to two cards otherwise, and where that handing is slow the host is the round's bound: on the SYCL port,
+    // two B60s with a helper beside each, 26.9 of 32.75 ms a token.  Off: the round as it was.
+    const bool enqueue_par = v51 && maya::platform::env_switch("MAYA_GLM_SPEC_ENQUEUE_PAR");
     const bool tail_samples = !v51 && !sp.greedy && sp.penalty_last_n <= 0;
     const bool sample_hook = tail_samples || spec_sample;   // (3+ GPUs: tail_samples - spec_sample is one of them)
     struct MtpSampleOff {   // fast_mtp / spec_tail draw only inside this request's decode
@@ -9921,12 +9927,40 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
                 if (!spec_head(q + 2, y2, err)) { ok = false; break; }
             }
             lap(2);
-            // (4) the tail's next position goes in first (it waits for the head's hop on the device)
+            // (4) the tail's next position goes in first (it waits for the head's hop on the device).
+            //     MAYA_GLM_SPEC_ENQUEUE_PAR: the head's next speculative position (step 5 below) goes in from a thread
+            //     of its own meanwhile - its backup, the speculative flag and spec_head, in the order they had - and
+            //     what that thread throws is thrown again here, as step 5's would be.
+            //     Nothing is computed elsewhere: the tail's pass reads the head's hop slot of the position before,
+            //     the head's enqueue records the other slot, and the backup and the flag are the head's own.
             stall.phase("the tail's next position");
-            if (!B->spec_tail(hl, q + 2, err)) { ok = false; break; }
+            std::string head_err;
+            bool head_ok = true;
+            std::exception_ptr head_exc;
+            std::thread head_th;
+            if (enqueue_par) {
+                head_th = std::thread([&] {
+                    try {
+                        if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+                        head_ok = kda_all(false) && spec_head(q + 3, d2, head_err);
+                    } catch (...) {
+                        head_exc = std::current_exception();
+                    }
+                });
+            }
+            const bool tail_ok = B->spec_tail(hl, q + 2, err);
             lap(3);
-            kda_all(false);
-            if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+            if (enqueue_par) {
+                head_th.join();
+                if (head_exc) std::rethrow_exception(head_exc);
+                cudaSetDevice(dev_);   // as step 5 leaves this thread
+                if (tail_ok) err = head_err;   // the tail's own reason stands when both failed
+                if (!tail_ok || !head_ok) { ok = false; break; }
+            } else {
+                if (!tail_ok) { ok = false; break; }
+                kda_all(false);
+                if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+            }
         } else {
             // a wrong draft: the head's standing speculative pass for q+2 is redone with the true token.  This must
             // go BEFORE the tail's q+2 enqueue: the tail's pass snapshots the head's hop event as it is enqueued, so
@@ -9968,10 +10002,13 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
             ++spec_steps_;
             if (!wrong) ++spec_hits_;
         }
-        // (5) the head's next speculative position (its boundary waits for the head's current one)
-        cudaSetDevice(dev_);
-        stall.phase("the head's next position");
-        if (!spec_head(q + 3, d2, err)) { ok = false; break; }
+        // (5) the head's next speculative position (its boundary waits for the head's current one); with
+        //     MAYA_GLM_SPEC_ENQUEUE_PAR it went in from its own thread during step 4
+        if (!enqueue_par) {
+            cudaSetDevice(dev_);
+            stall.phase("the head's next position");
+            if (!spec_head(q + 3, d2, err)) { ok = false; break; }
+        }
         lap(4);
         ++np;
         if (!check()) { ok = false; break; }
