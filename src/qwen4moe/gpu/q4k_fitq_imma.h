@@ -117,6 +117,18 @@ Q4_HD size_t q4k_fitq_imma_gemm_lds(int32_t bn) {
     return kloop > epi ? kloop : epi;
 }
 
+// Planner bounds derived from instruction, file format, and SM register-file geometry:
+//   - mv_max_t = 16:      2 * 8-col MMA N-tiles (TN <= 2); largest token batch imma_mv accepts.
+//   - min_kc_split = 4:   4 K-chunks = 1 full 4-warp pass (256 cols) so every warp executes >= 1 K-chunk per split.
+//   - max_wg_per_sm = 4:  512 threads/SM (4 CTAs * 128 threads, matching ~80-reg/thread SM register-file concurrency).
+//   - max_splits = 16:    upper bound on atomic split-K reduction contention per 128-row slab.
+//   - default_cu = 32:    fallback unit count when caps->n_cu is unset (matches q4_fitq_eff_cu).
+constexpr int32_t q4k_fitq_imma_mv_max_t      = 16;
+constexpr int32_t q4k_fitq_imma_min_kc_split  = 4;
+constexpr int32_t q4k_fitq_imma_max_wg_per_sm = 4;
+constexpr int32_t q4k_fitq_imma_max_splits    = 16;
+constexpr int32_t q4k_fitq_imma_default_cu    = 32;
+
 // ----------------------------------------------------------------------------------------------------------------
 // Capability-driven planners (all parameters derived from q4_gpu_caps and tensor shape; zero hardware constants)
 
@@ -124,36 +136,13 @@ inline int32_t q4k_fitq_imma_plan_ks(int32_t N, int32_t n_slots, int32_t K, int3
                                      int32_t max_slabs) {
     const int32_t n_slabs = (N + 127) >> 7;
     const int32_t n_kc    = (K + 63) >> 6;
-    if (n_slabs <= 0 || n_slots <= 0 || n_kc < 8 || (int64_t) n_slabs * (int64_t) n_slots > (int64_t) max_slabs) {
+    const int64_t active  = (int64_t) n_slabs * (int64_t) n_slots;
+    if (n_slabs <= 0 || n_slots <= 0 || active > (int64_t) max_slabs) {
         return 1;
     }
-    const int    eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const size_t lds    = q4k_fitq_imma_mv_lds(tn_tiles);
-    int32_t      wg_sm  = (caps != nullptr && caps->smem_per_sm >= lds) ? (int32_t) (caps->smem_per_sm / lds) : 2;
-    if (wg_sm < 1) {
-        wg_sm = 1;
-    } else if (wg_sm > 4) {
-        wg_sm = 4;
-    }
-    const int64_t target_ctas = (int64_t) eff_cu * (int64_t) wg_sm;
-    const int64_t active      = (int64_t) n_slabs * (int64_t) n_slots;
-    if (active >= target_ctas) {
-        return 1;
-    }
-    int32_t ks     = (int32_t) ((target_ctas + active - 1) / active);
-    int32_t max_ks = n_kc / 4;  // >= 4 K-chunks (1 full 4-warp pass = 256 cols) per split
-    if (max_ks > 16) {
-        max_ks = 16;
-    }
-    if (max_ks < 1) {
-        max_ks = 1;
-    }
-    if (ks < 1) {
-        ks = 1;
-    } else if (ks > max_ks) {
-        ks = max_ks;
-    }
-    return ks;
+    const int32_t reg_wgs = (caps != nullptr && caps->smem_per_sm > 0u) ? q4k_fitq_imma_max_wg_per_sm : 2;
+    return q4k_fitq_plan_ks_core(active, n_kc, q4k_fitq_imma_min_kc_split, q4k_fitq_imma_max_splits, reg_wgs,
+                                 q4k_fitq_imma_mv_lds(tn_tiles), caps);
 }
 
 // Choose BN = 128 (256 threads) vs BN = 64 (128 threads) from shape, unit count, and SMEM capacities.
@@ -170,7 +159,7 @@ inline int32_t q4k_fitq_imma_plan_bn(int32_t N, int32_t tn, const q4_gpu_caps * 
     if (caps != nullptr && caps->smem_per_sm > 0u && caps->smem_per_sm < lds128) {
         return 64;
     }
-    const int     eff_cu    = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
+    const int     eff_cu    = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : q4k_fitq_imma_default_cu;
     const int64_t tiles_128 = (int64_t) ((N + 127) >> 7) * (int64_t) ((tn + 127) >> 7);
     return tiles_128 >= (int64_t) eff_cu ? 128 : 64;
 }

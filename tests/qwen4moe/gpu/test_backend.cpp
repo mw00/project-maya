@@ -1110,6 +1110,10 @@ void test_verify_window_norm() {
     opt.devices = {0};
     auto        ops_fast  = q4::make_gpu_dev_ops(opt);
     auto        ops_canon = q4::make_gpu_dev_ops(opt);
+#if !defined(Q4_GPU_SYCL)
+    CHECK(q4g_fitq_imma_launch_count() == 0ull, "GGUF backend start must launch zero FITQ IMMA kernels");
+    CHECK(ops_fast->info(0).caps.fitq_imma_state == 0, "GGUF backend start must leave fitq_imma_state == 0");
+#endif
     q4_dev_fb * fb_fast   = dynamic_cast<q4_dev_fb *>(ops_fast.get());
     CHECK(fb_fast != nullptr, "verify_window_norm: q4_dev_fb missing");
     if (fb_fast == nullptr) {
