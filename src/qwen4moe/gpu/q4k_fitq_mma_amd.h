@@ -495,6 +495,10 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
         const int32_t * const ws_i = cur ? ws_b1 : ws_b0;
         const int32_t * const xs_i = cur ? xs_b1 : xs_b0;
 
+#    if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#    endif
+
 #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
 #        pragma unroll 1
         for (int seg = 0; seg < 4; ++seg) {
@@ -593,11 +597,19 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
 #    endif
 
         if (has_next) {
+#    if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#    endif
             int32_t * const  ws_nxt                                           = cur ? ws_b0 : ws_b1;
             int32_t * const  xs_nxt                                           = cur ? xs_b0 : xs_b1;
-            const q4_fitq_u4 xmask                                            = {w_xor, w_xor, w_xor, w_xor};
-            *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + r_vec * 16 + k_swz)      = nw0 ^ xmask;
-            *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + (r_vec + 64) * 16 + k_swz) = nw1 ^ xmask;
+            if (is_plain) {
+                const q4_fitq_u4 xmask                                            = {0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u};
+                *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + r_vec * 16 + k_swz)      = nw0 ^ xmask;
+                *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + (r_vec + 64) * 16 + k_swz) = nw1 ^ xmask;
+            } else {
+                *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + r_vec * 16 + k_swz)      = nw0;
+                *reinterpret_cast<q4_fitq_u4 *>(ws_nxt + (r_vec + 64) * 16 + k_swz) = nw1;
+            }
             *reinterpret_cast<q4_fitq_u4 *>(xs_nxt + r_vec * 16 + k_swz)      = nx0;
             *reinterpret_cast<q4_fitq_u4 *>(xs_nxt + (r_vec + 64) * 16 + k_swz) = nx1;
             q4_sync(it);
@@ -784,6 +796,9 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         q4k_fitq_amd_load_row4_raw<CODE>(
             q4_amd_as_global_u32(streams + (uint64_t) (kt_base + 2 + hi) * (uint64_t) tb_u), row, nc0, nc1, nf0, nf1,
             nf2);
+#    if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#    endif
         {
             uint32_t q0, q1, q2, q3;
             q4k_fitq_amd_decode_row4_raw<CODE>(row, c0, c1, f0, f1, f2, q0, q1, q2, q3);
@@ -802,6 +817,9 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
                 nxt_x = xg[kbn << 2];
             }
         }
+#    if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#    endif
         {
             uint32_t q0, q1, q2, q3;
             q4k_fitq_amd_decode_row4_raw<CODE>(row, nc0, nc1, nf0, nf1, nf2, q0, q1, q2, q3);
@@ -809,6 +827,9 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         }
 
         if (has_next) {
+#    if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#    endif
             int32_t * const xnxt                                      = cur ? xs_buf0 : xs_buf1;
             *reinterpret_cast<q4_fitq_u4 *>(xnxt + x_col * 16 + xswz) = nxt_x;
             q4_sync(it);

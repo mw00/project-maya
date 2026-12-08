@@ -139,6 +139,16 @@ Q4_DEV void q4k_attnpf_load_kv_f32_lo(uint16_t * dst_row, const uint8_t * src_ro
 
 #elif defined(Q4_MMA_AMD_WMMA)
 
+#    if defined(__HIP_DEVICE_COMPILE__)
+using q4_attnpf_gu16 = const uint16_t __attribute__((address_space(1))) *;
+using q4_attnpf_gf32 = const float __attribute__((address_space(1))) *;
+using q4_attnpf_gv4u = const q4_attnpf_v4u __attribute__((address_space(1))) *;
+#    else
+using q4_attnpf_gu16 = const uint16_t *;
+using q4_attnpf_gf32 = const float *;
+using q4_attnpf_gv4u = const q4_attnpf_v4u *;
+#    endif
+
 Q4_DEV void q4k_attnpf_amd_load_k_row(uint16_t * dst_row, const uint8_t * src_row, uint32_t kt, int b) {
     uint16_t * out = dst_row + b * 32;
     if (!src_row) {
@@ -151,9 +161,9 @@ Q4_DEV void q4k_attnpf_amd_load_k_row(uint16_t * dst_row, const uint8_t * src_ro
         return;
     }
     if (kt == q4a_kv_q8_0) {
-        const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
-        const float      d    = q4_f16_to_f32(bp16[0]);
-        uint32_t *       o2   = reinterpret_cast<uint32_t *>(out);
+        const q4_attnpf_gu16 bp16 = reinterpret_cast<q4_attnpf_gu16>(reinterpret_cast<uintptr_t>(src_row + b * 34));
+        const float          d    = q4_f16_to_f32(bp16[0]);
+        uint32_t *           o2   = reinterpret_cast<uint32_t *>(out);
         Q4_UNROLL
         for (int j = 0; j < 16; ++j) {
             const uint16_t p  = bp16[1 + j];
@@ -162,15 +172,15 @@ Q4_DEV void q4k_attnpf_amd_load_k_row(uint16_t * dst_row, const uint8_t * src_ro
             o2[j]             = q4p_pack_h2_amd((float) x0 * d, (float) x1 * d);
         }
     } else if (kt == q4a_kv_f16) {
-        const q4_attnpf_v4u * s4 = reinterpret_cast<const q4_attnpf_v4u *>(src_row + b * 64);
-        q4_attnpf_v4u *       d4 = reinterpret_cast<q4_attnpf_v4u *>(out);
+        const q4_attnpf_gv4u s4 = reinterpret_cast<q4_attnpf_gv4u>(reinterpret_cast<uintptr_t>(src_row + b * 64));
+        q4_attnpf_v4u *      d4 = reinterpret_cast<q4_attnpf_v4u *>(out);
         d4[0] = s4[0];
         d4[1] = s4[1];
         d4[2] = s4[2];
         d4[3] = s4[3];
     } else {
-        const float * s  = reinterpret_cast<const float *>(src_row + b * 128);
-        uint32_t *    o2 = reinterpret_cast<uint32_t *>(out);
+        const q4_attnpf_gf32 s  = reinterpret_cast<q4_attnpf_gf32>(reinterpret_cast<uintptr_t>(src_row + b * 128));
+        uint32_t *           o2 = reinterpret_cast<uint32_t *>(out);
         Q4_UNROLL
         for (int j = 0; j < 16; ++j) {
             o2[j] = q4p_pack_h2_amd(s[2 * j], s[2 * j + 1]);
@@ -189,8 +199,8 @@ Q4_DEV void q4k_attnpf_amd_load_k_f32_lo(uint16_t * dst_row, const uint8_t * src
         d4[3] = z;
         return;
     }
-    const float * s  = reinterpret_cast<const float *>(src_row + b * 128);
-    uint32_t *    o2 = reinterpret_cast<uint32_t *>(out);
+    const q4_attnpf_gf32 s  = reinterpret_cast<q4_attnpf_gf32>(reinterpret_cast<uintptr_t>(src_row + b * 128));
+    uint32_t *           o2 = reinterpret_cast<uint32_t *>(out);
     Q4_UNROLL
     for (int j = 0; j < 16; ++j) {
         const float    v0 = s[2 * j];
@@ -213,8 +223,8 @@ Q4_DEV void q4k_attnpf_amd_load_vt(uint16_t * Vt, const uint8_t * src_row, uint3
         return;
     }
     if (kt == q4a_kv_q8_0) {
-        const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
-        const float      d    = q4_f16_to_f32(bp16[0]);
+        const q4_attnpf_gu16 bp16 = reinterpret_cast<q4_attnpf_gu16>(reinterpret_cast<uintptr_t>(src_row + b * 34));
+        const float          d    = q4_f16_to_f32(bp16[0]);
         Q4_UNROLL
         for (int j = 0; j < 16; ++j) {
             const uint16_t p  = bp16[1 + j];
@@ -224,13 +234,13 @@ Q4_DEV void q4k_attnpf_amd_load_vt(uint16_t * Vt, const uint8_t * src_row, uint3
             base[(size_t) (2 * j + 1) * Q4_ATTNPF_VSTR] = q4p_f16_fast((float) x1 * d);
         }
     } else if (kt == q4a_kv_f16) {
-        const uint16_t * s = reinterpret_cast<const uint16_t *>(src_row + b * 64);
+        const q4_attnpf_gu16 s = reinterpret_cast<q4_attnpf_gu16>(reinterpret_cast<uintptr_t>(src_row + b * 64));
         Q4_UNROLL
         for (int j = 0; j < 32; ++j) {
             base[(size_t) j * Q4_ATTNPF_VSTR] = s[j];
         }
     } else {
-        const float * s = reinterpret_cast<const float *>(src_row + b * 128);
+        const q4_attnpf_gf32 s = reinterpret_cast<q4_attnpf_gf32>(reinterpret_cast<uintptr_t>(src_row + b * 128));
         Q4_UNROLL
         for (int j = 0; j < 32; ++j) {
             base[(size_t) j * Q4_ATTNPF_VSTR] = q4p_f16_fast(s[j]);
@@ -247,7 +257,7 @@ Q4_DEV void q4k_attnpf_amd_load_vt_f32_lo(uint16_t * Vt, const uint8_t * src_row
         }
         return;
     }
-    const float * s = reinterpret_cast<const float *>(src_row + b * 128);
+    const q4_attnpf_gf32 s = reinterpret_cast<q4_attnpf_gf32>(reinterpret_cast<uintptr_t>(src_row + b * 128));
     Q4_UNROLL
     for (int j = 0; j < 32; ++j) {
         const float    v                  = s[j];
@@ -308,7 +318,7 @@ Q4_DEV void q4k_attnpf_amd_tile(const q4_item & it, const q4a_attn & a, uint32_t
                 acc_hi[i] = acc_hi[i] + acc_lo[i] * (1.0f / 2048.0f);
             }
         } else {
-            Q4_UNROLL_N(1)
+            Q4_UNROLL
             for (int dk = 0; dk < 8; ++dk) {
                 acc_hi = q4p_mma_fast(qf[dk], q4p_frag_str(KV_f16, k_row, Q4_ATTNPF_QSTR, qk_d0 + dk * 16, hi), acc_hi);
             }
@@ -423,13 +433,13 @@ Q4_DEV void q4k_attnpf_amd_tile(const q4_item & it, const q4a_attn & a, uint32_t
             }
         }
 
-        Q4_UNROLL_N(1)
+        Q4_UNROLL
         for (int cn = 0; cn < 2; ++cn) {
             const int          vr0 = d_base + cn * 16 + row;
             const q4_wmma_frag fb0 = q4p_frag_str(KV_f16, vr0, Q4_ATTNPF_VSTR, 0, hi);
             const q4_wmma_frag fb1 = q4p_frag_str(KV_f16, vr0, Q4_ATTNPF_VSTR, 16, hi);
 
-            Q4_UNROLL_N(1)
+            Q4_UNROLL
             for (int rm = 0; rm < 2; ++rm) {
                 const int  pr = rm * 16 + row;
                 q4_wmma_f8 ah = q4p_mma_fast(q4p_frag_str(P_hi, pr, Q4_ATTNPF_PSTR, 0, hi), fb0, q4_wmma_f8{});
