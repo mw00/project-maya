@@ -555,8 +555,13 @@ class FakeInstall(TempDir):
         pins = lambda f: [f.stat().st_size, hashlib.sha256(f.read_bytes()).hexdigest()]   # noqa: E731
         real = S.load_manifest()
         files = {f.name: pins(f) for f in sorted(folder.iterdir())}
+        drafter = d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"
+        drafter.parent.mkdir(parents=True, exist_ok=True)
+        drafter.write_bytes(b"GGUF" + b"\1" * 60)
         self.man = {"repo": real["repo"], "revision": real["revision"], "license": "Apache-2.0",
                     "files": {"mmproj-F16.gguf": pins(d / "mmproj-F16.gguf")},
+                    "mtp_drafter": {"repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF", "revision": "2" * 40,
+                                    "folder": "MTP", "files": {drafter.name: pins(drafter)}},
                     "fitq": {"repo": REPO, "revision": REV, "quants": {NAME: {
                         "folder": FOLDER, "files": files, "bytes": {"table": 0}}}}}
         self.d, self.first = d, folder / "model.fitq"
@@ -627,10 +632,28 @@ class FakeInstall(TempDir):
     def test_table_and_mtp_options_do_not_apply(self):
         got, out = self.run_setup(self.args(qwen4moe_engram="Q8_0", qwen4moe_mtp="q8"))
         self.assertIsInstance(got, Path, out)
-        self.assertIn("do not apply", out)
+        self.assertIn("does not apply", out)
         ar = json.loads(got.read_text(encoding="utf-8"))["args"]
         self.assertNotIn("--ple", ar)
         self.assertNotIn("--mtp", ar)
+
+    def test_the_q8_drafter_file_once_the_switch_is_on(self):
+        """FITQ_MTP_FILE (on once the engine takes --mtp beside a .fitq file): the GGUF quants' Q8_0 drafter file is
+        the FITQ default too; --qwen4moe-mtp builtin keeps the layer inside model.fitq."""
+        self.assertFalse(S.FITQ_MTP_FILE)
+        with mock.patch.object(S, "FITQ_MTP_FILE", True):
+            got, out = self.run_setup(self.args())
+            cfg = json.loads(got.read_text(encoding="utf-8"))
+            ar = cfg["args"]
+            self.assertEqual(ar[ar.index("--mtp") + 1], str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"))
+            self.assertEqual(cfg["installer"]["mtp"], "q8")
+            self.assertIn("the Q8_0 MTP file", out)
+            got, out = self.run_setup(self.args(qwen4moe_mtp="builtin"))
+            cfg = json.loads(got.read_text(encoding="utf-8"))
+            self.assertNotIn("--mtp", cfg["args"])
+            self.assertEqual(cfg["installer"]["mtp"], "builtin")
+            got, out = self.run_setup(self.args(drafting="off"))
+            self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
 
     def test_a_fitq_folder_of_ones_own(self):
         """--model-dir with a FITQ model that is not the pinned one: a model of the user's own, read in place."""

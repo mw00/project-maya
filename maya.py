@@ -14239,9 +14239,12 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
     fitq = (own is not None and Q4S.is_fitq_file(own.path)) or (key is not None and Q4S.is_fitq(key))
     if fitq:                                           # (FITQ: its n-gram table and MTP layer are in model.fitq)
-        if getattr(a, "qwen4moe_engram", None) or given_mtp:
-            ok("FITQ: --qwen4moe-engram / --qwen4moe-mtp do not apply - model.fitq carries its own table and MTP layer")
-        table, mtp, mtp_explicit = None, "builtin", False
+        if getattr(a, "qwen4moe_engram", None):
+            ok("FITQ: --qwen4moe-engram does not apply - model.fitq carries its own n-gram table")
+        if given_mtp == "q8" and not Q4S.FITQ_MTP_FILE:
+            ok("FITQ: --qwen4moe-mtp q8 does not apply yet - the MTP layer inside model.fitq drafts")
+        mtp = (given_mtp if Q4S.FITQ_MTP_FILE else None) or Q4S.fitq_default_mtp()
+        table, mtp_explicit = None, given_mtp == "builtin"
     options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
             f"the {table} table of the repo's engram/ folder" if table else
@@ -14249,7 +14252,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
     if fitq:
-        said = ("inside model.fitq", "the MTP layer inside model.fitq", said[2])
+        said = ("inside model.fitq", "the Q8_0 MTP file" if mtp == "q8" else "the MTP layer inside model.fitq", said[2])
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
 

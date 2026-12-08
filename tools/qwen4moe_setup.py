@@ -107,6 +107,10 @@ SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gra
 FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
 FITQ_QUANTS = ("FITQ-4.0bpw",)
 FITQ_MODEL_FILE = "model.fitq"
+# The separate Q8_0 MTP drafter file (the GGUF quants' default, mtp_drafter) for a FITQ model too, in place of the MTP
+# layer inside model.fitq: on only once the engine takes --mtp beside a .fitq file (the HOST lane's check, 8 Dec 2026).
+# One switch: True makes it the FITQ default ("q8"), --qwen4moe-mtp builtin keeps the layer in the file.
+FITQ_MTP_FILE = False
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
@@ -363,6 +367,12 @@ def pinned(man: dict) -> dict:
                                                                                      or FITQ_REPO),
                      str(q.get("revision") or fitq["revision"]))
     return out
+
+
+def fitq_default_mtp() -> str:
+    """A FITQ setup's MTP choice when none is given: the Q8_0 drafter file where FITQ_MTP_FILE lets it, else the layer
+    inside model.fitq."""
+    return "q8" if FITQ_MTP_FILE else "builtin"
 
 
 def fitq_entry(man: dict, name: str) -> dict:
@@ -922,7 +932,7 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
     d = Path(model_dir)
     notes: list = []
     if name in FITQ_QUANTS:
-        return _plan_fitq(man, name, pins, d, table, mtp, vision, backend, engine_flags)
+        return _plan_fitq(man, name, pins, d, table, mtp, vision, backend, engine_flags, drafting)
     if table and table not in TABLES and table != "own":
         raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
     bundled = bundled_table(man, name)
@@ -1012,7 +1022,7 @@ def _vision_want(pins: dict, vision: str, backend: str, engine_flags, notes: lis
 
 
 def _plan_fitq(man: dict, name: str, pins: dict, d: Path, table, mtp: str, vision: str, backend: str,
-               engine_flags) -> dict:
+               engine_flags, drafting: str = "auto") -> dict:
     """plan() for a FITQ quant: model.fitq (the engine reads it in place with --model; it holds the MTP layer and the
     n-gram table) and its tokenizer and config files in its own folder, Qwen4-35B-A3B-FITQ-4.0bpw/, and the vision
     file as for the GGUF quants.  No engram table option and no MTP file: said, never refused."""
@@ -1020,12 +1030,25 @@ def _plan_fitq(man: dict, name: str, pins: dict, d: Path, table, mtp: str, visio
     if table and table != "own":
         notes.append(f"the engram table {table}: {name} carries its own n-gram table inside {FITQ_MODEL_FILE} - "
                      "that one is used")
-    if mtp == "q8":
-        notes.append(f"the MTP file: {name} carries its own MTP layer inside {FITQ_MODEL_FILE} - no MTP file")
     files = fitq_files(pins, name)
     wants = [Want("part" if i == 0 else "side", hub, local_path(d, hub), pins[hub]) for i, hub in enumerate(files)]
     out = {"name": name, "key": name.lower(), "first": wants[0].local, "table": None, "mtp": None, "mmproj": None,
            "skipped": None, "notes": notes, "bundled": BUNDLED_TABLE.get(name), "table_type": None, "format": "fitq"}
+    if mtp == "q8" and not FITQ_MTP_FILE:
+        notes.append(f"the MTP file: {name} drafts with the MTP layer inside {FITQ_MODEL_FILE} - no MTP file")
+    elif mtp == "q8" and drafting == "off":
+        notes.append("the MTP file: drafting is off, so it is not downloaded")
+    elif mtp == "q8" and backend == "intel":
+        notes.append("the MTP file: drafting is not on Intel GPUs yet - not downloaded")
+    elif mtp == "q8" and (MTP_FLAG not in engine_flags or mtp_drafter_pending(man)):
+        notes.append(f"the MTP file: not usable with this {ENGINE} or manifest - the layer inside {FITQ_MODEL_FILE} "
+                     "drafts")
+    elif mtp == "q8":
+        hub = mtp_path(pins, man)
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with --qwen4moe-mtp builtin")
+        out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
+        wants.append(out["mtp"])
     hub = _vision_want(pins, vision, backend, engine_flags, notes)
     if hub is not None:
         out["mmproj"] = Want("mmproj", hub, local_path(d, hub), pins[hub])
