@@ -8118,6 +8118,20 @@ struct Model::Impl {
                 std::vector<std::vector<double>> sh(L.size());
                 using Top = std::pair<double, int>;   // (the next expert's share a byte, layer)
                 std::priority_queue<Top> pq;
+                // DS4_VRAM_MIN_A_LAYER=N: each layer's N most-routed experts first, then the queue as before - the
+                // prompt path's borrowed tail is the fewest slots any layer holds, so one thin layer caps the chunk.
+                // N is lowered until the floors fit the budget
+                const char* vm = ds4_env("DS4_VRAM_MIN_A_LAYER");
+                const int vmin_asked = vm != nullptr ? std::max(0, std::atoi(vm)) : 0;
+                int vmin = vmin_asked;
+                while (vmin > 0) {
+                    double fl = 0;
+                    for (const Layer& l : L)
+                        if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il))
+                            fl += (double) ucount(l) * std::min(vmin, l.n_exp);
+                    if (fl <= budget) break;
+                    --vmin;
+                }
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
                     l.n_vram = 0;
@@ -8129,9 +8143,15 @@ struct Model::Impl {
                     for (int e = 0; e < l.n_exp; ++e)
                         s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
                     std::sort(s.begin(), s.end(), std::greater<double>());
-                    pq.push({s[0] / ucount(l), l.il});
+                    l.n_vram = std::min(vmin, l.n_exp);
+                    if (l.n_vram < l.n_exp) pq.push({s[(size_t) l.n_vram] / ucount(l), l.il});
                 }
                 double used = 0;
+                for (const Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1) used += (double) ucount(l) * l.n_vram;
+                if (vmin_asked > 0)
+                    std::fprintf(stderr, "ds4: group %zu: %d experts a layer in VRAM first (DS4_VRAM_MIN_A_LAYER=%d)\n",
+                                 gi, vmin, vmin_asked);
                 while (!pq.empty()) {
                     const int il = pq.top().second;
                     pq.pop();
