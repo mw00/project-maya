@@ -60,20 +60,34 @@ inline int q4_gpu_n_sm_override_env() {
     return v > 4096 ? 4096 : v;
 }
 
+// Reads MAYA_Q4_FITQ_TC_MIN_T=<N> (optional override for FITQ dense matrix-unit cross-over T). Returns 0 when unset.
+inline int q4_fitq_tc_min_t_env() {
+    const char * e = std::getenv("MAYA_Q4_FITQ_TC_MIN_T");
+    if (e == nullptr || *e == '\0') {
+        return 0;
+    }
+    const int v = std::atoi(e);
+    return v > 0 ? v : 0;
+}
+
 struct q4_gpu_caps {
-    int               n_cu           = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
-    int               hw_n_cu        = 0;      // real hardware compute units / SMs reported by the runtime
-    int               warp           = 32;     // sub-group / warp width (16, 32, or 64)
-    int               cc             = 0;      // CUDA compute capability major * 10 + minor (e.g. 70, 86, 120); 0 off CUDA
-    int               cc_major       = 0;      // CUDA compute capability major; 0 off CUDA
-    int               cc_minor       = 0;      // CUDA compute capability minor; 0 off CUDA
-    size_t            smem_per_block = 0;      // default per-block shared memory / LDS, bytes
-    size_t            smem_per_sm    = 0;      // max shared memory per SM / CU, bytes
-    size_t            smem_optin     = 0;      // max opt-in shared memory per work-group, bytes
-    size_t            l2_bytes       = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
-    bool              has_sm80_mma   = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
-    q4_gpu_scale_mode scale_mode     = q4_gpu_scale_mode::off;
-    bool              scale_enabled  = false;  // true when adaptive scaling is active on this device
+    int               n_cu              = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
+    int               hw_n_cu           = 0;      // real hardware compute units / SMs reported by the runtime
+    int               warp              = 32;     // sub-group / warp width (16, 32, or 64)
+    int               cc                = 0;      // CUDA compute capability major * 10 + minor (e.g. 70, 86, 120); 0 off CUDA
+    int               cc_major          = 0;      // CUDA compute capability major; 0 off CUDA
+    int               cc_minor          = 0;      // CUDA compute capability minor; 0 off CUDA
+    size_t            smem_per_block    = 0;      // default per-block shared memory / LDS, bytes
+    size_t            smem_per_sm       = 0;      // max shared memory per SM / CU, bytes
+    size_t            smem_optin        = 0;      // max opt-in shared memory per work-group, bytes
+    size_t            l2_bytes          = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
+    bool              has_sm80_mma      = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
+    bool              fitq_cu_dec       = false;  // probed per device: CUDA FITQ slab128 decode entry valid
+    bool              fitq_tc_f16       = false;  // probed per device: CUDA FITQ FP16 TC entry valid & SMEM fits
+    bool              fitq_tc_f16_str72 = false;  // probed per device: CUDA FITQ FP16 TC STR=72 opt-in SMEM set ok
+    int               fitq_tc_min_t     = 0;      // dense FITQ matrix-unit cross-over T (derived from caps or env)
+    q4_gpu_scale_mode scale_mode        = q4_gpu_scale_mode::off;
+    bool              scale_enabled     = false;  // true when adaptive scaling is active on this device
 
     bool n_cu_overridden() const { return hw_n_cu > 0 && n_cu != hw_n_cu; }
 
@@ -103,6 +117,13 @@ inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
     }
     if (c.cc >= 80) {
         c.has_sm80_mma = true;
+    }
+    const int tc_env = q4_fitq_tc_min_t_env();
+    if (tc_env > 0) {
+        c.fitq_tc_min_t = tc_env;
+    } else if (c.fitq_tc_min_t <= 0) {
+        // Derived from matrix-unit tile width: CUDA WMMA uses a 16-token fragment (T > 16), HIP/SYCL use 32-token tiles.
+        c.fitq_tc_min_t = (c.cc >= 70) ? 16 : 32;
     }
     c.scale_mode    = q4_gpu_scale_env();
     c.scale_enabled = (c.scale_mode == q4_gpu_scale_mode::on) ||

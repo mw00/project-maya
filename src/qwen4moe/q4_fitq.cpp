@@ -2071,9 +2071,15 @@ void fitq_file::validate_record(const fitq_record & rec, bool check_payload_valu
             throw error(prefix + "rot_in=" + std::to_string(rec.rot_in) + " is not a power of 2 dividing K=" +
                         std::to_string(K));
         }
+        if (rec.rot_in > 4096) {
+            throw error(prefix + "rot_in=" + std::to_string(rec.rot_in) + " exceeds maximum supported block size 4096");
+        }
         if (!is_pow2(rec.rot_out) || N % rec.rot_out != 0) {
             throw error(prefix + "rot_out=" + std::to_string(rec.rot_out) + " is not a power of 2 dividing N=" +
                         std::to_string(N));
+        }
+        if (rec.rot_out > 128) {
+            throw error(prefix + "rot_out=" + std::to_string(rec.rot_out) + " exceeds maximum supported block size 128");
         }
         if (rec.rot_in == 1) {
             if (!rec.sign_in.empty()) {

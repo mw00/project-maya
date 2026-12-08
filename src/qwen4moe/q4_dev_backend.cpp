@@ -24,6 +24,7 @@
 #include "gpu/q4a_head.h"
 #include "q4_ablate_capture.h"
 #include "q4_cal.h"
+#include "q4_fitq_scratch.h"
 #include "q4_dev_forward.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
@@ -199,29 +200,15 @@ uint64_t fast_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
     return (uint64_t) ((f + 3) & ~(int64_t) 3) * (uint64_t) std::max<int64_t>(tc, 8 * k0);
 }
 
-uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
+uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0, const q4_gpu_caps * caps) {
     const int64_t max_k   = std::max<int64_t>(fast_n_in(hp), (int64_t) hp.n_embd);
     int64_t       max_nff = hp.n_ff_shexp;
     for (uint32_t f : hp.n_ff_exp) {
         max_nff = std::max<int64_t>(max_nff, (int64_t) f);
     }
-    const int64_t max_n   = std::max<int64_t>(std::max<int64_t>(max_k, 2 * max_nff), (int64_t) hp.gdn_conv_dim() + (int64_t) hp.gdn_value_dim());
-    const int64_t t_eff   = std::max<int64_t>(tc, 8);
-    const int64_t dense   = t_eff * max_k;
-    const int64_t t_chunk = std::min<int64_t>(t_eff, 64);
-    const int64_t slots   = t_chunk * std::max<int64_t>(k0, 1);
-    const int64_t moe_up  = slots * (max_k + 2 * max_nff);
-    const int64_t moe_dn  = slots * (max_nff + (int64_t) hp.n_embd);
-    const int64_t grp     = 64 * max_k;
-    // Fast A8 dp4a / FP16 TC / HIP dense int8 scratch: xq + xh + split-K / materialized int8 weights (FITQ-only)
-    const int64_t fast_dn = 256 * (max_k + max_n);
-    const int64_t fast_ks = 8 * 8 * max_n;  // T <= 8 with ks up to 8
-    const int64_t fast_w8 =
-        std::max<int64_t>(max_n * ((int64_t) hp.n_embd / 4), (int64_t) hp.n_embd * (max_k / 4)) +
-        t_eff * (max_k / 4 + 8);
-    int64_t need = std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn));
-    need         = std::max<int64_t>(need, std::max<int64_t>(fast_dn, std::max<int64_t>(fast_ks, fast_w8)));
-    return (uint64_t) need + 4096ull;
+    const int64_t max_n =
+        std::max<int64_t>(std::max<int64_t>(max_k, 2 * max_nff), (int64_t) hp.gdn_conv_dim() + (int64_t) hp.gdn_value_dim());
+    return q4_fitq_reserve_floats(max_k, max_n, (int64_t) hp.n_embd, max_nff, (int64_t) hp.n_vocab, tc, k0, caps);
 }
 
 class dev_backend final : public q4::backend {
@@ -1460,7 +1447,7 @@ class dev_backend final : public q4::backend {
             fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
         if (m_.file().is_fitq()) {
-            fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+            fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &parts_[(size_t) d].di.caps) + 256;
         }
         fixed += (64ull << 20);
         return fixed;
@@ -1492,7 +1479,7 @@ class dev_backend final : public q4::backend {
             n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
         if (m_.file().is_fitq()) {
-            n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+            n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &pt.di.caps) + 256;
         }
         n.fixed += (64ull << 20);
         return n;
@@ -1985,17 +1972,20 @@ class dev_backend final : public q4::backend {
                         lbytes[(size_t) t.layer] += tb;
                     }
                 }
-                // On homogeneous multi-GPU setups where an even layer split fits every GPU comfortably, prefer
-                // equal layer counts over raw byte balance so variable-bpw formats (e.g. FITQ) do not overload
-                // the tail GPU with extra layers during pipelined prefill.
-                bool same_sm = (dis[0].caps.hw_n_cu > 0);
-                for (int d = 1; d < n_dev_; ++d) {
-                    if (dis[(size_t) d].caps.hw_n_cu != dis[0].caps.hw_n_cu) {
-                        same_sm = false;
-                        break;
+                // For FITQ models on homogeneous multi-GPU setups (matching unit count, memory, and capabilities)
+                // where an even layer split fits within each device's reserved usable budget (weights + KV + fixed),
+                // prefer equal layer counts so variable-bpw layers do not overload the tail GPU during pipelined
+                // prefill. Non-FITQ (GGUF) models keep the v1.2.8 byte-balanced split verbatim.
+                bool same_dev = m_.file().is_fitq() && n_dev_ > 1 && dis[0].caps.hw_n_cu > 0;
+                for (int d = 1; d < n_dev_ && same_dev; ++d) {
+                    const q4_dev_info & a = dis[0];
+                    const q4_dev_info & b = dis[(size_t) d];
+                    if (b.caps.hw_n_cu != a.caps.hw_n_cu || b.mem_total != a.mem_total || b.cc != a.cc ||
+                        b.warp != a.warp || b.mma_f16 != a.mma_f16 || b.dot_i8 != a.dot_i8) {
+                        same_dev = false;
                     }
                 }
-                bool even_fits = same_sm && n_dev_ > 1;
+                bool             even_fits = same_dev;
                 std::vector<int> even_counts((size_t) n_dev_, 0);
                 if (even_fits) {
                     const int base = (int) hp.n_layer / n_dev_;
@@ -2003,15 +1993,30 @@ class dev_backend final : public q4::backend {
                     // Put extra remainder layers on middle GPUs (keep GPU 0 and head_dev_ at base when rem < n_dev_ - 1).
                     int cur = 0;
                     for (int d = 0; d < n_dev_; ++d) {
-                        const int extra_l = (d > 0 && d <= rem) ? 1 : 0;
-                        even_counts[(size_t) d] = base + extra_l;
-                        uint64_t need = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
-                        for (int k = 0; k < even_counts[(size_t) d]; ++k) {
-                            need += lbytes[(size_t) (cur + k)];
+                        const int extra_l        = (d > 0 && d <= rem) ? 1 : 0;
+                        even_counts[(size_t) d]  = base + extra_l;
+                        const int32_t il0        = cur;
+                        const int32_t il1        = cur + even_counts[(size_t) d];
+                        cur                      = il1;
+                        const bool has_head_d    = (d == head_dev_);
+                        const bool has_mtp_d     = mtp_ && has_head_d;
+                        bool       has_attn_d    = has_mtp_d;
+                        for (int32_t il = il0; il < il1; ++il) {
+                            if (!hp.is_recr[(size_t) il]) {
+                                has_attn_d = true;
+                            }
                         }
-                        cur += even_counts[(size_t) d];
+                        const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
+                        const q4_kv_layout    kl_d = q4_plan_kv(hp, il0, il1, has_mtp_d, kv_type_);
+                        const uint64_t        kv_d =
+                            has_attn_d ? kl_d.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+                        uint64_t need = dev_base_fixed(d, lay.bytes) + sl_d.slot_bytes * (uint64_t) n_s_ + kv_d +
+                                        (has_head_d ? head_mtp : 0);
+                        for (int32_t il = il0; il < il1; ++il) {
+                            need += lbytes[(size_t) il];
+                        }
                         const uint64_t u = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
-                        if (need > (u * 85u) / 100u) {
+                        if (need > u) {
                             even_fits = false;
                             break;
                         }
@@ -2230,7 +2235,7 @@ class dev_backend final : public q4::backend {
                 fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
             }
             if (m_.file().is_fitq()) {
-                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0));
+                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
             }
         }
         sync_all();

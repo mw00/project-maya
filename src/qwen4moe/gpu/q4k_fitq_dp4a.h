@@ -69,28 +69,30 @@ Q4_HD size_t q4k_fitq_fin_lds(int32_t blk_rows) {
     return q4k_fitq_align16((size_t) blk_rows * sizeof(float));
 }
 
-// Adaptive split-K planner driven by q4_gpu_caps.
-// Depends ONLY on (N, n_slots, K, caps) — NEVER on T within T <= 8 — so drafting off == mtp == on stays bit-exact.
-inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_gpu_caps * caps,
-                                uint64_t max_part_i32, int32_t total_rows) {
-    const int32_t n_strips = N / 16;
-    const int32_t n_kt     = K / 16;
-    if (n_strips <= 0 || n_slots <= 0 || n_kt <= 8) {
+// Unified adaptive split-K planner driven purely by q4_gpu_caps (no card literals or fixed CTA floors).
+// Target work-groups per unit is derived from smem_per_sm / lds when lds > 0 (capped to reg/warp concurrency).
+inline int32_t q4k_fitq_plan_ks_core(int64_t active_ctas, int32_t n_kt, int32_t min_kt_per_split,
+                                     int32_t max_splits_cap, int32_t reg_wgs_per_cu, size_t lds_bytes,
+                                     const q4_gpu_caps * caps) {
+    if (active_ctas <= 0 || n_kt < min_kt_per_split * 2 || max_splits_cap <= 1) {
         return 1;
     }
-    const int     eff_cu      = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const int64_t target_ctas = (int64_t) (eff_cu * 4 > 128 ? eff_cu * 4 : 128);
-    const int64_t active      = (int64_t) n_strips * (int64_t) n_slots;
-    int32_t       ks          = (int32_t) ((target_ctas + active - 1) / active);
-    int32_t       max_ks      = n_kt / 16;  // >= 16 K-tiles (1 full 16-tile iteration) per split
-    if (max_ks > 8) {
-        max_ks = 8;
-    }
-    if (total_rows > 0 && N > 0) {
-        const uint64_t per_ks = (uint64_t) total_rows * (uint64_t) N;
-        if (per_ks > 0 && max_part_i32 / per_ks < (uint64_t) max_ks) {
-            max_ks = (int32_t) (max_part_i32 / per_ks);
+    const int32_t eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
+    int32_t       wgs_cu = reg_wgs_per_cu > 0 ? reg_wgs_per_cu : 2;
+    if (lds_bytes > 0 && caps != nullptr && caps->smem_per_sm > 0) {
+        const int32_t smem_wgs = (int32_t) (caps->smem_per_sm / lds_bytes);
+        if (smem_wgs > 0 && smem_wgs < wgs_cu) {
+            wgs_cu = smem_wgs;
         }
+    }
+    const int64_t target_ctas = (int64_t) eff_cu * (int64_t) wgs_cu;
+    if (active_ctas >= target_ctas) {
+        return 1;
+    }
+    int32_t ks     = (int32_t) ((target_ctas + active_ctas - 1) / active_ctas);
+    int32_t max_ks = n_kt / min_kt_per_split;
+    if (max_ks > max_splits_cap) {
+        max_ks = max_splits_cap;
     }
     if (max_ks < 1) {
         max_ks = 1;
@@ -102,6 +104,67 @@ inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_
     }
     return ks;
 }
+
+// Adaptive split-K planner for portable dp4a kernels (depends ONLY on N, n_slots, K, caps — never T within T <= 8).
+inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_gpu_caps * caps,
+                                uint64_t max_part_i32, int32_t total_rows) {
+    const int32_t n_strips = N / 16;
+    const int32_t n_kt     = K / 16;
+    int32_t       cap      = 16;
+    if (total_rows > 0 && N > 0) {
+        const uint64_t per_ks = (uint64_t) total_rows * (uint64_t) N;
+        if (per_ks > 0 && max_part_i32 / per_ks < (uint64_t) cap) {
+            cap = (int32_t) (max_part_i32 / per_ks);
+        }
+    }
+    return q4k_fitq_plan_ks_core((int64_t) n_strips * (int64_t) n_slots, n_kt, 16, cap, 4, q4k_fitq_dp4a_lds(), caps);
+}
+
+// Shared inline 128-row float tail (scale + 128-pt in-warp FWHT + out_signs) for 32-lane CUDA kernels (R19).
+// Used by both q4k_fitq_cu_dec.h and q4k_fitq_tc_f16.h so decode, verify, and prefill execute the exact same
+// floating-point sequence and remain 0-ULP bit-identical.
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+static __device__ __forceinline__ void q4k_fitq_epi_128_warp32(int32_t lane, int32_t d0, int32_t d1, int32_t d2,
+                                                               int32_t d3, float bias, float us, float sr0, float sr1,
+                                                               float sr2, float sr3, bool do_fwht128,
+                                                               uint32_t sign_mask, float & v0, float & v1, float & v2,
+                                                               float & v3) {
+    v0 = ((float) d0 - bias) * (us * sr0);
+    v1 = ((float) d1 - bias) * (us * sr1);
+    v2 = ((float) d2 - bias) * (us * sr2);
+    v3 = ((float) d3 - bias) * (us * sr3);
+    if (do_fwht128) {
+        {
+            const float a0 = v0 + v1, a1 = v0 - v1;
+            const float a2 = v2 + v3, a3 = v2 - v3;
+            v0 = a0 + a2;
+            v2 = a0 - a2;
+            v1 = a1 + a3;
+            v3 = a1 - a3;
+        }
+        Q4_UNROLL for (int s = 1; s <= 16; s <<= 1) {
+            const bool  hi = (lane & s) != 0;
+            const float o0 = __shfl_xor_sync(0xffffffffu, v0, s);
+            const float o1 = __shfl_xor_sync(0xffffffffu, v1, s);
+            const float o2 = __shfl_xor_sync(0xffffffffu, v2, s);
+            const float o3 = __shfl_xor_sync(0xffffffffu, v3, s);
+            v0             = hi ? (o0 - v0) : (v0 + o0);
+            v1             = hi ? (o1 - v1) : (v1 + o1);
+            v2             = hi ? (o2 - v2) : (v2 + o2);
+            v3             = hi ? (o3 - v3) : (v3 + o3);
+        }
+        const float inv_s128 = q4k_fitq_inv_sqrt_pow2(128);
+        v0 *= inv_s128;
+        v1 *= inv_s128;
+        v2 *= inv_s128;
+        v3 *= inv_s128;
+        if (sign_mask & 1u) v0 = -v0;
+        if (sign_mask & 2u) v1 = -v1;
+        if (sign_mask & 4u) v2 = -v2;
+        if (sign_mask & 8u) v3 = -v3;
+    }
+}
+#endif
 
 // Decide whether to fuse dp4a + 128-pt output FWHT + store into q4k_fitq_dp4a_blk128 (bit-identical to dp4a + fin).
 inline bool q4k_fitq_use_blk128(int32_t N, int32_t n_slots, int32_t ks, int32_t rot_out, const q4_gpu_caps * caps) {
