@@ -366,9 +366,9 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
         tab_ = q4_ple_table_of(m);  // once; the no-cache path of build reuses it
         if (ple_ != nullptr) {
             const q4_ple_table & c = ple_->table();
-            if (c.data != tab_.data || c.n_rows != tab_.n_rows || c.row_bytes != tab_.row_bytes ||
-                c.type != tab_.type || c.head_dim != tab_.head_dim || c.has_scale != tab_.has_scale ||
-                std::memcmp(&c.scale, &tab_.scale, sizeof(float)) != 0) {
+            if (c.data != tab_.data || c.fitq != tab_.fitq || c.n_rows != tab_.n_rows ||
+                c.row_bytes != tab_.row_bytes || c.type != tab_.type || c.head_dim != tab_.head_dim ||
+                c.has_scale != tab_.has_scale || std::memcmp(&c.scale, &tab_.scale, sizeof(float)) != 0) {
                 fail("the PLE cache was made for another table");
             }
         }
@@ -601,8 +601,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
             ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
         } else {
             for (size_t r = 0; r < rows_.size(); ++r) {
-                q4_ple_decode(tab_, tab_.data + (uint64_t) rows_[r] * tab_.row_bytes,
-                              dst + r * (size_t) tab_.head_dim);
+                q4_ple_decode_row(tab_, rows_[r], dst + r * (size_t) tab_.head_dim);
             }
         }
         put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);

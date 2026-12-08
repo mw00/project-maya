@@ -646,7 +646,8 @@ struct runner {
         // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
         // (above) and keeps the batched path: the read-back is accounting, not placement.
         const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
-                        e.down.experts == nullptr && e.down.data != nullptr;
+                        ((e.down.experts == nullptr && e.down.data != nullptr) ||
+                         (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles  = counts + ne;
@@ -875,13 +876,26 @@ struct runner {
         const float * e = reinterpret_cast<const float *>(f.rec + (use_mtp_embd ? f.lay->off_mtp_embd : st.off_embd));
         norm(h_in, d.E, B(B_XN), d.E, T * d.hc, d.E, L.hnorm, groups_of(L.hnorm));  // hnorm over each stream
         norm(e, d.E, B(B_CUR), d.E, T, d.E, L.enorm, 1);                           // enorm over the embedding
-        q4a_fb c = fb0(q4fb_mtp_cat);
-        c.n      = (int32_t) d.E;
-        c.a      = B(B_CUR);
-        c.b      = B(B_XN);
-        c.y      = B(B_CAT);
-        f.fb->fb(f.L, c);
-        mmc(q4fast_mtp, L.eh_proj, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);  // eh_proj per stream: the block's residual
+        if (L.eh_proj.data != nullptr) {
+            q4a_fb c = fb0(q4fb_mtp_cat);
+            c.n      = (int32_t) d.E;
+            c.a      = B(B_CUR);
+            c.b      = B(B_XN);
+            c.y      = B(B_CAT);
+            f.fb->fb(f.L, c);
+            mmc(q4fast_mtp, L.eh_proj, B(B_CAT), 2 * d.E, T * d.hc, B(B_RES), d.E);  // eh_proj per stream: the block's residual
+        } else if (L.eh_proj_embd.data != nullptr && L.eh_proj_hidden.data != nullptr) {
+            mmc(q4fast_mtp, L.eh_proj_embd, B(B_CUR), d.E, T, B(B_BLK), d.E);
+            mmc(q4fast_mtp, L.eh_proj_hidden, B(B_XN), d.E, T * d.hc, B(B_RES), d.E);
+            q4a_fb bc = fb0(q4fb_embed);
+            bc.n      = (int32_t) d.E;
+            bc.a      = B(B_BLK);
+            bc.y      = B(B_CAT);
+            f.fb->fb(f.L, bc);
+            elem(q4_elem_add, B(B_RES), d.E, B(B_CAT), d.E, B(B_RES), d.E, T * d.hc, d.E);
+        } else {
+            throw error("GPU backend: MTP block is missing eh_proj");
+        }
         hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
         attn((int) il, L);

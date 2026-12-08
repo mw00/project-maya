@@ -3,6 +3,7 @@
 // GGUF reader: see q4_gguf.h.
 
 #include "q4_gguf.h"
+#include "q4_fitq.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -244,6 +245,12 @@ const type_info * get_type_info(uint32_t type) {
 }
 
 const char * type_name(uint32_t type) {
+    if (type == T_FITQ) {
+        return "fitq";
+    }
+    if (type == T_FITQ_TABLE) {
+        return "fitq_table";
+    }
     const type_info * ti = get_type_info(type);
     return ti ? ti->name : "unknown";
 }
@@ -655,6 +662,7 @@ bool can_open(const std::string & path) {
 
 }  // namespace
 
+gguf_model_file::gguf_model_file()  = default;
 gguf_model_file::~gguf_model_file() = default;
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path) {
@@ -662,6 +670,12 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path)
 }
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
+    {
+        std::string fp, dp;
+        if (fitq_resolve_path(path, fp, dp)) {
+            return open_fitq(path);
+        }
+    }
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());
     parsed_file pf = parse_file(path);
     f->path_    = path;
@@ -698,6 +712,15 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     }
     if (paths.size() > 65535) {
         throw error("too many model files");
+    }
+    {
+        std::string fp, dp;
+        if (fitq_resolve_path(paths[0], fp, dp)) {
+            if (paths.size() > 1) {
+                throw error(paths[0] + ": FITQ checkpoints are self-contained and do not take extra shard files");
+            }
+            return open_fitq(paths[0]);
+        }
     }
 
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());

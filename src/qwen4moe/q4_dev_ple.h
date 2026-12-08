@@ -32,17 +32,19 @@
 namespace q4 {
 class model;
 class thread_pool;
+struct fitq_table_desc;
 }  // namespace q4
 
 // The PLE table as the loader maps it.
 struct q4_ple_table {
-    const uint8_t * data      = nullptr;  // row r at data + r * row_bytes
-    uint64_t        n_rows    = 0;
-    uint64_t        row_bytes = 0;
-    uint32_t        type      = 0;        // ggml type id
-    int32_t         head_dim  = 0;        // values per row
-    bool            has_scale = false;    // the file has the optional scale tensor
-    float           scale     = 1.0f;
+    const uint8_t *            data      = nullptr;  // row r at data + r * row_bytes (GGUF)
+    const q4::fitq_table_desc * fitq     = nullptr;  // non-null when type == T_FITQ_TABLE (sharded FITQ table)
+    uint64_t                   n_rows    = 0;
+    uint64_t                   row_bytes = 0;        // raw row bytes (GGUF) or packed slot bytes (FITQ: 8 + max_row_bytes)
+    uint32_t                   type      = 0;        // ggml type id or T_FITQ_TABLE
+    int32_t                    head_dim  = 0;        // values per row
+    bool                       has_scale = false;    // the file has the optional scale tensor
+    float                      scale     = 1.0f;
 };
 
 // Throws q4::error when the model has no PLE table or its type cannot be decoded.
@@ -50,6 +52,9 @@ q4_ple_table q4_ple_table_of(const q4::model & m);
 
 // One row: head_dim floats, decoded as the reference does (q4_ref.cpp:1722-1729).
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst);
+
+// One row by index straight from the backing table (handles both flat GGUF and sharded FITQ tables).
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst);
 
 // The open-addressing index of the cache: row id -> slot, for at most `cap` slots.
 class q4_row_index {
