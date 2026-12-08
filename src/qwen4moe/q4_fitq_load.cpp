@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -713,25 +714,38 @@ struct fitq_view_builder {
             }
         }
 
-        // tokenizer.json -> tokenizer.ggml.tokens & tokenizer.ggml.token_type
+        // The token list (tokenizer.ggml.tokens, tokenizer.ggml.token_type) from tokenizer.json, or, in a folder that
+        // ships the byte-pair table as tiktoken.model instead, from that table and tokenizer_config.json's added
+        // tokens. The two give the same list: a table line is a token's bytes in base64 and its id, and
+        // tokenizer.json writes those bytes one character a byte (the byte-level alphabet: the printable Latin-1
+        // bytes as themselves, every other byte as U+0100 and up, in byte order).
         {
+            std::vector<std::string> tokens(vocab_size);
+            std::vector<int32_t>     ttypes(vocab_size, 1);  // 1 = normal
+            std::vector<uint8_t>     named(vocab_size, 0);
+            bool                     have_any = false;
+            const auto name_token = [&](int64_t id, const std::string & text, bool special) {
+                if (id >= 0 && id < (int64_t) vocab_size) {
+                    tokens[(size_t) id] = text;
+                    named[(size_t) id]  = 1;
+                    if (special) {
+                        ttypes[(size_t) id] = 3;  // 3 = control/special
+                    }
+                    have_any = true;
+                }
+            };
             const std::string tpath = join_path(ff.dir(), "tokenizer.json");
+            const std::string kpath = join_path(ff.dir(), "tiktoken.model");
+            std::string       raw;
             if (file_exists(tpath)) {
                 ff.verify_sibling_file("tokenizer.json", tpath);
-                std::string raw;
                 if (read_whole_file(tpath, raw) && !raw.empty()) {
                     fitq_json tj = fitq_parse_json(raw.data(), raw.size(), tpath);
-                    std::vector<std::string> tokens(vocab_size);
-                    std::vector<int32_t>     ttypes(vocab_size, 1);  // 1 = normal
-                    std::vector<uint8_t>     named(vocab_size, 0);
-                    bool                     have_any = false;
                     if (const fitq_json * jm = tj.get("model")) {
                         if (const fitq_json * jv = jm->get("vocab"); jv && jv->is_obj()) {
                             for (const auto & kv : jv->obj) {
-                                if (kv.second.is_int() && kv.second.i >= 0 && kv.second.i < (int64_t) vocab_size) {
-                                    tokens[(size_t) kv.second.i] = kv.first;
-                                    named[(size_t) kv.second.i]  = 1;
-                                    have_any                     = true;
+                                if (kv.second.is_int()) {
+                                    name_token(kv.second.i, kv.first, false);
                                 }
                             }
                         }
@@ -741,32 +755,98 @@ struct fitq_view_builder {
                             const fitq_json * jid  = at.get("id");
                             const fitq_json * jcnt = at.get("content");
                             const fitq_json * jsp  = at.get("special");
-                            if (jid && jid->is_int() && jid->i >= 0 && jid->i < (int64_t) vocab_size && jcnt &&
-                                jcnt->is_str()) {
-                                tokens[(size_t) jid->i] = jcnt->s;
-                                named[(size_t) jid->i]  = 1;
-                                if (jsp && jsp->is_bool() && jsp->b) {
-                                    ttypes[(size_t) jid->i] = 3;  // 3 = control/special
-                                }
-                                have_any = true;
+                            if (jid && jid->is_int() && jcnt && jcnt->is_str()) {
+                                name_token(jid->i, jcnt->s, jsp && jsp->is_bool() && jsp->b);
                             }
                         }
-                    }
-                    if (have_any) {
-                        // An id the tokenizer does not name (the embedding has more rows than the tokenizer has
-                        // tokens) gets the name and the type the GGUF files of the same model give it, "[PAD<id>]"
-                        // and unused (5), so that the two views of one vocabulary are the same list: a drafter
-                        // file made for the model is checked against it token by token (q4_model.cpp).
-                        for (size_t i = 0; i < tokens.size(); ++i) {
-                            if (!named[i]) {
-                                tokens[i] = "[PAD" + std::to_string(i) + "]";
-                                ttypes[i] = 5;
-                            }
-                        }
-                        add_kv_str_arr("tokenizer.ggml.tokens", std::move(tokens));
-                        add_kv_i32_arr("tokenizer.ggml.token_type", ttypes);
                     }
                 }
+            } else if (file_exists(kpath)) {
+                ff.verify_sibling_file("tiktoken.model", kpath);
+                if (read_whole_file(kpath, raw) && !raw.empty()) {
+                    // the byte-level alphabet
+                    uint32_t alpha[256];
+                    uint32_t next = 256;
+                    for (uint32_t b = 0; b < 256; ++b) {
+                        const bool self = (b >= 0x21 && b <= 0x7e) || (b >= 0xa1 && b <= 0xac) || (b >= 0xae);
+                        alpha[b]        = self ? b : next++;
+                    }
+                    const auto b64 = [](unsigned char ch) -> int {
+                        if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+                        if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+                        if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+                        return ch == '+' ? 62 : (ch == '/' ? 63 : -1);
+                    };
+                    size_t pos = 0;
+                    while (pos < raw.size()) {
+                        size_t eol = raw.find('\n', pos);
+                        if (eol == std::string::npos) {
+                            eol = raw.size();
+                        }
+                        const size_t sp = raw.find(' ', pos);
+                        if (sp != std::string::npos && sp < eol) {
+                            std::string text;
+                            uint32_t    acc = 0;
+                            int         nb  = 0;
+                            bool        ok  = true;
+                            for (size_t i = pos; i < sp && raw[i] != '='; ++i) {
+                                const int v = b64((unsigned char) raw[i]);
+                                if (v < 0) {
+                                    ok = false;
+                                    break;
+                                }
+                                acc = (acc << 6) | (uint32_t) v;
+                                nb += 6;
+                                if (nb >= 8) {
+                                    nb -= 8;
+                                    const uint32_t cp = alpha[(acc >> nb) & 0xffu];  // below U+0800: one or two bytes
+                                    if (cp < 0x80) {
+                                        text += (char) cp;
+                                    } else {
+                                        text += (char) (0xc0 | (cp >> 6));
+                                        text += (char) (0x80 | (cp & 0x3f));
+                                    }
+                                }
+                            }
+                            char *          endp = nullptr;
+                            const long long id   = std::strtoll(raw.c_str() + sp + 1, &endp, 10);
+                            if (ok && endp != raw.c_str() + sp + 1) {
+                                name_token(id, text, false);
+                            }
+                        }
+                        pos = eol + 1;
+                    }
+                }
+                const std::string cpath = join_path(ff.dir(), "tokenizer_config.json");
+                std::string       craw;
+                if (file_exists(cpath) && read_whole_file(cpath, craw) && !craw.empty()) {
+                    fitq_json cj = fitq_parse_json(craw.data(), craw.size(), cpath);
+                    if (const fitq_json * jd = cj.get("added_tokens_decoder"); jd && jd->is_obj()) {
+                        for (const auto & kv : jd->obj) {
+                            char *            endp = nullptr;
+                            const long long   id   = std::strtoll(kv.first.c_str(), &endp, 10);
+                            const fitq_json * jcnt = kv.second.get("content");
+                            const fitq_json * jsp  = kv.second.get("special");
+                            if (endp != kv.first.c_str() && *endp == 0 && jcnt && jcnt->is_str()) {
+                                name_token(id, jcnt->s, jsp && jsp->is_bool() && jsp->b);
+                            }
+                        }
+                    }
+                }
+            }
+            if (have_any) {
+                // An id nothing names (the embedding has more rows than the tokenizer has tokens) gets the name and
+                // the type the GGUF files of the same model give it, "[PAD<id>]" and unused (5), so that the two
+                // views of one vocabulary are the same list: a drafter file made for the model is checked against
+                // it token by token (q4_model.cpp).
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    if (!named[i]) {
+                        tokens[i] = "[PAD" + std::to_string(i) + "]";
+                        ttypes[i] = 5;
+                    }
+                }
+                add_kv_str_arr("tokenizer.ggml.tokens", std::move(tokens));
+                add_kv_i32_arr("tokenizer.ggml.token_type", ttypes);
             }
         }
     }
