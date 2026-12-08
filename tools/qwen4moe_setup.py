@@ -108,9 +108,10 @@ FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
 FITQ_QUANTS = ("FITQ-4.0bpw",)
 FITQ_MODEL_FILE = "model.fitq"
 # The separate Q8_0 MTP drafter file (the GGUF quants' default, mtp_drafter) for a FITQ model too, in place of the MTP
-# layer inside model.fitq: on only once the engine takes --mtp beside a .fitq file (the HOST lane's check, 8 Dec 2026).
-# One switch: True makes it the FITQ default ("q8"), --qwen4moe-mtp builtin keeps the layer in the file.
-FITQ_MTP_FILE = False
+# layer inside model.fitq: the engine takes --mtp beside a .fitq file, and it drafts better than the layer in the file
+# (same tokens; 8 Dec 2026).  One switch: True makes it the FITQ default ("q8") wherever fitq_mtp() says this PC holds
+# it; --qwen4moe-mtp builtin keeps the layer in the file.
+FITQ_MTP_FILE = True
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
@@ -370,9 +371,30 @@ def pinned(man: dict) -> dict:
 
 
 def fitq_default_mtp() -> str:
-    """A FITQ setup's MTP choice when none is given: the Q8_0 drafter file where FITQ_MTP_FILE lets it, else the layer
-    inside model.fitq."""
+    """A FITQ setup's MTP choice when none is given and no PC is weighed: the Q8_0 drafter file where FITQ_MTP_FILE
+    lets it, else the layer inside model.fitq (fitq_mtp weighs this PC)."""
     return "q8" if FITQ_MTP_FILE else "builtin"
+
+
+def fitq_mtp(name: str, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+             unified: bool = False, ram_total_gb: float | None = None) -> tuple:
+    """(the MTP choice for a FITQ quant on this PC, why): "q8" - the Q8_0 drafter file, about 0.9 GB more on the GPU
+    than the layer inside model.fitq - where the fit planner places the model with it as it places it without it (the
+    same mode: resident stays resident, nothing more read from the drive) and with nothing read from the drive;
+    "builtin" - the layer in the file - otherwise, or when FITQ_MTP_FILE is off.  The host's own figures."""
+    if not FITQ_MTP_FILE:
+        return "builtin", "the MTP layer inside model.fitq"
+    try:
+        import qwen4moe_fit as QF
+        hw = _fitq_hw(vrams, ram_gb, unified, ram_total_gb)
+        inside = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="main")
+        filed = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="file")
+    except (ValueError, OSError, KeyError) as e:
+        return "builtin", f"the MTP layer inside model.fitq (the drafter file not planned: {e})"
+    if filed["fits"] and filed["mode"] == inside["mode"]:
+        return "q8", f"the Q8_0 MTP file ({filed['mode_name']} with it)"
+    return "builtin", (f"the MTP layer inside model.fitq: the Q8_0 MTP file would make it {filed['mode_name']} "
+                       f"instead of {inside['mode_name']} on this PC")
 
 
 def fitq_entry(man: dict, name: str) -> dict:
@@ -568,7 +590,7 @@ def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parall
 
 
 def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unified: bool = False,
-                ram_total_gb: float | None = None, parallel: int = 1, table=None) -> dict:
+                ram_total_gb: float | None = None, parallel: int = 1, table=None, mtp: str = "main") -> dict:
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
@@ -585,7 +607,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     else:
         hw = hw_of(engine_cards(vrams), ram_gb)
     try:
-        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table)
+        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table, mtp=mtp)
     except (ValueError, OSError) as e:      # (a GGUF of the user's own: the planner has no table row for it)
         cache = cache_bytes(ctx, kv, None, parallel, table)
         return {"quant": name, "mode": None, "mode_name": None, "speed": "", "cache_bytes": cache,

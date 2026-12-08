@@ -14243,7 +14243,13 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             ok("FITQ: --qwen4moe-engram does not apply - model.fitq carries its own n-gram table")
         if given_mtp == "q8" and not Q4S.FITQ_MTP_FILE:
             ok("FITQ: --qwen4moe-mtp q8 does not apply yet - the MTP layer inside model.fitq drafts")
-        mtp = (given_mtp if Q4S.FITQ_MTP_FILE else None) or Q4S.fitq_default_mtp()
+        if given_mtp and Q4S.FITQ_MTP_FILE:            # (asked for by hand: as asked)
+            mtp = given_mtp
+        elif key is not None:                           # (the drafter file where this PC holds it as well: fitq_mtp)
+            mtp, why = Q4S.fitq_mtp(Q4S.name_of(key), vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb)
+            ok(f"drafter: {why}")
+        else:                                           # (a FITQ model of the user's own: no planner row - the file's)
+            mtp = "builtin"
         table, mtp_explicit = None, given_mtp == "builtin"
     options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else

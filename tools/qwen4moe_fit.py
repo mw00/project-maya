@@ -456,9 +456,9 @@ def load_model(quant: str, table=None) -> dict:
         return {"name": quant, "geometry": table["geometry"], "facts": table["quants"][quant],
                 "vision": vision_f16, "mtp_file": table.get("mtp_file")}
     ftab = load_fitq_table()
-    if quant in ftab["quants"]:
+    if quant in ftab["quants"]:                    # (its MTP layer inside; mtp="file": the Q8_0 drafter file instead,
         return {"name": quant, "geometry": table["geometry"], "facts": ftab["quants"][quant], "vision": vision_f16,
-                "mtp_file": None}
+                "mtp_file": table.get("mtp_file")}  #  the same file the GGUF quants draft with)
     path = str(quant)
     if os.path.isdir(path):
         found = [n for n in os.listdir(path) if n.lower().endswith(".fitq")]
@@ -469,7 +469,7 @@ def load_model(quant: str, table=None) -> dict:
         except fq.FitqError as e:
             raise ValueError(str(e)) from e
         return {"name": os.path.basename(os.path.dirname(os.path.abspath(path))) or os.path.basename(path),
-                "geometry": table["geometry"], "facts": row, "vision": vision_f16, "mtp_file": None}
+                "geometry": table["geometry"], "facts": row, "vision": vision_f16, "mtp_file": table.get("mtp_file")}
     if str(quant).endswith(".gguf") or os.path.isfile(str(quant)):
         heads = [qt.read_gguf_header(p) for p in qt.shard_paths(str(quant))]
         vocab = next((d[1] for h in heads for n, d, *_ in h["tensors"] if n == "token_embd.weight"), 0)

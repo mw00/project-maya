@@ -254,7 +254,7 @@ class Planner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             d = fitq_folder(Path(t), header(n_layer=40))
             m = F.load_model(str(d))                    # (a folder of the user's own: its header read)
-            self.assertIsNone(m["mtp_file"])
+            self.assertEqual(m["mtp_file"], F.load_table()["mtp_file"])   # (the drafter file it can take)
             self.assertEqual(len(m["facts"]["layers"]), 40)
             self.assertTrue(F.fit(F.make_hw([32], 64), str(d / "model.fitq"), 32768)["runs"])
 
@@ -464,9 +464,10 @@ class Plan(TempDir):
 
     def test_the_files(self):
         """model.fitq and the small files beside it in their own folder, from Maya's FITQ repo; the vision file from
-        the same place as for every GGUF quant; no engram table and no MTP file (both are in model.fitq)."""
+        the same place as for every GGUF quant; no engram table (it is in model.fitq); the MTP file only where asked
+        (q8: the GGUF quants' Q8_0 drafter, test_the_drafter_file)."""
         man = S.load_manifest()
-        p = S.plan(man, KEY, self.root, table="Q8_0", mtp="q8", engine_flags=self.FLAGS)
+        p = S.plan(man, KEY, self.root, table="Q8_0", mtp="builtin", engine_flags=self.FLAGS)
         roles = [(w.role, w.hub) for w in p["wants"]]
         self.assertEqual(roles[0], ("part", f"{FOLDER}/model.fitq"))
         self.assertEqual({h.rpartition("/")[2] for r, h in roles if r == "side"},
@@ -476,7 +477,7 @@ class Plan(TempDir):
         self.assertEqual(p["wants"][-1].pin.repo, man["side"]["repo"])
         self.assertIsNone(p["table"])
         self.assertIsNone(p["mtp"])
-        self.assertEqual(len(p["notes"]), 2)               # (the table and the MTP file asked for: said, not refused)
+        self.assertEqual(len(p["notes"]), 1)               # (the table asked for: said, not refused)
         self.assertEqual(S.main_gb(man, NAME), (FITQ_SIZE - man["fitq"]["quants"][NAME]["bytes"]["table"]) / 1e9)
         self.assertAlmostEqual(S.download_gb(man, NAME), sum(v[0] for v in man["fitq"]["quants"][NAME]["files"]
                                                              .values()) / 1e9)
@@ -486,6 +487,37 @@ class Plan(TempDir):
         # Intel: text only, as for the GGUF quants
         p = S.plan(man, KEY, self.root, backend="intel", engine_flags=self.FLAGS)
         self.assertIsNone(p["mmproj"])
+
+    def test_the_drafter_file(self):
+        """FITQ_MTP_FILE (on: the engine takes --mtp beside a .fitq file): mtp q8 downloads and pins the GGUF quants'
+        Q8_0 drafter from Maya's repo; drafting off or Intel: none."""
+        self.assertTrue(S.FITQ_MTP_FILE)
+        man = S.load_manifest()
+        p = S.plan(man, KEY, self.root, mtp="q8", engine_flags=self.FLAGS)
+        self.assertEqual(p["mtp"].hub, S.mtp_path(S.pinned(man), man))
+        self.assertEqual((p["mtp"].pin.repo, p["mtp"].pin.revision), (man["mtp_drafter"]["repo"],
+                                                                       man["mtp_drafter"]["revision"]))
+        self.assertIn(p["mtp"], p["wants"])
+        for kw in ({"drafting": "off"}, {"backend": "intel"}):
+            self.assertIsNone(S.plan(man, KEY, self.root, mtp="q8", engine_flags=self.FLAGS, **kw)["mtp"])
+        with mock.patch.object(S, "FITQ_MTP_FILE", False):
+            self.assertIsNone(S.plan(man, KEY, self.root, mtp="q8", engine_flags=self.FLAGS)["mtp"])
+
+    def test_the_drafter_where_the_pc_holds_it(self):
+        """fitq_mtp: the drafter file where the planner places the model in the same mode with it; the layer inside
+        the file where the file would cost residency; the planner counts the file (about 0.9 GB more on the GPU, its
+        token embedding on the host)."""
+        for vrams, ram, want in (([32.0], 64, "q8"), ([24.0], 64, "q8"), ([12.0], 64, "q8")):
+            with self.subTest(vrams=vrams):
+                self.assertEqual(S.fitq_mtp(NAME, vrams, ram, 32768)[0], want)
+        hw = F.make_hw([20.0], 64)                     # (resident without it, hybrid with it: the layer in the file)
+        inside = F.fit(hw, NAME, 32768, mtp="main")
+        filed = F.fit(hw, NAME, 32768, mtp="file")
+        self.assertGreater(filed["gpus"][0]["mtp"], inside["gpus"][0]["mtp"] + 5 * 10 ** 8)   # (+0.9 GB on the GPU)
+        if inside["mode"] != filed["mode"]:
+            self.assertEqual(S.fitq_mtp(NAME, [20.0], 64, 32768)[0], "builtin")
+        with mock.patch.object(S, "FITQ_MTP_FILE", False):
+            self.assertEqual(S.fitq_mtp(NAME, [32.0], 64)[0], "builtin")
 
     def test_the_engine_arguments(self):
         man = S.load_manifest()
@@ -616,13 +648,13 @@ class FakeInstall(TempDir):
         ar = cfg["args"]
         self.assertEqual(ar[ar.index("--model") + 1], str(self.first))
         self.assertNotIn("--ple", ar)
-        self.assertNotIn("--mtp", ar)
+        self.assertEqual(ar[ar.index("--mtp") + 1], str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"))
         self.assertEqual(ar[ar.index("--mmproj") + 1], str(self.d / "mmproj-F16.gguf"))
-        self.assertEqual(ar[ar.index("--drafting") + 1], "auto")           # (its own MTP layer drafts)
+        self.assertEqual(ar[ar.index("--drafting") + 1], "auto")
         self.assertEqual(self.tok_first, self.first)
         inst = cfg["installer"]
         self.assertEqual((inst["quant"], inst["qwen4moe_quant"], inst["mtp"], inst["engram"]),
-                         (NAME, KEY, "builtin", None))
+                         (NAME, KEY, "q8", None))   # (one 32 GB card holds the drafter file: fitq_mtp)
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 0.95,
                                                                        "top_k": 20}, "high"))
         self.assertIn("FITQ quant", out)
@@ -635,25 +667,29 @@ class FakeInstall(TempDir):
         self.assertIn("does not apply", out)
         ar = json.loads(got.read_text(encoding="utf-8"))["args"]
         self.assertNotIn("--ple", ar)
-        self.assertNotIn("--mtp", ar)
+        self.assertIn("--mtp", ar)                     # (q8 asked: the drafter file)
 
     def test_the_q8_drafter_file_once_the_switch_is_on(self):
-        """FITQ_MTP_FILE (on once the engine takes --mtp beside a .fitq file): the GGUF quants' Q8_0 drafter file is
-        the FITQ default too; --qwen4moe-mtp builtin keeps the layer inside model.fitq."""
-        self.assertFalse(S.FITQ_MTP_FILE)
-        with mock.patch.object(S, "FITQ_MTP_FILE", True):
+        """FITQ_MTP_FILE (on: the engine takes --mtp beside a .fitq file): the GGUF quants' Q8_0 drafter file is the
+        FITQ default too where the PC holds it; --qwen4moe-mtp builtin keeps the layer inside model.fitq; with the
+        switch off, the layer in the file."""
+        self.assertTrue(S.FITQ_MTP_FILE)
+        with mock.patch.object(S, "FITQ_MTP_FILE", False):
             got, out = self.run_setup(self.args())
-            cfg = json.loads(got.read_text(encoding="utf-8"))
-            ar = cfg["args"]
-            self.assertEqual(ar[ar.index("--mtp") + 1], str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"))
-            self.assertEqual(cfg["installer"]["mtp"], "q8")
-            self.assertIn("the Q8_0 MTP file", out)
-            got, out = self.run_setup(self.args(qwen4moe_mtp="builtin"))
-            cfg = json.loads(got.read_text(encoding="utf-8"))
-            self.assertNotIn("--mtp", cfg["args"])
-            self.assertEqual(cfg["installer"]["mtp"], "builtin")
-            got, out = self.run_setup(self.args(drafting="off"))
             self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+        self.assertIn("drafter: the Q8_0 MTP file", self.run_setup(self.args())[1])
+        got, out = self.run_setup(self.args())
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        ar = cfg["args"]
+        self.assertEqual(ar[ar.index("--mtp") + 1], str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"))
+        self.assertEqual(cfg["installer"]["mtp"], "q8")
+        self.assertIn("the Q8_0 MTP file", out)
+        got, out = self.run_setup(self.args(qwen4moe_mtp="builtin"))
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertEqual(cfg["installer"]["mtp"], "builtin")
+        got, out = self.run_setup(self.args(drafting="off"))
+        self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
 
     def test_a_fitq_folder_of_ones_own(self):
         """--model-dir with a FITQ model that is not the pinned one: a model of the user's own, read in place."""

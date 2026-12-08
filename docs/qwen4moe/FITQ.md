@@ -76,7 +76,9 @@ the GGUF quants) and the CPU.
 
 - the chat and tool-calling API, reasoning efforts, the model's own sampling defaults and chat template;
 - pictures, with the same `mmproj` file as the GGUF quants;
-- drafting (`--drafting auto|mtp|off`) with the MTP layer inside the file;
+- drafting (`--drafting auto|mtp|off`): with the GGUF quants' Q8_0 drafter file (`mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`,
+  2.0 GB, from Maya's repo) where your GPU holds it as well - it drafts better than the layer inside `model.fitq`, with
+  the same answers - else with the layer inside the file (`--qwen4moe-mtp builtin` picks that by hand);
 - refusal ablation (the same direction file as the GGUF quants: the model's hidden size is the same);
 - the Monitor page's counters, the Models page's memory figures and context menu.
 
@@ -87,6 +89,8 @@ the GGUF quants) and the CPU.
 | `--repeatable` | the exact FP32 path: bit-identical tokens on every backend |
 | `MAYA_Q4_GPU_FITQ_FAST=0` | GPU: the exact path without `--repeatable` (the 8-bit fast path is the default) |
 | `--drafting off` | no drafting (plain decoding) |
+| `--qwen4moe-mtp q8` / `builtin` | draft with the Q8_0 drafter file / with the MTP layer inside `model.fitq` |
+| `MAYA_Q4_GPU_RAM_EXPERTS=auto` (default) / `cpu` / `gpu` | where the routed experts kept in RAM (a card too small for all of them) are computed: `auto` measures both once on your PC, keeps the faster in the calibration file and says it at the start; `cpu` and `gpu` force one side. Same answers either way |
 | `--qwen4moe-quant <name>` | another quant than the recommended one |
 
 ## Not offered
