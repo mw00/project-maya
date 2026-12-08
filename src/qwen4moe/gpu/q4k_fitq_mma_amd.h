@@ -1108,6 +1108,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
     const int             lane  = (int) q4_lane(it);
     const int             row   = lane & 15;
     const int             hi    = lane >> 4;
+    (void) tile_idx;
     (void) row;
     (void) hi;
 
