@@ -195,7 +195,7 @@ if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
     const std::string root = pd;
     const uint32_t n_mla = restore_expect_.n_mla_layers;
     const size_t   n_tok = snap.tokens.size();
-    const size_t   seg_tok = 16384;  // 或读 MAYA_LING_PAGING_SEG
+    const size_t   seg_tok = 16384;  // 或读 MAYA_LING_KV_SEG_TOK
 
     paging_restore::SegCheckpoint ck;
     ck.tokens     = snap.tokens;
@@ -279,7 +279,7 @@ return false;
 ### 5.3 其它
 
 - 若希望段池与 restore point 共用一个目录，可把上面的 `pd` 换成形参 `dir`；但契约 §2.3 定义了独立的 `MAYA_LING_PAGING_DIR`，推荐按 `pd` 走。
-- 环境变量名与默认值以契约 §2.3 为准：`MAYA_LING_PAGING` 总开关、`MAYA_LING_PAGING_SEG`（默认 16384）、`MAYA_LING_PAGING_DIR`。建议 save/load 入口都先检查 `MAYA_LING_PAGING` 再检查 `DIR`，确保 `MAYA_LING_PAGING=0` 时行为与 fe0f23b 一致。
+- 环境变量名与默认值以契约 §2.3 为准：`MAYA_LING_PAGING` 总开关、`MAYA_LING_KV_SEG_TOK`（默认 16384）、`MAYA_LING_PAGING_DIR`。建议 save/load 入口都先检查 `MAYA_LING_PAGING` 再检查 `DIR`，确保 `MAYA_LING_PAGING=0` 时行为与 fe0f23b 一致。
 - 阶段 A/B 的段页表机制与段池显存分配仍归 agent-core；本头文件只负责"段字节如何落盘/读回"，不涉及页表。
 
 ---

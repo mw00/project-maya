@@ -17,7 +17,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
              file: --vision off when off); one answer at a time
   Ling-3.2-air (maya-ling): kv ("f16" | "q8" | "nvfp4" | "rk4v4"), draft ("on" | "none"), parallel (MAYA_LING_SEQS), prefill_chunk,
               cpu_threads, kv_host_gib (MAYA_LING_KV_HOST_GIB), expert_vram_gib (--expert-vram-gib), paging
-              ("off" | "on" -> MAYA_LING_PAGING), paging_seg/paging_dir/paging_segs (-> MAYA_LING_PAGING_SEG / _DIR /
+              ("off" | "on" -> MAYA_LING_PAGING), kv_seg_tok/paging_dir/paging_segs (-> MAYA_LING_KV_SEG_TOK / _DIR /
               _SEGS); paging is opt-in and off by default
   Inkling-2-Mini (maya-ik2, it stops at a flag it does not know, only its own are written):
              kv ("fp8" | "f16": IK2_KV); one GPU, one answer at a time, text only, no drafting offered for now; whether
@@ -98,8 +98,8 @@ import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & f
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
 LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "prefill_chunk", "cpu_threads",
-             "kv_host_gib", "expert_vram_gib", "paging", "paging_seg", "paging_dir", "paging_segs", "rope_scaling")
-# KV segment paging is engine env only (MAYA_LING_PAGING / _SEG / _DIR / _SEGS), like MAYA_LING_SEQS and
+             "kv_host_gib", "expert_vram_gib", "paging", "kv_seg_tok", "paging_dir", "paging_segs", "rope_scaling")
+# KV segment paging is engine env only (MAYA_LING_PAGING / MAYA_LING_KV_SEG_TOK / _DIR / _SEGS), like MAYA_LING_SEQS and
 # MAYA_LING_KV_HOST_GIB: maya-ling has no CLI flag for it.  Off by default: no env keys are written at all.
 LING_OFF = {}
 LING_NOT_YET = {}   # (parallel is in: MAYA_LING_SEQS, resident per-conversation state)
@@ -587,7 +587,7 @@ def settings_of(cfg: dict) -> dict:
                    # paging is env only; unset seg/segs mean the engine's own defaults (16K tokens / ctx-derived),
                    # and an unset dir means memory-only sharing - None/"" so apply() writes no env key for them.
                    paging=ling_paging_of(env.get("MAYA_LING_PAGING")),
-                   paging_seg=_int(env.get("MAYA_LING_PAGING_SEG")),
+                   kv_seg_tok=_int(env.get("MAYA_LING_KV_SEG_TOK")),
                    paging_dir=str(env.get("MAYA_LING_PAGING_DIR") or ""),
                    paging_segs=_int(env.get("MAYA_LING_PAGING_SEGS")),
                    rope_scaling=str(env.get("MAYA_LING_ROPE_SCALING") or ""))
@@ -926,15 +926,15 @@ def apply(cfg: dict, settings: dict) -> dict:
             pag = "off"
         if pag not in ("on", "off"):
             raise ValueError("KV paging: on or off")
-        p_seg = _num(s, "paging_seg", 1024, 1048576, "Paging segment size")
+        p_seg = _num(s, "kv_seg_tok", 1024, 1048576, "Paging segment size")
         p_segs = _num(s, "paging_segs", 1, 4096, "Paging segments")
         p_dir = str(s.get("paging_dir") or "").strip()
-        for name in ("MAYA_LING_PAGING", "MAYA_LING_PAGING_SEG", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
+        for name in ("MAYA_LING_PAGING", "MAYA_LING_KV_SEG_TOK", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
             env2.pop(name, None)
         if pag == "on":
             env2["MAYA_LING_PAGING"] = "1"
             if p_seg is not None:
-                env2["MAYA_LING_PAGING_SEG"] = str(p_seg)
+                env2["MAYA_LING_KV_SEG_TOK"] = str(p_seg)
             if p_segs is not None:
                 env2["MAYA_LING_PAGING_SEGS"] = str(p_segs)
             if p_dir:
@@ -1153,8 +1153,8 @@ def shown_settings(cfg: dict) -> dict:
         env.pop("MAYA_LING_SEQ_CTX", None)
         env.pop("MAYA_LING_KV_HOST_GIB", None)         # (shown as kv_host_gib)
         env.pop("MAYA_LING_ROPE_SCALING", None)       # (shown as rope_scaling)
-        # (shown as paging / paging_seg / paging_dir / paging_segs, not raw env)
-        for name in ("MAYA_LING_PAGING", "MAYA_LING_PAGING_SEG", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
+        # (shown as paging / kv_seg_tok / paging_dir / paging_segs; only segment size uses MAYA_LING_KV_SEG_TOK)
+        for name in ("MAYA_LING_PAGING", "MAYA_LING_KV_SEG_TOK", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
             env.pop(name, None)
     return {**settings_of(cfg), "env": env}
 

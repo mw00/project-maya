@@ -36,7 +36,7 @@
 - 段池：**每个 (GPU, MLA 层) 一份**独立 flat buffer（`lat` 与 `k_pe` 各一份），容量 `n_seg × SEG_TOK` 行；行宽 `lat_row_bytes`（q8=KL+KL/32*2=544B，f16=1024B）+ `k_pe = R*2=128B`。`l.lat` / `l.k_pe` 在 paging 时直接指向池首地址，所有会话共享同一物理池。
 - 页表：`int*`，长度 `o_.ctx`，**每 (GPU, MLA 层, 会话) 一份**。设备指针存在 `Layer::page_table`（live）/ `SeqState::page_table[gpu][layer]`（全部会话）/ `Gpu::page_table_per_layer[layer]`（当前会话索引）；`seq_bind` 三者同步切换。
 - host 元数据：`paging_pools_[gpu][layer]` 保存段的 `FREE/ACTIVE/SEALED` 与引用计数；`paging_sessions_[session].seg[gpu][layer][逻辑段] = 物理段 id`。`paging_sync_table()` 用 `paging_perm(i, seg_base, SEG_TOK)` 生成整张页表并 H2D 拷贝；`gp.d_page_table` 在 paging 下兼作第一张 live 表的别名（仅供兼容观察，kernel 实际用 `l.page_table`）。
-- env：`MAYA_LING_PAGING`（总开关，默认 0）、`MAYA_LING_PAGING_SEG`（默认 16384）、`MAYA_LING_PAGING_SEGS`（默认 `ceil(seq_ctx/SEG)*n_seq + 2*n_seq + 8` 的 CoW 余量；小于最小需求会明确报错）。`MAYA_LING_PAGING_DIR` 由 agent-restore 阶段 C 用，本阶段不落盘。
+- env：`MAYA_LING_PAGING`（总开关，默认 0）、`MAYA_LING_KV_SEG_TOK`（默认 16384）、`MAYA_LING_PAGING_SEGS`（默认 `ceil(seq_ctx/SEG)*n_seq + 2*n_seq + 8` 的 CoW 余量；小于最小需求会明确报错）。`MAYA_LING_PAGING_DIR` 由 agent-restore 阶段 C 用，本阶段不落盘。
 
 ## 4. 段级 CoW 行为
 

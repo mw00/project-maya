@@ -10,7 +10,7 @@
 | Models 页设置键 | 引擎环境变量 | 页面显示 / 默认 | 校验 |
 | --- | --- | --- | --- |
 | `paging` | `MAYA_LING_PAGING` | `off` / `on`，默认 `off` | `on`/`off`（也接受 `1`/`0`、布尔值） |
-| `paging_seg` | `MAYA_LING_PAGING_SEG` | `None`（引擎默认 16384 token） | 整数 1024–1048576 |
+| `kv_seg_tok` | `MAYA_LING_KV_SEG_TOK` | `None`（引擎默认 16384 token） | 整数 1024–1048576 |
 | `paging_dir` | `MAYA_LING_PAGING_DIR` | `""`（仅内存共享，不落盘） | 字符串，去首尾空白 |
 | `paging_segs` | `MAYA_LING_PAGING_SEGS` | `None`（引擎按 ctx/SEG_TOK 推导） | 整数 1–4096 |
 
@@ -54,12 +54,12 @@ systemd-run 注意：仓库里 `tools/run_celltest_mode.sh` / `run_perm_compare.
   1. 默认/off：`paging=off`、seg/segs=`None`、dir=`""`；往返后无 `MAYA_LING_PAGING*` env 写入；原有 `MAYA_LING_SEQS` 保留。
   2. 开启：四个 env 值正确写入；再次 `shown_settings()` 展示值不丢、raw env 中四个键被隐藏；`parallel` 展示不变。
   3. 关回 off：四个 env 键全部清除，`MAYA_LING_SEQS` 不受影响。
-  4. 非法 `paging`、`paging_seg=7`、`paging_segs=0` 均被 `ValueError` 拒绝。
+  4. 非法 `paging`、`kv_seg_tok=7`、`paging_segs=0` 均被 `ValueError` 拒绝。
 - 本 agent 的 `git diff`：仅 `serve/models.py`（46 insertions, 2 deletions）；未执行 git commit。核查时 `git diff --stat` 另见 `src/ling/ling_restore.hpp` 的大量新增——那是并行 agent-restore 的同期改动，**非本 agent 所改**（本报告写作期间才落盘）。
 
 ## 5. 风险点 / 交接给主 agent
 
-- **段池显存漏算**：若用户显式把 `paging_segs` 设得远大于 `ceil(ctx/paging_seg)`，段池容量会超过 `ling_fit.py` 按单 ctx 估算的 KV 显存，Models 页的 "fits" 判定可能过于乐观。本阶段未改 planner（理由见 §2）；建议阶段 E 由引擎运行时日志核对段池实际占用，或后续把 segs 纳入 planner 与调用方。
+- **段池显存漏算**：若用户显式把 `paging_segs` 设得远大于 `ceil(ctx/kv_seg_tok)`，段池容量会超过 `ling_fit.py` 按单 ctx 估算的 KV 显存，Models 页的 "fits" 判定可能过于乐观。本阶段未改 planner（理由见 §2）；建议阶段 E 由引擎运行时日志核对段池实际占用，或后续把 segs 纳入 planner 与调用方。
 - **段大小与 checkpoint 步长**：契约 §2.1 取 SEG_TOK=16384；页面允许 1024–1048576，若与引擎实际的 checkpoint 16K 步长不一致，由 agent-core 的引擎侧决定语义（页面只透传）。
 - **paging_dir 路径**：按用户原样写入 env，不展开 `~`、不创建目录；相对路径由引擎按 cwd 解析。目录权限/磁盘空间需阶段 E 验证。
 - **env 互斥**：paging=1 时引擎应忽略 `MAYA_LING_CELLTEST`（契约 §2.3）；页面未主动删除该变量，避免改动用户手工 env。

@@ -17,7 +17,7 @@
   - 否则用 `--restore-dir`；
   - paging on/off 都写同一种磁盘格式。
 - 旧 `.lingrp` 已**完全移除运行时支持**：不再读取，也没有环境变量回退；旧文件直接忽略。
-- 段大小：`MAYA_LING_KV_SEG_TOK`，兼容 `MAYA_LING_PAGING_SEG`，默认 16384。
+- 段大小：`MAYA_LING_KV_SEG_TOK`，默认 16384；旧兼容别名已移除。
 - 写入时把 `restore_dir_max_mb` 传给段/ckpt 写入器，先 reserve/evict 再写；写完校验本快照的所有段仍在，避免 cap 过小留下不完整 checkpoint。
 - 单元测试：`tests/ling_kv_store_test.cpp`（per-layer 3 块×2 层=6 shard round-trip、flat v3 兼容、index、touch、cap 过小拒绝）。
 
@@ -64,7 +64,7 @@
 - 同 slot + 同 epoch 的前缀 block 直接复用 UUID（append-only），新快照只新增尾部 block。
 - 跨 slot / 非零拷贝恢复：`materialize_ram()` 把 block 拼回连续 `KdaSnapshot`，再 `restore_kda_snapshot`。
 - 池字节单独计入 `ram_block_bytes`；RAM cap 用 `KDA/元数据 + pool` 计算；`drop_ram_snap` 按 refcount 释放 block。
-- 段大小 `MAYA_LING_RAM_SEG_TOK`，默认 16384。
+- 段大小统一为 `MAYA_LING_KV_SEG_TOK`，默认 16384；旧 `MAYA_LING_RAM_SEG_TOK` / `MAYA_LING_PAGING_SEG` 已移除，不再单独控制 RAM 分段。
 - 验证：17K prompt 第二次完整快照 `reused=7 new=7`、pool 47.2→49.0 MiB；跨 slot 恢复 `reused=30 (mla-copy)`。
 - 未做：RAM 满时冷 block 刷盘、KDA 段化、跨 slot 的 block 级共享、async writer。
 

@@ -45,7 +45,7 @@ seg_idx = page_table_seg[logical / SEG_TOK]     // 段号数组，n_seg_max 个 
 ### 2.3 新 env（全部 opt-in，默认 0）
 ```
 MAYA_LING_PAGING=0|1           // 总开关；1=段化页表模式（替代 celltest perm）
-MAYA_LING_PAGING_SEG=16384     // 段大小 token（默认 16K）
+MAYA_LING_KV_SEG_TOK=16384     // 唯一段大小变量（默认 16K）；旧 MAYA_LING_PAGING_SEG / MAYA_LING_RAM_SEG_TOK 已移除
 MAYA_LING_PAGING_DIR=<path>    // 段池磁盘目录（空=不落盘，仅内存共享）
 MAYA_LING_PAGING_SEGS=<n>      // 最大段数（决定段池容量；默认按 ctx/SEG_TOK）
 ```

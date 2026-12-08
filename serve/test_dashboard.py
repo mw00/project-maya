@@ -1068,16 +1068,20 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)))
         self.assertIsNone(got["specs"][3])                                # (a spec= it does not know: no row)
         # (every key the page reads for Ling is one maya-ling prints: its INFO and STAT lines)
         src = (ROOT / "src/ling/ling_main.cu").read_text(encoding="utf-8")
-        info = src[src.index('"INFO engine=ling'):src.index('READY %d')]
-        stat = src[src.index('"STAT tok_s='):src.index('"T %d')]
-        for k in ("engine_kind=ling", "kv=%s", "spec=%s", "experts=%zu", "expert_slots=%zu", "ram_slots=%zu"):
-            self.assertIn(k, info)
-        for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
-                  "ssd_gb=", "draft_acc=", "draft_off="):
-            self.assertIn(k, stat)
-        self.assertIn('model.kv_q8() ? "q8" : "f16"', info)
+        multi = src[src.rindex("static int multi_serve_loop("):src.rindex("static int serve_loop(")]
+        single = src[src.rindex("static int serve_loop("):]
+        for block in (multi, single):
+            info = block[block.index('"INFO engine=ling'):block.index("READY %d")]
+            stat = block[block.index('"STAT tok_s='):]
+            for k in ("engine_kind=ling", "kv=%s", "spec=%s", "experts=%zu", "expert_slots=%zu", "ram_slots=%zu"):
+                self.assertIn(k, info)
+            for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
+                      "ssd_gb=", "draft_acc=", "draft_off="):
+                self.assertIn(k, stat)
+            self.assertIn("ling::kv_fmt_name", info)
+        self.assertIn('char* spec_str = spec_on ? "mtp" : "off"', multi)   # multi never runs prompt lookup
         self.assertIn('cal_dec.use_mtp ? (cal_dec.use_lookup ? "mtp+lookup" : "mtp")\n'
-                      '                                           : (cal_dec.use_lookup ? "lookup" : "off")', src)
+                      '                                           : (cal_dec.use_lookup ? "lookup" : "off")', single)
         self.assertTrue(got["ik2"][0].startswith("8-bit (FP8)"))          # (Inkling 2's, as before)
         self.assertTrue(got["ik2"][1].startswith("off (the config's --dspark"))
 

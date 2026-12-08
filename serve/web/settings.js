@@ -445,8 +445,9 @@ export function facts() {   // (exported for serve/test_dashboard.py)
       : `${k} attention cache, in VRAM${kvPerTok ? ` (about ${fmt(kvPerTok / 1024)} KB a token, ${fmt(eng.kv_gb, 1)} GB at this size)` : ""}`;
   } else if (eng.engine_kind === "ik2") {   // (maya-ik2's INFO: kv=fp8|f16 - the full layers' cache, all in VRAM)
     kv = `${eng.kv === "fp8" ? "8-bit (FP8)" : "16-bit"}, all in VRAM (the layers without a window; the others keep 1,024 positions)`;
-  } else if (eng.engine_kind === "ling") {   // (maya-ling's INFO: kv=q8|f16 - the 7 attention layers' cache; the other 35 keep a fixed-size state)
-    kv = `${eng.kv === "q8" ? "8-bit" : "16-bit (F16)"}, all in VRAM (7 attention layers; the other 35 keep a fixed-size state)`;
+  } else if (eng.engine_kind === "ling") {   // (maya-ling's INFO: kv=q8|f16|nvfp4|rk4v4 - the 7 attention layers' cache; the other 35 keep a fixed-size state)
+    const k = ({q8: "8-bit", f16: "16-bit (F16)", nvfp4: "4-bit (NVFP4)", rk4v4: "4-bit (RK4V4)"})[eng.kv] || eng.kv;
+    kv = `${k}, all in VRAM (7 attention layers; the other 35 keep a fixed-size state)`;
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
       ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
