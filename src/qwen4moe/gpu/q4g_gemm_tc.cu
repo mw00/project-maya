@@ -177,8 +177,16 @@ bool q4g_tc_bf16_direct_ok(const q4_wdesc & w) {
 }
 
 bool q4g_tc_ampere_supported() {
-    static q4g_cuda_cap_cache c;
-    return c.query(&q4k_tc_mix4_entry, 80);
+    static q4g_cuda_cap_cache c_mix4;
+    static q4g_cuda_cap_cache c_128_128;
+    static q4g_cuda_cap_cache c_128_64;
+    static q4g_cuda_cap_cache c_64_128;
+    static q4g_cuda_cap_cache c_64_64;
+    return c_mix4.query(&q4k_tc_mix4_entry, 80, q4k_tc_ampere_lds<128, 64>()) &&
+           c_128_128.query(&q4k_tc_hgemm_entry<128, 128>, 80, q4k_tc_ampere_lds<128, 128>()) &&
+           c_128_64.query(&q4k_tc_hgemm_entry<128, 64>, 80, q4k_tc_ampere_lds<128, 64>()) &&
+           c_64_128.query(&q4k_tc_hgemm_entry<64, 128>, 80, q4k_tc_ampere_lds<64, 128>()) &&
+           c_64_64.query(&q4k_tc_hgemm_entry<64, 64>, 80, q4k_tc_ampere_lds<64, 64>());
 }
 
 bool q4g_tc_ampere_fp22_ready() {
