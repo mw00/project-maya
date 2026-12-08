@@ -1950,6 +1950,11 @@ struct Model::Impl {
     static constexpr int kP2pRows = kWin < 32 ? kWin : 32;
     int p2p_verify_force = -1;
     std::atomic<bool> p2p_ready{false};
+    int p2p_hown_batch_mode = 0;
+    uint8_t* p2p_hown_stage = nullptr;
+    size_t p2p_hown_stride = 0;
+    cudaEvent_t p2p_hown_ev = nullptr;
+    bool p2p_hown_ev_armed = false;
     std::atomic<uint8_t> slot_p2p[kRing]{};
     unsigned p2p_last_seq = 0;
     struct P2pHelperStat {
@@ -2845,6 +2850,10 @@ struct Model::Impl {
         if (rc_th.joinable()) rc_th.join();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
+            if (&d == &devs[0] && p2p_hown_ev) {
+                if (p2p_hown_ev_armed) (void) cudaEventSynchronize(p2p_hown_ev);
+                cudaEventDestroy(p2p_hown_ev);
+            }
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev_p2p_done) cudaEventDestroy(d.ev_p2p_done);
@@ -3369,6 +3378,38 @@ struct Model::Impl {
         if (s_override == nullptr) cudaStreamSynchronize(st_u);
         cudaSetDevice(cur);
     }
+    void p2p_sync_hown_batch(const std::vector<int>& layers) {
+        if (!p2p_ready.load(std::memory_order_relaxed) || devs.empty() || layers.empty() || !p2p_hown_stage) return;
+        auto checked = [](cudaError_t e) {
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "ds4: p2p hown batch: %s\n", cudaGetErrorString(e));
+                std::abort();
+            }
+        };
+        int cur = 0;
+        checked(cudaGetDevice(&cur));
+        Dev& d0 = devs[0];
+        checked(cudaSetDevice(d0.id));
+        if (p2p_hown_ev_armed) checked(cudaEventSynchronize(p2p_hown_ev));
+        for (int il : layers) {
+            Layer& l = L[(size_t) il];
+            if (!l.hown_dev || l.n_exp <= 0) continue;
+            uint8_t* dst = p2p_hown_stage + (size_t) il * p2p_hown_stride;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int ho = helper_owner_at(l, e);
+                dst[e] = (ho >= 0 && ho < (int) hlp.size()) ? (uint8_t) ho : (uint8_t) 255;
+            }
+            checked(cudaMemcpyAsync(l.hown_dev, dst, (size_t) l.n_exp, cudaMemcpyHostToDevice, d0.st));
+        }
+        if (p2p_hown_batch_mode == 1) {
+            checked(cudaEventRecord(p2p_hown_ev, d0.st));
+            p2p_hown_ev_armed = true;
+        } else {
+            checked(cudaStreamSynchronize(d0.st));
+            p2p_hown_ev_armed = false;
+        }
+        checked(cudaSetDevice(cur));
+    }
 
     P2pPub make_p2p_pub(const Layer& l, int slot, uint8_t peer_mask) const {
         P2pPub pub{};
@@ -3626,6 +3667,23 @@ struct Model::Impl {
             (void) cudaGetLastError();
             err = "ds4: p2p-helper: CUDA0 metadata allocation failed";
             return false;
+        }
+        if (const char* v = ds4_env("DS4_P2P_HOWN_BATCH")) p2p_hown_batch_mode = std::clamp(std::atoi(v), 0, 2);
+        if (p2p_hown_batch_mode) {
+            for (const Layer& l : L) p2p_hown_stride = std::max(p2p_hown_stride, (size_t) std::max(0, l.n_exp));
+            cudaSetDevice(d0.id);
+            if (!p2p_hown_stride || cudaHostAlloc((void**) &p2p_hown_stage, L.size() * p2p_hown_stride,
+                                                  cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&p2p_hown_ev, cudaEventDisableTiming) != cudaSuccess) {
+                if (p2p_hown_stage) cudaFreeHost(p2p_hown_stage);
+                p2p_hown_stage = nullptr;
+                err = "ds4: p2p hown batch allocation failed";
+                cudaSetDevice(cur);
+                return false;
+            }
+            host_allocs.push_back(p2p_hown_stage);
+            cudaSetDevice(cur);
+            std::fprintf(stderr, "ds4: p2p hown batch mode %d\n", p2p_hown_batch_mode);
         }
         p2p_ready.store(true, std::memory_order_relaxed);
         p2p_sync_hown(-1);
@@ -17701,7 +17759,8 @@ struct Model::Impl {
             std::sort(changed.begin(), changed.end());
             changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
             if (p2p_ready.load(std::memory_order_relaxed)) {
-                for (int cl : changed) p2p_sync_hown(cl);
+                if (p2p_hown_batch_mode) p2p_sync_hown_batch(changed);
+                else for (int cl : changed) p2p_sync_hown(cl);
             }
             hr_tab_rec.store(false, std::memory_order_release);
             {
