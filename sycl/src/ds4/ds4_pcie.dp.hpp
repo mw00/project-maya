@@ -166,8 +166,7 @@ auto &s_src = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     item_ct1.barrier();
     if (tid == 0) {
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
-        sycl::atomic_fence(sycl::memory_order::acq_rel,
-                           sycl::memory_scope::device);
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
         if (dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
                 &dflag[kPullCnt], 1u) == item_ct1.get_group_range(2) - 1) {
             dflag[kPullCnt] = 0u;

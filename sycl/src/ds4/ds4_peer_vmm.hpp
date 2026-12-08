@@ -163,9 +163,9 @@ inline bool alloc(int dev, const std::vector<int> &peers, size_t bytes, Buf &b,
         DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()) !=
             0) {
         /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
+        DPCT1010: SYCL uses exceptions to report errors and does not use the
+        error codes. The cudaGetLastError function call was replaced with 0. You
+        need to rewrite this code.
         */
         (void)0;
         return fail("cudaMemset", 999);

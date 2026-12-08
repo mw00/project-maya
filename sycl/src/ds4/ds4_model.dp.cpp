@@ -108,14 +108,13 @@ namespace gg = maya::ds4::gguf;
 /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
 /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
 #define CK(call)                                                               \
-    do {                                                                       \
-        dpct::err0 e_ = (call);                                                \
-        if (e_ != 0) {                                                         \
-            err =                                                              \
-                std::string(#call) + ": " + maya::gpuport::error_name(e_);  \
-            return false;                                                      \
-        }                                                                      \
-    } while (0)
+  do {                                                                         \
+    dpct::err0 e_ = (call);                                                    \
+    if (e_ != 0) {                                                             \
+      err = std::string(#call) + ": " + maya::gpuport::error_name(e_);      \
+      return false;                                                            \
+    }                                                                          \
+  } while (0)
 
 namespace {
 
@@ -828,8 +827,7 @@ struct Chunk {
     // pinned, two chunks in flight: the embedding rows (the first layer's device), the Engram rows (an Engram layer's)
     uint16_t* emb_host[2] = {nullptr, nullptr};
     uint8_t* eg_host[2] = {nullptr, nullptr};
-    dpct::event_ptr emb_ev[2] = {nullptr, nullptr},
-                    eg_ev[2] = {nullptr, nullptr};
+    dpct::event_ptr emb_ev[2] = {nullptr, nullptr}, eg_ev[2] = {nullptr, nullptr};
     // (a group's Engram rows read once, Impl::eg_src_dev: the seq of the chunk last read into each slot - the reader's
     //  - and of the chunk whose copies out of the slot this device last issued)
     std::atomic<unsigned> eg_read_seq[2] = {}, eg_copied_seq[2] = {};
@@ -1030,8 +1028,7 @@ struct Layer {
     std::vector<unsigned> rc_gen;               // a filling slot's fill (the gen rc_done says when done)
     std::deque<std::vector<int>> rc_hist;       // the CPU-lane experts of the layer's last ticks (a fill's rule)
     std::vector<unsigned> rc_stamp;             // the tick that last used it
-    std::vector<dpct::event_ptr>
-        rc_ev; // [slot][member]: the fill's copies done
+    std::vector<dpct::event_ptr> rc_ev; // [slot][member]: the fill's copies done
     unsigned long long* rc_pin = nullptr;       // pinned: [slot][member] the slot's address, then a 0
     // a speculative window's backups (trunk layers): the ring rows it replaced, and a compressor's state before it and
     // the window's raw rows (kv, then score) to replay the accepted ones
@@ -2278,8 +2275,7 @@ struct Model::Impl {
         if (peer_ar_failed.load(std::memory_order_relaxed)) return true;
 #endif
         int cur = -1;
-        const bool had =
-            DPCT_CHECK_ERROR(cur = dpct::get_current_device_id()) == 0;
+        const bool had = DPCT_CHECK_ERROR(cur = dpct::get_current_device_id()) == 0;
         bool bad = false;
         for (const Dev& d : devs) {
             /* DPCT1093: The "d.id" device may be not the one intended for use. Adjust the selected device if needed. */
@@ -2406,63 +2402,58 @@ struct Model::Impl {
     //  rows a window the counter, the six segments read per window and per row)
     void prof_mark(const Dev &d, int stage, bool chunk = false) try {
         if (!(chunk ? prof_chunk : prof_window)) return;
-        std::lock_guard<std::mutex> lk(prof_mu);
-        if (prof_failed) return;
-        if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
-            const double now = now_ms();
-            if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
-            hprof_last = now;
-        }
-        if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
-            std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
-            prof_failed = true;
-            return;
+        dpct::event_ptr e = nullptr;
+        bool create = false;
+        {   // (the lock holds the bookkeeping and the event pool alone - the CUDA calls below it run without it:
+            //  cudaEventRecord can block for the stream's launch queue to drain, and a tensor-parallel pair's drain
+            //  needs the other worker's submissions; held across the record, one worker spinning on a full queue
+            //  kept its mate off the marks that must flank its GPU's half of the pair's collectives - both workers,
+            //  then the whole engine, wedged (L1/L3 of dualcard_0304, a window in 50-100K))
+            std::lock_guard<std::mutex> lk(prof_mu);
+            if (prof_failed) return;
+            if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
+                const double now = now_ms();
+                if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
+                hprof_last = now;
+            }
+            if (d.id < 0 || (size_t) d.id >= prof_pool.size()) {
+                std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", d.id);
+                prof_failed = true;
+                return;
+            }
+            auto& pool = prof_pool[(size_t) d.id];
+            if (pool.empty()) {
+                create = true;
+            } else {
+                e = pool.back();
+                pool.pop_back();
+            }
         }
         /* DPCT1093: The "d.id" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::err0 ce = DPCT_CHECK_ERROR(dpct::select_device(d.id));
-        /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
         if (ce != 0) {
             /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
             std::fprintf(stderr,
                          "ds4: profiling disabled: cudaSetDevice(%d): %s\n",
                          d.id, maya::gpuport::error_name(ce));
+        } else if (create) {
+            ce = DPCT_CHECK_ERROR(e = new sycl::event());
+        }
+        if (ce == 0) {
+            /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
+            ce = DPCT_CHECK_ERROR(dpct::sync_barrier(e, d.st));
+        }
+        /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
+        if (ce != 0) {
+            if (e != nullptr)(void) DPCT_CHECK_ERROR(dpct::destroy_event(e));
+            std::lock_guard<std::mutex> lk(prof_mu);
             /* DPCT1001: The statement could not be removed. */
             prof_failed = true;
             return;
         }
-        auto& pool = prof_pool[(size_t) d.id];
-        dpct::event_ptr e = nullptr;
-        if (pool.empty()) {
-            ce = DPCT_CHECK_ERROR(e = new sycl::event());
-            /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
-            if (ce != 0) {
-                std::fprintf(
-                    stderr,
-                    "ds4: profiling disabled: cudaEventCreate on CUDA%d: %s\n",
-                    d.id,
-                    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
-                    maya::gpuport::error_name(ce));
-                /* DPCT1001: The statement could not be removed. */
-                prof_failed = true;
-                return;
-            }
-        } else {
-            e = pool.back();
-            pool.pop_back();
-        }
-        /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-        ce = DPCT_CHECK_ERROR(dpct::sync_barrier(e, d.st));
-        /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
-        if (ce != 0) {
-            std::fprintf(
-                stderr,
-                "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n",
-                d.id,
-                /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
-                maya::gpuport::error_name(ce));
-            /* DPCT1001: The statement could not be removed. */
-            (void)DPCT_CHECK_ERROR(dpct::destroy_event(e));
-            prof_failed = true;
+        std::lock_guard<std::mutex> lk(prof_mu);
+        if (prof_failed) {   // (a mate's mark failed while this one recorded: its event back to the pool, uncounted)
+            prof_pool[(size_t) d.id].push_back(e);
             return;
         }
         prof_marks.push_back({d.id, e, stage, chunk});
@@ -2515,8 +2506,7 @@ struct Model::Impl {
                 }
                 if (current_dev != m.dev) {
                     /* DPCT1093: The "m.dev" device may be not the one intended for use. Adjust the selected device if needed. */
-                    const dpct::err0 ce =
-                        DPCT_CHECK_ERROR(dpct::select_device(m.dev));
+                    const dpct::err0 ce = DPCT_CHECK_ERROR(dpct::select_device(m.dev));
                     /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
                     if (ce != 0) {
                         std::fprintf(
@@ -2924,6 +2914,9 @@ struct Model::Impl {
     // the other members reaching it by peer access (the drivers' P2P: the host-mapped rows were a round trip through RAM),
     // zeroed.  Falls back to host-mapped memory where a pair cannot reach each other and where a member's BAR1 is small
     size_t bar1_bytes(int id) const try {
+        // (MAYA_DS4_BAR1_GB: the BAR1 size given by hand, where no sysfs table says it - Windows; nvidia-smi -q shows it
+        //  under "BAR1 Memory Usage")
+        if (const char* v = ds4_env("DS4_BAR1_GB")) return (size_t) (std::atof(v) * (double) (1ull << 30));
         char bus[64] = {};
         /* DPCT1007: Migration of cudaDeviceGetPCIBusId is not supported. */
         if (maya::gpuport::pci_bus_id(bus, (int)sizeof(bus), id) != 0) return 0;
@@ -2986,8 +2979,14 @@ struct Model::Impl {
         }
         if (!reach && std::getenv("DS4_AR_P2P_LOG") != nullptr) {   // (once a group: its first buffer)
             std::string m;
-            for (int k : G.mem) m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
-                                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB";
+            for (int k : G.mem) {
+                int can = -1;
+                if (devs[(size_t)k].id != home) can =
+                    dpct::get_device(devs[(size_t)k].id)
+                        .ext_oneapi_can_access_peer(dpct::get_device(home));
+                m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
+                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB (peer access " + std::to_string(can) + ")";
+            }
             std::fprintf(stderr, "ds4: DS4_AR_P2P: the group%s stays host-mapped (BAR1 under 1 GiB, no peer access, or AMD)\n", m.c_str());
         }
         if (!reach) return hmap(p, n, err);
@@ -3500,8 +3499,7 @@ struct Model::Impl {
         /* DPCT1093: The "d.id" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(d.id);
         /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
-        CK(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(p, v.data(), n * 4).wait()));
+        CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(p, v.data(), n * 4).wait()));
         return true;
     }
     catch (sycl::exception const &exc) {
@@ -4102,7 +4100,15 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
-        if (prof_on) prof_pool.resize((size_t) ndev);
+        if (prof_on) {
+            prof_pool.resize((size_t) ndev);
+            // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
+            // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
+            // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
+            std::fprintf(stderr,
+                         "ds4: DS4_PROF on: a diagnostic build - its per-stage event records cost a measured 21-24%% "
+                         "of decode throughput on a tensor-parallel pair. Keep it off to benchmark or serve.\n");
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
@@ -6083,8 +6089,7 @@ struct Model::Impl {
                 if (di < chunks.size() && chunks[di] != nullptr) {
                     Chunk& c = *chunks[di];
                     if (c.blas != nullptr) delete (c.blas);
-                    for (dpct::queue_ptr s :
-                         {c.cs, c.ar_aux.s2, c.ar_s, c.ar_aux2.s2})
+                    for (dpct::queue_ptr s : {c.cs, c.ar_aux.s2, c.ar_s, c.ar_aux2.s2})
                         if (s != &dpct::get_in_order_queue())
                             dpct::get_current_device()
                                 .destroy_queue(s);
@@ -9164,8 +9169,7 @@ struct Model::Impl {
                         // (sat: a slot past the main arena lies in the extension - a GGUF's layers have one)
                         l.rc_pin[(size_t) i * l.nm + m] = (unsigned long long) sat(l, x, l.rc_base + i, unit(x));
                         /* DPCT1093: The "devs[(size_t) x.dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
-                        CK(DPCT_CHECK_ERROR(
-                            dpct::select_device(devs[(size_t)x.dev].id)));
+                        CK(DPCT_CHECK_ERROR(dpct::select_device(devs[(size_t)x.dev].id)));
                         CK(DPCT_CHECK_ERROR(l.rc_ev[(size_t)i * l.nm + m] =
                                                 new sycl::event()));
                     }
@@ -9236,41 +9240,62 @@ struct Model::Impl {
             th.emplace_back([&] {
                 uint8_t *stage = nullptr, *stage2 = nullptr;
                 /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
-                stage = (uint8_t *)sycl::malloc_host(
-                    maxb, dpct::get_in_order_queue());
+                stage = (uint8_t *)sycl::malloc_host(maxb, dpct::get_in_order_queue());
                 /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
-                stage2 = (uint8_t *)sycl::malloc_host(
-                    maxb, dpct::get_in_order_queue());
+                stage2 = (uint8_t *)sycl::malloc_host(maxb, dpct::get_in_order_queue());
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
-                    bool ok = stage != nullptr && stage2 != nullptr && read_mx(l, e, stage);
-                    if (jobs[i].help)
+                    std::string why;
+                    bool ok = stage != nullptr && stage2 != nullptr;
+                    if (!ok) why =
+                        "pinned staging (cudaHostAlloc of " +
+                        std::to_string(maxb) + " bytes): " +
+                        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+                        /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
+                        maya::gpuport::error_name(0);
+                    if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
+                    if (ok && jobs[i].help) {
                         /* DPCT1093: The "helper_id" device may be not the one intended for use. Adjust the selected device if needed. */
-                        ok = ok &&
-                             DPCT_CHECK_ERROR(dpct::select_device(helper_id)) ==
-                                 0 &&
-                             DPCT_CHECK_ERROR(
-                                 dpct::get_in_order_queue()
-                                     .memcpy(l.helper[(size_t)e], stage, l.blob)
-                                     .wait()) == 0;
+                        const dpct::err0 ce =
+                            DPCT_CHECK_ERROR(dpct::select_device(helper_id)) ==
+                                    0
+                                /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
+                                ? DPCT_CHECK_ERROR(
+                                      dpct::get_in_order_queue()
+                                          .memcpy(l.helper[(size_t)e], stage,
+                                                  l.blob)
+                                          .wait())
+                                : 0;
+                        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+                        if (!(ok = ce == 0)) why =
+                            std::string("the copy to the helper GPU: ") +
+                            maya::gpuport::error_name(ce);
+                    }
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         /* DPCT1093: The "devs[(size_t) x.dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
                         dpct::select_device(devs[(size_t)x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = DPCT_CHECK_ERROR(
-                                 dpct::get_in_order_queue()
-                                     .memcpy(
-                                         sat(l, x, l.slot[(size_t)e], unit(x)),
-                                         l.nm > 1 ? stage2 : stage, unit(x))
-                                     .wait()) == 0;
+                        const dpct::err0 ce = DPCT_CHECK_ERROR(
+                            dpct::get_in_order_queue()
+                                .memcpy(sat(l, x, l.slot[(size_t)e], unit(x)),
+                                        l.nm > 1 ? stage2 : stage, unit(x))
+                                .wait());
+                        if (!(ok = ce == 0))
+                            why =
+                                "the copy to CUDA" +
+                                std::to_string(devs[(size_t)x.dev].id) +
+                                " (slot " + std::to_string(l.slot[(size_t)e]) +
+                                ", " + std::to_string(unit(x)) + " bytes): " +
+                                /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+                                maya::gpuport::error_name(ce);
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
-                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed: " + why;
                         failed.store(true);
                         break;
                     }
@@ -10229,8 +10254,7 @@ struct Model::Impl {
         for (size_t c = 0; c < nc; ++c) {
             if (!done[c] || same) continue;
             void* dp = nullptr;
-            if (DPCT_CHECK_ERROR(dp = (void *)ram_chunks[c]) != 0 ||
-                dp == nullptr) {
+            if (DPCT_CHECK_ERROR(dp = (void *)ram_chunks[c]) != 0 || dp == nullptr) {
                 /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
                 /* DPCT1026: The call to cudaHostUnregister was removed because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */
                 done[c] = 0;
@@ -11225,8 +11249,7 @@ struct Model::Impl {
                 dpct::select_device(d.id);
                 d.st->memset(l.win, 0, (size_t)g.win * win_rb());
                 if (l.c_kv) d.st->memset(l.c_kv, 0, (size_t)l.ratio * g.hd * 4);
-                if (l.c_score)
-                    d.st->memset(l.c_score, 0, (size_t)l.ratio * g.hd * 4);
+                if (l.c_score) d.st->memset(l.c_score, 0, (size_t)l.ratio * g.hd * 4);
             }
         for (Dev& d : devs) {
             /* DPCT1093: The "d.id" device may be not the one intended for use. Adjust the selected device if needed. */
@@ -11261,8 +11284,7 @@ struct Model::Impl {
                 c.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                d.st->memcpy(c.comp[2 * i].data(), l.c_kv,
-                             c.comp[2 * i].size() * 4);
+                d.st->memcpy(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4);
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 d.st->memcpy(c.comp[2 * i + 1].data(), l.c_score,
                              c.comp[2 * i + 1].size() * 4);
@@ -11374,8 +11396,7 @@ struct Model::Impl {
                 d.st->memcpy(l.win, c.win[i].data(), c.win[i].size());
                 if (l.c_kv) {
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                    d.st->memcpy(l.c_kv, c.comp[2 * i].data(),
-                                 c.comp[2 * i].size() * 4);
+                    d.st->memcpy(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4);
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                     d.st->memcpy(l.c_score, c.comp[2 * i + 1].data(),
                                  c.comp[2 * i + 1].size() * 4);
@@ -11486,8 +11507,7 @@ struct Model::Impl {
                                      .wait()) != 0) {
                 /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
                 /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
-                err =
-                    l.name + "window ring: " + maya::gpuport::error_name(0);
+                err = l.name + "window ring: " + maya::gpuport::error_name(0);
                 return 0;
             }
             off += (size_t) wb;
@@ -11674,8 +11694,7 @@ struct Model::Impl {
                         lm.win, data + off, (size_t)wb).wait()) != 0) {
                     /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
                     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
-                    err = l.name +
-                          "window ring: " + maya::gpuport::error_name(0);
+                    err = l.name + "window ring: " + maya::gpuport::error_name(0);
                     return false;
                 }
             }
@@ -13300,9 +13319,7 @@ struct Model::Impl {
                     cs->memcpy(sat(l, l, l.spare_vram, l.blob), B.a, l.blob);
                     if (!file_experts)
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                        cs->memcpy(B.b,
-                                   sat(l, l, l.slot[(size_t)sw.out], l.blob),
-                                   l.blob);
+                        cs->memcpy(B.b, sat(l, l, l.slot[(size_t)sw.out], l.blob), l.blob);
                     cs->wait();
                 } else {   // a group: each member's part in, each member's part out
                     for (int m = 0; m < l.nm; ++m) {
@@ -13313,8 +13330,7 @@ struct Model::Impl {
                         blob_to_half(l, B.a, m, B.h);
                         if (!off_turn(x.dev, cs)) return;
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                        cs->memcpy(sat(l, x, l.spare_vram, x.hblob), B.h,
-                                   x.hblob);
+                        cs->memcpy(sat(l, x, l.spare_vram, x.hblob), B.h, x.hblob);
                         cs->wait();
                         if (file_experts) continue;
                         if (!off_turn(x.dev, cs)) return;
@@ -13348,8 +13364,7 @@ struct Model::Impl {
                             for (int m = 0; m < l.nm; ++m) {   // (the members' parts, put together again)
                                 std::vector<uint8_t> h(member(l, m).hblob);
                                 /* DPCT1093: The "devs[(size_t) member(l, m).dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
-                                dpct::select_device(
-                                    devs[(size_t)member(l, m).dev].id);
+                                dpct::select_device(devs[(size_t)member(l, m).dev].id);
                                 dpct::get_in_order_queue()
                                     .memcpy(h.data(),
                                             sat(l, member(l, m), l.spare_vram,
@@ -13657,8 +13672,7 @@ struct Model::Impl {
                         for (int m = 0; m < nm; ++m) {
                             std::vector<uint8_t> h(member(l, m).hblob);
                             /* DPCT1093: The "devs[(size_t) member(l, m).dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
-                            dpct::select_device(
-                                devs[(size_t)member(l, m).dev].id);
+                            dpct::select_device(devs[(size_t)member(l, m).dev].id);
                             dpct::get_in_order_queue()
                                 .memcpy(
                                     h.data(),
@@ -13929,8 +13943,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm && ok; ++m) {
                 const Layer& x = member(l, m);
                 /* DPCT1093: The "devs[(size_t) x.dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
-                ok = DPCT_CHECK_ERROR(
-                         dpct::select_device(devs[(size_t)x.dev].id)) == 0;
+                ok = DPCT_CHECK_ERROR(dpct::select_device(devs[(size_t)x.dev].id)) == 0;
                 if (ok) ok =
                     DPCT_CHECK_ERROR(
                         dpct::get_in_order_queue()
@@ -14599,12 +14612,13 @@ struct Model::Impl {
         if (ok) {
             submitted = true;
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            ok = DPCT_CHECK_ERROR(
-                     d.st->memcpy(dx, in->x.data(), (size_t)D * 4)) == 0 &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(d.st->memcpy(dp, in->p, sizeof in->p)) == 0 &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(d.st->memcpy(dw, in->w, sizeof in->w)) == 0;
+            ok =
+                DPCT_CHECK_ERROR(
+                    d.st->memcpy(dx, in->x.data(), (size_t)D * 4)) == 0 &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(dp, in->p, sizeof in->p)) == 0 &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(dw, in->w, sizeof in->w)) == 0;
             if (ok) {
                 x3::MoeArgs ma;
                 ma.plan_ptr = dp;
@@ -14621,19 +14635,19 @@ struct Model::Impl {
                 ok = ok && mv(d, {job(xm.s2, dsh, dsho, 1, FF, D)}, err);
             }
             /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
-            ok = ok && 0 == 0 &&
-                 gg::launch_errors() == e0 && // (the readback: before the end)
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(d.st->memcpy(back, dout, (size_t)D * 4)) ==
-                     0 &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(
-                     d.st->memcpy(back + D, dsho, (size_t)D * 4)) == 0;
+            ok =
+                ok && 0 == 0 &&
+                gg::launch_errors() == e0 && // (the readback: before the end)
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(back, dout, (size_t)D * 4)) ==
+                    0 &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(back + D, dsho, (size_t)D * 4)) ==
+                    0;
         }
         if (submitted) {   // (its event, else - not recorded - the stream itself; only a clean end goes on)
             /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-            const bool rec =
-                DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
+            const bool rec = DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
             const double t0 = now_ms();
             dpct::err0 q;
             while ((q = rec ? dpct::sycl_event_query(ev)
@@ -14738,20 +14752,20 @@ struct Model::Impl {
         bool submitted = false;   // (anything on the stream: its end waited for before any free)
         if (ok) {
             submitted = true;
-            ok = DPCT_CHECK_ERROR(d.st->memset(dv, 0xA5, dev_bytes)) == 0 &&
-                 flow_copy(l, m, ps, false, dv + kGuard,
-                           down_b > 0 ? dv + dev_bytes : nullptr, d.st,
-                           down_part) &&
-                 flow_copy(l, m, ws, true, dv + u + 3 * kGuard,
-                           down_b > 0 ? dv + dev_bytes : nullptr, d.st) &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(d.st->memcpy(back, dv, dev_bytes)) ==
-                     0; // (before the end)
+            ok =
+                DPCT_CHECK_ERROR(d.st->memset(dv, 0xA5, dev_bytes)) == 0 &&
+                flow_copy(l, m, ps, false, dv + kGuard,
+                          down_b > 0 ? dv + dev_bytes : nullptr, d.st,
+                          down_part) &&
+                flow_copy(l, m, ws, true, dv + u + 3 * kGuard,
+                          down_b > 0 ? dv + dev_bytes : nullptr, d.st) &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(back, dv, dev_bytes)) ==
+                    0; // (before the end)
         }
         if (submitted) {   // (its event, else - not recorded - the stream itself; only a clean end goes on)
             /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-            const bool rec =
-                DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
+            const bool rec = DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
             const double t0 = now_ms();
             dpct::err0 q;
             while ((q = rec ? dpct::sycl_event_query(ev)
@@ -14851,16 +14865,16 @@ struct Model::Impl {
         std::string cerr;
         if (read) {
             submitted = true;
-            ok = DPCT_CHECK_ERROR(d.st->memset(dv, 0xA5, dev_bytes)) == 0 &&
-                 copy_streamed(l, m, e, stage, dv + kGuard, d.st, cerr) &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(d.st->memcpy(back, dv, dev_bytes)) ==
-                     0; // (before the end)
+            ok =
+                DPCT_CHECK_ERROR(d.st->memset(dv, 0xA5, dev_bytes)) == 0 &&
+                copy_streamed(l, m, e, stage, dv + kGuard, d.st, cerr) &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(d.st->memcpy(back, dv, dev_bytes)) ==
+                    0; // (before the end)
         }
         if (submitted) {   // (its event, else - not recorded - the stream itself; only a clean end goes on)
             /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-            const bool rec =
-                DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
+            const bool rec = DPCT_CHECK_ERROR(dpct::sync_barrier(ev, d.st)) == 0;
             const double t0 = now_ms();
             dpct::err0 q;
             while ((q = rec ? dpct::sycl_event_query(ev)
@@ -15170,8 +15184,7 @@ struct Model::Impl {
                 (void)0;
                 if (in != nullptr) sycl::free((void *) in, dpct::get_in_order_queue());
                 if (out != nullptr) sycl::free((void *) out, dpct::get_in_order_queue());
-                if (back != nullptr)
-                    sycl::free((void *) back, dpct::get_in_order_queue());
+                if (back != nullptr) sycl::free((void *) back, dpct::get_in_order_queue());
                 if (ev != nullptr) dpct::destroy_event(ev);
                 return fail_at("its buffers");
             }
@@ -15344,8 +15357,7 @@ struct Model::Impl {
                         for (size_t o = at[kRegions - 1] + rb[kRegions - 1]; o < set_bytes && bad.empty(); ++o)
                             if (A[o] != 0xA5) bad = where("the last guard", o);
                     }
-            sycl::free((void *) in,
-                       dpct::get_in_order_queue()); // (every run ended cleanly)
+            sycl::free((void *) in, dpct::get_in_order_queue()); // (every run ended cleanly)
             sycl::free((void *) out, dpct::get_in_order_queue());
             sycl::free((void *) back, dpct::get_in_order_queue());
             dpct::destroy_event(ev);
@@ -15708,8 +15720,7 @@ struct Model::Impl {
                     /* DPCT1093: The "a.id" device may be not the one intended for use. Adjust the selected device if needed. */
                     dpct::select_device(a.id);
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                    ok = DPCT_CHECK_ERROR(
-                             a.st->memcpy(src, hin.data(), r0 + r1)) == 0;
+                    ok = DPCT_CHECK_ERROR(a.st->memcpy(src, hin.data(), r0 + r1)) == 0;
                     if (ok) xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
                     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
                     /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
@@ -15724,8 +15735,7 @@ struct Model::Impl {
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                         DPCT_CHECK_ERROR(b.st->memcpy(back, dst, r0 + r1)) == 0;
                     /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                    recorded = ok && DPCT_CHECK_ERROR(
-                                         dpct::sync_barrier(eb, b.st)) == 0;
+                    recorded = ok && DPCT_CHECK_ERROR(dpct::sync_barrier(eb, b.st)) == 0;
                 }
                 const auto t0 = std::chrono::steady_clock::now();
                 for (Dev* e : {&a, &b}) {   // (each device's end: its event, else its stream)
@@ -15761,8 +15771,7 @@ struct Model::Impl {
                 /* DPCT1093: The "b.id" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(b.id);
                 if (dst != nullptr) sycl::free((void *) dst, dpct::get_in_order_queue());
-                if (back != nullptr)
-                    sycl::free((void *) back, dpct::get_in_order_queue());
+                if (back != nullptr) sycl::free((void *) back, dpct::get_in_order_queue());
                 if (eb != nullptr) dpct::destroy_event(eb);
                 if (!why.empty()) {
                     err = "DS4_DECODE_TRIM check: the drafter's hand-off CUDA" + std::to_string(a.id) + " -> CUDA" +
@@ -15831,8 +15840,7 @@ struct Model::Impl {
                 const int n = l.n_exp;
                 const size_t nw = (size_t) n * D;
                 /* DPCT1093: The "devs[(size_t) l.dev].id" device may be not the one intended for use. Adjust the selected device if needed. */
-                CK(DPCT_CHECK_ERROR(
-                    dpct::select_device(devs[(size_t)l.dev].id)));
+                CK(DPCT_CHECK_ERROR(dpct::select_device(devs[(size_t)l.dev].id)));
                 std::vector<uint16_t> hw(nw);
                 std::vector<float> fw(nw), hx((size_t) kRows * D), y16((size_t) kRows * 1024), y32(y16.size());
                 CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
@@ -16036,8 +16044,7 @@ struct Model::Impl {
                 (void)0;
                 if (in != nullptr) sycl::free((void *) in, dpct::get_in_order_queue());
                 if (out != nullptr) sycl::free((void *) out, dpct::get_in_order_queue());
-                if (back != nullptr)
-                    sycl::free((void *) back, dpct::get_in_order_queue());
+                if (back != nullptr) sycl::free((void *) back, dpct::get_in_order_queue());
                 if (ev != nullptr) dpct::destroy_event(ev);
                 return fail_at("its buffers");
             }
@@ -16256,8 +16263,7 @@ struct Model::Impl {
                     c.logits == 0 ? (size_t)n : 1024,
                     c.logits == 0 ? (size_t)an : 1024, l.k_exp);
             }
-            sycl::free((void *) in,
-                       dpct::get_in_order_queue()); // (every run ended cleanly)
+            sycl::free((void *) in, dpct::get_in_order_queue()); // (every run ended cleanly)
             sycl::free((void *) out, dpct::get_in_order_queue());
             sycl::free((void *) back, dpct::get_in_order_queue());
             dpct::destroy_event(ev);
@@ -16889,8 +16895,7 @@ struct Model::Impl {
                                                     (size_t)l.n_exp * 8)) == 0;
         }
         /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-        ok = ok &&
-             DPCT_CHECK_ERROR(dpct::sync_barrier(hr_tab_ev, helper_st)) == 0;
+        ok = ok && DPCT_CHECK_ERROR(dpct::sync_barrier(hr_tab_ev, helper_st)) == 0;
         if (ok) {
             const double t0 = now_ms();
             sycl::info::event_command_status q;
@@ -19066,9 +19071,7 @@ struct Model::Impl {
                 dpct::get_in_order_queue().memcpy(b.w, w.data(), w.size() * 4).wait();
                 /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
                 dpct::get_in_order_queue().memcpy(b.x, x.data(), x.size() * 4).wait();
-                dpct::get_in_order_queue()
-                    .memset(b.sh, 0, (size_t)g.dim * 4)
-                    .wait();
+                dpct::get_in_order_queue().memset(b.sh, 0, (size_t)g.dim * 4).wait();
             }
             C.key = lane_dev_key(C.dev) + " | " + C.fmt + " | " + std::to_string(cpu_threads()) + " threads, " +
                     std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "");
@@ -19243,12 +19246,8 @@ struct Model::Impl {
             std::vector<float> w(kPicks, 0.0f);
             w[0] = 1.0f;
             dpct::get_in_order_queue().memcpy(b.plan, pl, sizeof pl).wait();
-            dpct::get_in_order_queue()
-                .memcpy(b.w, w.data(), w.size() * 4)
-                .wait();
-            dpct::get_in_order_queue()
-                .memcpy(b.x, x.data(), x.size() * 4)
-                .wait();
+            dpct::get_in_order_queue().memcpy(b.w, w.data(), w.size() * 4).wait();
+            dpct::get_in_order_queue().memcpy(b.x, x.data(), x.size() * 4).wait();
             x3::MoeArgs ma;
             ma.plan_ptr = b.plan;
             ma.plan_w = b.w;
@@ -19509,8 +19508,7 @@ struct Model::Impl {
         dpct::select_device(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        CK(DPCT_CHECK_ERROR(
-            d.st->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
+        CK(DPCT_CHECK_ERROR(d.st->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
         embed(d.emb_rows, T, d.h, D, H, d.st);
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
@@ -19572,8 +19570,7 @@ struct Model::Impl {
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(a.ev_out, a.st)));
                 /* DPCT1093: The "b.id" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(b.id);
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(b.st, a.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(b.st, a.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(b.st->memcpy(b.h, a.bounce, nh)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
@@ -19628,8 +19625,7 @@ struct Model::Impl {
                 xfer_put(px, dl.dhand_flag, xsq, dl.xcnt, dl.st);
             } else {
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    dl.st->memcpy(dl.bounce, dl.x, (size_t)T * D * 4)));
+                CK(DPCT_CHECK_ERROR(dl.st->memcpy(dl.bounce, dl.x, (size_t)T * D * 4)));
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(dl.ev_out, dl.st)));
             }
@@ -19639,11 +19635,9 @@ struct Model::Impl {
             dpct::select_device(hd.id);
             if (xh) get_x(hd, hd.x);
             else {
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(hd.st, dl.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(hd.st, dl.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    hd.st->memcpy(hd.x, dl.bounce, (size_t)T * D * 4)));
+                CK(DPCT_CHECK_ERROR(hd.st->memcpy(hd.x, dl.bounce, (size_t)T * D * 4)));
             }
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
@@ -19659,11 +19653,9 @@ struct Model::Impl {
             dpct::select_device(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(e.st, dl.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(e.st, dl.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    e.st->memcpy(e.ao, dl.bounce, (size_t)T * D * 4)));
+                CK(DPCT_CHECK_ERROR(e.st->memcpy(e.ao, dl.bounce, (size_t)T * D * 4)));
             } else   // (the lead's x came from the last block's device above; a member that is that device: its own)
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(
@@ -19724,11 +19716,9 @@ struct Model::Impl {
                     confidence(hd.x + (size_t) nc * D, d_mk_embed, d_ints + nc, d_conf, c1 - nc, D, R, d_confv + nc,
                                hd.st);
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    hd.st->memcpy(h_idx, d_ints, (size_t)(T + 1) * 4)));
+                CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints, (size_t)(T + 1) * 4)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    hd.st->memcpy(h_w, d_confv, (size_t)T * 4)));
+                CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_w, d_confv, (size_t)T * 4)));
                 CK(DPCT_CHECK_ERROR(hd.st->wait()));
                 const bool open = keep == nc;   // (no cut yet; a stage forced by min_n past one leaves keep as cut)
                 nc = c1;
@@ -19774,8 +19764,7 @@ struct Model::Impl {
         if (!lazy) {
             confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(h_idx, d_ints, (size_t)(T + 1) * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints, (size_t)(T + 1) * 4)));
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_w, d_confv, (size_t)T * 4)));
             CK(DPCT_CHECK_ERROR(hd.st->wait()));
@@ -19874,8 +19863,7 @@ struct Model::Impl {
         dpct::select_device(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        CK(DPCT_CHECK_ERROR(
-            d.st->memcpy(d.emb_rows, h_emb, (size_t)NR * D * 2)));
+        CK(DPCT_CHECK_ERROR(d.st->memcpy(d.emb_rows, h_emb, (size_t)NR * D * 2)));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
@@ -19929,8 +19917,7 @@ struct Model::Impl {
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(a.ev_out, a.st)));
                 /* DPCT1093: The "b.id" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(b.id);
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(b.st, a.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(b.st, a.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(b.st->memcpy(b.h, a.bounce, nh)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
@@ -19976,8 +19963,7 @@ struct Model::Impl {
             dpct::select_device(hd.id);
             if (xh) get_x(hd, hd.x);
             else {
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(hd.st, dl.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(hd.st, dl.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(hd.st->memcpy(hd.x, dl.bounce, nx)));
             }
@@ -19991,14 +19977,12 @@ struct Model::Impl {
             dpct::select_device(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(e.st, dl.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(e.st, dl.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(e.st->memcpy(e.ao, dl.bounce, nx)));
             } else
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    e.st->memcpy(e.ao, m > 0 ? dl.x : e.x, nx)));
+                CK(DPCT_CHECK_ERROR(e.st->memcpy(e.ao, m > 0 ? dl.x : e.x, nx)));
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
@@ -20043,8 +20027,7 @@ struct Model::Impl {
             dpct::select_device(hd.id);
         } else {
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(d_ints, h_idx, (size_t)n * W * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(d_ints, h_idx, (size_t)n * W * 4)));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -20120,8 +20103,7 @@ struct Model::Impl {
         if (e == 0) e = DPCT_CHECK_ERROR(d.st->wait());
         if (e == 0) return t;
         /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
-        std::fprintf(stderr, "ds4 sample: %s\n",
-                     maya::gpuport::error_name(e));
+        std::fprintf(stderr, "ds4 sample: %s\n", maya::gpuport::error_name(e));
         return -1;
     }
     catch (sycl::exception const &exc) {
@@ -20302,8 +20284,7 @@ struct Model::Impl {
             const int* hr = pen_rows(p0 + 1, T, sp, h);
             maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(h_idx, d_ints + 16, (size_t)T * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints + 16, (size_t)T * 4)));
             CK(DPCT_CHECK_ERROR(hd.st->wait()));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
@@ -20327,8 +20308,7 @@ struct Model::Impl {
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(d_ints + 32, h_idx, (size_t)n * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(d_ints + 32, h_idx, (size_t)n * 4)));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -20342,8 +20322,7 @@ struct Model::Impl {
             const int* hr = pen_rows(p0 + 1, n, sp, h);
             maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(h_idx, d_ints + 16, (size_t)n * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints + 16, (size_t)n * 4)));
             CK(DPCT_CHECK_ERROR(hd.st->wait()));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = m < n ? h_idx[m]
@@ -20418,8 +20397,7 @@ struct Model::Impl {
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                     d.st->memcpy(l.c_kv, l.c_snap, ns);
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                    d.st->memcpy(l.c_score, l.c_snap + (size_t)l.ratio * g.hd,
-                                 ns);
+                    d.st->memcpy(l.c_score, l.c_snap + (size_t)l.ratio * g.hd, ns);
                     compress_win(l.c_rows, l.c_rows + (size_t) kWin * g.hd, l.c_kv, l.c_score, l.ratio, (int) p0, keep,
                                  g.hd, l.c_norm, g.eps, d.latent, d.st);
                     continue;
@@ -20938,8 +20916,7 @@ struct Model::Impl {
                 uint8_t* sw = L0.snap_win[wp.snap_ix[i]];
                 if (sw == nullptr) continue;
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    s->memcpy(sw, l.win, (size_t)g.win * win_rb())));
+                CK(DPCT_CHECK_ERROR(s->memcpy(sw, l.win, (size_t)g.win * win_rb())));
                 if (wp.snap_t[i] > 0) ext_to_ring(c.ext, sw, p0, g.win, wp.snap_t[i], HD, s, nullptr);
             }
             ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
@@ -21114,8 +21091,7 @@ struct Model::Impl {
                               (size_t)na * D * sizeof(*c.acc))));
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(c.ar_go, s)));
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(c.ar_s, c.ar_go)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(c.ar_s, c.ar_go)));
                 chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
                 continue;
             }
@@ -21160,8 +21136,7 @@ struct Model::Impl {
             if (slab_ar) {
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(c.ar_go, s)));
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(c.ar_s, c.ar_go)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(c.ar_s, c.ar_go)));
                 chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
             }
         }
@@ -21318,8 +21293,7 @@ struct Model::Impl {
         for (int bi = 0; bi < nb; ++bi) {
             const Batch& bt = S.b[S.kp];
             const int half = (int) (S.kp % P);
-            CK(DPCT_CHECK_ERROR(
-                maya::gpuport::stream_wait_event(s, c.filled[half])));
+            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, c.filled[half])));
             const int v0 = L0.pv_n + bt.j0;
             if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                          b.data(), v0, v0 + bt.n, T, err))
@@ -21664,8 +21638,7 @@ struct Model::Impl {
                     if (++eg_u < egu.size()) eg_next = std::async(std::launch::async, read_eg, eg_u);
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
-                    if (k >= 2)
-                        CK(DPCT_CHECK_ERROR(c.emb_ev[slot]->wait_and_throw()));
+                    if (k >= 2) CK(DPCT_CHECK_ERROR(c.emb_ev[slot]->wait_and_throw()));
                     for (int t = 0; t < T; ++t)
                         std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
                                     (size_t) D * 2);
@@ -21680,8 +21653,7 @@ struct Model::Impl {
                     const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, false);
                     for (int i = 0; i < x.n; ++i)
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                        CK(DPCT_CHECK_ERROR(
-                            s->memcpy(x.dst[i], x.src[i], x.bytes[i])));
+                        CK(DPCT_CHECK_ERROR(s->memcpy(x.dst[i], x.src[i], x.bytes[i])));
                 }
                 if (last_k && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
@@ -21705,15 +21677,13 @@ struct Model::Impl {
                     const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, true);
                     for (int i = 0; i < x.n; ++i)
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                        CK(DPCT_CHECK_ERROR(
-                            s->memcpy(x.dst[i], x.src[i], x.bytes[i])));
+                        CK(DPCT_CHECK_ERROR(s->memcpy(x.dst[i], x.src[i], x.bytes[i])));
                     continue;
                 }
                 // through every layer: the chunk's end, and the logits
                 if ((size_t) k < chunk_done.size()) {
                     /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                    CK(DPCT_CHECK_ERROR(
-                        dpct::sync_barrier(chunk_done[(size_t)k], s)));
+                    CK(DPCT_CHECK_ERROR(dpct::sync_barrier(chunk_done[(size_t)k], s)));
                     chunk_rec[(size_t) k].store(1, std::memory_order_release);
                 }
                 if (logits_all) {   // every row's logits (tests): the head over the chunk's rows, 16 at a time
@@ -22076,8 +22046,7 @@ struct Model::Impl {
                         CK(DPCT_CHECK_ERROR(s->memcpy(c.emb, c.emb_host[slot],
                                                       (size_t)T * D * 2)));
                         /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                        CK(DPCT_CHECK_ERROR(
-                            dpct::sync_barrier(c.emb_ev[slot], s)));
+                        CK(DPCT_CHECK_ERROR(dpct::sync_barrier(c.emb_ev[slot], s)));
                         embed(c.emb, T, c.h, D, H, s);
                         init_pre(c.pre, T, s);
                     } else {
@@ -22135,8 +22104,7 @@ struct Model::Impl {
             if (!egs.empty()) c.eg_copied_seq[slot].store(wp.win, std::memory_order_release);
             if (di == head_dev && (size_t) k < chunk_done.size() && !(late_k == k && !late.empty())) {   // (or take_late)
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                CK(DPCT_CHECK_ERROR(
-                    dpct::sync_barrier(chunk_done[(size_t)k], s)));
+                CK(DPCT_CHECK_ERROR(dpct::sync_barrier(chunk_done[(size_t)k], s)));
                 chunk_rec[(size_t) k].store(1, std::memory_order_release);
             }
             if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1)) {   // the head group: each member its share of the logits
@@ -22689,8 +22657,7 @@ struct Model::Impl {
             }
         } rt{*this};
         int cur = -1;
-        const bool had =
-            DPCT_CHECK_ERROR(cur = dpct::get_current_device_id()) == 0;
+        const bool had = DPCT_CHECK_ERROR(cur = dpct::get_current_device_id()) == 0;
         const bool ok = lent_recover(rt, (int) devs.size());
         /* DPCT1093: The "cur" device may be not the one intended for use. Adjust the selected device if needed. */
         if (had) dpct::select_device(cur);
@@ -23724,8 +23691,7 @@ struct Model::Impl {
             if (a1 <= a0) return;
             const int nc = (a1 - a0 + cr - 1) / cr, w = (a1 - a0 + nc - 1) / nc;
 #pragma unroll
-            for (int x = a0; x < a1; x += w)
-                fp.ends.push_back(std::min(x + w, a1));
+            for (int x = a0; x < a1; x += w) fp.ends.push_back(std::min(x + w, a1));
             per = std::max(per, w);
         };
         if (a > 0 && (!cut_rows || a == n)) {   // (every row KV-only: no chunk cut)
@@ -24608,8 +24574,7 @@ struct Model::Impl {
             /* DPCT1093: The "d.id" device may be not the one intended for use. Adjust the selected device if needed. */
             dpct::select_device(d.id);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                d.st->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
+            CK(DPCT_CHECK_ERROR(d.st->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
             embed(d.emb_rows, T, d.h, D, H, d.st);
             init_pre(d.pre, T, d.st);
         }
@@ -24632,14 +24597,12 @@ struct Model::Impl {
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(a.st->memcpy(bb + nh + np, a.topk, nk)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    a.st->memcpy(bb + nh + np + nk, a.cand, nc)));
+                CK(DPCT_CHECK_ERROR(a.st->memcpy(bb + nh + np + nk, a.cand, nc)));
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(a.ev_out, a.st)));
                 /* DPCT1093: The "b.id" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(b.id);
-                CK(DPCT_CHECK_ERROR(
-                    maya::gpuport::stream_wait_event(b.st, a.ev_out)));
+                CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(b.st, a.ev_out)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(b.st->memcpy(b.h, bb, nh)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
@@ -24647,8 +24610,7 @@ struct Model::Impl {
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 CK(DPCT_CHECK_ERROR(b.st->memcpy(b.topk, bb + nh + np, nk)));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    b.st->memcpy(b.cand, bb + nh + np + nk, nc)));
+                CK(DPCT_CHECK_ERROR(b.st->memcpy(b.cand, bb + nh + np + nk, nc)));
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
@@ -24659,8 +24621,7 @@ struct Model::Impl {
                 /* DPCT1093: The "dd.id" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(dd.id);
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    dd.st->memcpy(hv.data(), dd.h, hv.size() * 4)));
+                CK(DPCT_CHECK_ERROR(dd.st->memcpy(hv.data(), dd.h, hv.size() * 4)));
                 CK(DPCT_CHECK_ERROR(dd.st->wait()));
                 for (int t = 0; t < T; ++t)
                     std::memcpy(dump.data() + ((size_t) t * g.nl + l.il) * H * D, hv.data() + (size_t) t * H * D,
@@ -24747,8 +24708,7 @@ struct Model::Impl {
                         return false;
                 } else if (il == 0) {
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                    CK(DPCT_CHECK_ERROR(
-                        s->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
+                    CK(DPCT_CHECK_ERROR(s->memcpy(d.emb_rows, h_emb, (size_t)T * D * 2)));
                     embed(d.emb_rows, T, d.h, D, H, s);
                     init_pre(d.pre, T, s);
                 } else {
@@ -24789,8 +24749,7 @@ struct Model::Impl {
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                CK(DPCT_CHECK_ERROR(
-                    dpct::sync_barrier(idle_ev[(size_t)di], s)));
+                CK(DPCT_CHECK_ERROR(dpct::sync_barrier(idle_ev[(size_t)di], s)));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
         }
@@ -24909,8 +24868,7 @@ struct Model::Impl {
                         }
                     } else
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                        CK(DPCT_CHECK_ERROR(
-                            s->memcpy(d.latent, ckr, (size_t)T * HD * 4)));
+                        CK(DPCT_CHECK_ERROR(s->memcpy(d.latent, ckr, (size_t)T * HD * 4)));
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
@@ -25034,12 +24992,10 @@ struct Model::Impl {
                             const size_t nw = (size_t) T * topk_stride();
                             std::vector<int> tkc_a(nw), tkc_b(nw);
                             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                            CK(DPCT_CHECK_ERROR(
-                                s->memcpy(tkc_a.data(), topk_r, nw * 4)));
+                            CK(DPCT_CHECK_ERROR(s->memcpy(tkc_a.data(), topk_r, nw * 4)));
                             topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
                             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                            CK(DPCT_CHECK_ERROR(
-                                s->memcpy(tkc_b.data(), topk_r, nw * 4)));
+                            CK(DPCT_CHECK_ERROR(s->memcpy(tkc_b.data(), topk_r, nw * 4)));
                             CK(DPCT_CHECK_ERROR(s->wait()));
                             bool bad = false;
                             for (int t = 0; t < T; ++t)
@@ -25430,8 +25386,7 @@ struct Model::Impl {
         if (hs) {
             /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
             CK(DPCT_CHECK_ERROR(dpct::sync_barrier(d.hc_go, s)));
-            CK(DPCT_CHECK_ERROR(
-                maya::gpuport::stream_wait_event(d.st2, d.hc_go)));
+            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(d.st2, d.hc_go)));
         }
         // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
         const bool msn = fuse && hc_msn_on && T <= kWin;
@@ -25553,8 +25508,7 @@ struct Model::Impl {
             } else
                 allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
         }
-        if (hs)
-            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, d.hc_done)));
+        if (hs) CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, d.hc_done)));
         ablate(d, d.ao, T, wp, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
@@ -25565,8 +25519,7 @@ struct Model::Impl {
         if (hs) {
             /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
             CK(DPCT_CHECK_ERROR(dpct::sync_barrier(d.hc_go, s)));
-            CK(DPCT_CHECK_ERROR(
-                maya::gpuport::stream_wait_event(d.st2, d.hc_go)));
+            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(d.st2, d.hc_go)));
         }
         if (msn) {   // (DS4_HC_MSN: the FFN's mix, split and norm in one launch)
             HcMsn ma;
@@ -25970,12 +25923,10 @@ struct Model::Impl {
             }
             st.cpu_ms += now_ms() - tc;
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                s->memcpy(d.cpu_part, h_part, (size_t)T * D * 4)));
+            CK(DPCT_CHECK_ERROR(s->memcpy(d.cpu_part, h_part, (size_t)T * D * 4)));
         }
         combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
-        if (hs)
-            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, d.hc_done)));
+        if (hs) CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, d.hc_done)));
         ablate(d, d.moe_out, T, wp, s);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
@@ -26072,11 +26023,10 @@ struct Model::Impl {
         uint8_t* h_eg = nullptr;
         float* logits = nullptr;                  // on the head's GPU
         std::vector<uint8_t*> bounce;             // [device]
-        std::vector<dpct::event_ptr> ev_out;      // [device]
+        std::vector<dpct::event_ptr> ev_out;          // [device]
         std::vector<uint8_t*> h_ckv, h_ik;        // [source]
-        std::vector<dpct::event_ptr> ev_ckv, ev_ik; // [source]
-        dpct::event_ptr ev_head =
-            nullptr; // its step's head, on the head's stream
+        std::vector<dpct::event_ptr> ev_ckv, ev_ik;   // [source]
+        dpct::event_ptr ev_head = nullptr; // its step's head, on the head's stream
         std::vector<int> seqs;                    // its step's rows' conversations, a row each
         bool live = false;
     };
@@ -26387,8 +26337,7 @@ struct Model::Impl {
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist, pipe_st);
         maya::kernels::sample_tokens(p.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, pipe_tok, pipe_st);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        dpct::err0 e =
-            DPCT_CHECK_ERROR(pipe_st->memcpy(pipe_tok_h, pipe_tok, 4));
+        dpct::err0 e = DPCT_CHECK_ERROR(pipe_st->memcpy(pipe_tok_h, pipe_tok, 4));
         if (e == 0) e = DPCT_CHECK_ERROR(pipe_st->wait());
 
         return *pipe_tok_h;
@@ -26584,8 +26533,7 @@ struct Model::Impl {
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
             maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            CK(DPCT_CHECK_ERROR(
-                hd.st->memcpy(h_idx, d_ints + 16, (size_t)r.n * 4)));
+            CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints + 16, (size_t)r.n * 4)));
             CK(DPCT_CHECK_ERROR(hd.st->wait()));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
@@ -26611,14 +26559,12 @@ struct Model::Impl {
                     d_specq, h_specq.data(),
                     (size_t)n * sizeof(maya::kernels::SpecList))));
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    hd.st->memcpy(d_ints + 32, h_idx, (size_t)n * 4)));
+                CK(DPCT_CHECK_ERROR(hd.st->memcpy(d_ints + 32, h_idx, (size_t)n * 4)));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
                 maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                CK(DPCT_CHECK_ERROR(
-                    hd.st->memcpy(h_idx, d_ints + 16, (size_t)n * 4)));
+                CK(DPCT_CHECK_ERROR(hd.st->memcpy(h_idx, d_ints + 16, (size_t)n * 4)));
                 CK(DPCT_CHECK_ERROR(hd.st->wait()));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             }

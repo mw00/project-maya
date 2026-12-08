@@ -759,10 +759,8 @@
             /* DPCT1025: The SYCL queue is created ignoring the flag and priority options. */
             CK(DPCT_CHECK_ERROR(
                 rh_pco = dpct::get_current_device().create_queue(true)));
-            for (auto &e : rh_pev_in)
-                CK(DPCT_CHECK_ERROR(e = new sycl::event()));
-            for (auto &e : rh_pev_done)
-                CK(DPCT_CHECK_ERROR(e = new sycl::event()));
+            for (auto &e : rh_pev_in) CK(DPCT_CHECK_ERROR(e = new sycl::event()));
+            for (auto &e : rh_pev_done) CK(DPCT_CHECK_ERROR(e = new sycl::event()));
         }
         const int np = (T + P - 1) / P;
         if (np > (int) rh_pev_in.size()) {
@@ -792,8 +790,7 @@
         for (int p = 0; p < np && ok; ++p) {
             const size_t r0 = (size_t) p * P;
             const int n = std::min(P, T - (int) r0);
-            CK(DPCT_CHECK_ERROR(
-                maya::gpuport::stream_wait_event(s, rh_pev_in[(size_t)p])));
+            CK(DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, rh_pev_in[(size_t)p])));
             c.x = x0 + r0 * D, c.acc = a0 + r0 * D, c.rw = w0 + r0 * kPicks, c.ridx = i0 + r0 * kPicks;
             x3::rows_f16(c.x, D, nullptr, n, D, c.x16, s);
             moe_sort(c.ridx, n, l.k_exp, rh_pvs, nv, c.bounds, c.row_tok, c.pos, s);
@@ -802,15 +799,16 @@
                                             (size_t)(nv + 1) * 4)) == 0 &&
                  DPCT_CHECK_ERROR(s->wait()) == 0;
             std::vector<int> b(c.bounds_pin, c.bounds_pin + nv + 1);
-            ok = ok && run_vram(d, c, l, l, l, b.data(), 0, l.pv_n, n, err) &&
-                 /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
-                 DPCT_CHECK_ERROR(
-                     dpct::sync_barrier(rh_pev_done[(size_t)p], s)) == 0 &&
-                 DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(rh_pco, rh_pev_done[(size_t)p])) == 0 &&
-                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                 DPCT_CHECK_ERROR(
-                     rh_pco->memcpy(rh_base + rh_off_pout + r0 * D * 4, c.acc,
-                                    (size_t)n * D * 4)) == 0;
+            ok =
+                ok && run_vram(d, c, l, l, l, b.data(), 0, l.pv_n, n, err) &&
+                /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
+                DPCT_CHECK_ERROR(
+                    dpct::sync_barrier(rh_pev_done[(size_t)p], s)) == 0 &&
+                DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(rh_pco, rh_pev_done[(size_t)p])) == 0 &&
+                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                DPCT_CHECK_ERROR(
+                    rh_pco->memcpy(rh_base + rh_off_pout + r0 * D * 4, c.acc,
+                                   (size_t)n * D * 4)) == 0;
             c.x = x0, c.acc = a0, c.rw = w0, c.ridx = i0;
         }
         if (!ok || DPCT_CHECK_ERROR(rh_pco->wait()) != 0) {
