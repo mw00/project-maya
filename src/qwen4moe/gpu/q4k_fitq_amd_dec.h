@@ -291,18 +291,39 @@ Q4_DEV void q4k_fitq_amd_plain8_rot1(const q4_item & it, const q4a_fitq_amd_dec 
 // Shared packed trellis dp4a inner loop parameterized by code, TC, and K-group stride (KG_STEP = 2 or 4).
 // Wave-uniform kt layout: all lanes in a wave share the same kt, enabling scalar broadcast of xq!
 
+#if defined(__HIP_DEVICE_COMPILE__)
+using q4_amd_gptr_u32 = const uint32_t __attribute__((address_space(1))) *;
+Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
+    return reinterpret_cast<q4_amd_gptr_u32>(reinterpret_cast<uintptr_t>(p));
+}
+#else
+using q4_amd_gptr_u32 = const uint32_t *;
+Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
+    return reinterpret_cast<const uint32_t *>(p);
+}
+#endif
+
 template <int CODE, int TC, int KG_STEP>
-Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, int32_t kg, int32_t rr, int32_t kt0,
-                                          int32_t kt1, const int32_t * xq_base, int32_t k4_str, int32_t tc_n,
+Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, int32_t kg_in, int32_t rr, int32_t kt0_in,
+                                          int32_t kt1_in, const int32_t * xq_base, int32_t k4_str_in, int32_t tc_n_in,
                                           int32_t (&acc)[TC]) {
+    // Wave-uniform scalars: Q4_WARP (32 or 64) divides 128, so every lane in a wave shares identical
+    // (kg, kt0, kt1, tc_n, k4_str). Promoting them to SGPRs turns xq loads into s_load_b128 (scalar L0
+    // cache on lgkmcnt, NOT vmcnt), while global address_space(1) keeps weight prefetches on global_load
+    // (vmcnt ONLY, never lgkmcnt) so prefetches stay in flight across decode + v_dot4!
+    const int32_t kg     = __builtin_amdgcn_readfirstlane(kg_in);
+    const int32_t kt0    = __builtin_amdgcn_readfirstlane(kt0_in);
+    const int32_t kt1    = __builtin_amdgcn_readfirstlane(kt1_in);
+    const int32_t k4_str = __builtin_amdgcn_readfirstlane(k4_str_in);
+    const int32_t tc_n   = __builtin_amdgcn_readfirstlane(tc_n_in);
     if constexpr (TC <= 4 && (CODE == 4 || CODE == 5 || CODE == 6)) {
         // 2-stage software pipeline for TC<=4 Q3+fine codes: prefetch next K-tile words before decoding current tile
-        // to overlap 300-cycle DRAM latency with the 8-mul trellis decode ALU.
+        // to overlap DRAM latency with the 8-mul trellis decode ALU.
         int32_t kt = kt0 + kg;
         if (kt >= kt1) {
             return;
         }
-        auto load_raw = [&](const uint32_t * w, uint32_t & c0, uint32_t & c1, uint32_t & f0, uint32_t & f1,
+        auto load_raw = [&](q4_amd_gptr_u32 w, uint32_t & c0, uint32_t & c1, uint32_t & f0, uint32_t & f1,
                             uint32_t & f2) {
             c0 = w[(rr - 1) & 15];
             c1 = w[rr];
@@ -311,10 +332,10 @@ Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, i
                 f1 = 0u;
                 f2 = 0u;
             } else if constexpr (CODE == 5) {
-                const uint32_t * wf = w + 16 + 3 * (rr >> 1);
-                f0                  = wf[0];
-                f1                  = wf[1];
-                f2                  = (rr & 1) ? wf[2] : 0u;
+                q4_amd_gptr_u32 wf = w + 16 + 3 * (rr >> 1);
+                f0                 = wf[0];
+                f1                 = wf[1];
+                f2                 = (rr & 1) ? wf[2] : 0u;
             } else {
                 f0 = w[16 + (rr << 1)];
                 f1 = w[16 + (rr << 1) + 1];
@@ -366,13 +387,19 @@ Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, i
         };
 
         uint32_t c0, c1, f0, f1, f2;
-        load_raw(reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb), c0, c1, f0, f1, f2);
+        load_raw(q4_amd_as_global_u32(streams + (uint64_t) kt * (uint64_t) tb), c0, c1, f0, f1, f2);
         for (; kt < kt1; kt += KG_STEP) {
             const int32_t kn = kt + KG_STEP;
             uint32_t      nc0 = 0u, nc1 = 0u, nf0 = 0u, nf1 = 0u, nf2 = 0u;
             if (kn < kt1) {
-                load_raw(reinterpret_cast<const uint32_t *>(streams + (uint64_t) kn * (uint64_t) tb), nc0, nc1, nf0,
-                         nf1, nf2);
+                load_raw(q4_amd_as_global_u32(streams + (uint64_t) kn * (uint64_t) tb), nc0, nc1, nf0, nf1, nf2);
+            }
+            const int32_t k4 = kt << 2;
+            int4          xv_buf[TC];
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    xv_buf[ti] = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_str + k4);
+                }
             }
             uint32_t q0, q1, q2, q3;
             decode_raw(c0, c1, f0, f1, f2, q0, q1, q2, q3);
@@ -380,26 +407,15 @@ Q4_DEV void q4k_fitq_amd_packed_dp4a_loop(const uint8_t * streams, int32_t tb, i
             const int32_t qs1 = (int32_t) (q1 ^ 0x80808080u);
             const int32_t qs2 = (int32_t) (q2 ^ 0x80808080u);
             const int32_t qs3 = (int32_t) (q3 ^ 0x80808080u);
-            const int32_t k4  = kt << 2;
-            if constexpr (TC == 1) {
-                const int4 xv = *reinterpret_cast<const int4 *>(xq_base + k4);
-                int32_t    s  = acc[0];
-                s             = q4_dp4a(qs0, xv.x, s);
-                s             = q4_dp4a(qs1, xv.y, s);
-                s             = q4_dp4a(qs2, xv.z, s);
-                s             = q4_dp4a(qs3, xv.w, s);
-                acc[0]        = s;
-            } else {
-                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
-                    if (ti < tc_n) {
-                        const int4 xv = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_str + k4);
-                        int32_t    s  = acc[ti];
-                        s             = q4_dp4a(qs0, xv.x, s);
-                        s             = q4_dp4a(qs1, xv.y, s);
-                        s             = q4_dp4a(qs2, xv.z, s);
-                        s             = q4_dp4a(qs3, xv.w, s);
-                        acc[ti]       = s;
-                    }
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    const int4 xv = xv_buf[ti];
+                    int32_t    s  = acc[ti];
+                    s             = q4_dp4a(qs0, xv.x, s);
+                    s             = q4_dp4a(qs1, xv.y, s);
+                    s             = q4_dp4a(qs2, xv.z, s);
+                    s             = q4_dp4a(qs3, xv.w, s);
+                    acc[ti]       = s;
                 }
             }
             c0 = nc0; c1 = nc1; f0 = nf0; f1 = nf1; f2 = nf2;
