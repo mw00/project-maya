@@ -141,7 +141,7 @@ Q4_DEV void q4k_tc_x_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
     const int     ldk    = a.ldk;
     const float * src    = a.x + (int64_t) t * a.ldx;
     uint16_t *    dst    = a.x16 + (int64_t) t * ldk;
-    uint16_t *    dst_lo = SPLIT ? (a.x16_lo + (int64_t) t * ldk) : nullptr;
+    [[maybe_unused]] uint16_t * dst_lo = SPLIT ? (a.x16_lo + (int64_t) t * ldk) : nullptr;
     float *       sm     = q4_lds_take<float>(lds, 16);
 
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -468,7 +468,7 @@ Q4_DEV void q4k_tc_w_to_f16(const q4_item & it, unsigned char * lds, const q4a_t
     const int       ldk    = a.ldk;
     const uint8_t * row    = base + (uint64_t) (a.row_off + rl) * a.w.row_bytes;
     uint16_t *      dst    = a.w16 + (int64_t) rl * ldk;
-    uint16_t *      dst_lo = SPLIT ? (a.w16_lo + (int64_t) rl * ldk) : nullptr;
+    [[maybe_unused]] uint16_t * dst_lo = SPLIT ? (a.w16_lo + (int64_t) rl * ldk) : nullptr;
     float *         sm     = q4_lds_take<float>(lds, 16);
 
     if constexpr (TYPE == q4::T_F16) {
