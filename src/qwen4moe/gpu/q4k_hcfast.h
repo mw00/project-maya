@@ -919,10 +919,175 @@ inline bool q4g_hc_up_mix_bf16_v2_supported(const q4a_hc_mix & a, size_t smem_pe
     return true;
 }
 
+// Dense 8-bit group-128 HC up-mix (T_I8G128, MAYA_Q4_GPU_DENSE8=on, OFF by default):
+// One 32-lane sub-group per output element (4 streams x 8 lanes/stream). Issues both 16B weight loads and
+// both group scales up front before cooperatively quantising lo[0..T-1][0..255] into T_I8G128 in shared memory.
+// Exact int32 group dot products with ascending FMA order; keeps xn in full FP32. Invariant to T and n_cu.
+Q4_DEV float q4h_finite_f32(float v) {
+    const uint32_t u = q4_as_u32(v);
+    return ((u & 0x7f800000u) == 0x7f800000u) ? 0.0f : v;
+}
+
+Q4_DEV float q4h_abs_f32(float v) {
+    return q4_as_f32(q4_as_u32(v) & 0x7fffffffu);
+}
+
+Q4_DEV int32_t q4h_quant_rne_i8(float v) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    float q = rintf(v);
+#else
+    float q = std::nearbyintf(v);
+#endif
+    if (q > 127.0f) {
+        q = 127.0f;
+    } else if (q < -127.0f) {
+        q = -127.0f;
+    }
+    return (int32_t) q;
+}
+
+Q4_DEV uint32_t q4h_pack4_i8(float v0, float v1, float v2, float v3, float inv) {
+    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) q4h_quant_rne_i8(v0 * inv);
+    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) q4h_quant_rne_i8(v1 * inv);
+    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) q4h_quant_rne_i8(v2 * inv);
+    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) q4h_quant_rne_i8(v3 * inv);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+template <int NT, int TC>
+Q4_DEV void q4k_hc_up_mix_i8g128(const q4_item & it, unsigned char * lds, const q4a_hc_mix & a) {
+    static_assert(NT == 128 || NT == 256, "q4k_hc_up_mix_i8g128: NT is 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_hc_up_mix_i8g128: TC is 1, 2, 4 or 8");
+    constexpr int  W      = NT / 32;
+    const int      tid    = it.tid();
+    const int      g32    = tid >> 5;
+    const int      lane32 = tid & 31;
+    const int      s      = lane32 >> 3;
+    const int      l8     = lane32 & 7;
+    const int      ch     = it.bx() * W + g32;
+    const bool     live   = ch < a.n_embd;
+    const int      n_in   = a.w_up.n_in;
+    const int      ng     = n_in >> 7;
+    const uint64_t xrb    = q4_i8g128_row_bytes(n_in);
+
+    // Phase 0: issue both 16B weight loads and both scales up front for n_in == 256 (ng == 2) before barrier.
+    q4f_w4 w0{}, w1{};
+    float  sw0 = 0.0f, sw1 = 0.0f;
+    if (live && ng == 2) {
+        const uint8_t * row = a.w_up.data + (uint64_t) (s * a.n_embd + ch) * a.w_up.row_bytes;
+        const float *   wsc = reinterpret_cast<const float *>(row + 256);
+        w0                  = q4h_ld16_g(row + l8 * 16);
+        w1                  = q4h_ld16_g(row + 128 + l8 * 16);
+        sw0                 = wsc[0];
+        sw1                 = wsc[1];
+    }
+
+    // Phase 1: cooperatively quantise lo[0..a.T-1][0..n_in-1] into T_I8G128 in shared memory.
+    const int n_tg = a.T * ng;
+    for (int tg = g32; tg < n_tg; tg += W) {
+        const int     t   = tg / ng;
+        const int     g   = tg - t * ng;
+        const float * lp  = a.lo + (int64_t) t * a.ldl + g * 128 + 4 * lane32;
+        const bool    a16 = ((uintptr_t) lp & 15u) == 0u;
+        float         v0, v1, v2, v3;
+        q4h_ld4(lp, a16, v0, v1, v2, v3);
+        v0 = q4h_finite_f32(v0);
+        v1 = q4h_finite_f32(v1);
+        v2 = q4h_finite_f32(v2);
+        v3 = q4h_finite_f32(v3);
+        float mx = q4_max(q4_max(q4h_abs_f32(v0), q4h_abs_f32(v1)), q4_max(q4h_abs_f32(v2), q4h_abs_f32(v3)));
+        Q4_UNROLL
+        for (int off = 16; off >= 1; off >>= 1) {
+            mx = q4_max(mx, q4_shfl_xor(it, mx, off));
+        }
+        const float sc  = mx / 127.0f;
+        const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
+        uint8_t *   yr  = lds + (uint64_t) t * xrb;
+        reinterpret_cast<uint32_t *>(yr)[g * 32 + lane32] = q4h_pack4_i8(v0, v1, v2, v3, inv);
+        if (lane32 == 0) {
+            reinterpret_cast<float *>(yr + n_in)[g] = sc;
+        }
+    }
+    q4_sync(it);
+
+    // Phase 2: per token, exact int32 group dots + ascending FMA + sigmoid-gated FP32 stream mix.
+    const uint8_t * row_g = live ? (a.w_up.data + (uint64_t) (s * a.n_embd + ch) * a.w_up.row_bytes) : nullptr;
+    const float *   wsc_g = live ? reinterpret_cast<const float *>(row_g + n_in) : nullptr;
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        const uint8_t * xr   = lds + (uint64_t) t * xrb;
+        const float *   xsc  = reinterpret_cast<const float *>(xr + n_in);
+        float           gate = 0.0f;
+        if (ng == 2) {
+            int32_t i0 = 0, i1 = 0;
+            if (live && (TC == 1 || t < a.T)) {
+                const q4f_w4 x0 = q4f_ld16(xr + l8 * 16);
+                const q4f_w4 x1 = q4f_ld16(xr + 128 + l8 * 16);
+                i0              = q4_dp4a((int) w0.v[0], (int) x0.v[0], i0);
+                i0              = q4_dp4a((int) w0.v[1], (int) x0.v[1], i0);
+                i0              = q4_dp4a((int) w0.v[2], (int) x0.v[2], i0);
+                i0              = q4_dp4a((int) w0.v[3], (int) x0.v[3], i0);
+                i1              = q4_dp4a((int) w1.v[0], (int) x1.v[0], i1);
+                i1              = q4_dp4a((int) w1.v[1], (int) x1.v[1], i1);
+                i1              = q4_dp4a((int) w1.v[2], (int) x1.v[2], i1);
+                i1              = q4_dp4a((int) w1.v[3], (int) x1.v[3], i1);
+            }
+            i0 = i0 + q4_shfl_xor(it, i0, 4);
+            i0 = i0 + q4_shfl_xor(it, i0, 2);
+            i0 = i0 + q4_shfl_xor(it, i0, 1);
+            i1 = i1 + q4_shfl_xor(it, i1, 4);
+            i1 = i1 + q4_shfl_xor(it, i1, 2);
+            i1 = i1 + q4_shfl_xor(it, i1, 1);
+            if (live && (TC == 1 || t < a.T)) {
+                gate = q4_fma((float) i0, sw0 * xsc[0], 0.0f);
+                gate = q4_fma((float) i1, sw1 * xsc[1], gate);
+            }
+        } else {
+            for (int g = 0; g < ng; ++g) {
+                int32_t ig = 0;
+                if (live && (TC == 1 || t < a.T)) {
+                    const q4f_w4 wg = q4h_ld16_g(row_g + g * 128 + l8 * 16);
+                    const q4f_w4 xg = q4f_ld16(xr + g * 128 + l8 * 16);
+                    ig              = q4_dp4a((int) wg.v[0], (int) xg.v[0], ig);
+                    ig              = q4_dp4a((int) wg.v[1], (int) xg.v[1], ig);
+                    ig              = q4_dp4a((int) wg.v[2], (int) xg.v[2], ig);
+                    ig              = q4_dp4a((int) wg.v[3], (int) xg.v[3], ig);
+                }
+                ig = ig + q4_shfl_xor(it, ig, 4);
+                ig = ig + q4_shfl_xor(it, ig, 2);
+                ig = ig + q4_shfl_xor(it, ig, 1);
+                if (live && (TC == 1 || t < a.T)) {
+                    gate = q4_fma((float) ig, wsc_g[g] * xsc[g], gate);
+                }
+            }
+        }
+        float v = 0.0f;
+        if (live && l8 == 0 && (TC == 1 || t < a.T)) {
+            v = a.xn[(int64_t) t * a.ldx + (int64_t) s * a.n_embd + ch] * q4x_sigmoid(gate * a.w_up.scale);
+        }
+        v = v + q4_shfl_xor(it, v, 8);
+        v = v + q4_shfl_xor(it, v, 16);
+        if (live && lane32 == 0 && (TC == 1 || t < a.T)) {
+            a.mixed[(int64_t) t * a.ldm + ch] = v * 0.25f;
+        }
+    }
+}
+
+inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per_block = 0) {
+    if (a.w_up.type != q4::T_I8G128 || a.T < 1 || a.T > 8 || a.hc != 4 || a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0 ||
+        a.n_embd <= 0 || a.w_up.data == nullptr || a.xn == nullptr || a.lo == nullptr || a.mixed == nullptr) {
+        return false;
+    }
+    const int    tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const size_t lds = (size_t) tc * (size_t) q4_i8g128_row_bytes(a.w_up.n_in);
+    return smem_per_block == 0 || lds <= smem_per_block;
+}
+
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
 void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
+void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
 #if defined(Q4_GPU_CUDA)
 inline bool q4g_hc_rank256_supported(const q4a_hc_mix & a) {
     return a.T >= 1 && a.T <= 8 && a.hc == 4 && a.w_up.n_in == 256 && a.n_embd > 0 && a.n_embd % 4 == 0 &&

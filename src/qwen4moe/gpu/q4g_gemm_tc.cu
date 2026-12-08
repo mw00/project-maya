@@ -226,6 +226,9 @@ template <bool SPLIT> void q4g_tc_dequant_w(q4g_stream_t s, const q4a_tc_w & wa)
         break;
         Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
+        case q4::T_I8G128:
+            k = &q4k_tc_w_entry<Q4_TC_NT, q4::T_I8G128, SPLIT>;
+            break;
         default:
             throw q4::error("q4g_gemm_tc: no decoder for type " + std::to_string(wa.w.type));
     }
@@ -832,6 +835,8 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
 void q4g_gemm_tc_check() {
     q4g_check_kernel(&q4k_tc_x_entry<Q4_TC_NT, true>, Q4_TC_NT, "q4k_tc_x_to_f16<256, true>");
     q4g_check_kernel(&q4k_tc_hcmix_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
+    q4g_check_kernel(&q4k_tc_w_entry<Q4_TC_NT, q4::T_I8G128, false>, Q4_TC_NT, "q4k_tc_w<I8G128, false>");
+    q4g_check_kernel(&q4k_tc_w_entry<Q4_TC_NT, q4::T_I8G128, true>, Q4_TC_NT, "q4k_tc_w<I8G128, true>");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_tc_hgemm_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm<64,64>");
     if (q4g_tc_ampere_supported()) {

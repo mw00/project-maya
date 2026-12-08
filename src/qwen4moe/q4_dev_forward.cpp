@@ -326,8 +326,8 @@ struct runner {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc, nullptr,
                q4fast_hc);
             did_inj = true;
-        } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr && down.type == q4::T_BF16 &&
-                   inj.type == q4::T_BF16) {
+        } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr &&
+                   down.type == inj.type && (down.type == q4::T_BF16 || down.type == q4::T_I8G128)) {
             q4a_mm di2[2] = {mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo), mka(inj, B(B_XN), d.D, Tn, inject, d.hc)};
             di2[0].epi    = q4_epi_scale_silu_lo;
             di2[0].alpha  = inv_hc;
@@ -426,11 +426,12 @@ struct runner {
     // ---- gated DeltaNet (G9's kernels; q4_ref.cpp gdn_layer)
     void gdn(int il, const q4w_layer & L) {
         const int64_t ldq = d.cd + d.vd, ldb = 2 * d.Hv;
+        auto is_dense_fast = [](uint32_t t) { return t == q4::T_BF16 || t == q4::T_I8G128; };
         if (L.qkvz.data != nullptr) {
             mmc(q4fast_gdn, L.qkvz, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
             if (L.ba.data != nullptr) {
                 mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
-            } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16) {
+            } else if (f.kernels2 && f.fast != 0 && L.beta.type == L.alpha.type && is_dense_fast(L.beta.type)) {
                 q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
                                  mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
                 mm_multi(q4fast_gdn, ba2, 2);
@@ -439,8 +440,8 @@ struct runner {
                 mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
             }
         } else if (f.kernels2 && f.fast != 0 && L.ba.data == nullptr && T > 8 &&
-                   L.qkv.type == q4::T_BF16 && L.z.type == q4::T_BF16 &&
-                   L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16) {
+                   is_dense_fast(L.qkv.type) && is_dense_fast(L.z.type) &&
+                   is_dense_fast(L.beta.type) && is_dense_fast(L.alpha.type)) {
             q4a_mm qzba[4] = {mka(L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq),
                               mka(L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq),
                               mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
@@ -451,7 +452,7 @@ struct runner {
             mmc(q4fast_gdn, L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq);
             if (L.ba.data != nullptr) {
                 mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
-            } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16 && T <= 8) {
+            } else if (f.kernels2 && f.fast != 0 && L.beta.type == L.alpha.type && is_dense_fast(L.beta.type) && T <= 8) {
                 q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
                                  mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
                 mm_multi(q4fast_gdn, ba2, 2);
@@ -630,10 +631,11 @@ struct runner {
                 throw error("GPU backend: a shared expert without its gate or gate projection is not built");
             }
             const int64_t nsh = L.up_sh.n_out;
-            if (f.kernels2 && f.fast != 0 && T <= 8 && L.gate_inp.type == q4::T_BF16 &&
-                L.shexp_gate_inp.type == q4::T_BF16 && L.gate_sh.type == q4::T_BF16 && L.up_sh.type == q4::T_BF16 &&
-                L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E && L.gate_sh.n_in == d.E &&
-                L.up_sh.n_in == d.E) {
+            if (f.kernels2 && f.fast != 0 && T <= 8 &&
+                (L.gate_inp.type == q4::T_BF16 || L.gate_inp.type == q4::T_I8G128) &&
+                L.shexp_gate_inp.type == L.gate_inp.type && L.gate_sh.type == L.gate_inp.type &&
+                L.up_sh.type == L.gate_inp.type && L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E &&
+                L.gate_sh.n_in == d.E && L.up_sh.n_in == d.E) {
                 q4a_mm rg_gu[4] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
                                    mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1),
                                    mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),

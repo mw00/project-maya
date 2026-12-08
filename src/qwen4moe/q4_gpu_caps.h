@@ -97,6 +97,15 @@ inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool re
     return is_fitq;
 }
 
+// Reads MAYA_Q4_GPU_DENSE8 (off | on). Default is off; never active under --repeatable.
+inline bool q4_gpu_dense8_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_DENSE8");
+    if (e == nullptr || *e == '\0') {
+        return false;
+    }
+    return std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0;
+}
+
 // Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),
 // "0" / "off" -> 0 (disabled, always full n_vocab), positive N -> explicit prefix length.
 inline int32_t q4_gpu_draft_vocab_env() {

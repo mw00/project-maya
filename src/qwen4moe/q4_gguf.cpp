@@ -251,11 +251,20 @@ const char * type_name(uint32_t type) {
     if (type == T_FITQ_TABLE) {
         return "fitq_table";
     }
+    if (type == T_I8G128) {
+        return "i8g128";
+    }
     const type_info * ti = get_type_info(type);
     return ti ? ti->name : "unknown";
 }
 
 uint64_t row_bytes(uint32_t type, int64_t ne0) {
+    if (type == T_I8G128) {
+        if (ne0 < 0 || (ne0 % 128) != 0) {
+            throw error(fmt("a row of %" PRId64 " elements is not a multiple of 128 for i8g128", ne0));
+        }
+        return q4_i8g128_row_bytes(ne0);
+    }
     const type_info * ti = get_type_info(type);
     if (!ti) {
         throw error(fmt("unknown tensor type %u", type));

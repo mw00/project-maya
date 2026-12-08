@@ -1500,6 +1500,214 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->release(0, dm1, q4_mem::device);
         ops->release(0, dm2, q4_mem::device);
     }
+
+    // DENSE8 (T_I8G128): default OFF when MAYA_Q4_GPU_DENSE8 is unset, plus bit-exact n_cu=36 vs 170 and T=1 vs T=4
+    // parity for both q4g_dec_i8g128 and q4g_hc_up_mix_i8g128.
+    if (std::getenv("MAYA_Q4_GPU_DENSE8") == nullptr) {
+        CHECK(!q4_gpu_dense8_env(), "DENSE8: MAYA_Q4_GPU_DENSE8 must default to off");
+    }
+    auto quant_bf16_to_i8g128 = [](const std::vector<uint16_t> & hw, int64_t n_out, int64_t n_in) {
+        const uint64_t       rb = q4_i8g128_row_bytes(n_in);
+        std::vector<uint8_t> out((size_t) n_out * (size_t) rb, 0u);
+        const int64_t        ng = n_in / 128;
+        for (int64_t r = 0; r < n_out; ++r) {
+            uint8_t *      dst = out.data() + (size_t) r * (size_t) rb;
+            int8_t *       qs  = reinterpret_cast<int8_t *>(dst);
+            float *        sc  = reinterpret_cast<float *>(dst + n_in);
+            const uint16_t * sr = hw.data() + (size_t) r * (size_t) n_in;
+            for (int64_t g = 0; g < ng; ++g) {
+                float amax = 0.0f;
+                float fv[128];
+                for (int i = 0; i < 128; ++i) {
+                    const uint32_t u = (uint32_t) sr[g * 128 + i] << 16;
+                    std::memcpy(&fv[i], &u, 4);
+                    const float a = std::fabs(fv[i]);
+                    if (a > amax) {
+                        amax = a;
+                    }
+                }
+                const float s   = amax > 0.0f ? amax / 127.0f : 0.0f;
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                sc[g]           = s;
+                for (int i = 0; i < 128; ++i) {
+                    int q = (int) std::nearbyintf(fv[i] * inv);
+                    if (q < -127) {
+                        q = -127;
+                    } else if (q > 127) {
+                        q = 127;
+                    }
+                    qs[g * 128 + i] = (int8_t) q;
+                }
+            }
+        }
+        return out;
+    };
+    auto * gops = dynamic_cast<q4g_ops_base *>(ops.get());
+    if (gops != nullptr) {
+        const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+        const int          N_OUT = 128, N_IN = 256, T = 4;
+        std::vector<uint16_t> hw((size_t) N_OUT * (size_t) N_IN);
+        std::vector<float>    hx((size_t) T * (size_t) N_IN);
+        for (uint16_t & v : hw) {
+            v = to_bf16(next() * 0.25f);
+        }
+        for (float & v : hx) {
+            v = next();
+        }
+        const std::vector<uint8_t> hq = quant_bf16_to_i8g128(hw, N_OUT, N_IN);
+        const uint64_t             rb = q4_i8g128_row_bytes(N_IN);
+        auto * dwb = static_cast<uint8_t *>(ops->alloc(0, hw.size() * 2, q4_mem::device));
+        auto * dwq = static_cast<uint8_t *>(ops->alloc(0, hq.size(), q4_mem::device));
+        auto * dx  = static_cast<float *>(ops->alloc(0, hx.size() * 4, q4_mem::device));
+        auto * dxq = static_cast<uint8_t *>(ops->alloc(0, (size_t) T * (size_t) rb, q4_mem::device));
+        auto * dy0 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) N_OUT * 4, q4_mem::device));
+        auto * dy1 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) N_OUT * 4, q4_mem::device));
+        auto * dy2 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) N_OUT * 4, q4_mem::device));
+        ops->copy(L, dwb, hw.data(), hw.size() * 2);
+        ops->copy(L, dwq, hq.data(), hq.size());
+        ops->copy(L, dx, hx.data(), hx.size() * 4);
+
+        q4a_mm aref{};
+        aref.w.data      = dwb;
+        aref.w.type      = q4::T_BF16;
+        aref.w.n_out     = N_OUT;
+        aref.w.n_in      = N_IN;
+        aref.w.row_bytes = (uint64_t) N_IN * 2u;
+        aref.x           = dx;
+        aref.ldx         = N_IN;
+        aref.y           = dy0;
+        aref.ldy         = N_OUT;
+        aref.T           = T;
+        fb->set_fast(false);
+        fb->set_kernels2(false);
+        ops->mm(L, aref);
+        std::vector<float> ref((size_t) T * (size_t) N_OUT);
+        ops->copy(L, ref.data(), dy0, ref.size() * 4);
+
+        q4a_mm aq      = aref;
+        aq.w.data      = dwq;
+        aq.w.type      = q4::T_I8G128;
+        aq.w.row_bytes = rb;
+        q4g_quant_i8g128(st, dx, N_IN, T, N_IN, dxq);
+        aq.y = dy1;
+        q4g_dec_i8g128(st, aq, dxq, 36);
+        aq.y = dy2;
+        q4g_dec_i8g128(st, aq, dxq, 170);
+        std::vector<float> y36(ref.size()), y170(ref.size());
+        ops->copy(L, y36.data(), dy1, ref.size() * 4);
+        ops->copy(L, y170.data(), dy2, ref.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(y36.data(), y170.data(), ref.size() * 4) == 0,
+              "dec_i8g128: n_cu=36 vs 170 must be bit-identical");
+        double max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs((double) y36[i] - (double) ref[i]);
+            max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            sum_sq += d * d;
+            ref_sq += (double) ref[i] * (double) ref[i];
+        }
+        const double rms_rel = std::sqrt(sum_sq / std::max(1.0, ref_sq));
+        CHECK(rms_rel <= 1e-2 && max_rel <= 4e-2, "dec_i8g128: rms_rel %.3e max_rel %.3e", rms_rel, max_rel);
+        q4a_mm aq1 = aq;
+        aq1.T      = 1;
+        aq1.y      = dy2;
+        q4g_dec_i8g128(st, aq1, dxq, 36);
+        std::vector<float> y1((size_t) N_OUT);
+        ops->copy(L, y1.data(), dy2, y1.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
+              "dec_i8g128: T=1 vs T=4 tok0 must be bit-identical");
+
+        ops->release(0, dwb, q4_mem::device);
+        ops->release(0, dwq, q4_mem::device);
+        ops->release(0, dx, q4_mem::device);
+        ops->release(0, dxq, q4_mem::device);
+        ops->release(0, dy0, q4_mem::device);
+        ops->release(0, dy1, q4_mem::device);
+        ops->release(0, dy2, q4_mem::device);
+
+        const int E = 128, R = 256, HC = 4;
+        std::vector<uint16_t> hhw((size_t) HC * (size_t) E * (size_t) R);
+        std::vector<float>    hlo((size_t) T * (size_t) R);
+        std::vector<float>    hxn((size_t) T * (size_t) HC * (size_t) E);
+        for (uint16_t & v : hhw) {
+            v = to_bf16(next() * 0.25f);
+        }
+        for (float & v : hlo) {
+            v = next();
+        }
+        for (float & v : hxn) {
+            v = next();
+        }
+        const std::vector<uint8_t> hhq = quant_bf16_to_i8g128(hhw, HC * E, R);
+        const uint64_t             hrb = q4_i8g128_row_bytes(R);
+        auto * hdw  = static_cast<uint8_t *>(ops->alloc(0, hhw.size() * 2, q4_mem::device));
+        auto * hdwq = static_cast<uint8_t *>(ops->alloc(0, hhq.size(), q4_mem::device));
+        auto * dlo  = static_cast<float *>(ops->alloc(0, hlo.size() * 4, q4_mem::device));
+        auto * dxn  = static_cast<float *>(ops->alloc(0, hxn.size() * 4, q4_mem::device));
+        auto * dm0  = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        auto * dm1  = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        auto * dm2  = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        ops->copy(L, hdw, hhw.data(), hhw.size() * 2);
+        ops->copy(L, hdwq, hhq.data(), hhq.size());
+        ops->copy(L, dlo, hlo.data(), hlo.size() * 4);
+        ops->copy(L, dxn, hxn.data(), hxn.size() * 4);
+        q4a_hc hh{};
+        hh.mix.w_up.data      = hdw;
+        hh.mix.w_up.type      = q4::T_BF16;
+        hh.mix.w_up.n_out     = HC * E;
+        hh.mix.w_up.n_in      = R;
+        hh.mix.w_up.row_bytes = (uint64_t) R * 2u;
+        hh.mix.w_up.scale     = 1.0f;
+        hh.mix.xn             = dxn;
+        hh.mix.ldx            = HC * E;
+        hh.mix.lo             = dlo;
+        hh.mix.ldl            = R;
+        hh.mix.mixed          = dm0;
+        hh.mix.ldm            = E;
+        hh.mix.T              = T;
+        hh.mix.hc             = HC;
+        hh.mix.n_embd         = E;
+        ops->hc_up_mix(L, hh);
+        std::vector<float> href((size_t) T * (size_t) E);
+        ops->copy(L, href.data(), dm0, href.size() * 4);
+        q4a_hc_mix mq      = hh.mix;
+        mq.w_up.data       = hdwq;
+        mq.w_up.type       = q4::T_I8G128;
+        mq.w_up.row_bytes  = hrb;
+        mq.mixed           = dm1;
+        q4g_hc_up_mix_i8g128(st, mq, 36);
+        mq.mixed = dm2;
+        q4g_hc_up_mix_i8g128(st, mq, 170);
+        std::vector<float> hm36(href.size()), hm170(href.size());
+        ops->copy(L, hm36.data(), dm1, href.size() * 4);
+        ops->copy(L, hm170.data(), dm2, href.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(hm36.data(), hm170.data(), href.size() * 4) == 0,
+              "hc_up_mix_i8g128: n_cu=36 vs 170 must be bit-identical");
+        double hrel = 0.0;
+        for (size_t i = 0; i < href.size(); ++i) {
+            const double d = std::fabs((double) hm36[i] - (double) href[i]);
+            hrel           = std::max(hrel, d / std::max(1.0, std::fabs((double) href[i])));
+        }
+        CHECK(hrel <= 2e-2, "hc_up_mix_i8g128: max_rel %.3e > 2e-2", hrel);
+        q4a_hc_mix mq1 = mq;
+        mq1.T          = 1;
+        mq1.mixed      = dm2;
+        q4g_hc_up_mix_i8g128(st, mq1, 36);
+        std::vector<float> hm1((size_t) E);
+        ops->copy(L, hm1.data(), dm2, hm1.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(hm1.data(), hm36.data(), hm1.size() * 4) == 0,
+              "hc_up_mix_i8g128: T=1 vs T=4 tok0 must be bit-identical");
+        ops->release(0, hdw, q4_mem::device);
+        ops->release(0, hdwq, q4_mem::device);
+        ops->release(0, dlo, q4_mem::device);
+        ops->release(0, dxn, q4_mem::device);
+        ops->release(0, dm0, q4_mem::device);
+        ops->release(0, dm1, q4_mem::device);
+        ops->release(0, dm2, q4_mem::device);
+    }
     std::printf("  kernels2_gguf_zero_and_parity: ok\n");
 #else
     (void) gguf_name;
