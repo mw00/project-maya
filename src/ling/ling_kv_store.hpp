@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ling_cache.hpp"
 #include "ling_hash.hpp"
 #include "ling_kv_index.hpp"
 #include "ling_restore.hpp"
@@ -60,18 +61,20 @@ struct Options {
     std::string root;                 // segments/, ckpt/, index.db live here
     uint64_t cap_bytes = 0;           // 0 = unlimited
     size_t seg_tok = 16384;           // logical tokens per segment
+    // Volatile RAM-side holders of content-addressed blobs.  This is built from
+    // live RAM state on demand; it is never persisted in index.db, so a killed
+    // engine cannot leave stale holders behind.
+    const kv_index::RamHolderLedger* holders = nullptr;
 };
 
-// MAYA_LING_KV_SEG_TOK wins; MAYA_LING_PAGING_SEG is accepted for compatibility.
+// One logical segment size controls RAM shards, disk segments and live paging.
+// MAYA_LING_KV_SEG_TOK is the only accepted name; no legacy aliases remain.
 inline size_t segment_tokens_from_env(size_t def = 16384) {
-    const char* names[] = {"MAYA_LING_KV_SEG_TOK", "MAYA_LING_PAGING_SEG"};
-    for (const char* n : names) {
-        const char* v = std::getenv(n);
-        if (!v || !*v) continue;
+    const char* v = std::getenv("MAYA_LING_KV_SEG_TOK");
+    if (v && *v) {
         char* end = nullptr;
         const long x = std::strtol(v, &end, 10);
-        if (end == v) continue;
-        if (x >= 1024 && x <= 1048576) return (size_t) x;
+        if (end != v && x >= 1024 && x <= 1048576) return (size_t) x;
     }
     return def;
 }
@@ -107,8 +110,15 @@ inline void upsert_index(const std::string& root, const paging_restore::SegCheck
         std::chrono::system_clock::now().time_since_epoch()).count();
     row.last_used_ms = now_ms;
     row.created_ms = now_ms;
+    row.kda_hash = ck.kda_hash;
     row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
     std::error_code ec;
+    if (!row.kda_hash.empty()) {
+        const auto kp = paging_restore::kda_file(root, row.kda_hash);
+        row.kda_bytes = (uint64_t) std::filesystem::file_size(kp, ec);
+        if (ec) row.kda_bytes = 0;
+        ec.clear();
+    }
     const auto ckpt_p = std::filesystem::path(root) / "ckpt" / (rid + ".ckpt");
     const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, ec);
     row.ckpt_bytes = ec ? 0 : cb;
@@ -131,7 +141,8 @@ inline void upsert_index(const std::string& root, const paging_restore::SegCheck
     if (idx.open(root, ierr)) {
         if (!idx.upsert_ckpt(std::move(row), ierr)) {
             std::fprintf(stderr, "ling kv-store: index upsert skipped: %s\n", ierr.c_str());
-        } else if (!idx.evict(opt.cap_bytes, 0, rid, nullptr, ierr)) {
+        } else if (!idx.evict(opt.cap_bytes, 0, rid, nullptr, ierr,
+                              nullptr, nullptr, opt.holders)) {
             std::fprintf(stderr, "ling kv-store: index evict skipped: %s\n", ierr.c_str());
         }
     }
@@ -142,12 +153,15 @@ inline void upsert_index(const std::string& root, const paging_restore::SegCheck
 // checkpoints and their unreferenced shards, so it cannot leave stale refs.
 inline bool reserve_index_cap(const std::string& root, uint64_t cap_bytes,
                               uint64_t reserve,
-                              const std::unordered_set<std::string>& protect,
+                              const std::unordered_set<std::string>& inflight_segs,
+                              const std::unordered_set<std::string>& inflight_kdas,
+                              const kv_index::RamHolderLedger* holders,
                               std::string& err) {
     if (cap_bytes == 0 || reserve == 0) return true;
     kv_index::Db idx;
     if (!idx.open(root, err)) return false;
-    return idx.evict(cap_bytes, reserve, std::string(), nullptr, err, &protect);
+    return idx.evict(cap_bytes, reserve, std::string(), nullptr, err,
+                     &inflight_segs, &inflight_kdas, holders);
 }
 
 // Conservative ckpt-file size estimate used for cap reservation only; the real
@@ -166,6 +180,27 @@ inline uint64_t checkpoint_reserve_bytes(const sys::RestoreSnapshotData& snap,
     add(ex.key.model_id.size() + ex.key.quant_tag.size() + ex.key.engine_version.size());
     return b;
 }
+
+// Register a segment that was spilled from RAM before its checkpoint exists.
+// Without this row the cap cannot see the file and may over-evict other blobs.
+inline bool note_spilled_segment(const std::string& root, const std::string& hash,
+                                 uint64_t bytes, std::string& err,
+                                 bool* inserted = nullptr) {
+    kv_index::Db idx;
+    if (!idx.open(root, err)) return false;
+    const bool existed = idx.seg_exists(hash, err);
+    if (!err.empty()) return false;
+    if (inserted) *inserted = !existed;
+    return idx.upsert_seg(hash, bytes, err);
+}
+
+inline bool forget_spilled_segment(const std::string& root, const std::string& hash,
+                                   std::string& err) {
+    kv_index::Db idx;
+    if (!idx.open(root, err)) return false;
+    return idx.delete_seg(hash, err);
+}
+
 
 inline bool ckpt_file_exists(const std::string& root, const std::string& rid) {
     std::error_code ec;
@@ -211,6 +246,26 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
             return false;
         }
     }
+
+    // v7: disk checkpoints only exist at 16K KDA block boundaries.  The KDA is
+    // written once per block and shared by every checkpoint at that boundary.
+    if (opt.seg_tok == 0 || n_tok % opt.seg_tok != 0) {
+        err = "kv-store snapshot is not at a KDA block boundary";
+        return false;
+    }
+    const std::string kda_id = paging_restore::content_kda_id(snap.states, snap.convs, ex);
+    uint64_t kda_reserve = 0;
+    if (!sys::checked_add_u64(paging_restore::kKdaFixedHeaderBytes,
+                              (uint64_t) ex.key.model_id.size() + ex.key.quant_tag.size() +
+                              ex.key.engine_version.size(), kda_reserve) ||
+        !sys::checked_add_u64(kda_reserve,
+                              (uint64_t) ex.n_kda_layers *
+                              (16ULL + ex.kda_state_bytes + ex.kda_conv_bytes), kda_reserve)) {
+        err = "kv-store KDA reserve size overflow";
+        return false;
+    }
+    if (!paging_restore::save_kda_file(opt.root, kda_id, ex, (uint32_t) n_tok,
+                                       snap.states, snap.convs, err)) return false;
 
     const size_t n_blocks = (n_tok + opt.seg_tok - 1) / opt.seg_tok;
     std::vector<std::vector<paging_restore::SegRef>> layer_segs(n_blocks);
@@ -267,11 +322,14 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
     // cold-flush failures.  Make room by evicting whole old checkpoints first,
     // then index the new checkpoint and evict again with it protected.
     uint64_t reserve = all_bytes;
-    if (!sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
+    if (!sys::checked_add_u64(reserve, kda_reserve, reserve) ||
+        !sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
         err = "kv-store checkpoint reserve size overflow";
         return false;
     }
-    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve, protect, err)) return false;
+    std::unordered_set<std::string> protect_kda{kda_id};
+    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve,
+                           protect, protect_kda, opt.holders, err)) return false;
 
     std::atomic<size_t> next_pending{0};
     std::atomic<bool> failed{false};
@@ -326,8 +384,9 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
     ck.pics = snap.pics;
     ck.rope_delta = snap.rope_delta;
     ck.kv_q8 = snap.kv_q8;
-    ck.states = snap.states;
-    ck.convs = snap.convs;
+    ck.kda_hash = kda_id;
+    ck.kda_n_tokens = (uint32_t) n_tok;
+    // v7: states/convs live in kda/<kda_id>.kda, not inline.
     ck.n_kv = (int) n_tok;
     ck.layer_segs = std::move(layer_segs);
 
@@ -377,14 +436,31 @@ inline bool save_checkpoint_refs(const sys::RestoreSnapshotData& snap,
     if (snap.tokens.empty()) { err = "kv-store snapshot has no tokens"; return false; }
     const uint32_t n_mla = ex.n_mla_layers;
     if (n_mla == 0 || layer_segs.empty()) { err = "kv-store checkpoint has no layer refs"; return false; }
+    if (opt.seg_tok == 0 || snap.tokens.size() % opt.seg_tok != 0) {
+        err = "kv-store checkpoint is not at a KDA block boundary";
+        return false;
+    }
+    const std::string kda_id = paging_restore::content_kda_id(snap.states, snap.convs, ex);
+    uint64_t kda_reserve = 0;
+    if (!sys::checked_add_u64(paging_restore::kKdaFixedHeaderBytes,
+                              (uint64_t) ex.key.model_id.size() + ex.key.quant_tag.size() +
+                              ex.key.engine_version.size(), kda_reserve) ||
+        !sys::checked_add_u64(kda_reserve,
+                              (uint64_t) ex.n_kda_layers *
+                              (16ULL + ex.kda_state_bytes + ex.kda_conv_bytes), kda_reserve)) {
+        err = "kv-store KDA reserve size overflow";
+        return false;
+    }
+    if (!paging_restore::save_kda_file(opt.root, kda_id, ex, (uint32_t) snap.tokens.size(),
+                                       snap.states, snap.convs, err)) return false;
 
     paging_restore::SegCheckpoint ck;
     ck.tokens = snap.tokens;
     ck.pics = snap.pics;
     ck.rope_delta = snap.rope_delta;
     ck.kv_q8 = snap.kv_q8;
-    ck.states = snap.states;
-    ck.convs = snap.convs;
+    ck.kda_hash = kda_id;
+    ck.kda_n_tokens = (uint32_t) snap.tokens.size();
     ck.n_kv = (int) snap.tokens.size();
     ck.layer_segs = layer_segs;
 
@@ -414,11 +490,14 @@ inline bool save_checkpoint_refs(const sys::RestoreSnapshotData& snap,
             }
         }
     }
-    if (!sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
+    if (!sys::checked_add_u64(reserve, kda_reserve, reserve) ||
+        !sys::checked_add_u64(reserve, checkpoint_reserve_bytes(snap, layer_segs, ex), reserve)) {
         err = "kv-store checkpoint reserve size overflow";
         return false;
     }
-    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve, protect, err)) return false;
+    std::unordered_set<std::string> protect_kda{kda_id};
+    if (!reserve_index_cap(opt.root, opt.cap_bytes, reserve,
+                           protect, protect_kda, opt.holders, err)) return false;
 
     const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
     const bool ckpt_existed = ckpt_file_exists(opt.root, rid);
@@ -482,7 +561,8 @@ inline bool load_catalog(const std::string& root, const sys::RestoreExpect& ex,
 // expires the block's whole checkpoint chain in SQLite and returns false.
 inline bool materialize(const std::string& root, const sys::RestoreExpect& ex,
                         const sys::RestoreSnapshotData& catalog,
-                        sys::RestoreSnapshotData& out, std::string& err) {
+                        sys::RestoreSnapshotData& out, std::string& err,
+                        const kv_index::RamHolderLedger* holders = nullptr) {
     err.clear();
     if (root.empty() || catalog.rid.empty()) { err = "kv-store catalog entry has no rid"; return false; }
     const auto path = std::filesystem::path(root) / "ckpt" / (catalog.rid + ".ckpt");
@@ -498,8 +578,11 @@ inline bool materialize(const std::string& root, const sys::RestoreExpect& ex,
     out.pics = std::move(ck.pics);
     out.rope_delta = ck.rope_delta;
     out.kv_q8 = ck.kv_q8;
-    out.states = std::move(ck.states);
-    out.convs = std::move(ck.convs);
+    if (!paging_restore::load_kda_file(root, ck.kda_hash, ex,
+                                       out.states, out.convs, err)) {
+        err = "kv-store checkpoint " + catalog.rid + " KDA: " + err;
+        return false;
+    }
     const uint32_t n_mla = ex.n_mla_layers;
     out.mla_lat.assign(n_mla, {});
     out.mla_kpe.assign(n_mla, {});
@@ -507,7 +590,7 @@ inline bool materialize(const std::string& root, const sys::RestoreExpect& ex,
     auto expire = [&](const std::string& block_id) {
         kv_index::Db idx;
         std::string ierr;
-        if (idx.open(root, ierr)) (void) idx.expire_block(block_id, ierr);
+        if (idx.open(root, ierr)) (void) idx.expire_block(block_id, ierr, holders);
     };
     sys::RestoreExpect one = ex;
     one.n_mla_layers = 1;
@@ -617,11 +700,17 @@ inline bool load(const std::string& root, const sys::RestoreExpect& ex, uint64_t
         snap.pics = std::move(ck.pics);
         snap.rope_delta = ck.rope_delta;
         snap.kv_q8 = ck.kv_q8;
-        snap.states = std::move(ck.states);
-        snap.convs = std::move(ck.convs);
         snap.mla_lat.assign(n_mla, {});
         snap.mla_kpe.assign(n_mla, {});
         bool complete = true;
+        {
+            std::string kerr;
+            if (!paging_restore::load_kda_file(root, ck.kda_hash, ex,
+                                               snap.states, snap.convs, kerr)) {
+                if (logs) logs->push_back("ling kv-store: " + kerr);
+                complete = false;
+            }
+        }
         sys::RestoreExpect one = ex;
         one.n_mla_layers = 1;
         if (!ck.layer_segs.empty()) {
@@ -698,7 +787,11 @@ inline bool touch(const std::string& root, const std::vector<int>& tokens, std::
     const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     size_t touched = 0;
-    return idx.touch(ids, now_ms, &touched, err);
+    const bool ok = idx.touch(ids, now_ms, &touched, err);
+    if (ling::cache::cache_dbg_enabled()) {
+        std::fprintf(stderr, "ling dbg kv: touch n=%zu touched=%zu\n", ids.size(), touched);
+    }
+    return ok;
 }
 
 }  // namespace ling::kv_store

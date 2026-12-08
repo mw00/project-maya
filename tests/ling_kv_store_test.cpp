@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -42,7 +43,7 @@ static RestoreExpect make_expect() {
 
 static RestoreSnapshotData make_snapshot() {
     RestoreSnapshotData s;
-    s.tokens = {1, 2, 3, 4, 5};
+    s.tokens = {1, 2, 3, 4, 5, 6};
     s.pics = {{2, 0xabc}};
     s.rope_delta = 3;
     s.kv_q8 = 2;
@@ -51,10 +52,10 @@ static RestoreSnapshotData make_snapshot() {
     s.mla_lat.resize(2);
     s.mla_kpe.resize(2);
     for (int l = 0; l < 2; ++l) {
-        s.mla_lat[(size_t) l].resize(5 * 8);
+        s.mla_lat[(size_t) l].resize(s.tokens.size() * 8);
         for (size_t i = 0; i < s.mla_lat[(size_t) l].size(); ++i)
             s.mla_lat[(size_t) l][i] = (uint8_t) (l * 17 + i);
-        s.mla_kpe[(size_t) l].resize(5 * 2);
+        s.mla_kpe[(size_t) l].resize(s.tokens.size() * 2);
         for (size_t i = 0; i < s.mla_kpe[(size_t) l].size(); ++i)
             s.mla_kpe[(size_t) l][i] = (uint16_t) (0x1000 * l + i);
     }
@@ -73,7 +74,7 @@ int main() {
     Options opt;
     opt.root = root.string();
     opt.cap_bytes = 1ULL << 20;
-    opt.seg_tok = 2;   // 5 tokens -> 3 segments (2, 2, 1)
+    opt.seg_tok = 2;   // 6 tokens -> 3 blocks (2, 2, 2) at a KDA boundary
 
     std::string err;
     if (!save(snap, ex, opt, err)) {
@@ -130,7 +131,8 @@ int main() {
     {
         auto snap2 = snap;
         snap2.tokens[4] = 9;
-        snap2.states[0][0] += 1.0f;
+        // Same KDA at the same 16K boundary: the two checkpoints must share
+        // one kda/<hash>.kda block even though their last MLA shard changes.
         for (int l = 0; l < 2; ++l) {
             auto& lat = snap2.mla_lat[(size_t) l];
             for (size_t i = 32; i < lat.size(); ++i) lat[i] = (uint8_t) (lat[i] ^ 0x5a);
@@ -146,6 +148,10 @@ int main() {
         for (const auto& de : std::filesystem::directory_iterator(root / "segments"))
             if (de.path().extension() == ".seg") ++segs2;
         assert(segs2 == 8);  // 4 reused shards + 2 new shards for the changed last block
+        size_t kdas = 0;
+        for (const auto& de : std::filesystem::directory_iterator(root / "kda"))
+            if (de.path().extension() == ".kda") ++kdas;
+        assert(kdas == 1);   // both checkpoints share the same KDA block
         for (const auto& kv : before_mtime) {
             const auto p = root / "segments" / kv.first;
             assert(std::filesystem::exists(p));
@@ -162,7 +168,7 @@ int main() {
                 assert(r.states == snap.states && r.convs == snap.convs);
             } else if (r.tokens == snap2.tokens) {
                 assert(r.mla_lat == snap2.mla_lat && r.mla_kpe == snap2.mla_kpe);
-                assert(r.states == snap2.states && r.convs == snap2.convs);
+                assert(r.states == snap.states && r.convs == snap.convs);
             } else {
                 std::cerr << "unexpected snapshot in load result\n";
                 return 1;
@@ -235,13 +241,19 @@ int main() {
         const auto flat_root = root / "flat";
         std::filesystem::create_directories(flat_root, ec);
         std::vector<uint8_t> payload;
-        if (!ling::paging_restore::pack_segment_payload(ex, snap.mla_lat, snap.mla_kpe, 5, payload, err)) {
+        if (!ling::paging_restore::pack_segment_payload(ex, snap.mla_lat, snap.mla_kpe, 6, payload, err)) {
             std::cerr << "flat pack failed: " << err << "\n";
             return 1;
         }
-        const std::string h = ling::kv_store::content_segment_id(payload, ex, 5);
-        if (!ling::paging_restore::save_segment_file(flat_root.string(), h, ex, 5, payload, err, 1ULL << 20)) {
+        const std::string h = ling::kv_store::content_segment_id(payload, ex, 6);
+        if (!ling::paging_restore::save_segment_file(flat_root.string(), h, ex, 6, payload, err, 1ULL << 20)) {
             std::cerr << "flat segment save failed: " << err << "\n";
+            return 1;
+        }
+        const std::string kda_id = ling::paging_restore::content_kda_id(snap.states, snap.convs, ex);
+        if (!ling::paging_restore::save_kda_file(flat_root.string(), kda_id, ex, 6,
+                                                snap.states, snap.convs, err)) {
+            std::cerr << "flat KDA save failed: " << err << "\n";
             return 1;
         }
         SegCheckpoint flat;
@@ -249,10 +261,10 @@ int main() {
         flat.pics = snap.pics;
         flat.rope_delta = snap.rope_delta;
         flat.kv_q8 = snap.kv_q8;
-        flat.states = snap.states;
-        flat.convs = snap.convs;
-        flat.n_kv = 5;
-        flat.segs.push_back({h, 5});
+        flat.kda_hash = kda_id;
+        flat.kda_n_tokens = 6;
+        flat.n_kv = 6;
+        flat.segs.push_back({h, 6});
         if (!ling::paging_restore::save_checkpoint_file(flat_root.string(), flat, ex, err, 1ULL << 20)) {
             std::cerr << "flat checkpoint save failed: " << err << "\n";
             return 1;
@@ -265,6 +277,62 @@ int main() {
         assert(flat_out.size() == 1 && flat_out[0].segs.size() == 1 && flat_out[0].layer_segs.empty());
     }
 
+    // KDA files carry an XXH3 over everything except the checksum field.
+    // Corrupting a payload byte must fail verification, not silently restore
+    // garbage states/convs.
+    {
+        const auto kda_bad_root = std::filesystem::temp_directory_path() / "ling-kv-store-kda-bad";
+        std::filesystem::remove_all(kda_bad_root, ec);
+        std::filesystem::copy(root, kda_bad_root,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing, ec);
+        assert(!ec);
+        const std::string kda_id = ling::paging_restore::content_kda_id(snap.states, snap.convs, ex);
+        const auto kp = kda_bad_root / "kda" / (kda_id + ".kda");
+        assert(std::filesystem::is_regular_file(kp));
+        {
+            std::fstream f(kp, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(120);  // payload, not the checksum field at offset 76
+            char c = 0;
+            f.read(&c, 1);
+            c ^= 0x5a;
+            f.clear();
+            f.seekp(120);
+            f.write(&c, 1);
+        }
+        std::vector<std::vector<float>> st, cv;
+        std::string kerr;
+        const bool ok = ling::paging_restore::load_kda_file(
+            kda_bad_root.string(), kda_id, ex, st, cv, kerr);
+        assert(!ok);
+        assert(kerr.find("checksum mismatch") != std::string::npos);
+        std::filesystem::remove_all(kda_bad_root, ec);
+    }
+
+    // A stale LPK1 file with the same content id must be replaced by an LPK2
+    // write, not silently deduped into a permanently unreadable checkpoint.
+    {
+        const auto stale_root = std::filesystem::temp_directory_path() / "ling-kv-store-stale-kda";
+        std::filesystem::remove_all(stale_root, ec);
+        std::filesystem::create_directories(stale_root / "kda", ec);
+        const std::string kda_id = ling::paging_restore::content_kda_id(snap.states, snap.convs, ex);
+        const auto kp = stale_root / "kda" / (kda_id + ".kda");
+        {
+            std::ofstream f(kp, std::ios::binary);
+            f.write("LPK1", 4);
+            const uint32_t old_ver = 1;
+            f.write((const char*) &old_ver, 4);
+        }
+        std::string serr;
+        assert(ling::paging_restore::save_kda_file(
+            stale_root.string(), kda_id, ex, 6, snap.states, snap.convs, serr));
+        std::vector<std::vector<float>> st, cv;
+        std::string lerr;
+        assert(ling::paging_restore::load_kda_file(stale_root.string(), kda_id, ex, st, cv, lerr));
+        assert(st == snap.states && cv == snap.convs);
+        std::filesystem::remove_all(stale_root, ec);
+    }
+
     // A cap smaller than one segment must fail, not leave a half-written checkpoint.
     Options tiny = opt;
     tiny.root = (root / "tiny").string();
@@ -274,6 +342,13 @@ int main() {
         std::cerr << "save with tiny cap unexpectedly succeeded\n";
         return 1;
     }
+
+    // Segment size has exactly one name; legacy aliases are gone, so RAM and
+    // disk can never split their boundaries through a stale env alias.
+    setenv("MAYA_LING_KV_SEG_TOK", "32768", 1);
+    assert(ling::kv_store::segment_tokens_from_env() == 32768);
+    unsetenv("MAYA_LING_KV_SEG_TOK");
+    assert(ling::kv_store::segment_tokens_from_env() == 16384);
 
     std::filesystem::remove_all(root, ec);
     std::filesystem::remove_all(std::filesystem::temp_directory_path() / "ling-kv-store-bad", ec);

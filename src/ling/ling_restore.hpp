@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -732,8 +733,15 @@ using ::ling::sys::checked_mul_u64;
 
 static constexpr char kSegMagic[4] = {'L', 'P', 'S', '1'};   // "LPS1"
 static constexpr char kCkptMagic[4] = {'L', 'P', 'C', '1'};  // "LPC1"
+static constexpr char kKdaMagic[4] = {'L', 'P', 'K', '2'};   // "LPK2"
 static constexpr uint32_t kSegFormatVersion = 5;
-static constexpr uint32_t kCkptFormatVersion = 6;
+static constexpr uint32_t kCkptFormatVersion = 7;
+static constexpr uint32_t kKdaFormatVersion = 2;
+// magic(4)+ver(4)+fp(8)+ctx(4)+kv_q8(4)+n_tokens(4)+nk(4)+lm(4)+lq(4)+le(4)
+// +id(32)+checksum(8) = 84.  The checksum covers every byte except itself.
+static constexpr uint64_t kKdaFixedHeaderBytes = 84;
+static constexpr uint64_t kKdaChecksumOffset = 76;
+static constexpr uint64_t kKdaChecksumBytes = 8;
 
 // seg fixed header: magic(4)+ver(4)+id(32 ASCII)+n_layers(4)+n_tokens(4)+kv_q8(4)
 //                   +payload_bytes(8)+checksum(8) = 68 bytes
@@ -742,7 +750,7 @@ static constexpr uint64_t kSegFixedHeaderBytes = 68;
 //                    +nk(4)+nseg(4)+nkv(4)+len_model(4)+len_quant(4)+len_eng(4)+n_mla(4) = 64 bytes
 // n_mla == 0: legacy flat segs (one packed segment per block, all MLA layers).
 // n_mla > 0 : per-block, per-layer shards (n_mla refs per block).
-static constexpr uint64_t kCkptFixedHeaderBytes = 64;
+static constexpr uint64_t kCkptFixedHeaderBytes = 100;  // 64 + 32-byte KDA id + 4-byte boundary token count
 
 struct SegRef {
     std::string hash16;  // 16-hex content hash, or 32-hex UUID block id
@@ -755,8 +763,10 @@ struct SegCheckpoint {
     std::vector<std::pair<int64_t, uint64_t>> pics;         // picture offsets (as in RestoreSnapshotData)
     int rope_delta = 0;
     uint32_t kv_q8 = 0;              // KV format code (see KvFormatCode)
-    std::vector<std::vector<float>> states;                 // KDA per-layer state  (NOT shared)
-    std::vector<std::vector<float>> convs;                  // KDA per-layer conv   (NOT shared)
+    std::vector<std::vector<float>> states;                 // legacy v6 inline KDA (NOT shared)
+    std::vector<std::vector<float>> convs;                  // legacy v6 inline KDA (NOT shared)
+    std::string kda_hash;                                   // v7: 32-hex KDA block at a 16K boundary
+    uint32_t kda_n_tokens = 0;                              // v7: token position of that KDA block
     std::vector<SegRef> segs;                               // flat mode: one packed segment per block
     std::vector<std::vector<SegRef>> layer_segs;            // per-layer mode: [block][mla layer]
     int n_kv = 0;                                           // logical KV length; 0 => tokens.size() on save
@@ -783,6 +793,228 @@ inline bool valid_hash16(const std::string& s) {
     }
     return true;
 }
+
+
+inline std::string kda_dir(const std::string& dir) { return (std::filesystem::path(dir) / "kda").string(); }
+inline std::filesystem::path kda_file(const std::string& dir, const std::string& hash16) {
+    return std::filesystem::path(kda_dir(dir)) / (hash16 + ".kda");
+}
+
+// Content id for a KDA block at one 16K token boundary.  It includes the full
+// KDA bytes and the model/format key: byte-identical states at the same context
+// fingerprint are the only safe case for cross-checkpoint sharing.
+inline std::string content_kda_id(const std::vector<std::vector<float>>& states,
+                                  const std::vector<std::vector<float>>& convs,
+                                  const sys::RestoreExpect& ex) {
+    ling::hash::Xxh3 h1, h2(0x9e3779b97f4a7c15ULL);
+    auto mix1 = [&](const void* p, size_t n) { h1.update(p, n); };
+    auto mix2 = [&](const void* p, size_t n) { h2.update(p, n); };
+    mix1(ex.key.model_id.data(), ex.key.model_id.size());
+    mix1(ex.key.quant_tag.data(), ex.key.quant_tag.size());
+    mix1(ex.key.engine_version.data(), ex.key.engine_version.size());
+    mix1(&ex.key.gguf_fingerprint, sizeof ex.key.gguf_fingerprint);
+    mix1(&ex.key.ctx, sizeof ex.key.ctx);
+    mix1(&ex.key.kv_q8, sizeof ex.key.kv_q8);
+    // The persisted layout is part of the identity: LPK1 (no checksum) and
+    // LPK2 (with checksum) must never collide on the same content hash.
+    const uint32_t kfmt = kKdaFormatVersion;
+    mix1(&kfmt, sizeof kfmt);
+    mix1(&ex.n_kda_layers, sizeof ex.n_kda_layers);
+    const uint32_t nk = (uint32_t) states.size();
+    mix1(&nk, sizeof nk);
+    for (const auto& v : states) mix1(v.data(), v.size() * sizeof(float));
+    for (const auto& v : convs) mix2(v.data(), v.size() * sizeof(float));
+    char b[33] = {};
+    std::snprintf(b, sizeof b, "%016llx%016llx",
+                  (unsigned long long) h1.digest(), (unsigned long long) h2.digest());
+    return std::string(b, 32);
+}
+
+inline bool save_kda_file(const std::string& dir, const std::string& hash16,
+                          const sys::RestoreExpect& ex, uint32_t n_tokens,
+                          const std::vector<std::vector<float>>& states,
+                          const std::vector<std::vector<float>>& convs, std::string& err) {
+    err.clear();
+    if (dir.empty()) { err = "kda directory not configured"; return false; }
+    if (!valid_hash16(hash16)) { err = "bad KDA id"; return false; }
+    if (states.size() != ex.n_kda_layers || convs.size() != ex.n_kda_layers) {
+        err = "KDA layer count mismatch"; return false;
+    }
+    for (uint32_t i = 0; i < ex.n_kda_layers; ++i) {
+        if ((uint64_t) states[i].size() * sizeof(float) != ex.kda_state_bytes ||
+            (uint64_t) convs[i].size() * sizeof(float) != ex.kda_conv_bytes) {
+            err = "KDA layer buffer size mismatch"; return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(kda_dir(dir), ec);
+    if (ec) { err = "cannot create KDA directory: " + ec.message(); return false; }
+    const auto final_p = kda_file(dir, hash16);
+    if (std::filesystem::exists(final_p, ec) && !ec) {
+        // Dedup only for a file written in this exact layout.  A stale or
+        // malformed file must be replaced, not silently accepted forever.
+        char got_magic[4] = {};
+        uint32_t got_ver = 0;
+        std::ifstream vf(final_p, std::ios::binary);
+        if (vf) {
+            vf.read(got_magic, 4);
+            vf.read((char*) &got_ver, 4);
+        }
+        if (vf && std::memcmp(got_magic, kKdaMagic, 4) == 0 && got_ver == kKdaFormatVersion)
+            return true;
+        // Do NOT delete the old file here: a later write failure would leave
+        // every checkpoint referencing this hash unrecoverable.  Write a fresh
+        // temp file and rename over the target atomically instead.
+    }
+    ec.clear();
+    const std::string tmp_p = (final_p.string() + ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::ofstream f(tmp_p, std::ios::binary);
+    if (!f) { err = "cannot open KDA temp file"; return false; }
+    const uint32_t ver = kKdaFormatVersion;
+    const uint32_t lm = (uint32_t) ex.key.model_id.size();
+    const uint32_t lq = (uint32_t) ex.key.quant_tag.size();
+    const uint32_t le = (uint32_t) ex.key.engine_version.size();
+    const uint32_t kvq8 = ex.key.kv_q8;
+    const uint32_t nk = ex.n_kda_layers;
+    f.write(kKdaMagic, 4);
+    f.write((const char*) &ver, 4);
+    f.write((const char*) &ex.key.gguf_fingerprint, 8);
+    f.write((const char*) &ex.key.ctx, 4);
+    f.write((const char*) &kvq8, 4);
+    f.write((const char*) &n_tokens, 4);
+    f.write((const char*) &nk, 4);
+    f.write((const char*) &lm, 4);
+    f.write((const char*) &lq, 4);
+    f.write((const char*) &le, 4);
+    char idbuf[32] = {};
+    std::memcpy(idbuf, hash16.data(), std::min<size_t>(32, hash16.size()));
+    f.write(idbuf, 32);
+    const uint64_t chk_placeholder = 0;
+    f.write((const char*) &chk_placeholder, kKdaChecksumBytes);
+    if (lm) f.write(ex.key.model_id.data(), lm);
+    if (lq) f.write(ex.key.quant_tag.data(), lq);
+    if (le) f.write(ex.key.engine_version.data(), le);
+    for (uint32_t i = 0; i < nk; ++i) {
+        const uint64_t sb = (uint64_t) states[i].size() * sizeof(float);
+        const uint64_t cb = (uint64_t) convs[i].size() * sizeof(float);
+        f.write((const char*) &sb, 8);
+        if (sb) f.write((const char*) states[i].data(), (std::streamsize) sb);
+        f.write((const char*) &cb, 8);
+        if (cb) f.write((const char*) convs[i].data(), (std::streamsize) cb);
+    }
+    f.close();
+    if (!f) { std::filesystem::remove(tmp_p, ec); err = "KDA write failed"; return false; }
+
+    // Checksum covers every byte except the 8-byte checksum field itself.
+    std::fstream rf(tmp_p, std::ios::binary | std::ios::in | std::ios::out);
+    if (!rf) { std::filesystem::remove(tmp_p, ec); err = "KDA checksum pass failed"; return false; }
+    std::vector<char> head((size_t) kKdaChecksumOffset);
+    rf.seekg(0);
+    rf.read(head.data(), (std::streamsize) head.size());
+    if (!rf) { std::filesystem::remove(tmp_p, ec); err = "KDA checksum pass failed"; return false; }
+    ling::hash::Xxh3 h;
+    h.update(head.data(), head.size());
+    rf.seekg((std::streamoff) (kKdaChecksumOffset + kKdaChecksumBytes));
+    std::vector<char> chunk(64 * 1024);
+    while (rf.good()) {
+        rf.read(chunk.data(), (std::streamsize) chunk.size());
+        const auto got = rf.gcount();
+        if (got > 0) h.update(chunk.data(), (size_t) got);
+    }
+    const uint64_t chk = h.digest();
+    rf.clear();
+    rf.seekp((std::streamoff) kKdaChecksumOffset);
+    rf.write((const char*) &chk, kKdaChecksumBytes);
+    rf.flush();
+    if (!rf) { std::filesystem::remove(tmp_p, ec); err = "KDA checksum write failed"; return false; }
+    rf.close();
+    std::filesystem::rename(tmp_p, final_p, ec);
+    if (ec) { std::filesystem::remove(tmp_p, ec); err = "KDA rename failed"; return false; }
+    return true;
+}
+
+inline bool load_kda_file(const std::string& dir, const std::string& hash16,
+                          const sys::RestoreExpect& ex,
+                          std::vector<std::vector<float>>& states,
+                          std::vector<std::vector<float>>& convs, std::string& err) {
+    err.clear();
+    if (dir.empty()) { err = "kda directory not configured"; return false; }
+    const auto path = kda_file(dir, hash16);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) { err = "KDA file missing"; return false; }
+    const uint64_t fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz < kKdaFixedHeaderBytes) { err = "truncated KDA header"; return false; }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open KDA file"; return false; }
+    char magic[4] = {}, idbuf[32] = {};
+    uint32_t ver = 0, ctx = 0, kvq8 = 0, n_tok = 0, nk = 0, lm = 0, lq = 0, le = 0;
+    uint64_t fp = 0, chk = 0;
+    f.read(magic, 4); f.read((char*) &ver, 4); f.read((char*) &fp, 8);
+    f.read((char*) &ctx, 4); f.read((char*) &kvq8, 4); f.read((char*) &n_tok, 4);
+    f.read((char*) &nk, 4); f.read((char*) &lm, 4); f.read((char*) &lq, 4);
+    f.read((char*) &le, 4); f.read(idbuf, 32); f.read((char*) &chk, kKdaChecksumBytes);
+    if (!f || std::memcmp(magic, kKdaMagic, 4) != 0 || ver != kKdaFormatVersion) {
+        err = "bad KDA header"; return false;
+    }
+    if (fp != ex.key.gguf_fingerprint || ctx != ex.key.ctx || kvq8 != ex.key.kv_q8 ||
+        nk != ex.n_kda_layers || lm > kRestoreMaxStrLen || lq > kRestoreMaxStrLen ||
+        le > kRestoreMaxStrLen) { err = "KDA key mismatch"; return false; }
+    std::string got_id(idbuf, 32);
+    while (!got_id.empty() && got_id.back() == '\0') got_id.pop_back();
+    if (got_id != hash16) { err = "KDA id mismatch"; return false; }
+    std::string fm(lm, '\0'), fq(lq, '\0'), fe(le, '\0');
+    if (lm) f.read(&fm[0], lm);
+    if (lq) f.read(&fq[0], lq);
+    if (le) f.read(&fe[0], le);
+    if (!f || fm != ex.key.model_id || fq != ex.key.quant_tag || fe != ex.key.engine_version) {
+        err = "KDA model key mismatch"; return false;
+    }
+    uint64_t expect = kKdaFixedHeaderBytes + lm + lq + le;
+    for (uint32_t i = 0; i < nk; ++i) expect += 16ULL + ex.kda_state_bytes + ex.kda_conv_bytes;
+    if (expect != fsz) { err = "KDA file size mismatch"; return false; }
+
+    // Verify before touching any payload.  The checksum covers the whole file
+    // except the checksum field, so a corrupted header string is caught too.
+    {
+        ling::hash::Xxh3 h;
+        std::vector<char> head((size_t) kKdaChecksumOffset);
+        f.clear();
+        f.seekg(0);
+        f.read(head.data(), (std::streamsize) head.size());
+        if (!f) { err = "KDA checksum pass failed"; return false; }
+        h.update(head.data(), head.size());
+        f.clear();
+        f.seekg((std::streamoff) (kKdaChecksumOffset + kKdaChecksumBytes));
+        std::vector<char> chunk(64 * 1024);
+        while (f.good()) {
+            f.read(chunk.data(), (std::streamsize) chunk.size());
+            const auto got = f.gcount();
+            if (got > 0) h.update(chunk.data(), (size_t) got);
+        }
+        f.clear();
+        if (h.digest() != chk) { err = "KDA checksum mismatch"; return false; }
+    }
+
+    const uint64_t payload_off = kKdaFixedHeaderBytes + (uint64_t) lm + lq + le;
+    f.clear();
+    f.seekg((std::streamoff) payload_off);
+    if (!f) { err = "KDA payload seek failed"; return false; }
+    states.resize(nk); convs.resize(nk);
+    for (uint32_t i = 0; i < nk; ++i) {
+        uint64_t sb = 0, cb = 0;
+        f.read((char*) &sb, 8);
+        if (!f || sb != ex.kda_state_bytes) { err = "KDA state size mismatch"; return false; }
+        states[i].resize((size_t) (sb / sizeof(float)));
+        if (sb) f.read((char*) states[i].data(), (std::streamsize) sb);
+        f.read((char*) &cb, 8);
+        if (!f || cb != ex.kda_conv_bytes) { err = "KDA conv size mismatch"; return false; }
+        convs[i].resize((size_t) (cb / sizeof(float)));
+        if (cb) f.read((char*) convs[i].data(), (std::streamsize) cb);
+        if (!f) { err = "truncated KDA layer"; return false; }
+    }
+    return true;
+}
+
 
 inline std::string segments_dir(const std::string& dir) {
     return (std::filesystem::path(dir) / "segments").string();
@@ -817,7 +1049,7 @@ inline bool enforce_paging_dir_cap(const std::string& dir, uint64_t max_bytes, u
     std::vector<Entry> files;
     uint64_t total = 0;
     std::error_code ec;
-    for (const char* sub : {"segments", "ckpt"}) {
+    for (const char* sub : {"segments", "ckpt", "kda"}) {
         const auto sd = std::filesystem::path(dir) / sub;
         if (!std::filesystem::is_directory(sd, ec)) {
             ec.clear();
@@ -830,7 +1062,7 @@ inline bool enforce_paging_dir_cap(const std::string& dir, uint64_t max_bytes, u
                 continue;
             }
             const auto ext = de.path().extension().string();
-            if (ext != ".seg" && ext != ".ckpt") continue;
+            if (ext != ".seg" && ext != ".ckpt" && ext != ".kda") continue;
             const uint64_t sz = de.file_size(ec);
             if (ec) {
                 ec.clear();
@@ -1152,6 +1384,8 @@ inline std::string checkpoint_hash(const SegCheckpoint& ck, const RestoreExpect&
     const int32_t nkv = (int32_t) ck.n_kv;
     mix(&rd, sizeof rd);
     mix(&nkv, sizeof nkv);
+    mix(ck.kda_hash.data(), ck.kda_hash.size());
+    mix(&ck.kda_n_tokens, sizeof ck.kda_n_tokens);
     for (int t : ck.tokens) {
         const int32_t v = (int32_t) t;
         mix(&v, sizeof v);
@@ -1200,9 +1434,9 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         reason = "cannot open checkpoint file";
         return false;
     }
-    char magic[4] = {};
+    char magic[4] = {}, kda_id[32] = {};
     uint32_t ver = 0, ctx = 0, kvq8 = 0, nt = 0, np = 0, nk = 0, nseg = 0, nmla = 0;
-    uint32_t lm = 0, lq = 0, le = 0;
+    uint32_t lm = 0, lq = 0, le = 0, kda_tok = 0;
     uint64_t fp = 0;
     int32_t rd = 0, nkv = 0;
     f.read(magic, 4);
@@ -1220,6 +1454,8 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
     f.read((char*) &lq, 4);
     f.read((char*) &le, 4);
     f.read((char*) &nmla, 4);
+    f.read(kda_id, 32);
+    f.read((char*) &kda_tok, 4);
     if (!f) {
         reason = "short checkpoint header read";
         return false;
@@ -1297,17 +1533,22 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         reason = "segment count out of range";
         return false;
     }
-    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_count = 0, expect = 0;
+    {
+        std::string id(kda_id, 32);
+        while (!id.empty() && id.back() == '\0') id.pop_back();
+        if (!valid_hash16(id) || kda_tok == 0 || kda_tok > nt) {
+            reason = "bad KDA block reference";
+            return false;
+        }
+    }
+    uint64_t tok_b = 0, pic_b = 0, seg_count = 0, expect = 0;
     if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
         !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
-        !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
-        !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
-        !checked_mul_u64(nk, kda_one, kda_all) ||
         !checked_mul_u64(nmla == 0 ? (uint64_t) nseg : (uint64_t) nseg * (uint64_t) nmla,
                          (uint64_t) (32 + sizeof(int32_t)), seg_count) ||
         !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
         !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
-        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_count, expect)) {
+        !checked_add_u64(expect, seg_count, expect)) {
         reason = "checkpoint byte-size overflow";
         return false;
     }
@@ -1321,6 +1562,9 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
     }
 
     out.rid = path.stem().string();
+    out.kda_hash.assign(kda_id, 32);
+    while (!out.kda_hash.empty() && out.kda_hash.back() == '\0') out.kda_hash.pop_back();
+    out.kda_n_tokens = kda_tok;
     out.tokens.resize(nt);
     for (uint32_t i = 0; i < nt; ++i) {
         int32_t t = -1;
@@ -1348,39 +1592,9 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
             return false;
         }
     }
-    if (skip_kda) {
-        // Catalog-only read: seek over the KDA payload; it is loaded later by
-        // materialize().  The file-size check above already proved it exists.
-        f.seekg((std::streamoff) kda_all, std::ios::cur);
-        if (!f) {
-            reason = "truncated KDA payload";
-            return false;
-        }
-    } else {
-        out.states.resize(nk);
-        out.convs.resize(nk);
-        for (uint32_t i = 0; i < nk; ++i) {
-            uint64_t sb = 0, cb = 0;
-            f.read((char*) &sb, 8);
-            if (!f || sb != ex.kda_state_bytes) {
-                reason = "KDA state size mismatch on layer";
-                return false;
-            }
-            out.states[i].resize((size_t) (sb / sizeof(float)));
-            if (sb) f.read((char*) out.states[i].data(), (std::streamsize) sb);
-            f.read((char*) &cb, 8);
-            if (!f || cb != ex.kda_conv_bytes) {
-                reason = "KDA conv size mismatch on layer";
-                return false;
-            }
-            out.convs[i].resize((size_t) (cb / sizeof(float)));
-            if (cb) f.read((char*) out.convs[i].data(), (std::streamsize) cb);
-            if (!f) {
-                reason = "truncated KDA layer";
-                return false;
-            }
-        }
-    }
+    // v7 checkpoints carry only a KDA block hash; states/convs are materialized
+    // from kda/<hash>.kda.  `skip_kda` is retained for API compatibility.
+    (void) skip_kda;
 
     auto read_ref = [&](SegRef& sr) -> bool {
         char hh[32] = {};
@@ -1481,16 +1695,10 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
             return false;
         }
     }
-    if (ck.states.size() != ex.n_kda_layers || ck.convs.size() != ex.n_kda_layers) {
-        err = "KDA layer count mismatch";
+    if (!valid_hash16(ck.kda_hash) || ck.kda_n_tokens == 0 ||
+        ck.kda_n_tokens != ck.tokens.size()) {
+        err = "bad KDA block reference (checkpoints must sit at a KDA block boundary)";
         return false;
-    }
-    for (uint32_t i = 0; i < ex.n_kda_layers; ++i) {
-        if ((uint64_t) ck.states[i].size() * sizeof(float) != ex.kda_state_bytes ||
-            (uint64_t) ck.convs[i].size() * sizeof(float) != ex.kda_conv_bytes) {
-            err = "KDA layer buffer size mismatch";
-            return false;
-        }
     }
     if (ck.kv_q8 != ex.key.kv_q8) {
         err = "KV format mismatch with RestoreExpect";
@@ -1570,16 +1778,13 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
     const uint32_t nk = ex.n_kda_layers;
     const uint32_t nmla = layered ? ex.n_mla_layers : 0;
     const uint64_t ref_count = layered ? (uint64_t) nseg * (uint64_t) nmla : (uint64_t) nseg;
-    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_b = 0, expect = 0;
+    uint64_t tok_b = 0, pic_b = 0, seg_b = 0, expect = 0;
     if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
         !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
-        !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
-        !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
-        !checked_mul_u64(nk, kda_one, kda_all) ||
         !checked_mul_u64(ref_count, (uint64_t) (32 + sizeof(int32_t)), seg_b) ||
         !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
         !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
-        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_b, expect)) {
+        !checked_add_u64(expect, seg_b, expect)) {
         err = "checkpoint byte-size overflow";
         return false;
     }
@@ -1621,6 +1826,10 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
     f.write((const char*) &len_q, 4);
     f.write((const char*) &len_e, 4);
     f.write((const char*) &nmla, 4);
+    char kda_idbuf[32] = {};
+    std::memcpy(kda_idbuf, saved.kda_hash.data(), std::min<size_t>(32, saved.kda_hash.size()));
+    f.write(kda_idbuf, 32);
+    f.write((const char*) &saved.kda_n_tokens, 4);
     if (len_m) f.write(ex.key.model_id.data(), (std::streamsize) len_m);
     if (len_q) f.write(ex.key.quant_tag.data(), (std::streamsize) len_q);
     if (len_e) f.write(ex.key.engine_version.data(), (std::streamsize) len_e);
@@ -1632,14 +1841,7 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
         f.write((const char*) &pr.first, sizeof pr.first);
         f.write((const char*) &pr.second, sizeof pr.second);
     }
-    for (uint32_t i = 0; i < nk; ++i) {
-        const uint64_t sb = (uint64_t) saved.states[i].size() * sizeof(float);
-        const uint64_t cb = (uint64_t) saved.convs[i].size() * sizeof(float);
-        f.write((const char*) &sb, 8);
-        if (sb) f.write((const char*) saved.states[i].data(), (std::streamsize) sb);
-        f.write((const char*) &cb, 8);
-        if (cb) f.write((const char*) saved.convs[i].data(), (std::streamsize) cb);
-    }
+    // v7: KDA lives in kda/<kda_hash>.kda, not inline in the checkpoint.
     auto write_ref = [&](const SegRef& sr) {
         char idbuf[32] = {};
         std::memcpy(idbuf, sr.hash16.data(), std::min<size_t>(32, sr.hash16.size()));

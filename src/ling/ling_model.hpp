@@ -26,6 +26,9 @@
 #include "hy4_tp.hpp"
 #include "ling_kernels.cuh"
 #include "ling_rope.hpp"
+
+namespace ling::kv_index { struct RamHolderLedger; }
+
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
@@ -230,14 +233,16 @@ public:
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
                            const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true) const;
     void restore_kda_snapshot(const KdaSnapshot& snap, bool kda_only = false);
-    bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
+    bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err,
+                           const kv_index::RamHolderLedger* holders = nullptr) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
     // Lazy disk catalog: metadata/tokens/block refs only (no KDA/MLA payload).
     // materialize_restore() reads one selected checkpoint when admit() needs it.
     bool load_restore_catalog(const std::string& dir, std::vector<KdaSnapshot>& out,
                               std::vector<std::string>* skipped_logs = nullptr) const;
-    bool materialize_restore(const KdaSnapshot& catalog_entry, KdaSnapshot& out, std::string& err) const;
+    bool materialize_restore(const KdaSnapshot& catalog_entry, KdaSnapshot& out, std::string& err,
+                             const kv_index::RamHolderLedger* holders = nullptr) const;
     // Refresh disk-index usage for every checkpoint whose token prefix this request covers.
     void touch_restore_usage(const std::vector<int>& tokens) const;
     bool save_profile_now(const std::string& path, std::string& err) const;

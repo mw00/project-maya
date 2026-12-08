@@ -115,11 +115,9 @@ static bool paging_enabled_env() {
     return v;
 }
 static int paging_seg_tok_env() {
-    static const int v = [] {
-        const char* e = std::getenv("MAYA_LING_PAGING_SEG");
-        int n = e ? std::atoi(e) : 16384;
-        return n > 0 ? n : 16384;
-    }();
+    // Live paging segments and cached/KDA segments share one boundary.  The
+    // only accepted env is MAYA_LING_KV_SEG_TOK; legacy aliases were removed.
+    static const int v = (int) ling::kv_store::segment_tokens_from_env();
     return v;
 }
 static int paging_nseg_env() {
@@ -7723,7 +7721,8 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap, bool kda_only) {
     }
 }
 
-bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {
+bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err,
+                              const kv_index::RamHolderLedger* holders) const {
     // One store for both modes: paging only decides where the live KV lives,
     // never how a snapshot is persisted.  MAYA_LING_PAGING_DIR stays the
     // preferred root for existing paging deployments; --restore-dir is the
@@ -7740,6 +7739,7 @@ bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, s
     opt.root = root;
     opt.cap_bytes = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
     opt.seg_tok = kv_store::segment_tokens_from_env();
+    opt.holders = holders;
     return kv_store::save(snap, restore_expect_, opt, err);
 }
 
@@ -7786,12 +7786,13 @@ bool Model::load_restore_catalog(const std::string& dir, std::vector<KdaSnapshot
 }
 
 bool Model::materialize_restore(const KdaSnapshot& catalog_entry, KdaSnapshot& out,
-                                std::string& err) const {
+                                std::string& err,
+                                const kv_index::RamHolderLedger* holders) const {
     std::string root;
     if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
     else root = o_.restore_dir;
     if (root.empty()) { err = "kv-store root is empty"; return false; }
-    return kv_store::materialize(root, restore_expect_, catalog_entry, out, err);
+    return kv_store::materialize(root, restore_expect_, catalog_entry, out, err, holders);
 }
 
 }  // namespace ling

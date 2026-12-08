@@ -44,9 +44,33 @@ struct CkptRow {
     uint64_t last_used_ms = 0;
     uint64_t ckpt_bytes = 0;
     uint64_t created_ms = 0;
+    std::string kda_hash;               // v7 KDA block referenced by this checkpoint
+    uint64_t kda_bytes = 0;             // size of that KDA block file
     std::vector<int32_t> tokens;
     std::vector<SegRef> segs;
 };
+
+// Volatile RAM-side references to content-addressed disk blobs.  This is a
+// process-local fact: the RAM cache is empty at startup, so the ledger is
+// rebuilt from live RAM state and never persisted in index.db.  A crashed
+// process therefore cannot leave stale holders behind.
+struct RamHolderLedger {
+    std::unordered_map<std::string, uint32_t> segs;
+    std::unordered_map<std::string, uint32_t> kdas;
+
+    void clear() { segs.clear(); kdas.clear(); }
+    void add_seg(const std::string& h) { if (!h.empty()) ++segs[h]; }
+    void add_kda(const std::string& h) { if (!h.empty()) ++kdas[h]; }
+    uint32_t seg(const std::string& h) const {
+        auto it = segs.find(h);
+        return it == segs.end() ? 0 : it->second;
+    }
+    uint32_t kda(const std::string& h) const {
+        auto it = kdas.find(h);
+        return it == kdas.end() ? 0 : it->second;
+    }
+};
+
 
 inline const char* kSchema = R"sql(
 CREATE TABLE IF NOT EXISTS kv_ckpt (
@@ -56,12 +80,17 @@ CREATE TABLE IF NOT EXISTS kv_ckpt (
   last_used  INTEGER NOT NULL,
   ckpt_bytes INTEGER NOT NULL,
   created_ms INTEGER NOT NULL,
+  kda_hash   TEXT NOT NULL DEFAULT '',
   tokens     BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS kv_ckpt_last_used ON kv_ckpt(last_used);
 CREATE INDEX IF NOT EXISTS kv_ckpt_parent   ON kv_ckpt(parent);
 CREATE INDEX IF NOT EXISTS kv_ckpt_n_tokens ON kv_ckpt(n_tokens);
 CREATE TABLE IF NOT EXISTS kv_seg (
+  hash  TEXT PRIMARY KEY,
+  bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kv_kda (
   hash  TEXT PRIMARY KEY,
   bytes INTEGER NOT NULL
 );
@@ -101,6 +130,29 @@ public:
             close();
             return false;
         }
+        // v6 indexes have no kda_hash column.  User decision: v6 checkpoints
+        // are obsolete, so clear the stale catalog instead of mixing formats.
+        {
+            sqlite3_stmt* st = nullptr;
+            bool has_kda = false;
+            if (sqlite3_prepare_v2(db_, "PRAGMA table_info(kv_ckpt)", -1, &st, nullptr) == SQLITE_OK) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    const unsigned char* name = sqlite3_column_text(st, 1);
+                    if (name && std::string((const char*) name) == "kda_hash") { has_kda = true; break; }
+                }
+                sqlite3_finalize(st);
+            }
+            if (!has_kda) {
+                // Migrate the v6 table in place so v7 INSERTs have the column,
+                // then drop the obsolete v6 catalog (user decision: v6 is dead).
+                if (!exec("ALTER TABLE kv_ckpt ADD COLUMN kda_hash TEXT NOT NULL DEFAULT ''", err) ||
+                    !exec("DELETE FROM kv_ckpt; DELETE FROM kv_seg; "
+                          "DELETE FROM kv_ckpt_seg; DELETE FROM kv_kda;", err)) {
+                    close();
+                    return false;
+                }
+            }
+        }
         dir_ = dir;
         return true;
     }
@@ -116,7 +168,7 @@ public:
     bool load_all(std::vector<CkptRow>& out, std::string& err) {
         out.clear();
         sqlite3_stmt* st = nullptr;
-        if (!prepare("SELECT rid,n_tokens,parent,last_used,ckpt_bytes,created_ms,tokens FROM kv_ckpt", &st, err))
+        if (!prepare("SELECT rid,n_tokens,parent,last_used,ckpt_bytes,created_ms,tokens,kda_hash FROM kv_ckpt", &st, err))
             return false;
         while (sqlite3_step(st) == SQLITE_ROW) {
             CkptRow r;
@@ -126,6 +178,7 @@ public:
             r.last_used_ms = (uint64_t) sqlite3_column_int64(st, 3);
             r.ckpt_bytes = (uint64_t) sqlite3_column_int64(st, 4);
             r.created_ms = (uint64_t) sqlite3_column_int64(st, 5);
+            r.kda_hash = text_col(st, 7);
             const void* blob = sqlite3_column_blob(st, 6);
             const int nb = sqlite3_column_bytes(st, 6);
             if (blob && nb > 0) {
@@ -166,7 +219,8 @@ public:
     // it is unusable, and so is every descendant whose prefix contains it.  The
     // ancestors stay valid (their shorter prefix does not contain the block).
     // Rows are removed in one transaction; files are left for gc()/manual cleanup.
-    bool expire_block(const std::string& block_id, std::string& err) {
+    bool expire_block(const std::string& block_id, std::string& err,
+                      const RamHolderLedger* holders = nullptr) {
         err.clear();
         if (!db_) { err = "index not open"; return false; }
         std::vector<std::string> bad;
@@ -215,15 +269,18 @@ public:
         sqlite3_finalize(dc);
         if (!err.empty()) { rollback(); return false; }
 
-        // Drop the block row only when no checkpoint references it any more.
+        // Drop the block row only when no checkpoint and no live RAM holder
+        // references it any more.
         sqlite3_stmt* cnt = nullptr;
         if (!prepare("SELECT COUNT(*) FROM kv_ckpt_seg WHERE seg_hash = ?", &cnt, err)) {
             rollback();
             return false;
         }
         sqlite3_bind_text(cnt, 1, block_id.c_str(), -1, SQLITE_TRANSIENT);
-        bool orphan = (sqlite3_step(cnt) == SQLITE_ROW && sqlite3_column_int64(cnt, 0) == 0);
+        bool unreferenced = (sqlite3_step(cnt) == SQLITE_ROW && sqlite3_column_int64(cnt, 0) == 0);
         sqlite3_finalize(cnt);
+        const bool held = holders && holders->seg(block_id) > 0;
+        const bool orphan = unreferenced && !held;
         if (orphan) {
             sqlite3_stmt* ds = nullptr;
             if (!prepare("DELETE FROM kv_seg WHERE hash = ?", &ds, err)) { rollback(); return false; }
@@ -257,8 +314,79 @@ public:
         if (!prepare("SELECT COALESCE(SUM(bytes),0) FROM kv_seg", &st, err)) return false;
         if (sqlite3_step(st) == SQLITE_ROW) out += (uint64_t) sqlite3_column_int64(st, 0);
         sqlite3_finalize(st);
+        st = nullptr;
+        if (!prepare("SELECT COALESCE(SUM(bytes),0) FROM kv_kda", &st, err)) return false;
+        if (sqlite3_step(st) == SQLITE_ROW) out += (uint64_t) sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
         return true;
     }
+
+    // Register a payload that has been written to disk but has no checkpoint
+    // row yet (a spilled RAM block).  Without this the cap cannot see the file
+    // until upsert_ckpt() runs.
+    bool upsert_seg(const std::string& hash, uint64_t bytes, std::string& err) {
+        if (!db_) { err = "index not open"; return false; }
+        if (hash.empty()) { err = "segment hash is empty"; return false; }
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = prepare("INSERT INTO kv_seg(hash,bytes) VALUES(?,?) "
+                          "ON CONFLICT(hash) DO UPDATE SET bytes=excluded.bytes", &st, err);
+        if (ok) {
+            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 2, (sqlite3_int64) bytes);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            if (!ok) err = sqlite3_errmsg(db_);
+            sqlite3_finalize(st);
+        }
+        if (!ok) { rollback(); return false; }
+        return commit(err);
+    }
+
+    bool delete_seg(const std::string& hash, std::string& err) {
+        if (!db_) { err = "index not open"; return false; }
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = prepare("DELETE FROM kv_seg WHERE hash=?", &st, err);
+        if (ok) {
+            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            if (!ok) err = sqlite3_errmsg(db_);
+            sqlite3_finalize(st);
+        }
+        if (!ok) { rollback(); return false; }
+        return commit(err);
+    }
+
+    bool seg_exists(const std::string& hash, std::string& err) {
+        if (!db_) { err = "index not open"; return false; }
+        sqlite3_stmt* st = nullptr;
+        if (!prepare("SELECT 1 FROM kv_seg WHERE hash=?", &st, err)) return false;
+        sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+        const bool found = sqlite3_step(st) == SQLITE_ROW;
+        sqlite3_finalize(st);
+        return found;
+    }
+
+
+    bool upsert_kda(const std::string& hash, uint64_t bytes, std::string& err) {
+        if (!db_) { err = "index not open"; return false; }
+        if (hash.empty()) { err = "KDA hash is empty"; return false; }
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = prepare("INSERT INTO kv_kda(hash,bytes) VALUES(?,?) "
+                          "ON CONFLICT(hash) DO UPDATE SET bytes=excluded.bytes", &st, err);
+        if (ok) {
+            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 2, (sqlite3_int64) bytes);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            if (!ok) err = sqlite3_errmsg(db_);
+            sqlite3_finalize(st);
+        }
+        if (!ok) { rollback(); return false; }
+        return commit(err);
+    }
+
+
 
     // ---- writes -------------------------------------------------------------
     // Insert/refresh one checkpoint.  The parent is recomputed as the longest
@@ -272,11 +400,12 @@ public:
         if (ok) {
             sqlite3_stmt* st = nullptr;
             const char* sql =
-                "INSERT INTO kv_ckpt(rid,n_tokens,parent,last_used,ckpt_bytes,created_ms,tokens) "
-                "VALUES(?,?,?,?,?,?,?) "
+                "INSERT INTO kv_ckpt(rid,n_tokens,parent,last_used,ckpt_bytes,created_ms,kda_hash,tokens) "
+                "VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(rid) DO UPDATE SET "
                 " n_tokens=excluded.n_tokens, parent=excluded.parent, last_used=excluded.last_used,"
-                " ckpt_bytes=excluded.ckpt_bytes, tokens=excluded.tokens";
+                " ckpt_bytes=excluded.ckpt_bytes, created_ms=excluded.created_ms,"
+                " kda_hash=excluded.kda_hash, tokens=excluded.tokens";
             if (!prepare(sql, &st, err)) {
                 ok = false;
             } else {
@@ -287,11 +416,22 @@ public:
                 sqlite3_bind_int64(st, 4, (sqlite3_int64) row.last_used_ms);
                 sqlite3_bind_int64(st, 5, (sqlite3_int64) row.ckpt_bytes);
                 sqlite3_bind_int64(st, 6, (sqlite3_int64) row.created_ms);
-                sqlite3_bind_blob(st, 7, row.tokens.data(),
+                sqlite3_bind_text(st, 7, row.kda_hash.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_blob(st, 8, row.tokens.data(),
                                   (int) (row.tokens.size() * sizeof(int32_t)), SQLITE_TRANSIENT);
                 ok = sqlite3_step(st) == SQLITE_DONE;
                 if (!ok) err = sqlite3_errmsg(db_);
                 sqlite3_finalize(st);
+            }
+        }
+        if (ok && !row.kda_hash.empty()) {
+            sqlite3_stmt* ks = nullptr;
+            if (!prepare("INSERT OR IGNORE INTO kv_kda(hash,bytes) VALUES(?,?)", &ks, err)) ok = false;
+            else {
+                sqlite3_bind_text(ks, 1, row.kda_hash.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(ks, 2, (sqlite3_int64) row.kda_bytes);
+                if (sqlite3_step(ks) != SQLITE_DONE) { err = sqlite3_errmsg(db_); ok = false; }
+                sqlite3_finalize(ks);
             }
         }
         if (ok && !replace_seg_refs(row, err)) ok = false;
@@ -342,9 +482,11 @@ public:
     // stays independent of the segment format.
     using SegVerifyFn = bool (*)(const std::string& dir, const std::string& hash, std::string& err);
     bool gc(const std::string& root, SegVerifyFn verify,
-            size_t* expired_out, size_t* files_out, std::string& err) {
+            size_t* expired_out, size_t* files_out, std::string& err,
+            const RamHolderLedger* holders = nullptr, size_t* rows_out = nullptr) {
         if (expired_out) *expired_out = 0;
         if (files_out) *files_out = 0;
+        if (rows_out) *rows_out = 0;
         if (!db_) { err = "index not open"; return false; }
         std::vector<CkptRow> rows;
         if (!load_all(rows, err)) return false;
@@ -353,6 +495,7 @@ public:
         for (const auto& r : rows) {
             for (const auto& s : r.segs) {
                 if (bad_segs.count(s.hash)) continue;
+                if (!verify) break;  // orphan-only pass, no payload reads
                 std::string verr;
                 if (!verify(root, s.hash, verr)) bad_segs.insert(s.hash);
             }
@@ -390,6 +533,9 @@ public:
                 }
                 for (const auto& h : bad_segs) {
                     if (!ok) break;
+                    // A live RAM holder keeps the row and the file, even when
+                    // the segment failed verification.
+                    if (holders && holders->seg(h) > 0) continue;
                     sqlite3_reset(ds); sqlite3_clear_bindings(ds);
                     sqlite3_bind_text(ds, 1, h.c_str(), -1, SQLITE_TRANSIENT);
                     if (sqlite3_step(ds) != SQLITE_DONE) { ok = false; break; }
@@ -402,17 +548,79 @@ public:
             if (!commit(err)) return false;
         }
 
-        std::unordered_set<std::string> live_ckpts, live_segs;
+        std::unordered_set<std::string> live_ckpts, live_segs, live_kdas;
         for (const auto& r : rows) {
             if (bad.count(r.rid)) continue;
             live_ckpts.insert(r.rid);
+            if (!r.kda_hash.empty()) live_kdas.insert(r.kda_hash);
             for (const auto& s : r.segs) {
                 if (!bad_segs.count(s.hash)) live_segs.insert(s.hash);
             }
         }
+        // Rows whose last checkpoint reference is gone must be reclaimed too;
+        // otherwise their bytes stay in the cap forever.  A live RAM holder
+        // keeps the row exactly like it keeps the file.  SELECT and DELETE run
+        // in one transaction so a concurrent write cannot slip in between.
+        // Rows are committed before files are removed: a crash leaves at most
+        // an orphan file for the next GC, never a row pointing at a gone file.
+        std::vector<std::string> orphan_segs, orphan_kdas;
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
+        {
+            sqlite3_stmt* st = nullptr;
+            bool ok = prepare("SELECT hash FROM kv_seg WHERE hash NOT IN "
+                              "(SELECT seg_hash FROM kv_ckpt_seg)", &st, err);
+            if (ok) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    const std::string h = text_col(st, 0);
+                    if (!holders || holders->seg(h) == 0) orphan_segs.push_back(h);
+                }
+            }
+            sqlite3_finalize(st);
+            st = nullptr;
+            if (ok)
+                ok = prepare("SELECT hash FROM kv_kda WHERE hash NOT IN "
+                             "(SELECT kda_hash FROM kv_ckpt WHERE kda_hash <> '')", &st, err);
+            if (ok) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    const std::string h = text_col(st, 0);
+                    if (!holders || holders->kda(h) == 0) orphan_kdas.push_back(h);
+                }
+            }
+            sqlite3_finalize(st);
+            if (!ok) { rollback(); return false; }
+        }
+        if (!orphan_segs.empty() || !orphan_kdas.empty()) {
+            sqlite3_stmt* ss = nullptr;
+            sqlite3_stmt* sk = nullptr;
+            bool ok = true;
+            if (!orphan_segs.empty())
+                ok = prepare("DELETE FROM kv_seg WHERE hash=?", &ss, err);
+            if (ok && !orphan_kdas.empty())
+                ok = prepare("DELETE FROM kv_kda WHERE hash=?", &sk, err);
+            if (ok) {
+                for (const auto& h : orphan_segs) {
+                    sqlite3_reset(ss); sqlite3_clear_bindings(ss);
+                    sqlite3_bind_text(ss, 1, h.c_str(), -1, SQLITE_TRANSIENT);
+                    if (sqlite3_step(ss) != SQLITE_DONE) { ok = false; err = sqlite3_errmsg(db_); break; }
+                }
+            }
+            if (ok) {
+                for (const auto& h : orphan_kdas) {
+                    sqlite3_reset(sk); sqlite3_clear_bindings(sk);
+                    sqlite3_bind_text(sk, 1, h.c_str(), -1, SQLITE_TRANSIENT);
+                    if (sqlite3_step(sk) != SQLITE_DONE) { ok = false; err = sqlite3_errmsg(db_); break; }
+                }
+            }
+            if (ss) sqlite3_finalize(ss);
+            if (sk) sqlite3_finalize(sk);
+            if (!ok) { rollback(); return false; }
+        }
+        if (!commit(err)) return false;
+        if (rows_out) *rows_out = orphan_segs.size() + orphan_kdas.size();
+
         size_t files = 0;
         std::error_code ec;
-        for (const char* sub : {"segments", "ckpt"}) {
+        for (const char* sub : {"segments", "ckpt", "kda"}) {
             const auto d = std::filesystem::path(root) / sub;
             if (!std::filesystem::is_directory(d, ec)) { ec.clear(); continue; }
             for (const auto& de : std::filesystem::directory_iterator(d, ec)) {
@@ -421,8 +629,15 @@ public:
                 const std::string ext = de.path().extension().string();
                 const std::string stem = de.path().stem().string();
                 bool live = false;
-                if (ext == ".seg") live = live_segs.count(stem) > 0;
-                else if (ext == ".ckpt") live = live_ckpts.count(stem) > 0;
+                if (ext == ".seg") {
+                    live = live_segs.count(stem) > 0 ||
+                           (holders && holders->seg(stem) > 0);
+                } else if (ext == ".ckpt") {
+                    live = live_ckpts.count(stem) > 0;
+                } else if (ext == ".kda") {
+                    live = live_kdas.count(stem) > 0 ||
+                           (holders && holders->kda(stem) > 0);
+                }
                 else continue;
                 if (!live) {
                     std::error_code rc;
@@ -437,33 +652,110 @@ public:
     }
 
     // Leaf-first LRU eviction until total + reserve <= max_bytes.  `protect_rid`
-    // (the checkpoint just written) is never chosen.  Segments are deleted only when
-    // their last referencing checkpoint goes away.
+    // (the checkpoint just written) is never chosen.  A blob is deleted only when
+    // its last checkpoint, in-flight write, or live RAM holder reference is gone.
     bool evict(uint64_t max_bytes, uint64_t reserve_bytes, const std::string& protect_rid,
                size_t* evicted_out, std::string& err,
-               const std::unordered_set<std::string>* protect_segs = nullptr) {
+               const std::unordered_set<std::string>* inflight_segs = nullptr,
+               const std::unordered_set<std::string>* inflight_kdas = nullptr,
+               const RamHolderLedger* holders = nullptr) {
         if (evicted_out) *evicted_out = 0;
         if (max_bytes == 0) return true;
         if (reserve_bytes > max_bytes) { err = "reservation exceeds index cap"; return false; }
         if (!exec("BEGIN IMMEDIATE", err)) return false;
         std::vector<CkptRow> rows;
         if (!load_all(rows, err)) { rollback(); return false; }
-        if (rows.empty()) { if (!commit(err)) return false; return true; }
 
-        std::unordered_map<std::string, const CkptRow*> by_rid;
         std::unordered_map<std::string, std::vector<std::string>> children;
         std::unordered_map<std::string, uint64_t> seg_bytes;
         std::unordered_map<std::string, int> seg_refs;
+        std::unordered_map<std::string, uint64_t> kda_bytes;
+        std::unordered_map<std::string, int> kda_refs;
         uint64_t total = 0;
+
+        // Account for every indexed blob, including RAM-held orphans whose
+        // checkpoint row already aged out.  Previously only checkpoint-referenced
+        // blobs were counted, so a protected orphan was subtracted from `total`
+        // while its file stayed on disk.
+        {
+            sqlite3_stmt* ss = nullptr;
+            if (!prepare("SELECT hash,bytes FROM kv_seg", &ss, err)) { rollback(); return false; }
+            while (sqlite3_step(ss) == SQLITE_ROW) {
+                const std::string h = text_col(ss, 0);
+                seg_bytes[h] = (uint64_t) sqlite3_column_int64(ss, 1);
+                seg_refs[h] = 0;
+                total += seg_bytes[h];
+            }
+            sqlite3_finalize(ss);
+            ss = nullptr;
+            if (!prepare("SELECT hash,bytes FROM kv_kda", &ss, err)) { rollback(); return false; }
+            while (sqlite3_step(ss) == SQLITE_ROW) {
+                const std::string h = text_col(ss, 0);
+                kda_bytes[h] = (uint64_t) sqlite3_column_int64(ss, 1);
+                kda_refs[h] = 0;
+                total += kda_bytes[h];
+            }
+            sqlite3_finalize(ss);
+        }
         for (const auto& r : rows) {
-            by_rid[r.rid] = &r;
             total += r.ckpt_bytes;
             if (!r.parent.empty()) children[r.parent].push_back(r.rid);
             for (const auto& s : r.segs) {
-                if (seg_refs[s.hash]++ == 0) seg_bytes[s.hash] = s.bytes;
+                auto it = seg_refs.find(s.hash);
+                if (it == seg_refs.end()) it = seg_refs.emplace(s.hash, 0).first;
+                ++it->second;
+            }
+            if (!r.kda_hash.empty()) {
+                auto it = kda_refs.find(r.kda_hash);
+                if (it == kda_refs.end()) it = kda_refs.emplace(r.kda_hash, 0).first;
+                ++it->second;
             }
         }
-        for (const auto& kv : seg_bytes) total += kv.second;
+        if (inflight_segs) {
+            for (const auto& h : *inflight_segs) {
+                auto it = seg_refs.find(h);
+                if (it == seg_refs.end()) it = seg_refs.emplace(h, 0).first;
+                ++it->second;
+            }
+        }
+        if (inflight_kdas) {
+            for (const auto& h : *inflight_kdas) {
+                auto it = kda_refs.find(h);
+                if (it == kda_refs.end()) it = kda_refs.emplace(h, 0).first;
+                ++it->second;
+            }
+        }
+        if (holders) {
+            for (const auto& kv : holders->segs) {
+                auto it = seg_refs.find(kv.first);
+                if (it == seg_refs.end()) it = seg_refs.emplace(kv.first, 0).first;
+                it->second += (int) kv.second;
+            }
+            for (const auto& kv : holders->kdas) {
+                auto it = kda_refs.find(kv.first);
+                if (it == kda_refs.end()) it = kda_refs.emplace(kv.first, 0).first;
+                it->second += (int) kv.second;
+            }
+        }
+
+        std::vector<std::string> del_ckpts, del_segs, del_kdas;
+        // Zero-reference rows are true orphans: no checkpoint, in-flight write
+        // or live RAM holder needs them.  Reclaim them here too, otherwise a
+        // long-running process can never return their bytes to the cap.
+        for (const auto& kv : seg_bytes) {
+            auto it = seg_refs.find(kv.first);
+            if (it != seg_refs.end() && it->second == 0) {
+                del_segs.push_back(kv.first);
+                total -= kv.second;
+            }
+        }
+        for (const auto& kv : kda_bytes) {
+            auto it = kda_refs.find(kv.first);
+            if (it != kda_refs.end() && it->second == 0) {
+                del_kdas.push_back(kv.first);
+                total -= kv.second;
+            }
+        }
 
         std::unordered_set<std::string> alive, leaf;
         for (const auto& r : rows) {
@@ -471,7 +763,6 @@ public:
             if (children.find(r.rid) == children.end() || children[r.rid].empty()) leaf.insert(r.rid);
         }
 
-        std::vector<std::string> del_ckpts, del_segs;
         while (total + reserve_bytes > max_bytes) {
             const CkptRow* best = nullptr;
             for (const auto& r : rows) {
@@ -487,12 +778,25 @@ public:
             leaf.erase(best->rid);
             for (const auto& seg : best->segs) {
                 auto it = seg_refs.find(seg.hash);
-                if (it != seg_refs.end() && --it->second == 0) {
-                    // An incoming checkpoint may already reference this hash.
-                    // Keep the file (and its kv_seg row) but stop counting it
-                    // here: reserve_bytes accounts for the incoming reference.
-                    if (!protect_segs || !protect_segs->count(seg.hash)) del_segs.push_back(seg.hash);
-                    total -= seg_bytes[seg.hash];
+                if (it == seg_refs.end()) continue;
+                // Effective refs already include the incoming checkpoint, any
+                // other checkpoint, and live RAM holders.  Only the last one
+                // may delete the blob and subtract its bytes.
+                if (--it->second > 0) continue;
+                auto bit = seg_bytes.find(seg.hash);
+                if (bit != seg_bytes.end()) {
+                    del_segs.push_back(seg.hash);
+                    total -= bit->second;
+                }
+            }
+            if (!best->kda_hash.empty()) {
+                auto kit = kda_refs.find(best->kda_hash);
+                if (kit != kda_refs.end() && --kit->second == 0) {
+                    auto bit = kda_bytes.find(best->kda_hash);
+                    if (bit != kda_bytes.end()) {
+                        del_kdas.push_back(best->kda_hash);
+                        total -= bit->second;
+                    }
                 }
             }
             if (!best->parent.empty() && alive.count(best->parent)) {
@@ -503,14 +807,19 @@ public:
                 if (!any_child) leaf.insert(best->parent);
             }
         }
-        if (del_ckpts.empty()) { if (!commit(err)) return false; return true; }
+        if (del_ckpts.empty() && del_segs.empty() && del_kdas.empty()) {
+            if (!commit(err)) return false;
+            return true;
+        }
 
         sqlite3_stmt* dc = nullptr;
         sqlite3_stmt* dcs = nullptr;
         sqlite3_stmt* ds = nullptr;
+        sqlite3_stmt* dk = nullptr;
         bool ok = prepare("DELETE FROM kv_ckpt WHERE rid=?", &dc, err) &&
                   prepare("DELETE FROM kv_ckpt_seg WHERE rid=?", &dcs, err) &&
-                  prepare("DELETE FROM kv_seg WHERE hash=?", &ds, err);
+                  prepare("DELETE FROM kv_seg WHERE hash=?", &ds, err) &&
+                  prepare("DELETE FROM kv_kda WHERE hash=?", &dk, err);
         if (ok) {
             for (const auto& rid : del_ckpts) {
                 sqlite3_reset(dcs); sqlite3_clear_bindings(dcs);
@@ -526,10 +835,17 @@ public:
                 sqlite3_bind_text(ds, 1, h.c_str(), -1, SQLITE_TRANSIENT);
                 if (sqlite3_step(ds) != SQLITE_DONE) { ok = false; err = sqlite3_errmsg(db_); break; }
             }
+            for (const auto& h : del_kdas) {
+                if (!ok) break;
+                sqlite3_reset(dk); sqlite3_clear_bindings(dk);
+                sqlite3_bind_text(dk, 1, h.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(dk) != SQLITE_DONE) { ok = false; err = sqlite3_errmsg(db_); break; }
+            }
         }
         if (dc) sqlite3_finalize(dc);
         if (dcs) sqlite3_finalize(dcs);
         if (ds) sqlite3_finalize(ds);
+        if (dk) sqlite3_finalize(dk);
         if (!ok) { rollback(); return false; }
         if (!commit(err)) return false;
 
@@ -541,6 +857,10 @@ public:
         for (const auto& rid : del_ckpts) {
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(dir_) / "ckpt" / (rid + ".ckpt"), ec);
+        }
+        for (const auto& h : del_kdas) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(dir_) / "kda" / (h + ".kda"), ec);
         }
         if (evicted_out) *evicted_out = del_ckpts.size();
         return true;
