@@ -1540,3 +1540,148 @@ its kernel time fell by 3.2.
 - The first card's `kda_proj_mv` moved between 314 and 495 us a layer from run to run with the same kernel (the card's
   clock): comparisons are within one run.
 
+### 32. The experts a token reads from its own card: the signs read from tables, every warp of the down kernel at work (2026-12-07)
+
+Asked on 2026-12-07, after item 31, through the question tool: "Next step: The card's own experts". The goal took the
+lead card's own expert marks for about 7 ms of 24 ms of kernel time a token (29%), read at about 70 GB/s, and asked for
+the cause, a kernel in the port, the marks cut by a third and a decode measurably faster - and, before any kernel, that
+figure confirmed on the engine's own jobs. Made in the branch `glm-swap-to-ram-and-iq2-xs-prompts` of the prefill
+worktree: `sycl/native/moe_experts.cpp`, `sycl/include/maya/sycl_moe.hpp`, `sycl/include/maya/sycl_q6_row.hpp` (the Q6_K
+row dot, moved out of `mv_q6.cpp`, which now reads it too), `sycl/tests/moe_parity.cpp`, the library `maya_sycl_moe`, and
+the doors' rule in the tool, uncommitted.
+
+**The premise, corrected.** See "The premise as it stood" below: the marks were 6.47 ms of 24.0 on the first card
+and 5.86 of 35.2 on the second, which sets the pace.
+
+**What the jobs are.** Under the debugger at the two launchers' doors (3000 calls): `moe_gate_up` with IQ2_S rows
+(type 22) 1467 times and `moe_down` with IQ3_XXS rows (18) 1187 times and IQ3_S (21) 280 times, all 4096 inputs and 2048
+h values, the plan eight slots long (four for the draft block's experts), `down_off` 5373952. About three of the eight
+slots hold an expert. The gate/up launch also carries the shared expert's down rows (Q6_K, 2048 x 4096): the twin
+computes them in an extra row of work-groups while the routed experts' run. Thirty-three calls of each launcher are of
+other types (11 and 12, the draft block's experts): the door leaves them to the twin.
+
+**The cause.** The twin's dots. Timed alone with the engine's shapes (the twin's kernels copied beside the port's and
+launched plainly, one Arc Pro B60, 2026-12-07): at three resident experts of eight the gate/up kernel 154 us and the
+down kernel 144, 86 GB/s for the two where the card reads 420. The same kernels with their sign arithmetic taken out
+and nothing else: 79 and 81 us; with the codebook lookups taken out instead: no change (154 to 243 and 144 to 222 by the
+card's clock, as the twin's own). So the signs are the cause: dpct gives every byte of a codebook value its sign through
+a byte-wise compare and a byte-wise subtract, several instructions for every four weights, and the kernels are bound by
+them. The down kernel loses more on top: the twin gives a warp one expert slot, so with three of eight slots resident
+five of its eight warps stand at the barrier.
+
+**The kernel.** `native/moe_experts.cpp`, two kernels behind two doors (`sycl_moe.hpp`) that the twin's two launchers
+ask right after their first statement (a `replaced()` rule in the tool; `python3 sycl/tools/fixups.py` puts it into the
+twin, a second run changes nothing, the tool's 171 unit tests pass). A lane keeps the twin's slice - a 32-weight part of
+each of its rows, the parts ascending - and adds in the twin's order, so the sums are the twin's. The signs are read,
+not computed: IQ2_S's and IQ3_S's sign byte names both of its masks in a 256-entry table of local memory (one read for
+eight weights), IQ3_XXS's sign nibble is folded into a 16 KB table the work-group builds from ggml's own (a code byte and
+a nibble are 12 bits), so its dots read nothing for the signs. The down kernel's warp takes four output rows for every
+expert of the plan in turn instead of standing for a slot that holds nothing. The shared expert's down rows are read as
+the port's Q6_K kernel reads a row. What such a kernel's time follows is the count of its reads from local memory: with
+the weights' reads the same throughout, 16 reads a lane-iteration's four rows came to 79 us at three experts, 32 to 121,
+48 to 145 - so a dot makes two reads a code byte, and the first form (a pattern table, then a signed table: three reads)
+was given up for it. Two ways measured and given up: a branch for the blocks that start two bytes past a word boundary
+(both paths run with half the lanes: the kernels half as fast), and the mask table in device memory (slower than the
+twin's kernels).
+
+**Beside the twin's kernels on one B60.** The twin's kernels copied beside the port's and launched plainly, the same
+weights and the same x, each pair run back to back (the card's clock moves between pairs), launch included - about 37 us
+a launch in this bench:
+at three experts with the shared expert fused (the engine's case), two passes, the twin's then the port's in each:
+
+| one B60, us, launch included (about 37) | gate and up | down | the two |
+|---|---|---|---|
+| three experts, fused, pass 1 | 224.0 → 141.0 | 153.8 → 69.0 | 377.7 → 210.0 |
+| three experts, fused, pass 2 | 233.6 → 119.9 | 143.4 → 69.5 | 377.1 → 189.4 |
+| eight experts, fused (two passes) | 385.2 → 255.0, 385.0 → 257.4 | 194.4 → 177.3, 194.6 → 177.6 | 579.6 → 432.3, 579.6 → 435.0 |
+| three experts, no shared expert | 185.5 → 121.4, 192.1 → 114.3 | 163.1 → 80.2, 168.8 → 75.5 | 348.6 → 201.6, 360.8 → 189.8 |
+| eight experts, no shared expert | 489.8 → 305.1, 424.8 → 285.6 | 194.0 → 178.2, 194.1 → 181.9 | 683.8 → 483.3, 618.9 → 467.5 |
+| three experts, IQ3_S down, fused | 220.9 → 140.5, 191.4 → 121.8 | 160.9 → 63.4, 161.9 → 64.8 | 381.9 → 204.0, 353.2 → 186.6 |
+| two experts, fused | 176.4 → 104.0, 148.2 → 88.3 | 149.1 → 64.0, 124.0 → 54.6 | 325.4 → 167.9, 272.2 → 142.9 |
+
+All seven sets bit for bit the twin's. The parity test's own timing (the twin's launcher, not a copy; each after a
+second of its own launches; both cards): at three experts fused, gate and up 167.4 against 100.5 us (99.5 on the second
+card) and down 138.0 against 49.9 (50.7); at eight, 358.8 against 235.8 and 177.6 against 159.3; IQ3_S down at three
+experts 156.2 against 44.1.
+
+**A bench that compared nothing.** The bench's first four runs said "BITS identical" in every set while the kernel had
+two defects: a sign table wrong for every sign byte, and the codebook read at half its entry stride (a pointer to 32-bit
+words stepped as if its entries were not eight bytes). The bench passed the clamp the limit 0, so every h block came out
+zero and the down kernel's input with it; it wrote each block's scale a row's stride apart, so most scales were random
+bytes and the outputs NaN, which compares equal. With the limit at 7 every gate and up row's sum still clamped to the
+same value, which shows a sum's sign and nothing of its size. The comparison passed only once the sums sat inside the
+clamp, and it showed 21,000 of 51,200 bytes differing the moment it could. The bench now refuses a dump that is all
+zero, all NaN or clamped, and slices the twin by its text (a line more at the top of the twin had moved every slice by
+line number).
+
+**In the engine: the profile.** Maya-M on two B60s with an MI50 beside each, the layers split at 24, `--parallel 2`,
+the engine's own profile (`MAYA_GLM_PROF=16`), 420 generated tokens, the engine from before this item (`7837c8bc12e6`)
+against the new one (`c57ea12543dc`), two runs each interleaved; the medians (the two runs of an arm differ by about
+0.1%):
+
+| ms a token | first card, before | first card, after | second card, before | second card, after |
+|---|---|---|---|---|
+| `moe_gate_up` | 3.37 (160 us a layer) | 2.09 (100 us) | 3.01 (143 us) | 1.95 (93 us) |
+| `moe_down` | 3.10 (148 us a layer) | 1.28 (61 us) | 2.85 (136 us) | 1.07 (51 us) |
+| the two marks | 6.47 | 3.37 (-47.9%) | 5.86 | 3.01 (-48.6%) |
+| `moe_cpu_wait` | 2.46 | 4.24 (+1.79) | 3.46 | 5.53 (+2.07) |
+| the stream's time | 24.02 | 22.60 (-1.42) | 35.19 | 34.78 (-0.41) |
+
+**The premise as it stood.** In the engine from before, the lead card's own expert marks are 6.47 ms of 24.0 ms of
+stream time a token (27%), 308 us a layer over 21 layers - the goal's "about 7 of 24 ms" was close for the first card
+and wrong about the card that matters: the second card's own marks are 5.86 of its 35.2 ms (17%), and that card's round
+sets the pace (its `dsa_proj_mv` mark, 13 ms, is where it waits for the first card's layers, not projections' time:
+item 31).
+
+**Where the saved time went.** The marks lost 3.10 ms a token on the first card and 2.84 on the second, and the wait
+for the host's experts (`moe_cpu_wait`) grew by 1.79 and 2.07: a card that finishes its own experts of a layer sooner
+waits longer in the same layer for the host's part of it (the marks' order is gate and up, down, then that wait). So in
+the profile the second card's stream time loses only 0.41 ms, and the first card's 1.42; the decode, unprofiled, loses
+the first card's 1.42. With these kernels at 3.4 and 3.0 ms a token, most of what they freed a card spends waiting for
+the host: the next lever for the decode is the host's experts, not these kernels.
+
+**In the engine: the decode, unprofiled.** Three runs each interleaved, the engine's own clock: 35.43 against
+34.00 ms a token (35.43, 35.57, 35.30 against 34.00, 34.04, 33.83) and 28.20 against 29.40 tokens/s (28.2, 28.1, 28.3
+against 29.4, 29.4, 29.6) - 1.20 tokens/s more, 4.3%, no run of the new engine as slow as the fastest run of the old,
+the gap about ten times either arm's spread. (The profiled runs of the same two engines came out 22.40 against 22.80
+tokens/s: the profile costs about a fifth, and the token's gain is to be read unprofiled.) The 1.42 ms a token the
+decode lost is the first card's stream time in the profile.
+
+**Verified.**
+- `moe_parity` on each B60 with nothing else running: 0 failures on both (`fda1ddf95855`). Its 246 cases: IQ2_S gate and
+  up, then IQ3_XXS or IQ3_S down; 1 to 8 experts of a plan of 8 slots in a random order; 256 to 8192 inputs and 256 to
+  8192 h values; the shared expert fused into the gate/up launch (Q6_K rows) and absent; a CPU part and none; the clamp
+  at 7 and at 15; the blocks' scale large (a gate or up row's sum about 180: every h value clamps) and small (about 1).
+  The h blocks, the outputs and the shared expert's rows are the twin's bit for bit through the twin's own launchers.
+  The doors' word: with `MAYA_SYCL_MOE=0` neither answers true nor writes; by type and size (a call of 384 inputs, a
+  Q8_0 shared expert: refused and left whole); a skip flag honoured (nothing written). Its rates are above.
+- The bench on one B60: seven sets bit for bit, a comparison seen to fail first (above).
+- The tool: `python3 sycl/tools/fixups.py` changes one twin (the two doors and the header); a second run, 0 files; its
+  171 unit tests pass.
+- The engine, built from the tree with the rule applied (`c57ea12543dc`): the profile and the decode above, each
+  against the engine from before (`7837c8bc12e6`).
+- Teacher-forced, 600 positions of a passage, the logits dumped and compared word for word (`kl_ab.py`): the engine
+  after's are the engine before's bit for bit (`other_bits=0`, `kl=0.0`) in both of its runs that started, and the
+  engine before repeated itself exactly in two runs.
+- The known-answer patterns (Maya-M's 15, the configuration of item 30, against the answers the engine from
+  before gave): the new engine passes 11 of 15, the engine from before 11 of 15, the same eleven with the same text in
+  all eleven; none lost, none gained.
+- The port's tests on each B60, nothing else running: the pipeline's selftests 3 of 3; the port's label (`sycl_glm`)
+  17 of 17 on each card, `moe_parity` among them; DeepSeek's tests 3 of 3 on each card.
+
+**Not done.**
+- The gate/up kernel is bound by its reads from local memory at two a code byte; less needs another decomposition of
+  the dot, not another table. At eight resident experts the down kernel is 1.1 times the twin's: its work is then a
+  stream, and the twin's reads it at 133 GB/s already.
+- The 33 calls in 3000 of other expert types (11 and 12, the draft block's) stay with the twin: the door is written for
+  IQ2_S, IQ3_XXS and IQ3_S.
+- The decode's next limit is the host's experts: with the kernels at 3.4 and 3.0 ms a token the cards wait for the host
+  4.2 and 5.5 ms a token (`moe_cpu_wait` in the profile after), and the second card's `dsa_proj_mv` mark (13 ms) is
+  where it waits for the first card's layers (item 31). Neither is a kernel's.
+- One start of the new engine in nine today lost card 0 in the engine's own upload of the warmed expert tables
+  (`UR_RESULT_ERROR_DEVICE_LOST`, 90 s into the load, before the port's kernel's first call: the fourth
+  teacher-forced run). It is the only device lost in any recorded engine run of this session's evidence; the
+  driver took a coredump of it that only root can read. The arm was run once more against the reference logits kept
+  from the engine before: bit for bit (`kl-again.out`), no fault in the kernel log.
+- The first set after an idle stretch and the card's clock: comparisons are within a run, as before.
+- All of it is uncommitted, in the worktree, as asked.

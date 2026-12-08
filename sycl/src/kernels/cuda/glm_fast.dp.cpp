@@ -11,6 +11,7 @@
 #include "maya/sycl_math.hpp"
 #include "maya/sycl_doorbell.hpp"
 #include "maya/sycl_queue.hpp"
+#include "maya/sycl_moe.hpp"
 #include "maya/sycl_mv_q6.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
@@ -11142,6 +11143,11 @@ void moe_gate_up(int gu_type, const MoeDev &d_in, int k, int n_embd, int n_ff,
                  dpct::queue_ptr s) {
     MoeDev d = d_in;
     d.skip = g_skip;
+    if (maya::gpuport::moe_gate_up(gu_type, d, k, n_embd, n_ff, limit, xq, hq, sh_down, sh_type, sh_hq,
+                                   n_ff_sh, sh_out, s)) {   // the port's kernels for the experts of the card itself
+        launch_check("moe_gate_up");
+        return;
+    }
 #if defined(MAYA_USE_HIP)
     const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);
@@ -11523,6 +11529,10 @@ void moe_down(int d_type, const MoeDev &d_in, int k, int n_embd, int n_ff,
               dpct::queue_ptr s) {
     MoeDev d = d_in;
     d.skip = g_skip;
+    if (maya::gpuport::moe_down(d_type, d, k, n_embd, n_ff, down_off, hq, sh_out, out, s)) {   // as above
+        launch_check("moe_down");
+        return;
+    }
 #if defined(MAYA_USE_HIP)
     // IQ3_XXS down regresses on gfx1151; let it use the original dispatch below.
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {

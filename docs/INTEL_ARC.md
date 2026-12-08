@@ -101,6 +101,8 @@ attention on the matrix units, off by default), `MAYA_SYCL_COPY_LANE` (the promp
 the card's copy engine, off by default), `MAYA_SYCL_KDA_CHUNK` (the linear-attention layers' recurrence over a chunk of
 tokens at a time on the prompt path, off by default), `MAYA_SYCL_MV_Q6` (the decode path's one-column Q6_K mat-vecs, the type of
 Maya-M's dense weights, in the port's kernel, on by default: `0` keeps the twin's kernel),
+`MAYA_SYCL_MOE` (the decode path's experts that sit in the card's own pool: IQ2_S gate and up rows, IQ3_XXS and IQ3_S
+down rows, in the port's kernels, on by default: `0` keeps the twin's kernels),
 `MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
@@ -266,6 +268,14 @@ None of the three is reached by the port's defaults. What bounds each, by measur
   The port's kernel (`sycl/native/mv_q6.cpp`) reads each row coalesced, 378 GB/s, and gives the same bits (`mv_q6_parity`). In the engine on two B60s with an MI50 beside each, the dense mat-vecs'
   kernel time a token 26.2 against 19.0 ms (the engine's own profile); the linear-attention projections 434 against
   299 us a layer on the first card; a decode 28.2 against 25.2 tokens/s.
+- **The decode token's own experts: the signs read from tables** (on by default; `MAYA_SYCL_MOE=0` keeps the twin's
+  kernels). The routed experts of a layer that stay in the lead card's pool (IQ2_S gate and up rows, IQ3_XXS and IQ3_S
+  down rows) are read by the twin's kernels at 86 GB/s at three resident experts (timed alone with the engine's shapes):
+  each codebook byte is given its sign through a byte-wise compare and subtract, several instructions for four weights,
+  and a warp of the down kernel serves one expert slot, so with three of eight resident five warps in eight wait. The
+  port's kernels (`sycl/native/moe_experts.cpp`) keep the twin's sums and read the signs from tables in local memory,
+  and give the same bits (`moe_parity`). In the engine on two B60s with an MI50 beside each: the lead card's own expert
+  marks 3.37 against 6.47 ms a token by the engine's own profile, and a decode 29.4 against 28.2 tokens/s.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes

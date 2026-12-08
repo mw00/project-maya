@@ -54,7 +54,13 @@ the people who run the engine on this port: what runs, how it is built and start
     `kda_rec_chunked_forced()`, the same naming the chunk size (8 or 16) for the test.
   - `sycl_mv_q6.hpp` - the one-column Q6_K mat-vec of the fast decode path (the type of Maya-M's dense weights), its
     row read in coalesced loads (`native/mv_q6.cpp`): `mv_q6()`, the door the twin's `mv` asks before its own
-    kernel (`MAYA_SYCL_MV_Q6=0` keeps the twin's), and `mv_q6_forced()`, the same without the setting, for the test.  `sycl_q6_row.hpp` is a Q6_K row against a q8_1 activation, as `mv_q6.cpp` reads it.
+    kernel (`MAYA_SYCL_MV_Q6=0` keeps the twin's), and `mv_q6_forced()`, the same without the setting, for the test.
+  - `sycl_moe.hpp` - the experts a decode token reads from its own card, the twin's `moe_gate_up` and `moe_down` (IQ2_S
+    gate and up rows, IQ3_XXS and IQ3_S down rows) with the signs read from tables (`native/moe_experts.cpp`):
+    `moe_gate_up()` and `moe_down()`, the doors the twin's two launchers ask before their own kernels
+    (`MAYA_SYCL_MOE=0` keeps the twin's), and `moe_gate_up_forced()` and `moe_down_forced()`, the same without the
+    setting, for the test.  `sycl_q6_row.hpp` is a Q6_K row against a q8_1 activation, as `mv_q6.cpp` reads it and as
+    the fused shared expert's rows are read.
 - `third_party/ggml/ggml-common.h` is never written here. The twins that read ggml's IQ tables name the header's
   own SYCL declaration mode (pass 17 of `tools/fixups.py`), and the CPU reference kernels read its plain one, as in
   maya's build.
@@ -734,6 +740,25 @@ the tables are plain `const` arrays that device code can index.
   `--parallel 2`, the layers split at 24): the dense mat-vecs' kernel time a token 26.2 against 19.0 ms by the engine's
   own profile, and a decode of 420 tokens 25.2 against 28.2 tokens/s, three interleaved runs each (39.6 against 35.4 ms
   a token).
+- The decode token's own experts: `moe_gate_up` and `moe_down` for the experts that sit in the card's own pool
+  (2026-12-07): `native/moe_experts.cpp`, behind doors the twin's two launchers ask before their own kernels
+  (`MAYA_SYCL_MOE=0` keeps them; on by default, since they give the same bits). Maya-M's routed experts are IQ2_S in the
+  gate and up rows and IQ3_XXS in the down rows (IQ3_S in eight layers); about three of the eight a layer plans for stay
+  in the lead card. The twin's dots give every codebook byte its sign through dpct's byte-wise compare and subtract,
+  several instructions for four weights, and its down kernel gives a warp one expert slot, so with three of eight slots
+  resident five warps in eight stand at the barrier. Here a lane keeps the twin's slice and adds in the twin's order, and
+  reads the signs: IQ2_S's and IQ3_S's sign byte names its two masks in a 256-entry table of local memory, IQ3_XXS's sign
+  nibble is folded into a 16 KB table the work-group builds from ggml's own, and the down kernel's warp takes four output
+  rows for every expert of the plan in turn. What such a kernel's time follows is the count of its reads from local
+  memory, so a dot makes two reads a code byte. On one B60, against the twin's kernels copied beside them, launch
+  included, at three experts with the shared expert fused: gate and up 120 to 141 us against the twin's 224 to 234, down
+  69 against 143 to 154; at eight experts 255 and 178 against 385 and 194. `moe_parity` holds them to the twin's kernels
+  bit for bit at 246 shapes, with the shared expert fused and without, and to the doors' word. In the engine on two B60s
+  with an MI50 beside each (Maya-M, `--parallel 2`): the lead card's own expert marks 3.37 against 6.47 ms a token by
+  the engine's own profile (gate and up 100 against 160 us a layer, down 61 against 148), and a decode of 420 tokens
+  29.4 against 28.2 tokens/s, three interleaved runs each (34.0 against 35.4 ms a token). What the cards do with the
+  time is wait for the host's experts (`moe_cpu_wait`, 2.5 against 4.2 ms a token on the first card in that profile):
+  the next of a token's time to look at is there, not in these kernels.
 - The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
   and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and

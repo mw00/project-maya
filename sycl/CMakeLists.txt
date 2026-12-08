@@ -361,6 +361,14 @@ if(MAYA_SYCL_ENGINE)
   target_link_libraries(maya_sycl_mv PUBLIC maya_sycl_includes maya_sycl_build)
   target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_mv)
 
+  # --- maya_sycl_moe: the experts a decode token reads from its own card -----------------------------------------
+  # The port's kernels for glm_fast's moe_gate_up (IQ2_S gate and up rows) and moe_down (IQ3_XXS, IQ3_S), asked for at
+  # the launchers' doors before the twin's kernels: with MAYA_SYCL_MOE=1 (the default) a call one takes is launched
+  # there and the launcher returns; a call it does not take goes to the twin's kernel as before.
+  add_library(maya_sycl_moe STATIC native/moe_experts.cpp)
+  target_link_libraries(maya_sycl_moe PUBLIC maya_sycl_includes maya_sycl_build)
+  target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_moe)
+
   maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
   add_library(maya_sycl_spec STATIC ${_spec})
   target_include_directories(maya_sycl_spec PUBLIC ${MAYA_ROOT}/include)
@@ -573,5 +581,12 @@ if(MAYA_SYCL_PARITY)
     add_test(NAME mv_q6_parity COMMAND mv_q6_parity)
     set_tests_properties(mv_q6_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
 
+    # The experts a token reads from its own card (native/moe_experts.cpp): against the twin's moe_gate_up and moe_down,
+    # bit for bit, over the sizes, plan lengths and types in the test, the shared expert fused and not; then the doors'
+    # word, the setting and the skip flag; then the rate of both at the engine's shapes.  It needs a GPU and no model.
+    add_executable(moe_parity tests/moe_parity.cpp)
+    target_link_libraries(moe_parity PRIVATE maya_sycl_kernels)
+    add_test(NAME moe_parity COMMAND moe_parity)
+    set_tests_properties(moe_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
   endif()
 endif()

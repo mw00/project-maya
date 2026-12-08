@@ -48,3 +48,19 @@ def apply(edit, sub, replaced, calls):
         "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n",
         "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n"
         "    maya::gpuport::mv_q6(jobs, n, done, g_skip, s);   // the port's kernel for the one-column Q6_K jobs takes them\n"))
+    # The port's kernels for the experts a token reads from its own card (native/moe_experts.cpp) are asked for first
+    # at the two launchers' doors: a call one takes is launched there and the launcher is done.
+    edit(replaced(
+        "                 dpct::queue_ptr s) {\n    MoeDev d = d_in;\n    d.skip = g_skip;\n#if defined(MAYA_USE_HIP)\n"
+        "    const bool tuned = (gu_type == 16",
+        "                 dpct::queue_ptr s) {\n    MoeDev d = d_in;\n    d.skip = g_skip;\n"
+        "    if (maya::gpuport::moe_gate_up(gu_type, d, k, n_embd, n_ff, limit, xq, hq, sh_down, sh_type, sh_hq,\n"
+        "                                   n_ff_sh, sh_out, s)) {   // the port's kernels for the experts of the card itself\n"
+        "        launch_check(\"moe_gate_up\");\n        return;\n    }\n"
+        "#if defined(MAYA_USE_HIP)\n    const bool tuned = (gu_type == 16"))
+    edit(replaced(
+        "              dpct::queue_ptr s) {\n    MoeDev d = d_in;\n    d.skip = g_skip;\n#if defined(MAYA_USE_HIP)\n",
+        "              dpct::queue_ptr s) {\n    MoeDev d = d_in;\n    d.skip = g_skip;\n"
+        "    if (maya::gpuport::moe_down(d_type, d, k, n_embd, n_ff, down_off, hq, sh_out, out, s)) {   // as above\n"
+        "        launch_check(\"moe_down\");\n        return;\n    }\n"
+        "#if defined(MAYA_USE_HIP)\n"))
