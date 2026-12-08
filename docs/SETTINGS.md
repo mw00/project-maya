@@ -1487,6 +1487,7 @@ Turing and AMD the setting does nothing.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_Q8MV_TC` | off (0) | `1`: Q8_0 GEMVs of 3 to 16 columns on the tensor cores (the same bits); `2`: two columns too (no faster on an RTX 3090) |
+| `MAYA_DS4_Q8MV_NC32` | off (0) | `1` (CUDA, compute capability 8.0+): a Q8_0 GEMV job of 17 to 32 columns (every job of the call a Q8_0 matrix with whole 256-value rows, 16-byte aligned) is one launch of the tensor-core kernel, one tile of eight columns each, instead of being refused; each column's sums are the same as at 16 columns or fewer. The scratch of the int8 inputs doubles. Nothing in the engine asks for more than 16 columns while a decode window is 16 rows at most (`kWin`); `ds4_q8mv_nc32_test` (built by name, needs a GPU) compares it with two calls of at most 16 bit for bit. |
 
 ## DeepSeek: tensor-parallel layers without the host
 

@@ -29,6 +29,7 @@ constexpr int kFmtQ8_0 = 3;    // x3::Mat::fmt: ggml's Q8_0, an FP16 scale and 3
 constexpr int kFmtGG = 4;      // x3::Mat::fmt: ggml's low-bit block type m.gg_type (ds4_iq.cuh's: IQ2_XXS ..
                                // Q4_K), [n][k / 256]
 constexpr int kMxBlock = 32, kMxBytes = 17, kQ8Bytes = 34;
+constexpr int kMaxMvColsWide = 32;
 constexpr int kTypeMXFP4 = 39;   // ggml's type id
 
 /// Bytes of an MXFP4 row of k values (k % 32 == 0), and of a matrix of n such rows.
@@ -71,6 +72,9 @@ bool q8_batch_check(int dev, std::string& err);
 /// x3::mv's contract for GGUF matrices (F32 activations): each job's m->fmt kFmtBF16 (raw = BF16 [n][ld], ld values a
 /// row), kFmtMXFP4 (raw = MXFP4 [n][k / 32] blocks, ld bytes a row; 0: mx_row_bytes(k)) - an expert's matrix in VRAM -
 /// or kFmtQ8_0 (raw = Q8_0 [n][k / 32] blocks, ld bytes a row; 0: q8_row_bytes(k)).
+/// MAYA_DS4_Q8MV_NC32: whether jobs can be one wide launch of 17..32 columns (all kFmtQ8_0 on a compute capability 8.0+
+/// CUDA device, the tensor-core kernel's terms); mv then takes them, else it refuses more than 16 columns.
+bool mv_can_wide32(const x3::MvJob* jobs, int n);
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s);
 /// (DS4_HC_FUSE) an F32 input x of k values already rounded to int8 as mv rounds a Q8_0 job's (q [k], d [k / 32]: see
 /// hc_split_pre_norm): a kFmtQ8_0 job whose xf is x, its k this k and one activation reads them instead of rounding x
