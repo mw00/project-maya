@@ -483,43 +483,56 @@ struct runner {
 
     // ---- attention, dense or QSA (q4_ref.cpp attn_layer), on the device (G8): the projections; the prep (q and k
     // normed and rotated, the gate, K and V into the pages, the indexer queries); for QSA the pools the step completes
-    // and the unfinished block, then the scores and the top-k; the attention over the kept cells times the gate
-    void attn(int il, const q4w_layer & L) {
+    // and the unfinished block, then the scores and the top-k; the attention over the kept cells times the gate.
+    // kv_only: trunk steps of the MTP drafter block only need the block's KV pages and QSA pools updated (bit-identical
+    // to running the full block and discarding h_out).
+    void attn(int il, const q4w_layer & L, bool kv_only = false) {
         const int64_t nh = hp.n_head[(size_t) il], nkvh = hp.n_head_kv[(size_t) il], hd = d.hd;
         const int64_t nq = nh * hd, nkv = nkvh * hd;
         const q4a_kv  kv = kv_of(il);
         const q4a_seq q  = seq();
         if (L.qsa) {
-            q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
-                            mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
-            mm_multi(q4fast_qsa, iq, 2);
+            if (kv_only) {
+                mmc(q4fast_qsa, L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            } else {
+                q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
+                                mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
+                mm_multi(q4fast_qsa, iq, 2);
+            }
         }
-        q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
-                         mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
-        mm_multi(q4fast_attn, qkv, 3);
+        if (kv_only) {
+            q4a_mm kv2[2] = {mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+            mm_multi(q4fast_attn, kv2, 2);
+        } else {
+            q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
+                             mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+            mm_multi(q4fast_attn, qkv, 3);
+        }
         q4a_attn_prep p{};
         p.seq    = q;
         p.kv     = kv;
-        p.qg     = B(B_QF);
-        p.ldqg   = (int32_t) (2 * nq);
         p.k      = B(B_K);
         p.ldk    = (int32_t) nkv;
         p.v      = B(B_V);
         p.ldv    = (int32_t) nkv;
-        p.q_norm = L.q_norm.data;
         p.k_norm = L.k_norm.data;
-        p.q      = B(B_Q);
-        p.gate   = B(B_GATE);
-        p.nh     = (int32_t) nh;
+        p.nh     = kv_only ? 0 : (int32_t) nh;
         p.n_rot  = (int32_t) hp.n_rot;
         p.eps    = hp.f_norm_rms_eps;
-        if (L.qsa) {  // in place: each row is read whole before it is written
-            p.iq      = B(B_QI);
-            p.ldiq    = (int32_t) (d.ih * d.idim);
-            p.iq_norm = L.idx_q_norm.data;
-            p.iq_out  = B(B_QI);
-            p.ih      = (int32_t) d.ih;
-            p.idim    = (int32_t) d.idim;
+        if (!kv_only) {
+            p.qg     = B(B_QF);
+            p.ldqg   = (int32_t) (2 * nq);
+            p.q_norm = L.q_norm.data;
+            p.q      = B(B_Q);
+            p.gate   = B(B_GATE);
+            if (L.qsa) {  // in place: each row is read whole before it is written
+                p.iq      = B(B_QI);
+                p.ldiq    = (int32_t) (d.ih * d.idim);
+                p.iq_norm = L.idx_q_norm.data;
+                p.iq_out  = B(B_QI);
+                p.ih      = (int32_t) d.ih;
+                p.idim    = (int32_t) d.idim;
+            }
         }
         f.ops->attn_prep(f.L, p);
         int32_t * const pools = f.dev_i32 + (int64_t) f.T_cap * d.k0;
@@ -553,7 +566,12 @@ struct runner {
             s.sel.n_sel   = n_sel;
             s.max_pools   = (int32_t) d.max_pools;
             f.ops->qsa_pool(f.L, s);
-            f.ops->qsa_score(f.L, s);
+            if (!kv_only) {
+                f.ops->qsa_score(f.L, s);
+            }
+        }
+        if (kv_only) {
+            return;
         }
         q4a_attn a{};
         a.seq   = q;
@@ -1047,9 +1065,14 @@ struct runner {
         } else {
             throw error("GPU backend: MTP block is missing eh_proj");
         }
-        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-               L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
-        attn((int) il, L);
+        const bool kv_only = (h_out == nullptr && !f.host_sel);
+        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+               (kv_only && L.hc_attn_di.data == nullptr) ? q4_wdesc{} : L.hc_attn_inj, L.hc_attn_di, L.hc_attn_n_lo,
+               B(B_CUR), (kv_only && L.hc_attn_di.data == nullptr) ? nullptr : B(B_INJ));
+        attn((int) il, L, kv_only);
+        if (kv_only) {
+            return;
+        }
         hc_combine();
         hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
                B(B_CUR), B(B_INJ));
