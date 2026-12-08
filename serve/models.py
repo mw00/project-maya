@@ -307,6 +307,17 @@ def trained_context_ds4(pack) -> int | None:
 _trained: dict = {}
 
 
+def trained_context_fitq(path: str) -> int | None:
+    """A FITQ model's trained context (its header's text config, max_position_embeddings), None when unreadable."""
+    try:
+        import qwen4moe_detect as QD                   # (tools/: the FITQ header reader comes with it)
+        F = QD._fitq_reader()
+        n = F.describe(F.read_header(path)).get("n_ctx_train")
+        return int(n) if n and int(n) > 0 else None
+    except Exception:  # noqa: BLE001 - not readable (the file still on its way): not known
+        return None
+
+
 def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (GLM: its GGUF header
     beside --glm-pack; DeepSeek and MiniMax: --pack's own file; Ling and Qwen4: the header of the GGUF they read in
@@ -320,6 +331,8 @@ def trained_context_of(cfg: dict) -> int | None:
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
+        if gp.suffix.lower() == ".fitq":               # (a FITQ model: its header's config, max_position_embeddings)
+            key, read_it = ("fitq", str(gp)), trained_context_fitq
     else:
         return None
     if key not in _trained:

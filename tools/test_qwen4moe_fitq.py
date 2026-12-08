@@ -1,0 +1,566 @@
+# Project Maya - qwen4moe
+"""tools/test_qwen4moe_fitq.py - Qwen4-35B-A3B's FITQ quant around the engine: the header reader and the fit
+planner's row (tools/qwen4/fitq_table.py, tools/qwen4/fitq_table.json), the download manifest's "fitq" section, the
+detector, the names (tools/maya_quants.py), the setup (tools/qwen4moe_setup.py, maya.py set_up_qwen4moe on a fake
+install) and the switch that holds the quant back from every list until the owner lets it in.  No GPU, no network,
+no model file: the .fitq files here are headers with a few bytes of payload.
+
+    python -m unittest tools.test_qwen4moe_fitq -v
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools"), str(ROOT / "tools" / "qwen4")]
+
+import fitq_table as FT  # noqa: E402
+import maya_quants as Q  # noqa: E402
+import qwen4moe_detect as QD  # noqa: E402
+import qwen4moe_fit as F  # noqa: E402
+import qwen4moe_setup as S  # noqa: E402
+
+NAME = "FITQ-4.0bpw"
+KEY = "fitq-4.0bpw"
+FOLDER = "Qwen4-35B-A3B-FITQ-4.0bpw"
+REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
+REV = "8f084fb1dfc024bfffc2cb22fef8618a7b4f9eef"
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# the published model.fitq (the Hub's listing at REV)
+FITQ_SIZE, FITQ_SHA = 30174578560, "ef91c387f3003f36cdcaab18b8b9fbcbb5e8ffcf02da825b2d0b9f2c6a135955"
+GIB = 1 << 30
+
+
+def tensor(role, layer=-1, kind="packed", nbytes=64, **kw):
+    return {"kind": kind, "role": role, "layer": layer, "parts": {"data": [0, nbytes]}, **kw}
+
+
+def header(n_layer=2, experts=4, mtp=True, table=True, partial=None, model_type="qwen4_moe", vision=True) -> dict:
+    """A FITQ header with Qwen4's roles on a tiny geometry: per layer two experts' records (packed, signs), the
+    DeltaNet and router records; the head, the embedding (int8 rows), the MTP layer, the n-gram table, vision."""
+    t = {}
+    for il in range(n_layer):
+        for e in range(2):
+            t[f"model.language_model.layers.{il}.mlp.experts.{e}.down"] = tensor("experts", il, nbytes=1000)
+        t[f"L{il}.in.mlp.experts.{0}.down"] = tensor("signs", il, kind="signs", nbytes=8)
+        t[f"model.language_model.layers.{il}.linear_attn.in_proj_qkv.weight"] = tensor("linear_attn", il, nbytes=300)
+        t[f"model.language_model.layers.{il}.mlp.gate.weight"] = tensor("router", il, kind="exact", nbytes=20)
+    t["lm_head.weight"] = tensor("head", kind="plain8", nbytes=500)
+    t["HEAD.in.lm_head"] = tensor("signs", kind="signs", nbytes=4)
+    t["model.language_model.hyper_connection_mixer.hc_norm.weight"] = tensor("mixer_final", kind="exact", nbytes=6)
+    t["model.language_model.embed_tokens.weight"] = tensor("embedding", kind="int8row", nbytes=70, shape=[4, 16])
+    if mtp:
+        t["mtp.layers.0.mlp.experts.0.down"] = tensor("mtp", nbytes=200)
+        t["mtp.fc_embedding.weight"] = tensor("mtp", nbytes=50)
+        t["MTP.in.fc_embedding"] = tensor("signs", kind="signs", nbytes=2)
+    if table:
+        t["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"] = \
+            tensor("table", min(1, n_layer - 1), kind="packedrow", nbytes=5000)
+        t["model.language_model.layers.1.ple.ple_embedding.layer_multipliers"] = \
+            tensor("table_const", min(1, n_layer - 1), kind="exact", nbytes=24)
+    if vision:
+        t["model.visual.blocks.0.attn.proj.weight"] = tensor("vision", kind="int8row", nbytes=900, shape=[30, 30])
+    cfg = {"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
+           "text_config": {"model_type": model_type, "num_hidden_layers": n_layer, "num_experts": experts,
+                           "mtp_num_hidden_layers": 1 if mtp else 0, "max_position_embeddings": 1048576,
+                           "hidden_size": 2048, "vocab_size": 248320}}
+    return {"format": "FITQ", "version": 1, "tensors": t,
+            "meta": {"partial": partial, "model": {"config": cfg}, "names": {"layers": "model.language_model.layers."}}}
+
+
+def write_fitq(path: Path, hdr: dict | None = None, payload: int = 64, magic=b"FITQ", version=1) -> Path:
+    """A .fitq file: the 16-byte frame, the JSON header padded with spaces to 64 bytes, `payload` bytes after it."""
+    raw = json.dumps(hdr if hdr is not None else header()).encode("utf-8")
+    raw += b" " * ((-(16 + len(raw))) % 64)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(magic + struct.pack("<IQ", version, len(raw)) + raw + b"\0" * payload)
+    return path
+
+
+def fitq_folder(root: Path, hdr: dict | None = None, tokenizer=True) -> Path:
+    d = root / FOLDER
+    write_fitq(d / "model.fitq", hdr)
+    for n in ("config.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "LICENSE"):
+        (d / n).write_text("{}" if n.endswith(".json") else "x", encoding="utf-8")
+    if tokenizer:
+        (d / "tokenizer.json").write_text("{}", encoding="utf-8")
+    return d
+
+
+def said(fn, *a, **k):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            got = fn(*a, **k)
+        except SystemExit as e:
+            got = e
+    return got, out.getvalue()
+
+
+class TempDir(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
+# ------------------------------------------------------------------------------------------------ the header reader
+class Reader(TempDir):
+    def test_the_rows_roles(self):
+        """Experts and their signs to the layer's first column, the rest to its second; the table and its constants
+        to engram_bytes; the in-file vision tower apart (Maya reads pictures with mmproj); the embedding as Q8_0."""
+        f = write_fitq(self.root / "m" / "model.fitq")
+        hdr = FT.read_header(f)
+        self.assertEqual(hdr["_file_bytes"], f.stat().st_size)
+        self.assertEqual(hdr["_header_bytes"] % 64, 0)
+        row = FT.facts(hdr, "m/model.fitq")
+        self.assertEqual(row["layers"], [[2008, 320], [2008, 320]])
+        self.assertEqual(row["engram_bytes"], 5024)
+        self.assertEqual(row["vision_bytes"], 900)
+        self.assertEqual(row["token_embd"], [4 * 16 // 32 * 34, "Q8_0"])
+        self.assertEqual(row["output"], 510)
+        self.assertEqual(row["mtp"], [200, 52])
+        self.assertEqual(row["main_bytes"], 2 * 2328 + 252 + 510 + 68)
+        self.assertEqual(row["main"], [["m/model.fitq", f.stat().st_size]])
+        self.assertFalse(row["tied"])
+        d = FT.describe(hdr)
+        self.assertEqual((d["n_layer"], d["n_expert"], d["n_mtp"], d["n_ctx_train"]), (2, 4, 1, 1048576))
+        self.assertTrue(d["has_mtp"] and d["has_table"])
+
+    def test_bad_files_are_refused_with_the_reason(self):
+        cases = {"magic": write_fitq(self.root / "a.fitq", magic=b"GGUF"),
+                 "version": write_fitq(self.root / "b.fitq", version=2),
+                 "short": self.root / "c.fitq"}
+        cases["short"].write_bytes(b"FITQ\x01\0\0\0")
+        for why, f in cases.items():
+            with self.subTest(why=why), self.assertRaises(FT.FitqError):
+                FT.read_header(f)
+        cut = write_fitq(self.root / "d.fitq")
+        data = cut.read_bytes()
+        cut.write_bytes(data[:40])                     # (the header cut short)
+        with self.assertRaises(FT.FitqError):
+            FT.read_header(cut)
+        self.assertTrue(FT.is_fitq(write_fitq(self.root / "e.bin")))
+        self.assertFalse(FT.is_fitq(cases["magic"]))
+
+    def test_the_command_line_writes_the_table(self):
+        f = write_fitq(self.root / "model.fitq")
+        out = self.root / "t.json"
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "qwen4" / "fitq_table.py"), "--fitq", str(f),
+                            "--path", f"{FOLDER}/model.fitq", "--revision", REV, "--out", str(out)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = json.loads(out.read_text(encoding="utf-8"))["quants"][NAME]
+        self.assertEqual((row["repo"], row["revision"]), (REPO, REV))
+        self.assertRegex(row["header_sha256"], SHA256)
+
+
+# ------------------------------------------------------------------------------------------------ the shipped data
+class Shipped(unittest.TestCase):
+    """tools/qwen4/fitq_table.json (from the real model.fitq's header) and the manifest's "fitq" section agree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.row = FT.load_table()["quants"][NAME]
+        cls.man = S.load_manifest()
+        cls.sec = cls.man["fitq"]
+        cls.q = cls.sec["quants"][NAME]
+
+    def test_the_manifest_pins_every_file(self):
+        self.assertEqual((self.sec["repo"], self.sec["revision"]), (REPO, REV))
+        self.assertEqual(self.q["key"], KEY)
+        self.assertEqual(self.q["folder"], FOLDER)
+        self.assertEqual(self.q["files"]["model.fitq"], [FITQ_SIZE, FITQ_SHA])
+        for name, (size, sha) in self.q["files"].items():
+            with self.subTest(file=name):
+                self.assertIsInstance(size, int)
+                self.assertGreater(size, 0)
+                self.assertRegex(sha, SHA256)
+        # what the engine reads beside model.fitq, and nothing it would run: no Python files from a model folder
+        self.assertTrue({"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json"}
+                        <= set(self.q["files"]))
+        self.assertFalse([n for n in self.q["files"] if n.endswith(".py")])
+        self.assertEqual(sum(self.q["bytes"].values()), FITQ_SIZE)        # (the file's bytes by role, all of them)
+        # the FITQ files are not in the unsloth revision's map: its tests and counts stay as they were
+        self.assertFalse([p for p in self.man["files"] if "FITQ" in p])
+
+    def test_the_table_row_and_the_manifest_agree(self):
+        b, row = self.q["bytes"], self.row
+        self.assertEqual((row["repo"], row["revision"]), (REPO, REV))
+        self.assertEqual(row["main"], [[f"{FOLDER}/model.fitq", FITQ_SIZE]])
+        self.assertEqual(row["engram_bytes"], b["table"])
+        self.assertEqual(row["vision_bytes"], b["vision"])
+        self.assertEqual(sum(e for e, _ in row["layers"]), b["routed_experts"])
+        self.assertEqual(sum(o for _, o in row["layers"]), b["trunk_rest"])
+        self.assertEqual(row["mtp"], [b["mtp_experts"], b["mtp_rest"]])
+        self.assertEqual(row["output"], b["output"])
+        self.assertEqual(row["token_embd"], [248320 * 2048 // 32 * 34, "Q8_0"])   # (int8 rows -> Q8_0 at load)
+        self.assertEqual(len(row["layers"]), 40)
+        # memory_gb / vram_gb / dense_gb as the GGUF quants' (GB = 1e9, rounded up to 0.1)
+        up = lambda x: -(-x // 10 ** 8) / 10   # noqa: E731
+        vram = row["main_bytes"] - row["token_embd"][0]
+        self.assertEqual(self.q["memory_gb"], up(row["main_bytes"]))
+        self.assertEqual(self.q["vram_gb"], up(vram))
+        self.assertEqual(self.q["dense_gb"], up(vram - b["routed_experts"] - b["mtp_experts"]))
+        self.assertAlmostEqual(self.q["expert_bits"], Q.qwen4_bits(NAME), delta=0.0006)
+        self.assertAlmostEqual(Q.qwen4_bits(NAME), b["routed_experts"] * 8 / (40 * 256 * 3 * 2048 * 512), places=12)
+
+
+# ------------------------------------------------------------------------------------------------ the fit planner
+class Planner(unittest.TestCase):
+    """The FITQ row in the fit planner on the cards the setup meets: 8/12/16 GB cards hold the trunk and part of the
+    experts (the rest in RAM), 24 and 32 GB cards all of it, a 192 GB unified-memory PC one pool."""
+
+    def test_cards(self):
+        want = {8: "gpu+ram", 12: "gpu+ram", 16: "gpu+ram", 24: "gpu", 32: "gpu"}
+        for vram, mode in want.items():
+            with self.subTest(vram=vram):
+                p = F.fit(F.make_hw([vram], 64), NAME, 32768)
+                self.assertEqual(p["mode"], mode)
+                self.assertTrue(p["runs"] and p["fits"])
+                self.assertEqual(p["ram"]["engram"], FT.load_table()["quants"][NAME]["engram_bytes"])   # (host)
+                self.assertEqual(p["ram"]["experts"] > 0, mode == "gpu+ram")
+        p = F.fit(F.make_hw([192], 192, unified=True), NAME, 131072)
+        self.assertEqual(p["mode"], "unified")
+        # the largest context with every weight on one 32 GB card is above 256K (the cache in Q8_0 rows)
+        self.assertGreaterEqual(F.fit(F.make_hw([32], 64), NAME)["max_context_gpu"], 262144)
+
+    def test_the_vram_a_v100_holds(self):
+        """One 32 GB card at 32K: the weights the GPU holds are the row's less the token embedding (on the host)."""
+        row = FT.load_table()["quants"][NAME]
+        g = F.fit(F.make_hw([32], 64), NAME, 32768)["gpus"][0]
+        self.assertEqual(g["layers"], [0, 39])
+        self.assertEqual(g["experts"], sum(e for e, _ in row["layers"]))
+        self.assertAlmostEqual((row["main_bytes"] - row["token_embd"][0]) / 1e9, 18.64, delta=0.01)
+
+    def test_never_suggested_and_a_file_of_ones_own(self):
+        for vram in (8, 12, 16, 24, 32):
+            self.assertNotEqual(F.suggest(F.make_hw([vram], 64))["quant"], NAME)
+        with tempfile.TemporaryDirectory() as t:
+            d = fitq_folder(Path(t), header(n_layer=40))
+            m = F.load_model(str(d))                    # (a folder of the user's own: its header read)
+            self.assertIsNone(m["mtp_file"])
+            self.assertEqual(len(m["facts"]["layers"]), 40)
+            self.assertTrue(F.fit(F.make_hw([32], 64), str(d / "model.fitq"), 32768)["runs"])
+
+    def test_the_cli_takes_the_name(self):
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "qwen4moe_fit.py"), "--gpu", "24", "--ram", "64",
+                            "--quant", NAME, "--context", "32768", "--json"], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["mode"], "gpu")
+
+
+# ------------------------------------------------------------------------------------------------ the detector
+class Detector(TempDir):
+    def test_a_fitq_folder_is_a_qwen4_moe_model(self):
+        d = fitq_folder(self.root)
+        for where in (d, d / "model.fitq"):
+            with self.subTest(where=where.name):
+                det = QD.detect(where)
+                self.assertEqual(det.kind, QD.QWEN4MOE, det.reason)
+                self.assertEqual(det.family, "qwen4moe")
+                self.assertTrue(det.has_mtp)
+                self.assertTrue(det.complete)
+                self.assertIn("FITQ", det.line())
+        self.assertEqual([x.kind for x in QD.qwen4_models(self.root)], [QD.QWEN4MOE])   # (one level down)
+        self.assertEqual(QD.scan(d)[0].path, str(d / "model.fitq"))
+
+    def test_what_is_refused(self):
+        dense = QD.detect(fitq_folder(self.root / "a", header(experts=0)) / "model.fitq")
+        self.assertEqual(dense.kind, QD.DENSE)
+        self.assertEqual(QD.detect(fitq_folder(self.root / "b", header(partial={"done": 3})) / "model.fitq").kind,
+                         QD.INVALID)
+        other = QD.detect(fitq_folder(self.root / "c", header(model_type="llama")) / "model.fitq")
+        self.assertEqual(other.kind, QD.OTHER)
+        two = fitq_folder(self.root / "d")
+        write_fitq(two / "second.fitq")
+        self.assertEqual(QD.detect(two / "model.fitq").kind, QD.INVALID)   # (the engine refuses two as ambiguous)
+        no_tok = QD.detect(fitq_folder(self.root / "e", tokenizer=False) / "model.fitq")
+        self.assertEqual(no_tok.kind, QD.QWEN4MOE)
+        self.assertFalse(no_tok.complete)
+        self.assertIn("tokenizer.json", no_tok.line())
+        bad = self.root / "f" / "model.fitq"
+        bad.parent.mkdir()
+        bad.write_bytes(b"FITQ")
+        self.assertEqual(QD.detect(bad).kind, QD.INVALID)
+
+
+# ------------------------------------------------------------------------------------------------ names
+class Names(unittest.TestCase):
+    def test_every_name(self):
+        for text in (NAME, KEY, f"qwen4-{KEY}", f"Qwen4-35B-A3B-{NAME}", f"{REPO}:{NAME}", f"{REPO}:4.0bpw",
+                     f"hf.co/{REPO}:{NAME}"):
+            with self.subTest(text=text):
+                self.assertEqual(S.key_of(text), KEY)
+        self.assertEqual(Q.resolve(f"qwen4-{KEY}"), ("qwen4moe", KEY))
+        self.assertEqual(S.setup_id(KEY), f"qwen4-{KEY}")
+        self.assertEqual(Q.config_stem("qwen4moe", KEY), f"maya-qwen4-{KEY}")
+        self.assertEqual(Q.full_name("qwen4moe", KEY), f"Qwen4-35B-A3B-{NAME}")
+        self.assertEqual(Q.shown("qwen4moe", KEY), f"Qwen4-35B-A3B · {NAME}")
+        self.assertNotIn("Maya", Q.shown("qwen4moe", KEY))        # (no Maya tier name)
+        self.assertEqual((Q.qwen4_by(KEY), S.maker_of(KEY)), ("peasantsmith", "peasantsmith"))
+        self.assertEqual(tuple(Q.QWEN4_NAMES.values()), S.QUANT_NAMES)
+        self.assertEqual(S.QUANT_NAMES[-1], NAME)
+        self.assertTrue(S.is_fitq(KEY) and S.is_fitq(f"qwen4-{KEY}") and not S.is_fitq("ud-q4_k_xl"))
+        self.assertEqual(Q.MODEL_DEFAULTS["qwen4moe"], ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"))
+        self.assertNotIn(NAME, Q.QWEN4_EXPERT_TYPES)               # (the GGUF bit tables stay GGUF only)
+
+
+# ------------------------------------------------------------------------------------------------ held back
+class HeldBack(unittest.TestCase):
+    """The owner decides when FITQ goes live: until then no list offers it (the picker, the download offer, the
+    launcher's list, the Models page's catalog); by its name it is set up all the same."""
+
+    def offered(self, env: dict) -> list:
+        code = ("import sys; sys.path[:0] = ['tools']; import maya_quants as Q, qwen4moe_setup as S, json; "
+                "print(json.dumps([list(S.OFFERED), [k for _f, k, _n, _i in Q.QWEN4_QUANTS], "
+                "S.listed(S.load_manifest()), S.suggested(S.load_manifest(), [32], 64)]))")
+        e = {k: v for k, v in os.environ.items() if k != "MAYA_QWEN4_FITQ"}
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env={**e, **env}, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_held_until_the_switch(self):
+        self.assertFalse(S.FITQ_LIVE)                      # (the owner flips it: one line in qwen4moe_setup.py)
+        offered, catalog, listed, best = self.offered({})
+        self.assertNotIn(NAME, offered)
+        self.assertNotIn(KEY, catalog)
+        self.assertNotIn(NAME, listed)
+        offered, catalog, listed, best2 = self.offered({"MAYA_QWEN4_FITQ": "1"})
+        self.assertEqual(offered[-1], NAME)
+        self.assertEqual(catalog[-1], KEY)
+        self.assertIn(NAME, listed)
+        self.assertEqual(best, best2)                      # (listed or not, never suggested by itself)
+        self.assertNotEqual(best2, NAME)
+
+    def test_by_its_name_while_held(self):
+        p = S.plan(S.load_manifest(), KEY, Path("/m/qwen4moe"), engine_flags=frozenset({S.MMPROJ_FLAG}))
+        self.assertEqual(p["first"], Path(f"/m/qwen4moe/{FOLDER}/model.fitq"))
+
+
+# ------------------------------------------------------------------------------------------------ the setup
+class Plan(TempDir):
+    FLAGS = frozenset({S.PLE_FLAG, S.MTP_FLAG, S.MMPROJ_FLAG})
+
+    def test_the_files(self):
+        """model.fitq and the small files beside it in their own folder, from Maya's FITQ repo; the vision file from
+        the same place as for every GGUF quant; no engram table and no MTP file (both are in model.fitq)."""
+        man = S.load_manifest()
+        p = S.plan(man, KEY, self.root, table="Q8_0", mtp="q8", engine_flags=self.FLAGS)
+        roles = [(w.role, w.hub) for w in p["wants"]]
+        self.assertEqual(roles[0], ("part", f"{FOLDER}/model.fitq"))
+        self.assertEqual({h.rpartition("/")[2] for r, h in roles if r == "side"},
+                         set(man["fitq"]["quants"][NAME]["files"]) - {"model.fitq"})
+        self.assertEqual(roles[-1], ("mmproj", "mmproj-F16.gguf"))
+        self.assertTrue(all(w.pin.repo == REPO and w.pin.revision == REV for w in p["wants"] if w.role != "mmproj"))
+        self.assertEqual(p["wants"][-1].pin.repo, man["side"]["repo"])
+        self.assertIsNone(p["table"])
+        self.assertIsNone(p["mtp"])
+        self.assertEqual(len(p["notes"]), 2)               # (the table and the MTP file asked for: said, not refused)
+        self.assertEqual(S.main_gb(man, NAME), (FITQ_SIZE - man["fitq"]["quants"][NAME]["bytes"]["table"]) / 1e9)
+        self.assertAlmostEqual(S.download_gb(man, NAME), sum(v[0] for v in man["fitq"]["quants"][NAME]["files"]
+                                                             .values()) / 1e9)
+        groups = S.groups(p, "x")
+        self.assertEqual([g[2]["folder"] for g in groups], [FOLDER, ""])
+        self.assertEqual(groups[0][2]["repo"], REPO)
+        # Intel: text only, as for the GGUF quants
+        p = S.plan(man, KEY, self.root, backend="intel", engine_flags=self.FLAGS)
+        self.assertIsNone(p["mmproj"])
+
+    def test_the_engine_arguments(self):
+        man = S.load_manifest()
+        p = S.plan(man, KEY, self.root, engine_flags=self.FLAGS)
+        args = S.engine_args(p["first"], 131072, "q8", [0], "auto", self.root / "cal.json",
+                             mmproj=p["mmproj"].local, backend="cuda")
+        self.assertEqual(args[args.index("--model") + 1], str(self.root / FOLDER / "model.fitq"))
+        self.assertNotIn(S.PLE_FLAG, args)
+        self.assertNotIn(S.MTP_FLAG, args)
+        self.assertIn(S.MMPROJ_FLAG, args)
+        cfg = {"args": args}
+        self.assertEqual(S.model_files(cfg)[0], self.root / FOLDER / "model.fitq")
+        self.assertIn("the FITQ file", " ".join(S.load_line(cfg)))
+
+    def test_a_folder_is_found_by_its_size(self):
+        """An install of the pinned file is found as FITQ-4.0bpw; another FITQ model in a folder is a model of the
+        user's own (its own size), never taken for the pinned one."""
+        man = {"fitq": {"repo": REPO, "revision": REV, "quants": {NAME: {
+            "folder": FOLDER, "files": {"model.fitq": [0, "0" * 64]}}}}}
+        f = fitq_folder(self.root) / "model.fitq"
+        man["fitq"]["quants"][NAME]["files"]["model.fitq"] = [f.stat().st_size, "0" * 64]
+        self.assertEqual(S.find_quant(man, self.root), NAME)
+        man["fitq"]["quants"][NAME]["files"]["model.fitq"] = [f.stat().st_size + 1, "0" * 64]
+        self.assertIsNone(S.find_quant(man, self.root))
+        self.assertEqual(S.own_model(self.root / FOLDER), f)
+
+    def test_the_tokenizer_comes_from_tokenizer_json(self):
+        """The tokenizer pack is written from the tokenizer.json beside model.fitq (the engine's own source)."""
+        f = fitq_folder(self.root) / "model.fitq"
+        got = {}
+
+        class Tok:
+            chat_template, pre, n_vocab = "{{ x }}", "qwen4", 3
+
+            @classmethod
+            def from_hf_dir(cls, path):
+                got["dir"] = Path(path)
+                return cls()
+
+            @classmethod
+            def from_gguf(cls, path):              # pragma: no cover - must not be used
+                raise AssertionError("a FITQ model has no GGUF tokenizer")
+        fake = SimpleNamespace(Qwen4Tokenizer=Tok, write_pack_dir=lambda tok, d: (
+            d.mkdir(parents=True, exist_ok=True), (d / "vocab.json").write_text("{}"),
+            (d / "tokenizer.json").write_text("{}")))
+        with mock.patch.dict(sys.modules, {"serve.qwen4_tokenizer": fake}):
+            tdir, line = S.tokenizer(f, self.root / "out", f.parent / "chat_template.jinja")
+        self.assertEqual(got["dir"], f.parent)
+        self.assertTrue((tdir / "chat_template.jinja").is_file())
+        sig = json.loads((self.root / "out" / S.SOURCES).read_text(encoding="utf-8"))
+        self.assertIn("tokenizer_json", sig)
+
+
+# ------------------------------------------------------------------------------------------------ maya.py, whole
+class FakeInstall(TempDir):
+    """set_up_qwen4moe for FITQ-4.0bpw, by its name, from the PC check to the config, on a tiny model.fitq (the
+    manifest pins the stand-in files' own sizes and sha256): nothing downloaded, nothing built."""
+
+    def setUp(self):
+        super().setUp()
+        import maya
+        self.maya = maya
+        self.models = self.root / "models"
+        d = self.models / "Qwen4-35B-A3B"
+        folder = fitq_folder(d, header(n_layer=40))
+        (d / "mmproj-F16.gguf").write_bytes(b"GGUF" + b"\0" * 60)
+        pins = lambda f: [f.stat().st_size, hashlib.sha256(f.read_bytes()).hexdigest()]   # noqa: E731
+        real = S.load_manifest()
+        files = {f.name: pins(f) for f in sorted(folder.iterdir())}
+        self.man = {"repo": real["repo"], "revision": real["revision"], "license": "Apache-2.0",
+                    "files": {"mmproj-F16.gguf": pins(d / "mmproj-F16.gguf")},
+                    "fitq": {"repo": REPO, "revision": REV, "quants": {NAME: {
+                        "folder": FOLDER, "files": files, "bytes": {"table": 0}}}}}
+        self.d, self.first = d, folder / "model.fitq"
+
+    def run_setup(self, a, flags=frozenset({S.MMPROJ_FLAG, S.PLE_FLAG, S.MTP_FLAG})):
+        maya = self.maya
+        repo = self.root / "repo"
+        repo.mkdir(exist_ok=True)
+        exe = repo / "build" / "maya-qwen4moe"
+
+        def build_step(a_, pc_, llama, target="maya"):
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text('#!/bin/sh\nif [ "$1" = "--backends" ]; then echo "cpu cuda"; exit 0; fi\nexit 2\n')
+            exe.chmod(0o755)
+            return {"lib_dirs": []}
+
+        def tokenizer(a_, d, first):
+            self.tok_first = first
+            t = d / "maya-qwen4moe" / "tokenizer"
+            t.mkdir(parents=True, exist_ok=True)
+            (t / "vocab.json").write_text("{}", encoding="utf-8")
+            return t
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32.0}], "archs": [70]}
+        with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", exe), \
+                mock.patch.object(maya, "check_pc", return_value=pc), \
+                mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
+                mock.patch.object(maya, "tools_step", return_value=Path("/llama")), \
+                mock.patch.object(maya, "build_step", build_step), \
+                mock.patch.object(maya, "qwen4_engine_flags", return_value=flags), \
+                mock.patch.object(S, "load_manifest", return_value=self.man), \
+                mock.patch.object(maya, "qwen4_tokenizer_step", tokenizer), \
+                mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
+                mock.patch.object(maya, "offer_download", mock.Mock(side_effect=AssertionError("download"))), \
+                mock.patch.object(maya, "rotational", return_value=False), \
+                mock.patch.object(maya, "fetch_ablate_direction", lambda key, models: None):
+            return said(maya.set_up_qwen4moe, a, {})
+
+    def args(self, **kw):
+        base = dict(model=None, qwen4moe_quant=KEY, qwen4moe_engram=None, qwen4moe_mtp=None, qwen4moe_vision=None,
+                    model_dir=None, models_dir=str(self.models), gguf_dir=None, backend="cuda", yes=True,
+                    check=False, port=None, host=None, api_key=None, env=[], no_vision=False, context=None,
+                    gpus=None, gpu=None, repack=False, rebuild=False, parallel=None, drafting=None, force_fit=False,
+                    download_model=False, vram_reserve_mib=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def test_the_whole_setup_by_name(self):
+        got, out = self.run_setup(self.args())
+        self.assertIsInstance(got, Path, out)
+        self.assertEqual(got.name, f"maya-qwen4-{KEY}.json")
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        ar = cfg["args"]
+        self.assertEqual(ar[ar.index("--model") + 1], str(self.first))
+        self.assertNotIn("--ple", ar)
+        self.assertNotIn("--mtp", ar)
+        self.assertEqual(ar[ar.index("--mmproj") + 1], str(self.d / "mmproj-F16.gguf"))
+        self.assertEqual(ar[ar.index("--drafting") + 1], "auto")           # (its own MTP layer drafts)
+        self.assertEqual(self.tok_first, self.first)
+        inst = cfg["installer"]
+        self.assertEqual((inst["quant"], inst["qwen4moe_quant"], inst["mtp"], inst["engram"]),
+                         (NAME, KEY, "builtin", None))
+        self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 0.95,
+                                                                       "top_k": 20}, "high"))
+        self.assertIn("FITQ quant", out)
+        self.assertIn("inside model.fitq", out)
+        self.assertIn("pictures: ON - mmproj-F16.gguf", out)
+
+    def test_table_and_mtp_options_do_not_apply(self):
+        got, out = self.run_setup(self.args(qwen4moe_engram="Q8_0", qwen4moe_mtp="q8"))
+        self.assertIsInstance(got, Path, out)
+        self.assertIn("do not apply", out)
+        ar = json.loads(got.read_text(encoding="utf-8"))["args"]
+        self.assertNotIn("--ple", ar)
+        self.assertNotIn("--mtp", ar)
+
+    def test_a_fitq_folder_of_ones_own(self):
+        """--model-dir with a FITQ model that is not the pinned one: a model of the user's own, read in place."""
+        own = fitq_folder(self.root / "own", header(n_layer=40, experts=8))
+        with open(own / "model.fitq", "ab") as f:     # (another size than the pinned file's)
+            f.write(b"\0" * 64)
+        got, out = self.run_setup(self.args(qwen4moe_quant=None, model_dir=str(own)))
+        self.assertIsInstance(got, Path, out)
+        self.assertEqual(got.name, "maya-qwen4.json")
+        ar = json.loads(got.read_text(encoding="utf-8"))["args"]
+        self.assertEqual(ar[ar.index("--model") + 1], str((own / "model.fitq").resolve()))
+        self.assertNotIn("--mtp", ar)
+        self.assertEqual(self.maya.qwen4_hidden(own / "model.fitq"), 2048)
+
+
+# ------------------------------------------------------------------------------------------------ the Models page
+class Page(TempDir):
+    def test_trained_context_and_drafting(self):
+        sys.path.insert(0, str(ROOT))
+        from serve import models as M
+        f = fitq_folder(self.root) / "model.fitq"
+        cfg = {"exe": "/x/maya-qwen4moe", "installer": {"family": "qwen4moe", "qwen4moe_quant": KEY},
+               "args": ["--serve", "--model", str(f), "--drafting", "auto"]}
+        self.assertEqual(M.trained_context_of(cfg), 1048576)
+        self.assertTrue(M.qwen4moe_has_mtp(cfg))
+        self.assertEqual(M.qwen4moe_files(cfg)[0], f)
+
+    def test_the_catalog_row_once_live(self):
+        from serve import model_pull as MP
+        note = MP._note("qwen4moe", KEY, "cuda")
+        self.assertIn("FITQ", note)
+        self.assertIn("3.89 bits", note)
+
+
+if __name__ == "__main__":
+    unittest.main()

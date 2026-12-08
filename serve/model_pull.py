@@ -88,6 +88,8 @@ def _note(fam: str, key: str, backend: str) -> str:
     elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
     elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place)
+        if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (a FITQ quant: one file with its drafter and table)
+            out.append("FITQ format: its MTP layer and n-gram table are in the one model file")
         out.append(f"{Q.qwen4_bits(key):.2f} bits a weight in its experts" +
                    ("" if _qwen4_pictures(backend) else "; text only") + "; one answer at a time" +
                    ("; computed on the CPU for now (its GPU kernels are on the way)" if _qwen4_on_cpu(backend) else

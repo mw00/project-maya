@@ -5102,7 +5102,10 @@ def qwen4_about() -> str:
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
              "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
-    got = (f"{len(Q4S.OFFERED)} GGUF quants (unsloth and ISTA-DASLab) read in place{sizes}, the one that fits this PC suggested"
+    n_fitq = len([n for n in names if n in Q4S.FITQ_QUANTS])
+    kinds = (f"{len(names) - n_fitq} GGUF quants (unsloth and ISTA-DASLab)" +
+             (f" and {n_fitq} FITQ quant{'s' if n_fitq > 1 else ''} (Maya's repo)" if n_fitq else ""))
+    got = (f"{kinds} read in place{sizes}, the one that fits this PC suggested"
            if names else f"a GGUF of it you already have (--model-dir; {len(Q4S.OFFERED)} quants to "
            "download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
@@ -13851,13 +13854,16 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
 
     def row(n):                                        # (each quant: how it runs on this PC, at the context asked)
         v = Q4S.fit_verdict(n, vrams, ram_gb, ctx, kv, unified=apu, ram_total_gb=ram_total)
+        table = "its n-gram table inside the file" if n in Q4S.FITQ_QUANTS else "its engram table"
         return (Q4S.shown(n.lower()), "suggested" if n == best else None,
-                f"main file {Q4S.main_gb(man, n):.1f} GB, its engram table "
+                f"main file {Q4S.main_gb(man, n):.1f} GB, {table} "
                 f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); runs "
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
                 "to download")
     rows = [row(n) for n in names]
-    pick = choose("Quant?", [f"Which GGUF quant of {QWEN4_SHOWN} (unsloth or ISTA-DASLab) to set up (suggested: the largest "
+    makers = "unsloth, ISTA-DASLab or Maya's FITQ" if any(n in Q4S.FITQ_QUANTS for n in names) else \
+        "unsloth or ISTA-DASLab"
+    pick = choose("Quant?", [f"Which quant of {QWEN4_SHOWN} ({makers}) to set up (suggested: the largest "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13892,7 +13898,8 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
                  f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
                  f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
                  (r"D:\Maya-models" if WIN else "/path/on/nvme"))
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s GGUF quant {p['name']} ({Q4S.LICENSE})"):
+    kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
         roles = {w.role for w in p["wants"] if w.local in files}
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
@@ -14099,7 +14106,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     else:
         main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
         ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in "
-           f"{Q4S.maker_of(key)}'s GGUF quant ({Q4S.LICENSE})")
+           f"{Q4S.maker_of(key)}'s {'FITQ' if Q4S.is_fitq(key) else 'GGUF'} quant ({Q4S.LICENSE})")
     # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
     # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
@@ -14145,12 +14152,19 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     mtp_explicit = (given_mtp == "builtin") or (mtp == "builtin" and bool(inst.get("mtp_explicit")) and given_mtp is None)
     vision = "off" if getattr(a, "no_vision", False) else \
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
+    fitq = (own is not None and Q4S.is_fitq_file(own.path)) or (key is not None and Q4S.is_fitq(key))
+    if fitq:                                           # (FITQ: its n-gram table and MTP layer are in model.fitq)
+        if getattr(a, "qwen4moe_engram", None) or given_mtp:
+            ok("FITQ: --qwen4moe-engram / --qwen4moe-mtp do not apply - model.fitq carries its own table and MTP layer")
+        table, mtp, mtp_explicit = None, "builtin", False
     options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
             f"the {table} table of the repo's engram/ folder" if table else
             "its own type from the repo's engram/ folder (its last file where that is the same repo)",
             "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
+    if fitq:
+        said = ("inside model.fitq", "the MTP layer inside model.fitq", said[2])
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
 
@@ -14194,7 +14208,13 @@ QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal dir
 
 
 def qwen4_hidden(first: Path) -> int | None:
-    """A Qwen4 GGUF's hidden size (<arch>.embedding_length), None when it cannot be read."""
+    """A Qwen4 GGUF's hidden size (<arch>.embedding_length) - a FITQ model's from its header's config -, None when it
+    cannot be read."""
+    if Q4S.is_fitq_file(first):
+        try:
+            return QD._fitq_reader().describe(QD._fitq_reader().read_header(str(first)))["hidden"]
+        except Exception:  # noqa: BLE001  (an unreadable header: no direction)
+            return None
     try:
         h = QD.GGUFHeader(first)
         return h.int_value(f"{h.str_value('general.architecture')}.embedding_length")
