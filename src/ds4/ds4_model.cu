@@ -10586,27 +10586,28 @@ struct Model::Impl {
         }
     }
     // the restore point at position `at` to fill (nullptr: none kept, or one there already - in use again)
-    Check* mark_room(int64_t at, bool shared) {
+    Check* mark_room(std::vector<Check>& marks, bool& held, int64_t at, bool shared) {
         if (marks_cap() <= 0 || at <= 0) return nullptr;
-        for (Check& x : mk)
+        for (Check& x : marks)
             if (x.pos == at) {
                 x.shared = x.shared || shared;
                 x.used = ++mark_clock;
                 return nullptr;
             }
-        size_t k = mk.size();
+        size_t k = marks.size();
         if ((int) k >= marks_cap()) {
             std::vector<MarkUse> u;
-            for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
+            for (const Check& x : marks) u.push_back({x.pos, x.shared, x.used});
             k = (size_t) mark_victim(u);
         } else
-            mk.emplace_back();
-        Check& c = mk[k];   // (one given up: its buffers taken over)
+            marks.emplace_back();
+        Check& c = marks[k];   // (one given up: its buffers taken over)
         c.shared = shared;
         c.used = ++mark_clock;
-        slot_held = false;   // (a slot taken before holds no such point)
+        held = false;   // (a slot taken before holds no such point)
         return &c;
     }
+    Check* mark_room(int64_t at, bool shared) { return mark_room(mk, slot_held, at, shared); }
     // checkpoint i of best_check()'s: ck[0..2], then the marks
     const Check& check_at(int i) const { return i < 3 ? ck[i] : mk[(size_t) i - 3]; }
 
@@ -19196,6 +19197,7 @@ struct Model::Impl {
     struct FusedTail {
         int seq, row, n;
         int64_t p0;
+        int64_t mark;
     };
     using FusedTails = std::array<FusedTail, 2>;
     float* fused_taps = nullptr;  // pinned, same layout as h_taps, used only for the second tail
@@ -19535,9 +19537,14 @@ struct Model::Impl {
             for (int i = 0; i < 2; ++i) {
                 const FusedTail& tail = (*fused)[(size_t) i];
                 WinPlan local = wp;
-                local.snap_n = 1;
-                local.snap_t[0] = tail.n - 1;
-                local.snap_ix[0] = i;
+                local.snap_n = 0;
+                if (tail.mark >= 0) {
+                    local.snap_t[0] = (int) (tail.mark - tail.p0);
+                    local.snap_ix[0] = 2 + i;   // independent of the other sequence's position and checkpoint
+                    ++local.snap_n;
+                }
+                local.snap_t[local.snap_n] = tail.n - 1;
+                local.snap_ix[local.snap_n++] = i;
                 if (!attn_chunk_tail(L0, mi, tail.p0, tail.n, local, err, false, &tail, i)) return false;
             }
         } else {
@@ -21973,23 +21980,36 @@ struct Model::Impl {
         return true;
     }
 
-    bool fused_feed(int sa, const int* ta, int na, int sb, const int* tb, int nb,
-                    const std::function<bool()>& stop, uint64_t& streamed, std::string& err) {
-        if (!can_fuse_tails(sa, na, sb, nb)) {
+    bool fused_feed(const FusedPrompt& a, const FusedPrompt& b, const std::function<bool()>& stop,
+                    uint64_t& streamed, std::string& err) {
+        if (!can_fuse_tails(a.seq, a.n, b.seq, b.n)) {
             err = "unsupported fused-tail input or layout";
             return false;
         }
-        const int* ids[] = {ta, tb};
-        const FusedTails tails{{{sa, 0, na, seq_pos(sa)}, {sb, na, nb, seq_pos(sb)}}};
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < tails[(size_t) i].n; ++j)
-                if (ids[i][j] < 0 || ids[i][j] >= g.vocab || (img_tok >= 0 && ids[i][j] == img_tok)) {
+        const FusedPrompt* inputs[] = {&a, &b};
+        const FusedTails tails{{{a.seq, 0, a.n, seq_pos(a.seq), a.mark},
+                                {b.seq, a.n, b.n, seq_pos(b.seq), b.mark}}};
+        size_t snapshots = 2;
+        for (size_t i = 0; i < tails.size(); ++i) {
+            const FusedTail& tail = tails[i];
+            if (tail.mark >= 0) {
+                if (marks_cap() <= 0 || tail.mark <= tail.p0 || tail.mark >= tail.p0 + tail.n - 1) {
+                    err = "fused-tail interior mark is outside its snapshot range";
+                    return false;
+                }
+                snapshots = 3 + i;
+            }
+            for (int j = 0; j < tail.n; ++j) {
+                const int tok = inputs[i]->tokens[j];
+                if (tok < 0 || tok >= g.vocab || (img_tok >= 0 && tok == img_tok)) {
                     err = "fused tails require ordinary text tokens";
                     return false;
                 }
+            }
+        }
 
         if (stop()) return false;
-        const int rows = na + nb;
+        const int rows = a.n + b.n;
         main_at.store("fused tail prompt", std::memory_order_relaxed);
         eg_ahead_end();
         blas_wait();
@@ -21997,7 +22017,7 @@ struct Model::Impl {
         if (g.n_mtp > 0 && fused_taps == nullptr &&
             !halloc(fused_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err))
             return false;
-        if (!chunk_snapshots(2, err)) return false;
+        if (!chunk_snapshots(snapshots, err)) return false;
         if (!borrow_end()) {
             err = kLendBroken;
             return false;
@@ -22035,7 +22055,7 @@ struct Model::Impl {
             const FusedTail& tail = tails[(size_t) i];
             SeqState& q = sqs[(size_t) tail.seq];
             for (int j = 0; j < tail.n; ++j) {
-                const int tok = ids[i][j];
+                const int tok = inputs[i]->tokens[j];
                 q.toks.push_back(tok);
                 q.ctoks.push_back(tok < pk.eg_vocab ? pk.eg_map[(size_t) tok] : 0);
             }
@@ -22094,7 +22114,7 @@ struct Model::Impl {
         st.layer_ms += now_ms() - started;
         eg_stats();
 
-        std::array<Check, 2> checks;
+        std::array<Check, 2> checks, marks;
         for (int i = 0; i < 2; ++i) {
             if (stop()) return false;
             const FusedTail& tail = tails[(size_t) i];
@@ -22103,6 +22123,7 @@ struct Model::Impl {
             if (!seed_drafter(tail.p0 + tail.n - nr, nr, 0, err, i == 0 ? h_taps : fused_taps) ||
                 !snap_check(checks[(size_t) i], tail.p0 + tail.n - 1, i, err))
                 return false;
+            if (tail.mark >= 0 && !snap_check(marks[(size_t) i], tail.mark, 2 + i, err)) return false;
         }
         if (stop()) return false;
         for (int i = 0; i < 2; ++i) {
@@ -22111,10 +22132,18 @@ struct Model::Impl {
             q.pos += tail.n;
             q.ck[1] = std::move(checks[(size_t) i]);
             q.slot_held = false;
+            if (tail.mark >= 0) {
+                if (Check* keep = mark_room(q.mk, q.slot_held, tail.mark, inputs[i]->shared)) {
+                    Check& mark = marks[(size_t) i];
+                    mark.shared = keep->shared;
+                    mark.used = keep->used;
+                    *keep = std::move(mark);
+                }
+            }
         }
         committed = true;
         n_logits = 2;
-        mrows = {sa, sb};
+        mrows = {a.seq, b.seq};
         st.tokens += rows;
         cache_tick(rows);
         return true;
@@ -25276,9 +25305,9 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
     return p.forward_chunks(tokens + a, b - a, last ? plan.logits_rows : 0, err, last ? plan.slot : -1, &plan, k0, k1);
 }
 bool Model::can_fuse_tails(int sa, int na, int sb, int nb) const { return p_->can_fuse_tails(sa, na, sb, nb); }
-bool Model::fused_feed(int sa, const int* ta, int na, int sb, const int* tb, int nb,
-                       const std::function<bool()>& stop, uint64_t& streamed, std::string& err) {
-    return p_->fused_feed(sa, ta, na, sb, tb, nb, stop, streamed, err);
+bool Model::fused_feed(const FusedPrompt& a, const FusedPrompt& b, const std::function<bool()>& stop,
+                       uint64_t& streamed, std::string& err) {
+    return p_->fused_feed(a, b, stop, streamed, err);
 }
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }

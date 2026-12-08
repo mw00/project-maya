@@ -73,6 +73,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -2854,11 +2855,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             for (size_t i = a.P.next_cut; i < a.P.cuts.size(); ++i) {
                 const auto& cut = a.P.cuts[i];
-                if (cut.pos == (int64_t) a.P.from) continue;
+                if (cut.pos == (int64_t) a.P.from || cut.pos == a.P.tail_at) continue;
                 if (trace_fused_tails)
-                    std::fprintf(stderr, "ds4 fused tails: request %lld fallback: %s cut at %+lld of %zu unread tokens\n",
-                                 a.r.rid, cut.pos == a.P.tail_at ? "tail restore" : "interior",
-                                 (long long) (cut.pos - (int64_t) a.P.from), a.r.ids.size() - a.P.done);
+                    std::fprintf(stderr, "ds4 fused tails: request %lld fallback: interior cut at %+lld of %zu unread tokens\n",
+                                 a.r.rid, (long long) (cut.pos - (int64_t) a.P.from), a.r.ids.size() - a.P.done);
                 return false;
             }
             return true;
@@ -2876,19 +2876,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return false;
             }
             bind(a.seq);
-            const size_t start_marks_a = a.P.cuts.size() - a.P.next_cut;
-            const size_t start_marks_b = b.P.cuts.size() - b.P.next_cut;
+            const size_t first_a = a.P.next_cut, first_b = b.P.next_cut;
             mark_prompt_start(a.P);
-            if (start_marks_b != 0) {
+            if (first_b < b.P.cuts.size() && b.P.cuts[first_b].pos == (int64_t) b.P.from) {
                 bind(b.seq);
                 mark_prompt_start(b.P);
                 bind(a.seq);
             }
+            const size_t start_marks_a = a.P.next_cut - first_a, start_marks_b = b.P.next_cut - first_b;
+            const auto input = [](const Act& request) {
+                const Prompt& p = request.P;
+                const bool marked = p.next_cut < p.cuts.size();
+                return maya::ds4::Model::FusedPrompt{
+                    request.seq, request.r.ids.data() + p.done, (int) (request.r.ids.size() - p.done),
+                    marked ? p.cuts[p.next_cut].pos : -1, marked && p.cuts[p.next_cut].shared};
+            };
+            const auto ia = input(a), ib = input(b);
             const auto stop = [&] { return in.stopped(a.r.rid) || in.stopped(b.r.rid); };
             std::string err;
             uint64_t streamed = 0;
-            if (!m.fused_feed(a.seq, a.r.ids.data() + a.P.done, (int) na, b.seq, b.r.ids.data() + b.P.done,
-                              (int) nb, stop, streamed, err)) {
+            if (!m.fused_feed(ia, ib, stop, streamed, err)) {
                 if (!err.empty()) std::fprintf(stderr, "ds4 fused tails: read declined: %s\n", err.c_str());
                 end_if_broken();
                 for (Act* request : {&a, &b}) {
@@ -2904,13 +2911,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return false;
             }
             std::fprintf(stderr, "ds4 fused tails: request A %lld %zu tokens, request B %lld %zu tokens, "
-                                 "%zu rows, %llu bytes streamed by the flow; start marks %zu/%zu\n",
-                         a.r.rid, na, b.r.rid, nb, na + nb, (unsigned long long) streamed, start_marks_a, start_marks_b);
+                                 "%zu rows, %llu bytes streamed by the flow; start marks %zu/%zu; tail marks %d/%d\n",
+                         a.r.rid, na, b.r.rid, nb, na + nb, (unsigned long long) streamed, start_marks_a, start_marks_b,
+                         ia.mark >= 0, ib.mark >= 0);
             int row = 0;
             for (Act* request : {&a, &b}) {
                 bind(request->seq);
                 Prompt& p = request->P;
                 p.done = request->r.ids.size();
+                p.next_cut = p.cuts.size();
                 const double ms = now_ms() - p.t0;
                 std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", request->r.rid, p.done, p.done, ms,
                             ms > 0 ? 1000.0 * (double) (p.done - p.from) / ms : 0.0, p.from);
@@ -3661,6 +3670,15 @@ int check_fused_tails(maya::ds4::Model& m, const std::string& fixture, const std
             return 2;
         }
     }
+    std::array<int, 2> offsets{{-1, -1}};
+    if (std::getline(in, line) && !line.empty()) {
+        std::istringstream offsets_in(line);
+        std::string extra;
+        if (!(offsets_in >> offsets[0] >> offsets[1]) || (offsets_in >> extra)) {
+            std::fprintf(stderr, "fused check: the optional fifth line takes two offsets (-1 means no mark)\n");
+            return 2;
+        }
+    }
     const auto fail = [&] {
         std::fprintf(stderr, "fused check: %s\n", err.c_str());
         return 1;
@@ -3680,12 +3698,23 @@ int check_fused_tails(maya::ds4::Model& m, const std::string& fixture, const std
         if (!m.feed(prefix.data(), (int) prefix.size(), 0, err)) return fail();
         m.checkpoint(1);
     }
+    const auto input = [&](int i) {
+        const auto& ids = inputs[(size_t) i + 2];
+        const int offset = offsets[(size_t) i];
+        return maya::ds4::Model::FusedPrompt{
+            i, ids.data(), (int) ids.size(), offset < 0 ? -1 : (int64_t) inputs[(size_t) i].size() + offset};
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (offsets[(size_t) i] < -1 || offsets[(size_t) i] == 0 || offsets[(size_t) i] >= input(i).n - 1) {
+            err = "interior offsets must be before the last token and after tail start";
+            return fail();
+        }
+    }
     std::array<std::vector<float>, 2> logits;
     const char* env = ds4_env("DS4_FUSED_TAILS");
     if (env != nullptr && std::strcmp(env, "1") == 0) {
         uint64_t streamed = 0;
-        if (!m.fused_feed(0, inputs[2].data(), (int) inputs[2].size(), 1, inputs[3].data(), (int) inputs[3].size(),
-                          [] { return false; }, streamed, err)) return fail();
+        if (!m.fused_feed(input(0), input(1), [] { return false; }, streamed, err)) return fail();
         std::vector<float> rows;
         if (!m.logits(rows) || rows.size() != 2 * (size_t) m.vocab()) {
             err = "expected two independent head rows";
@@ -3696,9 +3725,11 @@ int check_fused_tails(maya::ds4::Model& m, const std::string& fixture, const std
         std::fprintf(stderr, "fused check: %llu flow bytes\n", (unsigned long long) streamed);
     } else {
         for (int i = 0; i < 2; ++i) {
-            const auto& tail = inputs[(size_t) i + 2];
+            const auto req = input(i);
             m.seq_bind(i);
-            if (!m.feed_mark(tail.data(), (int) tail.size(), 1, 1, err) || !m.logits(logits[(size_t) i])) return fail();
+            const bool ok = req.mark < 0 ? m.feed_mark(req.tokens, req.n, 1, 1, err)
+                                         : m.feed_marks(req.tokens, req.n, 1, 1, {{req.mark, false}}, err);
+            if (!ok || !m.logits(logits[(size_t) i])) return fail();
         }
     }
     for (int i = 0; i < 2; ++i) {
@@ -3721,6 +3752,15 @@ int check_fused_tails(maya::ds4::Model& m, const std::string& fixture, const std
         }
         std::vector<float> replay;
         if (!m.step(tail.back(), true, err) || !m.logits(replay) || !write(name + ".replay.f32", replay)) return fail();
+        if (input(i).mark >= 0) {
+            const int64_t mark = input(i).mark;
+            if (!m.restore(mark) || m.pos() != mark) {
+                err = "missing interior checkpoint for tail " + name;
+                return fail();
+            }
+            if (!m.step(tail[(size_t) offsets[(size_t) i]], true, err) || !m.logits(replay) ||
+                !write(name + ".mark-replay.f32", replay)) return fail();
+        }
     }
     return 0;
 }
