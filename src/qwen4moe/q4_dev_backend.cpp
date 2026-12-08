@@ -200,6 +200,7 @@ uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
     for (uint32_t f : hp.n_ff_exp) {
         max_nff = std::max<int64_t>(max_nff, (int64_t) f);
     }
+    const int64_t max_n   = std::max<int64_t>(std::max<int64_t>(max_k, 2 * max_nff), (int64_t) hp.gdn_conv_dim() + (int64_t) hp.gdn_value_dim());
     const int64_t t_eff   = std::max<int64_t>(tc, 8);
     const int64_t dense   = t_eff * max_k;
     const int64_t t_chunk = std::min<int64_t>(t_eff, 64);
@@ -207,7 +208,12 @@ uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
     const int64_t moe_up  = slots * (max_k + 2 * max_nff);
     const int64_t moe_dn  = slots * (max_nff + (int64_t) hp.n_embd);
     const int64_t grp     = 64 * max_k;
-    return (uint64_t) std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn)) + 1024ull;
+    // Fast A8 dp4a / FP16 TC scratch: xq + xh + split-K / pre-FWHT partials (zero bytes for GGUF models)
+    const int64_t fast_dn = 256 * (max_k + max_n);
+    const int64_t fast_ks = 8 * 8 * max_n;  // T <= 8 with ks up to 8
+    int64_t       need    = std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn));
+    need                  = std::max<int64_t>(need, std::max<int64_t>(fast_dn, fast_ks));
+    return (uint64_t) need + 4096ull;
 }
 
 class dev_backend final : public q4::backend {

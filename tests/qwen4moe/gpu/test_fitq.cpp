@@ -146,35 +146,41 @@ synth_fitq make_synth_matrix(q4t::rng & r, int8_t code, int32_t K, int32_t N, in
     return out;
 }
 
-void run_fitq_mm_dev(const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps) {
+void run_fitq_mm_dev(const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
+                     bool fast = false) {
 #if defined(Q4_GPU_SYCL)
+    (void) fast;
     sycl::queue & q = q4t::queue();
     q4s_fitq_mm(q, a, scratch, scratch_floats, caps);
     q.wait_and_throw();
 #else
-    q4g_fitq_mm(nullptr, a, scratch, scratch_floats, caps);
+    q4g_fitq_mm(nullptr, a, scratch, scratch_floats, caps, fast);
     Q4G_CHECK(Q4G(DeviceSynchronize)());
 #endif
 }
 
-void run_fitq_moe_up_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps) {
+void run_fitq_moe_up_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
+                         bool fast = false) {
 #if defined(Q4_GPU_SYCL)
+    (void) fast;
     sycl::queue & q = q4t::queue();
     q4s_fitq_moe_up(q, a, scratch, scratch_floats, caps);
     q.wait_and_throw();
 #else
-    q4g_fitq_moe_up(nullptr, a, scratch, scratch_floats, caps);
+    q4g_fitq_moe_up(nullptr, a, scratch, scratch_floats, caps, fast);
     Q4G_CHECK(Q4G(DeviceSynchronize)());
 #endif
 }
 
-void run_fitq_moe_down_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps) {
+void run_fitq_moe_down_dev(const q4a_moe & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
+                           bool fast = false) {
 #if defined(Q4_GPU_SYCL)
+    (void) fast;
     sycl::queue & q = q4t::queue();
     q4s_fitq_moe_down(q, a, scratch, scratch_floats, caps);
     q.wait_and_throw();
 #else
-    q4g_fitq_moe_down(nullptr, a, scratch, scratch_floats, caps);
+    q4g_fitq_moe_down(nullptr, a, scratch, scratch_floats, caps, fast);
     Q4G_CHECK(Q4G(DeviceSynchronize)());
 #endif
 }
@@ -532,6 +538,76 @@ Q4T_CASE(caps_tc_planner) {
         Q4T_CHECK(q4k_fitq_mm_lds(tc_tight, 128) <= c.smem_per_block, "tight SMEM respected");
     }
 }
+
+#if !defined(Q4_GPU_SYCL)
+Q4T_CASE(fast_a8_dp4a_accuracy_and_invariance) {
+    q4t::rng r(0xF170A801ull);
+    const int32_t K = 256, N = 128, rot_in = 256, rot_out = 128, T = 4;
+    const int8_t  codes[] = {q4::FITQ_PLAIN8, q4::FITQ_T3, q4::FITQ_T4, q4::FITQ_T5};
+    for (int8_t code : codes) {
+        synth_fitq         sf = make_synth_matrix(r, code, K, N, rot_in, rot_out);
+        std::vector<float> h_x((size_t) T * K);
+        for (float & v : h_x) {
+            v = r.uniform();
+        }
+        std::vector<float> ref((size_t) T * N, 0.0f);
+        q4::fitq_matmul_f32(nullptr, sf.hdesc, h_x.data(), K, T, ref.data(), N);
+
+        q4t::dev_buf<uint8_t>            d_span(sf.span);
+        q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_ins.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x);
+        q4t::dev_buf<float>              d_y((size_t) T * N);
+        q4t::dev_buf<float>              d_scr(131072u);
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = K;
+        a.w.n_out        = N;
+        a.w.data         = d_span.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = rot_in;
+        a.w.fitq_rot_out = rot_out;
+        a.x              = d_x.p;
+        a.ldx            = K;
+        a.y              = d_y.p;
+        a.ldy            = N;
+        a.T              = T;
+
+        q4_gpu_caps c20{};
+        c20.n_cu = 20;
+        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c20, true);
+        const std::vector<float> y20 = d_y.download();
+
+        // Accuracy check vs canonical FP32 (A8 quantization error <= ~2% rel)
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double diff = (double) y20[i] - (double) ref[i];
+            num += diff * diff;
+            den += (double) ref[i] * (double) ref[i];
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        Q4T_CHECK(rel < 0.02, "fast A8 dp4a rel error must be < 2%");
+
+        // Split-K invariance: n_cu=20 vs 80 vs 170 MUST be bit-identical (exact int32 reduction)
+        q4_gpu_caps c170{};
+        c170.n_cu = 170;
+        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c170, true);
+        const std::vector<float> y170 = d_y.download();
+        q4t::check_bits("dp4a_splitk_20_vs_170", y170.data(), y20.data(), y20.size());
+
+        // Verify-window invariance: T=1 row must match row 0 of T=4 bit-for-bit
+        a.T = 1;
+        q4t::dev_buf<float> d_y1((size_t) N);
+        a.y = d_y1.p;
+        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c170, true);
+        const std::vector<float> y1 = d_y1.download();
+        q4t::check_bits("dp4a_T1_vs_T4", y1.data(), y20.data(), (size_t) N);
+    }
+}
+#endif
 
 }  // namespace
 

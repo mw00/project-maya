@@ -646,7 +646,7 @@ inline bool q4g_norm_fast_supported(const q4a_norm & a, bool allow_many_rows = f
     return a.rows > 0 && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr && a.z == nullptr &&
            a.post == 1.0f && a.x != nullptr && a.y != nullptr;
 #else
-    return a.rows > 0 && (allow_many_rows || a.rows <= 8) && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr &&
+    return a.rows > 0 && (allow_many_rows || a.rows <= 32) && a.n >= 256 && (a.n % 4) == 0 && a.rope == nullptr &&
            a.z == nullptr && a.post == 1.0f && a.x != nullptr && a.y != nullptr;
 #endif
 }

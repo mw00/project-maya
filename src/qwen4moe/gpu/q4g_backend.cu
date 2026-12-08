@@ -86,12 +86,13 @@ bool q4g_gemm_mma_supported();
 // the batched prompt path's grouped expert GEMM (gpu/q4g_pfil.cu)
 void q4g_pf_gemm(q4g_stream_t s, const q4a_mm & a);
 void q4g_pf_check();
-// FITQ 1.0 portable canonical launchers (gpu/q4g_fitq.cu)
-void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps);
+// FITQ 1.0 launchers (gpu/q4g_fitq.cu): canonical (--repeatable) + fast A8 dp4a / FP16 TC
+void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
+                 bool fast);
 void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                     const q4_gpu_caps * caps);
+                     const q4_gpu_caps * caps, bool fast);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                       const q4_gpu_caps * caps);
+                       const q4_gpu_caps * caps, bool fast);
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
@@ -447,11 +448,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
 #endif
             pf_span        pf(*this, l, a.tiles != nullptr ? PF_GEMM_GROUP : (a.T > 8 ? PF_GEMM : PF_GEMV), a.T > 8);
-            const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) a.w.n_in
-                                                      : (uint64_t) std::min<int32_t>(a.T, 64) * (uint64_t) a.w.n_in;
+            const bool     use_fast =
+                fitq_fast_ && (tls().fast || (a.T > 8 && tls().prompt_fast) ||
+                               ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)));
+            const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
+                                                      : (uint64_t) std::min<int32_t>(a.T, 64) *
+                                                            (uint64_t) (a.w.n_in + a.w.n_out);
             uint64_t       cap_f = 0;
             float *        buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_mm(s, a, buf, cap_f, &gpu_caps(l.dev));
+            q4g_fitq_mm(s, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
             return;
         }
         // a prompt (T > 8) of a type G4's GEMM takes: the canonical GEMM (bit for bit the GEMV's column), or, for a
@@ -959,10 +964,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const uint32_t     ty = q4a_moe_gu_type(a);
         if (ty == q4::T_FITQ) {
             const uint64_t min_f =
-                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 2 * a.n_ff);
+                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 4 * a.n_ff);
             uint64_t cap_f = 0;
             float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_moe_up(s, a, buf, cap_f, &gpu_caps(l.dev));
+            q4g_fitq_moe_up(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
             return;
         }
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
@@ -1051,10 +1056,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const q4g_stream_t s = st(l);
         if (a.down.type == q4::T_FITQ) {
             const uint64_t min_f =
-                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + a.n_embd);
+                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + 2 * a.n_embd);
             uint64_t cap_f = 0;
             float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_moe_down(s, a, buf, cap_f, &gpu_caps(l.dev));
+            q4g_fitq_moe_down(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
             return;
         }
         bool               use_fast    = false;
@@ -1440,6 +1445,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  moe_wide_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_MOE_WIDE");
         return e != nullptr && std::atoi(e) != 0;
+    }();
+    // Fast A8 dp4a / FP16 TC path for FITQ 1.0 (on by default when not --repeatable; 0 forces canonical FP32).
+    bool                  fitq_fast_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
+        return e == nullptr || std::atoi(e) != 0;
     }();
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
     const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
