@@ -63,12 +63,12 @@ class q4_dev_fb {
     virtual void set_prompt_fast(bool on) { (void) on; }
     // verify-window norms may run the fast norm over all rows in one launch so they match T = 1 decode
     virtual void set_verify_window(bool on) { (void) on; }
-    // rebuilt shared (non-FITQ) kernels (MAYA_Q4_GPU_KERNELS2: auto = on for FITQ, off for GGUF; never in repeatable)
-    virtual void     set_kernels2(bool on) { (void) on; }
-    virtual uint64_t kernels2_launches() const { return 0; }
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }
+    // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2: on for FITQ in auto, off for GGUF in auto, off under --repeatable)
+    virtual void     set_kernels2(bool on) { (void) on; }
+    virtual uint64_t kernels2_launches() const { return 0; }
     // the device scratch of the fast path's quantised inputs, taken once at creation (no allocation inside a step):
     // floats for T_cap columns of the widest input; an mm that needs more throws
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
@@ -149,6 +149,8 @@ struct q4_fwd {
     bool                    do_head  = true;    // update last_h, run head logits, run MTP alongside
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
+    bool                    kernels2 = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2; off for GGUF in auto)
+    int32_t                 draft_vocab = 0;   // draft-step head prefix rows (0: full n_vocab)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
     // residual writes of every layer whose abl_scale is not 0 (the attention / GDN output, the MoE output, in B_BLK
@@ -165,6 +167,10 @@ struct q4_fwd {
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
+    // Placement by use (q4_dev_tiers.h): with sel_log, every MoE layer of a step of at most q4_sel_log_rows inputs
+    // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
+    // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
+    bool                    sel_log = false;
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
@@ -193,6 +199,15 @@ struct q4_fwd {
 // attn_slots: per-device fast decode attention slots_max (0: default 64).
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
                                           bool with_ple = true, int32_t attn_slots = 0);
+
+// The selection log of placement by use: [n_layer_all][q4_sel_log_rows][k0] expert ids at the end of dev_i32 (its
+// ints are part of q4_dev_forward_ints). A row a step did not write keeps what the backend filled it with.
+// After those rows come [n_layer_all][n_expert] counts: a batched prompt chunk leaves there how many of its inputs
+// picked each expert of a layer (the grouped path counts them on the device anyway).
+constexpr int32_t q4_sel_log_rows = 8;
+int32_t *         q4_dev_forward_sel_log(const q4_fwd & f);
+int64_t           q4_dev_forward_sel_log_ints(const q4::model & m);  // both parts
+int64_t           q4_dev_forward_sel_rows_ints(const q4::model & m); // the rows' part (the counts follow)
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);

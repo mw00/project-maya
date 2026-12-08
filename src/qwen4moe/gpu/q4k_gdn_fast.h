@@ -270,10 +270,149 @@ Q4_DEV void q4k_gdn_out_t1(const q4_item & it, unsigned char * lds, const q4a_gd
     }
 }
 
+// Fused GDN scan + gated RMSNorm output (MAYA_Q4_GPU_KERNELS2): 1 work-group of 512 threads per value head
+// (32 x 16-lane groups, 4 state rows per group), eliminating the separate gdn_out_t1 launch and all a.o DRAM
+// traffic. Reduction order is 0-ULP bit-identical to q4k_gdn_scan_t1 + q4k_gdn_out_t1.
+template <int NT>
+Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+    static_assert(NT == 512, "q4k_gdn_scan_out_t1: NT is 512");
+    const q4_step & st_rec = *a.seq.step;
+    const int       T      = st_rec.T;
+    if (T <= 0) {
+        return;
+    }
+    const int  tid = it.tid();
+    const int  g   = q4_group16(it);
+    const int  l   = q4_lane16(it);
+    const int  h   = it.bx();
+    const int  kh  = h % a.Hk;
+    const int  kd  = q4a_gdn_kd(a);
+    const int  cd  = q4a_gdn_cd(a);
+    const bool win = (st_rec.flags & q4_step_window) != 0 && a.st.win != nullptr;
+
+    float * ks  = (float *) lds;  // [128]
+    float * qs  = ks + 128;       // [128]
+    float * os  = qs + 128;       // [128]
+    float * red = os + 128;       // [8]
+
+    const int e0 = 4 * l;
+    const int e1 = 64 + 4 * l;
+    float     m[4][8];
+    float *   Mbase = q4a_gdn_ssm(a, st_rec.slot) + (size_t) (h << 7) * 128u;
+    Q4_UNROLL
+    for (int r = 0; r < 4; ++r) {
+        const int  j    = g + 32 * r;
+        float *    Mr   = Mbase + (size_t) j * 128u;
+        const bool ma16 = ((uintptr_t) Mr & 15u) == 0u;
+        q4h_ld4(Mr + e0, ma16, m[r][0], m[r][1], m[r][2], m[r][3]);
+        q4h_ld4(Mr + e1, ma16, m[r][4], m[r][5], m[r][6], m[r][7]);
+    }
+
+    const float inv_sqrt_s = 1.0f / q4_sqrtf(128.0f);
+
+    for (int t = 0; t < T; ++t) {
+        const float * xt = a.x + (size_t) t * (size_t) cd;
+        if (tid < 128) {
+            ks[tid] = xt[kd + kh * 128 + tid];
+        } else if (tid < 256) {
+            qs[tid - 128] = xt[kh * 128 + (tid - 128)];
+        }
+        q4_sync(it);
+
+        const float eg = q4g_fast_expf(a.g[(size_t) t * (size_t) a.Hv + (size_t) h]);
+        const float bt = a.beta[(size_t) t * (size_t) a.Hv + (size_t) h];
+
+        float k0, k1, k2, k3, k4, k5, k6, k7;
+        q4h_ld4(ks + e0, true, k0, k1, k2, k3);
+        q4h_ld4(ks + e1, true, k4, k5, k6, k7);
+        float q0, q1, q2, q3, q4, q5, q6, q7;
+        q4h_ld4(qs + e0, true, q0, q1, q2, q3);
+        q4h_ld4(qs + e1, true, q4, q5, q6, q7);
+
+        Q4_UNROLL
+        for (int r = 0; r < 4; ++r) {
+            const int   j  = g + 32 * r;
+            const float vj = xt[2 * kd + h * 128 + j];
+
+            m[r][0] = m[r][0] * eg; m[r][1] = m[r][1] * eg; m[r][2] = m[r][2] * eg; m[r][3] = m[r][3] * eg;
+            m[r][4] = m[r][4] * eg; m[r][5] = m[r][5] * eg; m[r][6] = m[r][6] * eg; m[r][7] = m[r][7] * eg;
+
+            float dacc = q4x_fma(m[r][0], k0, 0.0f);
+            dacc       = q4x_fma(m[r][1], k1, dacc);
+            dacc       = q4x_fma(m[r][2], k2, dacc);
+            dacc       = q4x_fma(m[r][3], k3, dacc);
+            dacc       = q4x_fma(m[r][4], k4, dacc);
+            dacc       = q4x_fma(m[r][5], k5, dacc);
+            dacc       = q4x_fma(m[r][6], k6, dacc);
+            dacc       = q4x_fma(m[r][7], k7, dacc);
+            const float d     = q4_sum16(it, dacc);
+            const float delta = (vj - d) * bt;
+
+            m[r][0] = m[r][0] + k0 * delta; m[r][1] = m[r][1] + k1 * delta;
+            m[r][2] = m[r][2] + k2 * delta; m[r][3] = m[r][3] + k3 * delta;
+            m[r][4] = m[r][4] + k4 * delta; m[r][5] = m[r][5] + k5 * delta;
+            m[r][6] = m[r][6] + k6 * delta; m[r][7] = m[r][7] + k7 * delta;
+
+            if (win && t + 1 < T) {
+                float *    Mw   = q4a_gdn_ssm_win(a, t) + (size_t) ((h << 7) + j) * 128u;
+                const bool wa16 = ((uintptr_t) Mw & 15u) == 0u;
+                q4h_st4(Mw + e0, wa16, m[r][0], m[r][1], m[r][2], m[r][3]);
+                q4h_st4(Mw + e1, wa16, m[r][4], m[r][5], m[r][6], m[r][7]);
+            }
+
+            float oacc = q4x_fma(m[r][0], q0, 0.0f);
+            oacc       = q4x_fma(m[r][1], q1, oacc);
+            oacc       = q4x_fma(m[r][2], q2, oacc);
+            oacc       = q4x_fma(m[r][3], q3, oacc);
+            oacc       = q4x_fma(m[r][4], q4, oacc);
+            oacc       = q4x_fma(m[r][5], q5, oacc);
+            oacc       = q4x_fma(m[r][6], q6, oacc);
+            oacc       = q4x_fma(m[r][7], q7, oacc);
+            const float ov = q4_sum16(it, oacc);
+            if (l == 0) {
+                os[j] = ov * inv_sqrt_s;
+            }
+        }
+        q4_sync(it);
+
+        // Exact gated RMSNorm over os[0..127] (bit-identical to q4k_gdn_out_t1).
+        const float xv  = tid < 128 ? os[tid] : 0.0f;
+        const float s16 = q4_sum16(it, xv * xv);
+        if (tid < 128 && l == 0) {
+            red[g] = s16;
+        }
+        q4_sync(it);
+        if (tid < 128) {
+            float ss = red[0];
+            Q4_UNROLL
+            for (int k = 1; k < 8; ++k) {
+                ss = ss + red[k];
+            }
+            const float scale = 1.0f / q4_sqrtf(ss / 128.0f + a.eps);
+            const float zv    = a.z[(size_t) t * (size_t) a.ld_z + (size_t) h * 128u + (size_t) tid];
+            a.y[(size_t) t * (size_t) a.ld_y + (size_t) h * 128u + (size_t) tid] =
+                ((xv * scale) * a.norm_w[tid]) * q4g_fast_sigmoid(zv);
+        }
+        if (t + 1 < T) {
+            q4_sync(it);
+        }
+    }
+
+    Q4_UNROLL
+    for (int r = 0; r < 4; ++r) {
+        const int  j    = g + 32 * r;
+        float *    Mr   = Mbase + (size_t) j * 128u;
+        const bool ma16 = ((uintptr_t) Mr & 15u) == 0u;
+        q4h_st4(Mr + e0, ma16, m[r][0], m[r][1], m[r][2], m[r][3]);
+        q4h_st4(Mr + e1, ma16, m[r][4], m[r][5], m[r][6], m[r][7]);
+    }
+}
+
 inline bool q4g_gdn_fast_supported(const q4a_gdn & a) {
     return a.seq.T_cap >= 1 && a.seq.T_cap <= 8 && a.S == 128 && a.dc >= 1 && a.dc <= Q4K_GDN_DC_MAX &&
            a.x_raw == nullptr && a.Hk > 0 && a.Hv > 0 && (a.Hv % 2) == 0 && (q4a_gdn_cd(a) % 256) == 0;
 }
 
 void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a);
+void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu);
 void q4g_gdn_fast_check();

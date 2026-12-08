@@ -22,6 +22,10 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_router_fast_entry(con
     q4k_router_fast<NT>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_router_v2_entry(const q4a_router a) {
+    q4k_router_v2<NT>(q4_item(), a);
+}
+
 #if defined(Q4_GPU_CUDA)
 // One warp (32 threads) per row of attn_prep (hd = 256, or idim = 128, Q8_0 KV, n_rot in {0,64,128,256}):
 // zero shared memory, zero __syncthreads(), coalesced 32-lane loads/stores and warp-shuffle norm + Q8_0 quant.
@@ -473,6 +477,14 @@ void q4g_router_fast(q4g_stream_t s, const q4a_router & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_router_v2(q4g_stream_t s, const q4a_router & a) {
+    q4a_check_router(a);
+    const unsigned gx = (unsigned) ((a.T + 7) / 8);
+    auto *         k  = &q4k_router_v2_entry<q4k_attn_fast_nt>;
+    Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4k_attn_fast_nt), 0u, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 0, 0xffffffffu>, q4k_attn_fast_nt, "q4k_attn_fast<256>");
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_q8_0>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, q8_0>");
@@ -480,6 +492,7 @@ void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f32>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, f32>");
     q4g_check_kernel(&q4k_attn_fast_merge_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_attn_fast_merge<256>");
     q4g_check_kernel(&q4k_router_fast_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_fast<256>");
+    q4g_check_kernel(&q4k_router_v2_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_v2<256>");
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_router_fast_warp_entry, 32, "q4k_router_fast_warp");
     q4g_check_kernel(&q4k_attn_prep_fast_entry, 32, "q4k_attn_prep_fast");

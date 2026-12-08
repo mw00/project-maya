@@ -6,9 +6,10 @@
 // launchers (sycl/q4s_*.cpp). Host-only C++17 with no vendor headers.
 //
 // Shared environment switches:
-//   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>   test-only override of effective unit count (SMs / CUs / Xe-cores)
-//   MAYA_Q4_GPU_SCALE=off|auto|on   enable adaptive >80-unit scaling paths (default: off; flips to auto after
-//                                   RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
+//   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>     test-only override of effective unit count (SMs / CUs / Xe-cores)
+//   MAYA_Q4_GPU_SCALE=off|auto|on     enable adaptive >80-unit scaling paths (default: off; flips to auto after
+//                                     RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
+//   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
 
 #pragma once
 
@@ -70,35 +71,44 @@ inline int q4_fitq_tc_min_t_env() {
     return v > 0 ? v : 0;
 }
 
-// Rebuilt shared (non-FITQ) GPU kernels switch: MAYA_Q4_GPU_KERNELS2=auto|off|on.
-// Default (auto): on for FITQ models, off for GGUF models (keeps GGUF bit-identical to v1.2.8).
-// Never active under --repeatable.
-enum class q4_gpu_kernels2_mode : int {
-    auto_mode = 0,
-    off       = 1,
-    on        = 2,
-};
-
-inline q4_gpu_kernels2_mode q4_gpu_kernels2_env() {
+// Reads MAYA_Q4_GPU_KERNELS2 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models so
+// GGUF stays bit-identical to v1.2.8). Reuses q4_gpu_scale_mode for off/auto/on.
+inline q4_gpu_scale_mode q4_gpu_kernels2_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_KERNELS2");
     if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
-        return q4_gpu_kernels2_mode::auto_mode;
-    }
-    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
-        return q4_gpu_kernels2_mode::on;
+        return q4_gpu_scale_mode::auto_mode;
     }
     if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
-        return q4_gpu_kernels2_mode::off;
+        return q4_gpu_scale_mode::off;
     }
-    return q4_gpu_kernels2_mode::auto_mode;
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_scale_mode::on;
+    }
+    return q4_gpu_scale_mode::auto_mode;
 }
 
-inline bool q4_gpu_kernels2_active(bool is_fitq, bool repeatable) {
-    if (repeatable) {
+inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    if (repeatable || mode == q4_gpu_scale_mode::off) {
         return false;
     }
-    const q4_gpu_kernels2_mode m = q4_gpu_kernels2_env();
-    return m == q4_gpu_kernels2_mode::on || (m == q4_gpu_kernels2_mode::auto_mode && is_fitq);
+    if (mode == q4_gpu_scale_mode::on) {
+        return true;
+    }
+    return is_fitq;
+}
+
+// Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),
+// "0" / "off" -> 0 (disabled, always full n_vocab), positive N -> explicit prefix length.
+inline int32_t q4_gpu_draft_vocab_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_DRAFT_VOCAB");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return -1;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return 0;
+    }
+    const int v = std::atoi(e);
+    return v > 0 ? (int32_t) v : 0;
 }
 
 struct q4_gpu_caps {

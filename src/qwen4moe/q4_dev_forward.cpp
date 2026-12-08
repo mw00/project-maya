@@ -321,9 +321,21 @@ struct runner {
         if (!normed) {
             norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
         }
+        bool did_inj = false;
         if (di.data != nullptr) {
             mm(di, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, inject, d.hc, nullptr,
                q4fast_hc);
+            did_inj = true;
+        } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr && down.type == q4::T_BF16 &&
+                   inj.type == q4::T_BF16 && Tn <= 8) {
+            q4a_mm di2[2] = {mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo), mka(inj, B(B_XN), d.D, Tn, inject, d.hc)};
+            di2[0].epi    = q4_epi_scale_silu_lo;
+            di2[0].alpha  = inv_hc;
+            di2[0].n_lo   = (int32_t) n_lo;
+            di2[1].epi    = q4_epi_scale;
+            di2[1].alpha  = inv_hc;
+            mm_multi(q4fast_hc, di2, 2);
+            did_inj = true;
         } else {
             mm(down, B(B_XN), d.D, Tn, B(B_LO), n_lo, q4_epi_scale_silu_lo, inv_hc, (int32_t) n_lo, nullptr, 0, nullptr,
                q4fast_hc);
@@ -340,7 +352,7 @@ struct runner {
         h.mix.hc     = (int32_t) d.hc;
         h.mix.n_embd = (int32_t) d.E;
         f.ops->hc_up_mix(f.L, h);
-        if (di.data == nullptr && inj.data != nullptr && inject != nullptr) {
+        if (!did_inj && inj.data != nullptr && inject != nullptr) {
             mm(inj, B(B_XN), d.D, Tn, inject, d.hc, q4_epi_scale, inv_hc, 0, nullptr, 0, nullptr, q4fast_hc);
         }
     }
@@ -422,6 +434,10 @@ struct runner {
         }
         if (L.ba.data != nullptr) {
             mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
+        } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16 && T <= 8) {
+            q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                             mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+            mm_multi(q4fast_gdn, ba2, 2);
         } else {
             mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
             mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
@@ -467,43 +483,56 @@ struct runner {
 
     // ---- attention, dense or QSA (q4_ref.cpp attn_layer), on the device (G8): the projections; the prep (q and k
     // normed and rotated, the gate, K and V into the pages, the indexer queries); for QSA the pools the step completes
-    // and the unfinished block, then the scores and the top-k; the attention over the kept cells times the gate
-    void attn(int il, const q4w_layer & L) {
+    // and the unfinished block, then the scores and the top-k; the attention over the kept cells times the gate.
+    // kv_only: trunk steps of the MTP drafter block only need the block's KV pages and QSA pools updated (bit-identical
+    // to running the full block and discarding h_out).
+    void attn(int il, const q4w_layer & L, bool kv_only = false) {
         const int64_t nh = hp.n_head[(size_t) il], nkvh = hp.n_head_kv[(size_t) il], hd = d.hd;
         const int64_t nq = nh * hd, nkv = nkvh * hd;
         const q4a_kv  kv = kv_of(il);
         const q4a_seq q  = seq();
         if (L.qsa) {
-            q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
-                            mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
-            mm_multi(q4fast_qsa, iq, 2);
+            if (kv_only) {
+                mmc(q4fast_qsa, L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+            } else {
+                q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
+                                mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
+                mm_multi(q4fast_qsa, iq, 2);
+            }
         }
-        q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
-                         mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
-        mm_multi(q4fast_attn, qkv, 3);
+        if (kv_only) {
+            q4a_mm kv2[2] = {mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+            mm_multi(q4fast_attn, kv2, 2);
+        } else {
+            q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
+                             mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+            mm_multi(q4fast_attn, qkv, 3);
+        }
         q4a_attn_prep p{};
         p.seq    = q;
         p.kv     = kv;
-        p.qg     = B(B_QF);
-        p.ldqg   = (int32_t) (2 * nq);
         p.k      = B(B_K);
         p.ldk    = (int32_t) nkv;
         p.v      = B(B_V);
         p.ldv    = (int32_t) nkv;
-        p.q_norm = L.q_norm.data;
         p.k_norm = L.k_norm.data;
-        p.q      = B(B_Q);
-        p.gate   = B(B_GATE);
-        p.nh     = (int32_t) nh;
+        p.nh     = kv_only ? 0 : (int32_t) nh;
         p.n_rot  = (int32_t) hp.n_rot;
         p.eps    = hp.f_norm_rms_eps;
-        if (L.qsa) {  // in place: each row is read whole before it is written
-            p.iq      = B(B_QI);
-            p.ldiq    = (int32_t) (d.ih * d.idim);
-            p.iq_norm = L.idx_q_norm.data;
-            p.iq_out  = B(B_QI);
-            p.ih      = (int32_t) d.ih;
-            p.idim    = (int32_t) d.idim;
+        if (!kv_only) {
+            p.qg     = B(B_QF);
+            p.ldqg   = (int32_t) (2 * nq);
+            p.q_norm = L.q_norm.data;
+            p.q      = B(B_Q);
+            p.gate   = B(B_GATE);
+            if (L.qsa) {  // in place: each row is read whole before it is written
+                p.iq      = B(B_QI);
+                p.ldiq    = (int32_t) (d.ih * d.idim);
+                p.iq_norm = L.idx_q_norm.data;
+                p.iq_out  = B(B_QI);
+                p.ih      = (int32_t) d.ih;
+                p.idim    = (int32_t) d.idim;
+            }
         }
         f.ops->attn_prep(f.L, p);
         int32_t * const pools = f.dev_i32 + (int64_t) f.T_cap * d.k0;
@@ -537,7 +566,12 @@ struct runner {
             s.sel.n_sel   = n_sel;
             s.max_pools   = (int32_t) d.max_pools;
             f.ops->qsa_pool(f.L, s);
-            f.ops->qsa_score(f.L, s);
+            if (!kv_only) {
+                f.ops->qsa_score(f.L, s);
+            }
+        }
+        if (kv_only) {
+            return;
         }
         q4a_attn a{};
         a.seq   = q;
@@ -571,14 +605,28 @@ struct runner {
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         float * const sgl  = B(B_SG);             // [T] the shared gate's logit
         float * const sg   = B(B_SG) + f.T_cap;   // [T] its sigmoid
-        const bool sh = L.down_sh.data != nullptr;
+        const bool sh         = L.down_sh.data != nullptr;
+        bool       sh_gu_done = false;
         if (sh) {
             if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
                 throw error("GPU backend: a shared expert without its gate or gate projection is not built");
             }
-            q4a_mm rg[2] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
-                            mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1)};
-            mm_multi(q4fast_router, rg, 2);
+            const int64_t nsh = L.up_sh.n_out;
+            if (f.kernels2 && f.fast != 0 && T <= 8 && L.gate_inp.type == q4::T_BF16 &&
+                L.shexp_gate_inp.type == q4::T_BF16 && L.gate_sh.type == q4::T_BF16 && L.up_sh.type == q4::T_BF16 &&
+                L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E && L.gate_sh.n_in == d.E &&
+                L.up_sh.n_in == d.E) {
+                q4a_mm rg_gu[4] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
+                                   mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1),
+                                   mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
+                                   mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
+                mm_multi(q4fast_shexp, rg_gu, 4);
+                sh_gu_done = true;
+            } else {
+                q4a_mm rg[2] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
+                                mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1)};
+                mm_multi(q4fast_router, rg, 2);
+            }
         } else {  // no shared expert: G7 adds a zero row
             mmc(q4fast_router, L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
             f.ops->fill(f.L, sgl, 0, (size_t) T * sizeof(float));
@@ -639,6 +687,11 @@ struct runner {
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
         }
         e.n_expert = (int32_t) ne;
+        if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {
+            // placement by use: this layer's picks into the log (device to device, queued with the step)
+            f.ops->copy(f.L, q4_dev_forward_sel_log(f) + (int64_t) il * q4_sel_log_rows * k0, f.dev_i32,
+                        (size_t) (T * k0) * sizeof(int32_t));
+        }
         // The batched prompt path (4.7, T > 8): the chunk's slots grouped by expert on the device (count, scan,
         // fill: integer atomics, no host read), one grouped launch of the canonical GEMM over each expert's slots
         // (4.3's tiles and cols: the expert's rows, its slots' columns), silu(gate) * up, the shared expert as
@@ -664,6 +717,11 @@ struct runner {
             e.act        = B(B_GU);  // the gate | up rows side by side, then the swiglu result in the first half
             e.lda        = (int32_t) (2 * nff);
             f.ops->moe_count(f.L, e);
+            if (f.sel_log && (uint32_t) il < hp.n_layer_all) {
+                // placement by use: how many inputs of the chunk picked each expert (device to device)
+                f.ops->copy(f.L, q4_dev_forward_sel_log(f) + q4_dev_forward_sel_rows_ints(*f.m) + (int64_t) il * ne,
+                            counts, (size_t) ne * sizeof(int32_t));
+            }
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
             if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
@@ -701,14 +759,6 @@ struct runner {
         }
         if (sh) {
             const int64_t nsh = L.up_sh.n_out;
-            q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
-                            mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
-            f.fb->set_fast_class(q4fast_shexp);
-            f.fb->set_fast((f.fast & q4fast_shexp) != 0);
-            if (!q4_dev_shexp_gu_swiglu(*f.ops, f.L, gu[0], gu[1], B(B_SHACT))) {
-                q4_dev_mm_multi(*f.ops, f.L, gu, 2);
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            }
             q4a_mm a{};
             a.w         = L.down_sh;
             a.x         = B(B_SHACT);
@@ -718,8 +768,29 @@ struct runner {
             a.T         = (int32_t) T;
             a.epi       = q4_epi_col;
             a.col_scale = sg;
+            f.fb->set_fast_class(q4fast_shexp);
             f.fb->set_fast((f.fast & q4fast_shexp) != 0);
-            f.ops->mm(f.L, a);
+            bool down_done = false;
+            if (!sh_gu_done) {
+                q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
+                                mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
+                if (!q4_dev_shexp_gu_swiglu(*f.ops, f.L, gu[0], gu[1], B(B_SHACT))) {
+                    q4_dev_mm_multi(*f.ops, f.L, gu, 2);
+                    down_done = q4_dev_shexp_down_swiglu(*f.ops, f.L, a, B(B_SHGU), (int32_t) (2 * nsh));
+                    if (!down_done) {
+                        elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                    }
+                }
+            } else {
+                down_done = q4_dev_shexp_down_swiglu(*f.ops, f.L, a, B(B_SHGU), (int32_t) (2 * nsh));
+                if (!down_done) {
+                    elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                }
+            }
+            if (!down_done) {
+                f.fb->set_fast((f.fast & q4fast_shexp) != 0);
+                f.ops->mm(f.L, a);
+            }
         }
         // the down pass is the routed experts' own: the launcher reads the class's precision and the flag, and the
         // shared expert's mm above left both of its own behind
@@ -849,9 +920,15 @@ struct runner {
         // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
         struct win_guard {
             q4_dev_fb * fb;
-            explicit win_guard(q4_dev_fb * p, bool on) : fb(p) { fb->set_verify_window(on); }
-            ~win_guard() { fb->set_verify_window(false); }
-        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0);
+            explicit win_guard(q4_dev_fb * p, bool on, bool k2) : fb(p) {
+                fb->set_verify_window(on);
+                fb->set_kernels2(k2);
+            }
+            ~win_guard() {
+                fb->set_verify_window(false);
+                fb->set_kernels2(false);
+            }
+        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0, f.kernels2 && f.fast != 0);
         if (f.do_embed) {
             if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
                 throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
@@ -988,9 +1065,14 @@ struct runner {
         } else {
             throw error("GPU backend: MTP block is missing eh_proj");
         }
-        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-               L.hc_attn_n_lo, B(B_CUR), B(B_INJ));
-        attn((int) il, L);
+        const bool kv_only = (h_out == nullptr && !f.host_sel);
+        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+               (kv_only && L.hc_attn_di.data == nullptr) ? q4_wdesc{} : L.hc_attn_inj, L.hc_attn_di, L.hc_attn_n_lo,
+               B(B_CUR), (kv_only && L.hc_attn_di.data == nullptr) ? nullptr : B(B_INJ));
+        attn((int) il, L, kv_only);
+        if (kv_only) {
+            return;
+        }
         hc_combine();
         hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, L.hc_ffn_n_lo,
                B(B_CUR), B(B_INJ));
@@ -1002,7 +1084,13 @@ struct runner {
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
             const q4_wdesc & out_w =
                 f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
-            mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            if (f.draft_vocab > 0 && f.draft_vocab < out_w.n_out) {
+                q4_wdesc w_sub = out_w;
+                w_sub.n_out    = f.draft_vocab;
+                mmc(q4fast_head, w_sub, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            } else {
+                mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            }
         }
     }
 };
@@ -1072,7 +1160,25 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     // their tiles and the slot lists of the chunk
     return (int64_t) T_cap * (std::max<int64_t>(d.k0, 1) + d.n_top_max + 1) + std::max<int64_t>(d.ne, 1) +
            3 * (int64_t) q4a_moe_tile_cap(T_cap, (int32_t) std::max<int64_t>(d.k0, 1), (int32_t) d.ne) +
-           (int64_t) T_cap * std::max<int64_t>(d.k0, 1);
+           (int64_t) T_cap * std::max<int64_t>(d.k0, 1) + q4_dev_forward_sel_log_ints(m);
+}
+
+int64_t q4_dev_forward_sel_rows_ints(const q4::model & m) {
+    const dims d = dims_of(m, 1, 1);
+    return (int64_t) m.hp().n_layer_all * q4_sel_log_rows * std::max<int64_t>(d.k0, 1);
+}
+
+int64_t q4_dev_forward_sel_log_ints(const q4::model & m) {
+    const dims d = dims_of(m, 1, 1);
+    return q4_dev_forward_sel_rows_ints(m) + (int64_t) m.hp().n_layer_all * std::max<int64_t>(d.ne, 1);
+}
+
+int32_t * q4_dev_forward_sel_log(const q4_fwd & f) {
+    if (f.dev_i32 == nullptr) {
+        return nullptr;
+    }
+    // the log is the tail of dev_i32
+    return f.dev_i32 + q4_dev_forward_ints(*f.m, f.T_cap, f.n_ctx) - q4_dev_forward_sel_log_ints(*f.m);
 }
 
 float * q4_dev_mtp_h(q4_fwd & f, int which) {
@@ -1089,7 +1195,14 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
-    f.fb->set_verify_window(false);
+    struct mtp_k2_guard {
+        q4_dev_fb * fb;
+        explicit mtp_k2_guard(q4_dev_fb * p, bool k2) : fb(p) {
+            fb->set_verify_window(false);
+            fb->set_kernels2(k2);
+        }
+        ~mtp_k2_guard() { fb->set_kernels2(false); }
+    } kg(f.fb, f.kernels2 && f.fast != 0);
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);

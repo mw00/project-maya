@@ -139,6 +139,12 @@ inline uint64_t q4_fitq_reserve_floats(int64_t max_k, int64_t max_n, int64_t n_e
     // Portable dp4a split-K partials for decode/verify windows (T <= 32, ks bounded by K / 256 up to 16).
     const uint64_t max_ks      = std::min<uint64_t>(16ull, std::max<uint64_t>(1ull, (uint64_t) (max_k / 256)));
     const uint64_t dense_dp4a  = 32ull * max_ks * mn;
+    // HIP dense INT8 weight materialization (N*K/4 packed int8 + prompt activations); 0 on CUDA (caps->cc > 0).
+    const uint64_t dense_w8 =
+        (caps != nullptr && caps->cc > 0)
+            ? 0ull
+            : (std::max(mn * (embd / 4ull), embd * (mk / 4ull)) +
+               (uint64_t) t_eff * q4_fitq_fast_act_per_row((int32_t) max_k));
     // Output head (lm_head): fused fast path needs only activations; unfused/canonical fallback chunks by >= 1 row.
     const uint64_t head_fused  = (uint64_t) t_eff * q4_fitq_fast_act_per_row((int32_t) n_embd);
     const uint64_t head_unfus  = q4_fitq_fast_act_per_row((int32_t) n_embd) + vocab;
@@ -149,7 +155,7 @@ inline uint64_t q4_fitq_reserve_floats(int64_t max_k, int64_t max_n, int64_t n_e
     const uint64_t moe_dn      = slots * (nff + embd);
     const uint64_t grp         = 64ull * (mk + mn);
 
-    uint64_t work = std::max(std::max(dense_canon, dense_fast), std::max(dense_dp4a, head_need));
-    work          = std::max(work, std::max(std::max(moe_up, moe_dn), grp));
+    uint64_t work = std::max(std::max(dense_canon, dense_fast), std::max(dense_dp4a, dense_w8));
+    work          = std::max(work, std::max(head_need, std::max(std::max(moe_up, moe_dn), grp)));
     return sk + work + 4096ull;
 }

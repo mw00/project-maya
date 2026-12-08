@@ -21,7 +21,39 @@ constexpr int q4k_dec_nt = 256;
 #if defined(Q4_GPU_HIP)
 typedef uint32_t q4d_v4u_hip __attribute__((ext_vector_type(4)));
 typedef float    q4d_v4f_hip __attribute__((ext_vector_type(4)));
+#    if defined(__HIP_DEVICE_COMPILE__)
+typedef const q4d_v4u_hip __attribute__((address_space(1))) * q4d_gptr_v4u_hip;
+#    endif
 #endif
+
+Q4_DEV q4f_w4 q4d_ld16_g(const void * p) {
+#if defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    const q4d_v4u_hip uv = *reinterpret_cast<q4d_gptr_v4u_hip>(reinterpret_cast<uintptr_t>(p));
+    q4f_w4            out;
+    out.v[0] = uv[0];
+    out.v[1] = uv[1];
+    out.v[2] = uv[2];
+    out.v[3] = uv[3];
+    return out;
+#else
+    return q4f_ld16(p);
+#endif
+}
+
+Q4_DEV void q4d_ld4_xg(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
+    if (a16) {
+        const q4f_w4 u = q4d_ld16_g(p);
+        v0             = q4_as_f32(u.v[0]);
+        v1             = q4_as_f32(u.v[1]);
+        v2             = q4_as_f32(u.v[2]);
+        v3             = q4_as_f32(u.v[3]);
+    } else {
+        v0 = p[0];
+        v1 = p[1];
+        v2 = p[2];
+        v3 = p[3];
+    }
+}
 
 Q4_DEV void q4d_ld4_x(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
@@ -1634,6 +1666,305 @@ inline bool q4g_shexp_gu_swiglu_supported(const q4a_mm & gate, const q4a_mm & up
            gate.x == up.x && gate.ldx == up.ldx && gate.cols == nullptr && up.cols == nullptr;
 }
 
+// Rebuilt 16-bit BF16 decode GEMV (MAYA_Q4_GPU_KERNELS2): 16-byte global weight loads on both CUDA and HIP,
+// pre-issued / software-pipelined loads with row-staggered issue order to break power-of-2 channel camping while
+// accumulating in fixed ascending order (invariant to T and n_cu), zero-LDS wave reduction for G32 == 1, and
+// NT = 128 or 256 chosen from q4_gpu_caps::n_cu with identical per-row reduction trees.
+template <int TC>
+Q4_DEV void q4d_bf16_acc8(const q4f_w4 & uv, const q4a_mm & a, int i8, bool xa16, float (&acc)[TC]) {
+    const float w0 = q4_as_f32((uv.v[0] & 0xffffu) << 16);
+    const float w1 = q4_as_f32(uv.v[0] & 0xffff0000u);
+    const float w2 = q4_as_f32((uv.v[1] & 0xffffu) << 16);
+    const float w3 = q4_as_f32(uv.v[1] & 0xffff0000u);
+    const float w4 = q4_as_f32((uv.v[2] & 0xffffu) << 16);
+    const float w5 = q4_as_f32(uv.v[2] & 0xffff0000u);
+    const float w6 = q4_as_f32((uv.v[3] & 0xffffu) << 16);
+    const float w7 = q4_as_f32(uv.v[3] & 0xffff0000u);
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        if (TC == 1 || t < a.T) {
+            const float * xp = a.x + (int64_t) t * a.ldx + 8 * i8;
+            float         x0, x1, x2, x3, x4, x5, x6, x7;
+            q4d_ld4_xg(xp, xa16, x0, x1, x2, x3);
+            q4d_ld4_xg(xp + 4, xa16, x4, x5, x6, x7);
+            acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+            acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+        }
+    }
+}
+
+template <int NT, int G32, uint32_t TYPE, int TC>
+Q4_DEV void q4d_reduce_store_nt(const q4_item & it, float * red, const q4a_mm & a, int r, int rho, int gi, int lane,
+                                bool live, const float (&acc)[TC]) {
+    constexpr int NG16 = NT / 16;
+    const int     g16  = q4_group16(it);
+    const int     l16  = q4_lane16(it);
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        const float s16 = q4_sum16(it, acc[t]);
+        if (l16 == 0) {
+            red[t * NG16 + g16] = s16;
+        }
+    }
+    q4_sync(it);
+    if (live && gi == 0 && lane == 0) {
+        const int g0 = 2 * rho * G32;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                float v = red[t * NG16 + g0];
+                Q4_UNROLL
+                for (int k = 1; k < 2 * G32; ++k) {
+                    v = v + red[t * NG16 + g0 + k];
+                }
+                q4k_mm_store<TYPE>(a, r, t, v);
+            }
+        }
+    }
+}
+
+template <int NT, int G32, int TC>
+Q4_DEV void q4k_dec_bf16_v2(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0 = 0) {
+    static_assert(NT == 128 || NT == 256, "q4k_dec_bf16_v2: NT is 128 or 256");
+    static_assert(G32 == 1 || G32 == 4 || G32 == 8, "q4k_dec_bf16_v2: G32 is 1, 4 or 8");
+    static_assert(G32 <= NT / 32, "q4k_dec_bf16_v2: G32 exceeds warps per CTA");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_bf16_v2: TC is 1, 2, 4 or 8");
+    constexpr int   R      = (NT / 32) / G32;
+    constexpr int   STRIDE = 32 * G32;
+    const int       n      = a.w.n_in;
+    const bool      xa16   = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+    const uint8_t * base   = q4d_expert(a.w, 0);
+    const int       tid    = it.tid();
+    const int       w32    = tid >> 5;
+    const int       lane   = tid & 31;
+    const int       rho    = w32 / G32;
+    const int       gi     = w32 - rho * G32;
+    const int       r      = (it.bx() - bx0) * R + rho;
+    const bool      live   = base != nullptr && r < a.w.n_out;
+    float           acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    if (live) {
+        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+        const bool      al16 = (((uintptr_t) base & 15u) == 0u) && ((a.w.row_bytes & 15u) == 0u) && ((n & 7) == 0);
+        if (al16) {
+            const int n8 = n >> 3;
+            const int l  = gi * 32 + lane;
+            if (n8 == 2 * STRIDE) {
+                // Two-pass row (e.g. n_in = 512 at G32 = 1, n_in = 2048 at G32 = 4): issue both 16B loads up front.
+                q4f_w4 u0, u1;
+                if ((r & 1) == 0) {
+                    u0 = q4d_ld16_g(row + 16 * l);
+                    u1 = q4d_ld16_g(row + 16 * (l + STRIDE));
+                } else {
+                    u1 = q4d_ld16_g(row + 16 * (l + STRIDE));
+                    u0 = q4d_ld16_g(row + 16 * l);
+                }
+                q4d_bf16_acc8<TC>(u0, a, l, xa16, acc);
+                q4d_bf16_acc8<TC>(u1, a, l + STRIDE, xa16, acc);
+            } else if (n8 == 4 * STRIDE) {
+                // Four-pass row (e.g. n_in = 8192 at G32 = 8): issue all 4 16B loads up front in staggered order.
+                q4f_w4    u[4];
+                const int p0 = r & 3;
+                Q4_UNROLL
+                for (int k = 0; k < 4; ++k) {
+                    const int p = (p0 + k) & 3;
+                    u[p]        = q4d_ld16_g(row + 16 * (l + p * STRIDE));
+                }
+                Q4_UNROLL
+                for (int p = 0; p < 4; ++p) {
+                    q4d_bf16_acc8<TC>(u[p], a, l + p * STRIDE, xa16, acc);
+                }
+            } else if (l < n8) {
+                // General length: 2-stage software-pipelined 16B loads.
+                q4f_w4 u_cur = q4d_ld16_g(row + 16 * l);
+                int    i     = l;
+                for (; i + STRIDE < n8; i += STRIDE) {
+                    const q4f_w4 u_nxt = q4d_ld16_g(row + 16 * (i + STRIDE));
+                    q4d_bf16_acc8<TC>(u_cur, a, i, xa16, acc);
+                    u_cur = u_nxt;
+                }
+                q4d_bf16_acc8<TC>(u_cur, a, i, xa16, acc);
+            }
+        } else {
+            const bool a4 = ((uintptr_t) row & 3u) == 0u;
+            const int  n4 = n >> 2;
+            for (int i = gi * 32 + lane; i < n4; i += STRIDE) {
+                const uint8_t * p  = row + 8 * i;
+                const uint32_t  u0 = a4 ? q4q_ld32(p) : q4d_le32(p);
+                const uint32_t  u1 = a4 ? q4q_ld32(p + 4) : q4d_le32(p + 4);
+                const float     w0 = q4_as_f32((u0 & 0xffffu) << 16);
+                const float     w1 = q4_as_f32(u0 & 0xffff0000u);
+                const float     w2 = q4_as_f32((u1 & 0xffffu) << 16);
+                const float     w3 = q4_as_f32(u1 & 0xffff0000u);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < a.T) {
+                        const float * xp = a.x + (int64_t) t * a.ldx + 4 * i;
+                        float         x0, x1, x2, x3;
+                        q4d_ld4_x(xp, xa16, x0, x1, x2, x3);
+                        acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (G32 == 1) {
+        (void) lds;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            float v = q4_sum16(it, acc[t]);
+            v       = v + q4_shfl_xor(it, v, 16);
+            if (live && lane == 0 && (TC == 1 || t < a.T)) {
+                q4k_mm_store<q4::T_BF16>(a, r, t, v);
+            }
+        }
+    } else {
+        q4d_reduce_store_nt<NT, G32, q4::T_BF16, TC>(it, (float *) lds, a, r, rho, gi, lane, live, acc);
+    }
+}
+
+template <int NT, int G32, int TC>
+Q4_DEV void q4k_dec_bf16_v2_multi(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                                  const q4a_mm & c, const q4a_mm & d, int s0, int s1, int s2) {
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_bf16_v2<NT, G32, TC>(it, lds, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_bf16_v2<NT, G32, TC>(it, lds, b, s0);
+    } else if (bx < s0 + s1 + s2) {
+        q4k_dec_bf16_v2<NT, G32, TC>(it, lds, c, s0 + s1);
+    } else {
+        q4k_dec_bf16_v2<NT, G32, TC>(it, lds, d, s0 + s1 + s2);
+    }
+}
+
+inline bool q4g_dec_bf16_v2_supported(const q4a_mm & a) {
+    return a.w.type == q4::T_BF16 && a.T >= 1 && a.T <= 8 && a.cols == nullptr && a.tiles == nullptr &&
+           a.w.n_out > 0 && a.w.n_in > 0 && (a.w.n_in % 128) == 0 && a.x != nullptr && a.y != nullptr;
+}
+
+inline bool q4g_dec_bf16_v2_multi_supported(const q4a_mm * a, int n) {
+    if (a == nullptr || n < 2 || n > 4) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!q4g_dec_bf16_v2_supported(a[i]) || a[i].T != a[0].T || a[i].w.n_in != a[0].w.n_in ||
+            a[i].x != a[0].x || a[i].ldx != a[0].ldx) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fused SwiGLU + BF16 shared-expert down GEMV (MAYA_Q4_GPU_KERNELS2, G32 = 1): issues all weight loads
+// up front before staging silu(gate)*up into shared memory, then multiplies across TC tokens with 0-LDS
+// wave shuffle reduction. Eliminates the separate SwiGLU launch and B_SHACT DRAM round-trip.
+template <int NT, int TC>
+Q4_DEV void q4k_dec_bf16_v2_swiglu(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * shgu,
+                                   int32_t ld_shgu) {
+    static_assert(NT == 128 || NT == 256, "q4k_dec_bf16_v2_swiglu: NT is 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_bf16_v2_swiglu: TC is 1, 2, 4 or 8");
+    constexpr int   R    = NT / 32;
+    const int       n    = a.w.n_in;
+    const int       n8   = n >> 3;
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       tid  = it.tid();
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       r    = it.bx() * R + w32;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float *         xs   = (float *) lds;
+
+    // Phase 0: issue weight loads up front for the 2-pass case (n == 512 -> n8 == 64) before SwiGLU + barrier.
+    q4f_w4 u0{}, u1{};
+    if (live && n8 == 64) {
+        const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+        if ((r & 1) == 0) {
+            u0 = q4d_ld16_g(row + 16 * lane);
+            u1 = q4d_ld16_g(row + 16 * (lane + 32));
+        } else {
+            u1 = q4d_ld16_g(row + 16 * (lane + 32));
+            u0 = q4d_ld16_g(row + 16 * lane);
+        }
+    }
+
+    // Phase 1: cooperatively compute silu(gate) * up into shared memory [a.T][n].
+    const int tot = a.T * n;
+    for (int idx = tid; idx < tot; idx += NT) {
+        const int   t  = idx / n;
+        const int   k  = idx - t * n;
+        const float gv = shgu[(int64_t) t * ld_shgu + k];
+        const float uv = shgu[(int64_t) t * ld_shgu + n + k];
+        xs[idx]        = q4x_silu(gv) * uv;
+    }
+    q4_sync(it);
+
+    // Phase 2: multiply loaded BF16 weights against LDS SwiGLU activations across TC tokens.
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    auto acc_lds = [&](const q4f_w4 & uv, int i8) {
+        const float w0 = q4_as_f32((uv.v[0] & 0xffffu) << 16);
+        const float w1 = q4_as_f32(uv.v[0] & 0xffff0000u);
+        const float w2 = q4_as_f32((uv.v[1] & 0xffffu) << 16);
+        const float w3 = q4_as_f32(uv.v[1] & 0xffff0000u);
+        const float w4 = q4_as_f32((uv.v[2] & 0xffffu) << 16);
+        const float w5 = q4_as_f32(uv.v[2] & 0xffff0000u);
+        const float w6 = q4_as_f32((uv.v[3] & 0xffffu) << 16);
+        const float w7 = q4_as_f32(uv.v[3] & 0xffff0000u);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                const float * xp = xs + t * n + 8 * i8;
+                float         x0, x1, x2, x3, x4, x5, x6, x7;
+                q4d_ld4_x(xp, true, x0, x1, x2, x3);
+                q4d_ld4_x(xp + 4, true, x4, x5, x6, x7);
+                acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+            }
+        }
+    };
+    if (live) {
+        if (n8 == 64) {
+            acc_lds(u0, lane);
+            acc_lds(u1, lane + 32);
+        } else {
+            const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+            for (int i = lane; i < n8; i += 32) {
+                acc_lds(q4d_ld16_g(row + 16 * i), i);
+            }
+        }
+    }
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        float v = q4_sum16(it, acc[t]);
+        v       = v + q4_shfl_xor(it, v, 16);
+        if (live && lane == 0 && (TC == 1 || t < a.T)) {
+            q4k_mm_store<q4::T_BF16>(a, r, t, v);
+        }
+    }
+}
+
+inline bool q4g_dec_bf16_v2_swiglu_supported(const q4a_mm & a, const float * shgu, int32_t ld_shgu,
+                                             size_t smem_per_block = 0) {
+    if (!q4g_dec_bf16_v2_supported(a) || shgu == nullptr || ld_shgu < 2 * a.w.n_in || a.w.n_in > 512) {
+        return false;
+    }
+    if (((uintptr_t) a.w.data & 15u) != 0u || (a.w.row_bytes & 15u) != 0u) {
+        return false;
+    }
+    const size_t lds = (size_t) q4_gemv_tc(a.T) * (size_t) a.w.n_in * sizeof(float);
+    return smem_per_block == 0 || lds <= smem_per_block;
+}
+
+void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu);
+void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
+void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
 void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0);
 void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu = 0);
 void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu = 0);

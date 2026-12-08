@@ -21,6 +21,11 @@ template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k
     q4k_hc_up_mix_q4k<NT, TC>(q4_item(), lds, a);
 }
 
+template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_bf16_v2_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_bf16_v2<NT, TC>(q4_item(), lds, a);
+}
+
 #if defined(Q4_GPU_CUDA)
 template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_hw16_entry(const q4a_hc_mix a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -71,6 +76,28 @@ void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a) {
                                 : tc == 4 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>
                                           : &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 8>;
     Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
+    q4a_check_hc_mix(a);
+    const int    tc   = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const int    g256 = (a.n_embd + 7) / 8;
+    const int    nt   = (n_cu > 0 && g256 < 2 * n_cu) ? 128 : 256;
+    const int    epb  = nt / 32;
+    const int    gx   = (a.n_embd + epb - 1) / epb;
+    const size_t lds  = (size_t) tc * (a.w_up.n_in == 256 ? 288u : 72u) * sizeof(float);
+    void (*k)(const q4a_hc_mix) = nullptr;
+#define Q4_HC_BF16V2_PICK(TC)                                                                       \
+    k = (nt == 128) ? &q4k_hc_up_mix_bf16_v2_entry<128, TC> : &q4k_hc_up_mix_bf16_v2_entry<256, TC>;
+    switch (tc) {
+        case 1: Q4_HC_BF16V2_PICK(1); break;
+        case 2: Q4_HC_BF16V2_PICK(2); break;
+        case 4: Q4_HC_BF16V2_PICK(4); break;
+        default: Q4_HC_BF16V2_PICK(8); break;
+    }
+#undef Q4_HC_BF16V2_PICK
+    Q4_LAUNCH(k, dim3((unsigned) gx, 1u, 1u), dim3((unsigned) nt), lds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
@@ -185,4 +212,12 @@ void q4g_hcfast_check() {
     q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 2>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 2>");
     q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 4>");
     q4g_check_kernel(&q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 8>, q4k_hcfast_nt, "q4k_hc_up_mix_q4k<256, 8>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<128, 1>, 128, "q4k_hc_up_mix_bf16_v2<128, 1>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<128, 2>, 128, "q4k_hc_up_mix_bf16_v2<128, 2>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<128, 4>, 128, "q4k_hc_up_mix_bf16_v2<128, 4>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<128, 8>, 128, "q4k_hc_up_mix_bf16_v2<128, 8>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<256, 1>, 256, "q4k_hc_up_mix_bf16_v2<256, 1>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<256, 2>, 256, "q4k_hc_up_mix_bf16_v2<256, 2>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<256, 4>, 256, "q4k_hc_up_mix_bf16_v2<256, 4>");
+    q4g_check_kernel(&q4k_hc_up_mix_bf16_v2_entry<256, 8>, 256, "q4k_hc_up_mix_bf16_v2<256, 8>");
 }

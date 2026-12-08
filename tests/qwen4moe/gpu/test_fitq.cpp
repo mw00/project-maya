@@ -2009,6 +2009,96 @@ Q4T_CASE(cuda_graph_capture_first_step_t1) {
 }
 #endif
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#include "q4k_fitq_amd_dec.h"
+
+Q4T_CASE(hip_plan_invariance_36_vs_170) {
+    q4t::rng r(0xF170A36170ull);
+    // Shape 1: N=8192 (64 slabs), K=512 (32 K-tiles): at n_cu=36 uses dec512 (ks=1), at n_cu=170 uses slab128 (ks=2).
+    // Shape 2: N=2048 (16 slabs), K=1024 (64 K-tiles): at n_cu=16 uses dec512 (ks=1), at n_cu=36/170 uses slab128 (ks=4).
+    struct shape_t {
+        int32_t N;
+        int32_t K;
+        int8_t  code;
+    };
+    const shape_t shapes[] = {
+        {2048, 1024, q4::FITQ_PLAIN8},
+        {2048, 1024, q4::FITQ_T4},
+        {8192, 512,  q4::FITQ_T4},
+    };
+    for (const auto & sh : shapes) {
+        q4_gpu_caps c16{};
+        c16.n_cu           = 16;
+        c16.warp           = 32;
+        c16.smem_per_block = 65536;
+        c16.smem_per_sm    = 65536;
+        q4_gpu_caps c36    = c16;
+        c36.n_cu           = 36;
+        q4_gpu_caps c170   = c16;
+        c170.n_cu          = 170;
+
+        const int32_t ks16  = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c16, 4096);
+        const int32_t ks36  = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c36, 4096);
+        const int32_t ks170 = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c170, 4096);
+        Q4T_CHECK(ks16 == 1 && ks170 > 1, "plans must actually exercise both ks==1 and ks>1");
+        if (sh.N == 8192) {
+            Q4T_CHECK(ks36 == 1 && ks170 > 1, "N=8192 must differ between n_cu=36 (dec512) and n_cu=170 (slab128)");
+        } else {
+            Q4T_CHECK(ks36 > 1 && ks170 > 1, "N=2048 must use split-K at n_cu=36 and 170");
+        }
+
+        const int32_t      T  = 4;
+        synth_fitq         sf = make_synth_matrix(r, sh.code, sh.K, sh.N, sh.K, 128);
+        std::vector<float> h_x((size_t) T * sh.K);
+        for (float & v : h_x) {
+            v = r.uniform();
+        }
+        q4t::dev_buf<uint8_t>            d_span(sf.span);
+        q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_ins.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x);
+        q4t::dev_buf<float>              d_y((size_t) T * sh.N);
+        const uint64_t                   scr_n = 4ull * 1024ull * 1024ull;
+        q4t::dev_buf<float>              d_scr(scr_n);
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = sh.K;
+        a.w.n_out        = sh.N;
+        a.w.data         = d_span.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = sh.K;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_x.p;
+        a.ldx            = sh.K;
+        a.y              = d_y.p;
+        a.ldy            = sh.N;
+        a.T              = T;
+
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c16, true);
+        const std::vector<float> y16 = d_y.download();
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c36, true);
+        const std::vector<float> y36 = d_y.download();
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c170, true);
+        const std::vector<float> y170 = d_y.download();
+        q4t::check_bits("hip_16_vs_36", y36.data(), y16.data(), y16.size());
+        q4t::check_bits("hip_36_vs_170", y170.data(), y36.data(), y36.size());
+
+        a.T = 1;
+        q4t::dev_buf<float> d_y1((size_t) sh.N);
+        a.y = d_y1.p;
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c36, true);
+        const std::vector<float> y1_36 = d_y1.download();
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c170, true);
+        const std::vector<float> y1_170 = d_y1.download();
+        q4t::check_bits("hip_T1_36_vs_170", y1_170.data(), y1_36.data(), (size_t) sh.N);
+        q4t::check_bits("hip_T1_vs_T4", y1_36.data(), y36.data(), (size_t) sh.N);
+    }
+}
+#endif
+
 // The host lane (q4_dev_lane_fitq.h) against the device's fast path: a step with every expert on the device, then
 // the same step with some experts' table entries empty and their down rows written by the host. The layer output
 // must have the same bits, so a result does not depend on which side computed an expert.
