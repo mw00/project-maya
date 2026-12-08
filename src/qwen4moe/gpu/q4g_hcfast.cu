@@ -46,8 +46,9 @@ void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a) {
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n) {
     q4a_check_hc_combine(c);
     q4a_check_norm(n);
-    auto * k = &q4k_hc_combine_norm_entry<q4k_hcfast_nt>;
-    Q4_LAUNCH(k, dim3((unsigned) n.rows, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n);
+    auto *         k  = &q4k_hc_combine_norm_entry<q4k_hcfast_nt>;
+    const unsigned gx = (c.hc == 4 && c.T > 8) ? (unsigned) c.T : (unsigned) n.rows;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 

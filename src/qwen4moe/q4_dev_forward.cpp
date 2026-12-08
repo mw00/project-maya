@@ -327,7 +327,7 @@ struct runner {
                q4fast_hc);
             did_inj = true;
         } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr && down.type == q4::T_BF16 &&
-                   inj.type == q4::T_BF16 && Tn <= 8) {
+                   inj.type == q4::T_BF16) {
             q4a_mm di2[2] = {mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo), mka(inj, B(B_XN), d.D, Tn, inject, d.hc)};
             di2[0].epi    = q4_epi_scale_silu_lo;
             di2[0].alpha  = inv_hc;
@@ -428,19 +428,37 @@ struct runner {
         const int64_t ldq = d.cd + d.vd, ldb = 2 * d.Hv;
         if (L.qkvz.data != nullptr) {
             mmc(q4fast_gdn, L.qkvz, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
+            if (L.ba.data != nullptr) {
+                mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
+            } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16) {
+                q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                                 mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+                mm_multi(q4fast_gdn, ba2, 2);
+            } else {
+                mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
+                mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
+            }
+        } else if (f.kernels2 && f.fast != 0 && L.ba.data == nullptr && T > 8 &&
+                   L.qkv.type == q4::T_BF16 && L.z.type == q4::T_BF16 &&
+                   L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16) {
+            q4a_mm qzba[4] = {mka(L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq),
+                              mka(L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq),
+                              mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                              mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+            mm_multi(q4fast_gdn, qzba, 4);
         } else {
             mmc(q4fast_gdn, L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
             mmc(q4fast_gdn, L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq);
-        }
-        if (L.ba.data != nullptr) {
-            mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
-        } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16 && T <= 8) {
-            q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
-                             mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
-            mm_multi(q4fast_gdn, ba2, 2);
-        } else {
-            mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
-            mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
+            if (L.ba.data != nullptr) {
+                mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
+            } else if (f.kernels2 && f.fast != 0 && L.beta.type == q4::T_BF16 && L.alpha.type == q4::T_BF16 && T <= 8) {
+                q4a_mm ba2[2] = {mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                                 mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+                mm_multi(q4fast_gdn, ba2, 2);
+            } else {
+                mmc(q4fast_gdn, L.beta, B(B_CUR), d.E, T, B(B_BA), ldb);
+                mmc(q4fast_gdn, L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb);
+            }
         }
         q4a_gdn g{};
         g.seq       = seq();

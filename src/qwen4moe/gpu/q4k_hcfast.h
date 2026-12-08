@@ -40,11 +40,19 @@ Q4_DEV q4f_w4 q4h_ld16_g(const void * p) {
 
 Q4_DEV void q4h_ld4(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        const float4 fv = *reinterpret_cast<const float4 *>(p);
+        v0              = fv.x;
+        v1              = fv.y;
+        v2              = fv.z;
+        v3              = fv.w;
+#else
         const q4f_w4 u = q4f_ld16(p);
-        v0 = q4_as_f32(u.v[0]);
-        v1 = q4_as_f32(u.v[1]);
-        v2 = q4_as_f32(u.v[2]);
-        v3 = q4_as_f32(u.v[3]);
+        v0             = q4_as_f32(u.v[0]);
+        v1             = q4_as_f32(u.v[1]);
+        v2             = q4_as_f32(u.v[2]);
+        v3             = q4_as_f32(u.v[3]);
+#endif
     } else {
         v0 = p[0];
         v1 = p[1];
@@ -60,13 +68,22 @@ Q4_DEV void q4h_st4(float * p, bool a16, float v0, float v1, float v2, float v3)
     p[1] = v1;
     p[2] = v2;
     p[3] = v3;
+#elif defined(Q4_GPU_CUDA)
+    if (a16) {
+        *reinterpret_cast<float4 *>(p) = make_float4(v0, v1, v2, v3);
+    } else {
+        p[0] = v0;
+        p[1] = v1;
+        p[2] = v2;
+        p[3] = v3;
+    }
 #else
     if (a16) {
         q4f_w4 u;
-        u.v[0] = q4_as_u32(v0);
-        u.v[1] = q4_as_u32(v1);
-        u.v[2] = q4_as_u32(v2);
-        u.v[3] = q4_as_u32(v3);
+        u.v[0]        = q4_as_u32(v0);
+        u.v[1]        = q4_as_u32(v1);
+        u.v[2]        = q4_as_u32(v2);
+        u.v[3]        = q4_as_u32(v3);
         *(q4f_w4 *) p = u;
     } else {
         p[0] = v0;
@@ -166,13 +183,81 @@ template <int NT>
 Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
                                 const q4a_norm & n) {
     static_assert(NT == 256, "q4k_hc_combine_norm: NT is 256");
+    const int tid = it.tid();
+    const int E   = c.n_embd;
+    const int n4  = E >> 2;
+    if (c.hc == 4 && c.T > 8) {
+        // Prompt path: 1 CTA per token reads blk[t] ONCE into registers and loops across all 4 streams (saves 3x blk HBM reads).
+        const int t = it.bx();
+        if (t >= c.T) {
+            return;
+        }
+        const float * blk  = c.blk + (int64_t) t * c.ldb;
+        const bool    ba16 = ((uintptr_t) blk & 15u) == 0u;
+        float *       red  = (float *) lds;
+        float         b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        float         b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+        const bool    ok0 = tid < n4;
+        const bool    ok1 = (tid + NT) < n4;
+        if (ok0) {
+            q4h_ld4(blk + 4 * tid, ba16, b0, b1, b2, b3);
+        }
+        if (ok1) {
+            q4h_ld4(blk + 4 * (tid + NT), ba16, b4, b5, b6, b7);
+        }
+        Q4_UNROLL
+        for (int s = 0; s < 4; ++s) {
+            const int     r    = t * 4 + s;
+            const float   winj = 2.0f * q4x_sigmoid(c.inject[(int64_t) t * 4 + s]);
+            float *       res  = c.res + (int64_t) t * c.ldr + (int64_t) s * E;
+            float *       yr   = n.y + (int64_t) r * n.ldy;
+            const float * wr   = n.w != nullptr ? n.w + (int64_t) (r % n.w_groups) * E : nullptr;
+            const bool    ra16 = ((uintptr_t) res & 15u) == 0u;
+            const bool    ya16 = ((uintptr_t) yr & 15u) == 0u;
+            const bool    wa16 = wr != nullptr && ((uintptr_t) wr & 15u) == 0u;
+            float         v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            float         v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+            float         acc = 0.0f;
+            if (ok0) {
+                const int e = 4 * tid;
+                float     r0, r1, r2, r3;
+                q4h_ld4(res + e, ra16, r0, r1, r2, r3);
+                v0 = b0 * winj + r0;
+                v1 = b1 * winj + r1;
+                v2 = b2 * winj + r2;
+                v3 = b3 * winj + r3;
+                q4h_st4(res + e, ra16, v0, v1, v2, v3);
+                acc = q4_fma(v0, v0, q4_fma(v1, v1, q4_fma(v2, v2, q4_fma(v3, v3, acc))));
+            }
+            if (ok1) {
+                const int e = 4 * (tid + NT);
+                float     r4, r5, r6, r7;
+                q4h_ld4(res + e, ra16, r4, r5, r6, r7);
+                v4 = b4 * winj + r4;
+                v5 = b5 * winj + r5;
+                v6 = b6 * winj + r6;
+                v7 = b7 * winj + r7;
+                q4h_st4(res + e, ra16, v4, v5, v6, v7);
+                acc = q4_fma(v4, v4, q4_fma(v5, v5, q4_fma(v6, v6, q4_fma(v7, v7, acc))));
+            }
+            const float ss    = q4h_block_sum256(it, red, acc);
+            const float scale = 1.0f / q4_sqrtf(ss / (float) E + n.eps);
+            if (ok0) {
+                q4h_scale_store4(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3);
+            }
+            if (ok1) {
+                q4h_scale_store4(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7);
+            }
+            if (s < 3) {
+                q4_sync(it);
+            }
+        }
+        return;
+    }
     const int r = it.bx();
     if (r >= n.rows) {
         return;
     }
-    const int     tid  = it.tid();
-    const int     E    = c.n_embd;
-    const int     n4   = E >> 2;
     const int     t    = r / c.hc;
     const int     s    = r - t * c.hc;
     const float   winj = 2.0f * q4x_sigmoid(c.inject[(int64_t) t * c.hc + s]);
@@ -668,14 +753,15 @@ inline bool q4g_norm_fast_supported(const q4a_norm & a, bool allow_many_rows = f
 #endif
 }
 
-inline bool q4g_hc_combine_norm_supported(const q4a_hc_combine & c, const q4a_norm & n) {
+inline bool q4g_hc_combine_norm_supported(const q4a_hc_combine & c, const q4a_norm & n, bool allow_many = false) {
 #if defined(Q4_GPU_HIP)
+    (void) allow_many;
     return c.T >= 1 && c.hc >= 1 && c.hc <= 64 && c.n_embd >= 4 && c.n_embd <= 2048 &&
            (c.n_embd % 4) == 0 && n.n == c.n_embd && n.rows == c.T * c.hc && c.ldr == c.hc * c.n_embd &&
            n.x == c.res && n.ldx == c.n_embd && n.rope == nullptr && n.z == nullptr && n.post == 1.0f &&
            c.res != nullptr && c.blk != nullptr && c.inject != nullptr && n.y != nullptr;
 #else
-    return c.T >= 1 && c.T <= 8 && c.hc >= 1 && c.hc <= 64 && c.n_embd >= 4 && c.n_embd <= 2048 &&
+    return c.T >= 1 && (allow_many || c.T <= 8) && c.hc >= 1 && c.hc <= 64 && c.n_embd >= 4 && c.n_embd <= 2048 &&
            (c.n_embd % 4) == 0 && n.n == c.n_embd && n.rows == c.T * c.hc && c.ldr == c.hc * c.n_embd &&
            n.x == c.res && n.ldx == c.n_embd && n.rope == nullptr && n.z == nullptr && n.post == 1.0f &&
            c.res != nullptr && c.blk != nullptr && c.inject != nullptr && n.y != nullptr;
