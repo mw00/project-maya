@@ -660,6 +660,56 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_HC_MIX);
         q4s_run("hc_up_mix", [&] {
+            if (a.mix.w_up.type == q4::T_FITQ) {
+                if (a.mix.T <= 0 || a.mix.n_embd <= 0 || a.mix.hc <= 0) {
+                    return;
+                }
+                const int32_t       D        = a.mix.hc * a.mix.n_embd;
+                const bool          use_fast = fitq_fast_ && (fast_ || prompt_fast_ || any_fast_);
+                const q4_gpu_caps & gc       = gpu_caps(l.dev);
+                const uint64_t      mm_min   = q4_fitq_mm_min_floats(1, a.mix.w_up.n_in, D, a.mix.w_up.fitq_rot_out,
+                                                                     false, use_fast, &gc);
+                uint64_t            cap_f    = 0;
+                float *             buf      = fitq_buf(l.dev, mm_min + (uint64_t) D, cap_f);
+                const uint64_t      avail_g  = cap_f > mm_min ? (cap_f - mm_min) : 0ull;
+                const uint64_t      sk_f     = q4_fitq_splitk_floats(&gc);
+                const uint64_t      half_w   = cap_f > sk_f ? ((cap_f - sk_f) / 2ull) : 0ull;
+                const uint64_t      gate_cap = std::min(avail_g, std::max<uint64_t>((uint64_t) D, half_w));
+                int32_t             t_strip  = (int32_t) std::max<uint64_t>(
+                    1ull, std::min<uint64_t>((uint64_t) a.mix.T, gate_cap / (uint64_t) D));
+                if (a.mix.T <= 8 && (uint64_t) a.mix.T * (uint64_t) D <= avail_g) {
+                    t_strip = a.mix.T;
+                }
+                const uint64_t gate_floats = (uint64_t) t_strip * (uint64_t) D;
+                const uint64_t mm_cap      = cap_f - gate_floats;
+                float *        gate_buf    = buf + mm_cap;
+                for (int32_t t0 = 0; t0 < a.mix.T; t0 += t_strip) {
+                    const int32_t ts = std::min<int32_t>(t_strip, a.mix.T - t0);
+                    q4a_mm        gm{};
+                    gm.w     = a.mix.w_up;
+                    gm.x     = a.mix.lo + (int64_t) t0 * a.mix.ldl;
+                    gm.ldx   = a.mix.ldl;
+                    gm.y     = gate_buf;
+                    gm.ldy   = D;
+                    gm.T     = ts;
+                    gm.epi   = q4_epi_scale;
+                    gm.alpha = a.mix.w_up.scale;
+                    q4s_fitq_mm(q, gm, buf, mm_cap, &gc, use_fast);
+
+                    q4a_hc_mix_gate mg{};
+                    mg.gate   = gate_buf;
+                    mg.xn     = a.mix.xn + (int64_t) t0 * a.mix.ldx;
+                    mg.mixed  = a.mix.mixed + (int64_t) t0 * a.mix.ldm;
+                    mg.ldg    = D;
+                    mg.ldx    = a.mix.ldx;
+                    mg.ldm    = a.mix.ldm;
+                    mg.T      = ts;
+                    mg.hc     = a.mix.hc;
+                    mg.n_embd = a.mix.n_embd;
+                    q4s_hc_mix_gate(q, mg);
+                }
+                return;
+            }
             // a prompt (4.6): the gate rows as the 1-pass F16 XMX GEMM (as CUDA / HIP's tc mixer), then the gated
             // stream mean; the canonical kernel below stays for the short cuts and when the scratch cannot be had
             if (prompt_fast_ && a.mix.T >= 9 && gemm_env() != 1 && q4s_xmx_ready(q)) {

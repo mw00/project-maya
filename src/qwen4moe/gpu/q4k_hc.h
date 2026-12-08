@@ -134,6 +134,42 @@ Q4_DEV void q4k_hc_up_mix(const q4_item & it, unsigned char * lds, const q4a_hc_
     }
 }
 
+// Precomputed-gate stream mixer (for FITQ or arbitrary gate weights): given gate[T][hc*n_embd] and xn[T][ldx],
+// computes mixed[t][i] = (1/hc) * sum_{s=0..hc-1} xn[t, s*n_embd + i] * q4x_sigmoid(gate[t, s*n_embd + i])
+// in the exact canonical stream order of q4k_hc_up_mix. Grid: (ceil(T * n_embd / NT), 1, 1).
+struct q4a_hc_mix_gate {
+    const float * gate   = nullptr;  // [T][hc * n_embd]
+    const float * xn     = nullptr;  // [T][ldx]
+    float *       mixed  = nullptr;  // [T][ldm]
+    int32_t       ldg    = 0;        // stride of gate (>= hc * n_embd)
+    int32_t       ldx    = 0;
+    int32_t       ldm    = 0;
+    int32_t       T      = 0;
+    int32_t       hc     = 0;
+    int32_t       n_embd = 0;
+};
+
+template <int NT>
+Q4_DEV void q4k_hc_mix_gate(const q4_item & it, unsigned char * lds, const q4a_hc_mix_gate & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_hc_mix_gate: NT must be 64..Q4_NT_MAX");
+    (void) lds;
+    const int64_t idx = (int64_t) it.bx() * NT + it.tid();
+    const int64_t tot = (int64_t) a.T * a.n_embd;
+    if (idx >= tot) {
+        return;
+    }
+    const int64_t t   = idx / a.n_embd;
+    const int64_t i   = idx - t * a.n_embd;
+    const float * gr  = a.gate + t * a.ldg;
+    const float * xr  = a.xn + t * a.ldx;
+    float         sum = 0.0f;
+    for (int s = 0; s < a.hc; ++s) {
+        const float p = xr[(int64_t) s * a.n_embd + i] * q4x_sigmoid(gr[(int64_t) s * a.n_embd + i]);
+        sum           = sum + p;
+    }
+    a.mixed[t * a.ldm + i] = sum * (1.0f / (float) a.hc);
+}
+
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 // Each block shares its block-output slice across the four residual streams.
 template <int NT>
@@ -228,10 +264,12 @@ inline void q4a_check_hc_combine(const q4a_hc_combine & a) {
 // the launchers (gpu/q4g_hc.cu for CUDA, HIP and the emulation; sycl/q4s_hc.cpp for SYCL)
 #if defined(Q4_GPU_SYCL)
 void q4s_hc_up_mix(sycl::queue & q, const q4a_hc_mix & a);
+void q4s_hc_mix_gate(sycl::queue & q, const q4a_hc_mix_gate & a);
 void q4s_hc_combine(sycl::queue & q, const q4a_hc_combine & a);
 void q4s_hc_check(sycl::queue & q);  // at context creation (rule R4): every instance runs NT items here
 #else
 void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);
+void q4g_hc_mix_gate(q4g_stream_t s, const q4a_hc_mix_gate & a);
 void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a, bool prompt_fast = false);
 void q4g_hc_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif

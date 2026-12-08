@@ -187,8 +187,18 @@ struct q4a_fitq_rot {
     int32_t                    k0        = 0;        // per-slot stride in x (0 = row t reads x[t/k_il], >0 = x[(t0+t)*k0+j])
     int32_t                    k_il      = 0;        // active experts per token (per-slot MoE)
     int32_t                    lsel      = 0;        // stride of sel
-    int32_t                    rot_in    = 1;        // power of 2 (1..4096)
+    int32_t                    rot_in    = 1;        // power of 2 dividing K
+    int32_t                    sub_rot   = 0;        // 0 = full rot_in in SMEM; >0 && <rot_in = partial SMEM FWHT (no scale)
     int32_t                    mode      = 0;        // 0 = 2-D/shared, 1 = per-slot MoE, 2 = grouped MoE tiles
+};
+
+struct q4a_fitq_fwht_stage {
+    float * y        = nullptr;  // [n_rows][K] in-place rotated buffer
+    int32_t n_rows   = 0;
+    int32_t K        = 0;
+    int32_t rot_in   = 1;        // full rotation block width (power of 2)
+    int32_t h        = 1;        // butterfly stride (power of 2, sub_rot <= h < rot_in)
+    float   scale    = 1.0f;     // 1.0f on intermediate stages, inv_sqrt(rot_in) on final stage
 };
 
 struct q4a_fitq_mm {
@@ -246,6 +256,18 @@ Q4_HD size_t q4k_fitq_rot_lds(int32_t rot_in) {
     return rot_in > 1 ? q4k_fitq_align16((size_t) rot_in * sizeof(float)) : 0u;
 }
 
+// Largest power-of-two sub-block <= rot_in whose float workspace fits inside blk_smem bytes.
+Q4_HD int32_t q4k_fitq_max_smem_rot(int32_t rot_in, size_t blk_smem) {
+    if (rot_in <= 1) {
+        return 1;
+    }
+    int32_t sub = rot_in;
+    while (sub > 256 && q4k_fitq_rot_lds(sub) > blk_smem) {
+        sub >>= 1;
+    }
+    return sub;
+}
+
 Q4_HD size_t q4k_fitq_mm_lds(int32_t tc, int32_t blk_rows) {
     return q4k_fitq_align16((size_t) (16 * 48) * sizeof(uint32_t)) +
            q4k_fitq_align16((size_t) tc * 256u * sizeof(float)) +
@@ -284,7 +306,7 @@ inline int32_t q4k_fitq_pick_tc(int32_t n_blocks, int32_t T, int32_t blk_rows, c
 
 template <int NT>
 Q4_DEV void q4k_fitq_rot_one(const q4_item & it, float * s, const float * x_row, float * y_row,
-                             const q4_fitq_slice_desc & d, int32_t K, int32_t blk_idx) {
+                             const q4_fitq_slice_desc & d, int32_t K, int32_t blk_idx, int32_t sub_rot) {
     const int tid    = it.tid();
     const int rot_in = d.rot_in > 1 ? d.rot_in : 1;
     if (rot_in <= 1) {
@@ -296,8 +318,9 @@ Q4_DEV void q4k_fitq_rot_one(const q4_item & it, float * s, const float * x_row,
         }
         return;
     }
-    const int base = blk_idx * rot_in;
-    for (int i = tid; i < rot_in; i += NT) {
+    const int blk_w = (sub_rot > 0 && sub_rot < rot_in) ? sub_rot : rot_in;
+    const int base  = blk_idx * blk_w;
+    for (int i = tid; i < blk_w; i += NT) {
         const int col = d.in_perm != nullptr ? d.in_perm[base + i] : (base + i);
         float     v   = x_row[col];
         if (d.in_signs != nullptr) {
@@ -308,8 +331,8 @@ Q4_DEV void q4k_fitq_rot_one(const q4_item & it, float * s, const float * x_row,
         }
         s[i] = v;
     }
-    const int half = rot_in >> 1;
-    for (int h = 1; h < rot_in; h <<= 1) {
+    const int half = blk_w >> 1;
+    for (int h = 1; h < blk_w; h <<= 1) {
         q4_sync(it);
         for (int p = tid; p < half; p += NT) {
             const int   lo = p & (h - 1);
@@ -322,16 +345,55 @@ Q4_DEV void q4k_fitq_rot_one(const q4_item & it, float * s, const float * x_row,
         }
     }
     q4_sync(it);
-    const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(rot_in);
-    for (int i = tid; i < rot_in; i += NT) {
-        y_row[base + i] = s[i] * inv_sqrt;
+    if (blk_w == rot_in) {
+        const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(rot_in);
+        for (int i = tid; i < blk_w; i += NT) {
+            y_row[base + i] = s[i] * inv_sqrt;
+        }
+    } else {
+        for (int i = tid; i < blk_w; i += NT) {
+            y_row[base + i] = s[i];
+        }
+    }
+}
+
+// Global-memory continuation butterfly stage for arbitrary power-of-2 rot_in exceeding per-block SMEM.
+// Grid: (ceil((K/2)/NT), n_rows). Bit-identical Sylvester butterfly order to q4k_fitq_rot_one and CPU fitq_fwht_f32.
+template <int NT>
+Q4_DEV void q4k_fitq_fwht_stage_global(const q4_item & it, const q4a_fitq_fwht_stage & a) {
+    const int r = it.by();
+    if (r >= a.n_rows) {
+        return;
+    }
+    const int half_k = a.K >> 1;
+    const int p      = it.bx() * NT + it.tid();
+    if (p >= half_k) {
+        return;
+    }
+    const int     h      = a.h;
+    const int     half_b = a.rot_in >> 1;
+    const int     bi     = p / half_b;
+    const int     q      = p - bi * half_b;
+    const int     lo     = q & (h - 1);
+    const int     i0     = bi * a.rot_in + ((q - lo) << 1) + lo;
+    const int     i1     = i0 + h;
+    float * const row    = a.y + (int64_t) r * a.K;
+    const float   u      = row[i0];
+    const float   v      = row[i1];
+    if (a.scale != 1.0f) {
+        row[i0] = (u + v) * a.scale;
+        row[i1] = (u - v) * a.scale;
+    } else {
+        row[i0] = u + v;
+        row[i1] = u - v;
     }
 }
 
 template <int NT>
 Q4_DEV void q4k_fitq_rot_in(const q4_item & it, unsigned char * lds, const q4a_fitq_rot & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_fitq_rot_in: NT must be a multiple of 64, <= Q4_NT_MAX");
-    float * const s = a.rot_in > 1 ? q4_lds_take<float>(lds, (size_t) a.rot_in) : nullptr;
+    const int     blk_w   = (a.sub_rot > 0 && a.sub_rot < a.rot_in) ? a.sub_rot : a.rot_in;
+    float * const s       = blk_w > 1 ? q4_lds_take<float>(lds, (size_t) blk_w) : nullptr;
     const int     blk_idx = it.by();
     if (a.mode == 0) {
         // 2-D dense or shared-input MoE: bx = row index in [0, a.T)
@@ -342,7 +404,7 @@ Q4_DEV void q4k_fitq_rot_in(const q4_item & it, unsigned char * lds, const q4a_f
         const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
         const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
         float *       y_row   = a.y + (int64_t) r * a.K;
-        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, a.fitq[0], a.K, blk_idx);
+        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, a.fitq[0], a.K, blk_idx, a.sub_rot);
         return;
     }
     if (a.mode == 1) {
@@ -358,7 +420,7 @@ Q4_DEV void q4k_fitq_rot_in(const q4_item & it, unsigned char * lds, const q4a_f
         const int     xr = a.k0 > 0 ? (t * a.k0 + j) : t;
         const float * x_row = a.x + (int64_t) xr * a.ldx;
         float *       y_row = a.y + (int64_t) slot * a.K;
-        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, a.fitq[e], a.K, blk_idx);
+        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, a.fitq[e], a.K, blk_idx, a.sub_rot);
         return;
     }
     // Mode 2: Grouped MoE tiles: bx = local tile index in [0, a.T), loop over nc <= 64 columns in tile
@@ -378,7 +440,7 @@ Q4_DEV void q4k_fitq_rot_in(const q4_item & it, unsigned char * lds, const q4a_f
         const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
         const float * x_row   = a.x + (int64_t) src_col * a.ldx;
         float *       y_row   = a.y + (int64_t) (lti * 64 + j) * a.K;
-        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, d, a.K, blk_idx);
+        q4k_fitq_rot_one<NT>(it, s, x_row, y_row, d, a.K, blk_idx, a.sub_rot);
         q4_sync(it);
     }
 }
