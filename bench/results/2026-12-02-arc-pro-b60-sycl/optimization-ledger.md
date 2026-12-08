@@ -1695,9 +1695,15 @@ build of the helper program alone had seen them. The person chose this as the fi
 **What ran.** `maya.py`'s own HIP configure (`compile_engine_hip`: `build-hip/`, Release, `MAYA_ENABLE_HIP=ON`,
 `CMAKE_HIP_ARCHITECTURES=gfx906`, ROCm's `clang++`, ggml from the llama.cpp source the setup pins), from `bbabe345`, and
 then everything the configure defines. The default target, which is what `maya.py` builds: 525 steps, exit 0, no error.
-The configure defines 110 executables; 109 are built, 91 by the default target and 18 more by name (the tests and benches
-it marks `EXCLUDE_FROM_ALL`). The one not built is `ds4_attention_layout_bench`, `main`'s own: its HIP target lists
-`src/ds4/ds4_kernels.cu`, which calls `ar_host_sum` under HIP, and not `src/ds4/ds4_host_ar.cpp`, where the function is.
+The configure defines 110 executables; 109 were built that afternoon, 91 by the default target and 18 more by name (the
+tests and benches it marks `EXCLUDE_FROM_ALL`). The hundred and tenth did not link, and its cause is fixed in this
+branch: `ds4_attention_layout_bench`, `main`'s own (its line is `main`'s, `c896e534`), has a HIP target that lists
+`src/ds4/ds4_kernels.cu`, which calls `ar_host_sum` under HIP, and did not list `src/ds4/ds4_host_ar.cpp`, where the
+function is - as its sibling `ds4_peer_allreduce_test` does. With that one path added, in the evening, on the tree as it
+stood with the decode step of item 33 in it: the default target once more, 147 steps, exit 0, no error, 2,844 s (the
+version the build file defines changed with the commit, so most objects were made again); then every executable of the
+configure built by name in one command, exit 0, five relinks; and a dry run of that command afterwards holds no compile
+and no link. So 110 of 110, from one tree. The decode step's source compiles under HIP in that pass.
 Of the build's 7,899 warning lines two are on lines this branch added, both an unchecked `cudaFree` in a cleanup path
 (`remote_experts.cpp`): left as they are.
 
@@ -1713,11 +1719,17 @@ read in batches, the processor lane off), one after the other through this tree'
   default size the lead ended at its start: its mapped allocation for the host side's answer buffer returned "out of
   memory" with 40.66 GB pinned in shared memory beside 67 GB of the model just read, on a machine of 62 GB; with the
   tier at 26.62 GB it ran.
+- In the evening, the binaries as the whole build left them after the fix (`build-hip/maya` `2494d5b225b6` and
+  `maya-glm-helper` `e0722e248a13`, relinked with the decode step's source in them), the same two runs against the
+  reference's answers kept from the afternoon: without a helper 13 of 15, none lost, the fifteen texts identical (66 s
+  for the fifteen); with the helper program beside it 13 of 15, none lost, fourteen of the texts the same and the
+  fifteenth another passing program (115 s).
 
 **Not done.** No CUDA engine (no toolkit and no card here) and no Metal build; no HIP build for another target (upstream's
 own compile-only jobs build the Qwen4 engine for RDNA targets, and the lines this branch adds are host code). The other
 engines were built and not run. In a configure with the tests on, `main`'s own `tests/qwen4moe/gpu/test_backend.cpp`
-does not compile (`::getpid` without `<unistd.h>`): not fixed.
+does not compile (`::getpid` without `<unistd.h>`): not fixed, and outside the configure `maya.py` makes, which sets the
+tests off.
 
 ## The decode's host side (2026-12-08)
 
