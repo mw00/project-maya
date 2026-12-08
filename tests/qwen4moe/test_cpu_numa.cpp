@@ -27,11 +27,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -411,6 +413,58 @@ void part_fair() {
 // ---------------------------------------------------------------------------------------------------------------
 // errors: a chunk's exception reaches the caller
 
+
+void part_concurrent() {
+    for (int nt : {2, 4}) {
+        q4::thread_pool pool(nt, q4::numa::mode::off);
+        std::mutex gate;
+        std::condition_variable cv;
+        int ready = 0;
+        bool go = false;
+        std::atomic<int> bad{0};
+        const auto caller = [&](int id) {
+            {
+                std::unique_lock<std::mutex> lk(gate);
+                ++ready;
+                cv.notify_all();
+                cv.wait(lk, [&] { return go; });
+            }
+            for (int round = 0; round < 64; ++round) {
+                const int n = id == 0 ? 17 : 1031;
+                std::vector<std::atomic<int>> seen((size_t) n);
+                for (auto & count : seen) count.store(0);
+                bool threw = false;
+                const bool should_throw = id == 0 && round % 7 == 0;
+                try {
+                    pool.parallel_for(n, [&](int64_t b, int64_t e) {
+                        if (b < 0 || e > n || b >= e) {
+                            ++bad;
+                            return;
+                        }
+                        for (int64_t i = b; i < e; ++i) ++seen[(size_t) i];
+                        if (should_throw && b == 0) throw std::runtime_error("caller zero");
+                    });
+                } catch (const std::runtime_error & e) {
+                    threw = std::string(e.what()) == "caller zero";
+                }
+                if (threw != should_throw) ++bad;
+                for (auto & count : seen) if (count.load() != 1) ++bad;
+            }
+        };
+        std::thread a(caller, 0), b(caller, 1);
+        {
+            std::unique_lock<std::mutex> lk(gate);
+            cv.wait(lk, [&] { return ready == 2; });
+            go = true;
+        }
+        cv.notify_all();
+        a.join();
+        b.join();
+        CHECKF(bad.load() == 0, "%d threads: concurrent jobs crossed bounds, lost work or misrouted errors (%d)",
+               nt, bad.load());
+    }
+}
+
 void part_errors() {
     q4::thread_pool pool(3, q4::numa::mode::off);
     bool            threw = false;
@@ -547,7 +601,7 @@ int main(int argc, char ** argv) {
     }
     const std::vector<std::pair<std::string, void (*)()>> all = {
         {"counts", part_counts},       {"env", part_env},   {"plan", part_plan},   {"pin", part_pin},
-        {"steady", part_steady},       {"fair", part_fair}, {"errors", part_errors}, {"interleave", part_interleave},
+        {"steady", part_steady},       {"fair", part_fair}, {"errors", part_errors}, {"concurrent", part_concurrent}, {"interleave", part_interleave},
     };
     bool ran = false;
     for (const auto & p : all) {
@@ -563,7 +617,7 @@ int main(int argc, char ** argv) {
                     g_part_failed == 0 ? "ok" : "FAILED");
     }
     if (!ran) {
-        std::printf("no such part; parts: counts env plan pin steady fair errors interleave\n");
+        std::printf("no such part; parts: counts env plan pin steady fair errors concurrent interleave\n");
         return 2;
     }
     std::printf("%d check(s), %d failed\n", g_checks, g_failed);
