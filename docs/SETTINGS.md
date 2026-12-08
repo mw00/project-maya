@@ -1916,6 +1916,7 @@ the load. A wait that outlasts its limit is not retried: the engine reports the 
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_P2P_HELPER` | off (0) | `1`: the helpers' requests and sums GPU to GPU on the peer link, where the helper and the lead can reach each other |
+| `MAYA_DS4_P2P_HOWN_BATCH` | off (0) | with `MAYA_DS4_P2P_HELPER=1`: when the recent-slot evictions change the expert-to-helper maps of several layers at once, write them to the lead GPU together. `1`: all of them go through one pinned host buffer as asynchronous copies on the lead's stream, and the host does not wait (the buffer is reused once an event says the copies are done); `2`: the same copies, then one wait on the stream. `0`: one copy and one wait for each layer, as before. The same bytes reach the same buffers, so the answers are the same. |
 | `MAYA_DS4_P2P_TIMEOUT_MS` | 2000 | how long a wait on a peer flag may last, ms; waits for a request's header and for the host's answer are given at least 10 s and 15 s |
 | `MAYA_DS4_P2P_VERIFY` | off (0) | `1`: at load, check the peer path against the host path as above, and stop the load on a difference (it also sets the peer path up when `MAYA_DS4_P2P_HELPER` is off) |
 | `MAYA_DS4_P2P_VERIFY_STEPS` | 160 | the full forward steps of the verify's stress run |
