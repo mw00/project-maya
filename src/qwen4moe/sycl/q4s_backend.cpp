@@ -61,6 +61,7 @@ void        q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch,
                             const q4_gpu_caps * caps, bool fast);
 void        q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                               const q4_gpu_caps * caps, bool fast);
+uint64_t    q4s_fitq_mm_min_floats(const q4a_mm & a, bool fast);
 void        q4s_fitq_check(sycl::queue & q);
 sycl::event q4s_selftest(sycl::queue & q, const q4a_selftest & a);
 
@@ -433,9 +434,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4s_run("fitq_mm", [&] {
                 const bool     use_fast =
                     fitq_fast_ && (fast_ || (a.T > 8 && prompt_fast_) || ((fast_cls_ & q4fast_gdn) != 0 && any_fast_));
-                const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
-                                                          : (uint64_t) std::min<int32_t>(a.T, 64) *
-                                                                (uint64_t) (a.w.n_in + a.w.n_out);
+                const uint64_t min_f = q4s_fitq_mm_min_floats(a, use_fast);
                 uint64_t       cap_f = 0;
                 float *        buf   = fitq_buf(l.dev, min_f, cap_f);
                 q4s_fitq_mm(q, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
