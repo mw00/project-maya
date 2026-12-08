@@ -565,8 +565,9 @@ struct runner {
             a.n_sel    = n_sel;
             kept_max   = std::min<int64_t>(kept_max, d.n_top_max * d.kp + d.kp - 1);
         }
-        a.ns_max  = q4a_attn_ns((int32_t) kept_max);
-        a.part    = B(B_PART);
+        a.ns_max     = q4a_attn_ns((int32_t) kept_max);
+        a.fast_slots = f.attn_slots_max > 0 ? f.attn_slots_max : q4a_attn_slots;
+        a.part       = B(B_PART);
         a.out     = B(B_ATT);
         a.pregate = nullptr;
         f.ops->attn(f.L, a);
@@ -910,7 +911,7 @@ struct runner {
 }  // namespace
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
-                                          bool with_ple) {
+                                          bool with_ple, int32_t attn_slots) {
     const dims    d = dims_of(m, T_cap, n_ctx);
     const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
     std::vector<uint64_t> n((size_t) B_N, 1);
@@ -929,9 +930,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_KRAW, T * d.idim);
     set(B_QI, T * d.ih * d.idim);
     set(B_GATE, T * d.nq_max);
-    const int64_t Ta = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t Ta    = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t slots = std::max<int64_t>(q4a_attn_slots, attn_slots);
     set(B_SCORE, Ta * d.npad);
-    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * q4a_attn_slots * (d.hd + 2));
+    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
     set(B_QKVZ, T * (d.cd + d.vd));
     set(B_BA, T * 2 * d.Hv);
     set(B_X, T * d.cd);
