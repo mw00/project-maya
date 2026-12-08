@@ -1562,6 +1562,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         int64_t tail_at = -1;
         double ms_main = 0.0, ms_tail = 0.0;
     };
+    const char* fused_env = ds4_env("DS4_FUSED_TAILS");
+    const bool fused_tails = m.seq_count() > 1 && fused_env != nullptr && std::strcmp(fused_env, "1") == 0;
+    const auto mark_prompt_start = [&](Prompt& p) {
+        while (p.next_cut < p.cuts.size() && p.cuts[p.next_cut].pos == (int64_t) p.from) {
+            m.mark(p.cuts[p.next_cut].shared);
+            ++p.next_cut;
+        }
+    };
     // MAYA_DS4_RESTORE_TAIL_AUTO (1): the tail point is left out where its cost is measured higher than reading its
     // tokens again; 0: kept on every read that reaches it, as before
     static const bool tail_auto = [] {
@@ -1784,7 +1792,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             said = true;
         }
         P.next_cut = 0;
-        if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[P.next_cut++].shared);   // (the state as it is)
+        if (!fused_tails || from == 0 || !P.pics.empty()) mark_prompt_start(P);
         return true;
     };
     // the prompt's next `piece` tokens (or the rest) in windows (PP <read> <total> <ms> <tok/s> <reuse> every 64
@@ -1796,6 +1804,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const size_t from = P.from;
         const double t0 = P.t0;
         const size_t start = P.done;
+        if (start == from) mark_prompt_start(P);   // a warm prompt that did not fuse
         int64_t beat_at = -1;   // (the run's progress at the last beat)
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
@@ -2830,19 +2839,51 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
             }
         };
-        const char* fused_env = read_env("MAYA_DS4_FUSED_TAILS");
-        const bool fused_tails = fused_env != nullptr && std::strcmp(fused_env, "1") == 0;
+        const bool trace_fused_tails = env_count("MAYA_DS4_FUSED_TAILS_TRACE", 0) > 0;
         const auto fused_eligible = [&](const Act& a) {
-            return a.reading && !a.done && a.P.from > 0 && a.P.done == a.P.from && a.P.pics.empty() &&
-                   a.P.next_cut == a.P.cuts.size() && a.P.done < a.r.ids.size() && !in.stopped(a.r.rid);
+            const char* reason = nullptr;
+            if (!a.reading || a.done || in.stopped(a.r.rid)) reason = "inactive";
+            else if (a.P.from == 0) reason = "cold";
+            else if (a.P.done != a.P.from) reason = "read already started";
+            else if (!a.P.pics.empty()) reason = "image prompt";
+            else if (a.P.done >= a.r.ids.size()) reason = "empty tail";
+            if (reason != nullptr) {
+                if (trace_fused_tails)
+                    std::fprintf(stderr, "ds4 fused tails: request %lld fallback: %s\n", a.r.rid, reason);
+                return false;
+            }
+            for (size_t i = a.P.next_cut; i < a.P.cuts.size(); ++i) {
+                const auto& cut = a.P.cuts[i];
+                if (cut.pos == (int64_t) a.P.from) continue;
+                if (trace_fused_tails)
+                    std::fprintf(stderr, "ds4 fused tails: request %lld fallback: %s cut at %+lld of %zu unread tokens\n",
+                                 a.r.rid, cut.pos == a.P.tail_at ? "tail restore" : "interior",
+                                 (long long) (cut.pos - (int64_t) a.P.from), a.r.ids.size() - a.P.done);
+                return false;
+            }
+            return true;
         };
         const auto read_turn_fused = [&](Act& a, Act& b) {
-            if (!fused_eligible(a) || !fused_eligible(b)) return false;
+            const bool eligible_a = fused_eligible(a), eligible_b = fused_eligible(b);
+            if (!eligible_a || !eligible_b) return false;
             const size_t na = a.r.ids.size() - a.P.done, nb = b.r.ids.size() - b.P.done;
-            if (na > read_piece || nb > read_piece || na + nb > (size_t) m.prompt_chunk() ||
-                !m.can_fuse_tails(a.seq, (int) na, b.seq, (int) nb))
+            const int chunk = m.prompt_chunk();
+            if (chunk <= 0 || na > read_piece || nb > read_piece || na + nb > (size_t) chunk ||
+                !m.can_fuse_tails(a.seq, (int) na, b.seq, (int) nb)) {
+                if (trace_fused_tails)
+                    std::fprintf(stderr, "ds4 fused tails: requests %lld/%lld fallback: size or layout (%zu+%zu rows; chunk %d)\n",
+                                 a.r.rid, b.r.rid, na, nb, chunk);
                 return false;
+            }
             bind(a.seq);
+            const size_t start_marks_a = a.P.cuts.size() - a.P.next_cut;
+            const size_t start_marks_b = b.P.cuts.size() - b.P.next_cut;
+            mark_prompt_start(a.P);
+            if (start_marks_b != 0) {
+                bind(b.seq);
+                mark_prompt_start(b.P);
+                bind(a.seq);
+            }
             const auto stop = [&] { return in.stopped(a.r.rid) || in.stopped(b.r.rid); };
             std::string err;
             uint64_t streamed = 0;
@@ -2863,8 +2904,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return false;
             }
             std::fprintf(stderr, "ds4 fused tails: request A %lld %zu tokens, request B %lld %zu tokens, "
-                                 "%zu rows, %llu bytes streamed by the flow\n",
-                         a.r.rid, na, b.r.rid, nb, na + nb, (unsigned long long) streamed);
+                                 "%zu rows, %llu bytes streamed by the flow; start marks %zu/%zu\n",
+                         a.r.rid, na, b.r.rid, nb, na + nb, (unsigned long long) streamed, start_marks_a, start_marks_b);
             int row = 0;
             for (Act* request : {&a, &b}) {
                 bind(request->seq);
@@ -2885,9 +2926,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto read_turn_next = [&](bool answering) {
             Act* a = read_line.front();
             read_line.pop_front();
-            if (fused_tails && read_pieces && !read_line.empty() && read_turn_fused(*a, *read_line.front())) {
-                read_line.pop_front();
-                return;
+            if (fused_tails && read_pieces) {
+                if (!read_line.empty() && read_turn_fused(*a, *read_line.front())) {
+                    read_line.pop_front();
+                    return;
+                }
+                if (trace_fused_tails && read_line.empty() && !a->done)
+                    std::fprintf(stderr, "ds4 fused tails: request %lld fallback: no queued partner\n", a->r.rid);
             }
             const bool alone = read_line.empty() && !answering;
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
