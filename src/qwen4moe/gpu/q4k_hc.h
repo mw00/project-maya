@@ -218,12 +218,20 @@ inline void q4a_check_hc_mix(const q4a_hc_mix & a) {
     int         qk = 0, bytes = 0;
     std::string why;
     const int64_t d = (int64_t) a.hc * a.n_embd;
-    if (!q4d_block_of(a.w_up.type, qk, bytes)) {
+    if (a.w_up.type == q4::T_I8G128) {
+        if (a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0) {
+            why = "n_in must be a positive multiple of 128 for i8g128";
+        } else if (a.w_up.row_bytes != q4_i8g128_row_bytes(a.w_up.n_in)) {
+            why = "row_bytes does not match i8g128 and n_in";
+        }
+    } else if (!q4d_block_of(a.w_up.type, qk, bytes)) {
         why = "no decoder for the gate weight's type";
     } else if (a.w_up.n_in <= 0 || a.w_up.n_in % qk != 0) {
         why = "n_in must be a positive multiple of the block size";
     } else if (a.w_up.row_bytes != (uint64_t) (a.w_up.n_in / qk) * (uint64_t) bytes) {
         why = "row_bytes does not match the type and n_in";
+    }
+    if (!why.empty()) {
     } else if (a.w_up.experts != nullptr || a.w_up.expert_stride != 0) {
         why = "the gate weight is one 2-D matrix";
     } else if (a.w_up.data == nullptr) {

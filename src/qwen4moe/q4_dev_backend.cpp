@@ -367,6 +367,7 @@ class dev_backend final : public q4::backend {
             graphs_ = hw_graphs && std::atoi(e) != 0;
         }
         fb_->set_fast(false);
+        fb_->set_kernels2(false);
 
         const q4_mem_knobs        knobs = q4_mem_knobs_env();
         const q4::os::memory_info mi    = q4::os::query_memory();
@@ -2104,8 +2105,7 @@ class dev_backend final : public q4::backend {
             wo0.mtp     = mtp_;
             wo0.embd    = 0;
             wo0.backend = dis[0].backend;
-            wo0.dense8 =
-                q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable) && dis[0].backend != "SYCL";
+            wo0.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
             if (!opt_.split.empty()) {
                 wo0.split = opt_.split;
                 const q4w_plan p_split = q4w_make_plan(m_, wo0);
@@ -2246,8 +2246,7 @@ class dev_backend final : public q4::backend {
         wo.mtp          = mtp_;
         wo.embd         = 0;
         wo.backend      = dis[0].backend;
-        wo.dense8 =
-            q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable) && dis[0].backend != "SYCL";
+        wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         wo.layer_counts = layer_counts;
 
         std::vector<bool>        kv_ram((size_t) n_dev_, false);
