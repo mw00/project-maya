@@ -216,7 +216,7 @@ uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0, con
 }
 
 bool gpu_weight_type_supported(uint32_t t) {
-    if (t == q4::T_FITQ) {
+    if (t == q4::T_FITQ || t == q4::T_I8G128) {
         return true;
     }
     switch (t) {
@@ -2105,7 +2105,7 @@ class dev_backend final : public q4::backend {
             wo0.mtp     = mtp_;
             wo0.embd    = 0;
             wo0.backend = dis[0].backend;
-            wo0.dense8  = q4_gpu_dense8_env() && !opt_.repeatable && dis[0].backend != "SYCL";
+            wo0.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
             if (!opt_.split.empty()) {
                 wo0.split = opt_.split;
                 const q4w_plan p_split = q4w_make_plan(m_, wo0);
@@ -2246,7 +2246,7 @@ class dev_backend final : public q4::backend {
         wo.mtp          = mtp_;
         wo.embd         = 0;
         wo.backend      = dis[0].backend;
-        wo.dense8       = q4_gpu_dense8_env() && !opt_.repeatable && dis[0].backend != "SYCL";
+        wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         wo.layer_counts = layer_counts;
 
         std::vector<bool>        kv_ram((size_t) n_dev_, false);

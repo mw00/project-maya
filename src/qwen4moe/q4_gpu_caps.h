@@ -97,13 +97,30 @@ inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool re
     return is_fitq;
 }
 
-// Reads MAYA_Q4_GPU_DENSE8 (off | on). Default is off; never active under --repeatable.
-inline bool q4_gpu_dense8_env() {
+// Reads MAYA_Q4_GPU_DENSE8 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models;
+// never active under --repeatable).
+inline q4_gpu_scale_mode q4_gpu_dense8_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_DENSE8");
-    if (e == nullptr || *e == '\0') {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4_gpu_scale_mode::auto_mode;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4_gpu_scale_mode::off;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_scale_mode::on;
+    }
+    return q4_gpu_scale_mode::auto_mode;
+}
+
+inline bool q4_gpu_dense8_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    if (repeatable || mode == q4_gpu_scale_mode::off) {
         return false;
     }
-    return std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0;
+    if (mode == q4_gpu_scale_mode::on) {
+        return true;
+    }
+    return is_fitq;
 }
 
 // Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),

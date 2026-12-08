@@ -1505,11 +1505,14 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->release(0, dm2, q4_mem::device);
     }
 
-    // DENSE8 (T_I8G128): default OFF when MAYA_Q4_GPU_DENSE8 is unset, plus bit-exact n_cu=36 vs 170 and T=1 vs T=4
-    // parity for both q4g_dec_i8g128 and q4g_hc_up_mix_i8g128.
-    if (std::getenv("MAYA_Q4_GPU_DENSE8") == nullptr) {
-        CHECK(!q4_gpu_dense8_env(), "DENSE8: MAYA_Q4_GPU_DENSE8 must default to off");
-    }
+    // DENSE8 (T_I8G128): default auto = ON for FITQ, OFF for GGUF, never under --repeatable, plus bit-exact
+    // n_cu=36 vs 170 and T=1 vs T=4 parity for both q4g_dec_i8g128 and q4g_hc_up_mix_i8g128.
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
+          "DENSE8: auto must be off for GGUF");
+    CHECK(q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/false),
+          "DENSE8: auto must be on for FITQ");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true),
+          "DENSE8: must stay off under --repeatable");
     auto quant_bf16_to_i8g128 = [](const std::vector<uint16_t> & hw, int64_t n_out, int64_t n_in) {
         const uint64_t       rb = q4_i8g128_row_bytes(n_in);
         std::vector<uint8_t> out((size_t) n_out * (size_t) rb, 0u);
@@ -1738,6 +1741,115 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
     CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, true), "kernels2 on must be OFF under repeatable");
     set_k2_env("off");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), true, false), "kernels2 off must be OFF for FITQ");
+
+    // DENSE8 policy: auto = ON for FITQ, OFF for GGUF, never under --repeatable.
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, false, false), "dense8 auto must be OFF for GGUF");
+    CHECK(q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, true, false), "dense8 auto must be ON for FITQ");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, true, true), "dense8 auto must be OFF under repeatable");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::on, true, true), "dense8 on must be OFF under repeatable");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::off, true, false), "dense8 off must be OFF for FITQ");
+
+    // SYCL T_I8G128 decode & HC up-mix accuracy + 36-vs-170 & T=1-vs-T=4 bit-exact parity.
+    {
+        q4::gpu_backend_options opt{};
+        opt.devices = {0};
+        auto             ops  = q4::make_gpu_dev_ops(opt);
+        q4s_ops_base *   sops = dynamic_cast<q4s_ops_base *>(ops.get());
+        CHECK(sops != nullptr, "SYCL dense8 parity: q4s_ops_base missing");
+        if (sops != nullptr) {
+            const q4_launch L{0, q4_queue_compute};
+            sycl::queue &   q = sops->queue(L);
+            const int32_t   N = 256, K = 512, T = 4;
+            const uint64_t  rb = q4_i8g128_row_bytes(K);
+            std::vector<float>   hx((size_t) T * K);
+            std::vector<float>   hw((size_t) N * K);
+            std::vector<uint8_t> hq((size_t) N * (size_t) rb, 0u);
+            uint32_t             rng = 0x13572468u;
+            auto                 nf  = [&]() {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                return ((float) (int32_t) (rng & 0xffffu) - 32768.0f) * (1.0f / 32768.0f);
+            };
+            for (float & v : hx) v = nf();
+            for (int32_t r = 0; r < N; ++r) {
+                uint8_t * dst = hq.data() + (size_t) r * (size_t) rb;
+                int8_t *  qp  = reinterpret_cast<int8_t *>(dst);
+                float *   sp  = reinterpret_cast<float *>(dst + K);
+                for (int32_t g = 0; g < K / 128; ++g) {
+                    float am = 0.0f;
+                    for (int32_t i = 0; i < 128; ++i) {
+                        const float v          = nf();
+                        hw[(size_t) r * K + g * 128 + i] = v;
+                        am                     = std::max(am, std::fabs(v));
+                    }
+                    const float sc = am > 0.0f ? am / 127.0f : 0.0f;
+                    sp[g]          = sc;
+                    for (int32_t i = 0; i < 128; ++i) {
+                        const float v = hw[(size_t) r * K + g * 128 + i];
+                        qp[g * 128 + i] = sc > 0.0f ? (int8_t) std::max(-127.0f, std::min(127.0f, std::nearbyintf(v / sc))) : 0;
+                    }
+                }
+            }
+            void *  dw  = ops->alloc(0, hq.size(), q4_mem::device);
+            float * dx  = static_cast<float *>(ops->alloc(0, hx.size() * 4, q4_mem::device));
+            float * dy0 = static_cast<float *>(ops->alloc(0, (size_t) T * N * 4, q4_mem::device));
+            float * dy1 = static_cast<float *>(ops->alloc(0, (size_t) T * N * 4, q4_mem::device));
+            float * dy2 = static_cast<float *>(ops->alloc(0, (size_t) N * 4, q4_mem::device));
+            ops->copy(L, dw, hq.data(), hq.size());
+            ops->copy(L, dx, hx.data(), hx.size() * 4);
+            q4a_mm ma{};
+            ma.w.data      = static_cast<const uint8_t *>(dw);
+            ma.w.type      = q4::T_I8G128;
+            ma.w.n_in      = K;
+            ma.w.n_out     = N;
+            ma.w.row_bytes = rb;
+            ma.x           = dx;
+            ma.ldx         = K;
+            ma.y           = dy0;
+            ma.ldy         = N;
+            ma.T           = T;
+            q4_gpu_caps c36 = ops->info(0).caps;
+            c36.n_cu        = 36;
+            q4_gpu_caps c170 = c36;
+            c170.n_cu        = 170;
+            q4s_k2_dec_i8g128(q, ma, &c36);
+            ma.y = dy1;
+            q4s_k2_dec_i8g128(q, ma, &c170);
+            ma.y = dy2;
+            ma.T = 1;
+            q4s_k2_dec_i8g128(q, ma, &c36);
+            std::vector<float> y36((size_t) T * N), y170((size_t) T * N), y1((size_t) N);
+            ops->copy(L, y36.data(), dy0, y36.size() * 4);
+            ops->copy(L, y170.data(), dy1, y170.size() * 4);
+            ops->copy(L, y1.data(), dy2, y1.size() * 4);
+            ops->sync(L);
+            CHECK(std::memcmp(y36.data(), y170.data(), y36.size() * 4) == 0,
+                  "SYCL k2_dec_i8g128: n_cu=36 vs 170 must be bit-identical");
+            CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
+                  "SYCL k2_dec_i8g128: T=1 vs T=4 tok0 must be bit-identical");
+            double sse = 0.0, sref = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+                for (int32_t r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int32_t k = 0; k < K; ++k) {
+                        ref += (double) hw[(size_t) r * K + k] * (double) hx[(size_t) t * K + k];
+                    }
+                    const double d = (double) y36[(size_t) t * N + r] - ref;
+                    sse += d * d;
+                    sref += ref * ref;
+                }
+            }
+            const double rel_rms = std::sqrt(sse / (sref + 1e-12));
+            CHECK(rel_rms < 0.015, "SYCL k2_dec_i8g128: rel_rms %.4f >= 0.015", rel_rms);
+            ops->release(0, dw, q4_mem::device);
+            ops->release(0, dx, q4_mem::device);
+            ops->release(0, dy0, q4_mem::device);
+            ops->release(0, dy1, q4_mem::device);
+            ops->release(0, dy2, q4_mem::device);
+            std::printf("  sycl dense8 i8g128 parity: ok (rel_rms=%.5f, 36==170, T1==T4)\n", rel_rms);
+        }
+    }
 
     // Run a real GGUF model through SYCL in auto mode (repeatable=false) and assert 0 kernels2 launches.
     set_k2_env("auto");

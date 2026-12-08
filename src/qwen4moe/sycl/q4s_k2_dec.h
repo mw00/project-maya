@@ -22,11 +22,24 @@
 bool q4s_k2_hc_up_mix_bf16_supported(const q4a_hc_mix & a);
 void q4s_k2_hc_up_mix_bf16(sycl::queue & q, const q4a_hc_mix & a);
 
+bool q4s_k2_hc_up_mix_i8g128_supported(const q4a_hc_mix & a);
+void q4s_k2_hc_up_mix_i8g128(sycl::queue & q, const q4a_hc_mix & a);
+
 bool q4s_k2_dec_bf16_supported(const q4a_mm & a);
 void q4s_k2_dec_bf16(sycl::queue & q, const q4a_mm & a, const q4_gpu_caps * caps);
 
 bool q4s_k2_dec_bf16_multi_supported(const q4a_mm * a, int n);
 void q4s_k2_dec_bf16_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gpu_caps * caps);
+
+bool q4s_k2_dec_i8g128_supported(const q4a_mm & a);
+void q4s_k2_dec_i8g128(sycl::queue & q, const q4a_mm & a, const q4_gpu_caps * caps);
+
+bool q4s_k2_dec_i8g128_multi_supported(const q4a_mm * a, int n);
+void q4s_k2_dec_i8g128_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gpu_caps * caps);
+
+bool q4s_k2_shexp_down_swiglu_supported(const q4a_mm & down, const float * shgu, int32_t ld_shgu);
+void q4s_k2_shexp_down_swiglu(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu,
+                              const q4_gpu_caps * caps);
 
 bool q4s_k2_shexp_gu_swiglu_bf16_supported(const q4a_mm & gate, const q4a_mm & up, const float * y);
 void q4s_k2_shexp_gu_swiglu_bf16(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, float * y,

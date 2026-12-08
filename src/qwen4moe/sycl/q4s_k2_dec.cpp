@@ -16,8 +16,13 @@ using q4g_stream_t = void *;
 #include <string>
 
 template <int TC> class q4s_k2_k_hc_up_mix_bf16;
+template <int TC> class q4s_k2_k_hc_up_mix_i8g128;
 template <int LPR, int RPB, int TC> class q4s_k2_k_dec_bf16;
 template <int LPR, int RPB, int TC> class q4s_k2_k_dec_bf16_multi;
+template <int LPR, int RPB, int TC> class q4s_k2_k_dec_bf16_swiglu;
+template <int LPR, int RPB, int TC> class q4s_k2_k_dec_i8g128;
+template <int LPR, int RPB, int TC> class q4s_k2_k_dec_i8g128_multi;
+template <int LPR, int RPB, int TC> class q4s_k2_k_dec_i8g128_swiglu;
 template <int LPR, int RPB, int TC> class q4s_k2_k_shexp_gu_swiglu_bf16;
 class q4s_k2_k_router;
 
@@ -67,6 +72,67 @@ inline float q4s_k2_dot8(const float w[8], const float x[8], float acc) {
     acc = q4_fma(w[6], x[6], acc);
     acc = q4_fma(w[7], x[7], acc);
     return acc;
+}
+
+inline void q4s_k2_ld8_swiglu(const float * gp, const float * up, bool a16, float x[8]) {
+    float g[8], u[8];
+    q4s_k2_ld8_x(gp, a16, g);
+    q4s_k2_ld8_x(up, a16, u);
+    Q4_UNROLL for (int k = 0; k < 8; ++k) {
+        x[k] = q4x_silu(g[k]) * u[k];
+    }
+}
+
+// Dot 16 signed int8 weights packed in sycl::uint4 against 16 FP32 activations, scaled by group scale sg.
+inline float q4s_k2_i8_u4_dot16(const sycl::uint4 & qv, const float * xp, bool xa16, float sg, float acc) {
+    float x0[8], x1[8];
+    q4s_k2_ld8_x(xp + 0, xa16, x0);
+    q4s_k2_ld8_x(xp + 8, xa16, x1);
+    const uint32_t u0 = qv.x(), u1 = qv.y(), u2 = qv.z(), u3 = qv.w();
+    float s = 0.0f;
+    s = q4_fma((float) (int8_t) (u0 & 0xffu), x0[0], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 8) & 0xffu), x0[1], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 16) & 0xffu), x0[2], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 24) & 0xffu), x0[3], s);
+    s = q4_fma((float) (int8_t) (u1 & 0xffu), x0[4], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 8) & 0xffu), x0[5], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 16) & 0xffu), x0[6], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 24) & 0xffu), x0[7], s);
+    s = q4_fma((float) (int8_t) (u2 & 0xffu), x1[0], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 8) & 0xffu), x1[1], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 16) & 0xffu), x1[2], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 24) & 0xffu), x1[3], s);
+    s = q4_fma((float) (int8_t) (u3 & 0xffu), x1[4], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 8) & 0xffu), x1[5], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 16) & 0xffu), x1[6], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 24) & 0xffu), x1[7], s);
+    return q4_fma(s, sg, acc);
+}
+
+inline float q4s_k2_i8_u4_dot16_swiglu(const sycl::uint4 & qv, const float * gp, const float * up, bool xa16, float sg,
+                                       float acc) {
+    float x0[8], x1[8];
+    q4s_k2_ld8_swiglu(gp + 0, up + 0, xa16, x0);
+    q4s_k2_ld8_swiglu(gp + 8, up + 8, xa16, x1);
+    const uint32_t u0 = qv.x(), u1 = qv.y(), u2 = qv.z(), u3 = qv.w();
+    float s = 0.0f;
+    s = q4_fma((float) (int8_t) (u0 & 0xffu), x0[0], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 8) & 0xffu), x0[1], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 16) & 0xffu), x0[2], s);
+    s = q4_fma((float) (int8_t) ((u0 >> 24) & 0xffu), x0[3], s);
+    s = q4_fma((float) (int8_t) (u1 & 0xffu), x0[4], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 8) & 0xffu), x0[5], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 16) & 0xffu), x0[6], s);
+    s = q4_fma((float) (int8_t) ((u1 >> 24) & 0xffu), x0[7], s);
+    s = q4_fma((float) (int8_t) (u2 & 0xffu), x1[0], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 8) & 0xffu), x1[1], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 16) & 0xffu), x1[2], s);
+    s = q4_fma((float) (int8_t) ((u2 >> 24) & 0xffu), x1[3], s);
+    s = q4_fma((float) (int8_t) (u3 & 0xffu), x1[4], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 8) & 0xffu), x1[5], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 16) & 0xffu), x1[6], s);
+    s = q4_fma((float) (int8_t) ((u3 >> 24) & 0xffu), x1[7], s);
+    return q4_fma(s, sg, acc);
 }
 
 // ============================================================================================================
@@ -149,6 +215,83 @@ void launch_k2_hc_up_mix_bf16(sycl::queue & q, const q4a_hc_mix & a) {
             q4s_range(gx, 1, 1, q4s_k2_hc_nt),
             [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_hc_nt) {
                 q4s_k2_hc_up_mix_bf16_body<TC>(q4_item(ndi), a);
+            });
+    });
+}
+
+template <int TC>
+inline void q4s_k2_hc_up_mix_i8g128_body(const q4_item & it, const q4a_hc_mix & a) {
+    constexpr int RPB = q4s_k2_hc_nt / Q4_SYCL_SG;
+    const int     tid = it.tid();
+    const int     sgi = tid / Q4_SYCL_SG;
+    const int     ln  = tid - sgi * Q4_SYCL_SG;
+    const int     i   = it.bx() * RPB + sgi;
+    if (i >= a.n_embd) {
+        return;
+    }
+
+    const sycl::sub_group sg    = it.ndi.get_sub_group();
+    const int             K     = a.w_up.n_in;
+    const int             K16   = K >> 4;
+    const bool            a16   = (((uintptr_t) a.w_up.data & 15u) == 0u) && ((a.w_up.row_bytes & 15u) == 0u);
+    const bool            loa16 = (((uintptr_t) a.lo & 15u) == 0u) && ((a.ldl & 3) == 0);
+    float                 sum[TC];
+    Q4_UNROLL for (int t = 0; t < TC; ++t) {
+        sum[t] = 0.0f;
+    }
+
+    for (int s = 0; s < a.hc; ++s) {
+        const uint8_t * row = a.w_up.data + (uint64_t) (s * a.n_embd + i) * a.w_up.row_bytes;
+        const float *   sc  = reinterpret_cast<const float *>(row + K);
+        float           acc[TC];
+        Q4_UNROLL for (int t = 0; t < TC; ++t) {
+            acc[t] = 0.0f;
+        }
+        if (ln < K16) {
+            sycl::uint4 cur_q = q4s_k2_ld16_u4(row + (size_t) ln * 16u, a16);
+            for (int p = ln; p < K16; p += Q4_SYCL_SG) {
+                const int   np = p + Q4_SYCL_SG;
+                sycl::uint4 nxt_q{0u, 0u, 0u, 0u};
+                if (np < K16) {
+                    nxt_q = q4s_k2_ld16_u4(row + (size_t) np * 16u, a16);
+                }
+                const float gsc = sc[p >> 3];
+                const int   k0  = p << 4;
+                Q4_UNROLL for (int t = 0; t < TC; ++t) {
+                    const int ct = (TC == 1 || t < a.T) ? t : 0;
+                    acc[t]       = q4s_k2_i8_u4_dot16(cur_q, a.lo + (int64_t) ct * a.ldl + k0, loa16, gsc, acc[t]);
+                }
+                cur_q = nxt_q;
+            }
+        }
+        Q4_UNROLL for (int t = 0; t < TC; ++t) {
+            const float g = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+            if (ln == 0 && (TC == 1 || t < a.T)) {
+                const float xval = a.xn[(int64_t) t * a.ldx + (int64_t) s * a.n_embd + i];
+                sum[t]           = q4_fma(q4x_sigmoid(g), xval, sum[t]);
+            }
+        }
+    }
+
+    if (ln == 0) {
+        const float inv = 1.0f / (float) a.hc;
+        Q4_UNROLL for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                a.mixed[(int64_t) t * a.ldm + i] = sum[t] * inv;
+            }
+        }
+    }
+}
+
+template <int TC>
+void launch_k2_hc_up_mix_i8g128(sycl::queue & q, const q4a_hc_mix & a) {
+    constexpr int RPB = q4s_k2_hc_nt / Q4_SYCL_SG;
+    const size_t  gx  = (size_t) ((a.n_embd + RPB - 1) / RPB);
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for<q4s_k2_k_hc_up_mix_i8g128<TC>>(
+            q4s_range(gx, 1, 1, q4s_k2_hc_nt),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_hc_nt) {
+                q4s_k2_hc_up_mix_i8g128_body<TC>(q4_item(ndi), a);
             });
     });
 }
@@ -236,7 +379,7 @@ inline void q4s_k2_proj_store(const q4s_k2_proj & p, int r, int t, float v) {
     p.y[(int64_t) t * p.ldy + r] = v;
 }
 
-template <int LPR, int RPB, int TC>
+template <int LPR, int RPB, int TC, bool SWIGLU = false>
 inline void q4s_k2_dec_bf16_proj_body(const q4_item & it, unsigned char * lds, const q4s_k2_proj & pr,
                                       const float * x_ptr, int32_t ldx, int32_t T, int32_t n_in, int bx0) {
     static_assert(LPR == Q4_SYCL_SG || LPR == 64 || LPR == 128, "q4s_k2_dec_bf16: invalid LPR");
@@ -271,7 +414,12 @@ inline void q4s_k2_dec_bf16_proj_body(const q4_item & it, unsigned char * lds, c
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     const int ct = (TC == 1 || t < T) ? t : 0;
                     float     x[8];
-                    q4s_k2_ld8_x(x_ptr + (int64_t) ct * ldx + k0, xa16, x);
+                    if constexpr (SWIGLU) {
+                        const float * gp = x_ptr + (int64_t) ct * ldx + k0;
+                        q4s_k2_ld8_swiglu(gp, gp + n_in, xa16, x);
+                    } else {
+                        q4s_k2_ld8_x(x_ptr + (int64_t) ct * ldx + k0, xa16, x);
+                    }
                     acc[t] = q4s_k2_dot8(w, x, acc[t]);
                 }
                 cur_q = nxt_q;
@@ -398,6 +546,230 @@ void dispatch_k2_dec_bf16_multi_tc(sycl::queue & q, const q4s_k2_dec_multi & m, 
         case 2: launch_k2_dec_bf16_multi_t<LPR, RPB, 2>(q, m, gx); break;
         case 4: launch_k2_dec_bf16_multi_t<LPR, RPB, 4>(q, m, gx); break;
         default: launch_k2_dec_bf16_multi_t<LPR, RPB, 8>(q, m, gx); break;
+    }
+}
+
+template <int LPR, int RPB, int TC>
+void launch_k2_dec_bf16_swiglu_t(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu) {
+    constexpr int     NT   = LPR * RPB;
+    const size_t      gx   = (size_t) ((down.w.n_out + RPB - 1) / RPB);
+    const q4s_k2_proj pr   = q4s_k2_make_proj(down);
+    const int32_t     T    = down.T;
+    const int32_t     n_in = down.w.n_in;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc l(q4s_lds_size(0u), h);
+        h.parallel_for<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, TC>>(
+            q4s_range(gx, 1, 1, NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                q4s_k2_dec_bf16_proj_body<LPR, RPB, TC, true>(q4_item(ndi), q4s_lds_ptr(l), pr, shgu, ld_shgu, T, n_in,
+                                                              0);
+            });
+    });
+}
+
+template <int LPR, int RPB>
+void dispatch_k2_dec_bf16_swiglu_tc(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu, int tc) {
+    switch (tc) {
+        case 1: launch_k2_dec_bf16_swiglu_t<LPR, RPB, 1>(q, down, shgu, ld_shgu); break;
+        case 2: launch_k2_dec_bf16_swiglu_t<LPR, RPB, 2>(q, down, shgu, ld_shgu); break;
+        case 4: launch_k2_dec_bf16_swiglu_t<LPR, RPB, 4>(q, down, shgu, ld_shgu); break;
+        default: launch_k2_dec_bf16_swiglu_t<LPR, RPB, 8>(q, down, shgu, ld_shgu); break;
+    }
+}
+
+// ============================================================================================================
+// 2b. Pipelined 16-byte T_I8G128 (MAYA_Q4_GPU_DENSE8) dense decode GEMV (single, 2..4-way multi, SwiGLU-down):
+//     W8A32: reads 16 signed int8 weights per uint4 load with 1 group scale per 128 elements (exact FP32 x).
+//     Zero extra activation-quantization launches, zero stack spills, n_cu-invariant float reduction order.
+// ============================================================================================================
+inline int q4s_k2_i8_pick_lpr(int32_t n_in, int32_t n_out) {
+    if (n_in >= 4096 && n_out <= 512) {
+        return 64;
+    }
+    if (n_in >= 1024 && n_out <= 128) {
+        return 64;
+    }
+    return Q4_SYCL_SG;
+}
+
+template <int LPR, int RPB, int TC, bool SWIGLU = false>
+inline void q4s_k2_dec_i8g128_proj_body(const q4_item & it, unsigned char * lds, const q4s_k2_proj & pr,
+                                        const float * x_ptr, int32_t ldx, int32_t T, int32_t n_in, int bx0) {
+    static_assert(LPR == Q4_SYCL_SG || LPR == 64, "q4s_k2_dec_i8g128: invalid LPR");
+    constexpr int SGR  = LPR / Q4_SYCL_SG;
+    const int     tid  = it.tid();
+    const int     rho  = tid / LPR;
+    const int     rl   = tid - rho * LPR;
+    const int     r    = (it.bx() - bx0) * RPB + rho;
+    const bool    live = (pr.base != nullptr && r < pr.n_out);
+
+    float acc[TC];
+    Q4_UNROLL for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    if (live) {
+        const uint8_t * row  = pr.base + (uint64_t) r * pr.row_bytes;
+        const float *   sc   = reinterpret_cast<const float *>(row + n_in);
+        const bool      a16  = ((uintptr_t) row & 15u) == 0u;
+        const bool      xa16 = ((uintptr_t) x_ptr & 15u) == 0u && ((ldx & 3) == 0);
+        const int       n16  = n_in >> 4;
+        if (rl < n16) {
+            sycl::uint4 cur_q = q4s_k2_ld16_u4(row + (size_t) rl * 16u, a16);
+            for (int p = rl; p < n16; p += LPR) {
+                const int   np = p + LPR;
+                sycl::uint4 nxt_q{0u, 0u, 0u, 0u};
+                if (np < n16) {
+                    nxt_q = q4s_k2_ld16_u4(row + (size_t) np * 16u, a16);
+                }
+                const float gsc = sc[p >> 3];
+                const int   k0  = p << 4;
+                Q4_UNROLL for (int t = 0; t < TC; ++t) {
+                    const int ct = (TC == 1 || t < T) ? t : 0;
+                    if constexpr (SWIGLU) {
+                        const float * gp = x_ptr + (int64_t) ct * ldx + k0;
+                        acc[t]           = q4s_k2_i8_u4_dot16_swiglu(cur_q, gp, gp + n_in, xa16, gsc, acc[t]);
+                    } else {
+                        acc[t] = q4s_k2_i8_u4_dot16(cur_q, x_ptr + (int64_t) ct * ldx + k0, xa16, gsc, acc[t]);
+                    }
+                }
+                cur_q = nxt_q;
+            }
+        }
+    }
+
+    const sycl::sub_group sg = it.ndi.get_sub_group();
+    if constexpr (SGR == 1) {
+        (void) lds;
+        Q4_UNROLL for (int t = 0; t < TC; ++t) {
+            const float v = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+            if (live && rl == 0 && (TC == 1 || t < T)) {
+                q4s_k2_proj_store(pr, r, t, v);
+            }
+        }
+    } else {
+        float *   red = reinterpret_cast<float *>(lds);
+        const int sgi = rl / Q4_SYCL_SG;
+        const int ln  = rl - sgi * Q4_SYCL_SG;
+        Q4_UNROLL for (int t = 0; t < TC; ++t) {
+            const float sv = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+            if (ln == 0) {
+                red[(rho * TC + t) * SGR + sgi] = sv;
+            }
+        }
+        q4_sync(it);
+        if (live && rl == 0) {
+            Q4_UNROLL for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < T) {
+                    float v = red[(rho * TC + t) * SGR + 0];
+                    Q4_UNROLL for (int k = 1; k < SGR; ++k) {
+                        v = v + red[(rho * TC + t) * SGR + k];
+                    }
+                    q4s_k2_proj_store(pr, r, t, v);
+                }
+            }
+        }
+    }
+}
+
+template <int LPR, int RPB, int TC>
+void launch_k2_dec_i8g128_t(sycl::queue & q, const q4a_mm & a) {
+    constexpr int     NT    = LPR * RPB;
+    constexpr int     SGR   = LPR / Q4_SYCL_SG;
+    const size_t      gx    = (size_t) ((a.w.n_out + RPB - 1) / RPB);
+    const size_t      lds   = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    const q4s_k2_proj pr    = q4s_k2_make_proj(a);
+    const float *     x_ptr = a.x;
+    const int32_t     ldx   = a.ldx;
+    const int32_t     T     = a.T;
+    const int32_t     n_in  = a.w.n_in;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc l(q4s_lds_size(lds), h);
+        h.parallel_for<q4s_k2_k_dec_i8g128<LPR, RPB, TC>>(
+            q4s_range(gx, 1, 1, NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                q4s_k2_dec_i8g128_proj_body<LPR, RPB, TC>(q4_item(ndi), q4s_lds_ptr(l), pr, x_ptr, ldx, T, n_in, 0);
+            });
+    });
+}
+
+template <int LPR, int RPB, int TC>
+void launch_k2_dec_i8g128_multi_t(sycl::queue & q, const q4s_k2_dec_multi & m, size_t gx) {
+    constexpr int NT  = LPR * RPB;
+    constexpr int SGR = LPR / Q4_SYCL_SG;
+    const size_t  lds = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc l(q4s_lds_size(lds), h);
+        h.parallel_for<q4s_k2_k_dec_i8g128_multi<LPR, RPB, TC>>(
+            q4s_range(gx, 1, 1, NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                const q4_item it(ndi);
+                const int     bx  = it.bx();
+                q4s_k2_proj   pr  = m.p0;
+                int           bx0 = 0;
+                if (m.n >= 2 && bx >= m.bx1) {
+                    if (m.n >= 4 && bx >= m.bx3) {
+                        pr  = m.p3;
+                        bx0 = m.bx3;
+                    } else if (m.n >= 3 && bx >= m.bx2) {
+                        pr  = m.p2;
+                        bx0 = m.bx2;
+                    } else {
+                        pr  = m.p1;
+                        bx0 = m.bx1;
+                    }
+                }
+                q4s_k2_dec_i8g128_proj_body<LPR, RPB, TC>(it, q4s_lds_ptr(l), pr, m.x, m.ldx, m.T, m.n_in, bx0);
+            });
+    });
+}
+
+template <int LPR, int RPB, int TC>
+void launch_k2_dec_i8g128_swiglu_t(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu) {
+    constexpr int     NT   = LPR * RPB;
+    const size_t      gx   = (size_t) ((down.w.n_out + RPB - 1) / RPB);
+    const q4s_k2_proj pr   = q4s_k2_make_proj(down);
+    const int32_t     T    = down.T;
+    const int32_t     n_in = down.w.n_in;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc l(q4s_lds_size(0u), h);
+        h.parallel_for<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, TC>>(
+            q4s_range(gx, 1, 1, NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                q4s_k2_dec_i8g128_proj_body<LPR, RPB, TC, true>(q4_item(ndi), q4s_lds_ptr(l), pr, shgu, ld_shgu, T,
+                                                                n_in, 0);
+            });
+    });
+}
+
+template <int LPR, int RPB>
+void dispatch_k2_dec_i8g128_tc(sycl::queue & q, const q4a_mm & a, int tc) {
+    switch (tc) {
+        case 1: launch_k2_dec_i8g128_t<LPR, RPB, 1>(q, a); break;
+        case 2: launch_k2_dec_i8g128_t<LPR, RPB, 2>(q, a); break;
+        case 4: launch_k2_dec_i8g128_t<LPR, RPB, 4>(q, a); break;
+        default: launch_k2_dec_i8g128_t<LPR, RPB, 8>(q, a); break;
+    }
+}
+
+template <int LPR, int RPB>
+void dispatch_k2_dec_i8g128_multi_tc(sycl::queue & q, const q4s_k2_dec_multi & m, size_t gx, int tc) {
+    switch (tc) {
+        case 1: launch_k2_dec_i8g128_multi_t<LPR, RPB, 1>(q, m, gx); break;
+        case 2: launch_k2_dec_i8g128_multi_t<LPR, RPB, 2>(q, m, gx); break;
+        case 4: launch_k2_dec_i8g128_multi_t<LPR, RPB, 4>(q, m, gx); break;
+        default: launch_k2_dec_i8g128_multi_t<LPR, RPB, 8>(q, m, gx); break;
+    }
+}
+
+template <int LPR, int RPB>
+void dispatch_k2_dec_i8g128_swiglu_tc(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu,
+                                      int tc) {
+    switch (tc) {
+        case 1: launch_k2_dec_i8g128_swiglu_t<LPR, RPB, 1>(q, down, shgu, ld_shgu); break;
+        case 2: launch_k2_dec_i8g128_swiglu_t<LPR, RPB, 2>(q, down, shgu, ld_shgu); break;
+        case 4: launch_k2_dec_i8g128_swiglu_t<LPR, RPB, 4>(q, down, shgu, ld_shgu); break;
+        default: launch_k2_dec_i8g128_swiglu_t<LPR, RPB, 8>(q, down, shgu, ld_shgu); break;
     }
 }
 
@@ -623,6 +995,30 @@ void q4s_k2_hc_up_mix_bf16(sycl::queue & q, const q4a_hc_mix & a) {
     }
 }
 
+bool q4s_k2_hc_up_mix_i8g128_supported(const q4a_hc_mix & a) {
+    return a.w_up.type == q4::T_I8G128 && a.w_up.data != nullptr && a.T >= 1 && a.hc >= 1 && a.hc <= 8 &&
+           a.n_embd > 0 && a.w_up.n_in >= 128 && (a.w_up.n_in % 128) == 0;
+}
+
+void q4s_k2_hc_up_mix_i8g128(sycl::queue & q, const q4a_hc_mix & a) {
+    q4a_check_hc_mix(a);
+    for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+        q4a_hc_mix sub = a;
+        const int  ts  = (a.T - t0) < 8 ? (a.T - t0) : 8;
+        sub.T          = ts;
+        sub.xn         = a.xn + (int64_t) t0 * a.ldx;
+        sub.lo         = a.lo + (int64_t) t0 * a.ldl;
+        sub.mixed      = a.mixed + (int64_t) t0 * a.ldm;
+        const int tc   = ts <= 1 ? 1 : (ts <= 2 ? 2 : (ts <= 4 ? 4 : 8));
+        switch (tc) {
+            case 1: launch_k2_hc_up_mix_i8g128<1>(q, sub); break;
+            case 2: launch_k2_hc_up_mix_i8g128<2>(q, sub); break;
+            case 4: launch_k2_hc_up_mix_i8g128<4>(q, sub); break;
+            default: launch_k2_hc_up_mix_i8g128<8>(q, sub); break;
+        }
+    }
+}
+
 bool q4s_k2_dec_bf16_supported(const q4a_mm & a) {
     return a.w.type == q4::T_BF16 && a.w.data != nullptr && a.w.experts == nullptr && a.cols == nullptr &&
            a.tiles == nullptr && a.T >= 1 && a.T <= 8 && a.w.n_out > 0 && a.w.n_in >= 8 && (a.w.n_in & 7) == 0;
@@ -737,6 +1133,185 @@ void q4s_k2_dec_bf16_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gp
     }
 }
 
+bool q4s_k2_dec_i8g128_supported(const q4a_mm & a) {
+    return a.w.type == q4::T_I8G128 && a.w.data != nullptr && a.w.experts == nullptr && a.cols == nullptr &&
+           a.tiles == nullptr && a.T >= 1 && a.w.n_out > 0 && a.w.n_in >= 128 && (a.w.n_in % 128) == 0;
+}
+
+void q4s_k2_dec_i8g128(sycl::queue & q, const q4a_mm & a, const q4_gpu_caps * caps) {
+    const int lpr = q4s_k2_i8_pick_lpr(a.w.n_in, a.w.n_out);
+    const int rpb = q4s_k2_bf16_pick_rpb(lpr, a.w.n_out, caps);
+    for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+        q4a_mm    sub = a;
+        const int ts  = (a.T - t0) < 8 ? (a.T - t0) : 8;
+        sub.T         = ts;
+        sub.x         = a.x + (int64_t) t0 * a.ldx;
+        sub.y         = a.y + (int64_t) t0 * a.ldy;
+        if (a.y2 != nullptr) {
+            sub.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+        }
+        if (a.col_scale != nullptr) {
+            sub.col_scale = a.col_scale + t0;
+        }
+        const int tc = ts <= 1 ? 1 : (ts <= 2 ? 2 : (ts <= 4 ? 4 : 8));
+        if (lpr == 64) {
+            if (rpb == 2) {
+                dispatch_k2_dec_i8g128_tc<64, 2>(q, sub, tc);
+            } else {
+                dispatch_k2_dec_i8g128_tc<64, 1>(q, sub, tc);
+            }
+        } else {
+#if Q4_SYCL_SG == 16
+            if (rpb == 8) {
+                dispatch_k2_dec_i8g128_tc<16, 8>(q, sub, tc);
+            } else if (rpb == 4) {
+                dispatch_k2_dec_i8g128_tc<16, 4>(q, sub, tc);
+            } else {
+                dispatch_k2_dec_i8g128_tc<16, 2>(q, sub, tc);
+            }
+#else
+            if (rpb == 4) {
+                dispatch_k2_dec_i8g128_tc<32, 4>(q, sub, tc);
+            } else if (rpb == 2) {
+                dispatch_k2_dec_i8g128_tc<32, 2>(q, sub, tc);
+            } else {
+                dispatch_k2_dec_i8g128_tc<32, 1>(q, sub, tc);
+            }
+#endif
+        }
+    }
+}
+
+bool q4s_k2_dec_i8g128_multi_supported(const q4a_mm * a, int n) {
+    if (a == nullptr || n < 2 || n > 4 || a[0].T > 8) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!q4s_k2_dec_i8g128_supported(a[i]) || a[i].T != a[0].T || a[i].w.n_in != a[0].w.n_in ||
+            a[i].x != a[0].x || a[i].ldx != a[0].ldx) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void q4s_k2_dec_i8g128_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gpu_caps * caps) {
+    const int tc = a[0].T <= 1 ? 1 : (a[0].T <= 2 ? 2 : (a[0].T <= 4 ? 4 : 8));
+    int32_t   tot_rows = 0;
+    for (int i = 0; i < n; ++i) {
+        tot_rows += a[i].w.n_out;
+    }
+    const int lpr = q4s_k2_i8_pick_lpr(a[0].w.n_in, tot_rows);
+    const int rpb = q4s_k2_bf16_pick_rpb(lpr, tot_rows, caps);
+
+    q4s_k2_dec_multi m{};
+    m.x    = a[0].x;
+    m.ldx  = a[0].ldx;
+    m.T    = a[0].T;
+    m.n_in = a[0].w.n_in;
+    m.n    = n;
+    int bx = 0;
+    for (int i = 0; i < n; ++i) {
+        const q4s_k2_proj pr = q4s_k2_make_proj(a[i]);
+        if (i == 0) {
+            m.p0 = pr;
+        } else if (i == 1) {
+            m.p1  = pr;
+            m.bx1 = bx;
+        } else if (i == 2) {
+            m.p2  = pr;
+            m.bx2 = bx;
+        } else {
+            m.p3  = pr;
+            m.bx3 = bx;
+        }
+        bx += (a[i].w.n_out + rpb - 1) / rpb;
+    }
+    const size_t gx = (size_t) bx;
+
+    if (lpr == 64) {
+        if (rpb == 2) {
+            dispatch_k2_dec_i8g128_multi_tc<64, 2>(q, m, gx, tc);
+        } else {
+            dispatch_k2_dec_i8g128_multi_tc<64, 1>(q, m, gx, tc);
+        }
+    } else {
+#if Q4_SYCL_SG == 16
+        if (rpb == 8) {
+            dispatch_k2_dec_i8g128_multi_tc<16, 8>(q, m, gx, tc);
+        } else if (rpb == 4) {
+            dispatch_k2_dec_i8g128_multi_tc<16, 4>(q, m, gx, tc);
+        } else {
+            dispatch_k2_dec_i8g128_multi_tc<16, 2>(q, m, gx, tc);
+        }
+#else
+        if (rpb == 4) {
+            dispatch_k2_dec_i8g128_multi_tc<32, 4>(q, m, gx, tc);
+        } else if (rpb == 2) {
+            dispatch_k2_dec_i8g128_multi_tc<32, 2>(q, m, gx, tc);
+        } else {
+            dispatch_k2_dec_i8g128_multi_tc<32, 1>(q, m, gx, tc);
+        }
+#endif
+    }
+}
+
+bool q4s_k2_shexp_down_swiglu_supported(const q4a_mm & down, const float * shgu, int32_t ld_shgu) {
+    if (shgu == nullptr || down.T < 1 || down.T > 8 || ld_shgu < 2 * down.w.n_in || down.w.n_out <= 512) {
+        return false;
+    }
+    if (down.w.type == q4::T_BF16) {
+        return q4s_k2_dec_bf16_supported(down);
+    }
+    if (down.w.type == q4::T_I8G128) {
+        return q4s_k2_dec_i8g128_supported(down);
+    }
+    return false;
+}
+
+void q4s_k2_shexp_down_swiglu(sycl::queue & q, const q4a_mm & down, const float * shgu, int32_t ld_shgu,
+                              const q4_gpu_caps * caps) {
+    const int tc  = down.T <= 1 ? 1 : (down.T <= 2 ? 2 : (down.T <= 4 ? 4 : 8));
+    const int rpb = q4s_k2_bf16_pick_rpb(Q4_SYCL_SG, down.w.n_out, caps);
+    if (down.w.type == q4::T_I8G128) {
+#if Q4_SYCL_SG == 16
+        if (rpb == 8) {
+            dispatch_k2_dec_i8g128_swiglu_tc<16, 8>(q, down, shgu, ld_shgu, tc);
+        } else if (rpb == 4) {
+            dispatch_k2_dec_i8g128_swiglu_tc<16, 4>(q, down, shgu, ld_shgu, tc);
+        } else {
+            dispatch_k2_dec_i8g128_swiglu_tc<16, 2>(q, down, shgu, ld_shgu, tc);
+        }
+#else
+        if (rpb == 4) {
+            dispatch_k2_dec_i8g128_swiglu_tc<32, 4>(q, down, shgu, ld_shgu, tc);
+        } else if (rpb == 2) {
+            dispatch_k2_dec_i8g128_swiglu_tc<32, 2>(q, down, shgu, ld_shgu, tc);
+        } else {
+            dispatch_k2_dec_i8g128_swiglu_tc<32, 1>(q, down, shgu, ld_shgu, tc);
+        }
+#endif
+    } else {
+#if Q4_SYCL_SG == 16
+        if (rpb == 8) {
+            dispatch_k2_dec_bf16_swiglu_tc<16, 8>(q, down, shgu, ld_shgu, tc);
+        } else if (rpb == 4) {
+            dispatch_k2_dec_bf16_swiglu_tc<16, 4>(q, down, shgu, ld_shgu, tc);
+        } else {
+            dispatch_k2_dec_bf16_swiglu_tc<16, 2>(q, down, shgu, ld_shgu, tc);
+        }
+#else
+        if (rpb == 4) {
+            dispatch_k2_dec_bf16_swiglu_tc<32, 4>(q, down, shgu, ld_shgu, tc);
+        } else if (rpb == 2) {
+            dispatch_k2_dec_bf16_swiglu_tc<32, 2>(q, down, shgu, ld_shgu, tc);
+        } else {
+            dispatch_k2_dec_bf16_swiglu_tc<32, 1>(q, down, shgu, ld_shgu, tc);
+        }
+#endif
+    }
+}
+
 bool q4s_k2_shexp_gu_swiglu_bf16_supported(const q4a_mm & gate, const q4a_mm & up, const float * y) {
     return y != nullptr && q4s_k2_dec_bf16_supported(gate) && q4s_k2_dec_bf16_supported(up) &&
            gate.T == up.T && gate.w.n_in == up.w.n_in && gate.w.n_out == up.w.n_out &&
@@ -796,6 +1371,10 @@ void q4s_k2_dec_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k2_k_hc_up_mix_bf16<2>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_bf16<2>");
     q4s_check_kernel<q4s_k2_k_hc_up_mix_bf16<4>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_bf16<4>");
     q4s_check_kernel<q4s_k2_k_hc_up_mix_bf16<8>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_bf16<8>");
+    q4s_check_kernel<q4s_k2_k_hc_up_mix_i8g128<1>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_i8g128<1>");
+    q4s_check_kernel<q4s_k2_k_hc_up_mix_i8g128<2>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_i8g128<2>");
+    q4s_check_kernel<q4s_k2_k_hc_up_mix_i8g128<4>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_i8g128<4>");
+    q4s_check_kernel<q4s_k2_k_hc_up_mix_i8g128<8>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_i8g128<8>");
     q4s_check_kernel<q4s_k2_k_router>(q, q4s_k2_router_nt, "q4s_k2_router");
 #define Q4S_K2_CHK_BF16(LPR, RPB)                                                                                       \
     q4s_check_kernel<q4s_k2_k_dec_bf16<LPR, RPB, 1>>(q, (LPR) * (RPB), "q4s_k2_dec_bf16<" #LPR "," #RPB ",1>");         \
@@ -810,17 +1389,51 @@ void q4s_k2_dec_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k2_k_shexp_gu_swiglu_bf16<LPR, RPB, 2>>(q, (LPR) * (RPB), "q4s_k2_shexp<" #LPR "," #RPB ",2>"); \
     q4s_check_kernel<q4s_k2_k_shexp_gu_swiglu_bf16<LPR, RPB, 4>>(q, (LPR) * (RPB), "q4s_k2_shexp<" #LPR "," #RPB ",4>"); \
     q4s_check_kernel<q4s_k2_k_shexp_gu_swiglu_bf16<LPR, RPB, 8>>(q, (LPR) * (RPB), "q4s_k2_shexp<" #LPR "," #RPB ",8>");
+#define Q4S_K2_CHK_I8(LPR, RPB)                                                                                           \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128<LPR, RPB, 1>>(q, (LPR) * (RPB), "q4s_k2_dec_i8<" #LPR "," #RPB ",1>");           \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128<LPR, RPB, 2>>(q, (LPR) * (RPB), "q4s_k2_dec_i8<" #LPR "," #RPB ",2>");           \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128<LPR, RPB, 4>>(q, (LPR) * (RPB), "q4s_k2_dec_i8<" #LPR "," #RPB ",4>");           \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128<LPR, RPB, 8>>(q, (LPR) * (RPB), "q4s_k2_dec_i8<" #LPR "," #RPB ",8>");           \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_multi<LPR, RPB, 1>>(q, (LPR) * (RPB), "q4s_k2_dec_i8_m<" #LPR "," #RPB ",1>");   \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_multi<LPR, RPB, 2>>(q, (LPR) * (RPB), "q4s_k2_dec_i8_m<" #LPR "," #RPB ",2>");   \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_multi<LPR, RPB, 4>>(q, (LPR) * (RPB), "q4s_k2_dec_i8_m<" #LPR "," #RPB ",4>");   \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_multi<LPR, RPB, 8>>(q, (LPR) * (RPB), "q4s_k2_dec_i8_m<" #LPR "," #RPB ",8>");
+#define Q4S_K2_CHK_SW(LPR, RPB)                                                                                              \
+    q4s_check_kernel<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, 1>>(q, (LPR) * (RPB), "q4s_k2_bf16_sw<" #LPR "," #RPB ",1>");        \
+    q4s_check_kernel<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, 2>>(q, (LPR) * (RPB), "q4s_k2_bf16_sw<" #LPR "," #RPB ",2>");        \
+    q4s_check_kernel<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, 4>>(q, (LPR) * (RPB), "q4s_k2_bf16_sw<" #LPR "," #RPB ",4>");        \
+    q4s_check_kernel<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, 8>>(q, (LPR) * (RPB), "q4s_k2_bf16_sw<" #LPR "," #RPB ",8>");        \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, 1>>(q, (LPR) * (RPB), "q4s_k2_i8_sw<" #LPR "," #RPB ",1>");        \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, 2>>(q, (LPR) * (RPB), "q4s_k2_i8_sw<" #LPR "," #RPB ",2>");        \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, 4>>(q, (LPR) * (RPB), "q4s_k2_i8_sw<" #LPR "," #RPB ",4>");        \
+    q4s_check_kernel<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, 8>>(q, (LPR) * (RPB), "q4s_k2_i8_sw<" #LPR "," #RPB ",8>");
     Q4S_K2_CHK_BF16(128, 1)
     Q4S_K2_CHK_BF16(64, 1)
     Q4S_K2_CHK_BF16(64, 2)
+    Q4S_K2_CHK_I8(64, 1)
+    Q4S_K2_CHK_I8(64, 2)
 #if Q4_SYCL_SG == 16
     Q4S_K2_CHK_BF16(16, 2)
     Q4S_K2_CHK_BF16(16, 4)
     Q4S_K2_CHK_BF16(16, 8)
+    Q4S_K2_CHK_I8(16, 2)
+    Q4S_K2_CHK_I8(16, 4)
+    Q4S_K2_CHK_I8(16, 8)
+    Q4S_K2_CHK_SW(16, 2)
+    Q4S_K2_CHK_SW(16, 4)
+    Q4S_K2_CHK_SW(16, 8)
 #else
     Q4S_K2_CHK_BF16(32, 1)
     Q4S_K2_CHK_BF16(32, 2)
     Q4S_K2_CHK_BF16(32, 4)
+    Q4S_K2_CHK_I8(32, 1)
+    Q4S_K2_CHK_I8(32, 2)
+    Q4S_K2_CHK_I8(32, 4)
+    Q4S_K2_CHK_SW(32, 1)
+    Q4S_K2_CHK_SW(32, 2)
+    Q4S_K2_CHK_SW(32, 4)
 #endif
+#undef Q4S_K2_CHK_SW
+#undef Q4S_K2_CHK_I8
 #undef Q4S_K2_CHK_BF16
 }
