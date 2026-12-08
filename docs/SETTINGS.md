@@ -801,6 +801,7 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
+| `MAYA_DS4_TRUNK_HOST_TIMING` | off (0) | `1`: with `--parallel`, the host's time in each step of two or more requests together, without a profiler: every 50 steps one stderr line `ds4: trunk host timing n=50 pre_ms=.. launch_ms=.. sync_ms=.. tick_ms=.. gap_ms=.. rows=..` - the plan and the step's setup, the layers' launches, the wait for the GPU, the expert cache's tick, the time from the previous step's end to this one's start (the drafter, the sampler and the rest of the host; it counts an idle server's wait for a request too, so read it under load), and the mean rows a step. Nothing else changes |
 
 #### Pieces, restore points and the parts check
 
