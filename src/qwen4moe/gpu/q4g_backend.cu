@@ -93,6 +93,8 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
                      const q4_gpu_caps * caps, bool fast);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
+bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                        const q4_gpu_caps * caps);
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
@@ -452,9 +454,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const bool     use_fast =
                 fitq_fast_ && (tls().fast || (a.T > 8 && tls().prompt_fast) ||
                                ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)));
-            const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
-                                                      : (uint64_t) std::min<int32_t>(a.T, 64) *
-                                                            (uint64_t) (a.w.n_in + a.w.n_out);
+            uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
+                                                : (uint64_t) std::min<int32_t>(a.T, 64) *
+                                                      (uint64_t) (a.w.n_in + a.w.n_out);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            if (use_fast && a.tiles == nullptr && a.T >= 128 && a.w.fitq_rot_out == 128 && (a.w.n_out & 127) == 0 &&
+                (a.w.n_in & 127) == 0) {
+                const uint64_t need_i8 =
+                    (uint64_t) a.w.n_out * (uint64_t) (a.w.n_in / 4) +
+                    (uint64_t) std::min<int32_t>(a.T, 2048) * (uint64_t) (a.w.n_in / 4 + 16) + 256ull;
+                if (need_i8 > min_f) {
+                    min_f = need_i8;
+                }
+            }
+#endif
             uint64_t       cap_f = 0;
             float *        buf   = fitq_buf(l.dev, min_f, cap_f);
             q4g_fitq_mm(s, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
@@ -908,6 +921,33 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
 #if defined(Q4_GPU_HIP)
+        if (q4a_moe_merged(e) && e.gate_up.type == q4::T_FITQ) {
+            const bool use_fast = fitq_fast_ && (tls().fast || tls().prompt_fast);
+            if (!use_fast || e.gate_up.fitq_shared_in == 0 || e.k0 != e.k_il || e.k0 <= 0 || e.T <= 8 ||
+                e.n_tiles <= 0) {
+                return false;
+            }
+            const q4g_stream_t s     = st(l);
+            const uint64_t     min_f = (uint64_t) e.T * (uint64_t) (e.n_embd / 4 + 8) + 64ull;
+            uint64_t           cap_f = 0;
+            float *            buf   = fitq_buf(l.dev, min_f, cap_f);
+            pf_span            pf(*this, l, PF_GEMM_GROUP, true);
+            if (!q4g_fitq_moe_pf_up(s, e, buf, cap_f, &gpu_caps(l.dev))) {
+                return false;
+            }
+            q4a_elem sw{};
+            sw.op   = q4_elem_swiglu;
+            sw.a    = e.act;
+            sw.lda  = 2 * e.n_ff;
+            sw.b    = e.act + e.n_ff;
+            sw.ldb  = 2 * e.n_ff;
+            sw.y    = e.act;
+            sw.ldy  = 2 * e.n_ff;
+            sw.rows = e.T * e.k0;
+            sw.n    = e.n_ff;
+            q4g_elem(s, sw);
+            return true;
+        }
         if (!tls().prompt_fast || !gemmtc_ || gemm_env() != 0 || !dev_pf_tc(l.dev) || q4a_moe_merged(e) ||
             e.k0 != e.k_il || e.k0 <= 0 || !q4g_gemm_supported(e.gate.type) || !q4g_gemm_supported(e.up.type)) {
             return false;
