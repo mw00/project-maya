@@ -1919,6 +1919,7 @@ model's files (each read again, so those prompts are not timed); a difference fa
 | `MAYA_DS4_HELPER_RECENT` | 0 (off) | N (up to 64): N slots a layer in the helper's pool (inside `MAYA_DS4_HELPER_GB`, carved first) for the CPU lane's experts the layer used lately - one used `MAYA_DS4_HELPER_RECENT_NEED` times in the layer's last `MAYA_DS4_HELPER_RECENT_WIN` decode steps is copied in, the least recently used goes; such an expert is summed on the helper, so the answers can differ in the last bits |
 | `MAYA_DS4_HELPER_RECENT_NEED` | 2 | its uses in the window that bring an expert to a recent slot (1-64, at most `_WIN`) |
 | `MAYA_DS4_HELPER_RECENT_WIN` | 8 | the decode steps a layer's uses are counted over (1-64) |
+| `MAYA_DS4_HELPER_RECENT_RR` | off (0) | `1`: when the fill queue is full, the next step looks at the layers starting after the last layer that got a fill, instead of always from layer 0, so the late layers are not always the ones turned away |
 | `MAYA_DS4_HELPER_RECENT_FILLS` | 2 | new recent slots a layer a step at most (1-16) |
 
 ## DeepSeek: where the measured hipBLASLt picks are kept (AMD)
