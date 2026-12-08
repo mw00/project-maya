@@ -635,6 +635,14 @@ class dev_backend final : public q4::backend {
             }
         }
         if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0 && tiers_) {
+            if (lane_online_) {
+                std::string sides;
+                for (int t = 1; t <= 8; ++t) {
+                    sides += lane_side_[0][t] ? '1' : '0';
+                }
+                std::fprintf(stderr, "maya-qwen4moe: RAM-held experts, the side at the end by step size 1 to 8 (1: the CPU): %s, "
+                                     "draft steps %c\n", sides.c_str(), lane_side_[1][1] ? '1' : '0');
+            }
             use_line("at the end");
         }
         free_all();
@@ -1072,6 +1080,7 @@ class dev_backend final : public q4::backend {
                     upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
                                        parts_[(size_t) d].rec_slots[0]);
                 }
+                const auto t_step = std::chrono::steady_clock::now();
                 run_step(st);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -1087,7 +1096,11 @@ class dev_backend final : public q4::backend {
                     tr.resize(old + (size_t) (T * info_.n_embd));
                     ops_->copy(pt.L, tr.data() + old, src, (size_t) (T * info_.n_embd) * sizeof(float));
                 }
-                use_step(T);
+                {
+                    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                    lane_note(0, T, took);
+                    use_step(T, took);
+                }
                 done += T;
                 counters_.inputs += (uint64_t) T;
                 res.n_done = done;
@@ -1443,6 +1456,7 @@ class dev_backend final : public q4::backend {
                 uint8_t *     rec = host_rec(0);
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0]);
+                const auto t_step = std::chrono::steady_clock::now();
                 run_mtp_step(hp_dev, st, i & 1);
                 ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                 q4a_head ha{};
@@ -1459,6 +1473,12 @@ class dev_backend final : public q4::backend {
                 ops_->draft_pick(hp_dev.L, ha);
                 uint8_t res_h[48];
                 ops_->copy(hp_dev.L, res_h, draft_buf_, sizeof(res_h));
+                {
+                    // the drafter block's picks count as use too (its experts are placed like the trunk's)
+                    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                    lane_note(1, 1, took);
+                    use_step(1, took);
+                }
                 int32_t stop_v = 0, pick_tok = 0;
                 float   pick_p = 0.0f;
                 std::memcpy(&stop_v, res_h, 4);
@@ -2537,15 +2557,13 @@ class dev_backend final : public q4::backend {
 
     }
 
-    void use_step(int64_t T) {
+    // T: the step's inputs; step: the seconds it took (queued work and the read of its results)
+    void use_step(int64_t T, double step) {
         if (!swap_on_ || !tiers_ || tiers_->n_ram() == 0 || use_paused_) {
             return;
         }
         const bool chunk = T > q4_sel_log_rows;  // a prompt chunk: its picks come as counts by expert
         using clk = std::chrono::steady_clock;
-        const auto          now  = clk::now();
-        const double        gap  = std::chrono::duration<double>(now - use_last_).count();
-        const double        step = use_step_s_ > 0.0 ? std::min(use_step_s_, gap) : gap;  // (a pause is not a step)
         const q4::hparams & hp   = m_.hp();
         const int64_t       k0   = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         const size_t        n    = (size_t) q4_dev_forward_sel_log_ints(m_);
@@ -2664,8 +2682,6 @@ class dev_backend final : public q4::backend {
         if (use_steps_ % every == 0) {
             tiers_->cool();
         }
-        use_step_s_ = gap;
-        use_last_   = clk::now();
     }
 
     // ---- RAM-held FITQ experts: read by the device over the bus, or computed by the host --------------------------
@@ -2707,19 +2723,73 @@ class dev_backend final : public q4::backend {
         for (int t = 1; t <= 8; ++t) {
             lane_t_[t] = on[t];
             lane_any_  = lane_any_ || on[t];
+            lane_side_[0][t] = on[t];
+            lane_side_[1][t] = on[1];  // a draft step is a step of one input
         }
     }
     void set_lane(bool on) {
         const bool all[9] = {false, on, on, on, on, on, on, on, on};
         set_lane_steps(all);
     }
-    bool lane_for(int64_t T) const { return T >= 1 && T <= 8 && lane_t_[T]; }
-    bool lane_step(dev_part & pt, int64_t T) {  // sets the part's lane for a step of T inputs
-        const bool on = pt.f.lane != nullptr && lane_for(T);
+    // kind: 0 a trunk step, 1 a draft step of the MTP block
+    bool lane_for(int64_t T, int kind = 0) const {
+        if (T < 1 || T > 8) {
+            return false;
+        }
+        return lane_side_[kind][T] != (live_[kind][T].look > 0);  // (the other side while it is being looked at)
+    }
+    bool lane_step(dev_part & pt, int64_t T, int kind = 0) {  // sets the part's lane for a step of T inputs
+        const bool on = pt.f.lane != nullptr && lane_for(T, kind);
         if (pt.f.lane != nullptr) {
             pt.f.lane->on = on;
         }
         return on;
+    }
+
+    // THE SIDE FOLLOWS THE RUNNING MODEL. Which side is faster depends on how many of a step's picks are held in
+    // RAM, and placement by use changes that as the model runs: the start's measurement is taken with the experts
+    // where the plan put them, and a few answers later most picks hit VRAM. So with the side on auto (and the two
+    // sides' bits found equal at the start) each kind and size of step keeps a running mean of its time, takes a
+    // short look at the other side every so often, and changes side when the look was faster. Both sides give the
+    // same bits, so this can never change an answer.
+    void lane_go_online() {
+        lane_online_ = true;
+        for (auto & row : live_) {
+            for (lane_live & L : row) {
+                L   = lane_live();
+                L.n = (uint32_t) (16 * k_lane_look - 2 * k_lane_look);  // the first look comes after a few steps
+            }
+        }
+    }
+
+    void lane_note(int kind, int64_t T, double seconds) {
+        if (!lane_online_ || T < 1 || T > 8) {
+            return;
+        }
+        lane_live & L    = live_[kind][T];
+        const bool  cur  = lane_side_[kind][T];
+        if (L.look > 0) {
+            L.look_s += seconds;
+            if (--L.look == 0) {
+                const double other = L.look_s / (double) k_lane_look;
+                if (L.mean > 0.0 && other < L.mean * (1.0 - 1.0 / 32.0)) {  // faster by more than the steps' own spread
+                    lane_side_[kind][T] = !cur;
+                    L.mean              = other;
+                }
+                lane_any_ = false;
+                for (int k = 0; k < 2; ++k) {
+                    for (int t = 1; t <= 8; ++t) {
+                        lane_any_ = lane_any_ || lane_side_[k][t];
+                    }
+                }
+            }
+            return;
+        }
+        L.mean = L.mean == 0.0 ? seconds : L.mean + (seconds - L.mean) / (double) k_lane_look;
+        if (++L.n % (16 * k_lane_look) == 0) {
+            L.look   = k_lane_look;
+            L.look_s = 0.0;
+        }
     }
 
     // Empty when the host can compute this start's RAM-held experts, else why not.
@@ -3098,7 +3168,8 @@ class dev_backend final : public q4::backend {
             const auto                  it = decided.find(mem_key);
             if (it != decided.end() && !opt_.cal_remeasure) {
                 apply(it->second.first, it->second.second);
-                ram_note_ = lane_sides_say() + " (as measured on this PC at this start)";
+                lane_go_online();
+                ram_note_ = lane_sides_say() + " (as measured on this PC at this start; rechecked as the model runs)";
                 return;
             }
         }
@@ -3112,8 +3183,10 @@ class dev_backend final : public q4::backend {
                 rec.str("cpu_steps").size() == 8 &&
                 rec.str("cpu_steps").find_first_not_of("01") == std::string::npos) {
                 apply(rec.str("cpu_steps"), (int) threads);
+                lane_go_online();
                 ram_note_ = lane_sides_say() + " (measured on this PC earlier: a token in " + rec.str("cpu_ms_1", "?") +
-                            " ms on the CPU and " + rec.str("gpu_ms_1", "?") + " ms through the GPU)";
+                            " ms on the CPU and " + rec.str("gpu_ms_1", "?") +
+                            " ms through the GPU; rechecked as the model runs)";
                 std::lock_guard<std::mutex> lk(mu);
                 decided[mem_key] = {rec.str("cpu_steps"), (int) threads};
                 return;
@@ -3139,6 +3212,7 @@ class dev_backend final : public q4::backend {
             ram_note_ = "experts held in RAM are read by the GPU (WARNING - the CPU side did not give this GPU's "
                         "bits on " + std::to_string(t.n) + " measured tokens, so it stays off)";
         } else {
+            lane_go_online();
             ram_note_ = lane_sides_say() + " (measured on this PC once: a token in " + ms(t.cpu1) + " ms on the CPU and " +
                         ms(t.gpu1) + " ms through the GPU" +
                         (t.w >= 2 ? ", a window of " + std::to_string(t.w) + " in " + ms(t.cpuw) + " and " + ms(t.gpuw) +
@@ -3640,7 +3714,7 @@ class dev_backend final : public q4::backend {
 
     void run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity) {
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
-        const bool host_lane = lane_step(hp_dev, st.T);
+        const bool host_lane = lane_step(hp_dev, st.T, 1);
         if (!graphs_ || hp_dev.f.host_sel || host_lane) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return;
@@ -3924,9 +3998,17 @@ class dev_backend final : public q4::backend {
     bool                             swap_on_ = false, use_paused_ = false;
     std::string                      use_note_;
     std::vector<int32_t>             sel_host_, chunk_host_;
-    std::chrono::steady_clock::time_point use_last_ = std::chrono::steady_clock::now();
-    double                           use_step_s_ = 0.0;        // a recent step's time (the smaller of the last two)
     uint64_t                         use_steps_ = 0, use_win_[2] = {0, 0};  // steps; the window's picks: VRAM, other
+    struct lane_live {
+        double   mean = 0.0;    // a step's seconds on the side in use, a running mean
+        double   look_s = 0.0;  // the seconds of the look at the other side so far
+        uint32_t n = 0;
+        int32_t  look = 0;      // steps of the look still to run
+    };
+    static constexpr int32_t         k_lane_look = 16;   // steps of a look; a look every 16 times that many steps
+    lane_live                        live_[2][9];
+    bool                             lane_side_[2][9] = {};  // [kind][T]: the side in use (true: the host)
+    bool                             lane_online_ = false;
     bool                             lane_t_[9] = {};    // [T]: steps of T inputs (1 .. 8) leave them to the host
     bool                             lane_any_  = false;
     std::string                      ram_note_;    // what was decided, for the start line
