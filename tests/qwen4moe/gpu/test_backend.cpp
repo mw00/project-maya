@@ -38,7 +38,9 @@
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
 #    include "sycl/q4s_ctx.cpp"
 #    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_dec_mm.cpp"
 #    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_decode_fast.cpp"
 #    include "sycl/q4s_elem.cpp"
 #    include "sycl/q4s_gdn.cpp"
 #    include "sycl/q4s_gemm.cpp"
@@ -377,6 +379,12 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
               const std::vector<int32_t> & a, const std::vector<int32_t> & other) {
     const int64_t     V    = m.hp().n_vocab;
     const char *      tmp  = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TEMP");
+    }
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TMP");
+    }
     const std::string file = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4-kept-" +
                              std::to_string((unsigned long) ::getpid()) + ".q4slots";
     std::remove(file.c_str());

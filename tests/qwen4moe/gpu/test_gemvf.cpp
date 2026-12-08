@@ -34,6 +34,7 @@
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_gemv.cpp"
 #    include "../../../src/qwen4moe/sycl/q4s_gemvf.cpp"
+#    include "../../../src/qwen4moe/sycl/q4s_elem.cpp"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemvf.cu"
@@ -83,12 +84,12 @@ void quant_fast(const q4a_mm & a, int P) {
     sync_dev();
 }
 
-// the MoE pass's launchers (CUDA, HIP and the emulation; the SYCL twin of this case is not built yet)
+// the MoE pass's launchers (CUDA, HIP, SYCL and the emulation)
 #if defined(Q4_GPU_SYCL)
-bool moevf_ok() { return false; }
-void moevf_rows(const q4a_moevf &, int) {}
-void moevf_down(const q4a_moevf &, int) {}
-void elem_swiglu(const q4a_elem & a) { (void) a; }
+bool moevf_ok() { return true; }
+void moevf_rows(const q4a_moevf & g, int P) { q4s_moevf_rows(q4t::queue(), g, P); sync_dev(); }
+void moevf_down(const q4a_moevf & g, int P) { q4s_moevf_down(q4t::queue(), g, P); sync_dev(); }
+void elem_swiglu(const q4a_elem & a) { q4s_elem(q4t::queue(), a); sync_dev(); }
 #else
 bool moevf_ok() { return true; }
 void moevf_rows(const q4a_moevf & g, int P) { q4g_moevf_rows((q4g_stream_t) 0, g, P); sync_dev(); }
@@ -513,13 +514,16 @@ void moe_case(uint32_t t, int64_t n_embd, int64_t n_ff, int T, int k0, int k_il,
     std::vector<float> act_ref((size_t) (T * k0 * n_ff), k_sentinel), out_ref((size_t) (T * n_embd), 0.0f);
     std::vector<float> lane((size_t) (T * k0 * n_embd), 0.0f);
     q4c_wmat           cgu  = q4c_moe_wmat(gu.w);
+    cgu.data                = merged ? gu.host.data() : nullptr;
     if (!merged) {  // the twin reads the merged tensor only when the schedule gives it one
-        cgu.data    = nullptr;
         cgu.experts = nullptr;
     }
-    const q4c_wmat     cga  = q4c_moe_wmat(gate.w);
-    const q4c_wmat     cup  = q4c_moe_wmat(up.w);
-    const q4c_wmat     cdn  = q4c_moe_wmat(down.w);
+    q4c_wmat           cga  = q4c_moe_wmat(gate.w);
+    cga.data                = gate.host.empty() ? nullptr : gate.host.data();
+    q4c_wmat           cup  = q4c_moe_wmat(up.w);
+    cup.data                = up.host.empty() ? nullptr : up.host.data();
+    q4c_wmat           cdn  = q4c_moe_wmat(down.w);
+    cdn.data                = down.host.data();
     q4c_moe_ffn(cgu, cga, cup, cdn, xh.data(), T, (int32_t) n_embd, (int32_t) n_embd, (int32_t) n_ff, sel.data(), k0, k0,
                 k_il, wts.data(), k0, sh.data(), (int32_t) n_embd, out_ref.data(), (int32_t) n_embd, act_ref.data(),
                 (int32_t) n_ff, lane.data(), (int32_t) n_embd);
