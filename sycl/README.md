@@ -52,6 +52,9 @@ the people who run the engine on this port: what runs, how it is built and start
   - `sycl_kda_chunk.hpp` - the chunked recurrence of the linear-attention layers (`native/kda_chunk.cpp`):
     `kda_rec_chunked()`, the door the twin's `kda_rec_split` asks (`MAYA_SYCL_KDA_CHUNK=1`), and
     `kda_rec_chunked_forced()`, the same naming the chunk size (8 or 16) for the test.
+  - `sycl_mv_q6.hpp` - the one-column Q6_K mat-vec of the fast decode path (the type of Maya-M's dense weights), its
+    row read in coalesced loads (`native/mv_q6.cpp`): `mv_q6()`, the door the twin's `mv` asks before its own
+    kernel (`MAYA_SYCL_MV_Q6=0` keeps the twin's), and `mv_q6_forced()`, the same without the setting, for the test.  `sycl_q6_row.hpp` is a Q6_K row against a q8_1 activation, as `mv_q6.cpp` reads it.
 - `third_party/ggml/ggml-common.h` is never written here. The twins that read ggml's IQ tables name the header's
   own SYCL declaration mode (pass 17 of `tools/fixups.py`), and the CPU reference kernels read its plain one, as in
   maya's build.
@@ -714,6 +717,23 @@ the tables are plain `const` arrays that device code can index.
   in double on the host at 16 lengths (the largest error 1.1e-07). On one B60, 2048 tokens x 64 heads: the kernel
   4.9 ms against the twin's whole call's 16.5; by the bench's method an 8K prompt on PCIe x8 555 tokens/s against
   546 with it off ([Intel Arc](../docs/INTEL_ARC.md), "Measured against the targets").
+- The decode token's dense products: the one-column Q6_K mat-vec, its row read in coalesced loads (2026-12-07):
+  `native/mv_q6.cpp`, behind a door the twin's `mv` asks before its own kernel (`MAYA_SYCL_MV_Q6=0` keeps it; on by
+  default, since it gives the same bits). Maya-M's dense weights are Q6_K: the linear-attention layers' projections and
+  output, the attention layers', the dense layers' gate, up and down, the router's shared experts, the head, and the draft
+  block's. The twin's `mv_kernel_t<14>` has a lane read its own slice of every 210-byte block where it lies: eleven
+  loads a block whose 32 addresses are 4 to 64 bytes apart, each touching nine 32-byte sectors for a few bytes, and the
+  head's 508 MB read at 226 GB/s. Here the lane keeps the twin's slice, loaded coalesced: the low nibbles a lane an
+  aligned word (the warp's 32 words cover the block's 128 bytes once), the high bits a word two lanes share, the scales
+  and the block's scale bytes inside the block's last sector; every other block of a row starts two bytes past a word
+  boundary, and there the lane takes the bottom of a field from its neighbour's word by one shift of the sub-group. On
+  one B60, the port's source against the twin's kernel copied beside it, launch included: the head's 154880 rows x 4096
+  (508 MB) in 1376 us against the twin's 2303 (378 against 226 GB/s), the dense FFN's 4096 x 12288 in 130 against 234,
+  the attention's 1536 x 16384 in 116 against 208. `mv_q6_parity` holds it to the twin's kernel bit for bit at 280 shapes,
+  one job and three in a batch, and to the door's word. In the engine on two B60s with an MI50 beside each (Maya-M,
+  `--parallel 2`, the layers split at 24): the dense mat-vecs' kernel time a token 26.2 against 19.0 ms by the engine's
+  own profile, and a decode of 420 tokens 25.2 against 28.2 tokens/s, three interleaved runs each (39.6 against 35.4 ms
+  a token).
 - The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
   and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and

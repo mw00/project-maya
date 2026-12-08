@@ -42,3 +42,9 @@ def apply(edit, sub, replaced, calls):
     edit(replaced("&per3r, HC_THREADS,\n                    0 + dpct_placeholder /* total share local memory size */) !=",
                   "&per3r, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37)) !="))
     edit(hc_rows)
+    # The port's kernel for the one-column Q6_K jobs (native/mv_q6.cpp) is asked for first: it takes the jobs it
+    # serves and marks them done, and the twin's kernel runs the rest as before.
+    edit(replaced(
+        "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n",
+        "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n"
+        "    maya::gpuport::mv_q6(jobs, n, done, g_skip, s);   // the port's kernel for the one-column Q6_K jobs takes them\n"))

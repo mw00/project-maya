@@ -1400,3 +1400,143 @@ run.
   engines through the server: 21 of 23 for GLM and 21 of 23 for DeepSeek, the two that fail being the same two as at
   the earlier gates (`cli-help`, `adv-empty-messages`: checks of this branch's own, whose expectations `main`
   changed).
+
+### 31. The dense products are Q6_K; the one-column Q6_K mat-vec read in coalesced loads (2026-12-07)
+
+Asked on 2026-12-07, after item 30: "i feel like the decode performance with 4 gpus and basically all experts in vram (0.1
+promotions/token) should give better speed then what it currently does. Maybe the MI50 kernels need more optimization
+like castagna-veloce?"; then "you can stop the server. Then please debug why the dense products are slow and fix it."
+Made in the branch `glm-swap-to-ram-and-iq2-xs-prompts` of the prefill worktree: `sycl/native/mv_q6.cpp`,
+`sycl/include/maya/sycl_mv_q6.hpp`, `sycl/tests/mv_q6_parity.cpp`, the library `maya_sycl_mv` and its rule in the tool,
+uncommitted.
+
+**What the dense marks are.** A decode position on Maya-M on two B60s (the layers split at 24, two MI50 helpers in
+link mode, `--parallel 2`), the engine's own profile, the kernel off: the first card 27.9 ms of stream time a
+position, the second 34.7; the mat-vec marks (the projections and outputs of the linear-attention and the attention
+layers, the dense FFN, the router and the shared experts) 14.5 ms on the first and 21.1 on the second, 57% of the two
+cards' 62.6. 11.0 of those are not what they look like (the paragraph on the second card's `dsa_proj_mv` below). The
+weights are **Q6_K**: 210 bytes a block of 256, 0.82 a weight - 2.81 GB read by the first card's mat-vecs a position
+and 2.46 GB by the second's, besides the draft block's and the two heads of 508 MB each.
+
+**The cause.** The twin's `mv_kernel_t<14>` (the one-column Q6_K job; the engine's dense jobs are all of type 14 - at
+the door's entry, under the debugger: the projections 4096 to 8192, the outputs, the dense FFN, the attention
+projections, the shared experts, the head 4096 to 154880) has a lane read its own slice of every block: four bytes of the
+low nibbles and four of the high bits as two 16-bit loads each, two scale bytes, a half, and for each of the slice's two
+terms four activation bytes and a half. Every load of the row is 32 addresses 4 to 64 bytes apart: nine sectors for 210
+bytes. The head's 508 MB read at 226 GB/s (2303 us) and the three projections of 8192 rows x 4096 (82.5 MB) at 362 us a
+layer on the second card. The card reads 508 GB/s at the pins and a coalesced row of real bytes at about 430.
+
+**A wrong reading cost most of the day, and is the reason the first kernel was not this one.** The ninth field of a
+line of the pack's `index.txt` was read as the tensors' type: `8`. It is not a type code. On that a Q8_0 kernel was
+written, checked bit for bit against the twin's `mv_kernel_t<8>` on 252 shapes and timed at 1.16 to 1.41x it; the
+engine built with it measured the same with its setting on and off (475 against 484 us a `kda_proj_mv` layer), its
+door declining all 400 batches the debugger saw. The model's shards say Q6_K for `blk.44.attn_output.weight` and
+`blk.44.ffn_gate_shexp.weight`, and the engine's own line (3.53 GB of dense weights on the first card) is a Q6_K
+total. The Q8_0 kernel is out of the tree: nothing Maya-M runs reaches it.
+
+**The kernel** (`sycl/native/mv_q6.cpp`, a row a warp, the door `mv_q6()` in `sycl_mv_q6.hpp` asked by the twin's `mv`
+before its own kernel, `MAYA_SYCL_MV_Q6=0` keeps the twin's). The lane keeps the twin's slice of every block (its 8
+weights, ascending) and the sums in the twin's order, so the output is the twin's bit for bit. The slice's fields are
+loaded where they lie: the low nibbles a lane an aligned word (the 32 lanes cover the block's 128 bytes once), the high
+bits a word two lanes share, the scales and the block's scale bytes inside the block's last sector. A block is 210 bytes,
+so every other block of a row starts two bytes past a word boundary; there the lane loads the aligned word holding the
+top of its field and takes the bottom from a neighbour's by one shift of the sub-group (a 32-bit load off its alignment
+is not an option on this card). Three findings made the rate:
+- the signed values as the twin's form for the cards without dp4a makes them, `(q + 0x60) ^ 0x80` a byte: the same
+  integers as the per-byte saturating subtract of 32, two operations in place of the helper's conversions. The helper kept
+  the kernel at 1.26x the twin's; this form 1.65x;
+- the twin's `sumf += d8 * (...)` is one statement, and the port's flags let the compiler fuse it: the kernel writes the
+  fused multiply-add itself there, and keeps the block's product and the row's sum separate, as the twin's are. Separate
+  operations in that term differed in the low bits of a third of the rows;
+- two blocks an iteration (a block at a word boundary, then one two bytes past it): 1.65 to 1.67x. An 8-byte load for the
+  two scales was 0.4x (two bytes off its alignment every other block); two 16-bit loads in place of the word and the
+  shift 1.49x.
+
+**Measured beside the twin's kernel in one process** (random blocks with the blocks' layout, one Arc Pro B60, the port's
+own source against the twin's kernel copied beside it): the head, 154880 rows x 4096 (508 MB), 2303 against 1376 us (226
+against 378 GB/s), 1.67x; 4096 x 12288 (the dense FFN), 234 against 130, 1.80x; 1536 x 16384 (the attention's second
+projection), 208 against 116, 1.79x.
+**In the engine** (Maya-M on two B60s with an MI50 beside each, the layers split at 24, `--parallel 2`, the engine's own
+profile, 420 tokens of a list of integers, two runs each interleaved, the setting off and on; the two runs agree to a
+hundredth of a millisecond): the dense marks a position on the first card 14.5 against 10.5 ms, on the second 11.7 against
+8.5 besides the draft block's mark (the next paragraph): 7.2 ms of kernel time less a token, 27% of the dense products'.
+A layer on the first card: the linear-attention projections 434 against 299 us, their output 157 against 128, the
+attention's output 240 against 173, its first projection 107 against 75, the dense layers' gate and up 349 against 233,
+their down 183 against 129; the router and the shared experts' mat-vec 79 against 61 us. The card's stream a position:
+27.9 against 24.0 ms on the first card, 34.7 against 33.7 on the second. The parity program, each card alone, the same
+three projections in one batch: 368 against 247 us on the first card, 508 against 331 on the second (1.49 and 1.53x), the
+head 2365 against 1457 and 2440 against 1469 (1.62 and 1.66x). In the engine both kernels run about a fifth slower than
+in that program on the same shapes; by the trace the port's kernel itself takes 235 us on that batch in the engine (352
+GB/s), and the mark's 249 us also holds the twin's kernel for the three small BF16 jobs of the same batch.
+**Unprofiled, three runs each interleaved, the same engine:** 39.64 against 35.43 ms a token by the engine's clock (the
+runs 39.61 to 39.69 and 35.41 to 35.60), 25.2 against 28.2 tokens/s; 417 of 418 drafts accepted in every run. The stream
+gained 7.2 ms of kernel time and the token 4.2 ms: the two cards run one behind the other and the second one idles 2.2 ms
+longer.
+
+**The second card's `dsa_proj_mv` is not a stall of the projections, and it is not all the projections'.** The mark was
+read as a wait of 2.3 ms before each of that card's five attention layers (10.4 of its 38.9 ms a position). Three
+readings were tried and measured away on the engine from before, each profiled: the drafter's staging copy to the host
+(its staging in card memory, `MAYA_GLM_DFLASH_GPU_STAGE=1`: the mark 12.1 ms a token, as before); the draft queued from a
+thread of its own (`MAYA_GLM_DFLASH_AHEAD=0`: 11.4); drafting off (`MAYA_GLM_NO_SPEC=1`), which leaves the fast path
+altogether - the host reads the experts from RAM, 303.5 ms a token against 56.8 - and so compares nothing. The trace under
+l0shim, read at the card's clock (52.08 ns a tick; read as nanoseconds it is 52 times too fast), shows the round on that
+card: **one** trunk position (21 layers and its vocabulary head), then the draft block's step, a whole attention layer with
+its own experts and its own pass through the whole head. The draft block (the NextN block, layer 45) sits on the tail card,
+is an attention layer, and its step calls the trunk's `fast_dsa`, which sets the same mark. So of the mark's 11.0 ms a
+position the trunk's five layers are 0.35, and the rest is the block's mark: it begins where the position's last mark ended
+and carries what runs on the stream up to the block's projections - the position's head (2.26 ms in the twin's kernel by the
+trace), the argmax, the block's embedding, its input kernel and its projection, about 2.7 ms of work - and the stream's idle
+while the host is behind. A profiled round is 42% longer than one without the profile (56.8 against 39.8 ms a token), and
+the difference lands here: about 8 of the 10.7 ms the block's mark shows a round. Nothing waits in a kernel there. The
+depth is one draft a round by the engine's own account (418 drafts, 417 accepted, on this prompt), one token a trunk
+position (404 to 406 positions for 420), and a faster decode on this setup is a round with less in it (two whole heads a
+round on the tail card; the tail's layers wait for the first card's hop; the profile's stream time covers about three
+fifths of a profiled round), not a shorter mark. The block's two heads and its projections are Q6_K too: the kernel takes
+them with the trunk's. With the kernel on the trunk's work in that mark fell with the rest and the mark grew: 9.4 against
+11.6 ms a position, 2.2 ms more idle while the host is behind, so the second card's stream gains 1.0 ms a position where
+its kernel time fell by 3.2.
+**Verified.**
+- `mv_q6_parity`, each card alone, on the tree's build: 280 shapes of one job and three batches of three bit for bit the
+  twin's kernel's, the output buffer moved, the door's word held (a job of 384 inputs and a Q8_0-typed job declined with
+  `done` untouched and the others of their batch taken; the setting at 0: nothing taken; a skip flag of 1: nothing launched,
+  the job marked done); passed with 0 failures on both cards. The program's first run died in its last check - a flag of
+  mine allocated on the device and read on the host by the door - after its 280 shapes had passed without a printed line;
+  fixed, the program built again in 789 s, the engine untouched.
+- Teacher-forced, the engine, 600 positions of a passage: the logits with the kernel off, on, off and on - 0 bits and 0
+  argmaxes different in every run, KL 0; the kernel's line in the engine's log in the two on runs only.
+- The known-answer patterns against the engine from before the goal: 11 of 15 on both, the same 11, the same text in all
+  11, none lost, none gained (the four both fail are the reference's own: remainder-2027-by-7, change-word-problem,
+  count-primes-10-to-30, count-fruits).
+- The tool: its pass over every twin changes 0 files; its 171 tests pass. A whole build of `build-sycl-aot` from the
+  changed header: exit 0, 0 errors, 1811 s - the engine, DeepSeek's engine and every test program relinked.
+- The port's card tests: green on each card - the pipeline's three selftests, `mv_q6_parity` alone again (0 failures; the
+  three projections 1.47 and 1.55x the twin's kernel, the head 1.62 and 1.58x), the port's label of 16 tests 16 of 16,
+  DeepSeek's three of 3.
+
+**Not done.**
+- Half of the dense marks' stream time is not there to take, and the target of the day's work was read off two wrong
+  numbers (Q8_0, 508 GB/s): the marks went from 35.6 to 30.6 ms a token, 14%. What is left in them with the kernel on:
+  19.0 ms of kernel time a token, 5.27 GB of weights at about 277 GB/s on average. The kernel's duration in the engine
+  (the trace of the final engine): about 13 us a launch and 372 GB/s - 82.6 MB in 235 us, the head's 508 MB in 1379 us.
+- The kernel reads at 378 GB/s against the 420 to 445 of a plain coalesced stream, and the rest of that gap is not to be
+  had from its schedule (the bench, the head's shape, one process each): the same loads with the arithmetic taken out
+  read at 381 to 385; issuing both blocks' loads before either is computed made it slower (1519 us, and 1548 with four
+  blocks, against 1375), and a copy that only carries those extra paths ran at 1499. All bit for bit the twin's. A block
+  is 210 bytes, seven sectors; at the stream's rate less the sector overhead that is about where the kernel stands.
+- What a round holds on the tail card, the card that sets the pace (the same trace): about 24 ms of kernel time - the
+  port's dense kernel 11.0 ms, the twin's for the small BF16 jobs 0.5, the card's own experts 7.0, a spin-wait for the
+  host 1.7, the attention about 3 - in a token of 35.4 ms: about 11 ms a round is no kernel's work, the spin-wait kernels
+  for the host and the helper (`moe_cpu_wait` and the like: about 4.5 ms a position by the profile) and the gaps between
+  launches. The engine's own counter is no guide: an unprofiled run of the final engine with the engine's fdinfo sampled
+  four times a second (`busy.py`) reads one card's compute engine 100% busy and the other's 92 to 96% through the decode,
+  the first of them with kernel work for under half of each token. The dense products are 11.0 of those 24 ms; the rest
+  of the token is not theirs.
+- The pipelined draft is what keeps the two cards busy at once (the head card runs position q+2 on the draft token while
+  the tail finishes q+1), so one token a trunk position is its design. Its price on the tail card is the draft block's
+  step: a whole attention layer and a second pass through the whole head (508 MB, 1.39 ms a round). Maya's `fast_mtp`
+  drafts over a draft vocabulary (the head's rows for 64% of it, fewer by `MAYA_GLM_MTP_DRAFT_VOCAB=<K>`) on three or
+  more parts and on one GPU; on a two-part split the pipelined decode asks for nothing and the draft reads the whole
+  head. Not changed here: the engine's rule, not a kernel's.
+- The first card's `kda_proj_mv` moved between 314 and 495 us a layer from run to run with the same kernel (the card's
+  clock): comparisons are within one run.
+

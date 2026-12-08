@@ -353,6 +353,14 @@ if(MAYA_SYCL_ENGINE)
   target_link_libraries(maya_sycl_kda PUBLIC maya_sycl_includes maya_sycl_build)
   target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_kda)
 
+  # --- maya_sycl_mv: the one-column Q6_K mat-vec read in coalesced loads -----------------------------------------
+  # The port's kernel for mv's one-column Q6_K jobs (native/mv_q6.cpp), asked for before the twin's mv launches its
+  # own kernel: with MAYA_SYCL_MV_Q6=1 (the default) a job the door takes is marked done and the rest go to the
+  # twin's kernel.
+  add_library(maya_sycl_mv STATIC native/mv_q6.cpp)
+  target_link_libraries(maya_sycl_mv PUBLIC maya_sycl_includes maya_sycl_build)
+  target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_mv)
+
   maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
   add_library(maya_sycl_spec STATIC ${_spec})
   target_include_directories(maya_sycl_spec PUBLIC ${MAYA_ROOT}/include)
@@ -556,5 +564,14 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(kda_chunk_parity PRIVATE maya_sycl_kda)
     add_test(NAME kda_chunk_parity COMMAND kda_chunk_parity)
     set_tests_properties(kda_chunk_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    # The one-column Q6_K mat-vec's (native/mv_q6.cpp): against the twin's mv_kernel_t<14>, bit for bit, over the row
+    # lengths and widths the engine's dense products have, one job and three in a batch; then the door's word and its
+    # skip flag; then its rate against the twin's on two of the engine's shapes.  It needs a GPU and no model.
+    add_executable(mv_q6_parity tests/mv_q6_parity.cpp)
+    target_link_libraries(mv_q6_parity PRIVATE maya_sycl_kernels)
+    add_test(NAME mv_q6_parity COMMAND mv_q6_parity)
+    set_tests_properties(mv_q6_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
   endif()
 endif()

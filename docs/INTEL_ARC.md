@@ -99,7 +99,8 @@ The port reads Maya's settings as the CUDA build does, and a few of its own; eac
 `MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16` (the dequantizer to FP16 in its fast shape), `MAYA_SYCL_ATTN_XMX` (the prompt's
 attention on the matrix units, off by default), `MAYA_SYCL_COPY_LANE` (the prompt's expert copies beside the kernels on
 the card's copy engine, off by default), `MAYA_SYCL_KDA_CHUNK` (the linear-attention layers' recurrence over a chunk of
-tokens at a time on the prompt path, off by default),
+tokens at a time on the prompt path, off by default), `MAYA_SYCL_MV_Q6` (the decode path's one-column Q6_K mat-vecs, the type of
+Maya-M's dense weights, in the port's kernel, on by default: `0` keeps the twin's kernel),
 `MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
@@ -258,6 +259,13 @@ None of the three is reached by the port's defaults. What bounds each, by measur
   against 11.7 / 236 / 546. With maya's BF16 route too: on the x8 card 11.8 / 227 / 561 (one of its three 8K prompts
   stalled at 16301 ms, the others at 14070 and 14090), on the x4 card 9.9 / 93 / 327, against 10.1 / 92 / 321 with the
   ring alone.
+- **The decode token's dense products: the one-column Q6_K mat-vec read in coalesced loads** (on by default;
+  `MAYA_SYCL_MV_Q6=0` keeps the twin's kernel). The fast decode path's dense mat-vecs (`kda_proj_mv`, `kda_out_mv`,
+  `dsa_proj_mv`, `dsa_q_mv`, `dsa_out_mv`, `dense_gu_mv`, `dense_down_mv`, `router_shexp_mv`) are Q6_K on Maya-M and read
+  at 226 GB/s in the twin's kernel: each of a lane's eleven loads a block touches nine 32-byte sectors for a few bytes.
+  The port's kernel (`sycl/native/mv_q6.cpp`) reads each row coalesced, 378 GB/s, and gives the same bits (`mv_q6_parity`). In the engine on two B60s with an MI50 beside each, the dense mat-vecs'
+  kernel time a token 26.2 against 19.0 ms (the engine's own profile); the linear-attention projections 434 against
+  299 us a layer on the first card; a decode 28.2 against 25.2 tokens/s.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes

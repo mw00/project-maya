@@ -11,6 +11,7 @@
 #include "maya/sycl_math.hpp"
 #include "maya/sycl_doorbell.hpp"
 #include "maya/sycl_queue.hpp"
+#include "maya/sycl_mv_q6.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
@@ -8352,6 +8353,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
     constexpr int kTyped[] = {14, 8, 12, 13};
     bool done[kMaxMvJobs] = {};
     ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves
+    maya::gpuport::mv_q6(jobs, n, done, g_skip, s);   // the port's kernel for the one-column Q6_K jobs takes them
     // EXL3 weights (w: an exl3::Mat): their own kernels, F32 input when the job has it, else the q8_1 - a job of
     // several columns (a verify window's tokens) as one EXL3 job a column
     if (!exl3_jobs(jobs, n, 0, done, s)) return false;

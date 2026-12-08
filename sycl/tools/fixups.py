@@ -990,7 +990,8 @@ HEADERS = (("maya/sycl_math.hpp", r"maya::gpuport::(?:fadd_rn|fsub_rn|fmul_rn|fd
            ("maya/sycl_compiled_out.hpp", r"maya::gpuport::compiled_out(?:<[^>]+>)?\("),
            ("maya/sycl_blas.hpp", r"maya::gpuport::gemm_batch_interleaved\("),
            ("maya/sycl_attn.hpp", r"maya::gpuport::prompt_attn_xmx\("),
-           ("maya/sycl_kda_chunk.hpp", r"maya::gpuport::kda_rec_chunked\("))
+           ("maya/sycl_kda_chunk.hpp", r"maya::gpuport::kda_rec_chunked\("),
+           ("maya/sycl_mv_q6.hpp", r"maya::gpuport::mv_q6\("))
 def bring_headers(s):
     # The block right after the tool's own include holds the helpers' in the table's order, whatever order they were
     # added in: a rule added later met a tree where the others stood already, and two adjacent #include lines came out
