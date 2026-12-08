@@ -3,7 +3,8 @@
 # qwen4moe: Qwen4-35B-A3B in FITQ
 
 FITQ is a quant format of its own kind, not a GGUF. maya-qwen4moe reads it in place, beside the GGUF quants, with the
-same engine, the same server and the same settings page.
+same engine, the same server and the same settings page. **FITQ-4.0bpw is Maya's recommended Qwen4 quant:** the setup's
+model list and the Models page show it first, and it is pre-selected wherever your PC's memory and disk hold it.
 
 ## What it is
 
@@ -32,6 +33,12 @@ same engine, the same server and the same settings page.
 | n-gram table | 10.6 GB, read in place from the file on the host, never copied to a GPU |
 
 ## How to get it
+
+`./maya.sh --setup` (Windows: `maya.cmd --setup`) lists Qwen4-35B-A3B first and, inside it, FITQ-4.0bpw first. It is
+pre-selected when the fit planner places it in your VRAM and RAM (or unified memory, or the CPU's RAM) with nothing read
+from the drive, and the disk has room for what is still to download. On a PC with less, it stays first in the list and
+the GGUF quant that fits is pre-selected instead, so the recommendation always loads. The decision uses only what your
+PC reports (each GPU's memory, the RAM, the free disk); `--check` prints it.
 
 The setup downloads it from Maya's own Hugging Face repo, `peasantsmith/Qwen4-35B-A3B-FITQ`, pinned by revision,
 size and sha256 (`tools/qwen4/download.json`, section `"fitq"`). Only the files the engine reads are downloaded; the
@@ -62,8 +69,9 @@ The fit planner places it like any Qwen4 quant (`tools/qwen4moe_fit.py --quant F
 | No usable GPU | on the CPU |
 
 Plan on about 32 GB of RAM beside the card for the n-gram table, the token embedding and the experts a small card
-cannot hold. NVIDIA from the V100 (Linux and Windows), AMD Radeon (HIP), Intel Arc B-series (SYCL, text only for now,
-as for the GGUF quants) and the CPU.
+cannot hold. NVIDIA from the V100 (Linux and Windows; RTX 30 and newer use their 8-bit tensor cores), AMD Radeon (HIP),
+Intel Arc (SYCL, text only for now, as for the GGUF quants) and the CPU. Every kernel size comes from what the card
+reports (its compute units, cache, shared memory and matrix units), not from a list of cards.
 
 ## What works as for the GGUF quants
 
@@ -81,7 +89,7 @@ as for the GGUF quants) and the CPU.
 | `MAYA_Q4_GPU_FITQ_FAST=0` | GPU: the exact path without `--repeatable` (the 8-bit fast path is the default) |
 | `MAYA_Q4_GPU_SCALE`, `MAYA_Q4_GPU_N_SM_OVERRIDE` | the same hardware-scaling switches as for the GGUF quants |
 | `--drafting off` | no drafting (plain decoding) |
-| `MAYA_QWEN4_FITQ=1` | lists the FITQ quant in the setup's picker and on the Models page while it is not yet offered by default |
+| `--qwen4moe-quant <name>` | another quant than the recommended one |
 
 ## Not offered
 

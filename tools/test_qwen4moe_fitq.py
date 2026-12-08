@@ -646,6 +646,23 @@ class FakeInstall(TempDir):
         self.assertEqual(self.maya.qwen4_hidden(own / "model.fitq"), 2048)
 
 
+class Docs(unittest.TestCase):
+    """The README's Qwen4 row names the FITQ quant first, with no speeds; docs/qwen4moe/FITQ.md says how it is
+    recommended and names no PC of ours."""
+
+    def test_readme_and_docs(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        row = next(line for line in readme.splitlines() if "qwen4-fitq-4.0bpw" in line)
+        self.assertLess(readme.index("qwen4-fitq-4.0bpw"), readme.index("qwen4-ud-q4_k_xl"))
+        self.assertIn(REPO, row)
+        self.assertNotIn("tok/s", row)
+        doc = (ROOT / "docs" / "qwen4moe" / "FITQ.md").read_text(encoding="utf-8")
+        for want in ("recommended", "qwen4-fitq-4.0bpw", "--repeatable", "MAYA_Q4_GPU_FITQ_FAST"):
+            self.assertIn(want, doc)
+        for never in ("V100 32", "Jupiter", "Uranus", "Sun", "8065S", "B580", "tok/s"):
+            self.assertNotIn(never, doc)
+
+
 # ------------------------------------------------------------------------------------------------ the server
 class TrainedContext(TempDir):
     """serve/server.py start_trained_context: a Qwen4 config's trained context, read from the file it serves - before
