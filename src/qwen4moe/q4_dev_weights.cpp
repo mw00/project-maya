@@ -504,6 +504,19 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         p.ple_scale     = w.ple_scale;
     }
 
+    // ---- load-time dense INT8 (MAYA_Q4_GPU_DENSE8=on, default off): mark eligible raw 2-D BF16 tensors and
+    // update their device byte budget before placement so VRAM budgeting reflects the halved footprint.
+    if (opt.dense8) {
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && !e.is_fitq() && e.t != nullptr && e.t->type == q4::T_BF16 &&
+                e.t->n_dims >= 2 && e.t->ne[0] > 0 && (e.t->ne[0] % 128) == 0 && e.t != w.tok_embd &&
+                e.t != w.output && e.t != w.mtp_output && e.t != w.mtp_tok_embd) {
+                e.dense8 = true;
+                e.bytes  = (uint64_t) e.t->nrows() * q4_i8g128_row_bytes(e.t->ne[0]);
+            }
+        }
+    }
+
     // ---- the types the device decoders read
     for (const q4w_tensor & e : p.tensors) {
         if (e.kind == q4w_kind::raw && !device_type(e.t->type)) {
@@ -1043,6 +1056,75 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     }
                     continue;
                 }
+                if (e.dense8) {
+                    const int64_t  nrows = e.t->nrows();
+                    const int64_t  n_in  = e.t->ne[0];
+                    const int64_t  ng    = n_in / 128;
+                    const uint64_t rb    = q4_i8g128_row_bytes(n_in);
+                    std::vector<uint8_t> qbuf((size_t) ((uint64_t) nrows * rb), 0u);
+                    const uint16_t *     src = reinterpret_cast<const uint16_t *>(e.t->data);
+                    auto quant_range = [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const uint16_t * srow = src + r * n_in;
+                            uint8_t *        drow = qbuf.data() + (uint64_t) r * rb;
+                            int8_t *         qptr = reinterpret_cast<int8_t *>(drow);
+                            float *          sptr = reinterpret_cast<float *>(drow + n_in);
+                            for (int64_t g = 0; g < ng; ++g) {
+                                float vals[128];
+                                float mx = 0.0f;
+                                for (int i = 0; i < 128; ++i) {
+                                    uint32_t u = (uint32_t) srow[g * 128 + i] << 16;
+                                    float    v = 0.0f;
+                                    std::memcpy(&v, &u, 4);
+                                    if (!std::isfinite(v)) {
+                                        v = 0.0f;
+                                    }
+                                    vals[i] = v;
+                                    const float av = std::fabs(v);
+                                    if (av > mx) {
+                                        mx = av;
+                                    }
+                                }
+                                if (mx == 0.0f) {
+                                    sptr[g] = 0.0f;
+                                    std::memset(qptr + g * 128, 0, 128);
+                                } else {
+                                    const float scale = mx / 127.0f;
+                                    const float inv   = 127.0f / mx;
+                                    sptr[g]           = scale;
+                                    for (int i = 0; i < 128; ++i) {
+                                        float q = std::nearbyintf(vals[i] * inv);
+                                        if (q > 127.0f) {
+                                            q = 127.0f;
+                                        } else if (q < -127.0f) {
+                                            q = -127.0f;
+                                        }
+                                        qptr[g * 128 + i] = (int8_t) (int) q;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+                    const int      nt = (nrows >= 256 && hw > 1u) ? (int) std::min<unsigned>(hw, 16u) : 1;
+                    if (nt == 1) {
+                        quant_range(0, nrows);
+                    } else {
+                        std::vector<std::thread> pool;
+                        pool.reserve((size_t) nt);
+                        for (int ti = 0; ti < nt; ++ti) {
+                            const int64_t r0 = (nrows * ti) / nt;
+                            const int64_t r1 = (nrows * (ti + 1)) / nt;
+                            pool.emplace_back(quant_range, r0, r1);
+                        }
+                        for (auto & th : pool) {
+                            th.join();
+                        }
+                    }
+                    e.dptr = take(d, e.bytes);
+                    st.put(e.dptr, qbuf.data(), e.bytes);
+                    continue;
+                }
                 e.dptr = take(d, e.bytes);
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
@@ -1134,6 +1216,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         v.fitq               = e->dfitq;
         if (e->dptr != nullptr) {
             v.data = e->dptr;
+            if (e->dense8) {
+                v.type      = q4::T_I8G128;
+                v.row_bytes = q4_i8g128_row_bytes(v.n_in);
+            }
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
         }

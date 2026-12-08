@@ -1962,6 +1962,329 @@ inline bool q4g_dec_bf16_v2_swiglu_supported(const q4a_mm & a, const float * shg
     return smem_per_block == 0 || lds <= smem_per_block;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// Dense 8-bit group-128 kernels (T_I8G128, behind MAYA_Q4_GPU_DENSE8=on, OFF by default).
+// Arithmetic rule: exact int32 dot I_g per group of 128 bytes, then fma((float) I_g, sw_g * sx_g, acc) in
+// strictly ascending group order g = 0 .. ng-1. Invariant to T, n_cu, single/multi, and backend.
+
+Q4_DEV float q4d_finite_f32(float v) {
+    const uint32_t u = q4_as_u32(v);
+    return ((u & 0x7f800000u) == 0x7f800000u) ? 0.0f : v;
+}
+
+Q4_DEV float q4d_abs_f32(float v) {
+    return q4_as_f32(q4_as_u32(v) & 0x7fffffffu);
+}
+
+Q4_DEV int32_t q4d_quant_rne_i8(float v) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    float q = rintf(v);
+#else
+    float q = std::nearbyintf(v);
+#endif
+    if (q > 127.0f) {
+        q = 127.0f;
+    } else if (q < -127.0f) {
+        q = -127.0f;
+    }
+    return (int32_t) q;
+}
+
+Q4_DEV uint32_t q4d_pack4_i8(float v0, float v1, float v2, float v3, float inv) {
+    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) q4d_quant_rne_i8(v0 * inv);
+    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) q4d_quant_rne_i8(v1 * inv);
+    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) q4d_quant_rne_i8(v2 * inv);
+    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) q4d_quant_rne_i8(v3 * inv);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// Quantise x[T][n_in] floats into T_I8G128 row layout (n_in int8 codes + ng float scales, 16-byte aligned).
+// Grid: (n_in / 128, ceil(T / 8)), NT = 256 (8 x 32-lane sub-groups, zero LDS, zero barriers).
+template <int NT>
+Q4_DEV void q4k_quant_i8g128(const q4_item & it, const float * x, int32_t ldx, int32_t T, int32_t n_in,
+                             uint8_t * y, uint64_t row_bytes) {
+    static_assert(NT == 256, "q4k_quant_i8g128: NT is 256");
+    const int tid    = it.tid();
+    const int g32    = tid >> 5;
+    const int lane32 = tid & 31;
+    const int g      = it.bx();
+    const int t      = it.by() * 8 + g32;
+    if (t >= T) {
+        return;
+    }
+    const float * xr  = x + (int64_t) t * ldx + g * 128 + 4 * lane32;
+    const bool    a16 = ((uintptr_t) xr & 15u) == 0u;
+    float         v0, v1, v2, v3;
+    q4d_ld4_xg(xr, a16, v0, v1, v2, v3);
+    v0 = q4d_finite_f32(v0);
+    v1 = q4d_finite_f32(v1);
+    v2 = q4d_finite_f32(v2);
+    v3 = q4d_finite_f32(v3);
+    float mx = q4_max(q4_max(q4d_abs_f32(v0), q4d_abs_f32(v1)), q4_max(q4d_abs_f32(v2), q4d_abs_f32(v3)));
+    Q4_UNROLL
+    for (int off = 16; off >= 1; off >>= 1) {
+        mx = q4_max(mx, q4_shfl_xor(it, mx, off));
+    }
+    const float    sc   = mx / 127.0f;
+    const float    inv  = mx > 0.0f ? (127.0f / mx) : 0.0f;
+    const uint32_t pack = q4d_pack4_i8(v0, v1, v2, v3, inv);
+    uint8_t *      yr   = y + (uint64_t) t * row_bytes;
+    reinterpret_cast<uint32_t *>(yr)[g * 32 + lane32] = pack;
+    if (lane32 == 0) {
+        reinterpret_cast<float *>(yr + n_in)[g] = sc;
+    }
+}
+
+// One 32-lane sub-group per row (4 groups x 8 lanes/group = 512 weights/pass), software-pipelined 16B weight loads,
+// exact int32 group dot products reduced by 3 XOR shuffles, strictly ascending FMA order via 6 portable XOR shuffles.
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128(const q4_item & it, const q4a_mm & a, const uint8_t * xq, uint64_t xq_rb, int bx0 = 0) {
+    static_assert(NT == 64 || NT == 128 || NT == 256, "q4k_dec_i8g128: NT is 64, 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_i8g128: TC is 1, 2, 4 or 8");
+    constexpr int   R      = NT / 32;
+    const int       tid    = it.tid();
+    const int       w32    = tid >> 5;
+    const int       lane32 = tid & 31;
+    const int       g4     = lane32 >> 3;
+    const int       l8     = lane32 & 7;
+    const int       r      = (it.bx() - bx0) * R + w32;
+    const uint8_t * base   = q4d_expert(a.w, 0);
+    const bool      live   = base != nullptr && r < a.w.n_out;
+    const int       n_in   = a.w.n_in;
+    const int       ng     = n_in >> 7;
+    const uint8_t * wrow   = live ? (base + (uint64_t) r * a.w.row_bytes) : nullptr;
+    const float *   wsc    = live ? reinterpret_cast<const float *>(wrow + n_in) : nullptr;
+
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    auto process_pass = [&](const q4f_w4 & wv, float sw, int g) {
+        const bool ok = live && g < ng;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            int32_t idot = 0;
+            float   sc   = 0.0f;
+            if (ok && (TC == 1 || t < a.T)) {
+                const uint8_t * xr = xq + (uint64_t) t * xq_rb;
+                const q4f_w4    xv = q4d_ld16_g(xr + g * 128 + l8 * 16);
+                idot               = q4_dp4a((int) wv.v[0], (int) xv.v[0], idot);
+                idot               = q4_dp4a((int) wv.v[1], (int) xv.v[1], idot);
+                idot               = q4_dp4a((int) wv.v[2], (int) xv.v[2], idot);
+                idot               = q4_dp4a((int) wv.v[3], (int) xv.v[3], idot);
+                sc                 = sw * reinterpret_cast<const float *>(xr + n_in)[g];
+            }
+            idot = idot + q4_shfl_xor(it, idot, 4);
+            idot = idot + q4_shfl_xor(it, idot, 2);
+            idot = idot + q4_shfl_xor(it, idot, 1);
+            const float f0 = (float) idot;
+            const float s0 = sc;
+            const float f1 = q4_shfl_xor(it, f0, 8);
+            const float s1 = q4_shfl_xor(it, s0, 8);
+            const float f2 = q4_shfl_xor(it, f0, 16);
+            const float s2 = q4_shfl_xor(it, s0, 16);
+            const float f3 = q4_shfl_xor(it, f1, 16);
+            const float s3 = q4_shfl_xor(it, s1, 16);
+            if (lane32 == 0) {
+                acc[t] = q4_fma(f0, s0, acc[t]);
+                acc[t] = q4_fma(f1, s1, acc[t]);
+                acc[t] = q4_fma(f2, s2, acc[t]);
+                acc[t] = q4_fma(f3, s3, acc[t]);
+            }
+        }
+    };
+
+    if (ng > 0) {
+        q4f_w4 w_cur{};
+        float  sw_cur = 0.0f;
+        if (live && g4 < ng) {
+            w_cur  = q4d_ld16_g(wrow + g4 * 128 + l8 * 16);
+            sw_cur = wsc[g4];
+        }
+        int gb = 0;
+        for (; gb + 4 < ng; gb += 4) {
+            q4f_w4    w_nxt{};
+            float     sw_nxt = 0.0f;
+            const int gn     = gb + 4 + g4;
+            if (live && gn < ng) {
+                w_nxt  = q4d_ld16_g(wrow + gn * 128 + l8 * 16);
+                sw_nxt = wsc[gn];
+            }
+            process_pass(w_cur, sw_cur, gb + g4);
+            w_cur  = w_nxt;
+            sw_cur = sw_nxt;
+        }
+        process_pass(w_cur, sw_cur, gb + g4);
+    }
+
+    if (live && lane32 == 0) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                q4k_mm_store<q4::T_I8G128>(a, r, t, acc[t]);
+            }
+        }
+    }
+}
+
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128_multi(const q4_item & it, const q4a_mm & a, const q4a_mm & b, const q4a_mm & c,
+                                 const q4a_mm & d, const uint8_t * xq, uint64_t xq_rb, int s0, int s1, int s2) {
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_i8g128<NT, TC>(it, a, xq, xq_rb, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_i8g128<NT, TC>(it, b, xq, xq_rb, s0);
+    } else if (bx < s0 + s1 + s2) {
+        q4k_dec_i8g128<NT, TC>(it, c, xq, xq_rb, s0 + s1);
+    } else {
+        q4k_dec_i8g128<NT, TC>(it, d, xq, xq_rb, s0 + s1 + s2);
+    }
+}
+
+// Fused SwiGLU + in-LDS T_I8G128 quantisation + shared-expert down GEMV (zero global B_SHACT traffic).
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128_swiglu(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * shgu,
+                                  int32_t ld_shgu) {
+    static_assert(NT == 128 || NT == 256, "q4k_dec_i8g128_swiglu: NT is 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_i8g128_swiglu: TC is 1, 2, 4 or 8");
+    constexpr int   R      = NT / 32;
+    const int       tid    = it.tid();
+    const int       w32    = tid >> 5;
+    const int       lane32 = tid & 31;
+    const int       g4     = lane32 >> 3;
+    const int       l8     = lane32 & 7;
+    const int       r      = it.bx() * R + w32;
+    const uint8_t * base   = q4d_expert(a.w, 0);
+    const bool      live   = base != nullptr && r < a.w.n_out;
+    const int       n_in   = a.w.n_in;
+    const int       ng     = n_in >> 7;
+    const uint64_t  xrb    = q4_i8g128_row_bytes(n_in);
+    const uint8_t * wrow   = live ? (base + (uint64_t) r * a.w.row_bytes) : nullptr;
+    const float *   wsc    = live ? reinterpret_cast<const float *>(wrow + n_in) : nullptr;
+
+    // Phase 0: issue the weight load + scale up front for the single-pass n_in <= 512 case before SwiGLU + quant.
+    q4f_w4 w0{};
+    float  sw0 = 0.0f;
+    if (live && g4 < ng) {
+        w0  = q4d_ld16_g(wrow + g4 * 128 + l8 * 16);
+        sw0 = wsc[g4];
+    }
+
+    // Phase 1: each 32-lane sub-group computes SwiGLU + T_I8G128 quant for its assigned (token, group) into LDS.
+    const int n_tg = a.T * ng;
+    for (int tg = w32; tg < n_tg; tg += R) {
+        const int     t   = tg / ng;
+        const int     g   = tg - t * ng;
+        const int     off = g * 128 + 4 * lane32;
+        const float * gp  = shgu + (int64_t) t * ld_shgu + off;
+        const float * up  = gp + n_in;
+        const float   v0  = q4d_finite_f32(q4x_silu(gp[0]) * up[0]);
+        const float   v1  = q4d_finite_f32(q4x_silu(gp[1]) * up[1]);
+        const float   v2  = q4d_finite_f32(q4x_silu(gp[2]) * up[2]);
+        const float   v3  = q4d_finite_f32(q4x_silu(gp[3]) * up[3]);
+        float         mx  = q4_max(q4_max(q4d_abs_f32(v0), q4d_abs_f32(v1)), q4_max(q4d_abs_f32(v2), q4d_abs_f32(v3)));
+        Q4_UNROLL
+        for (int sh = 16; sh >= 1; sh >>= 1) {
+            mx = q4_max(mx, q4_shfl_xor(it, mx, sh));
+        }
+        const float    sc   = mx / 127.0f;
+        const float    inv  = mx > 0.0f ? (127.0f / mx) : 0.0f;
+        uint8_t *      yr   = lds + (uint64_t) t * xrb;
+        reinterpret_cast<uint32_t *>(yr)[g * 32 + lane32] = q4d_pack4_i8(v0, v1, v2, v3, inv);
+        if (lane32 == 0) {
+            reinterpret_cast<float *>(yr + n_in)[g] = sc;
+        }
+    }
+    q4_sync(it);
+
+    // Phase 2: exact ascending group FMA against LDS-quantised SwiGLU.
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int gb = 0; gb < ng; gb += 4) {
+        const int  g  = gb + g4;
+        const bool ok = live && g < ng;
+        const q4f_w4 wv = (gb == 0) ? w0 : (ok ? q4d_ld16_g(wrow + g * 128 + l8 * 16) : q4f_w4{});
+        const float  sw = (gb == 0) ? sw0 : (ok ? wsc[g] : 0.0f);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            int32_t idot = 0;
+            float   sc   = 0.0f;
+            if (ok && (TC == 1 || t < a.T)) {
+                const uint8_t * xr = lds + (uint64_t) t * xrb;
+                const q4f_w4    xv = q4f_ld16(xr + g * 128 + l8 * 16);
+                idot               = q4_dp4a((int) wv.v[0], (int) xv.v[0], idot);
+                idot               = q4_dp4a((int) wv.v[1], (int) xv.v[1], idot);
+                idot               = q4_dp4a((int) wv.v[2], (int) xv.v[2], idot);
+                idot               = q4_dp4a((int) wv.v[3], (int) xv.v[3], idot);
+                sc                 = sw * reinterpret_cast<const float *>(xr + n_in)[g];
+            }
+            idot = idot + q4_shfl_xor(it, idot, 4);
+            idot = idot + q4_shfl_xor(it, idot, 2);
+            idot = idot + q4_shfl_xor(it, idot, 1);
+            const float f0 = (float) idot;
+            const float s0 = sc;
+            const float f1 = q4_shfl_xor(it, f0, 8);
+            const float s1 = q4_shfl_xor(it, s0, 8);
+            const float f2 = q4_shfl_xor(it, f0, 16);
+            const float s2 = q4_shfl_xor(it, s0, 16);
+            const float f3 = q4_shfl_xor(it, f1, 16);
+            const float s3 = q4_shfl_xor(it, s1, 16);
+            if (lane32 == 0) {
+                acc[t] = q4_fma(f0, s0, acc[t]);
+                acc[t] = q4_fma(f1, s1, acc[t]);
+                acc[t] = q4_fma(f2, s2, acc[t]);
+                acc[t] = q4_fma(f3, s3, acc[t]);
+            }
+        }
+    }
+    if (live && lane32 == 0) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                q4k_mm_store<q4::T_I8G128>(a, r, t, acc[t]);
+            }
+        }
+    }
+}
+
+inline bool q4g_dec_i8g128_supported(const q4a_mm & a) {
+    return a.w.type == q4::T_I8G128 && a.T >= 1 && a.T <= 8 && a.cols == nullptr && a.tiles == nullptr &&
+           a.w.n_out > 0 && a.w.n_in > 0 && (a.w.n_in % 128) == 0 && a.x != nullptr && a.y != nullptr;
+}
+
+inline bool q4g_dec_i8g128_multi_supported(const q4a_mm * a, int n) {
+    if (a == nullptr || n < 2 || n > 4) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!q4g_dec_i8g128_supported(a[i]) || a[i].T != a[0].T || a[i].w.n_in != a[0].w.n_in ||
+            a[i].x != a[0].x || a[i].ldx != a[0].ldx) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool q4g_dec_i8g128_swiglu_supported(const q4a_mm & a, const float * shgu, int32_t ld_shgu,
+                                            size_t smem_per_block = 0) {
+    if (!q4g_dec_i8g128_supported(a) || shgu == nullptr || ld_shgu < 2 * a.w.n_in || a.w.n_in > 1024) {
+        return false;
+    }
+    const size_t lds = (size_t) q4_gemv_tc(a.T) * (size_t) q4_i8g128_row_bytes(a.w.n_in);
+    return smem_per_block == 0 || lds <= smem_per_block;
+}
+
+void q4g_quant_i8g128(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, int32_t n_in, uint8_t * y);
+void q4g_dec_i8g128(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, int n_cu);
+void q4g_dec_i8g128_multi(q4g_stream_t s, const q4a_mm * a, int n, const uint8_t * xq, int n_cu);
+void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
+
 void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu);
 void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
 void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
