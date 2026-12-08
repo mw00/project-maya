@@ -103,7 +103,8 @@ class Bits(unittest.TestCase):
     def test_the_setup_has_the_same_quants(self):
         self.assertEqual(tuple(Q.QWEN4_NAMES.values()), S.QUANT_NAMES)
         self.assertEqual(S.OFFERED, OFFERED)                       # (the 22 it offers: BF16 is not one)
-        self.assertEqual(S.OFFERED, tuple(n for n in S.QUANT_NAMES if n not in S.NOT_OFFERED))
+        self.assertEqual(S.OFFERED, tuple(n for n in S.QUANT_NAMES if n not in S.NOT_OFFERED and n not in S.HELD))
+        self.assertEqual(list(S.HELD), [] if S.FITQ_LIVE else list(S.FITQ_QUANTS))   # (FITQ: until the owner's go)
         self.assertEqual(list(S.NOT_OFFERED), ["BF16"])            # (the one place; its reason is there)
         self.assertTrue(S.NOT_OFFERED["BF16"].strip())
         self.assertEqual(Q.QWEN4_REPO, S.REPO)
@@ -181,9 +182,9 @@ class Names(unittest.TestCase):
         self.assertNotIn("BF16", S.listed(man))
         self.assertEqual(len(S.listed(man)), 26)
         self.assertEqual([n for n in S.QUANT_NAMES if S.quant_parts(S.pinned(man), n)],
-                         [*OFFERED, "BF16"])                                 # (the manifest pins BF16: by name)
+                         [*OFFERED, "BF16", *S.FITQ_QUANTS])     # (the manifest pins BF16 and FITQ: by name)
         pins = S.pinned(man)
-        parts = [p for n in S.QUANT_NAMES for p in S.quant_parts(pins, n)]
+        parts = [p for n in S.QUANT_NAMES if n not in S.FITQ_QUANTS for p in S.quant_parts(pins, n)]
         tables = [S.table_path(pins, t) for t in S.TABLES]
         vision = [S.mmproj_path(pins, v) for v in S.VISION_CHOICES if v != "off"]
         self.assertEqual(len(parts), 47 + 4)           # (22*2 + 3 unsloth + 4 ISTA weight shards)
@@ -191,6 +192,9 @@ class Names(unittest.TestCase):
         self.assertEqual(len(set(parts + tables + vision + [S.mtp_path(pins)])), 59)   # (other pins may follow)
         for name in S.QUANT_NAMES:
             parts = S.quant_parts(pins, name)
+            if name in S.FITQ_QUANTS:                  # (one model.fitq: tools/test_qwen4moe_fitq.py)
+                self.assertEqual([x.rpartition("/")[2] for x in parts], ["model.fitq"], name)
+                continue
             if name in S.SEPARATE_TABLE:
                 self.assertEqual(len(parts), 1, name)
                 self.assertEqual(pins[parts[0]].repo, Q.QWEN4_ISTA_REPO, name)

@@ -732,10 +732,87 @@ def qwen4_signals(header: GGUFHeader, n_layer: int, all_signals: bool = False) -
     return found, probe
 
 
-def detect(path: str | os.PathLike, all_signals: bool = False) -> Detection:
-    """What the GGUF `path` is (one file, or a split model's first part) and which engine runs it, from its header.
-    Never raises for a bad file: it is INVALID, with the reason."""
+FITQ_SIDECARS = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json")
+FITQ_NEEDED = ("tokenizer.json",)    # (the engine's vocabulary comes from it: without it the model cannot run)
+
+
+def _fitq_reader():
+    """tools/qwen4/fitq_table.py (the FITQ header reader), imported by its path."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4")
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fitq_table  # noqa: E402  (standard library only)
+    return fitq_table
+
+
+def fitq_file(path: str | os.PathLike) -> str | None:
+    """The .fitq file a path names: the file itself, or the one .fitq file of a folder (None: none, or two or more -
+    the engine refuses a folder with two as ambiguous)."""
     p = os.fspath(path)
+    if os.path.isdir(p):
+        try:
+            found = sorted(n for n in os.listdir(p) if n.lower().endswith(".fitq") and os.path.isfile(os.path.join(p, n)))
+        except OSError:
+            return None
+        return os.path.join(p, found[0]) if len(found) == 1 else None
+    return p if p.lower().endswith(".fitq") else None
+
+
+def detect_fitq(path: str | os.PathLike) -> Detection:
+    """What a FITQ 1.0 model file is (FITQ is a trellis quant format: one .fitq file in a model folder, its tokenizer
+    files beside it).  A Qwen4 MoE model is QWEN4MOE (the qwen4moe engine reads it in place); a dense one is refused;
+    an incomplete or unreadable file is INVALID.  Never raises."""
+    p = os.fspath(path)
+    det = Detection(p, INVALID, files=[p])
+    try:
+        F = _fitq_reader()
+        hdr = F.read_header(p)
+    except Exception as e:  # noqa: BLE001 - a bad file is INVALID, with the reason
+        det.reason = f"not a FITQ 1.0 model file this reader takes ({_why(e)})"
+        return det
+    d = F.describe(hdr)
+    det.arch = "fitq"
+    det.n_layer, det.n_expert, det.nextn = d["n_layer"], d["n_expert"], int(d["n_mtp"] or 0)
+    det.block_count = (d["n_layer"] or 0) + det.nextn
+    det.has_mtp = bool(d["has_mtp"])
+    folder = os.path.dirname(p) or "."
+    others = [n for n in os.listdir(folder) if n.lower().endswith(".fitq")] if os.path.isdir(folder) else []
+    if len(others) > 1:
+        det.reason = (f"{len(others)} .fitq files in {folder}: a FITQ model folder holds exactly one (the engine "
+                      "refuses the folder as ambiguous)")
+        return det
+    if d["partial"]:
+        det.reason = "an incomplete FITQ file (meta.partial is set): the engine refuses it"
+        return det
+    if not str(d["model_type"] or "").startswith("qwen4"):
+        det.kind = OTHER
+        det.reason = f"a FITQ model of type {d['model_type']!r}, not Qwen4: not decided here"
+        return det
+    det.missing = [os.path.join(folder, n) for n in FITQ_NEEDED if not os.path.isfile(os.path.join(folder, n))]
+    det.files = [p] + [os.path.join(folder, n) for n in FITQ_SIDECARS if os.path.isfile(os.path.join(folder, n))]
+    if not d["n_expert"]:
+        det.kind = DENSE
+        det.reason = "a dense Qwen4 FITQ model (no experts)"
+        return det
+    det.kind, det.family = QWEN4MOE, FAMILY[QWEN4MOE]
+    det.signal, det.signals = "fitq", ["fitq"]
+    codes = ", ".join(f"{c} {n}" for c, n in d["codes"].items())
+    det.reason = ("a FITQ 1.0 model (" + (f"expert codes {codes}; " if codes else "") +
+                  ("its MTP layer and n-gram table inside" if det.has_mtp and d["has_table"] else
+                   "its n-gram table inside" if d["has_table"] else "no n-gram table inside") + ")")
+    if det.missing:
+        det.reason += "; missing beside it: " + ", ".join(os.path.basename(m) for m in det.missing)
+    return det
+
+
+def detect(path: str | os.PathLike, all_signals: bool = False) -> Detection:
+    """What the GGUF `path` is (one file, or a split model's first part) and which engine runs it, from its header;
+    a FITQ model (a .fitq file, or its folder) by detect_fitq.  Never raises for a bad file: it is INVALID, with the
+    reason."""
+    p = os.fspath(path)
+    fq = fitq_file(p)
+    if fq is not None or (os.path.isfile(p) and _starts_fitq(p)):
+        return detect_fitq(fq or p)
     try:
         h = GGUFHeader(p)
     except Exception as e:  # noqa: BLE001 - a bad file is INVALID (GGUFError, OSError; a reader bug is named too)
@@ -823,12 +900,21 @@ def _subfolders(path: str) -> list[str]:
         return []
 
 
+def _starts_fitq(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"FITQ"
+    except OSError:
+        return False
+
+
 def _scan_folder(path: str, all_signals: bool) -> list[Detection]:
     try:
         names = sorted(n for n in os.listdir(path) if n.lower().endswith(".gguf"))
+        fitq = sorted(n for n in os.listdir(path) if n.lower().endswith(".fitq"))
     except OSError:
         return []
-    out = []
+    out = [detect_fitq(os.path.join(path, fitq[0]))] if fitq else []   # (two or more: INVALID, as the engine says)
     for name in names:
         full = os.path.join(path, name)
         m = SPLIT_RE.match(name)
