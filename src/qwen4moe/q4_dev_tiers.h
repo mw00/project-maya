@@ -132,6 +132,16 @@ class q4_expert_tiers {
     // pinned mapped host memory the device reads in place (the KV pages in RAM); freed with the tiers
     void * map_alloc(uint64_t bytes);
 
+    // The CPU lane's view of the tables (q4_dev_lane_fitq.h): a FITQ expert tensor has a second device table in
+    // the plan (q4w_tensor::lane_dtable), kept equal to the first but with the RAM tier's entries empty. A step
+    // that hands that table to the kernels leaves the RAM-held experts to the host (an empty entry is "not on this
+    // device": the kernels skip the slot and the down pass reads its row from the lane buffer), while a step that
+    // hands them the first table has the device read those experts from host memory. lane_table() is the second
+    // table of `table` (nullptr when the tensor has none, or for a table that is not of these tiers); tier() is
+    // where expert e of planned layer il lives; for a RAM-tier expert, expert() is also its host address.
+    const void * lane_table(const void * table) const;
+    q4w_tier     tier(int il, int64_t e) const;
+
     bool     has_drive() const { return ring_slots_ > 0; }
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
@@ -153,6 +163,7 @@ class q4_expert_tiers {
         uint64_t                    eb = 0;  // bytes of one expert
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
         void *                      dtable = nullptr;
+        void *                      lane_dtable = nullptr;  // the same with the RAM tier's entries empty (FITQ)
         std::vector<const uint8_t *> addr;  // per expert: its device address (nullptr: none)
     };
     void   write_table(const q4_launch & l, table & t);

@@ -20,6 +20,7 @@
 
 #include "gpu/q4k_fitq_canon.h"
 
+#include "q4_dev_lane_fitq.h"
 #include "q4_exact.h"
 #include "q4_fitq.h"
 #include "q4_quant.h"
@@ -605,6 +606,194 @@ Q4T_CASE(fast_a8_dp4a_accuracy_and_invariance) {
     }
 }
 #endif
+
+// The host lane (q4_dev_lane_fitq.h) against the device's fast path: a step with every expert on the device, then
+// the same step with some experts' table entries empty and their down rows written by the host. The layer output
+// must have the same bits, so a result does not depend on which side computed an expert.
+void lane_vs_fast(const char * what, int32_t E, int32_t nff, int32_t rot_gu_out, int32_t rot_dn_in, int32_t rot_dn_out,
+                  uint64_t seed, int8_t dn1 = q4::FITQ_PLAIN8) {
+    q4t::rng      r(seed);
+    const int32_t ne = 4, T = 3, k0 = 3, k_il = 2;
+    const int8_t  gu_codes[4] = {q4::FITQ_T3, q4::FITQ_T4, q4::FITQ_T5, q4::FITQ_T6};
+    const int8_t  dn_codes[4] = {q4::FITQ_T4, dn1, q4::FITQ_T3P5, q4::FITQ_T6};
+
+    std::vector<uint32_t> shared_in((size_t) (E / 32));
+    for (uint32_t & w : shared_in) {
+        w = r.u32();
+    }
+    std::vector<synth_fitq> gu_sf, dn_sf;
+    for (int e = 0; e < ne; ++e) {
+        gu_sf.push_back(make_synth_matrix(r, gu_codes[e], E, 2 * nff, E, rot_gu_out, 0, {}, 0, {}, &shared_in));
+        dn_sf.push_back(make_synth_matrix(r, dn_codes[e], nff, E, rot_dn_in, rot_dn_out));
+    }
+    std::vector<q4t::dev_buf<uint8_t>>  d_gu_spans, d_dn_spans;
+    std::vector<q4t::dev_buf<uint32_t>> d_dn_ins;
+    q4t::dev_buf<uint32_t>              d_gu_in(shared_in);
+    std::vector<const uint8_t *>        gu_ptrs(ne, nullptr), dn_ptrs(ne, nullptr);
+    std::vector<q4_fitq_slice_desc>     gu_sds(ne), dn_sds(ne);
+    for (int e = 0; e < ne; ++e) {
+        d_gu_spans.emplace_back(gu_sf[(size_t) e].span);
+        d_dn_spans.emplace_back(dn_sf[(size_t) e].span);
+        d_dn_ins.emplace_back(dn_sf[(size_t) e].in_signs);
+        gu_ptrs[(size_t) e]          = d_gu_spans.back().p;
+        dn_ptrs[(size_t) e]          = d_dn_spans.back().p;
+        gu_sds[(size_t) e]           = gu_sf[(size_t) e].sdesc;
+        gu_sds[(size_t) e].in_signs  = d_gu_in.p;
+        gu_sds[(size_t) e].shared_in = 1;
+        dn_sds[(size_t) e]           = dn_sf[(size_t) e].sdesc;
+        dn_sds[(size_t) e].in_signs  = d_dn_ins.back().p;
+        dn_sds[(size_t) e].shared_in = 0;
+    }
+    q4t::dev_buf<q4_fitq_slice_desc> d_gu_sd(gu_sds), d_dn_sd(dn_sds);
+
+    std::vector<float>   h_cur((size_t) T * E), h_sh((size_t) T * E), h_lane((size_t) T * k0 * E);
+    std::vector<float>   h_wts((size_t) T * k0);
+    std::vector<int32_t> h_sel = {0, 2, 3, 1, 3, 0, 2, 1, 1};  // [T][k0]: the first k_il of a row are used
+    for (float & v : h_cur) v = r.uniform();
+    for (float & v : h_sh) v = r.uniform();
+    for (float & v : h_lane) v = r.uniform();  // rows of slots the device computes are never read
+    for (float & v : h_wts) v = 0.2f + 0.6f * std::fabs(r.uniform());
+
+    q4t::dev_buf<float>   d_cur(h_cur), d_sh(h_sh), d_wts(h_wts);
+    q4t::dev_buf<int32_t> d_sel(h_sel);
+    q4t::dev_buf<float>   d_act((size_t) T * k0 * 2 * nff);
+    const uint64_t        scr_n = 1ull << 22;
+    q4t::dev_buf<float>   d_scr((size_t) scr_n);
+    q4_gpu_caps           caps{};
+    caps.n_cu           = 80;
+    caps.warp           = Q4_WARP;
+    caps.smem_per_block = 49152;
+
+    auto run = [&](const std::vector<const uint8_t *> & gt, const std::vector<const uint8_t *> & dt,
+                   const std::vector<float> & lane) {
+        q4t::dev_buf<const uint8_t *> d_gu_tab(gt), d_dn_tab(dt);
+        q4t::dev_buf<float>           d_lane(lane);
+        q4t::dev_buf<float>           d_out((size_t) T * E);
+        q4a_moe                       ma{};
+        ma.gate_up.type           = q4::T_FITQ;
+        ma.gate_up.n_in           = E;
+        ma.gate_up.n_out          = 2 * nff;
+        ma.gate_up.experts        = d_gu_tab.p;
+        ma.gate_up.fitq           = d_gu_sd.p;
+        ma.gate_up.fitq_rot_in    = E;
+        ma.gate_up.fitq_rot_out   = rot_gu_out;
+        ma.gate_up.fitq_shared_in = 1;
+        ma.down.type              = q4::T_FITQ;
+        ma.down.n_in              = nff;
+        ma.down.n_out             = E;
+        ma.down.experts           = d_dn_tab.p;
+        ma.down.fitq              = d_dn_sd.p;
+        ma.down.fitq_rot_in       = rot_dn_in;
+        ma.down.fitq_rot_out      = rot_dn_out;
+        ma.down.fitq_shared_in    = 0;
+        ma.cur                    = d_cur.p;
+        ma.ldx                    = E;
+        ma.T                      = T;
+        ma.sel                    = d_sel.p;
+        ma.lsel                   = k0;
+        ma.k0                     = k0;
+        ma.k_il                   = k_il;
+        ma.wts                    = d_wts.p;
+        ma.lwt                    = k0;
+        ma.act                    = d_act.p;
+        ma.lda                    = 2 * nff;
+        ma.lane                   = d_lane.p;
+        ma.ldlane                 = E;
+        ma.sh                     = d_sh.p;
+        ma.ldh                    = E;
+        ma.out                    = d_out.p;
+        ma.ldo                    = E;
+        ma.n_ff                   = nff;
+        ma.n_embd                 = E;
+        ma.n_expert               = ne;
+        run_fitq_moe_up_dev(ma, d_scr.p, scr_n, &caps, true);
+        run_fitq_moe_down_dev(ma, d_scr.p, scr_n, &caps, true);
+        return d_out.download();
+    };
+    const std::vector<float> all_dev = run(gu_ptrs, dn_ptrs, h_lane);
+
+    // the device's fast result against the exact arithmetic on the host, token by token: 8-bit activations move it
+    // by a few percent at most, so a larger distance is a fault of the device path at this shape, not of the lane
+    for (int t = 0; t < T; ++t) {
+        std::vector<float> ref((size_t) E, 0.0f);
+        for (int j = 0; j < k_il; ++j) {
+            const int          e = h_sel[(size_t) (t * k0 + j)];
+            std::vector<float> gu((size_t) (2 * nff)), act((size_t) nff), dn((size_t) E);
+            q4::fitq_matmul_f32(nullptr, gu_sf[(size_t) e].hdesc, h_cur.data() + (size_t) t * E, E, 1, gu.data(),
+                                2 * nff);
+            for (int i = 0; i < nff; ++i) {
+                act[(size_t) i] = q4x_silu(gu[(size_t) i]) * gu[(size_t) (nff + i)];
+            }
+            q4::fitq_matmul_f32(nullptr, dn_sf[(size_t) e].hdesc, act.data(), nff, 1, dn.data(), E);
+            for (int i = 0; i < E; ++i) {
+                ref[(size_t) i] += dn[(size_t) i] * h_wts[(size_t) (t * k0 + j)];
+            }
+        }
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < E; ++i) {
+            const double want = (double) ref[(size_t) i] + (double) h_sh[(size_t) t * E + i];
+            const double diff = (double) all_dev[(size_t) t * E + i] - want;
+            num += diff * diff;
+            den += want * want;
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        if (!(rel < 0.1)) {
+            std::printf("  %s: token %d (experts %d, %d): the device's fast path is %.3g away from the exact result\n",
+                        what, t, h_sel[(size_t) (t * k0)], h_sel[(size_t) (t * k0 + 1)], rel);
+        }
+        Q4T_CHECK(rel < 0.1, "the device's fast per-slot MoE stays near the exact result");
+    }
+
+    // experts 1 and 3 on the host
+    std::vector<const uint8_t *> gt = gu_ptrs, dt = dn_ptrs;
+    std::vector<q4_lane_fitq_slot> slots;
+    for (int e : {1, 3}) {
+        gt[(size_t) e] = nullptr;
+        dt[(size_t) e] = nullptr;
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < k_il; ++j) {
+            const int e = h_sel[(size_t) (t * k0 + j)];
+            if (gt[(size_t) e] != nullptr) {
+                continue;
+            }
+            q4_lane_fitq_slot s;
+            s.gate_up.d          = gu_sf[(size_t) e].sdesc;
+            s.gate_up.d.in_signs = shared_in.data();
+            s.gate_up.base       = gu_sf[(size_t) e].span.data();
+            s.gate_up.n_in       = E;
+            s.gate_up.n_out      = 2 * nff;
+            s.down.d             = dn_sf[(size_t) e].sdesc;
+            s.down.d.in_signs    = dn_sf[(size_t) e].in_signs.empty() ? nullptr : dn_sf[(size_t) e].in_signs.data();
+            s.down.base          = dn_sf[(size_t) e].span.data();
+            s.down.n_in          = nff;
+            s.down.n_out         = E;
+            s.x                  = h_cur.data() + (size_t) t * E;
+            s.d                  = h_lane.data() + (size_t) (t * k0 + j) * E;
+            slots.push_back(s);
+        }
+    }
+    Q4T_CHECK(slots.size() == 3, "three slots go to the host");
+    q4_lane_fitq_slots(slots.data(), (int32_t) slots.size(), nullptr);
+    const std::vector<float> with_lane = run(gt, dt, h_lane);
+    q4t::check_bits(what, with_lane.data(), all_dev.data(), all_dev.size());
+
+    // the same rows from a pool of threads
+    std::vector<float> again = h_lane;
+    for (q4_lane_fitq_slot & s : slots) {
+        s.d = again.data() + (s.d - h_lane.data());
+    }
+    q4_lane_pool pool(3);
+    q4_lane_fitq_slots(slots.data(), (int32_t) slots.size(), &pool);
+    q4t::check_bits("lane_threads", again.data(), h_lane.data(), h_lane.size());
+}
+
+Q4T_CASE(host_lane_matches_fast_path) {
+    lane_vs_fast("lane_vs_fast_small", 128, 64, 64, 64, 64, 0xF1701A01ull);       // the portable rotation paths
+    lane_vs_fast("lane_vs_fast_no_out_rot", 256, 128, 1, 128, 16, 0xF1701A02ull);  // unrotated and 16-row outputs
+    lane_vs_fast("lane_vs_fast_model", 2048, 512, 128, 512, 128, 0xF1701A03ull, q4::FITQ_T5);  // radix 2048 / 512
+    lane_vs_fast("lane_vs_fast_model_plain8", 2048, 512, 128, 512, 128, 0xF1701A03ull);
+}
 
 }  // namespace
 

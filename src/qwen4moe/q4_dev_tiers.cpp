@@ -533,6 +533,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         tb.eb     = t.max_expert_bytes();
         tb.off    = layer_bytes_[(size_t) t.layer];
         tb.dtable = t.dtable;
+        tb.lane_dtable = t.lane_dtable;
         tb.addr.assign(n_expert_, nullptr);
         for (size_t x = 0; x < t.expert_ptrs.size() && x < n_expert_; ++x) {
             tb.addr[x] = t.expert_ptrs[x];
@@ -714,6 +715,18 @@ q4_expert_tiers::~q4_expert_tiers() {
     release_all();
 }
 
+const void * q4_expert_tiers::lane_table(const void * t) const {
+    const auto it = by_table_.find(t);
+    return it == by_table_.end() ? nullptr : tabs_[it->second].lane_dtable;
+}
+
+q4w_tier q4_expert_tiers::tier(int il, int64_t e) const {
+    if (il < 0 || (uint32_t) il >= n_planned_ || e < 0 || (uint64_t) e >= n_expert_) {
+        throw error("q4_expert_tiers: no expert " + std::to_string(e) + " in layer " + std::to_string(il));
+    }
+    return tier_[(size_t) il * n_expert_ + (size_t) e];
+}
+
 void q4_expert_tiers::release_all() noexcept {
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
@@ -756,6 +769,16 @@ void * q4_expert_tiers::map_alloc(uint64_t bytes) {
 void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
     // a pageable source: the copy is done when it returns, ordered after the work queued on l
     ops_.copy(l, t.dtable, t.addr.data(), t.addr.size() * sizeof(const uint8_t *));
+    if (t.lane_dtable != nullptr) {
+        std::vector<const uint8_t *> a = t.addr;
+        const size_t                 x0 = (size_t) t.layer * n_expert_;
+        for (size_t e = 0; e < a.size(); ++e) {
+            if (tier_[x0 + e] == q4w_tier::ram) {
+                a[e] = nullptr;
+            }
+        }
+        ops_.copy(l, t.lane_dtable, a.data(), a.size() * sizeof(const uint8_t *));
+    }
 }
 
 void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n) {

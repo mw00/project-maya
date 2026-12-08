@@ -23,14 +23,18 @@
 
 #include "gpu/q4a_head.h"
 #include "q4_ablate_capture.h"
+#include "q4_cal.h"
 #include "q4_dev_forward.h"
+#include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -40,6 +44,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -501,9 +506,31 @@ class dev_backend final : public q4::backend {
         for (const std::string & n : notes) {
             info_.description += "; " + n;
         }
+        try {
+            setup_ram_experts();
+        } catch (...) {
+            free_all();
+            throw;
+        }
+        if (!ram_note_.empty()) {
+            info_.description += "; " + ram_note_;
+        }
     }
 
-    ~dev_backend() override { free_all(); }
+    ~dev_backend() override {
+        // MAYA_Q4_GPU_RAM_EXPERTS_STATS=1: what the host's side of the RAM-held experts cost, one line at the end
+        if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0) {
+            for (size_t d = 0; d < lanes_.size(); ++d) {
+                const q4_fwd_lane & l = lanes_[d];
+                std::fprintf(stderr,
+                             "maya-qwen4moe: RAM-held experts on the CPU, device %zu: %llu slots in %llu layers, %.3f s "
+                             "reading back, %.3f s computing, %.3f s uploading\n",
+                             d, (unsigned long long) l.n_slots, (unsigned long long) l.n_layers, l.s_read, l.s_cpu,
+                             l.s_up);
+            }
+        }
+        free_all();
+    }
 
     void free_all() noexcept {
         sync_all_noexcept();
@@ -860,7 +887,7 @@ class dev_backend final : public q4::backend {
         }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
-        const bool any_host_sel = parts_[0].f.host_sel;
+        const bool any_host_sel = parts_[0].f.host_sel || lane_on_;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
                               !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
                               tap_ids_.empty();
@@ -2258,10 +2285,396 @@ class dev_backend final : public q4::backend {
         return p;
     }
 
+    // ---- RAM-held FITQ experts: read by the device over the bus, or computed by the host --------------------------
+    //
+    // A routed expert the plan left in the RAM tier can reach a step two ways: the device reads its weights from host
+    // memory (the default of every model), or, for a FITQ model on the fast path, the host computes its rows with the
+    // device's own arithmetic (q4_dev_lane_fitq.h; the same bits). Which is faster depends on the PC: the bus, the
+    // CPU's cores and vector width, how much of the model is outside VRAM. So it is measured here, once, with the
+    // backend as it will run: the same short greedy continuation is decoded both ways, twice each, the best time of
+    // each side is compared, and the logits of every token are compared bit for bit (a difference keeps the device
+    // path and says so). The choice is kept in the calibration store (q4_cal.h, kind `ram_experts`, keyed by this PC,
+    // the model file, the backend and the engine build, with the tiers and the thread count it was measured for).
+    //   MAYA_Q4_GPU_RAM_EXPERTS=auto|cpu|gpu   auto (default): as measured; cpu / gpu: that side, nothing measured
+    // The exact (--repeatable) path, a model that is not FITQ, and a start with no expert in RAM are never touched.
+    enum class ram_side { automatic, cpu, gpu };
+
+    static ram_side ram_experts_env(std::string * bad) {
+        const char * v = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS");
+        if (v == nullptr || *v == 0) {
+            return ram_side::automatic;
+        }
+        const std::string t(v);
+        if (t == "cpu") {
+            return ram_side::cpu;
+        }
+        if (t == "gpu") {
+            return ram_side::gpu;
+        }
+        if (t != "auto" && bad != nullptr) {
+            *bad = t;
+        }
+        return ram_side::automatic;
+    }
+
+    void set_lane(bool on) {
+        lane_on_ = on;
+        for (q4_fwd_lane & l : lanes_) {
+            l.on = on;
+        }
+    }
+
+    // Empty when the host can compute this start's RAM-held experts, else why not.
+    std::string lane_unavailable() const {
+        if (!m_.file().is_fitq()) {
+            return "not a FITQ model";
+        }
+        if (opt_.repeatable || (fast_mask_ & q4fast_experts) == 0) {
+            return "the exact path is on";
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_FITQ_FAST"); e != nullptr && *e != 0 && std::atoi(e) == 0) {
+            return "MAYA_Q4_GPU_FITQ_FAST=0";
+        }
+        if (!tiers_ || tiers_->n_ram() == 0) {
+            return "no expert is held in RAM";
+        }
+        for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
+            const q4w_layer & H = plan_.host.layers[il];
+            const q4w_layer & D = plan_.dev.layers[il];
+            for (size_t e = 0; e < H.expert_tier.size(); ++e) {
+                if (tiers_->tier((int) il, (int64_t) e) != q4w_tier::ram) {
+                    continue;
+                }
+                if (H.gate_up_exps.type != q4::T_FITQ || H.gate_up_exps.fitq == nullptr ||
+                    H.down_exps.type != q4::T_FITQ || H.down_exps.fitq == nullptr ||
+                    D.gate_up_exps.experts == nullptr || D.down_exps.experts == nullptr ||
+                    tiers_->lane_table(D.gate_up_exps.experts) == nullptr ||
+                    tiers_->lane_table(D.down_exps.experts) == nullptr) {
+                    return "layer " + std::to_string(il) + " does not keep its experts as FITQ gate_up and down";
+                }
+                q4_lane_fitq_mat g, w;
+                g.d     = H.gate_up_exps.fitq[e];
+                g.base  = tiers_->expert(D.gate_up_exps.experts, (int64_t) e);
+                g.n_in  = H.gate_up_exps.n_in;
+                g.n_out = H.gate_up_exps.n_out;
+                w.d     = H.down_exps.fitq[e];
+                w.base  = tiers_->expert(D.down_exps.experts, (int64_t) e);
+                w.n_in  = H.down_exps.n_in;
+                w.n_out = H.down_exps.n_out;
+                std::string why = q4_lane_fitq_check(g);
+                if (why.empty()) {
+                    why = q4_lane_fitq_check(w);
+                }
+                if (why.empty() && (g.n_out != 2 * w.n_in || g.n_in != w.n_out)) {
+                    why = "gate_up and down do not fit each other";
+                }
+                if (!why.empty()) {
+                    return "layer " + std::to_string(il) + " expert " + std::to_string(e) + ": " + why;
+                }
+            }
+        }
+        return std::string();
+    }
+
+    struct lane_times {
+        double      gpu_s = 0.0, cpu_s = 0.0;  // the best pass of each side, seconds for n tokens
+        int64_t     n     = 0;
+        bool        same  = true;  // every token's logits had the same bits both ways
+        std::string err;           // a pass that threw
+    };
+
+    // One pass over the measured continuation: with `toks` empty it writes it (greedy from one token, until the
+    // time is up) and records a sum of every row's bits; otherwise it reads the same tokens again and compares.
+    double lane_pass(int32_t seq, bool lane, std::vector<int32_t> & toks, std::vector<uint64_t> & sums, bool & same) {
+        using clk = std::chrono::steady_clock;
+        const bool          record = toks.empty();
+        const int64_t       n_most = record ? std::min<int64_t>(48, std::max<int64_t>(1, opt_.n_ctx - 1))
+                                            : (int64_t) toks.size();
+        const double        budget_s = 1.5;  // of the recording pass: a slow PC measures fewer tokens, at least 6
+        std::vector<float>  row;
+        q4::append_options  ao;
+        ao.logits     = q4::logits_mode::last;
+        ao.logits_out = &row;
+        clear(seq);
+        set_lane(lane);
+        double  spent = 0.0;
+        int32_t tok   = record ? (int32_t) std::min<uint32_t>(1u, m_.hp().n_vocab - 1) : toks[0];
+        for (int64_t i = 0; i < n_most; ++i) {
+            q4::seq_input in;
+            in.n      = 1;
+            in.tokens = &tok;
+            const auto t0 = clk::now();
+            append(seq, in, ao);
+            spent += std::chrono::duration<double>(clk::now() - t0).count();
+            uint64_t h = 1469598103934665603ull;
+            for (const float v : row) {
+                uint32_t u;
+                std::memcpy(&u, &v, sizeof(u));
+                h = (h ^ u) * 1099511628211ull;
+            }
+            if (record) {
+                toks.push_back(tok);
+                sums.push_back(h);
+                tok = (int32_t) (std::max_element(row.begin(), row.end()) - row.begin());
+                if (i + 1 >= 6 && spent > budget_s) {
+                    break;
+                }
+            } else {
+                same = same && h == sums[(size_t) i];
+                if (i + 1 < n_most) {
+                    tok = toks[(size_t) (i + 1)];
+                }
+            }
+        }
+        return spent;
+    }
+
+    lane_times measure_ram_experts() {
+        lane_times                 r;
+        const q4::backend_counters keep = counters_;
+        int32_t                    seq  = -1;
+        try {
+            seq = seq_new();
+            std::vector<int32_t>  toks;
+            std::vector<uint64_t> sums;
+            // the host's side first: its steps are not captured, so whatever a device sets up at its first launch is
+            // set up before the device side's first step is captured in a graph (that pass also pays the capture,
+            // which is why each side runs twice and its best pass counts)
+            const double c0 = lane_pass(seq, true, toks, sums, r.same);
+            const double g0 = lane_pass(seq, false, toks, sums, r.same);
+            const double c1 = lane_pass(seq, true, toks, sums, r.same);
+            const double g1 = lane_pass(seq, false, toks, sums, r.same);
+            r.gpu_s = std::min(g0, g1);
+            r.cpu_s = std::min(c0, c1);
+            r.n     = (int64_t) toks.size();
+        } catch (const std::exception & e) {
+            r.err = e.what();
+        }
+        set_lane(false);
+        if (seq >= 0) {
+            try {
+                seq_free(seq);
+            } catch (...) {
+            }
+        }
+        counters_ = keep;
+        return r;
+    }
+
+    // How many of the pool's threads the host's side uses: timed here on one layer's own RAM-held experts (as many
+    // as a token picks) with all of them, half, a quarter, ... and the fastest count kept (the fewer on a tie). More
+    // threads are not always faster: cores that slow down under wide vector code, a second socket, hyperthreads.
+    // An explicit --lane-threads is taken as it is.
+    void pick_lane_threads() {
+        if (opt_.lane_threads > 0 || lane_pool_->max_size() <= 1) {
+            return;
+        }
+        const q4::hparams &            hp = m_.hp();
+        std::vector<q4_lane_fitq_slot> slots;
+        std::vector<float>             x, rows;
+        for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size() && slots.empty(); ++il) {
+            const q4w_layer & H = plan_.host.layers[il];
+            const q4w_layer & D = plan_.dev.layers[il];
+            const size_t      k = il < hp.n_expert_used.size() ? std::max<uint32_t>(1, hp.n_expert_used[il]) : 1;
+            for (size_t e = 0; e < H.expert_tier.size() && slots.size() < k; ++e) {
+                if (tiers_->tier((int) il, (int64_t) e) != q4w_tier::ram) {
+                    continue;
+                }
+                q4_lane_fitq_slot sl;
+                sl.gate_up.d     = H.gate_up_exps.fitq[e];
+                sl.gate_up.base  = tiers_->expert(D.gate_up_exps.experts, (int64_t) e);
+                sl.gate_up.n_in  = H.gate_up_exps.n_in;
+                sl.gate_up.n_out = H.gate_up_exps.n_out;
+                sl.down.d        = H.down_exps.fitq[e];
+                sl.down.base     = tiers_->expert(D.down_exps.experts, (int64_t) e);
+                sl.down.n_in     = H.down_exps.n_in;
+                sl.down.n_out    = H.down_exps.n_out;
+                slots.push_back(sl);
+            }
+        }
+        if (slots.empty()) {
+            return;
+        }
+        const size_t E = (size_t) slots[0].gate_up.n_in;
+        x.resize(E);
+        uint32_t lcg = 0x2545F491u;
+        for (float & v : x) {
+            lcg = lcg * 1664525u + 1013904223u;
+            v   = (float) (int32_t) (lcg >> 8) * (1.0f / 8388608.0f) - 1.0f;
+        }
+        rows.resize(slots.size() * E);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            slots[i].x = x.data();
+            slots[i].d = rows.data() + i * E;
+        }
+        using clk     = std::chrono::steady_clock;
+        int    best_n = lane_pool_->max_size();
+        double best_s = 0.0;
+        for (int n = lane_pool_->max_size(); n >= 1; n = n > 1 ? n / 2 : 0) {
+            lane_pool_->set_active(n);
+            double fastest = 0.0;
+            for (int rep = 0; rep < 12; ++rep) {
+                const auto t0 = clk::now();
+                q4_lane_fitq_slots(slots.data(), (int32_t) slots.size(), lane_pool_.get());
+                const double dt = std::chrono::duration<double>(clk::now() - t0).count();
+                if (rep >= 2 && (fastest == 0.0 || dt < fastest)) {  // (the first two wake the threads)
+                    fastest = dt;
+                }
+            }
+            if (best_s == 0.0 || fastest <= best_s) {
+                best_s = fastest;
+                best_n = n;
+            }
+            if (n == 1) {
+                break;
+            }
+        }
+        lane_pool_->set_active(best_n);
+    }
+
+    void setup_ram_experts() {
+        ram_note_.clear();
+        std::string    bad;
+        const ram_side want = ram_experts_env(&bad);
+        if (!bad.empty()) {
+            ram_note_ = "MAYA_Q4_GPU_RAM_EXPERTS=" + bad + " is not auto, cpu or gpu: taken as auto";
+        }
+        const std::string why = lane_unavailable();
+        if (!why.empty()) {
+            if (want == ram_side::cpu && tiers_ && tiers_->n_ram() > 0) {
+                ram_note_ = "MAYA_Q4_GPU_RAM_EXPERTS=cpu is not possible here (" + why + "): the GPU reads the experts held in RAM";
+            }
+            return;
+        }
+        // the host's side: a pool over the cores the system reports (or --lane-threads), the signs of the RAM-held
+        // experts copied out of the mapped file, one lane per device part
+        lane_pool_.reset(new q4_lane_pool(opt_.lane_threads > 0 ? opt_.lane_threads : 0));
+        for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
+            const q4w_layer & H = plan_.host.layers[il];
+            for (size_t e = 0; e < H.expert_tier.size(); ++e) {
+                if (tiers_->tier((int) il, (int64_t) e) != q4w_tier::ram) {
+                    continue;
+                }
+                for (const q4_wdesc * w : {&H.gate_up_exps, &H.down_exps}) {
+                    const uint32_t * sg = w->fitq[e].in_signs;
+                    if (sg != nullptr && lane_signs_.find(sg) == lane_signs_.end()) {
+                        lane_signs_[sg].assign(sg, sg + ((size_t) w->n_in + 31) / 32);
+                    }
+                }
+            }
+        }
+        lanes_.assign((size_t) n_dev_, q4_fwd_lane());
+        for (int d = 0; d < n_dev_; ++d) {
+            q4_fwd_lane & l = lanes_[(size_t) d];
+            l.pool          = lane_pool_.get();
+            l.signs         = &lane_signs_;
+            l.t_max         = 8;  // the per-slot steps (decode, a verify window); a prompt chunk groups its slots by
+                                  // expert on the device and reads each expert once
+            parts_[(size_t) d].f.lane = &l;
+        }
+        auto th = [&] { return std::to_string(lane_pool_->size()) + " threads"; };
+        if (want == ram_side::gpu) {
+            set_lane(false);
+            ram_note_ = "experts held in RAM are read by the GPU (MAYA_Q4_GPU_RAM_EXPERTS=gpu)";
+            return;
+        }
+        if (want == ram_side::cpu) {
+            pick_lane_threads();
+            set_lane(true);
+            ram_note_ = "experts held in RAM are computed on the CPU, " + th() + " (MAYA_Q4_GPU_RAM_EXPERTS=cpu)";
+            return;
+        }
+        // auto: the store's record for this PC, model, backend, engine, tiers and cores, else a measurement
+        const std::string tiers_key = std::to_string(tiers_->n_vram()) + "/" + std::to_string(tiers_->n_ram()) + "/" +
+                                      std::to_string(tiers_->n_file());
+        const std::string cores_key = std::to_string(lane_pool_->max_size());
+        std::string gpu_key;
+        for (const dev_part & pt : parts_) {
+            gpu_key += (gpu_key.empty() ? "" : "+") + pt.di.name;
+        }
+        const std::string model_key = opt_.cal_model.empty() ? std::string("model") : opt_.cal_model;
+        const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key + "|" + tiers_key + "|" + cores_key;
+        static std::mutex                                  mu;
+        static std::map<std::string, std::pair<bool, int>> decided;  // this process: the side and its threads
+        auto                                               said = [&](bool cpu, const std::string & how) {
+            return std::string("experts held in RAM are ") +
+                   (cpu ? "computed on the CPU, " + th() : std::string("read by the GPU")) + " (" + how + ")";
+        };
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto                  it = decided.find(mem_key);
+            if (it != decided.end() && !opt_.cal_remeasure) {
+                lane_pool_->set_active(it->second.second);
+                set_lane(it->second.first);
+                ram_note_ = said(it->second.first, "as measured on this PC at this start");
+                return;
+            }
+        }
+        if (!opt_.cal_file.empty() && !opt_.cal_remeasure) {
+            q4::cal_record rec;
+            std::string    warn;
+            int64_t        threads = 0;
+            if (q4::cal_get(opt_.cal_file, "ram_experts", model_key, info_.name, opt_.cal_engine, rec, &warn, gpu_key) &&
+                rec.str("tiers") == tiers_key && rec.str("cores") == cores_key && rec.integer("threads", threads) &&
+                threads >= 1 && threads <= lane_pool_->max_size() &&
+                (rec.str("choice") == "cpu" || rec.str("choice") == "gpu")) {
+                const bool cpu = rec.str("choice") == "cpu";
+                lane_pool_->set_active((int) threads);
+                set_lane(cpu);
+                ram_note_ = said(cpu, "measured on this PC earlier: " + rec.str("cpu_tok_s", "?") +
+                                          " tok/s on the CPU, " + rec.str("gpu_tok_s", "?") + " through the GPU");
+                std::lock_guard<std::mutex> lk(mu);
+                decided[mem_key] = {cpu, (int) threads};
+                return;
+            }
+        }
+        pick_lane_threads();
+        const lane_times t = measure_ram_experts();
+        if (!t.err.empty() || t.n <= 0 || t.gpu_s <= 0.0 || t.cpu_s <= 0.0) {
+            set_lane(false);
+            ram_note_ = "experts held in RAM are read by the GPU (the CPU side could not be measured" +
+                        (t.err.empty() ? std::string() : ": " + t.err) + ")";
+            return;
+        }
+        char cpu_ts[32], gpu_ts[32];
+        std::snprintf(cpu_ts, sizeof(cpu_ts), "%.1f", (double) t.n / t.cpu_s);
+        std::snprintf(gpu_ts, sizeof(gpu_ts), "%.1f", (double) t.n / t.gpu_s);
+        const bool cpu = t.same && t.cpu_s < t.gpu_s;
+        set_lane(cpu);
+        if (!t.same) {
+            ram_note_ = "experts held in RAM are read by the GPU (WARNING - the CPU side did not give this GPU's "
+                        "bits on " + std::to_string(t.n) + " measured tokens, so it stays off)";
+        } else {
+            ram_note_ = said(cpu, std::string("measured on this PC once: ") + cpu_ts + " tok/s on the CPU with " + th() +
+                                      ", " + gpu_ts + " through the GPU, same bits on " + std::to_string(t.n) +
+                                      " tokens");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            decided[mem_key] = {cpu, lane_pool_->size()};
+        }
+        if (!opt_.cal_file.empty()) {
+            q4::cal_record rec;
+            rec.kind = "ram_experts";
+            rec.set("model", model_key);
+            rec.set("backend", info_.name);
+            rec.set("engine", opt_.cal_engine);
+            rec.set("tiers", tiers_key);
+            rec.set("threads", std::to_string(lane_pool_->size()));
+            rec.set("cores", cores_key);
+            rec.set("choice", cpu ? "cpu" : "gpu");
+            rec.set("cpu_tok_s", cpu_ts);
+            rec.set("gpu_tok_s", gpu_ts);
+            rec.set("same_bits", t.same ? "1" : "0");
+            std::string warn;
+            q4::cal_put(opt_.cal_file, rec, &warn, gpu_key);
+        }
+    }
+
     // ---- execution -----------------------------------------------------------------------------------------------
 
     void run_stage(dev_part & pt, const q4_step & st) {
-        if (!graphs_ || st.T > 8 || pt.f.host_sel || (pt.f.ablate && q4::ablate_capture_on())) {
+        if (!graphs_ || st.T > 8 || pt.f.host_sel || lane_on_ || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             return;
         }
@@ -2724,7 +3137,7 @@ class dev_backend final : public q4::backend {
 
     void run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity) {
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
-        if (!graphs_ || hp_dev.f.host_sel) {
+        if (!graphs_ || hp_dev.f.host_sel || lane_on_) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return;
         }
@@ -2914,6 +3327,12 @@ class dev_backend final : public q4::backend {
     std::vector<int32_t>             mtp_layers_;
     q4::backend_info                 info_;
     q4::backend_counters             counters_;
+    // RAM-held FITQ experts on the host (setup_ram_experts)
+    std::unique_ptr<q4_lane_pool>    lane_pool_;
+    std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
+    std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
+    bool                             lane_on_ = false;
+    std::string                      ram_note_;    // what was decided, for the start line
 };
 
 }  // namespace
