@@ -1685,3 +1685,36 @@ decode lost is the first card's stream time in the profile.
   from the engine before: bit for bit (`kl-again.out`), no fault in the kernel log.
 - The first set after an idle stretch and the card's clock: comparisons are within a run, as before.
 - All of it is uncommitted, in the worktree, as asked.
+
+## The HIP engines built from this branch and run on the MI50s (2026-12-08)
+
+**Why.** Since the helper's link went in, nine of the engine's own sources change on this branch (798 lines against `main`,
+none of them device code), and none had been compiled into a CUDA or HIP engine: the port's intercept build and the HIP
+build of the helper program alone had seen them. The person chose this as the first work after the merge of v1.2.7.
+
+**What ran.** `maya.py`'s own HIP configure (`compile_engine_hip`: `build-hip/`, Release, `MAYA_ENABLE_HIP=ON`,
+`CMAKE_HIP_ARCHITECTURES=gfx906`, ROCm's `clang++`, ggml from the llama.cpp source the setup pins), from `bbabe345`, and
+then everything the configure defines. The default target, which is what `maya.py` builds: 525 steps, exit 0, no error.
+The configure defines 110 executables; 109 are built, 91 by the default target and 18 more by name (the tests and benches
+it marks `EXCLUDE_FROM_ALL`). The one not built is `ds4_attention_layout_bench`, `main`'s own: its HIP target lists
+`src/ds4/ds4_kernels.cu`, which calls `ar_host_sum` under HIP, and not `src/ds4/ds4_host_ar.cpp`, where the function is.
+Of the build's 7,899 warning lines two are on lines this branch added, both an unchecked `cudaFree` in a cleanup path
+(`remote_experts.cpp`): left as they are.
+
+**Measured.** GLM's HIP engine built here (`build-hip/maya`, `b3b7ee9a6c52`) against the HIP engine linked on 2026-11-27
+from a tree before any of the helper work, on the first MI50, the configuration of 2026-12-02's reference runs (prompts
+read in batches, the processor lane off), one after the other through this tree's server:
+- Without a helper: 13 of the 15 known answers on both, the same two failed on both (`count-words`, `count-fruits`),
+  none lost, and the fifteen answer texts identical.
+- With the helper program beside it on the second MI50, asked of the engine itself (`MAYA_GLM_EXPERT_HELPER=link`,
+  `MAYA_GLM_HELPER_EXE`; Maya's server starts a HIP config's two-GPU mode with the CUDA engine as the lead): 13 of 15
+  again, none lost, fourteen of the texts the same and the fifteenth another passing program. The helper took 6,219
+  experts into 31.32 GiB of its VRAM and computed 92,293 experts in 20,306 routes. With the lead's RAM tier at its
+  default size the lead ended at its start: its mapped allocation for the host side's answer buffer returned "out of
+  memory" with 40.66 GB pinned in shared memory beside 67 GB of the model just read, on a machine of 62 GB; with the
+  tier at 26.62 GB it ran.
+
+**Not done.** No CUDA engine (no toolkit and no card here) and no Metal build; no HIP build for another target (upstream's
+own compile-only jobs build the Qwen4 engine for RDNA targets, and the lines this branch adds are host code). The other
+engines were built and not run. In a configure with the tests on, `main`'s own `tests/qwen4moe/gpu/test_backend.cpp`
+does not compile (`::getpid` without `<unistd.h>`): not fixed.
