@@ -66,6 +66,12 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_dp4a_nt) q4g_fitq_dp4a_entry(const q4a
     q4k_fitq_dp4a_mm<q4k_fitq_dp4a_nt, TC>(q4_item(), lds, a);
 }
 
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_dp4a_nt) q4g_fitq_dp4a_blk128_entry(const q4a_fitq_dp4a a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_dp4a_blk128<q4k_fitq_dp4a_nt, TC>(q4_item(), lds, a);
+}
+
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_fin_nt) q4g_fitq_fin_entry(const q4a_fitq_fin a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_a8_finalize<q4k_fitq_fin_nt>(q4_item(), lds, a);
@@ -123,6 +129,21 @@ void q4g_fitq_launch_dp4a_tc(q4g_stream_t s, const q4a_fitq_dp4a & arg, int32_t 
     }
     Q4_LAUNCH(k, grid, nt, lds, s, arg);
     q4g_fitq_check_err("fitq_dp4a");
+}
+
+void q4g_fitq_launch_dp4a_blk128_tc(q4g_stream_t s, const q4a_fitq_dp4a & arg, int32_t tc, unsigned gx, unsigned gy) {
+    const dim3   nt((unsigned) q4k_fitq_dp4a_nt);
+    const dim3   grid(gx, gy, 1u);
+    const size_t lds = q4k_fitq_dp4a_lds();
+    void (*k)(const q4a_fitq_dp4a) = nullptr;
+    switch (tc) {
+        case 1: k = &q4g_fitq_dp4a_blk128_entry<1>; break;
+        case 2: k = &q4g_fitq_dp4a_blk128_entry<2>; break;
+        case 4: k = &q4g_fitq_dp4a_blk128_entry<4>; break;
+        default: k = &q4g_fitq_dp4a_blk128_entry<8>; break;
+    }
+    Q4_LAUNCH(k, grid, nt, lds, s, arg);
+    q4g_fitq_check_err("fitq_dp4a_blk128");
 }
 
 void q4g_fitq_check_w(const q4_wdesc & w, const char * who) {
@@ -350,8 +371,9 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 continue;
             }
 #endif
-            const int32_t ks = (a.T <= 32) ? ks_dec : 1;
-            const bool    direct_out = (ks == 1 && rot_out <= 1);
+            const int32_t ks         = (a.T <= 32) ? ks_dec : 1;
+            const bool    use_blk128 = q4k_fitq_use_blk128(N, 1, ks, rot_out, caps);
+            const bool    direct_out = (ks == 1 && rot_out <= 1) || use_blk128;
             int32_t *     part_i32   = direct_out ? nullptr : bp.take<int32_t>((uint64_t) ks * (uint64_t) tn * (uint64_t) N);
             const int32_t tc         = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
             q4a_fitq_dp4a da{};
@@ -366,7 +388,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             da.total_rows = tn;
             da.mode       = 0;
             da.direct_out = direct_out ? 1 : 0;
-            q4g_fitq_launch_dp4a_tc(s, da, tc, (unsigned) n_strips, (unsigned) ks, (unsigned) ((tn + tc - 1) / tc));
+            if (use_blk128) {
+                q4g_fitq_launch_dp4a_blk128_tc(s, da, tc, (unsigned) n_blocks, (unsigned) ((tn + tc - 1) / tc));
+            } else {
+                q4g_fitq_launch_dp4a_tc(s, da, tc, (unsigned) n_strips, (unsigned) ks, (unsigned) ((tn + tc - 1) / tc));
+            }
             if (!direct_out) {
                 q4a_fitq_fin fa{};
                 fa.mm         = a;
@@ -583,12 +609,14 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
         ra.mode    = is_shared ? 0 : 1;
         q4g_fitq_run_rot_a8(s, ra, rot_in, x_rows, (unsigned) x_rows, xrot_tmp);
 
+        const bool use_blk128 = q4k_fitq_use_blk128(w.n_out, slots, ks, rot_out, caps);
+
         q4a_fitq_dp4a da{};
         da.w          = w;
         da.xq         = xq;
         da.x_scale    = x_scale;
         da.x_sum      = x_sum;
-        da.part_i32   = part_i32;
+        da.part_i32   = use_blk128 ? nullptr : part_i32;
         da.sel        = a.sel;
         da.t_off      = t0;
         da.t_count    = tn;
@@ -598,6 +626,12 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
         da.total_rows = slots;
         da.mode       = 1;
         da.shared_x   = is_shared ? 1 : 0;
+        da.y_moe      = y_dst;
+        da.ldy_moe    = 2 * nff;
+        if (use_blk128) {
+            q4g_fitq_launch_dp4a_blk128_tc(s, da, 1, (unsigned) n_blocks, (unsigned) slots);
+            return;
+        }
         q4g_fitq_launch_dp4a_tc(s, da, 1, (unsigned) n_strips, (unsigned) ks, (unsigned) slots);
 
         q4a_fitq_fin fa{};
@@ -716,12 +750,14 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
         ra.mode    = 1;
         q4g_fitq_run_rot_a8(s, ra, rot_in, slots, (unsigned) slots, xrot_tmp);
 
+        const bool use_blk128 = q4k_fitq_use_blk128(E, slots, ks, rot_out, caps);
+
         q4a_fitq_dp4a da{};
         da.w          = a.down;
         da.xq         = xq;
         da.x_scale    = x_scale;
         da.x_sum      = x_sum;
-        da.part_i32   = part_i32;
+        da.part_i32   = use_blk128 ? nullptr : part_i32;
         da.sel        = a.sel;
         da.t_off      = t0;
         da.t_count    = tn;
@@ -731,28 +767,34 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
         da.total_rows = slots;
         da.mode       = 1;
         da.shared_x   = 0;
-        q4g_fitq_launch_dp4a_tc(s, da, 1, (unsigned) n_strips, (unsigned) ks, (unsigned) slots);
+        da.y_moe      = down_tmp;
+        da.ldy_moe    = E;
+        if (use_blk128) {
+            q4g_fitq_launch_dp4a_blk128_tc(s, da, 1, (unsigned) n_blocks, (unsigned) slots);
+        } else {
+            q4g_fitq_launch_dp4a_tc(s, da, 1, (unsigned) n_strips, (unsigned) ks, (unsigned) slots);
 
-        q4a_fitq_fin fa{};
-        fa.w          = a.down;
-        fa.y          = down_tmp;
-        fa.part_i32   = part_i32;
-        fa.x_scale    = x_scale;
-        fa.x_sum      = x_sum;
-        fa.sel        = a.sel;
-        fa.t_off      = t0;
-        fa.t_count    = tn;
-        fa.k_il       = k_il;
-        fa.lsel       = a.lsel;
-        fa.ldy        = E;
-        fa.ks         = ks;
-        fa.total_rows = slots;
-        fa.blk_rows   = blk_rows;
-        fa.mode       = 1;
-        fa.shared_x   = 0;
-        Q4_LAUNCH(q4g_fitq_fin_entry, dim3((unsigned) n_blocks, (unsigned) slots, 1u), dim3((unsigned) q4k_fitq_fin_nt),
-                  q4k_fitq_fin_lds(blk_rows), s, fa);
-        q4g_fitq_check_err("fitq_moe_down_fin");
+            q4a_fitq_fin fa{};
+            fa.w          = a.down;
+            fa.y          = down_tmp;
+            fa.part_i32   = part_i32;
+            fa.x_scale    = x_scale;
+            fa.x_sum      = x_sum;
+            fa.sel        = a.sel;
+            fa.t_off      = t0;
+            fa.t_count    = tn;
+            fa.k_il       = k_il;
+            fa.lsel       = a.lsel;
+            fa.ldy        = E;
+            fa.ks         = ks;
+            fa.total_rows = slots;
+            fa.blk_rows   = blk_rows;
+            fa.mode       = 1;
+            fa.shared_x   = 0;
+            Q4_LAUNCH(q4g_fitq_fin_entry, dim3((unsigned) n_blocks, (unsigned) slots, 1u), dim3((unsigned) q4k_fitq_fin_nt),
+                      q4k_fitq_fin_lds(blk_rows), s, fa);
+            q4g_fitq_check_err("fitq_moe_down_fin");
+        }
 
         q4a_fitq_moe_post pa{};
         pa.src     = down_tmp;
@@ -1087,6 +1129,10 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_dp4a_entry<2>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<2>");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<4>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<4>");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<8>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<8>");
+    q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<1>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<1>");
+    q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<2>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<2>");
+    q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<4>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<4>");
+    q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<8>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<8>");
     q4g_check_kernel(&q4g_fitq_fin_entry, q4k_fitq_fin_nt, "q4g_fitq_fin");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4g_fitq_tc_f16_entry, q4k_fitq_tc_nt, "q4g_fitq_tc_f16");
