@@ -97,6 +97,14 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   into `data/qwen4-draft-ids-<tag>.txt`, and a value the user set wins); and
   `MAYA_Q4_NO_REUSE` (1: every prompt is read from 0, for cold measurements; the state, its restore points and the
   kept conversations are still kept; default 0).
+  GPU backend switches: `MAYA_Q4_GPU_MOE_WIDE` (default 1: enables the wide-row zero-shared-memory fast MoE decode
+  kernels for wider quants such as `IQ4_XS`, `IQ4_NL`, `Q5_K`, `Q6_K` and `Q8_0` on NVIDIA CUDA and AMD HIP; set to 0
+  to turn off; `--repeatable` always uses the canonical path), `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default
+  `off`: enables adaptive launch sizing for large GPUs with more than 80 compute units — SMs, CUs or Xe-cores — across
+  prompt reading, decode and attention; `auto` activates only above 80 units, `on` forces adaptive sizing on any GPU;
+  experimental above 80 units, not yet run on a real large card), and test hook `MAYA_Q4_GPU_N_SM_OVERRIDE` (test-only
+  positive integer overriding the reported compute-unit count to exercise large-GPU launch paths on smaller cards;
+  default unset).
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
   value that is not a number in range is a `WARNING - ` line and the default.
 

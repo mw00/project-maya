@@ -20,18 +20,34 @@ template <int G32, int TC> class q4s_k_dec_q5k_multi;
 template <int G32, int TC> class q4s_k_dec_q8_0;
 template <int G32, int TC> class q4s_k_shexp_gu_swiglu_q5k;
 #if Q4_SYCL_SG == 16
-template <int TC> class q4s_k_dec_q4k_sg16;
-template <int TC> class q4s_k_dec_q4k_multi_sg16;
-template <int TC> class q4s_k_dec_q5k_sg16;
-template <int TC> class q4s_k_dec_q5k_multi_sg16;
+template <int RPB, int TC> class q4s_k_dec_q4k_sg16;
+template <int RPB, int TC> class q4s_k_dec_q4k_multi_sg16;
+template <int RPB, int TC> class q4s_k_dec_q5k_sg16;
+template <int RPB, int TC> class q4s_k_dec_q5k_multi_sg16;
 template <int TC> class q4s_k_dec_q8_0_sg16;
-template <int TC> class q4s_k_shexp_gu_swiglu_q5k_sg16;
+template <int RPB, int TC> class q4s_k_shexp_gu_swiglu_q5k_sg16;
 #endif
 
 namespace {
 
 #if Q4_SYCL_SG == 16
-constexpr int q4s_dec_sg16_nt = 128;
+// Choose rows per work-group (8 -> NT=128, 4 -> NT=64, 2 -> NT=32) from effective unit count (Xe-cores).
+// q4s_ctx normalizes Intel GPUs to Xe-cores (20 on Arc B580, 32 on Arc A770), matching the uniform >80-unit
+// threshold across CUDA/HIP/SYCL so GPUs <= 80 units stay on rpb = 8 (unchanged on Arc B580).
+// On larger Intel GPUs (n_cu > 80 when scaling is enabled), step rpb down to 4 or 2 when grid < n_cu so
+// smaller projections saturate all units without changing arithmetic or reduction order.
+inline int q4s_sg16_rpb(int rows, int n_cu) {
+    if (n_cu <= 80) {
+        return 8;
+    }
+    if ((rows + 7) / 8 >= n_cu) {
+        return 8;
+    }
+    if ((rows + 3) / 4 >= n_cu) {
+        return 4;
+    }
+    return 2;
+}
 
 inline void q4s_k4_sc_pair(uint32_t sw0, uint32_t sw1, uint32_t sw2, int j64, int & sc0, int & mn0, int & sc1,
                            int & mn1) {
@@ -69,12 +85,12 @@ inline void q4s_ld_q8_2(const uint8_t * p, bool aligned8, uint32_t & a, uint32_t
     }
 }
 
-template <int TC>
+template <int RPB, int TC>
 inline void q4s_dec_q4k_sg16_body(const q4_item & it, const q4a_mm & a, int bx0) {
     const int             tid  = it.tid();
     const int             sgi  = tid >> 4;
     const int             l16  = tid & 15;
-    const int             r    = (it.bx() - bx0) * 8 + sgi;
+    const int             r    = (it.bx() - bx0) * RPB + sgi;
     const uint8_t *       base = q4d_expert(a.w, 0);
     if (base == nullptr || r >= a.w.n_out) {
         return;
@@ -247,12 +263,12 @@ inline float q4s_q5k_dot16(const q4s_q5k_blk16 & w, float l0, float l1, float l2
     return res;
 }
 
-template <int TC>
+template <int RPB, int TC>
 inline void q4s_dec_q5k_sg16_body(const q4_item & it, const q4a_mm & a, int bx0) {
     const int       tid  = it.tid();
     const int       sgi  = tid >> 4;
     const int       l16  = tid & 15;
-    const int       r    = (it.bx() - bx0) * 8 + sgi;
+    const int       r    = (it.bx() - bx0) * RPB + sgi;
     const uint8_t * base = q4d_expert(a.w, 0);
     if (base == nullptr || r >= a.w.n_out) {
         return;
@@ -301,12 +317,12 @@ inline void q4s_dec_q5k_sg16_body(const q4_item & it, const q4a_mm & a, int bx0)
     }
 }
 
-template <int TC>
+template <int RPB, int TC>
 inline void q4s_shexp_gu_swiglu_q5k_sg16_body(const q4_item & it, const q4a_mm & gate, const q4a_mm & up, float * y) {
     const int       tid = it.tid();
     const int       sgi = tid >> 4;
     const int       l16 = tid & 15;
-    const int       r   = it.bx() * 8 + sgi;
+    const int       r   = it.bx() * RPB + sgi;
     const uint8_t * bg  = q4d_expert(gate.w, 0);
     const uint8_t * bu  = q4d_expert(up.w, 0);
     if (bg == nullptr || bu == nullptr || r >= gate.w.n_out) {
@@ -440,68 +456,73 @@ inline void q4s_dec_q8_0_sg16_body(const q4_item & it, unsigned char * lds, cons
     }
 }
 
-template <int TC> void launch_dec_q4k_sg16(sycl::queue & q, const q4a_mm & a, size_t grid) {
+template <int RPB, int TC> void launch_dec_q4k_sg16(sycl::queue & q, const q4a_mm & a, size_t grid) {
+    constexpr int nt = RPB * 16;
     q.submit([&](sycl::handler & h) {
-        h.parallel_for<q4s_k_dec_q4k_sg16<TC>>(
-            q4s_range(grid, 1, 1, q4s_dec_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dec_sg16_nt) {
-                q4s_dec_q4k_sg16_body<TC>(q4_item(ndi), a, 0);
+        h.parallel_for<q4s_k_dec_q4k_sg16<RPB, TC>>(
+            q4s_range(grid, 1, 1, nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(nt) {
+                q4s_dec_q4k_sg16_body<RPB, TC>(q4_item(ndi), a, 0);
             });
     });
 }
 
-template <int TC>
+template <int RPB, int TC>
 void launch_dec_q4k_multi_sg16(sycl::queue & q, const q4a_mm & a, const q4a_mm & b, const q4a_mm & c, int s0, int s1,
                                size_t grid) {
+    constexpr int nt = RPB * 16;
     q.submit([&](sycl::handler & h) {
-        h.parallel_for<q4s_k_dec_q4k_multi_sg16<TC>>(
-            q4s_range(grid, 1, 1, q4s_dec_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dec_sg16_nt) {
+        h.parallel_for<q4s_k_dec_q4k_multi_sg16<RPB, TC>>(
+            q4s_range(grid, 1, 1, nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(nt) {
                 const q4_item it(ndi);
                 const int     bx = it.bx();
                 if (bx < s0) {
-                    q4s_dec_q4k_sg16_body<TC>(it, a, 0);
+                    q4s_dec_q4k_sg16_body<RPB, TC>(it, a, 0);
                 } else if (bx < s0 + s1) {
-                    q4s_dec_q4k_sg16_body<TC>(it, b, s0);
+                    q4s_dec_q4k_sg16_body<RPB, TC>(it, b, s0);
                 } else {
-                    q4s_dec_q4k_sg16_body<TC>(it, c, s0 + s1);
+                    q4s_dec_q4k_sg16_body<RPB, TC>(it, c, s0 + s1);
                 }
             });
     });
 }
 
-template <int TC> void launch_dec_q5k_sg16(sycl::queue & q, const q4a_mm & a, size_t grid) {
+template <int RPB, int TC> void launch_dec_q5k_sg16(sycl::queue & q, const q4a_mm & a, size_t grid) {
+    constexpr int nt = RPB * 16;
     q.submit([&](sycl::handler & h) {
-        h.parallel_for<q4s_k_dec_q5k_sg16<TC>>(
-            q4s_range(grid, 1, 1, q4s_dec_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dec_sg16_nt) {
-                q4s_dec_q5k_sg16_body<TC>(q4_item(ndi), a, 0);
+        h.parallel_for<q4s_k_dec_q5k_sg16<RPB, TC>>(
+            q4s_range(grid, 1, 1, nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(nt) {
+                q4s_dec_q5k_sg16_body<RPB, TC>(q4_item(ndi), a, 0);
             });
     });
 }
 
-template <int TC>
+template <int RPB, int TC>
 void launch_dec_q5k_multi_sg16(sycl::queue & q, const q4a_mm & a, const q4a_mm & b, const q4a_mm & c, int s0, int s1,
                                size_t grid) {
+    constexpr int nt = RPB * 16;
     q.submit([&](sycl::handler & h) {
-        h.parallel_for<q4s_k_dec_q5k_multi_sg16<TC>>(
-            q4s_range(grid, 1, 1, q4s_dec_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dec_sg16_nt) {
+        h.parallel_for<q4s_k_dec_q5k_multi_sg16<RPB, TC>>(
+            q4s_range(grid, 1, 1, nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(nt) {
                 const q4_item it(ndi);
                 const int     bx = it.bx();
                 if (bx < s0) {
-                    q4s_dec_q5k_sg16_body<TC>(it, a, 0);
+                    q4s_dec_q5k_sg16_body<RPB, TC>(it, a, 0);
                 } else if (bx < s0 + s1) {
-                    q4s_dec_q5k_sg16_body<TC>(it, b, s0);
+                    q4s_dec_q5k_sg16_body<RPB, TC>(it, b, s0);
                 } else {
-                    q4s_dec_q5k_sg16_body<TC>(it, c, s0 + s1);
+                    q4s_dec_q5k_sg16_body<RPB, TC>(it, c, s0 + s1);
                 }
             });
     });
 }
 
-template <int TC>
+template <int RPB, int TC>
 void launch_shexp_q5k_sg16(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, float * y, size_t grid) {
+    constexpr int nt = RPB * 16;
     q.submit([&](sycl::handler & h) {
-        h.parallel_for<q4s_k_shexp_gu_swiglu_q5k_sg16<TC>>(
-            q4s_range(grid, 1, 1, q4s_dec_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dec_sg16_nt) {
-                q4s_shexp_gu_swiglu_q5k_sg16_body<TC>(q4_item(ndi), gate, up, y);
+        h.parallel_for<q4s_k_shexp_gu_swiglu_q5k_sg16<RPB, TC>>(
+            q4s_range(grid, 1, 1, nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(nt) {
+                q4s_shexp_gu_swiglu_q5k_sg16_body<RPB, TC>(q4_item(ndi), gate, up, y);
             });
     });
 }
@@ -635,12 +656,13 @@ void launch_shexp_q5k(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, f
 
 bool q4s_dec_mm_supported(const q4a_mm & a) { return q4g_dec_mm_supported(a); }
 
-void q4s_dec_mm(sycl::queue & q, const q4a_mm & a) {
+void q4s_dec_mm(sycl::queue & q, const q4a_mm & a, int n_cu) {
     q4a_check_mm(a, "gemv");
-    const int    tc  = q4_gemv_tc(a.T);
-    const size_t lds = (size_t) (16 * tc) * sizeof(float);
+    const int    tc      = q4_gemv_tc(a.T);
+    const size_t lds     = (size_t) (16 * tc) * sizeof(float);
+    const int    min_f32 = n_cu > 80 ? std::max(2048, 8 * n_cu) : 2048;
     if (a.w.type == q4::T_F32) {
-        const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
+        const int    g32  = a.w.n_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const size_t grid = (size_t) ((a.w.n_out + rpb - 1) / rpb);
 #define Q4S_DF32(TC)                                             if (g32 == 1) {                                                  launch_dec_f32<1, TC>(q, a, grid, lds);                  } else {                                                         launch_dec_f32<4, TC>(q, a, grid, lds);                  }
@@ -652,7 +674,7 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a) {
         }
 #undef Q4S_DF32
     } else if (a.w.type == q4::T_BF16) {
-        const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
+        const int    g32  = a.w.n_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const size_t grid = (size_t) ((a.w.n_out + rpb - 1) / rpb);
 #define Q4S_DBF16(TC)                                            if (g32 == 1) {                                                  launch_dec_bf16<1, TC>(q, a, grid, lds);                 } else {                                                         launch_dec_bf16<4, TC>(q, a, grid, lds);                 }
@@ -665,19 +687,30 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a) {
 #undef Q4S_DBF16
     } else if (a.w.type == q4::T_Q4_K) {
 #if Q4_SYCL_SG == 16
-        const size_t grid = (size_t) ((a.w.n_out + 7) / 8);
-        switch (tc) {
-            case 1: launch_dec_q4k_sg16<1>(q, a, grid); break;
-            case 2: launch_dec_q4k_sg16<2>(q, a, grid); break;
-            case 4: launch_dec_q4k_sg16<4>(q, a, grid); break;
-            default: launch_dec_q4k_sg16<8>(q, a, grid); break;
-        }
-#else
-        const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
-        const int    rpb  = 8 / g32;
+        const int    rpb  = q4s_sg16_rpb(a.w.n_out, n_cu);
         const size_t grid = (size_t) ((a.w.n_out + rpb - 1) / rpb);
-        const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+#    define Q4S_DQ4K_SG16(TC)                                        \
+        if (rpb == 8) {                                              \
+            launch_dec_q4k_sg16<8, TC>(q, a, grid);                  \
+        } else if (rpb == 4) {                                       \
+            launch_dec_q4k_sg16<4, TC>(q, a, grid);                  \
+        } else {                                                     \
+            launch_dec_q4k_sg16<2, TC>(q, a, grid);                  \
+        }
+        switch (tc) {
+            case 1: Q4S_DQ4K_SG16(1); break;
+            case 2: Q4S_DQ4K_SG16(2); break;
+            case 4: Q4S_DQ4K_SG16(4); break;
+            default: Q4S_DQ4K_SG16(8); break;
+        }
+#    undef Q4S_DQ4K_SG16
+#else
+        const int    nb     = a.w.n_in / 256;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    g32    = a.w.n_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb    = 8 / g32;
+        const size_t grid   = (size_t) ((a.w.n_out + rpb - 1) / rpb);
+        const size_t qlds   = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
 #    define Q4S_DQ4K(TC)                                             \
         if (g32 == 1) {                                              \
             launch_dec_q4k<1, TC>(q, a, grid, qlds);                 \
@@ -696,18 +729,29 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a) {
 #endif
     } else if (a.w.type == q4::T_Q5_K) {
 #if Q4_SYCL_SG == 16
-        const size_t grid = (size_t) ((a.w.n_out + 7) / 8);
-        switch (tc) {
-            case 1: launch_dec_q5k_sg16<1>(q, a, grid); break;
-            case 2: launch_dec_q5k_sg16<2>(q, a, grid); break;
-            case 4: launch_dec_q5k_sg16<4>(q, a, grid); break;
-            default: launch_dec_q5k_sg16<8>(q, a, grid); break;
-        }
-#else
-        const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
-        const int    rpb  = 8 / g32;
+        const int    rpb  = q4s_sg16_rpb(a.w.n_out, n_cu);
         const size_t grid = (size_t) ((a.w.n_out + rpb - 1) / rpb);
+#    define Q4S_DQ5K_SG16(TC)                                        \
+        if (rpb == 8) {                                              \
+            launch_dec_q5k_sg16<8, TC>(q, a, grid);                  \
+        } else if (rpb == 4) {                                       \
+            launch_dec_q5k_sg16<4, TC>(q, a, grid);                  \
+        } else {                                                     \
+            launch_dec_q5k_sg16<2, TC>(q, a, grid);                  \
+        }
+        switch (tc) {
+            case 1: Q4S_DQ5K_SG16(1); break;
+            case 2: Q4S_DQ5K_SG16(2); break;
+            case 4: Q4S_DQ5K_SG16(4); break;
+            default: Q4S_DQ5K_SG16(8); break;
+        }
+#    undef Q4S_DQ5K_SG16
+#else
+        const int    nb     = a.w.n_in / 256;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    g32    = a.w.n_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb    = 8 / g32;
+        const size_t grid   = (size_t) ((a.w.n_out + rpb - 1) / rpb);
 #    define Q4S_DQ5K(TC)                                             \
         if (g32 == 1) {                                              \
             launch_dec_q5k<1, TC>(q, a, grid, lds);                  \
@@ -754,7 +798,7 @@ bool q4s_dec_mm_multi_supported(const q4a_mm * a, int n) {
     return q4g_dec_mm_multi_supported(a, n) && a[0].w.type != q4::T_Q8_0;
 }
 
-void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
+void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n, int n_cu) {
     q4a_mm b[3]    = {};
     int    tot_out = 0;
     for (int i = 0; i < n; ++i) {
@@ -762,11 +806,12 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
         b[i]     = a[i];
         tot_out += a[i].w.n_out;
     }
-    const uint32_t ty  = a[0].w.type;
-    const int      tc  = q4_gemv_tc(a[0].T);
-    const size_t   lds = (size_t) (16 * tc) * sizeof(float);
+    const uint32_t ty      = a[0].w.type;
+    const int      tc      = q4_gemv_tc(a[0].T);
+    const size_t   lds     = (size_t) (16 * tc) * sizeof(float);
+    const int      min_f32 = n_cu > 80 ? std::max(2048, 8 * n_cu) : 2048;
     if (ty == q4::T_F32) {
-        const int    g32  = tot_out >= 2048 ? 1 : 4;
+        const int    g32  = tot_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
         const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
@@ -781,7 +826,7 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
         }
 #undef Q4S_DM_F32
     } else if (ty == q4::T_BF16) {
-        const int    g32  = tot_out >= 2048 ? 1 : 4;
+        const int    g32  = tot_out >= min_f32 ? 1 : 4;
         const int    rpb  = 8 / g32;
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
         const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
@@ -797,25 +842,36 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
 #undef Q4S_DM_BF16
     } else if (ty == q4::T_Q4_K) {
 #if Q4_SYCL_SG == 16
-        const int    s0   = (b[0].w.n_out + 7) / 8;
-        const int    s1   = (b[1].w.n_out + 7) / 8;
-        const int    s2   = n == 3 ? (b[2].w.n_out + 7) / 8 : 0;
-        const size_t grid = (size_t) (s0 + s1 + s2);
-        switch (tc) {
-            case 1: launch_dec_q4k_multi_sg16<1>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            case 2: launch_dec_q4k_multi_sg16<2>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            case 4: launch_dec_q4k_multi_sg16<4>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            default: launch_dec_q4k_multi_sg16<8>(q, b[0], b[1], b[2], s0, s1, grid); break;
-        }
-#else
-        const int    nb   = a[0].w.n_in / 256;
-        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
-        const int    rpb  = 8 / g32;
+        const int    rpb  = q4s_sg16_rpb(tot_out, n_cu);
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
         const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
         const int    s2   = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
         const size_t grid = (size_t) (s0 + s1 + s2);
-        const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+#    define Q4S_DM_Q4K_SG16(TC)                                                     \
+        if (rpb == 8) {                                                             \
+            launch_dec_q4k_multi_sg16<8, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
+        } else if (rpb == 4) {                                                      \
+            launch_dec_q4k_multi_sg16<4, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
+        } else {                                                                    \
+            launch_dec_q4k_multi_sg16<2, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
+        }
+        switch (tc) {
+            case 1: Q4S_DM_Q4K_SG16(1); break;
+            case 2: Q4S_DM_Q4K_SG16(2); break;
+            case 4: Q4S_DM_Q4K_SG16(4); break;
+            default: Q4S_DM_Q4K_SG16(8); break;
+        }
+#    undef Q4S_DM_Q4K_SG16
+#else
+        const int    nb     = a[0].w.n_in / 256;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    g32    = tot_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    rpb    = 8 / g32;
+        const int    s0     = (b[0].w.n_out + rpb - 1) / rpb;
+        const int    s1     = (b[1].w.n_out + rpb - 1) / rpb;
+        const int    s2     = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+        const size_t grid   = (size_t) (s0 + s1 + s2);
+        const size_t qlds   = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
 #    define Q4S_DM_Q4K(TC)                                                              \
         if (g32 == 1) {                                                                 \
             launch_dec_q4k_multi<1, TC>(q, b[0], b[1], b[2], s0, s1, grid, qlds);       \
@@ -834,19 +890,30 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n) {
 #endif
     } else if (ty == q4::T_Q5_K) {
 #if Q4_SYCL_SG == 16
-        const int    s0   = (b[0].w.n_out + 7) / 8;
-        const int    s1   = (b[1].w.n_out + 7) / 8;
-        const int    s2   = n == 3 ? (b[2].w.n_out + 7) / 8 : 0;
+        const int    rpb  = q4s_sg16_rpb(tot_out, n_cu);
+        const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
+        const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
+        const int    s2   = n == 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
         const size_t grid = (size_t) (s0 + s1 + s2);
-        switch (tc) {
-            case 1: launch_dec_q5k_multi_sg16<1>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            case 2: launch_dec_q5k_multi_sg16<2>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            case 4: launch_dec_q5k_multi_sg16<4>(q, b[0], b[1], b[2], s0, s1, grid); break;
-            default: launch_dec_q5k_multi_sg16<8>(q, b[0], b[1], b[2], s0, s1, grid); break;
+#    define Q4S_DM_Q5K_SG16(TC)                                                     \
+        if (rpb == 8) {                                                             \
+            launch_dec_q5k_multi_sg16<8, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
+        } else if (rpb == 4) {                                                      \
+            launch_dec_q5k_multi_sg16<4, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
+        } else {                                                                    \
+            launch_dec_q5k_multi_sg16<2, TC>(q, b[0], b[1], b[2], s0, s1, grid);    \
         }
+        switch (tc) {
+            case 1: Q4S_DM_Q5K_SG16(1); break;
+            case 2: Q4S_DM_Q5K_SG16(2); break;
+            case 4: Q4S_DM_Q5K_SG16(4); break;
+            default: Q4S_DM_Q5K_SG16(8); break;
+        }
+#    undef Q4S_DM_Q5K_SG16
 #else
-        const int    nb   = a[0].w.n_in / 256;
-        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    nb     = a[0].w.n_in / 256;
+        const int    min_qk = n_cu > 80 ? std::max(4096, 8 * n_cu) : 4096;
+        const int    g32    = tot_out >= min_qk ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const int    rpb  = 8 / g32;
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
         const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
@@ -877,19 +944,30 @@ bool q4s_shexp_gu_swiglu_supported(const q4a_mm & gate, const q4a_mm & up, const
     return q4g_shexp_gu_swiglu_supported(gate, up, y);
 }
 
-void q4s_shexp_gu_swiglu(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, float * y) {
+void q4s_shexp_gu_swiglu(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, float * y, int n_cu) {
     q4a_check_mm(gate, "gemv");
     q4a_check_mm(up, "gemv");
     const int tc = q4_gemv_tc(gate.T);
 #if Q4_SYCL_SG == 16
-    const size_t grid = (size_t) ((gate.w.n_out + 7) / 8);
+    const int    rpb  = q4s_sg16_rpb(gate.w.n_out, n_cu);
+    const size_t grid = (size_t) ((gate.w.n_out + rpb - 1) / rpb);
+#    define Q4S_SHEXP_SG16(TC)                                        \
+        if (rpb == 8) {                                               \
+            launch_shexp_q5k_sg16<8, TC>(q, gate, up, y, grid);       \
+        } else if (rpb == 4) {                                        \
+            launch_shexp_q5k_sg16<4, TC>(q, gate, up, y, grid);       \
+        } else {                                                      \
+            launch_shexp_q5k_sg16<2, TC>(q, gate, up, y, grid);       \
+        }
     switch (tc) {
-        case 1: launch_shexp_q5k_sg16<1>(q, gate, up, y, grid); break;
-        case 2: launch_shexp_q5k_sg16<2>(q, gate, up, y, grid); break;
-        case 4: launch_shexp_q5k_sg16<4>(q, gate, up, y, grid); break;
-        default: launch_shexp_q5k_sg16<8>(q, gate, up, y, grid); break;
+        case 1: Q4S_SHEXP_SG16(1); break;
+        case 2: Q4S_SHEXP_SG16(2); break;
+        case 4: Q4S_SHEXP_SG16(4); break;
+        default: Q4S_SHEXP_SG16(8); break;
     }
+#    undef Q4S_SHEXP_SG16
 #else
+    (void) n_cu;
     const int    rpb  = 2;
     const size_t grid = (size_t) ((gate.w.n_out + rpb - 1) / rpb);
     const size_t lds  = (size_t) (32 * tc) * sizeof(float);
@@ -917,18 +995,26 @@ void q4s_dec_mm_check(sycl::queue & q) {
     Q4S_DEC_CHK_TC(q4s_k_dec_bf16_multi, 1, "q4k_dec_bf16_multi")
     Q4S_DEC_CHK_TC(q4s_k_dec_bf16_multi, 4, "q4k_dec_bf16_multi")
 #if Q4_SYCL_SG == 16
-#    define Q4S_DEC_CHK_SG16(K, NT, NAME)                          \
-        q4s_check_kernel<K<1>>(q, NT, NAME "<1>");                 \
-        q4s_check_kernel<K<2>>(q, NT, NAME "<2>");                 \
-        q4s_check_kernel<K<4>>(q, NT, NAME "<4>");                 \
-        q4s_check_kernel<K<8>>(q, NT, NAME "<8>");
-    Q4S_DEC_CHK_SG16(q4s_k_dec_q4k_sg16, q4s_dec_sg16_nt, "q4s_dec_q4k_sg16")
-    Q4S_DEC_CHK_SG16(q4s_k_dec_q4k_multi_sg16, q4s_dec_sg16_nt, "q4s_dec_q4k_multi_sg16")
-    Q4S_DEC_CHK_SG16(q4s_k_dec_q5k_sg16, q4s_dec_sg16_nt, "q4s_dec_q5k_sg16")
-    Q4S_DEC_CHK_SG16(q4s_k_dec_q5k_multi_sg16, q4s_dec_sg16_nt, "q4s_dec_q5k_multi_sg16")
-    Q4S_DEC_CHK_SG16(q4s_k_shexp_gu_swiglu_q5k_sg16, q4s_dec_sg16_nt, "q4s_shexp_gu_swiglu_q5k_sg16")
-    Q4S_DEC_CHK_SG16(q4s_k_dec_q8_0_sg16, q4k_dec_nt, "q4s_dec_q8_0_sg16")
-#    undef Q4S_DEC_CHK_SG16
+#    define Q4S_DEC_CHK_SG16_RPB(K, RPB, NAME)                                     \
+        q4s_check_kernel<K<RPB, 1>>(q, (RPB) * 16, NAME "<" #RPB ", 1>");          \
+        q4s_check_kernel<K<RPB, 2>>(q, (RPB) * 16, NAME "<" #RPB ", 2>");          \
+        q4s_check_kernel<K<RPB, 4>>(q, (RPB) * 16, NAME "<" #RPB ", 4>");          \
+        q4s_check_kernel<K<RPB, 8>>(q, (RPB) * 16, NAME "<" #RPB ", 8>");
+#    define Q4S_DEC_CHK_SG16_ALL(K, NAME)                                          \
+        Q4S_DEC_CHK_SG16_RPB(K, 8, NAME)                                           \
+        Q4S_DEC_CHK_SG16_RPB(K, 4, NAME)                                           \
+        Q4S_DEC_CHK_SG16_RPB(K, 2, NAME)
+    Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q4k_sg16, "q4s_dec_q4k_sg16")
+    Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q4k_multi_sg16, "q4s_dec_q4k_multi_sg16")
+    Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q5k_sg16, "q4s_dec_q5k_sg16")
+    Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q5k_multi_sg16, "q4s_dec_q5k_multi_sg16")
+    Q4S_DEC_CHK_SG16_ALL(q4s_k_shexp_gu_swiglu_q5k_sg16, "q4s_shexp_gu_swiglu_q5k_sg16")
+    q4s_check_kernel<q4s_k_dec_q8_0_sg16<1>>(q, q4k_dec_nt, "q4s_dec_q8_0_sg16<1>");
+    q4s_check_kernel<q4s_k_dec_q8_0_sg16<2>>(q, q4k_dec_nt, "q4s_dec_q8_0_sg16<2>");
+    q4s_check_kernel<q4s_k_dec_q8_0_sg16<4>>(q, q4k_dec_nt, "q4s_dec_q8_0_sg16<4>");
+    q4s_check_kernel<q4s_k_dec_q8_0_sg16<8>>(q, q4k_dec_nt, "q4s_dec_q8_0_sg16<8>");
+#    undef Q4S_DEC_CHK_SG16_ALL
+#    undef Q4S_DEC_CHK_SG16_RPB
 #else
     Q4S_DEC_CHK_TC(q4s_k_dec_q4k, 1, "q4k_dec_q4k")
     Q4S_DEC_CHK_TC(q4s_k_dec_q4k, 2, "q4k_dec_q4k")

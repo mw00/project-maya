@@ -98,16 +98,63 @@ __global__ void Q4_LAUNCH_BOUNDS(NT)
 }
 #endif
 
-void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
+namespace {
+
+// Unit-count-adaptive warp-group planners for decode GEMVs: return v1.2.6 cutoffs when scale_cu <= 80
+// (including scale_cu == 0 when MAYA_Q4_GPU_SCALE=off), and target >= 2 * scale_cu CTAs on >80-unit GPUs.
+// Independent of T so T = 1 and verify windows (T = 2..8) share identical lane-group reduction trees.
+inline int q4g_dec_f32_g32(int n_out, int scale_cu) {
+    if (scale_cu > 80) {
+        const int target = 2 * scale_cu;
+        if ((n_out + 7) / 8 >= target) {
+            return 1;
+        }
+        if ((n_out + 1) / 2 >= target) {
+            return 4;
+        }
+        return 8;
+    }
+#if defined(Q4_GPU_HIP)
+    return n_out < 64 ? 8 : (n_out >= 2048 ? 1 : 4);
+#else
+    return n_out >= 2048 ? 1 : 4;
+#endif
+}
+
+inline int q4g_dec_qk_g(int n_out, int nb, int scale_cu) {
+    if (scale_cu > 80) {
+        const int target = 2 * scale_cu;
+        return (n_out + 7) / 8 >= target ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+    }
+#if defined(Q4_GPU_HIP)
+    return (n_out < 512 && nb >= 16) ? 4 : ((n_out < 1024 && nb >= 8) ? 2 : 1);
+#else
+    return n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+#endif
+}
+
+inline int q4g_shexp_g32(int n_out, int scale_cu) {
+    if (scale_cu > 80) {
+        return (n_out + 3) / 4 >= 2 * scale_cu ? 2 : 4;
+    }
+#if defined(Q4_GPU_HIP)
+    return 2;
+#else
+    return 4;
+#endif
+}
+
+}  // namespace
+
+void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
     q4a_check_mm(a, "gemv");
     const int    tc  = q4_gemv_tc(a.T);
     const size_t lds = (size_t) (16 * tc) * sizeof(float);
     if (a.w.type == q4::T_F32) {
+        const int g32 = q4g_dec_f32_g32(a.w.n_out, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = a.w.n_out < 64 ? 8 : (a.w.n_out >= 2048 ? 1 : 4);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
         const size_t qlds = lds;
 #endif
         const int rpb  = 8 / g32;
@@ -126,11 +173,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
 #undef Q4_DEC_F32_PICK
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_BF16) {
+        const int g32 = q4g_dec_f32_g32(a.w.n_out, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = a.w.n_out < 64 ? 8 : (a.w.n_out >= 2048 ? 1 : 4);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = a.w.n_out >= 2048 ? 1 : 4;
         const size_t qlds = lds;
 #endif
         const int rpb  = 8 / g32;
@@ -149,10 +195,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
 #undef Q4_DEC_BF16_PICK
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_Q4_K) {
+        const int nb = a.w.n_in / 256;
 #if defined(Q4_GPU_CUDA)
         if (tc == 1) {
-            const int    nb   = a.w.n_in / 256;
-            const int    g16  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    g16  = q4g_dec_qk_g(a.w.n_out, nb, scale_cu);
             const int    nt   = g16 == 1 ? 64 : 128;
             const int    rpb  = (nt / 16) / g16;
             const int    grid = (a.w.n_out + rpb - 1) / rpb;
@@ -165,13 +211,11 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
             return;
         }
 #endif
-        const int    nb    = a.w.n_in / 256;
+        const int g32 = q4g_dec_qk_g(a.w.n_out, nb, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32   = (a.w.n_out < 512 && nb >= 16) ? 4 : ((a.w.n_out < 1024 && nb >= 8) ? 2 : 1);
-        const size_t qlds  = g32 == 1 ? 0u : lds;
+        const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32   = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
-        const size_t qlds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
+        const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
 #endif
         const int    rpb   = 8 / g32;
         const int    grid  = (a.w.n_out + rpb - 1) / rpb;
@@ -189,10 +233,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
 #undef Q4_DEC_Q4K_PICK
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_Q5_K) {
+        const int nb = a.w.n_in / 256;
 #if defined(Q4_GPU_CUDA)
         if (tc == 1) {
-            const int    nb   = a.w.n_in / 256;
-            const int    g16  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    g16  = q4g_dec_qk_g(a.w.n_out, nb, scale_cu);
             const int    nt   = g16 == 1 ? 64 : 128;
             const int    rpb  = (nt / 16) / g16;
             const int    grid = (a.w.n_out + rpb - 1) / rpb;
@@ -205,12 +249,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
             return;
         }
 #endif
-        const int nb   = a.w.n_in / 256;
+        const int g32 = q4g_dec_qk_g(a.w.n_out, nb, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int g32  = (a.w.n_out < 512 && nb >= 16) ? 4 : ((a.w.n_out < 1024 && nb >= 8) ? 2 : 1);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const size_t qlds = lds;
 #endif
         const int rpb  = 8 / g32;
@@ -243,7 +285,7 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
+void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu) {
     q4a_mm b[3]    = {};
     int    tot_out = 0;
     for (int i = 0; i < n; ++i) {
@@ -255,11 +297,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
     const int      tc  = q4_gemv_tc(a[0].T);
     const size_t   lds = (size_t) (16 * tc) * sizeof(float);
     if (ty == q4::T_F32) {
+        const int g32 = q4g_dec_f32_g32(tot_out, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = tot_out < 64 ? 8 : (tot_out >= 2048 ? 1 : 4);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = tot_out >= 2048 ? 1 : 4;
         const size_t qlds = lds;
 #endif
         const int rpb = 8 / g32;
@@ -280,11 +321,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
 #undef Q4_DEC_F32M_PICK
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_BF16) {
+        const int g32 = q4g_dec_f32_g32(tot_out, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = tot_out < 64 ? 8 : (tot_out >= 2048 ? 1 : 4);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = tot_out >= 2048 ? 1 : 4;
         const size_t qlds = lds;
 #endif
         const int rpb = 8 / g32;
@@ -305,10 +345,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
 #undef Q4_DEC_BF16M_PICK
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_Q4_K) {
+        const int nb = a[0].w.n_in / 256;
 #if defined(Q4_GPU_CUDA)
         if (tc == 1) {
-            const int    nb   = a[0].w.n_in / 256;
-            const int    g16  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    g16  = q4g_dec_qk_g(tot_out, nb, scale_cu);
             const int    nt   = g16 == 1 ? 64 : 128;
             const int    rpb  = (nt / 16) / g16;
             const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
@@ -324,12 +364,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
             return;
         }
 #endif
-        const int    nb   = a[0].w.n_in / 256;
+        const int g32 = q4g_dec_qk_g(tot_out, nb, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = (tot_out < 512 && nb >= 16) ? 4 : ((tot_out < 1024 && nb >= 8) ? 2 : 1);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const size_t qlds = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
 #endif
         const int    rpb  = 8 / g32;
@@ -350,10 +388,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
 #undef Q4_DEC_Q4KM_PICK
         Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2)), dim3((unsigned) q4k_dec_nt), qlds, s, b[0], b[1], b[2], s0, s1);
     } else if (ty == q4::T_Q5_K) {
+        const int nb = a[0].w.n_in / 256;
 #if defined(Q4_GPU_CUDA)
         if (tc == 1) {
-            const int    nb   = a[0].w.n_in / 256;
-            const int    g16  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    g16  = q4g_dec_qk_g(tot_out, nb, scale_cu);
             const int    nt   = g16 == 1 ? 64 : 128;
             const int    rpb  = (nt / 16) / g16;
             const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
@@ -369,12 +407,10 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
             return;
         }
 #endif
-        const int nb  = a[0].w.n_in / 256;
+        const int g32 = q4g_dec_qk_g(tot_out, nb, scale_cu);
 #if defined(Q4_GPU_HIP)
-        const int    g32  = (tot_out < 512 && nb >= 16) ? 4 : ((tot_out < 1024 && nb >= 8) ? 2 : 1);
         const size_t qlds = g32 == 1 ? 0u : lds;
 #else
-        const int    g32  = tot_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
         const size_t qlds = lds;
 #endif
         const int rpb = 8 / g32;
@@ -412,15 +448,11 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y) {
+void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu) {
     q4a_check_mm(gate, "gemv");
     q4a_check_mm(up, "gemv");
-    const int tc = q4_gemv_tc(gate.T);
-#if defined(Q4_GPU_HIP)
-    const int g32 = 2;
-#else
-    const int g32 = 4;
-#endif
+    const int tc  = q4_gemv_tc(gate.T);
+    const int g32 = q4g_shexp_g32(gate.w.n_out, scale_cu);
     const int    rpb  = 8 / g32;
     const int    grid = (gate.w.n_out + rpb - 1) / rpb;
     const size_t lds  = (size_t) (32 * tc) * sizeof(float);

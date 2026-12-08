@@ -30,23 +30,50 @@ constexpr size_t  q4s_align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 constexpr int32_t q4s_pad32(int32_t n) { return (n + 31) & ~31; }
 constexpr int32_t q4s_tc_slab_rows = 4096;
 
-int32_t q4s_tc_slab_for(int32_t n_out, int32_t ldk, bool fp22, size_t budget_scale = 1u) {
-    const size_t base   = fp22 ? (4u << 20) : (8u << 20);
-    const size_t budget = budget_scale > 1u ? base / budget_scale : base;
-    const size_t rows   = budget / ((size_t) ldk * sizeof(uint16_t));
-    int32_t      slab   = (int32_t) (rows & ~(size_t) 127u);
+size_t q4s_tc_f16_budget(size_t l2_bytes) {
+    // Derive dense TC weight slab budget from device cache size (fallback: 8 MiB F16 / 4 MiB FP22).
+    // Half of L2 rounded down to a 4 MiB multiple yields exact 8 MiB on 16-22 MiB L2 (Arc A770 / B580's 18 MiB),
+    // scales up to 12-32 MiB on larger L2s (B60 / PVC / Xe3), and scales down to 2-4 MiB on small caches.
+    if (l2_bytes == 0u) {
+        return (size_t) 8u << 20;
+    }
+    const size_t half = l2_bytes / 2u;
+    size_t       f16_b;
+    if (half >= ((size_t) 8u << 20)) {
+        f16_b = half & ~(((size_t) 4u << 20) - 1u);
+    } else if (half >= ((size_t) 2u << 20)) {
+        f16_b = half & ~(((size_t) 1u << 20) - 1u);
+    } else {
+        f16_b = (size_t) 2u << 20;
+    }
+    if (f16_b > ((size_t) 32u << 20)) {
+        f16_b = (size_t) 32u << 20;
+    }
+    return f16_b;
+}
+
+int32_t q4s_tc_slab_for(int32_t n_out, int32_t ldk, bool fp22, size_t l2_bytes = 0, size_t budget_scale = 1u) {
+    const size_t  f16_b    = q4s_tc_f16_budget(l2_bytes);
+    const size_t  base     = fp22 ? (f16_b / 2u) : f16_b;
+    const size_t  budget   = budget_scale > 1u ? base / budget_scale : base;
+    const size_t  rows     = budget / ((size_t) ldk * sizeof(uint16_t));
+    int32_t       slab     = (int32_t) (rows & ~(size_t) 127u);
     if (slab < 256) {
         slab = 256;
     }
-    if (slab > q4s_tc_slab_rows) {
-        slab = q4s_tc_slab_rows;
+    const int32_t max_rows = f16_b > ((size_t) 8u << 20) ? 8192 : q4s_tc_slab_rows;
+    if (slab > max_rows) {
+        slab = max_rows;
     }
     return std::min<int32_t>(n_out, slab);
 }
 
-size_t q4s_pf_slab_budget(const sycl::queue & q) {
+size_t q4s_pf_slab_budget(const sycl::queue & q, size_t l2_bytes = 0) {
     try {
         const uint64_t vram = q.get_device().get_info<sycl::info::device::global_mem_size>();
+        if (vram >= ((uint64_t) 20u << 30) && l2_bytes >= ((size_t) 32u << 20)) {
+            return std::min<size_t>((size_t) 128u << 20, l2_bytes * 4u);
+        }
         if (vram >= (uint64_t) 10u << 30) {
             return (size_t) 64u << 20;
         }
@@ -73,7 +100,7 @@ int32_t q4s_pf_exp_cap(const q4a_mm & a, int32_t n_exp_hint) {
     return std::max<int32_t>(1, cap);
 }
 
-int32_t q4s_pf_slab_e_for(int32_t exp_cap, int32_t nr_pad, int32_t ldk, size_t w_budget) {
+int32_t q4s_pf_slab_e_for(int32_t exp_cap, int32_t nr_pad, int32_t ldk, size_t w_budget, int32_t se_max = 32) {
     const size_t per_exp = (size_t) nr_pad * (size_t) ldk * sizeof(uint16_t) + (size_t) nr_pad * sizeof(float) + 512u;
     int32_t      se      = per_exp > 0 ? (int32_t) (w_budget / per_exp) : 1;
     if (se < 1) {
@@ -82,8 +109,8 @@ int32_t q4s_pf_slab_e_for(int32_t exp_cap, int32_t nr_pad, int32_t ldk, size_t w
     if (se > exp_cap) {
         se = exp_cap;
     }
-    if (se > 32) {
-        se = 32;
+    if (se > se_max) {
+        se = se_max;
     }
     return se;
 }
@@ -217,7 +244,7 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
 #        if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
     namespace ex = sycl::ext::oneapi::experimental;
     try {
-        const sycl::device d = q.get_device();
+        sycl::device d = q.get_device();
         if (!d.is_gpu()) {
             return false;
         }
@@ -241,6 +268,17 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
 #            else
                 return false;
 #            endif
+            case ex::architecture::intel_gpu_bdw:
+            case ex::architecture::intel_gpu_skl:
+            case ex::architecture::intel_gpu_kbl:
+            case ex::architecture::intel_gpu_cfl:
+            case ex::architecture::intel_gpu_apl:
+            case ex::architecture::intel_gpu_glk:
+            case ex::architecture::intel_gpu_whl:
+            case ex::architecture::intel_gpu_aml:
+            case ex::architecture::intel_gpu_cml:
+            case ex::architecture::intel_gpu_icllp:
+            case ex::architecture::intel_gpu_ehl:
             case ex::architecture::intel_gpu_acm_g10:
             case ex::architecture::intel_gpu_acm_g11:
             case ex::architecture::intel_gpu_acm_g12:
@@ -257,8 +295,9 @@ bool q4s_xmx_xe2_ready(sycl::queue & q) {
             case ex::architecture::intel_cpu_gnr:
             case ex::architecture::unknown: return false;
             default:
-#            if defined(Q4_SYCL_XMX_XE2_OTHER)
-                return true;
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_XE2_OTHER)
+                return d.ext_oneapi_architecture_is(ex::arch_category::intel_gpu) &&
+                       (uint64_t) a >= (uint64_t) ex::architecture::intel_gpu_bmg_g21;
 #            else
                 return false;
 #            endif
@@ -282,10 +321,10 @@ bool q4s_xmx_xe2_ready(sycl::queue &) { return false; }
 
 bool q4s_xmx_ready(sycl::queue & q) { return q4s_xmx_xe2_ready(q) || q4s_xmx_xe1_ready(q); }
 
-size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22) {
+size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22, size_t l2_bytes) {
     const int32_t ldk      = (a.w.n_in + 63) & ~63;
     const int32_t t_pad    = q4s_pad32(a.T);
-    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22);
+    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22, l2_bytes);
     const int32_t slab_pad = q4s_pad32(slab);
     const size_t  mult     = fp22 ? 2u : 1u;
     const size_t  xb       = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
@@ -295,13 +334,14 @@ size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22) {
     return mult * xb + csb + mult * wb + wrb;
 }
 
-void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x) {
+void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x,
+                     size_t l2_bytes) {
     q4a_check_gemm(a, "gemm_tc");
     if (a.w.n_out == 0 || a.T <= 0) {
         return;
     }
     const bool   xe2  = q4s_xmx_xe2_ready(q);
-    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22);
+    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22, l2_bytes);
     if (scratch == nullptr || scratch_bytes < need) {
         if (xe2) {
             q4s_xmx_gemm(q, a);
@@ -312,7 +352,7 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
     }
     const int32_t ldk      = (a.w.n_in + 63) & ~63;
     const int32_t t_pad    = q4s_pad32(a.T);
-    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22);
+    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22, l2_bytes);
     const int32_t slab_pad = q4s_pad32(slab);
     const size_t  xb       = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
     const size_t  csb      = q4s_align256((size_t) t_pad * sizeof(float));
@@ -381,18 +421,21 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
     }
 }
 
-size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint) {
-    const int32_t exp_cap = q4s_pf_exp_cap(a, n_exp_hint);
-    const int32_t ldk     = (a.w.n_in + 63) & ~63;
-    const int32_t nr_pad  = q4s_pad32(a.w.n_out);
-    const int32_t se      = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, (size_t) 64u << 20);
+size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint, size_t l2_bytes) {
+    const int32_t exp_cap  = q4s_pf_exp_cap(a, n_exp_hint);
+    const int32_t ldk      = (a.w.n_in + 63) & ~63;
+    const int32_t nr_pad   = q4s_pad32(a.w.n_out);
+    const size_t  w_budget = l2_bytes >= ((size_t) 32u << 20) ? std::min<size_t>((size_t) 128u << 20, l2_bytes * 4u)
+                                                              : ((size_t) 64u << 20);
+    const int32_t se_max   = w_budget > ((size_t) 64u << 20) ? 64 : 32;
+    const int32_t se       = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, w_budget, se_max);
     return q4s_pf_bytes_for(a, se, n_exp_hint);
 }
 
 size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm & a, int32_t n_exp_hint) { return q4s_pf_bytes_for(a, 1, n_exp_hint); }
 
 void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool reuse_x,
-                   int32_t n_exp_hint) {
+                   int32_t n_exp_hint, size_t l2_bytes) {
     q4a_check_pf_gemm(a, "gemm_pf_tc");
     if (a.w.n_out == 0 || a.T <= 0 || a.n_tiles <= 0) {
         return;
@@ -413,10 +456,11 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
         }
         return;
     }
-    const size_t rem_b      = scratch_bytes - xb - csb;
-    const size_t dev_budget = q4s_pf_slab_budget(q);
-    const size_t w_cap      = std::min<size_t>(rem_b > 65536u ? rem_b - 65536u : 0u, dev_budget);
-    int32_t      se         = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, w_cap);
+    const size_t  rem_b      = scratch_bytes - xb - csb;
+    const size_t  dev_budget = q4s_pf_slab_budget(q, l2_bytes);
+    const size_t  w_cap      = std::min<size_t>(rem_b > 65536u ? rem_b - 65536u : 0u, dev_budget);
+    const int32_t se_max     = dev_budget > ((size_t) 64u << 20) ? 64 : 32;
+    int32_t       se         = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, w_cap, se_max);
     while (se > 1 && q4s_pf_bytes_for(a, se, n_exp_hint) > scratch_bytes) {
         se = std::max<int32_t>(1, se / 2);
     }
@@ -502,7 +546,7 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
     }
 }
 
-size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a) {
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a, size_t l2_bytes) {
     if (q4s_hcmix4_ok(a)) {
         const int32_t ldk   = (a.w_up.n_in + 63) & ~63;
         const int32_t t_pad = q4s_pad32(a.T);
@@ -514,16 +558,16 @@ size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a) {
         return xb + csb + wb + wrb;
     }
     const int64_t D    = (int64_t) a.hc * a.n_embd;
-    const size_t  gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
+    const size_t  gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false, l2_bytes));
     const size_t  gate = q4s_align256((size_t) a.T * (size_t) D * sizeof(float));
     return gb + gate;
 }
 
-void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes) {
+void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes, size_t l2_bytes) {
     if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
         return;
     }
-    const size_t need = q4s_xmx_hc_mix_tc_bytes(a);
+    const size_t need = q4s_xmx_hc_mix_tc_bytes(a, l2_bytes);
     if (scratch == nullptr || scratch_bytes < need) {
         throw q4::error("q4s_xmx_hc_mix_tc: the scratch buffer is too small");
     }
@@ -585,9 +629,9 @@ void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, si
         }
         return;
     }
-    const size_t gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
+    const size_t gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false, l2_bytes));
     float *      gate = reinterpret_cast<float *>(static_cast<uint8_t *>(scratch) + gb);
-    q4s_xmx_gemm_tc(q, hc_mix_gemm_args(a, gate), scratch, gb, false);
+    q4s_xmx_gemm_tc(q, hc_mix_gemm_args(a, gate), scratch, gb, false, false, l2_bytes);
 
     q4a_tc_hcmix hm{};
     hm.gate   = gate;
@@ -699,17 +743,17 @@ void q4s_xmx_check(sycl::queue & q) {
 bool   q4s_xmx_ready(sycl::queue &) { return false; }
 void   q4s_xmx_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_gemm: not built for this sub-group size"); }
 void   q4s_xmx_pf_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_pf_gemm: not built for this sub-group size"); }
-size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool) { return 0; }
-void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool) {
+size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool, size_t) { return 0; }
+void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool, size_t) {
     throw q4::error("q4s_xmx_gemm_tc: not built for this sub-group size");
 }
-size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t) { return 0; }
+size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t, size_t) { return 0; }
 size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm &, int32_t) { return 0; }
-void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, int32_t) {
+void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, int32_t, size_t) {
     throw q4::error("q4s_xmx_pf_tc: not built for this sub-group size");
 }
-size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
-void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &, size_t) { return 0; }
+void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t, size_t) {
     throw q4::error("q4s_xmx_hc_mix_tc: not built for this sub-group size");
 }
 bool   q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }

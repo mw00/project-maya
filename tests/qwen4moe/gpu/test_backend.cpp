@@ -38,7 +38,9 @@
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
 #    include "sycl/q4s_ctx.cpp"
 #    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_dec_mm.cpp"
 #    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_decode_fast.cpp"
 #    include "sycl/q4s_elem.cpp"
 #    include "sycl/q4s_gdn.cpp"
 #    include "sycl/q4s_gemm.cpp"
@@ -377,6 +379,12 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
               const std::vector<int32_t> & a, const std::vector<int32_t> & other) {
     const int64_t     V    = m.hp().n_vocab;
     const char *      tmp  = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TEMP");
+    }
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TMP");
+    }
     const std::string file = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4-kept-" +
                              std::to_string((unsigned long) ::getpid()) + ".q4slots";
     std::remove(file.c_str());
@@ -1092,22 +1100,194 @@ void test_multi_gpu(const std::string & name) {
 }
 #endif
 
+// Verify that single-launch verify-window fast norm (rows = T * hc, set_verify_window(true)) is bit-for-bit identical
+// to the previous per-token split (T launches of rows = hc, what win_rows_ did on cc >= 80), while non-window
+// multi-row norms stay on canonical q4g_norm when scale is off and --repeatable (no set_fast) always stays canonical.
+void test_verify_window_norm() {
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto        ops_fast  = q4::make_gpu_dev_ops(opt);
+    auto        ops_canon = q4::make_gpu_dev_ops(opt);
+    q4_dev_fb * fb_fast   = dynamic_cast<q4_dev_fb *>(ops_fast.get());
+    CHECK(fb_fast != nullptr, "verify_window_norm: q4_dev_fb missing");
+    if (fb_fast == nullptr) {
+        return;
+    }
+    fb_fast->set_fast(true);
+    const q4_launch L{0, q4_queue_compute};
+    const bool      scale_on = ops_fast->info(0).caps.scale_enabled;
+
+    struct shape {
+        int  E, T, hc, w_groups;
+        bool has_w;
+    };
+    const shape cases[] = {
+        {2048, 3, 4, 4, true},
+        {2048, 4, 4, 4, true},
+        {2048, 5, 4, 4, true},
+        {2048, 8, 4, 4, true},
+        {2048, 5, 4, 1, true},
+        {2048, 5, 4, 1, false},
+        {2048, 12, 1, 1, true},
+        {256, 5, 4, 4, true},
+        {4096, 4, 4, 4, true},
+    };
+
+    uint64_t rng  = 0x9e3779b97f4a7c15ull;
+    auto     next = [&]() -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint32_t u = (uint32_t) ((rng * 0x2545f4914f6cdd1dull) >> 40);
+        return ((float) u / (float) (1u << 23)) - 1.0f;
+    };
+
+    for (const shape & s : cases) {
+        const int    rows   = s.T * s.hc;
+        const size_t n_elem = (size_t) rows * (size_t) s.E;
+        const size_t x_b    = n_elem * sizeof(float);
+        const size_t w_b    = (size_t) s.w_groups * (size_t) s.E * sizeof(float);
+
+        std::vector<float> hx(n_elem), hw((size_t) s.w_groups * (size_t) s.E);
+        for (size_t i = 0; i < n_elem; ++i) {
+            hx[i] = next() * (1.0f + (float) (i % 7) * 0.25f);
+        }
+        for (size_t i = 0; i < hw.size(); ++i) {
+            hw[i] = 0.5f + next() * 0.5f;
+        }
+
+        auto * dx_f = static_cast<float *>(ops_fast->alloc(0, x_b, q4_mem::device));
+        auto * dy_f = static_cast<float *>(ops_fast->alloc(0, x_b, q4_mem::device));
+        auto * dw_f = s.has_w ? static_cast<float *>(ops_fast->alloc(0, w_b, q4_mem::device)) : nullptr;
+        ops_fast->copy(L, dx_f, hx.data(), x_b);
+        if (dw_f != nullptr) {
+            ops_fast->copy(L, dw_f, hw.data(), w_b);
+        }
+
+        // 1. Old cc >= 80 win_rows_ form: T separate launches of hc rows each (<= 8 rows per launch -> fast norm).
+        fb_fast->set_verify_window(false);
+        ops_fast->fill(L, dy_f, 0, x_b);
+        for (int t = 0; t < s.T; ++t) {
+            q4a_norm a{};
+            a.x        = dx_f + (int64_t) t * s.hc * s.E;
+            a.ldx      = s.E;
+            a.y        = dy_f + (int64_t) t * s.hc * s.E;
+            a.ldy      = s.E;
+            a.rows     = s.hc;
+            a.n        = s.E;
+            a.eps      = 1e-6f;
+            a.w        = dw_f;
+            a.w_groups = s.w_groups;
+            ops_fast->norm(L, a);
+        }
+        std::vector<float> y_split(n_elem);
+        ops_fast->copy(L, y_split.data(), dy_f, x_b);
+        ops_fast->sync(L);
+
+        // 2. New verify-window form: one launch over all T * hc rows with set_verify_window(true).
+        q4a_norm aw{};
+        aw.x        = dx_f;
+        aw.ldx      = s.E;
+        aw.y        = dy_f;
+        aw.ldy      = s.E;
+        aw.rows     = rows;
+        aw.n        = s.E;
+        aw.eps      = 1e-6f;
+        aw.w        = dw_f;
+        aw.w_groups = s.w_groups;
+        ops_fast->fill(L, dy_f, 0, x_b);
+        fb_fast->set_verify_window(true);
+        ops_fast->norm(L, aw);
+        fb_fast->set_verify_window(false);
+        std::vector<float> y_single(n_elem);
+        ops_fast->copy(L, y_single.data(), dy_f, x_b);
+        ops_fast->sync(L);
+
+        CHECK(std::memcmp(y_single.data(), y_split.data(), x_b) == 0,
+              "verify_window_norm E=%d T=%d hc=%d g=%d w=%d: single launch differs from per-token split", s.E, s.T,
+              s.hc, s.w_groups, (int) s.has_w);
+
+#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+        // 3. Non-window multi-row norm (rows > 8, !scale_enabled) stays bit-identical to canonical (--repeatable),
+        //    while single-launch verify-window norm genuinely runs the fast norm (differs from canonical at E=2048).
+        if (!scale_on && rows > 8) {
+            ops_fast->fill(L, dy_f, 0, x_b);
+            ops_fast->norm(L, aw);
+            std::vector<float> y_nowin(n_elem);
+            ops_fast->copy(L, y_nowin.data(), dy_f, x_b);
+            ops_fast->sync(L);
+
+            auto * dx_c = static_cast<float *>(ops_canon->alloc(0, x_b, q4_mem::device));
+            auto * dy_c = static_cast<float *>(ops_canon->alloc(0, x_b, q4_mem::device));
+            auto * dw_c = s.has_w ? static_cast<float *>(ops_canon->alloc(0, w_b, q4_mem::device)) : nullptr;
+            ops_canon->copy(L, dx_c, hx.data(), x_b);
+            if (dw_c != nullptr) {
+                ops_canon->copy(L, dw_c, hw.data(), w_b);
+            }
+            q4a_norm ac = aw;
+            ac.x        = dx_c;
+            ac.y        = dy_c;
+            ac.w        = dw_c;
+            ops_canon->norm(L, ac);
+            std::vector<float> y_canon(n_elem);
+            ops_canon->copy(L, y_canon.data(), dy_c, x_b);
+            ops_canon->sync(L);
+            ops_canon->release(0, dx_c, q4_mem::device);
+            ops_canon->release(0, dy_c, q4_mem::device);
+            if (dw_c != nullptr) {
+                ops_canon->release(0, dw_c, q4_mem::device);
+            }
+
+            CHECK(std::memcmp(y_nowin.data(), y_canon.data(), x_b) == 0,
+                  "verify_window_norm E=%d rows=%d: non-window norm drifted from canonical", s.E, rows);
+            if (s.E == 2048 && s.T == 4 && s.hc == 4 && s.has_w) {
+                CHECK(std::memcmp(y_single.data(), y_canon.data(), x_b) != 0,
+                      "verify_window_norm E=%d rows=%d: fast norm did not activate on verify window", s.E, rows);
+            }
+        }
+#else
+        (void) scale_on;
+        (void) ops_canon;
+#endif
+
+        ops_fast->release(0, dx_f, q4_mem::device);
+        ops_fast->release(0, dy_f, q4_mem::device);
+        if (dw_f != nullptr) {
+            ops_fast->release(0, dw_f, q4_mem::device);
+        }
+    }
+    std::printf("  verify_window_norm: single launch == per-token split bit-for-bit (%zu shapes)\n",
+                sizeof(cases) / sizeof(cases[0]));
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
-    bool                     multi_only   = false;
-    bool                     separate_mtp = false;
+    bool                     multi_only      = false;
+    bool                     separate_mtp    = false;
+    bool                     verify_norm_only = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
             multi_only = true;
         } else if (std::string(argv[i]) == "--separate-mtp") {
             separate_mtp = true;
+        } else if (std::string(argv[i]) == "--verify-norm-only") {
+            verify_norm_only = true;
         } else {
             names.push_back(argv[i]);
         }
+    }
+    if (verify_norm_only) {
+        try {
+            test_verify_window_norm();
+        } catch (const std::exception & e) {
+            CHECK(false, "verify_window_norm: %s", e.what());
+        }
+        std::printf("test_backend (verify_window_norm): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (names.empty() && !separate_mtp) {
         names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
@@ -1127,6 +1307,7 @@ int main(int argc, char ** argv) {
     }
     if (!names.empty()) {
         try {
+            test_verify_window_norm();
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {
@@ -1135,6 +1316,13 @@ int main(int argc, char ** argv) {
     }
 #else
     (void) multi_only;
+    if (!names.empty()) {
+        try {
+            test_verify_window_norm();
+        } catch (const std::exception & e) {
+            CHECK(false, "verify_window_norm: %s", e.what());
+        }
+    }
 #endif
     for (const std::string & n : names) {
         try {

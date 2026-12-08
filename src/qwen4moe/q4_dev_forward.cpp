@@ -220,19 +220,6 @@ struct runner {
             a.rope_rows_per = rope_rows_per;
             a.n_rot         = (int32_t) hp.n_rot;
         }
-        // A verify window must use the same reduction as a single decoded token.
-        // Keep the token's HC streams together when their combined row count would
-        // otherwise cross the fast norm's eight-row dispatch threshold.
-        if ((st.flags & q4_step_win_rows) != 0 && rows > 8 && d.hc <= 8 &&
-            rows % d.hc == 0 && (groups == 1 || groups == d.hc) && rope == nullptr) {
-            a.rows = (int32_t) d.hc;
-            for (int64_t r = 0; r < rows; r += d.hc) {
-                a.x = x + r * ldx;
-                a.y = y + r * ldy;
-                f.ops->norm(f.L, a);
-            }
-            return;
-        }
         f.ops->norm(f.L, a);
     }
 
@@ -565,8 +552,9 @@ struct runner {
             a.n_sel    = n_sel;
             kept_max   = std::min<int64_t>(kept_max, d.n_top_max * d.kp + d.kp - 1);
         }
-        a.ns_max  = q4a_attn_ns((int32_t) kept_max);
-        a.part    = B(B_PART);
+        a.ns_max     = q4a_attn_ns((int32_t) kept_max);
+        a.fast_slots = f.attn_slots_max > 0 ? f.attn_slots_max : q4a_attn_slots;
+        a.part       = B(B_PART);
         a.out     = B(B_ATT);
         a.pregate = nullptr;
         f.ops->attn(f.L, a);
@@ -765,6 +753,12 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
         // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
+        // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
+        struct win_guard {
+            q4_dev_fb * fb;
+            explicit win_guard(q4_dev_fb * p, bool on) : fb(p) { fb->set_verify_window(on); }
+            ~win_guard() { fb->set_verify_window(false); }
+        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0);
         if (f.do_embed) {
             if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
                 throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
@@ -910,7 +904,7 @@ struct runner {
 }  // namespace
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
-                                          bool with_ple) {
+                                          bool with_ple, int32_t attn_slots) {
     const dims    d = dims_of(m, T_cap, n_ctx);
     const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
     std::vector<uint64_t> n((size_t) B_N, 1);
@@ -929,9 +923,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_KRAW, T * d.idim);
     set(B_QI, T * d.ih * d.idim);
     set(B_GATE, T * d.nq_max);
-    const int64_t Ta = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t Ta    = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t slots = std::max<int64_t>(q4a_attn_slots, attn_slots);
     set(B_SCORE, Ta * d.npad);
-    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * q4a_attn_slots * (d.hd + 2));
+    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
     set(B_QKVZ, T * (d.cd + d.vd));
     set(B_BA, T * 2 * d.Hv);
     set(B_X, T * d.cd);
@@ -988,6 +983,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
+    f.fb->set_verify_window(false);
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);

@@ -40,12 +40,11 @@
 
 // which matrix-unit body this device compilation carries (none in a host pass, the emulation or CUDA)
 #if defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
-#    if defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
+#    if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__)
 #        define Q4_MMA_AMD_MFMA 1
-#    elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-        defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#    elif defined(__GFX11__)
 #        define Q4_MMA_AMD_WMMA 11
-#    elif defined(__gfx1200__) || defined(__gfx1201__)
+#    elif defined(__GFX12__)
 #        define Q4_MMA_AMD_WMMA 12
 #    endif
 #endif
@@ -230,34 +229,52 @@ Q4_DEV void q4k_gemm_mma_amd(const q4_item & it, unsigned char * lds, const q4a_
 #endif
 }
 
-// the device architectures (gcnArchName) whose compilation above carries a matrix-unit body
-inline bool q4k_mma_amd_arch(const char * gcn) {
-    static const char * const k[] = {"gfx90a",  "gfx942",  "gfx950",  "gfx1100", "gfx1101", "gfx1102", "gfx1103",
-                                     "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"};
-    for (const char * a : k) {
-        size_t i = 0;
-        while (a[i] != 0 && gcn[i] == a[i]) {
-            ++i;
-        }
-        if (a[i] == 0 && (gcn[i] == 0 || gcn[i] == ':')) {
-            return true;
-        }
+// True when gcnArchName (e.g. "gfx1151:sramecc-:xnack-") matches `prefix` followed by hex digits up to NUL or ':'.
+inline bool q4k_amd_arch_prefix(const char * gcn, const char * prefix) {
+    if (gcn == nullptr) {
+        return false;
     }
-    return false;
+    size_t i = 0;
+    while (prefix[i] != 0) {
+        if (gcn[i] != prefix[i]) {
+            return false;
+        }
+        ++i;
+    }
+    if (gcn[i] == 0 || gcn[i] == ':') {
+        return false;
+    }
+    while (gcn[i] != 0 && gcn[i] != ':') {
+        const char c   = gcn[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
 }
 
 // RDNA 3 / 3.5 / 4 wave32 WMMA architectures only (excludes CDNA wave64 MFMA)
 inline bool q4k_wmma_amd_arch(const char * gcn) {
-    static const char * const k[] = {"gfx1100", "gfx1101", "gfx1102", "gfx1103",
-                                     "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"};
-    for (const char * a : k) {
-        size_t i = 0;
-        while (a[i] != 0 && gcn[i] == a[i]) {
-            ++i;
-        }
-        if (a[i] == 0 && (gcn[i] == 0 || gcn[i] == ':')) {
-            return true;
-        }
+    return q4k_amd_arch_prefix(gcn, "gfx11") || q4k_amd_arch_prefix(gcn, "gfx12");
+}
+
+// the device architectures (gcnArchName) whose compilation above carries a matrix-unit body
+inline bool q4k_mma_amd_arch(const char * gcn) {
+    if (q4k_wmma_amd_arch(gcn)) {
+        return true;
     }
-    return false;
+    if (q4k_amd_arch_prefix(gcn, "gfx94") || q4k_amd_arch_prefix(gcn, "gfx95")) {
+        return true;
+    }
+    if (gcn == nullptr) {
+        return false;
+    }
+    const char * const cdna2 = "gfx90a";
+    size_t             i     = 0;
+    while (cdna2[i] != 0 && gcn[i] == cdna2[i]) {
+        ++i;
+    }
+    return cdna2[i] == 0 && (gcn[i] == 0 || gcn[i] == ':');
 }

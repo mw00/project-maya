@@ -62,6 +62,7 @@ class state_ops final : public q4s_ops_base, public q4_dev_fb {
 #undef Q4_STUB
     void fb(const q4_launch &, const q4a_fb &) override {}
     void set_fast(bool) override {}
+    void reserve_fast(int, uint64_t) override {}
 };
 
 std::vector<int32_t> tokens(int n, uint32_t vocab, uint32_t seed) {

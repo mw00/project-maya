@@ -318,10 +318,15 @@ void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pool
 
 void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
     (void) q4k_attn_args_check(a0, a0.seq.T_cap);
-    q4a_attn       a   = a0;
-    a.t0               = 0;
-    const int      grp = a.nh / a.kv.nkv;
-    uint64_t       lds = q4k_attn_fast_lds(grp);
+    q4a_attn       a     = a0;
+    a.t0                 = 0;
+    const int32_t  slots = a.fast_slots > 0 ? a.fast_slots : q4a_attn_slots;
+    if (slots < 1 || slots > q4k_attn_fast_nt) {
+        throw q4::error("q4g_attn_fast: fast_slots out of range (1..256)");
+    }
+    a.fast_slots         = slots;
+    const int      grp   = a.nh / a.kv.nkv;
+    uint64_t       lds   = q4k_attn_fast_lds(grp);
     {
         void (*k)(const q4a_attn) = &q4k_attn_fast_entry<q4k_attn_fast_nt, 0, 0xffffffffu>;
         if (grp == 8) {
@@ -337,14 +342,14 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
                 k = &q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f32>;
             }
         }
-        Q4_LAUNCH(k, dim3((unsigned) q4a_attn_slots, (unsigned) a.kv.nkv, (unsigned) a.seq.T_cap),
+        Q4_LAUNCH(k, dim3((unsigned) slots, (unsigned) a.kv.nkv, (unsigned) a.seq.T_cap),
                   dim3((unsigned) q4k_attn_fast_nt), (size_t) lds, s, a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
     {
         auto * k = &q4k_attn_fast_merge_entry<q4k_attn_fast_nt>;
         Q4_LAUNCH(k, dim3((unsigned) a.nh, (unsigned) a.seq.T_cap, 1u), dim3((unsigned) q4k_attn_fast_nt),
-                  (size_t) (q4a_attn_slots * 4), s, a);
+                  (size_t) (slots * 4), s, a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
 }

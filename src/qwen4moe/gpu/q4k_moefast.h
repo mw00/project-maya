@@ -19,6 +19,24 @@
 #define Q4_MOEF_EXTRA_TYPES(X)
 #endif
 
+// Wider-row quant types for the zero-LDS direct-read cu kernels (q4k_moevf_gu_swiglu_cu / q4k_moevf_down_cu).
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+#define Q4_MOEF_WIDE_TYPES(X) X(IQ4_XS) X(IQ4_NL) X(Q5_K) X(Q6_K) X(Q8_0)
+#else
+#define Q4_MOEF_WIDE_TYPES(X)
+#endif
+
+inline bool q4g_moef_cu_align_ok(uint32_t type, uint64_t row_bytes) {
+    if ((row_bytes & 1u) != 0u) {
+        return false;
+    }
+    if ((type == q4::T_Q4_K || type == q4::T_IQ1_M || type == q4::T_IQ4_XS || type == q4::T_Q5_K) &&
+        (row_bytes & 3u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool extra_iq = false) {
 #if !defined(Q4_GPU_CUDA)
     (void) extra_iq;
@@ -35,6 +53,36 @@ inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool extra_
 #undef Q4_CASE
         default: return false;
     }
+}
+
+// Zero-LDS fused gate+up+SwiGLU support check (decoupled from the 16 KiB LDS staging budget q4f_budget).
+inline bool q4g_moef_gu_cu_supported(uint32_t type, uint64_t row_bytes, bool extra_iq = false, bool wide = false) {
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+#if !defined(Q4_GPU_CUDA)
+    (void) extra_iq;
+#endif
+    if (!q4f_has(type) || !q4g_moef_cu_align_ok(type, row_bytes)) {
+        return false;
+    }
+    switch (type) {
+#define Q4_CASE(T) case q4::T_##T: return true;
+        Q4_MOEF_TYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) case q4::T_##T: return extra_iq;
+        Q4_MOEF_EXTRA_TYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) case q4::T_##T: return wide;
+        Q4_MOEF_WIDE_TYPES(Q4_CASE)
+#undef Q4_CASE
+        default: return false;
+    }
+#else
+    (void) type;
+    (void) row_bytes;
+    (void) extra_iq;
+    (void) wide;
+    return false;
+#endif
 }
 
 template <int NT, uint32_t TYPE, int P>
@@ -524,7 +572,7 @@ void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
-bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes);
+bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide = false);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 #if defined(Q4_GPU_CUDA)
 inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {

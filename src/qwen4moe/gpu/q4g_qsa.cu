@@ -109,10 +109,12 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
         return false;
     }
-    const bool   k_q8 = a.kv.kv_type == q4a_kv_q8_0;
-    const size_t lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
-    return k_q8 ? q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 80, lds)
-                : q4g_cuda_kernel_capable(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 80, lds);
+    static q4g_cuda_cap_cache c_q8;
+    static q4g_cuda_cap_cache c_f16;
+    const bool                k_q8 = a.kv.kv_type == q4a_kv_q8_0;
+    const size_t              lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+    return k_q8 ? c_q8.query(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 80, lds)
+                : c_f16.query(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 80, lds);
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
         return false;
@@ -120,17 +122,20 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
         return false;
     }
-    static int ok = -1;
-    if (ok < 0) {
-        ok      = 0;
-        int dev = 0;
-        q4g_device_prop_t p{};
-        if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
-            q4k_wmma_amd_arch(p.gcnArchName)) {
-            ok = 1;
-        }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
     }
-    return ok == 1;
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    q4g_device_prop_t p{};
+    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) && q4k_wmma_amd_arch(p.gcnArchName);
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
+    return ok;
 #else
     (void) a;
     return false;

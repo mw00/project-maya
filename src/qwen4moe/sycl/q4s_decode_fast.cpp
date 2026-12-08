@@ -482,11 +482,12 @@ template <int TC> void launch_hc_up_mix_q4k(sycl::queue & q, const q4a_hc_mix & 
 }
 #endif
 
-template <int GRP_C, uint32_t KT_C> void launch_attn_fast_t(sycl::queue & q, const q4a_attn & a, size_t lds_bytes) {
+template <int GRP_C, uint32_t KT_C>
+void launch_attn_fast_t(sycl::queue & q, const q4a_attn & a, size_t slots, size_t lds_bytes) {
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
         h.parallel_for<q4s_k_attn_fast<q4k_attn_fast_nt, GRP_C, KT_C>>(
-            q4s_range((size_t) q4a_attn_slots, (size_t) a.kv.nkv, (size_t) a.seq.T_cap, q4k_attn_fast_nt),
+            q4s_range(slots, (size_t) a.kv.nkv, (size_t) a.seq.T_cap, q4k_attn_fast_nt),
             [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_attn_fast_nt) {
                 q4k_attn_fast<q4k_attn_fast_nt, GRP_C, KT_C>(q4_item(ndi), q4s_lds_ptr(lds), a);
             });
@@ -626,21 +627,26 @@ bool q4s_attn_fast_supported(const q4a_attn & a) { return q4g_attn_fast_supporte
 
 void q4s_attn_fast(sycl::queue & q, const q4a_attn & a0) {
     (void) q4k_attn_args_check(a0, a0.seq.T_cap);
-    q4a_attn     a   = a0;
-    a.t0             = 0;
-    const int    grp = a.nh / a.kv.nkv;
-    const size_t lds = (size_t) q4k_attn_fast_lds(grp);
+    q4a_attn      a     = a0;
+    a.t0                = 0;
+    const int32_t slots = a.fast_slots > 0 ? a.fast_slots : q4a_attn_slots;
+    if (slots < 1 || slots > q4k_attn_fast_nt) {
+        throw q4::error("q4s_attn_fast: fast_slots out of range (1..256)");
+    }
+    a.fast_slots        = slots;
+    const int    grp    = a.nh / a.kv.nkv;
+    const size_t lds    = (size_t) q4k_attn_fast_lds(grp);
     if (grp == 8 && a.kv.kv_type == q4a_kv_q8_0) {
-        launch_attn_fast_t<8, q4a_kv_q8_0>(q, a, lds);
+        launch_attn_fast_t<8, q4a_kv_q8_0>(q, a, (size_t) slots, lds);
     } else if (grp == 8 && a.kv.kv_type == q4a_kv_f16) {
-        launch_attn_fast_t<8, q4a_kv_f16>(q, a, lds);
+        launch_attn_fast_t<8, q4a_kv_f16>(q, a, (size_t) slots, lds);
     } else if (grp == 8 && a.kv.kv_type == q4a_kv_f32) {
-        launch_attn_fast_t<8, q4a_kv_f32>(q, a, lds);
+        launch_attn_fast_t<8, q4a_kv_f32>(q, a, (size_t) slots, lds);
     } else {
-        launch_attn_fast_t<0, 0xffffffffu>(q, a, lds);
+        launch_attn_fast_t<0, 0xffffffffu>(q, a, (size_t) slots, lds);
     }
     q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds_m(q4s_lds_size((size_t) (q4a_attn_slots * 4)), h);
+        q4s_lds_acc lds_m(q4s_lds_size((size_t) (slots * 4)), h);
         h.parallel_for<q4s_k_attn_fast_merge<q4k_attn_fast_nt>>(
             q4s_range((size_t) a.nh, (size_t) a.seq.T_cap, 1, q4k_attn_fast_nt),
             [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_attn_fast_nt) {

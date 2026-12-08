@@ -246,15 +246,10 @@ class dev_backend final : public q4::backend {
         }
         // graphs: enabled only when every participating device supports them (not HIP RDNA)
         bool all_graphs = true;
-        bool any_cc80   = false;
         for (const q4_dev_info & di : dis) {
             all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-            const int cuda_cc =
-                (di.backend == "cuda" && di.arch.rfind("sm_", 0) == 0) ? std::atoi(di.arch.c_str() + 3) : 0;
-            any_cc80 = any_cc80 || (cuda_cc >= 80);
         }
-        graphs_   = all_graphs;
-        win_rows_ = any_cc80;
+        graphs_ = all_graphs;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             bool hw_graphs = true;
             for (const q4_dev_info & di : dis) {
@@ -401,8 +396,34 @@ class dev_backend final : public q4::backend {
 
         seqs_.resize((size_t) n_s_);
         info_.name = di0.backend;
+        auto fmt_caps = [&](const q4_dev_info & di) {
+            std::string s = di.arch;
+            const char * unit = di.backend == "cuda" ? "SMs" : di.backend == "sycl" ? "Xe" : "CUs";
+            if (di.caps.n_cu > 0) {
+                s += ", ";
+                if (di.caps.n_cu_overridden()) {
+                    s += std::to_string(di.caps.hw_n_cu) + "->" + std::to_string(di.caps.n_cu) + " " + unit;
+                } else {
+                    s += std::to_string(di.caps.n_cu) + " " + unit;
+                }
+            }
+            if (di.l2_bytes >= (1ull << 20)) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 20) + " MiB";
+            } else if (di.l2_bytes >= 1024ull) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 10) + " KiB";
+            }
+            if (di.smem_optin >= 1024ull) {
+                s += ", smem " + std::to_string(di.smem_optin >> 10) + " KiB";
+            }
+            s += opt.repeatable ? ", repeatable" : (fast_mask_ != 0 ? ", fast on" : ", fast off");
+            s += std::string(", scale ") + q4_gpu_scale_mode_name(di.caps.scale_mode);
+            if (di.caps.scale_mode == q4_gpu_scale_mode::auto_mode) {
+                s += di.caps.scale_enabled ? ":on" : ":off";
+            }
+            return s;
+        };
         if (n_dev_ == 1) {
-            info_.description = di0.name + " (" + di0.arch + "), " + opt.kv_type + " KV, weights " +
+            info_.description = di0.name + " (" + fmt_caps(di0) + "), " + opt.kv_type + " KV, weights " +
                                 fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
@@ -411,7 +432,7 @@ class dev_backend final : public q4::backend {
                 if (d > 0) {
                     info_.description += ", ";
                 }
-                info_.description += "[" + std::to_string(d) + "] " + p.di.name + " (" + p.di.arch + ") ";
+                info_.description += "[" + std::to_string(d) + "] " + p.di.name + " (" + fmt_caps(p.di) + ") ";
                 if (p.il0 < p.il1) {
                     info_.description += "L" + std::to_string(p.il0) + "-" + std::to_string(p.il1 - 1);
                 } else {
@@ -878,8 +899,7 @@ class dev_backend final : public q4::backend {
                 }
                 si.n_out  = n_out;
                 si.slot   = seq;
-                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) |
-                           (opt.verify_window ? q4_step_window | (win_rows_ ? q4_step_win_rows : 0) : 0);
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
                 uint8_t *     rec = host_rec(0);
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 for (int d = 0; d < n_dev_; ++d) {
@@ -1362,6 +1382,10 @@ class dev_backend final : public q4::backend {
         throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
     }
 
+    static int32_t dev_attn_slots(const q4_dev_info & di) {
+        return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
+    }
+
     uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -1376,7 +1400,8 @@ class dev_backend final : public q4::backend {
         if (d > 0 && hop_cap_ > 0) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true)) {
+        const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
             fixed += 4 * x + 256;
         }
         if (fast_mask_ != 0) {
@@ -1403,7 +1428,8 @@ class dev_backend final : public q4::backend {
         if (pt.dev > 0 && hop_cap_ > 0) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple)) {
+        const int32_t attn_slots = dev_attn_slots(pt.di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots)) {
             n.fixed += 4 * x + 256;
         }
         n.fixed += pt.kraw_need;
@@ -2037,11 +2063,12 @@ class dev_backend final : public q4::backend {
             pt.f.sl        = &pt.sl;
             pt.f.kl        = &pt.kl;
             pt.f.L         = pt.L;
-            pt.f.T_cap     = Tc_;
-            pt.f.n_ctx     = (int32_t) opt_.n_ctx;
-            pt.f.max_pages = max_pg_;
-            pt.f.n_slots   = n_s_;
-            pt.f.il0       = pt.il0;
+            pt.f.T_cap          = Tc_;
+            pt.f.n_ctx          = (int32_t) opt_.n_ctx;
+            pt.f.max_pages      = max_pg_;
+            pt.f.n_slots        = n_s_;
+            pt.f.attn_slots_max = dev_attn_slots(pt.di);
+            pt.f.il0            = pt.il0;
             pt.f.il1       = pt.il1;
             pt.f.do_embed  = (d == 0);
             pt.f.do_head   = pt.has_head;
@@ -2084,7 +2111,8 @@ class dev_backend final : public q4::backend {
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
             }
-            const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple);
+            const std::vector<uint64_t> b_bufs =
+                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
             for (uint64_t n : b_bufs) {
                 pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
             }
@@ -2787,7 +2815,6 @@ class dev_backend final : public q4::backend {
     uint32_t                         fast_mask_ = 0;
     int32_t                          prefill_   = -1;
     bool                             mtp_       = false;
-    bool                             win_rows_  = false;
     bool                             graphs_    = false;
     bool                             has_steer_ = false;
     std::vector<int>                 manual_counts_;

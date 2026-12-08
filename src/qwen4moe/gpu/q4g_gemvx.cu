@@ -235,14 +235,45 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4k_gemvx_q8_4096_entry(const q4a_mm a) {
 
 #endif
 
+// Unit-count-adaptive warp-group planners for exact decode GEMVs (v1.2.6 cutoffs when scale_cu <= 80).
+inline int q4g_gemvx_qk_g(int n_out, int nb, int scale_cu) {
+    if (scale_cu > 80) {
+        return (n_out + 7) / 8 >= 2 * scale_cu ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+    }
+    return n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+}
+
+#if defined(Q4_GPU_HIP)
+inline int q4g_gemvx_q4k_hip_g8(int n_out, int nb, int scale_cu) {
+    if (scale_cu > 80) {
+        return (n_out + 7) / 8 >= 2 * scale_cu ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+    }
+    return (n_out < 512 && nb >= 16) ? 4 : ((n_out < 1024 && nb >= 8) ? 2 : 1);
+}
+#endif
+
+inline int q4g_gemvx_q8_g(int n_out, int nb, int scale_cu) {
+    if (scale_cu > 80) {
+        const int target = 2 * scale_cu;
+        if ((n_out + 1) / 2 < target && nb >= 8) {
+            return 8;
+        }
+        if ((n_out + 7) / 8 < target && nb >= 4) {
+            return 4;
+        }
+        return 1;
+    }
+    return (n_out <= 256 && nb >= 8) ? 8 : (n_out < 4096 && nb >= 4 ? 4 : 1);
+}
+
 }  // namespace
 
 bool q4g_gemv_exact_supported(uint32_t type) {
     return q4x_has(type);
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool tiled_decode) {
-    const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck);
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool tiled_decode, int scale_cu) {
+    const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck, 0, scale_cu);
     q4x_check(a, "gemvx", &p);
     if (a.w.n_out == 0) {
         return;
@@ -274,7 +305,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
     if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q6_K && (a.T == 1 || tiled_decode) && a.w.n_in <= 8192 &&
         a.w.n_in % 256 == 0) {
         const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    g32  = q4g_gemvx_qk_g(a.w.n_out, nb, scale_cu);
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
@@ -289,7 +320,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
 #if defined(Q4_GPU_HIP)
         const int    tc   = q4_gemv_tc(a.T);
         const int    nb   = a.w.n_in / 256;
-        const int    g8   = (a.w.n_out < 512 && nb >= 16) ? 4 : ((a.w.n_out < 1024 && nb >= 8) ? 2 : 1);
+        const int    g8   = q4g_gemvx_q4k_hip_g8(a.w.n_out, nb, scale_cu);
         const int    rpb  = 8 / g8;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = g8 == 1 ? 0u : (size_t) (8 * tc) * sizeof(float);
@@ -310,9 +341,9 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         return;
 #elif defined(Q4_GPU_CUDA)
         const int tc = q4_gemv_tc(a.T);
+        const int nb = a.w.n_in / 256;
         if (tc == 1) {
-            const int    nb   = a.w.n_in / 256;
-            const int    g16  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+            const int    g16  = q4g_gemvx_qk_g(a.w.n_out, nb, scale_cu);
             const int    nt   = g16 == 1 ? 64 : 128;
             const int    rpb  = (nt / 16) / g16;
             const int    grid = (a.w.n_out + rpb - 1) / rpb;
@@ -324,8 +355,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
             Q4G_CHECK(Q4G(GetLastError)());
             return;
         }
-        const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    g32  = q4g_gemvx_qk_g(a.w.n_out, nb, scale_cu);
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
@@ -346,7 +376,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
 #else
         const int    tc   = q4_gemv_tc(a.T);
         const int    nb   = a.w.n_in / 256;
-        const int    g32  = a.w.n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+        const int    g32  = q4g_gemvx_qk_g(a.w.n_out, nb, scale_cu);
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = (g32 == 1 ? (size_t) (256 * tc) : (size_t) (16 * tc)) * sizeof(float);
@@ -368,7 +398,7 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         (a.T > 1 || a.w.n_in <= 8192)) {
         const int    tc   = q4_gemv_tc(a.T);
         const int    nb   = a.w.n_in / 32;
-        const int    g32  = (a.w.n_out <= 256 && nb >= 8) ? 8 : (a.w.n_out < 4096 && nb >= 4 ? 4 : 1);
+        const int    g32  = q4g_gemvx_q8_g(a.w.n_out, nb, scale_cu);
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = (tc == 1 ? (size_t) (a.w.n_in + 16) : (size_t) (16 * tc)) * sizeof(float);

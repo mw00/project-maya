@@ -23,12 +23,12 @@ constexpr int q4k_attn_fast_chunk = 16;
 constexpr int q4k_attn_fast_chunk = 32;  // the split the HIP and SYCL verify windows reproduce
 #endif
 
-Q4A_HD int32_t q4k_attn_fast_ns(int32_t n_kept) {
+Q4A_HD int32_t q4k_attn_fast_ns(int32_t n_kept, int32_t slots_max = q4a_attn_slots) {
     if (n_kept <= 0) {
         return 0;
     }
     const int32_t nc = (n_kept + q4k_attn_fast_chunk - 1) / q4k_attn_fast_chunk;
-    return nc < q4a_attn_slots ? nc : q4a_attn_slots;
+    return nc < slots_max ? nc : slots_max;
 }
 
 Q4A_HD uint64_t q4k_attn_fast_lds(int32_t grp) {
@@ -45,10 +45,11 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     if (t >= st.T) {
         return;
     }
-    const int rank   = st.n0 + t;
-    const int n_kept = q4k_attn_kept(a, t, rank);
-    const int ns     = q4k_attn_fast_ns(n_kept);
-    const int s      = it.bx();
+    const int rank      = st.n0 + t;
+    const int n_kept    = q4k_attn_kept(a, t, rank);
+    const int slots_max = a.fast_slots > 0 ? a.fast_slots : q4a_attn_slots;
+    const int ns        = q4k_attn_fast_ns(n_kept, slots_max);
+    const int s         = it.bx();
     if (s >= ns) {
         return;
     }
@@ -344,22 +345,22 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     }
 
     if constexpr (GRP_C == 8) {
-        const int64_t b0 = ((int64_t) t * a.nh + (int64_t) (g * 8)) * q4a_attn_slots;
-        a.part[(b0 + 0 * q4a_attn_slots + s) * (256 + 2) + tid] = o0;
-        a.part[(b0 + 1 * q4a_attn_slots + s) * (256 + 2) + tid] = o1;
-        a.part[(b0 + 2 * q4a_attn_slots + s) * (256 + 2) + tid] = o2;
-        a.part[(b0 + 3 * q4a_attn_slots + s) * (256 + 2) + tid] = o3;
-        a.part[(b0 + 4 * q4a_attn_slots + s) * (256 + 2) + tid] = o4;
-        a.part[(b0 + 5 * q4a_attn_slots + s) * (256 + 2) + tid] = o5;
-        a.part[(b0 + 6 * q4a_attn_slots + s) * (256 + 2) + tid] = o6;
-        a.part[(b0 + 7 * q4a_attn_slots + s) * (256 + 2) + tid] = o7;
+        const int64_t b0 = ((int64_t) t * a.nh + (int64_t) (g * 8)) * slots_max;
+        a.part[(b0 + 0 * slots_max + s) * (256 + 2) + tid] = o0;
+        a.part[(b0 + 1 * slots_max + s) * (256 + 2) + tid] = o1;
+        a.part[(b0 + 2 * slots_max + s) * (256 + 2) + tid] = o2;
+        a.part[(b0 + 3 * slots_max + s) * (256 + 2) + tid] = o3;
+        a.part[(b0 + 4 * slots_max + s) * (256 + 2) + tid] = o4;
+        a.part[(b0 + 5 * slots_max + s) * (256 + 2) + tid] = o5;
+        a.part[(b0 + 6 * slots_max + s) * (256 + 2) + tid] = o6;
+        a.part[(b0 + 7 * slots_max + s) * (256 + 2) + tid] = o7;
     } else {
         for (int h = 0; h < grp; ++h) {
-            a.part[(((int64_t) t * a.nh + (int64_t) (g * grp + h)) * q4a_attn_slots + s) * (256 + 2) + tid] = ov_gen[h];
+            a.part[(((int64_t) t * a.nh + (int64_t) (g * grp + h)) * slots_max + s) * (256 + 2) + tid] = ov_gen[h];
         }
     }
     if (tid < grp) {
-        float * pp = a.part + (((int64_t) t * a.nh + (int64_t) (g * grp + tid)) * q4a_attn_slots + s) * (256 + 2);
+        float * pp = a.part + (((int64_t) t * a.nh + (int64_t) (g * grp + tid)) * slots_max + s) * (256 + 2);
         pp[256]    = ms[tid];
         pp[257]    = ls[tid];
     }
@@ -372,10 +373,11 @@ Q4_DEV void q4k_attn_fast_merge(const q4_item & it, unsigned char * lds, const q
     if (t >= st.T) {
         return;
     }
-    const int     h    = it.bx();
-    const int     tid  = it.tid();
-    const int     ns   = q4k_attn_fast_ns(q4k_attn_kept(a, t, st.n0 + t));
-    const float * base = a.part + ((int64_t) t * a.nh + (int64_t) h) * q4a_attn_slots * (256 + 2);
+    const int     h         = it.bx();
+    const int     tid       = it.tid();
+    const int     slots_max = a.fast_slots > 0 ? a.fast_slots : q4a_attn_slots;
+    const int     ns        = q4k_attn_fast_ns(q4k_attn_kept(a, t, st.n0 + t), slots_max);
+    const float * base      = a.part + ((int64_t) t * a.nh + (int64_t) h) * slots_max * (256 + 2);
     float *       wv   = reinterpret_cast<float *>(lds);
     float         m    = q4k_ninf();
     for (int s = 0; s < ns; ++s) {
