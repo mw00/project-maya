@@ -144,6 +144,11 @@ void moe_down_p2p(const x3::MoeArgs& ma, const float* h, const float* sh_out, fl
                   cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 bool win_experts_p2p(const x3::WinArgs& a, const P2pWait& pw, const P2pComb& p2p, cudaStream_t s);
+/// win_experts in two parts, for two batches in flight (DS4_TBO): the GEMVs of the experts (act quant, gate / up, down),
+/// then the wait for the CPU lane and the weighted sum (win_experts' last launches) - the same launches in the same order
+bool win_experts_front(const x3::WinArgs& a, cudaStream_t s);
+bool win_experts_back(const x3::WinArgs& a, cudaStream_t s);
+bool win_experts_back_p2p(const x3::WinArgs& a, const P2pWait& pw, const P2pComb& p2p, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
