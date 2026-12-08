@@ -12,6 +12,8 @@
 #include "q4_exact.h"
 #include "q4_fitq.h"
 #include "q4_gguf.h"
+#include "q4_numa.h"
+#include "q4_os.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
 
@@ -326,9 +328,26 @@ struct q4_lane_pool::impl {
 
 q4_lane_pool::q4_lane_pool(int n_threads) : p_(new impl) {
     const int n = n_threads > 0 ? n_threads : std::max(1, q4::physical_core_count());
+    // One worker a physical core, each kept on its core (q4_numa.h; MAYA_Q4_NUMA=off leaves them to the system): a
+    // burst is too short for the system to move a worker back to a free core, and with fewer workers taking work
+    // (set_active) the first ones share a socket and its cache. The calling thread is the engine's own and stays
+    // where it is.
+    q4::numa::plan where;
+    if (q4::numa::mode_from_env() != q4::numa::mode::off) {
+        where = q4::numa::make_plan(n, q4::numa::mode::cores);
+    }
     try {
         for (int i = 1; i < n; ++i) {
-            p_->threads.emplace_back([this, i] { p_->worker(i); });
+            q4::os::cpu_list cpus;
+            if ((size_t) i < where.cpus.size()) {
+                cpus = where.cpus[(size_t) i];
+            }
+            p_->threads.emplace_back([this, i, cpus] {
+                if (!cpus.empty()) {
+                    q4::os::set_thread_affinity(cpus);
+                }
+                p_->worker(i);
+            });
         }
     } catch (...) {  // the system gave fewer threads: the pool is what it got
     }

@@ -774,6 +774,11 @@ struct runner {
                 elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
             }
         } else {
+            if (f.sel_log && T > q4_sel_log_rows && T <= f.T_cap && (uint32_t) il < hp.n_layer_all) {
+                // placement by use: a chunk on the per-slot path leaves its whole selection (device to device)
+                f.ops->copy(f.L, q4_dev_forward_sel_chunk(f) + (int64_t) il * f.T_cap * k0, f.dev_i32,
+                            (size_t) (T * k0) * sizeof(int32_t));
+            }
             n_lane = lane_begin(il, e, k0, k_il);
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);
@@ -1182,7 +1187,20 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     // their tiles and the slot lists of the chunk
     return (int64_t) T_cap * (std::max<int64_t>(d.k0, 1) + d.n_top_max + 1) + std::max<int64_t>(d.ne, 1) +
            3 * (int64_t) q4a_moe_tile_cap(T_cap, (int32_t) std::max<int64_t>(d.k0, 1), (int32_t) d.ne) +
-           (int64_t) T_cap * std::max<int64_t>(d.k0, 1) + q4_dev_forward_sel_log_ints(m);
+           (int64_t) T_cap * std::max<int64_t>(d.k0, 1) + q4_dev_forward_sel_log_ints(m) +
+           q4_dev_forward_sel_chunk_ints(m, T_cap);
+}
+
+int64_t q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_cap) {
+    const dims d = dims_of(m, 1, 1);
+    return T_cap > q4_sel_log_rows ? (int64_t) m.hp().n_layer_all * T_cap * std::max<int64_t>(d.k0, 1) : 0;
+}
+
+int32_t * q4_dev_forward_sel_chunk(const q4_fwd & f) {
+    if (f.dev_i32 == nullptr) {
+        return nullptr;
+    }
+    return f.dev_i32 + q4_dev_forward_ints(*f.m, f.T_cap, f.n_ctx) - q4_dev_forward_sel_chunk_ints(*f.m, f.T_cap);
 }
 
 int64_t q4_dev_forward_sel_rows_ints(const q4::model & m) {
@@ -1199,8 +1217,9 @@ int32_t * q4_dev_forward_sel_log(const q4_fwd & f) {
     if (f.dev_i32 == nullptr) {
         return nullptr;
     }
-    // the log is the tail of dev_i32
-    return f.dev_i32 + q4_dev_forward_ints(*f.m, f.T_cap, f.n_ctx) - q4_dev_forward_sel_log_ints(*f.m);
+    // the log and the chunk selections are the tail of dev_i32
+    return f.dev_i32 + q4_dev_forward_ints(*f.m, f.T_cap, f.n_ctx) - q4_dev_forward_sel_chunk_ints(*f.m, f.T_cap) -
+           q4_dev_forward_sel_log_ints(*f.m);
 }
 
 float * q4_dev_mtp_h(q4_fwd & f, int which) {
