@@ -9,6 +9,7 @@
 // Never uses Q4_WARP; sizes grids, split-K, and L2 swizzle from q4_gpu_caps.
 
 #include "q4g_ctx.h"
+#include "q4k_fitq_amd_dec.h"
 #include "q4k_fitq_canon.h"
 #include "q4k_fitq_dp4a.h"
 #include "q4k_fitq_mma_amd.h"
@@ -16,6 +17,7 @@
 #include "q4k_fitq_tc_f16.h"
 
 #include <algorithm>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -89,6 +91,17 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_nt) q4g_fitq_mma_amd_entry(const q
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_mma_amd_gemm<q4k_fitq_amd_nt>(q4_item(), lds, a);
 }
+
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_plain8_rot1_entry(const q4a_fitq_amd_dec a) {
+    q4k_fitq_amd_plain8_rot1<q4k_fitq_amd_dec_nt, TC>(q4_item(), a);
+}
+
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_slab128_entry(const q4a_fitq_amd_dec a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_amd_slab128<q4k_fitq_amd_dec_nt, TC>(q4_item(), lds, a);
+}
 #endif
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -100,6 +113,74 @@ void q4g_fitq_check_err(const char * what) {
         throw q4::error(std::string("GPU backend: ") + what + " (FITQ) failed: " + Q4G(GetErrorString)(e));
     }
 }
+
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// Per-device zero-initialized self-zeroing atomic split-K workspace for AMD decode slabs.
+struct q4g_fitq_amd_splitk_buf {
+    static constexpr int32_t max_slabs = 1024;
+    static constexpr int32_t max_tc    = 16;
+    int32_t *                acc_i32   = nullptr;
+    uint32_t *               done_cnt  = nullptr;
+};
+
+q4g_fitq_amd_splitk_buf q4g_fitq_amd_get_splitk() {
+    static std::mutex              mu;
+    static q4g_fitq_amd_splitk_buf bufs[16];
+    int                            dev = 0;
+    (void) hipGetDevice(&dev);
+    if (dev < 0 || dev >= 16) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    auto &                      b = bufs[dev];
+    if (b.acc_i32 == nullptr) {
+        const size_t acc_bytes =
+            (size_t) q4g_fitq_amd_splitk_buf::max_slabs * (size_t) q4g_fitq_amd_splitk_buf::max_tc * 128u * sizeof(int32_t);
+        const size_t cnt_bytes = (size_t) q4g_fitq_amd_splitk_buf::max_slabs * sizeof(uint32_t);
+        if (hipMalloc(&b.acc_i32, acc_bytes) != hipSuccess || hipMalloc(&b.done_cnt, cnt_bytes) != hipSuccess) {
+            if (b.acc_i32 != nullptr) {
+                (void) hipFree(b.acc_i32);
+                b.acc_i32 = nullptr;
+            }
+            if (b.done_cnt != nullptr) {
+                (void) hipFree(b.done_cnt);
+                b.done_cnt = nullptr;
+            }
+            return {};
+        }
+        (void) hipMemset(b.acc_i32, 0, acc_bytes);
+        (void) hipMemset(b.done_cnt, 0, cnt_bytes);
+    }
+    return b;
+}
+
+void q4g_fitq_amd_launch_rot1(q4g_stream_t s, const q4a_fitq_amd_dec & arg, int32_t tc, unsigned gx, unsigned gy) {
+    const dim3 nt((unsigned) q4k_fitq_amd_dec_nt);
+    const dim3 grid(gx, gy, 1u);
+    void (*k)(const q4a_fitq_amd_dec) = nullptr;
+    switch (tc) {
+        case 1: k = &q4g_fitq_amd_plain8_rot1_entry<1>; break;
+        case 2: k = &q4g_fitq_amd_plain8_rot1_entry<2>; break;
+        case 4: k = &q4g_fitq_amd_plain8_rot1_entry<4>; break;
+        default: k = &q4g_fitq_amd_plain8_rot1_entry<8>; break;
+    }
+    Q4_LAUNCH(k, grid, nt, 0, s, arg);
+    q4g_fitq_check_err("fitq_amd_plain8_rot1");
+}
+
+void q4g_fitq_amd_launch_slab128(q4g_stream_t s, const q4a_fitq_amd_dec & arg, int32_t tc, unsigned gx, unsigned gy,
+                                 unsigned gz) {
+    const dim3   nt((unsigned) q4k_fitq_amd_dec_nt);
+    const dim3   grid(gx, gy, gz);
+    const size_t lds = q4k_fitq_amd_dec_lds(tc);
+    if (tc == 1) {
+        Q4_LAUNCH(q4g_fitq_amd_slab128_entry<1>, grid, nt, lds, s, arg);
+    } else {
+        Q4_LAUNCH(q4g_fitq_amd_slab128_entry<16>, grid, nt, lds, s, arg);
+    }
+    q4g_fitq_check_err("fitq_amd_slab128");
+}
+#endif
 
 void q4g_fitq_launch_mm_tc(q4g_stream_t s, const q4a_fitq_mm & arg, int32_t tc, unsigned gx, unsigned gy, size_t lds) {
     const dim3 nt((unsigned) q4k_fitq_nt);
@@ -369,6 +450,51 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                     q4g_fitq_check_err("fitq_mma_amd_fin");
                 }
                 continue;
+            }
+#endif
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            if (!use_hip && a.T <= 32) {
+                if (rot_out <= 1 && (K & 15) == 0) {
+                    const int32_t    tc = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
+                    q4a_fitq_amd_dec ha{};
+                    ha.mm      = a;
+                    ha.xq      = xq;
+                    ha.x_scale = x_scale;
+                    ha.x_sum   = x_sum;
+                    ha.t_off   = t0;
+                    ha.t_count = tn;
+                    ha.ks      = 1;
+                    ha.tc_cap  = tc;
+                    ha.mode    = 0;
+                    q4g_fitq_amd_launch_rot1(s, ha, tc, (unsigned) ((N + 31) / 32), (unsigned) ((tn + tc - 1) / tc));
+                    continue;
+                }
+                // Use coalesced plain8 + atomic split-K slab128 when n_slabs is small (<= 16, e.g. out_proj),
+                // or WMMA slab128<16> for verify windows (tn > 1) when n_slabs >= 64.
+                const int32_t n_slabs = N / 128;
+                const bool    use_amd_slab =
+                    rot_out == 128 && (N & 127) == 0 && (K & 15) == 0 && (n_slabs <= 16 || (tn > 1 && n_slabs >= 64));
+                if (use_amd_slab) {
+                    const int32_t tc     = (tn == 1) ? 1 : 16;
+                    const int32_t gz     = (tn + tc - 1) / tc;
+                    const auto    sk     = q4g_fitq_amd_get_splitk();
+                    const int32_t max_sl = sk.acc_i32 != nullptr ? (q4g_fitq_amd_splitk_buf::max_slabs / std::max(gz, 1)) : 0;
+                    const int32_t ks_amd = n_slabs <= 16 ? q4k_fitq_amd_plan_ks(N, 1, K, caps, max_sl) : 1;
+                    q4a_fitq_amd_dec ha{};
+                    ha.mm       = a;
+                    ha.xq       = xq;
+                    ha.x_scale  = x_scale;
+                    ha.x_sum    = x_sum;
+                    ha.acc_i32  = sk.acc_i32;
+                    ha.done_cnt = sk.done_cnt;
+                    ha.t_off    = t0;
+                    ha.t_count  = tn;
+                    ha.ks       = ks_amd;
+                    ha.tc_cap   = tc;
+                    ha.mode     = 0;
+                    q4g_fitq_amd_launch_slab128(s, ha, tc, (unsigned) n_slabs, (unsigned) ks_amd, (unsigned) gz);
+                    continue;
+                }
             }
 #endif
             const int32_t ks         = (a.T <= 32) ? ks_dec : 1;
@@ -1139,5 +1265,11 @@ void q4g_fitq_check() {
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4g_fitq_mma_amd_entry, q4k_fitq_amd_nt, "q4g_fitq_mma_amd");
+    q4g_check_kernel(&q4g_fitq_amd_plain8_rot1_entry<1>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_plain8_rot1<1>");
+    q4g_check_kernel(&q4g_fitq_amd_plain8_rot1_entry<2>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_plain8_rot1<2>");
+    q4g_check_kernel(&q4g_fitq_amd_plain8_rot1_entry<4>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_plain8_rot1<4>");
+    q4g_check_kernel(&q4g_fitq_amd_plain8_rot1_entry<8>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_plain8_rot1<8>");
+    q4g_check_kernel(&q4g_fitq_amd_slab128_entry<1>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_slab128<1>");
+    q4g_check_kernel(&q4g_fitq_amd_slab128_entry<16>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_slab128<16>");
 #endif
 }
