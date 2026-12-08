@@ -391,7 +391,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const char * k2s = std::getenv("MAYA_Q4_GPU_KERNELS2_STATS");
         if (k2s != nullptr && std::atoi(k2s) != 0) {
             std::fprintf(stderr, "maya-qwen4moe: SYCL kernels2=%s launches=%" PRIu64 "\n",
-                         kernels2_ ? "on" : "off", k2_launches_);
+                         k2_ever_on_ ? "on" : "off", k2_launches_);
             std::fflush(stderr);
         }
     }
@@ -402,7 +402,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void     set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void     set_fast_class(uint32_t cls) override { fast_cls_ = cls; }
-    void     set_kernels2(bool on) override { kernels2_ = on; }
+    void set_kernels2(bool on) override {
+        kernels2_ = on;
+        k2_ever_on_ |= on;
+    }
     uint64_t kernels2_launches() const override { return k2_launches_; }
     void sync(const q4_launch & l) override {
         q4s_ops_base::sync(l);
@@ -1090,6 +1093,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  any_fast_     = false;  // any class enabled (false under --repeatable)
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     bool                  kernels2_     = false;  // MAYA_Q4_GPU_KERNELS2 (auto: FITQ only; off for GGUF)
+    bool                  k2_ever_on_   = false;  // true if kernels2 was enabled on any step
     uint64_t              k2_launches_  = 0;      // count of kernels2 launches (for GGUF isolation verification)
     uint32_t              fast_cls_     = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_       = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2

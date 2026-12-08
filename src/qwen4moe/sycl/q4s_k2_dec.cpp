@@ -283,10 +283,11 @@ void launch_k2_dec_bf16_t(sycl::queue & q, const q4a_mm & a) {
 }
 
 struct q4s_k2_dec_multi {
-    q4a_mm a[3];
+    q4a_mm a[4];
     int    n   = 0;
     int    bx1 = 0;
     int    bx2 = 0;
+    int    bx3 = 0;
 };
 
 template <int LPR, int RPB, int TC>
@@ -303,9 +304,12 @@ void launch_k2_dec_bf16_multi_t(sycl::queue & q, const q4s_k2_dec_multi & m, siz
                 const int     bx = it.bx();
                 int           p  = 0;
                 if (m.n >= 2 && bx >= m.bx1) {
-                    p = (m.n >= 3 && bx >= m.bx2) ? 2 : 1;
+                    p = 1;
+                    if (m.n >= 3 && bx >= m.bx2) {
+                        p = (m.n >= 4 && bx >= m.bx3) ? 3 : 2;
+                    }
                 }
-                const int bx0 = p == 0 ? 0 : (p == 1 ? m.bx1 : m.bx2);
+                const int bx0 = p == 0 ? 0 : (p == 1 ? m.bx1 : (p == 2 ? m.bx2 : m.bx3));
                 q4s_k2_dec_bf16_body<LPR, RPB, TC>(it, q4s_lds_ptr(l), m.a[p], bx0);
             });
     });
@@ -592,7 +596,7 @@ void q4s_k2_dec_bf16(sycl::queue & q, const q4a_mm & a, const q4_gpu_caps * caps
 }
 
 bool q4s_k2_dec_bf16_multi_supported(const q4a_mm * a, int n) {
-    if (a == nullptr || n < 2 || n > 3) {
+    if (a == nullptr || n < 2 || n > 4) {
         return false;
     }
     for (int i = 0; i < n; ++i) {
@@ -620,6 +624,7 @@ void q4s_k2_dec_bf16_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gp
         m.a[i] = a[i];
         if (i == 1) m.bx1 = bx;
         if (i == 2) m.bx2 = bx;
+        if (i == 3) m.bx3 = bx;
         bx += (a[i].w.n_out + rpb - 1) / rpb;
     }
     const size_t gx = (size_t) bx;
