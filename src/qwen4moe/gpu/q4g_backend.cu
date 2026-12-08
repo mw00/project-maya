@@ -494,7 +494,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             // canonical grouped GEMM for the A/B
             const bool pf_ok = tls().prompt_fast && g != 1 && a.T >= 2048;
 #else
-            if (tls().prompt_fast && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
+            const bool contiguous = a.w.experts == nullptr;
+            if (contiguous && tls().prompt_fast && gemmtc_ && g == 0 && a.T >= 2048 && q4g_pf_tc_supported()) {
                 const int64_t ldk = q4k_tc_ldk(a.w.n_in);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
                 auto & mx = tls().moe_x;
@@ -524,7 +525,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 tls().moe_x.valid = false;
             }
 #endif
-            const bool pf_ok = tls().prompt_fast && (g == 2 || g == 3) && a.T >= 2048;
+            const bool pf_ok = contiguous && tls().prompt_fast && (g == 2 || g == 3) && a.T >= 2048;
 #endif
             if (pf_ok) {
 #if defined(Q4_GPU_HIP)

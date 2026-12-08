@@ -2000,6 +2000,7 @@ class dev_backend final : public q4::backend {
             pt.f.fast     = fast_mask_;
             pt.f.prefill  = prefill_;
             pt.f.host_sel = host_sel;
+            pt.f.group_mapped_experts = pt.di.backend == "cuda";
 
             // Raw indexer keys for QSA layers owned by this device.
             uint64_t kraw_at = 0;
