@@ -1935,29 +1935,73 @@ class dev_backend final : public q4::backend {
             wo0.backend = dis[0].backend;
             if (!opt_.split.empty()) {
                 wo0.split = opt_.split;
+                const q4w_plan p_split = q4w_make_plan(m_, wo0);
+                for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                    ++layer_counts[(size_t) p_split.layer_dev[il]];
+                }
             } else {
-                // Measure head + MTP bytes once so auto split accounts for them on head_dev_.
-                const q4w_plan p0 = q4w_make_plan(m_, wo0);
-                uint64_t       head_mtp = 0;
+                // Measure per-layer and head/MTP bytes once so auto split accounts for both VRAM and pipeline balance.
+                const q4w_plan        p0 = q4w_make_plan(m_, wo0);
+                uint64_t              head_mtp = 0;
+                std::vector<uint64_t> lbytes(hp.n_layer, 0);
                 for (const q4w_tensor & t : p0.tensors) {
                     if (t.kind == q4w_kind::host || t.t == m_.w().tok_embd) {
                         continue;
                     }
+                    const uint64_t tb = align_up(t.bytes, 256);
                     if (t.layer < 0 || (uint32_t) t.layer >= hp.n_layer) {
-                        head_mtp += align_up(t.bytes, 256);
+                        head_mtp += tb;
+                    } else {
+                        lbytes[(size_t) t.layer] += tb;
                     }
                 }
-                wo0.split.resize((size_t) n_dev_, 1.0f);
-                for (int d = 0; d < n_dev_; ++d) {
-                    const uint64_t u   = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
-                    const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
-                    const uint64_t room     = sub0(u, overhead);
-                    wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
+                // On homogeneous multi-GPU setups where an even layer split fits every GPU comfortably, prefer
+                // equal layer counts over raw byte balance so variable-bpw formats (e.g. FITQ) do not overload
+                // the tail GPU with extra layers during pipelined prefill.
+                bool same_sm = (dis[0].caps.hw_n_cu > 0);
+                for (int d = 1; d < n_dev_; ++d) {
+                    if (dis[(size_t) d].caps.hw_n_cu != dis[0].caps.hw_n_cu) {
+                        same_sm = false;
+                        break;
+                    }
                 }
-            }
-            const q4w_plan p_split = q4w_make_plan(m_, wo0);
-            for (uint32_t il = 0; il < hp.n_layer; ++il) {
-                ++layer_counts[(size_t) p_split.layer_dev[il]];
+                bool even_fits = same_sm && n_dev_ > 1;
+                std::vector<int> even_counts((size_t) n_dev_, 0);
+                if (even_fits) {
+                    const int base = (int) hp.n_layer / n_dev_;
+                    const int rem  = (int) hp.n_layer - base * n_dev_;
+                    // Put extra remainder layers on middle GPUs (keep GPU 0 and head_dev_ at base when rem < n_dev_ - 1).
+                    int cur = 0;
+                    for (int d = 0; d < n_dev_; ++d) {
+                        const int extra_l = (d > 0 && d <= rem) ? 1 : 0;
+                        even_counts[(size_t) d] = base + extra_l;
+                        uint64_t need = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
+                        for (int k = 0; k < even_counts[(size_t) d]; ++k) {
+                            need += lbytes[(size_t) (cur + k)];
+                        }
+                        cur += even_counts[(size_t) d];
+                        const uint64_t u = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                        if (need > (u * 85u) / 100u) {
+                            even_fits = false;
+                            break;
+                        }
+                    }
+                }
+                if (even_fits) {
+                    layer_counts = std::move(even_counts);
+                } else {
+                    wo0.split.resize((size_t) n_dev_, 1.0f);
+                    for (int d = 0; d < n_dev_; ++d) {
+                        const uint64_t u        = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                        const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
+                        const uint64_t room     = sub0(u, overhead);
+                        wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
+                    }
+                    const q4w_plan p_split = q4w_make_plan(m_, wo0);
+                    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                        ++layer_counts[(size_t) p_split.layer_dev[il]];
+                    }
+                }
             }
         }
 
