@@ -536,9 +536,8 @@ Q4T_CASE(caps_tc_planner) {
     }
 }
 
-#if !defined(Q4_GPU_SYCL)
 Q4T_CASE(fast_a8_dp4a_accuracy_and_invariance) {
-    q4t::rng r(0xF170A801ull);
+    q4t::rng      r(0xF170A801ull);
     const int32_t K = 256, N = 128, rot_in = 256, rot_out = 128, T = 4;
     const int8_t  codes[] = {q4::FITQ_PLAIN8, q4::FITQ_T3, q4::FITQ_T4, q4::FITQ_T5};
     for (int8_t code : codes) {
@@ -557,7 +556,6 @@ Q4T_CASE(fast_a8_dp4a_accuracy_and_invariance) {
         q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
         q4t::dev_buf<float>              d_x(h_x);
         q4t::dev_buf<float>              d_y((size_t) T * N);
-        q4t::dev_buf<float>              d_scr(131072u);
 
         q4a_mm a{};
         a.w.type         = q4::T_FITQ;
@@ -573,38 +571,341 @@ Q4T_CASE(fast_a8_dp4a_accuracy_and_invariance) {
         a.ldy            = N;
         a.T              = T;
 
-        q4_gpu_caps c20{};
-        c20.n_cu = 20;
-        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c20, true);
-        const std::vector<float> y20 = d_y.download();
+        q4_gpu_caps c36{};
+        c36.n_cu = 36;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        c36.cc = 70;
+#endif
+        const uint64_t       scr_n = 1048576ull;
+        q4t::dev_buf<float>  d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+        run_fitq_mm_dev(a, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> y36 = d_y.download();
 
         // Accuracy check vs canonical FP32 (A8 quantization error <= ~2% rel)
         double num = 0.0, den = 0.0;
         for (size_t i = 0; i < ref.size(); ++i) {
-            const double diff = (double) y20[i] - (double) ref[i];
+            const double diff = (double) y36[i] - (double) ref[i];
             num += diff * diff;
             den += (double) ref[i] * (double) ref[i];
         }
         const double rel = std::sqrt(num / std::max(den, 1e-12));
         Q4T_CHECK(rel < 0.02, "fast A8 dp4a rel error must be < 2%");
 
-        // Split-K invariance: n_cu=20 vs 80 vs 170 MUST be bit-identical (exact int32 reduction)
-        q4_gpu_caps c170{};
-        c170.n_cu = 170;
-        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c170, true);
+        // Split-K invariance: n_cu=36 vs 170 MUST be bit-identical (exact int32 reduction)
+        q4_gpu_caps c170 = c36;
+        c170.n_cu        = 170;
+        q4t::dev_buf<float> d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
         const std::vector<float> y170 = d_y.download();
-        q4t::check_bits("dp4a_splitk_20_vs_170", y170.data(), y20.data(), y20.size());
+        q4t::check_bits("dp4a_splitk_36_vs_170", y170.data(), y36.data(), y36.size());
 
         // Verify-window invariance: T=1 row must match row 0 of T=4 bit-for-bit
         a.T = 1;
         q4t::dev_buf<float> d_y1((size_t) N);
         a.y = d_y1.p;
-        run_fitq_mm_dev(a, d_scr.p, 131072ull, &c170, true);
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
         const std::vector<float> y1 = d_y1.download();
-        q4t::check_bits("dp4a_T1_vs_T4", y1.data(), y20.data(), (size_t) N);
+        q4t::check_bits("dp4a_T1_vs_T4", y1.data(), y36.data(), (size_t) N);
     }
 }
+
+// Rule 4 proof (R2): exercises n_cu = 36 vs 170 on shapes where every launch planner provably produces
+// DIFFERENT plans (asserted explicitly) across dense decode/verify, dense matrix-unit prefill, MoE up/down,
+// and canonical exact (--repeatable), verifying 0-bit output identity on CUDA, HIP, SYCL, and CPU emulation.
+Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {
+    q4t::rng    r(0xF1703617ull);
+    q4_gpu_caps c36{};
+    c36.n_cu           = 36;
+    c36.smem_per_block = 49152;
+    c36.smem_per_sm    = 98304;
+    c36.smem_optin     = 98304;
+    c36.l2_bytes       = 2u << 20;
+    q4_gpu_caps c170   = c36;
+    c170.n_cu          = 170;
+    c170.l2_bytes      = 64u << 20;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    c36.cc        = 70;
+    c170.cc       = 70;
+    c36.fitq_tc_min_t  = 16;
+    c170.fitq_tc_min_t = 16;
+#else
+    c36.fitq_tc_min_t  = 32;
+    c170.fitq_tc_min_t = 32;
 #endif
+
+    // 1. Dense decode / verify (T=1 and T=8 on real GPU; T=1 and T=4 on CPU emu): plans MUST differ.
+#if defined(Q4_GPU_EMU)
+    const int32_t d_K = 1024, d_N = 1024, d_T = 4;
+#else
+    const int32_t d_K = 4096, d_N = 2048, d_T = 8;
+#endif
+    const uint64_t big_part = 16ull << 20;
+    const int32_t  ks_p36   = q4k_fitq_plan_ks(d_N, 1, d_K, &c36, big_part, 32);
+    const int32_t  ks_p170  = q4k_fitq_plan_ks(d_N, 1, d_K, &c170, big_part, 32);
+    Q4T_CHECK(ks_p36 != ks_p170, "portable split-K plan must differ between n_cu=36 and n_cu=170");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    const int32_t ks_c36  = q4k_fitq_cu_plan_ks(d_N, 1, d_K, &c36, c36.n_cu * 2);
+    const int32_t ks_c170 = q4k_fitq_cu_plan_ks(d_N, 1, d_K, &c170, c170.n_cu * 2);
+    Q4T_CHECK(ks_c36 != ks_c170, "CUDA slab128 split-K plan must differ between n_cu=36 and n_cu=170");
+#endif
+
+    {
+        const int8_t d_codes[] = {q4::FITQ_T4, q4::FITQ_PLAIN8};
+        for (int8_t code : d_codes) {
+            synth_fitq         sf = make_synth_matrix(r, code, d_K, d_N, d_K, 128);
+            std::vector<float> h_x((size_t) d_T * (size_t) d_K);
+            for (float & v : h_x) {
+                v = r.uniform();
+            }
+            q4t::dev_buf<uint8_t>            d_span(sf.span);
+            q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+            q4_fitq_slice_desc               dd = sf.sdesc;
+            dd.in_signs                         = d_ins.p;
+            q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+            q4t::dev_buf<float>              d_x(h_x);
+            q4t::dev_buf<float>              d_y((size_t) d_T * (size_t) d_N);
+            const uint64_t                   scr_n = 8ull << 20;
+            q4t::dev_buf<float>              d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+            q4t::dev_buf<float>              d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+            q4a_mm a{};
+            a.w.type         = q4::T_FITQ;
+            a.w.n_in         = d_K;
+            a.w.n_out        = d_N;
+            a.w.data         = d_span.p;
+            a.w.fitq         = d_sd.p;
+            a.w.fitq_rot_in  = d_K;
+            a.w.fitq_rot_out = 128;
+            a.x              = d_x.p;
+            a.ldx            = d_K;
+            a.y              = d_y.p;
+            a.ldy            = d_N;
+
+            // T = 1: 36 vs 170
+            a.T = 1;
+            run_fitq_mm_dev(a, d_scr36.p, scr_n, &c36, true);
+            const std::vector<float> y1_36 = d_y.download();
+            run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+            const std::vector<float> y1_170 = d_y.download();
+            q4t::check_bits("dense_T1_36_vs_170", y1_170.data(), y1_36.data(), (size_t) d_N);
+
+            // T = d_T (verify window): 36 vs 170, AND row 0 == T=1
+            a.T = d_T;
+            run_fitq_mm_dev(a, d_scr36.p, scr_n, &c36, true);
+            const std::vector<float> yw_36 = d_y.download();
+            run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+            const std::vector<float> yw_170 = d_y.download();
+            q4t::check_bits("dense_Tw_36_vs_170", yw_170.data(), yw_36.data(), (size_t) d_T * (size_t) d_N);
+            q4t::check_bits("dense_T1_vs_Tw_row0", y1_36.data(), yw_36.data(), (size_t) d_N);
+        }
+    }
+
+    // 2. Dense matrix-unit prefill (T=64 on real GPU): swizzle differs AND row 0 matches decode T=1 bit-for-bit.
+#if !defined(Q4_GPU_EMU)
+    {
+        const int32_t m_K = 2048, m_N = 2048, m_T = 64;
+#    if defined(Q4_GPU_CUDA)
+        const int32_t swz36  = q4k_fitq_plan_swizzle(m_K, &c36);
+        const int32_t swz170 = q4k_fitq_plan_swizzle(m_K, &c170);
+        Q4T_CHECK(swz36 != swz170, "L2 swizzle plan must differ between 2 MiB and 64 MiB L2");
+#    endif
+        synth_fitq         sf = make_synth_matrix(r, q4::FITQ_T4, m_K, m_N, m_K, 128);
+        std::vector<float> h_x((size_t) m_T * (size_t) m_K);
+        for (float & v : h_x) {
+            v = r.uniform();
+        }
+        q4t::dev_buf<uint8_t>            d_span(sf.span);
+        q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_ins.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x);
+        q4t::dev_buf<float>              d_y((size_t) m_T * (size_t) m_N);
+        const uint64_t                   scr_n = 8ull << 20;
+        q4t::dev_buf<float>              d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+        q4t::dev_buf<float>              d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = m_K;
+        a.w.n_out        = m_N;
+        a.w.data         = d_span.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = m_K;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_x.p;
+        a.ldx            = m_K;
+        a.y              = d_y.p;
+        a.ldy            = m_N;
+
+        a.T = m_T;
+        run_fitq_mm_dev(a, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> ym_36 = d_y.download();
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> ym_170 = d_y.download();
+        q4t::check_bits("dense_T64_36_vs_170", ym_170.data(), ym_36.data(), ym_36.size());
+
+        // Cross-path exactness: matrix-unit T=64 row 0 == decode T=1 row 0
+        a.T = 1;
+        q4t::dev_buf<float> d_y1((size_t) m_N);
+        a.y = d_y1.p;
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> y1 = d_y1.download();
+        q4t::check_bits("dense_T1_vs_T64_row0", y1.data(), ym_36.data(), (size_t) m_N);
+    }
+#endif
+
+    // 3. MoE up & down (8 active experts on real GPU; 4 on CPU emu): plans MUST differ, bits MUST match.
+    {
+#if defined(Q4_GPU_EMU)
+        const int32_t E = 1024, nff = 256, n_exp = 4, k0 = 4, mT = 1;
+#else
+        const int32_t E = 1024, nff = 512, n_exp = 8, k0 = 8, mT = 1;
+#endif
+        const int32_t m_ks36  = q4k_fitq_plan_ks(2 * nff, k0, E, &c36, big_part, 8 * k0);
+        const int32_t m_ks170 = q4k_fitq_plan_ks(2 * nff, k0, E, &c170, big_part, 8 * k0);
+        Q4T_CHECK(m_ks36 != m_ks170, "MoE portable split-K plan must differ between n_cu=36 and n_cu=170");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        const int32_t mc_ks36  = q4k_fitq_cu_plan_ks(2 * nff, k0, E, &c36, c36.n_cu * 2);
+        const int32_t mc_ks170 = q4k_fitq_cu_plan_ks(2 * nff, k0, E, &c170, c170.n_cu * 2);
+        Q4T_CHECK(mc_ks36 != mc_ks170, "MoE CUDA slab128 split-K plan must differ between n_cu=36 and n_cu=170");
+#endif
+        std::vector<synth_fitq> gu_sf, dn_sf;
+        std::vector<uint8_t>    gu_blob, dn_blob;
+        std::vector<uint64_t>   gu_off((size_t) n_exp), dn_off((size_t) n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            gu_sf.push_back(make_synth_matrix(r, q4::FITQ_T4, E, 2 * nff, E, 128));
+            dn_sf.push_back(make_synth_matrix(r, q4::FITQ_T3, nff, E, nff, 128));
+            gu_off[(size_t) e] = gu_blob.size();
+            gu_blob.insert(gu_blob.end(), gu_sf.back().span.begin(), gu_sf.back().span.end());
+            gu_blob.resize(align64(gu_blob.size()), 0);
+            dn_off[(size_t) e] = dn_blob.size();
+            dn_blob.insert(dn_blob.end(), dn_sf.back().span.begin(), dn_sf.back().span.end());
+            dn_blob.resize(align64(dn_blob.size()), 0);
+        }
+        q4t::dev_buf<uint8_t> d_gub(gu_blob), d_dnb(dn_blob);
+        std::vector<q4t::dev_buf<uint32_t>> d_gu_in, d_dn_in;
+        std::vector<q4_fitq_slice_desc>     gu_sd((size_t) n_exp), dn_sd((size_t) n_exp);
+        std::vector<const uint8_t *>        gu_ep((size_t) n_exp), dn_ep((size_t) n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            d_gu_in.emplace_back(gu_sf[(size_t) e].in_signs);
+            d_dn_in.emplace_back(dn_sf[(size_t) e].in_signs);
+            gu_sd[(size_t) e]          = gu_sf[(size_t) e].sdesc;
+            gu_sd[(size_t) e].in_signs = d_gu_in.back().p;
+            dn_sd[(size_t) e]          = dn_sf[(size_t) e].sdesc;
+            dn_sd[(size_t) e].in_signs = d_dn_in.back().p;
+            gu_ep[(size_t) e]          = d_gub.p + gu_off[(size_t) e];
+            dn_ep[(size_t) e]          = d_dnb.p + dn_off[(size_t) e];
+        }
+        q4t::dev_buf<q4_fitq_slice_desc> d_gusd(gu_sd), d_dnsd(dn_sd);
+        q4t::dev_buf<const uint8_t *>    d_guep(gu_ep), d_dnep(dn_ep);
+
+        std::vector<float>   h_cur((size_t) mT * (size_t) E), h_sh((size_t) mT * (size_t) E, 0.0f);
+        std::vector<int32_t> h_sel((size_t) mT * (size_t) k0);
+        std::vector<float>   h_wts((size_t) mT * (size_t) k0, 1.0f / (float) k0);
+        for (float & v : h_cur) {
+            v = r.uniform();
+        }
+        for (int s = 0; s < mT * k0; ++s) {
+            h_sel[(size_t) s] = s % n_exp;
+        }
+        q4t::dev_buf<float>   d_cur(h_cur), d_sh(h_sh), d_wts(h_wts);
+        q4t::dev_buf<int32_t> d_sel(h_sel);
+        q4t::dev_buf<float>   d_act(std::vector<float>((size_t) mT * (size_t) k0 * (size_t) (2 * nff), 0.0f));
+        q4t::dev_buf<float>   d_out(std::vector<float>((size_t) mT * (size_t) E, 0.0f));
+        const uint64_t        scr_n = 4ull << 20;
+        q4t::dev_buf<float>   d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+        q4t::dev_buf<float>   d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+        q4a_moe ma{};
+        ma.gate_up.type         = q4::T_FITQ;
+        ma.gate_up.n_in         = E;
+        ma.gate_up.n_out        = 2 * nff;
+        ma.gate_up.experts      = d_guep.p;
+        ma.gate_up.fitq         = d_gusd.p;
+        ma.gate_up.fitq_rot_in  = E;
+        ma.gate_up.fitq_rot_out = 128;
+        ma.down.type            = q4::T_FITQ;
+        ma.down.n_in            = nff;
+        ma.down.n_out           = E;
+        ma.down.experts         = d_dnep.p;
+        ma.down.fitq            = d_dnsd.p;
+        ma.down.fitq_rot_in     = nff;
+        ma.down.fitq_rot_out    = 128;
+        ma.cur                  = d_cur.p;
+        ma.ldx                  = E;
+        ma.act                  = d_act.p;
+        ma.lda                  = 2 * nff;
+        ma.sh                   = d_sh.p;
+        ma.ldh                  = E;
+        ma.out                  = d_out.p;
+        ma.ldo                  = E;
+        ma.sel                  = d_sel.p;
+        ma.lsel                 = k0;
+        ma.wts                  = d_wts.p;
+        ma.lwt                  = k0;
+        ma.T                    = mT;
+        ma.k0                   = k0;
+        ma.k_il                 = k0;
+        ma.n_embd               = E;
+        ma.n_ff                 = nff;
+
+        run_fitq_moe_up_dev(ma, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> act_36 = d_act.download();
+        run_fitq_moe_down_dev(ma, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> out_36 = d_out.download();
+
+        run_fitq_moe_up_dev(ma, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> act_170 = d_act.download();
+        run_fitq_moe_down_dev(ma, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> out_170 = d_out.download();
+
+        q4t::check_bits("moe_up_36_vs_170", act_170.data(), act_36.data(), act_36.size());
+        q4t::check_bits("moe_down_36_vs_170", out_170.data(), out_36.data(), out_36.size());
+    }
+
+    // 4. Canonical exact (--repeatable) path: TC planner differs between n_cu=36 and 170, bits MUST match.
+    {
+        const int32_t c_K = 64, c_N = 2560, c_T = 8;
+        const int32_t tc36  = q4k_fitq_pick_tc(c_N / 128, c_T, 128, &c36);
+        const int32_t tc170 = q4k_fitq_pick_tc(c_N / 128, c_T, 128, &c170);
+        Q4T_CHECK(tc36 != tc170, "canonical TC plan must differ between n_cu=36 and n_cu=170");
+        synth_fitq         sf = make_synth_matrix(r, q4::FITQ_T4, c_K, c_N, c_K, 128);
+        std::vector<float> h_x((size_t) c_T * (size_t) c_K);
+        for (float & v : h_x) {
+            v = r.uniform();
+        }
+        q4t::dev_buf<uint8_t>            d_span(sf.span);
+        q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_ins.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x);
+        q4t::dev_buf<float>              d_y((size_t) c_T * (size_t) c_N);
+        const uint64_t                   scr_n = 1048576ull;
+        q4t::dev_buf<float>              d_scr(std::vector<float>((size_t) scr_n, 0.0f));
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = c_K;
+        a.w.n_out        = c_N;
+        a.w.data         = d_span.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = c_K;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_x.p;
+        a.ldx            = c_K;
+        a.y              = d_y.p;
+        a.ldy            = c_N;
+        a.T              = c_T;
+
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c36, false);
+        const std::vector<float> yc_36 = d_y.download();
+        run_fitq_mm_dev(a, d_scr.p, scr_n, &c170, false);
+        const std::vector<float> yc_170 = d_y.download();
+        q4t::check_bits("canon_exact_36_vs_170", yc_170.data(), yc_36.data(), yc_36.size());
+    }
+}
 
 }  // namespace
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Project Maya - qwen4moe
 //
-// gpu/q4k_fitq_tc_f16.h - CUDA Volta/Turing/Ampere+ (sm_70..120) integer-exact FP16 Tensor Core GEMM for FITQ 1.0.
+// gpu/q4k_fitq_tc_f16.h - CUDA integer-exact FP16 Tensor Core GEMM for FITQ 1.0 (gated by per-device capability check).
 // Computes bit-identical int32 dot products to q4k_fitq_dp4a_mm by feeding exact integer FP16 operands
 // (w_u8 - 128 in [-128, 127], x_s8 in [-127, 127]) to nvcuda::wmma 16x16x16 FP32-accumulated MMA in bounded
 // K-chunks of <= 1024 columns (1024 * 128 * 127 = 16,646,144 < 2^24, exact in IEEE-754 float).
@@ -58,13 +58,19 @@ inline int32_t q4k_fitq_tc_plan_str(const q4_gpu_caps * caps) {
     if (caps == nullptr) {
         return 64;
     }
+    const size_t lds72 = q4k_fitq_tc_f16_lds_str(72);
     const size_t avail = caps->smem_optin > caps->smem_per_block ? caps->smem_optin : caps->smem_per_block;
-    return avail >= q4k_fitq_tc_f16_lds_str(72) ? 72 : 64;
+    const size_t per_sm = caps->smem_per_sm > 0 ? caps->smem_per_sm : avail;
+    // STR=72 eliminates 8-way SMEM bank conflicts on WMMA fragment loads; require opt-in AND per-SM SMEM fit.
+    return (avail >= lds72 && per_sm >= lds72) ? 72 : 64;
 }
 
-// L2-scaled CTA swizzle width in M-tiles (clamped to [2, 16]).
+// L2-scaled CTA swizzle width in M-tiles (1 when L2 size is unknown, else clamped to [2, 16]).
 inline int32_t q4k_fitq_plan_swizzle(int32_t K, const q4_gpu_caps * caps) {
-    const size_t l2    = (caps != nullptr && caps->l2_bytes > 0) ? caps->l2_bytes : (4u << 20);
+    if (caps == nullptr || caps->l2_bytes == 0) {
+        return 1;
+    }
+    const size_t l2    = caps->l2_bytes;
     const size_t strip = (size_t) (K > 0 ? K : 2048) * 64u;
     int32_t      gm    = (int32_t) ((l2 / 2u) / (strip > 0u ? strip : 1u));
     if (gm < 2) {

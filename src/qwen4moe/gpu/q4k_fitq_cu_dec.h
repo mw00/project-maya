@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Project Maya - qwen4moe
 //
-// gpu/q4k_fitq_cu_dec.h - CUDA (sm_70..120) fused 128-row slab decode/verify kernels for FITQ 1.0:
+// gpu/q4k_fitq_cu_dec.h - CUDA (cc >= 70) fused 128-row slab decode/verify kernels for FITQ 1.0:
 //   1. q4k_fitq_cu_slab128<TC>: 8 warps = 8 strips x (16 rows x 2 K-halves), coalesced 64B file-tile loads,
-//      warp-shuffle c0 reuse, zero K-loop barriers, exact int32 atomic split-K (self-zeroing), and fused
-//      zero-barrier 128-pt in-warp FWHT epilogue (bit-identical to q4k_fitq_dp4a_mm + q4k_fitq_a8_finalize).
-//   2. q4k_fitq_cu_plain8_mv<TC>: coalesced 128B uint4 plain8 GEMV for unrotated large vocab heads (lm_head).
-// Split-K is sized from q4_gpu_caps::n_cu (no arch-name checks, no fixed grids).
+//      warp-shuffle c0 reuse, zero K-loop barriers, exact int32 atomic split-K (self-zeroing), coalesced
+//      128B plain8 fast path for unrotated heads, and fused zero-barrier 128-pt in-warp FWHT epilogue
+//      (bit-identical to q4k_fitq_dp4a_mm + q4k_fitq_a8_finalize).
+// Split-K is sized purely from q4_gpu_caps::n_cu and tensor shape (no arch-name checks, no fixed grids).
 // Compiles cleanly as a no-op stub under HIP, SYCL, and -DQ4_GPU_EMU.
 
 #pragma once
@@ -38,8 +38,7 @@ struct q4a_fitq_cu_dec {
     int32_t         shared_x  = 0;  // mode 1: 1 when experts share one rotated input per token
 };
 
-constexpr int q4k_fitq_cu_slab_nt   = 256;  // 8 warps = 8 strips x (16 rows x 2 K-halves)
-constexpr int q4k_fitq_cu_plain8_nt = 128;  // 4 warps = 16 rows/CTA (8 lanes/row, 128B coalesced uint4 loads)
+constexpr int q4k_fitq_cu_slab_nt = 256;  // 8 warps = 8 strips x (16 rows x 2 K-halves)
 
 Q4_HD size_t q4k_fitq_cu_slab_lds(int32_t tc) {
     // s_dot[tc][128] int32 + 16B flag (at most 4112 B for tc=8)
@@ -53,15 +52,15 @@ inline int32_t q4k_fitq_cu_plan_ks(int32_t N, int32_t n_slots, int32_t K, const 
         return 1;
     }
     const int     eff_cu      = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const int64_t target_ctas = (int64_t) (eff_cu * 2 > 128 ? eff_cu * 2 : 128);
+    const int64_t target_ctas = (int64_t) eff_cu * 2;
     const int64_t active      = (int64_t) n_slabs * (int64_t) n_slots;
     if (active >= target_ctas) {
         return 1;
     }
-    int32_t       ks          = (int32_t) ((target_ctas + active - 1) / active);
-    int32_t       max_ks      = n_kt / 8;  // >= 8 K-tiles (4 iterations per K-half) per split
-    if (max_ks > 8) {
-        max_ks = 8;
+    int32_t ks     = (int32_t) ((target_ctas + active - 1) / active);
+    int32_t max_ks = n_kt / 8;  // >= 8 K-tiles (4 iterations per K-half) per split
+    if (max_ks > 16) {
+        max_ks = 16;
     }
     if (max_ks < 1) {
         max_ks = 1;
@@ -261,7 +260,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
 
     const int32_t log_m0 = slab * 128;
 
-    // Coalesced 128B fast path for unrotated plain8 heads (e.g. lm_head, N=248320): 8 lanes/row loading uint4.
+    // Coalesced 128B fast path for unrotated plain8 projections (e.g. lm_head): 8 lanes/row loading uint4.
     if (a.mode == 0 && d.code < 0 && a.ks == 1 && d.rot_out <= 1 && (K & 127) == 0) {
         const int32_t          sub       = lane & 7;
         const int32_t          r_grp     = lane >> 3;  // 0..3
@@ -477,75 +476,6 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
 #else
     (void) it;
     (void) lds;
-    (void) a;
-#endif
-}
-
-// Coalesced 128B plain8 GEMV for unrotated large vocab heads (lm_head, N=248320, rot_out<=1, ks==1).
-// NT=128 (4 warps x 4 rows/warp = 16 rows/CTA; 8 lanes/row loading uint4 = 128B full cache line!).
-// Grid: (ceil(N/16), ceil(t_count / TC), 1)
-template <int NT, int TC>
-Q4_DEV void q4k_fitq_cu_plain8_mv(const q4_item & it, unsigned char * /*lds*/, const q4a_fitq_cu_dec & a) {
-    static_assert(NT == 128, "q4k_fitq_cu_plain8_mv: requires NT == 128");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const int32_t N    = a.mm.w.n_out;
-    const int32_t K    = a.mm.w.n_in;
-    const int32_t tid  = it.tid();
-    const int32_t row  = it.bx() * 16 + (tid >> 3);
-    const int32_t sub  = tid & 7;  // 0..7 (each lane reads 16B -> 8 lanes = 128B coalesced!)
-    const int32_t x0   = it.by() * TC;
-    if (row >= N || x0 >= a.t_count) {
-        return;
-    }
-    const int32_t            tn   = (a.t_count - x0) < TC ? (a.t_count - x0) : TC;
-    const uint8_t * const    base = a.mm.w.data;
-    const q4_fitq_slice_desc d    = a.mm.w.fitq[0];
-    if (base == nullptr) {
-        return;
-    }
-    const int32_t lb    = (d.row_block > 0) ? (row / d.row_block) : 0;
-    const int32_t rb    = (d.rows_map != nullptr) ? d.rows_map[lb] : lb;
-    const int32_t raw_r = (d.row_block > 0) ? (rb * d.row_block + (row - lb * d.row_block)) : row;
-
-    const uint8_t * const wp = base + d.off_streams + (uint64_t) raw_r * (uint64_t) K;
-    const int32_t         k4 = K >> 2;
-    int32_t               acc[TC];
-    Q4_UNROLL for (int t = 0; t < TC; ++t) {
-        acc[t] = 0;
-    }
-    for (int32_t k = sub * 16; k < K; k += 128) {
-        const uint4   qv = *reinterpret_cast<const uint4 *>(wp + k);
-        const int32_t w0 = (int32_t) (qv.x ^ 0x80808080u);
-        const int32_t w1 = (int32_t) (qv.y ^ 0x80808080u);
-        const int32_t w2 = (int32_t) (qv.z ^ 0x80808080u);
-        const int32_t w3 = (int32_t) (qv.w ^ 0x80808080u);
-        Q4_UNROLL for (int t = 0; t < TC; ++t) {
-            if (t < tn) {
-                const int4 xv = *reinterpret_cast<const int4 *>(a.xq + (int64_t) (x0 + t) * k4 + (k >> 2));
-                acc[t]        = __dp4a(w0, xv.x, acc[t]);
-                acc[t]        = __dp4a(w1, xv.y, acc[t]);
-                acc[t]        = __dp4a(w2, xv.z, acc[t]);
-                acc[t]        = __dp4a(w3, xv.w, acc[t]);
-            }
-        }
-    }
-    Q4_UNROLL for (int t = 0; t < TC; ++t) {
-        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 4);
-        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 2);
-        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 1);
-    }
-    if (sub == 0) {
-        const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
-        const float            sr        = q4_f16_to_f32(s_row_ptr[raw_r]);
-        Q4_UNROLL for (int t = 0; t < TC; ++t) {
-            if (t < tn) {
-                const float val = (float) acc[t] * (a.x_scale[x0 + t] * sr);
-                q4k_fitq_store_epi(a.mm, row, a.t_off + x0 + t, val);
-            }
-        }
-    }
-#else
-    (void) it;
     (void) a;
 #endif
 }
