@@ -714,6 +714,14 @@ void cpu_fitq_a8_int_ref(const q4::fitq_matrix_desc & md, const int8_t * xq_byte
 }
 
 Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    {
+        int dev = 0;
+        if (Q4G(GetDevice)(&dev) != Q4G(Success) || q4g_query_device(dev).caps.cc < 80) {
+            return;  // IMMA instructions require cc >= 8.0
+        }
+    }
+#    endif
     q4t::rng     r(0xF1701880ull);
     const int8_t codes[] = {q4::FITQ_PLAIN8, q4::FITQ_T2, q4::FITQ_T2P5, q4::FITQ_T3,
                             q4::FITQ_T3P5,   q4::FITQ_T4, q4::FITQ_T5,   q4::FITQ_T6};
@@ -1006,6 +1014,14 @@ Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
 }
 
 Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    {
+        int dev = 0;
+        if (Q4G(GetDevice)(&dev) != Q4G(Success) || q4g_query_device(dev).caps.cc < 80) {
+            return;  // IMMA instructions require cc >= 8.0
+        }
+    }
+#    endif
     q4t::rng      r(0xF1701881ull);
     const int32_t E = 256, nff = 128, ne = 4, T = 5, k0 = 2, k_il = 2;
     const int8_t  gu_codes[4] = {q4::FITQ_T3, q4::FITQ_T4, q4::FITQ_T5, q4::FITQ_T6};
@@ -1272,6 +1288,19 @@ Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
 }
 
 Q4T_CASE(imma_startup_selfcheck_and_fallback) {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    {
+        int dev = 0;
+        if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+            return;
+        }
+        const q4g_device_info di = q4g_query_device(dev);
+        if (di.caps.cc < 80) {
+            Q4T_CHECK(!q4g_fitq_has_imma(nullptr, &di.caps), "IMMA must be disabled on cc < 8.0");
+            return;
+        }
+    }
+#    endif
     // 1) Normal start-up self-check must pass on all variants (decode, verify, grouped MoE, gemm64, gemm128, all 8 codes).
     Q4T_CHECK(q4g_fitq_imma_run_selfcheck(false, true), "start-up IMMA self-check must pass");
     q4_gpu_caps caps{};
