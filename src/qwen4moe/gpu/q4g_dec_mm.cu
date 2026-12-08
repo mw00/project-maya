@@ -445,10 +445,25 @@ void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu,
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+inline int q4g_dec_i8g128_f32x_g32(int n_in, int tot_out) {
+    // T_I8G128 processes 16 elements/lane (2x BF16's 8 elements/lane), so fewer warps/row keeps more rows/CTA
+    // and cuts redundant L2 activation reads at T=2..8 while still saturating all SMs (T-independent for parity).
+    if (n_in >= 4096 && tot_out <= 256) {
+        return 8;
+    }
+    if (n_in >= 4096 && tot_out <= 512) {
+        return 4;
+    }
+    if (n_in >= 2048 && tot_out <= 768) {
+        return 4;
+    }
+    return 1;
+}
+
 void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu) {
     q4a_check_i8g128(a, "dec_i8g128_f32x");
     const int    tc   = q4_gemv_tc(a.T);
-    const int    g32  = q4g_dec_bf16_v2_g32(a.w.n_in, a.w.n_out);
+    const int    g32  = q4g_dec_i8g128_f32x_g32(a.w.n_in, a.w.n_out);
     const int    nt   = q4g_dec_bf16_v2_nt(g32, a.w.n_out, n_cu);
     const int    rpb  = (nt / 32) / g32;
     const int    grid = (a.w.n_out + rpb - 1) / rpb;
@@ -482,7 +497,7 @@ void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
         tot_out += a[i].w.n_out;
     }
     const int    tc   = q4_gemv_tc(a[0].T);
-    const int    g32  = q4g_dec_bf16_v2_g32(a[0].w.n_in, tot_out);
+    const int    g32  = q4g_dec_i8g128_f32x_g32(a[0].w.n_in, tot_out);
     const int    nt   = q4g_dec_bf16_v2_nt(g32, tot_out, n_cu);
     const int    rpb  = (nt / 32) / g32;
     const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;

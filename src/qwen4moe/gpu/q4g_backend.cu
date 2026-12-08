@@ -1338,6 +1338,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
         const auto & caps = gpu_caps(l.dev);
+        if (down.w.type == q4::T_I8G128 &&
+            q4g_dec_i8g128_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
+            q4g_dec_i8g128_swiglu(st(l), down, shgu, ld_shgu, caps.n_cu);
+            return true;
+        }
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (down.w.type == q4::T_I8G128 &&
             q4g_dec_i8g128_swiglu_f32_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
@@ -1345,11 +1350,6 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return true;
         }
 #endif
-        if (down.w.type == q4::T_I8G128 &&
-            q4g_dec_i8g128_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
-            q4g_dec_i8g128_swiglu(st(l), down, shgu, ld_shgu, caps.n_cu);
-            return true;
-        }
         if (tls().kernels2 && decmm_ && tls().fast &&
             q4g_dec_bf16_v2_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
             q4g_dec_bf16_v2_swiglu(st(l), down, shgu, ld_shgu, caps.n_cu);
