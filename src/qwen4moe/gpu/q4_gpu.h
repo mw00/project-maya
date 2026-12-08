@@ -751,9 +751,9 @@ using q4g_event_t  = Q4G(Event_t);
 #    endif
 inline q4g_error_t q4g_malloc_host(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaMallocHost(p, n);
+    return cudaHostAlloc(p, n, cudaHostAllocPortable);
 #    else
-    return hipHostMalloc(p, n, hipHostMallocDefault);
+    return hipHostMalloc(p, n, hipHostMallocPortable);
 #    endif
 }
 
@@ -768,17 +768,17 @@ inline q4g_error_t q4g_free_host(void * p) {
 #        pragma clang diagnostic pop
 #    endif
 
-// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped; HIP:
-// hipHostMalloc with hipHostMallocMapped)
+// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped |
+// cudaHostAllocPortable; HIP: hipHostMalloc with hipHostMallocMapped | hipHostMallocPortable)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif
@@ -806,9 +806,11 @@ struct q4g_device_info {
     int         index          = 0;
     std::string name;
     std::string arch;                    // "sm_86", "gfx1100", "emu64"
+    int         cc             = 0;      // CUDA compute capability as major * 10 + minor (e.g. 70, 80, 86, 120); 0 off CUDA
     int         warp           = 32;     // from the device: what the kernels were compiled with must agree (q4g_probe)
     int         n_sm           = 0;      // multiprocessors / compute units
     size_t      smem_per_block = 0;
+    size_t      smem_per_sm    = 0;      // max shared memory per multiprocessor
     size_t      total_mem      = 0;
     bool        integrated     = false;  // shares host memory (APU): pinned host buffers are as fast as device ones
 };
@@ -825,8 +827,11 @@ inline q4g_device_info q4g_query_device(int dev) {
     d.total_mem      = p.totalGlobalMem;
     d.integrated     = p.integrated != 0;
 #    if defined(Q4_GPU_CUDA)
-    d.arch = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
+    d.cc          = p.major * 10 + p.minor;
+    d.smem_per_sm = p.sharedMemPerMultiprocessor;
+    d.arch        = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
 #    elif defined(Q4_GPU_HIP)
+    d.smem_per_sm      = p.maxSharedMemoryPerMultiProcessor;
     d.arch             = p.gcnArchName;
     const size_t colon = d.arch.find(':');  // "gfx90a:sramecc+:xnack-"
     if (colon != std::string::npos) {
@@ -837,6 +842,38 @@ inline q4g_device_info q4g_query_device(int dev) {
 #    endif
     return d;
 }
+
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// True when the current CUDA device meets compute capability `min_cc`, the kernel entry carries code/PTX built for
+// at least `min_cc` (so a JIT from older PTX does not enter an empty stub), and dynamic shared memory fits opt-in limits.
+template <class Kernel>
+inline bool q4g_cuda_kernel_capable(Kernel * kernel, int min_cc, size_t req_smem = 0) {
+    int dev = 0, major = 0, minor = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) ||
+        Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success) ||
+        Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) != Q4G(Success)) {
+        return false;
+    }
+    if (major * 10 + minor < min_cc) {
+        return false;
+    }
+    Q4G(FuncAttributes) attr{};
+    if (Q4G(FuncGetAttributes)(&attr, (const void *) kernel) != Q4G(Success)) {
+        return false;
+    }
+    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc) {
+        return false;
+    }
+    if (req_smem > 49152u) {
+        int optin = 0;
+        if (Q4G(DeviceGetAttribute)(&optin, Q4G(DevAttrMaxSharedMemoryPerBlockOptin), dev) != Q4G(Success) ||
+            (size_t) optin < req_smem + attr.sharedSizeBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+#    endif
 
 // At context creation, once for every kernel the backend launches (rule R4 of the design): the device must run a
 // work-group of nt threads of this kernel with the registers and group-local memory it was compiled with. Without

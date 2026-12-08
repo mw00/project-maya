@@ -26,6 +26,7 @@ struct q4a_mm;      // gpu/q4a_mm.h (G2): GEMV, GEMM, and the decoders' test lau
 struct q4a_norm;    // gpu/q4a_norm.h (G5): RMSNorm and its variants, RoPE inside the norm
 struct q4a_rope;    // gpu/q4a_norm.h (G5): a rotation without a norm (name chosen by G1; G5 defines it)
 struct q4a_elem;    // gpu/q4a_norm.h (G5): elementwise kernels (swiglu, ...) (name chosen by G1; G5 defines it)
+struct q4a_steer;   // gpu/q4a_norm.h: the refusal-direction projection of a residual write (--ablate)
 struct q4a_hc;      // gpu/q4a_hc.h (G6)
 struct q4a_router;  // gpu/q4a_moe.h (G7), fixed in design 4.7
 struct q4a_moe;     // gpu/q4a_moe.h (G7)
@@ -116,6 +117,7 @@ class q4_dev_ops {
     virtual void norm(const q4_launch & l, const q4a_norm & a)         = 0;  // 4.4 (with the RoPE of 4.5)
     virtual void rope(const q4_launch & l, const q4a_rope & a)         = 0;  // 4.5
     virtual void elem(const q4_launch & l, const q4a_elem & a)         = 0;  // G5: swiglu and other elementwise ops
+    virtual void steer(const q4_launch & l, const q4a_steer & a)       = 0;  // --ablate: y -= s (y . dir) dir per row
     virtual void hc_up_mix(const q4_launch & l, const q4a_hc & a)      = 0;  // 4.6 step 3
     virtual void hc_combine(const q4_launch & l, const q4a_hc & a)     = 0;  // 4.6
     virtual void router(const q4_launch & l, const q4a_router & a)     = 0;  // 4.7
@@ -153,6 +155,7 @@ class q4_dev_ops {
     X(norm, q4a_norm)      \
     X(rope, q4a_rope)      \
     X(elem, q4a_elem)      \
+    X(steer, q4a_steer)    \
     X(hc_up_mix, q4a_hc)   \
     X(hc_combine, q4a_hc)  \
     X(router, q4a_router)  \
@@ -287,6 +290,7 @@ namespace q4 {
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
+    std::vector<int>   layer_counts;                  // exact layer count per device (empty: auto or split)
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;
     uint32_t           n_ubatch     = 512;            // inputs per step at most

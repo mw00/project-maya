@@ -1517,6 +1517,13 @@ class StrataEngine:
                 return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
                         f"the next request. Its log line: {hit[:600]} - please report it at "
                         "github.com/mw00/project-maya/issues.")
+        if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - a crash, not a lack of RAM)
+            kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
+                    "next request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
+                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    "maya-report.txt.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -2347,8 +2354,11 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
+        gpu = cfg.get("gpu")   # "gpu": <n> means GPU <n>: still --gpu ("gpu": false is a bool, not GPU 0)
+        if gpu is True or type(gpu) is int:
             args.append("--gpu")
+        else:   # on the CPU with CUDA hidden: no context on a GPU either (as the on-demand CPU start)
+            env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):
@@ -2736,7 +2746,19 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    gl = gpu_list(cfg)
+    if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
+        # child_env exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so the engine sees
+        # runtime ordinals 0..N-1.  Remap legacy configs that stored physical card ids (e.g. --gpus 1,2) and add
+        # --gpus when absent.
+        vis = ",".join(str(i) for i in range(len(gl)))
+        if "--gpus" in args:
+            idx = args.index("--gpus")
+            if idx + 1 < len(args):
+                args[idx + 1] = vis
+        else:
+            args += ["--gpus", vis]
+    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third

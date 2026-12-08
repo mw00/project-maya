@@ -320,13 +320,17 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
     (void) q4k_attn_args_check(a0, a0.seq.T_cap);
     q4a_attn       a   = a0;
     a.t0               = 0;
-    const uint64_t lds = q4k_attn_fast_lds(a.nh / a.kv.nkv);
+    const int      grp = a.nh / a.kv.nkv;
+    uint64_t       lds = q4k_attn_fast_lds(grp);
     {
-        const int grp = a.nh / a.kv.nkv;
         void (*k)(const q4a_attn) = &q4k_attn_fast_entry<q4k_attn_fast_nt, 0, 0xffffffffu>;
         if (grp == 8) {
             if (a.kv.kv_type == q4a_kv_q8_0) {
                 k = &q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_q8_0>;
+#if defined(Q4_GPU_HIP)
+                lds = q4k_al16(8u * 256u * 4u) + q4k_al16(8u * 32u * 4u) + q4k_al16(32u * 4u) +
+                      q4k_al16(6u * 8u * 4u);
+#endif
             } else if (a.kv.kv_type == q4a_kv_f16) {
                 k = &q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f16>;
             } else if (a.kv.kv_type == q4a_kv_f32) {

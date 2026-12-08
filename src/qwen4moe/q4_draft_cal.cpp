@@ -105,12 +105,16 @@ bool cal_read(const std::string & path, const std::string & model_key, const std
         }
         return false;
     }
-    out       = drafting_choice();
-    out.mtp   = choice == "mtp" || choice == "mtp+lookup";
+    out        = drafting_choice();
+    out.mtp    = choice == "mtp" || choice == "mtp+lookup";
     out.lookup = choice == "lookup" || choice == "mtp+lookup";
     double p = 0.0;
     if (r.number("spec_min_p", p) && p >= 0.0 && p <= 1.0) {
         out.min_p = (float) p;
+    }
+    int64_t w = 0;
+    if (r.integer("spec_window", w) && w >= 2 && w <= SPEC_MAX) {
+        out.window = (int32_t) w;
     }
     return true;
 }
@@ -124,6 +128,7 @@ bool cal_write(const std::string & path, const std::string & model_key, const st
     r.set("backend", backend_name);
     r.set("engine", engine);
     r.set("choice", c.name());
+    r.set("spec_window", std::to_string(c.window));
     r.set("spec_min_p", fmt("%.3f", c.min_p));
     r.set("tok_s", fmt("%.2f", tok_s));
     r.set("off_tok_s", fmt("%.2f", off_tok_s));
@@ -211,6 +216,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         const bool want_mtp = m != "lookup";
         c.mtp               = want_mtp && rq.has_mtp;
         c.lookup            = m == "on" || m == "lookup" || m == "mtp+lookup";
+        c.window            = (!c.mtp && c.lookup) ? 8 : 4;
         c.why               = "--drafting " + m;
         if (want_mtp && !rq.has_mtp) {
             c.why += " (the model has no usable MTP block: no MTP drafts)";
@@ -256,16 +262,19 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         return c;
     }
     struct cand {
-        bool   mtp, lookup;
-        double tok_s = 0.0;
+        bool    mtp, lookup;
+        int32_t window = 4;
+        double  tok_s  = 0.0;
     };
-    std::vector<cand> cs = {{false, false}};
+    // Group candidates by mtp (false first, then true) so each backend is loaded at most once and never held
+    // simultaneously in VRAM. Measure candidate windows (2, 4, 8) for MTP so every card keeps its own fastest bucket.
+    std::vector<cand> cs = {{false, false, 1}, {false, true, 8}};
     if (rq.has_mtp) {
-        cs.push_back({true, false});
-    }
-    cs.push_back({false, true});
-    if (rq.has_mtp) {
-        cs.push_back({true, true});
+        cs.push_back({true, false, 2});
+        cs.push_back({true, false, 4});
+        cs.push_back({true, false, 8});
+        cs.push_back({true, true, 4});
+        cs.push_back({true, true, 8});
     }
     log << "maya-qwen4moe: measuring this PC once, before the first answer: drafting (" << cs.size()
         << " choices, " << reqs.size() << " requests, " << rq.max_new << " tokens each)\n";
@@ -274,13 +283,19 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     std::vector<std::vector<int32_t>> ref_tokens;
     bool                              mismatch = false;
     try {
+        std::unique_ptr<backend> be;
+        bool                     be_mtp = false;
         for (size_t i = 0; i < cs.size(); ++i) {
-            std::unique_ptr<backend> be = make(cs[i].mtp);
-            draft_params             dp;
+            if (!be || be_mtp != cs[i].mtp) {
+                be.reset();  // release the previous backend before allocating the next
+                be     = make(cs[i].mtp);
+                be_mtp = cs[i].mtp;
+            }
+            draft_params dp;
             dp.mtp    = cs[i].mtp;
             dp.lookup = cs[i].lookup;
             dp.min_p  = rq.min_p;
-            dp.window = (cs[i].mtp || cs[i].lookup) ? 8 : 1;
+            dp.window = (cs[i].mtp || cs[i].lookup) ? cs[i].window : 1;
             std::vector<std::vector<int32_t>> toks;
             // "off" runs first and its share of the budget fixes the requests: every other choice decodes exactly
             // those, so the tok/s compared come from the same prompts
@@ -323,10 +338,15 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     }
     c.mtp    = cs[best].mtp;
     c.lookup = cs[best].lookup;
+    if (c.mtp || c.lookup) {
+        c.window = cs[best].window;
+    }
     std::string all;
     for (const cand & k : cs) {
-        all += std::string(all.empty() ? "" : ", ") + draft_choice_name(k.mtp, k.lookup) + " " +
-               fmt("%.2f", k.tok_s) + " tok/s";
+        const std::string tag = (k.mtp || k.lookup) ? (std::string(draft_choice_name(k.mtp, k.lookup)) + "(w" +
+                                                       std::to_string(k.window) + ")")
+                                                    : std::string(draft_choice_name(k.mtp, k.lookup));
+        all += std::string(all.empty() ? "" : ", ") + tag + " " + fmt("%.2f", k.tok_s) + " tok/s";
     }
     c.why = "--drafting auto: measured " + all;
     log << "maya-qwen4moe: measured this PC once in " << fmt("%.0f", secs_since(t0)) << " s: drafting - " << c.name()

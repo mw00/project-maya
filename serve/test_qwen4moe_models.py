@@ -158,9 +158,8 @@ class Reading(Base):
         self.assertIs(M.qwen4moe_has_mtp(cfg), True)
         c = M.choices(cfg)
         self.assertEqual((c["draft"], c["images"], c["kv"]), (["auto", "mtp", "none"], False, ["q8", "f16"]))
-        self.assertEqual(c["ablate"], {"available": False,                    # (its GPU backends do not steer yet)
-                                       "why": "not on this backend yet (maya-qwen4moe's CPU backend projects a "
-                                              "direction; its GPU backends do not)"})
+        self.assertEqual(c["ablate"], {"available": False,                    # (no direction file recorded)
+                                       "why": "no refusal direction file for this model (its repo ships none yet)"})
         quant_files(self.model, "UD-IQ1_S", mtp=False)                    # (a GGUF without the MTP layer)
         _, plain = setup_config(self.root, self.models, "UD-IQ1_S")
         self.assertIs(M.qwen4moe_has_mtp(plain), False)
@@ -270,25 +269,39 @@ class Writing(Base):
             M.apply(cfg, {"ablate": True})
 
     def test_ablation_flags_with_a_direction_file(self):
-        """maya-qwen4moe takes --ablate: a direction file the setup recorded is loaded, off by default, on the CPU
-        backend (the one that projects it; its GPU backends do not steer yet, and the engine refuses the flag there)."""
+        """maya-qwen4moe takes --ablate: a direction file the setup recorded is loaded, off by default, on every backend
+        that projects it (the CPU, CUDA, HIP and SYCL - an Intel config's "intel"); another backend gets neither the
+        switch nor the flags."""
         quant_files(self.model)
         direction = self.model / "Qwen4-35B-A3B-refusal-direction.gguf"
         direction.write_bytes(b"GGUF")
-        _, cfg = setup_config(self.root, self.models, backend="cpu", ablate={"file": str(direction)})
         self.assertIn("qwen4moe", M.ABLATE_FAMILIES)
-        self.assertTrue(M.choices(cfg)["ablate"]["available"])
-        a = M.apply(cfg, {"kv": "q8", "ablate": True})["args"]
-        self.assertEqual(M.flag(a, "--ablate"), str(direction))
-        self.assertEqual(M.flag(a, "--ablate-default"), "off")   # (each request says when it projects it)
-        self.assertNotIn("--ablate-scale", a)                    # (the file's maya.ablate.scale otherwise)
+        self.assertEqual(M.QWEN4MOE_ABLATE_BACKENDS, ("cpu", "cuda", "hip", "intel", "sycl"))
+        for backend in ("cpu", None, "hip", "intel"):                     # (None: the setup's default, cuda)
+            kw = {"backend": backend} if backend else {}
+            _, cfg = setup_config(self.root, self.models, ablate={"file": str(direction)}, **kw)
+            self.assertTrue(M.choices(cfg)["ablate"]["available"], backend)
+            a = M.apply(cfg, {"kv": "q8", "ablate": True})["args"]
+            self.assertEqual(M.flag(a, "--ablate"), str(direction), backend)
+            self.assertEqual(M.flag(a, "--ablate-default"), "off")   # (each request says when it projects it)
+            self.assertNotIn("--ablate-scale", a)                    # (the file's maya.ablate.scale otherwise)
+            self.assertNotIn("--ablate-layer", a)                    # (the file's only direction)
+            self.assertEqual(M.ablate_args(cfg, ["--serve"]), ["--serve", "--ablate", str(direction),
+                                                                "--ablate-default", "off"])
+        _, cfg = setup_config(self.root, self.models, ablate={"file": str(direction), "scale": 2.0})
+        self.assertEqual(M.flag(M.ablate_args(cfg, []), "--ablate-scale"), "2.0")   # (the Models page's scale)
 
-        _, gpu = setup_config(self.root, self.models, ablate={"file": str(direction)})   # (backend: cuda)
-        self.assertFalse(M.choices(gpu)["ablate"]["available"])
-        self.assertIn("backend", M.choices(gpu)["ablate"]["why"])
-        self.assertFalse({"--ablate", "--ablate-default"} & set(M.apply(gpu, {"kv": "q8"})["args"]))
+        _, other = setup_config(self.root, self.models, ablate={"file": str(direction)})
+        other["backend"] = "metal"                                          # (a backend that does not project)
+        self.assertFalse(M.choices(other)["ablate"]["available"])
+        self.assertIn("backend", M.choices(other)["ablate"]["why"])
+        self.assertFalse({"--ablate", "--ablate-default"} & set(M.ablate_args(other, list(other["args"]))))
         with self.assertRaisesRegex(ValueError, "Refusal ablation"):   # (the switch is not offered: no silent no-op)
-            M.apply(gpu, {"ablate": True})
+            M.apply(other, {"ablate": True})
+
+        _, none = setup_config(self.root, self.models)                     # (no direction file: no switch, no flags)
+        self.assertFalse(M.choices(none)["ablate"]["available"])
+        self.assertFalse({"--ablate", "--ablate-default"} & set(M.ablate_args(none, list(none["args"]))))
 
 
 class Files(Base):
@@ -420,14 +433,18 @@ class Catalog(unittest.TestCase):
             self.assertEqual(model_pull._qwen4_downloads(), {})
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_the_22_offered_quants_of_the_manifest_in_the_tree(self):
-        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json, unsloth's repo at its commit)
+    def test_the_26_offered_quants_of_the_manifest_in_the_tree(self):
+        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json: 22 unsloth + 4 ISTA-DASLab)
         self.assertEqual(list(got), [n.lower() for n in S.OFFERED])
         c = self.cat(rows=got)
-        self.assertEqual(len(c), 22)
+        self.assertEqual(len(c), 26)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22)
+        self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["by"], "ISTA-DASLab")
+        self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["size_gb"], 35.1)
+        self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["by"], "ISTA-DASLab")
+        self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["size_gb"], 38.4)
+        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["ISTA-DASLab"] * 4)
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_bf16_is_not_offered_but_its_files_still_load(self):

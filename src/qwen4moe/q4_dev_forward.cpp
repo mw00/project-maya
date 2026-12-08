@@ -11,6 +11,7 @@
 
 #include "q4_dev_forward.h"
 
+#include "q4_ablate_capture.h"
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -97,6 +99,59 @@ struct runner {
     int64_t             T;
 
     float * B(int i) const { return f.buf[(size_t) i]; }
+
+    // ---- the refusal direction (q4_fwd::ablate) and the fitting read-out (q4_ablate_capture.h)
+    bool               capturing = false;  // this ablating step reads the plain model out (MAYA_ABLATE_CAPTURE)
+    bool               cap_res   = false;  // ... the streams' means (MAYA_ABLATE_CAPTURE_MODE=res), not the writes
+    std::vector<float> cap_row;
+
+    // one record: the device row `row` (d.E floats) of this step's last input. The destination is pageable, so the
+    // copy is synchronous on every backend (q4_dev_ops::copy) and the records follow the layers in running order.
+    void capture_row(const float * row) {
+        cap_row.resize((size_t) d.E);
+        f.ops->copy(f.L, cap_row.data(), row, (size_t) d.E * sizeof(float));
+        q4::ablate_capture_record(T, cap_row.data(), d.E);
+    }
+
+    // after the attention / GDN block and after the MoE block, while B_BLK holds the write the combine reads next:
+    // the record of the write (capture), or its projection (ablate, a layer whose scale is not 0), or nothing at all
+    void ablate_write(uint32_t il) {
+        if (!f.ablate) {
+            return;
+        }
+        if (capturing) {
+            if (!cap_res) {
+                capture_row(B(B_BLK) + (T - 1) * d.E);
+            }
+            return;
+        }
+        if (f.abl_dir == nullptr || il >= f.abl_scale.size() || f.abl_scale[il] == 0.0f) {
+            return;
+        }
+        q4a_steer a{};
+        a.y     = B(B_BLK);
+        a.ldy   = (int32_t) d.E;
+        a.rows  = (int32_t) T;
+        a.n     = (int32_t) d.E;
+        a.dir   = f.abl_dir + (int64_t) il * d.E;
+        a.scale = f.abl_scale[il];
+        f.ops->steer(f.L, a);
+    }
+
+    // capture, res mode: the mean of the hc streams of B_RES (q4fb_tap) into B_CUR, which the mixer that follows
+    // writes before anything reads it, and its last row out
+    void ablate_res() {
+        if (!capturing || !cap_res) {
+            return;
+        }
+        q4a_fb tp = fb0(q4fb_tap);
+        tp.n      = (int32_t) d.E;
+        tp.a      = B(B_RES);
+        tp.y      = B(B_CUR);
+        tp.alpha  = 1.0f / (float) d.hc;
+        f.fb->fb(f.L, tp);
+        capture_row(B(B_CUR) + (T - 1) * d.E);
+    }
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t Tn, float * y, int64_t ldy, int32_t epi = 0,
             float alpha = 1.0f, int32_t n_lo = 0, float * y2 = nullptr, int64_t ldy2 = 0,
@@ -619,31 +674,33 @@ struct runner {
             f.ops->moe_count(f.L, e);
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
-            // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
-            q4a_fb g = fb0(q4fb_moe_x);
-            g.a      = B(B_CUR);
-            g.y      = B(B_DOWN);
-            g.n      = (int32_t) d.E;
-            g.k0     = (int32_t) k0;
-            g.k_il   = (int32_t) k_il;
-            f.fb->fb(f.L, g);
-            q4a_mm a{};
-            a.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
-            a.x      = B(B_DOWN);
-            a.ldx    = (int32_t) d.E;
-            a.y      = B(B_GU);
-            a.ldy    = (int32_t) (2 * nff);
-            a.T      = (int32_t) (T * k_il);
-            a.cols   = bucket;
-            a.tiles  = tiles;
-            a.n_tiles = ntile;
-            f.ops->mm(f.L, a);
-            if (!q4a_moe_merged(e)) {
-                a.w = e.up;
-                a.y = B(B_GU) + nff;
+            if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
+                // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
+                q4a_fb g = fb0(q4fb_moe_x);
+                g.a      = B(B_CUR);
+                g.y      = B(B_DOWN);
+                g.n      = (int32_t) d.E;
+                g.k0     = (int32_t) k0;
+                g.k_il   = (int32_t) k_il;
+                f.fb->fb(f.L, g);
+                q4a_mm a{};
+                a.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
+                a.x      = B(B_DOWN);
+                a.ldx    = (int32_t) d.E;
+                a.y      = B(B_GU);
+                a.ldy    = (int32_t) (2 * nff);
+                a.T      = (int32_t) (T * k_il);
+                a.cols   = bucket;
+                a.tiles  = tiles;
+                a.n_tiles = ntile;
                 f.ops->mm(f.L, a);
+                if (!q4a_moe_merged(e)) {
+                    a.w = e.up;
+                    a.y = B(B_GU) + nff;
+                    f.ops->mm(f.L, a);
+                }
+                elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
             }
-            elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
         } else {
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);
@@ -708,20 +765,25 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
         // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
-        if (st.flags & q4_step_embd) {
-            throw error("GPU backend: embedding rows are not built yet");
+        if (f.do_embed) {
+            if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
+                throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
+            }
+            q4a_fb e = fb0(q4fb_embed);
+            e.n      = (int32_t) d.E;
+            e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
+            e.y      = B(B_RES);
+            f.fb->fb(f.L, e);
         }
-        if (!(st.flags & q4_step_tok_rows)) {
-            throw error("GPU backend: the token rows must come in the step record (the device table is not built)");
+        if (f.cell_pos != nullptr) {
+            cell_pos();
         }
-        q4a_fb e = fb0(q4fb_embed);
-        e.n      = (int32_t) d.E;
-        e.a      = reinterpret_cast<const float *>(f.rec + st.off_embd);
-        e.y      = B(B_RES);
-        f.fb->fb(f.L, e);
-        cell_pos();
+        capturing       = f.ablate && q4::ablate_capture_on();
+        cap_res         = capturing && q4::ablate_capture_res();
+        const uint32_t l0 = (uint32_t) std::max<int32_t>(0, f.il0);
+        const uint32_t l1 = f.il1 < 0 ? hp.n_layer : (uint32_t) std::min<int32_t>((int32_t) hp.n_layer, f.il1);
         bool pre_normed = false;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
@@ -736,6 +798,7 @@ struct runner {
             if (L.ple) {
                 ple(L);
             }
+            ablate_res();  // (capture, res mode: the residual the attention mixer reads)
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                    L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
             pre_normed = false;
@@ -744,11 +807,14 @@ struct runner {
             } else {
                 attn((int) il, L);
             }
+            ablate_write(il);  // the attention / GDN write, before it joins the streams
             hc_combine_norm(L.hc_ffn_norm);
+            ablate_res();      // (capture, res mode: the residual the FFN mixer reads)
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true);
             moe((int) il, L);
-            bool fuse_next = (il + 1 < hp.n_layer) && !V.layers[il + 1].ple;
+            ablate_write(il);  // the MoE write
+            bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
             if (fuse_next) {
                 for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                     if (f.tap_layers[k] == (int32_t) (il + 1)) {
@@ -762,6 +828,9 @@ struct runner {
             } else {
                 hc_combine();
             }
+        }
+        if (!f.do_head) {
+            return;
         }
         // last_h: the residual of the last input (the MTP block's h); with MTP the block's h rows first: the
         // slot's last_h before this step, then the residuals of inputs 0 .. T-2 (q4_ref.cpp forward, draft-mtp)
@@ -808,7 +877,8 @@ struct runner {
         if (L.recr || L.ple) {
             throw error("GPU backend: an MTP block with a recurrent or PLE layer is not built");
         }
-        const float * e = reinterpret_cast<const float *>(f.rec + st.off_embd);
+        const bool    use_mtp_embd = f.lay != nullptr && f.lay->dims.mtp_embd && (st.flags & q4_step_embd) == 0;
+        const float * e = reinterpret_cast<const float *>(f.rec + (use_mtp_embd ? f.lay->off_mtp_embd : st.off_embd));
         norm(h_in, d.E, B(B_XN), d.E, T * d.hc, d.E, L.hnorm, groups_of(L.hnorm));  // hnorm over each stream
         norm(e, d.E, B(B_CUR), d.E, T, d.E, L.enorm, 1);                           // enorm over the embedding
         q4a_fb c = fb0(q4fb_mtp_cat);
@@ -830,14 +900,17 @@ struct runner {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
-            mmc(q4fast_head, f.plan->dev.output, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+            const q4_wdesc & out_w =
+                f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
+            mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
         }
     }
 };
 
 }  // namespace
 
-std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp) {
+std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                          bool with_ple) {
     const dims    d = dims_of(m, T_cap, n_ctx);
     const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
     std::vector<uint64_t> n((size_t) B_N, 1);
@@ -874,7 +947,7 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_SHACT, T * d.nsh);
     set(B_SH, T * d.E);
     set(B_SG, 2 * T);  // the shared gate's logits, then its sigmoid at T_cap
-    const bool ple = m.hp().has_ple();
+    const bool ple = with_ple && m.hp().has_ple();
     set(B_PKEY, ple ? T * d.D : 1);
     set(B_PVAL, ple ? T * d.E : 1);
     set(B_PKEYN, ple ? T * d.D : 1);
@@ -886,6 +959,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_CAT, mtp ? T * 2 * d.D : 1);
     set(B_HD, mtp ? 2 * d.D : 1);
     return n;
+}
+
+float * q4_dev_forward_res(q4_fwd & f) {
+    return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
 }
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
@@ -911,7 +988,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
-    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
+    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);
 }
@@ -920,7 +997,7 @@ void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
     if (f.fb == nullptr) {
         throw q4::error("GPU backend: the device library has no fallback kernels");
     }
-    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T};
+    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     if ((int) f.buf.size() != B_N) {
         throw q4::error("GPU backend: the forward's scratch is not allocated");
     }

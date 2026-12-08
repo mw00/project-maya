@@ -21,6 +21,13 @@ template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k
     q4k_hc_up_mix_q4k<NT, TC>(q4_item(), lds, a);
 }
 
+#if defined(Q4_GPU_CUDA)
+template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_hw16_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_q4k_hw16<NT, TC>(q4_item(), lds, a);
+}
+#endif
+
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a) {
     q4a_check_norm(a);
     if (a.rows == 0) {
@@ -41,9 +48,24 @@ void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_nor
 
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a) {
     q4a_check_hc_mix(a);
-    const int      tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+    const int tc = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
+#if defined(Q4_GPU_HIP)
+    const unsigned gx  = (unsigned) ((a.n_embd + 31) / 32);
+    const size_t   lds = 0u;
+#else
+#if defined(Q4_GPU_CUDA)
+    if (tc == 1) {
+        constexpr int  nt = 128;
+        const unsigned gx = (unsigned) ((a.n_embd + 7) / 8);
+        auto *         k  = &q4k_hc_up_mix_q4k_hw16_entry<nt, 1>;
+        Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) nt), 0u, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     const unsigned gx  = (unsigned) ((a.n_embd + 7) / 8);
     const size_t   lds = (size_t) (tc * 256 + 16 * tc * a.hc) * sizeof(float);
+#endif
     void (*k)(const q4a_hc_mix) = tc == 1 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 1>
                                 : tc == 2 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 2>
                                 : tc == 4 ? &q4k_hc_up_mix_q4k_entry<q4k_hcfast_nt, 4>
@@ -155,6 +177,7 @@ void q4g_hcfast_check() {
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_hc_mix_rank256_entry<q4::T_Q6_K>, 128, "q4k_hc_mix_rank256<Q6_K>");
     q4g_check_kernel(&q4k_hc_mix_rank256_entry<q4::T_Q8_0>, 128, "q4k_hc_mix_rank256<Q8_0>");
+    q4g_check_kernel(&q4k_hc_up_mix_q4k_hw16_entry<128, 1>, 128, "q4k_hc_up_mix_q4k_hw16<128, 1>");
 #endif
     q4g_check_kernel(&q4k_norm_fast_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_norm_fast<256>");
     q4g_check_kernel(&q4k_hc_combine_norm_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_hc_combine_norm<256>");

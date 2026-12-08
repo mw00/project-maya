@@ -108,7 +108,7 @@ struct q4w_layer {
 // Every descriptor of the model: once over the mapped file (host pointers), once over the devices.
 struct q4w_views {
     std::vector<q4w_layer> layers;  // the planned layers, in order
-    q4_wdesc               tok_embd, output, head_down, head_up;
+    q4_wdesc               tok_embd, output, mtp_output, head_down, head_up;
     q4w_vec                head_norm;
 };
 
@@ -134,7 +134,8 @@ struct q4w_options {
     // weight bytes each device may take (free memory minus the reserve, the KV pages and the scratch: the caller's
     // sum); empty: one device without a limit
     std::vector<uint64_t> budget;
-    std::vector<float>    split;      // layer split proportions per device (empty: by budget, 6.1)
+    std::vector<float>    split;         // layer split proportions per device (empty: by budget, 6.1)
+    std::vector<int>      layer_counts;  // exact layer count per device (empty: auto or split)
     std::vector<uint64_t> max_alloc;  // the largest allocation per device (empty or 0: no limit)
     bool                  mtp = false;  // plan the MTP block too (the reference's L_all = n_layer_all)
     int                   embd = -1;    // token embedding: -1 on device 0 when it fits, else host; 0 host; 1 device 0
@@ -187,6 +188,11 @@ struct q4w_plan {
 // Plans the weights of m (throws q4::error: a type no device decoder reads, a fused attn_qkv, a layer that does not
 // fit, ...). The plan keeps pointers into m: m must outlive it.
 q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt = {});
+
+// True when two 2-D weight tensors hold the same underlying matrix (exact bytes for same-type small matrices, or
+// matching dequantized rows across quantization formats). Used to share trunk output/embedding with a separate MTP
+// file instead of uploading a duplicate 515 MiB head to VRAM.
+bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b);
 
 // Allocates the device memory of the plan and copies every resident tensor from the mapped file unchanged (pinned
 // staging chunks of chunk_bytes, two of them in flight on each device's copy queue), the vectors and the expert tables;

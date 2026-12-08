@@ -7,6 +7,7 @@
 
 #include "q4_ref.h"
 
+#include "q4_ablate_capture.h"
 #include "q4_quant.h"
 #include "q4_rope_math.h"
 #include "q4_steer.h"
@@ -1974,7 +1975,26 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
     const int64_t T  = ub.T;
     const int64_t n0 = (int64_t) st.trunk.cells.size();
     const bool    do_cvec = cvec && steer[0].n_embd == (int32_t) n_embd;
-    const bool    do_ablate = ablate && steer[1].n_embd == (int32_t) n_embd;
+    // MAYA_ABLATE_CAPTURE (q4_ablate_capture.h): an ablating call under capture reads the plain model out instead of
+    // projecting (the fitting probe is never applied), two records a layer: the writes, or the streams' mean (res)
+    const bool    have_ablate = ablate && steer[1].n_embd == (int32_t) n_embd;
+    const bool    capturing   = have_ablate && ablate_capture_on();
+    const bool    cap_res     = capturing && ablate_capture_res();
+    const bool    do_ablate   = have_ablate && !capturing;
+    vecf          cap_row(capturing ? (size_t) n_embd : 0);
+    // the mean of the hc streams of the last row of res (q4fb_tap's order: the streams summed in order, then * 1/hc)
+    auto cap_mean = [&](const float * r) {
+        const float * last = r + (T - 1) * hc_dim;
+        const float   inv  = 1.0f / (float) hc;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float acc = last[i];
+            for (int64_t k = 1; k < hc; ++k) {
+                acc = acc + last[k * n_embd + i];
+            }
+            cap_row[(size_t) i] = acc * inv;
+        }
+        ablate_capture_record(T, cap_row.data(), n_embd);
+    };
     const double  t_pass = cpu::prof::on() ? cpu::prof::now() : 0.0;  // [cpu lane] the pass's wall clock
 
     // the cells of this micro-batch exist before the graph runs (apply_ubatch)
@@ -2041,6 +2061,9 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             cpu::prof::scope pf(cpu::prof::f_ple);
             ple_layer((int) il, st, ple_emb.data(), res.data(), T);
         }
+        if (cap_res) {
+            cap_mean(res.data());  // the residual the attention mixer reads
+        }
         {
             cpu::prof::scope pf(cpu::prof::f_hc_mix);
             hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, (int) il,
@@ -2053,12 +2076,17 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             cpu::prof::scope pf(cpu::prof::f_attn);
             attn_layer((int) il, st.trunk, st.trunk.attn[(size_t) attn_slot[il]], n0, ub, cur.data(), blk.data());
         }
-        if (do_ablate) {
+        if (capturing && !cap_res) {
+            ablate_capture_record(T, blk.data() + (T - 1) * n_embd, n_embd);  // the attention / GDN write
+        } else if (do_ablate) {
             steer_rows(steer[1], il, blk.data(), T, n_embd);  // the attention's write, before hc_post
         }
         {
             cpu::prof::scope pf(cpu::prof::f_hc_combine);
             hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
+        }
+        if (cap_res) {
+            cap_mean(res.data());  // the residual the FFN mixer reads
         }
         {
             cpu::prof::scope pf(cpu::prof::f_hc_mix);
@@ -2069,7 +2097,9 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             cpu::prof::scope pf(cpu::prof::f_moe);
             ffn_layer((int) il, ub, cur.data(), T, blk.data());
         }
-        if (do_ablate) {
+        if (capturing && !cap_res) {
+            ablate_capture_record(T, blk.data() + (T - 1) * n_embd, n_embd);  // the MoE write
+        } else if (do_ablate) {
             steer_rows(steer[1], il, blk.data(), T, n_embd);  // the FFN's write
         }
         {

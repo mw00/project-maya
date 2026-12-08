@@ -237,6 +237,7 @@ struct args {
     bool                 serve = false, info = false, help = false, version = false, backends = false, licence = false;
     std::string          model;
     std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
+    std::string          mtp;                  // --mtp: a separate MTP drafter GGUF, in place of the model's MTP block
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
@@ -266,11 +267,11 @@ struct args {
     bool                 ablate_default = true; // --ablate-default on|off
     int                  ablate_layer   = -1;   // --ablate-layer N
     double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
-    std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
-    std::vector<int>         gpus_wanted;  // --gpus' ids: the cards this start was given. The GPU backend of this
-                                           // build places everything on one device - the first of them (q4_main's
-                                           // make_backend) - and says so; the layer split over cards is not built yet
-    double                   vram_gb = 0.0;  // --reserve-gb: VRAM left free on the card, GiB (0: the backend's own)
+    std::vector<std::string> gpu_only;         // accepted, unused on the CPU path: "--gpus 0,1", ...
+    std::vector<int>         gpus_wanted;      // --gpus' ids: the cards this start computes on
+    bool                     layer_split_given = false;
+    std::vector<int>         layer_split_vals; // --layer-split manual counts or boundaries (empty: auto)
+    double                   vram_gb = 0.0;    // --reserve-gb: VRAM left free on each card, GiB (0: backend default)
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -328,6 +329,7 @@ const char * const USAGE =
     "  --ple FILE               a table file on its own (one tensor, per_layer_token_embd.weight, the repo's\n"
     "                           engram/*.gguf_file): it replaces the model's n-gram table, whose own table part may\n"
     "                           then be absent (llama.cpp's --ple)\n"
+    "  --mtp FILE               a separate MTP drafter GGUF (MTP/mtp-*.gguf): replaces the model's built-in MTP block\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
     "  --kv f16|q8              KV cache format (fp16 = f16)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
@@ -362,7 +364,8 @@ const char * const USAGE =
     "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement: card ids (0,1), reserve per card in GiB, layer split\n"
+    "                                              (auto, per-card counts like 20,20, or split boundaries; unused on CPU)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -477,6 +480,10 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.ple) || a.ple.empty()) {
                 return "--ple needs a file (an n-gram table on its own: per_layer_token_embd.weight, the model's "
                        "table part may then be absent)";
+            }
+        } else if (f == "--mtp") {
+            if (!value(a.mtp) || a.mtp.empty()) {
+                return "--mtp needs a file (a separate MTP drafter GGUF)";
             }
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) {
@@ -748,7 +755,6 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 a.vram_gb = g;      // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
             }
             if (f == "--gpus") {
-                // the engine's card ids ("0,1"): the GPU backend computes on the first of them
                 std::vector<int> ids;
                 size_t           at = 0;
                 while (at <= v.size()) {
@@ -772,6 +778,32 @@ std::string parse_args(int argc, char ** argv, args & a) {
                     return "--gpus needs the card ids, like 0 or 0,1";
                 }
                 a.gpus_wanted = ids;
+            }
+            if (f == "--layer-split") {
+                a.layer_split_given = true;
+                a.layer_split_vals.clear();
+                if (v != "auto") {
+                    std::vector<int> vals;
+                    size_t           at = 0;
+                    while (at <= v.size()) {
+                        const size_t comma = v.find(',', at);
+                        const std::string one =
+                            v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                        if (one.empty() || one.size() > 6 ||
+                            one.find_first_not_of("0123456789") != std::string::npos) {
+                            return "--layer-split needs 'auto' or comma-separated layer counts (e.g. 20,20)";
+                        }
+                        vals.push_back(std::atoi(one.c_str()));
+                        if (comma == std::string::npos) {
+                            break;
+                        }
+                        at = comma + 1;
+                    }
+                    if (vals.empty()) {
+                        return "--layer-split needs 'auto' or comma-separated layer counts (e.g. 20,20)";
+                    }
+                    a.layer_split_vals = std::move(vals);
+                }
             }
             a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
@@ -1186,11 +1218,12 @@ int run(int argc, char ** argv) {
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
-            // the card this start computes on: the first id of --gpus (the whole device); the rest of the ids are
-            // not opened at all - nothing is placed on them, and the start's line says so (#1559)
             if (!a.gpus_wanted.empty()) {
-                g.devices.assign(1, a.gpus_wanted.front());
+                g.devices = a.gpus_wanted;
+            } else if (!a.layer_split_given) {
+                g.devices.assign(1, 0);
             }
+            g.layer_counts = a.layer_split_vals;
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1247,12 +1280,13 @@ int run(int argc, char ** argv) {
     std::unique_ptr<q4::model> m;
     const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty()) {
+        if (a.ple.empty() && a.mtp.empty()) {
             m = q4::model::load(a.model);
-        } else {                                     // (--ple: the table file is one of the model's files)
+        } else {                                     // (--ple / --mtp: extra files alongside the model)
             q4::model_files files;
             files.model.push_back(a.model);
             files.ple = a.ple;
+            files.mtp = a.mtp;
             m = q4::model::load(files);
         }
     } catch (const std::exception & e) {
@@ -1339,8 +1373,8 @@ int run(int argc, char ** argv) {
     say(strf("maya-qwen4moe: model family %s (tokenizer %s)%s, %s; weights mapped: %.2f GiB (%s), read as they are "
              "used", q4::family_name(hp.fam), hp.tokenizer_pre.empty() ? "-" : hp.tokenizer_pre.c_str(),
              hp.name.empty() ? "" : (", \"" + hp.name + "\"").c_str(),
-             m->has_mtp() ? "MTP block present" : "no MTP block", (double) m->file().data_bytes() / (1u << 30),
-             m->type_summary().c_str()));
+             m->has_mtp() ? (m->mtp_note().empty() ? "MTP block present" : m->mtp_note().c_str()) : "no MTP block",
+             (double) m->data_bytes() / (1u << 30), m->type_summary().c_str()));
     if (hp.fam == q4::family::unknown) {
         say("maya-qwen4moe: WARNING - " + a.model + ": tokenizer.ggml.pre is \"" + hp.tokenizer_pre +
             "\", neither Qwen4's \"qwen4\" nor Qwen3.8's \"qwen35\"; running it as Qwen4");
@@ -1406,6 +1440,9 @@ int run(int argc, char ** argv) {
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
         rq.model_key    = q4::cal_model_key(a.model);
+        if (!a.mtp.empty()) {
+            rq.model_key += "+" + q4::cal_model_key(a.mtp);
+        }
         std::string ids_path = a.draft_ids;
         if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
             ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");
@@ -1445,11 +1482,8 @@ int run(int argc, char ** argv) {
         if (bi.name == "cpu") {
             say("maya-qwen4moe: " + gave + (a.backend == "cpu" ? ": unused, --backend cpu places nothing on a GPU" :
                                                                ": unused, this build has no GPU backend"));
-        } else if (a.gpus_wanted.size() > 1) {
-            const std::string card = bi.description.substr(0, bi.description.find(", "));   // (its name and arch)
-            say(strf("maya-qwen4moe: %s: the GPU backend of this build places everything on one device, card %d "
-                     "(%s); the other %zu card(s) are not opened - the layer split over cards is not built yet",
-                     gave.c_str(), a.gpus_wanted.front(), card.c_str(), a.gpus_wanted.size() - 1));
+        } else if (a.gpus_wanted.size() > 1 || (a.gpus_wanted.empty() && a.layer_split_given)) {
+            say("maya-qwen4moe: " + gave + ": layer split active");
         } else {
             say("maya-qwen4moe: " + gave + ": the GPU backend places the model on this card (one device)");
         }
@@ -1733,6 +1767,7 @@ int run(int argc, char ** argv) {
     so.mtp            = dc.mtp && bi.mtp;
     so.draft.mtp      = so.mtp;
     so.draft.lookup   = dc.lookup;
+    so.draft.window   = dc.window;
     so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
     so.prefill_chunk  = a.prefill_chunk;
@@ -1763,11 +1798,19 @@ int run(int argc, char ** argv) {
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         // the identity a file must carry: the engine, the model file (name, size, a fingerprint of its bytes), the
         // state's layout
-        so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::engine_version(),
+        std::string mtp_key = bi.mtp ? "1" : "0";
+        if (bi.mtp && m->mtp_file() != nullptr && !a.mtp.empty()) {
+            std::error_code mec;
+            const uintmax_t msz = std::filesystem::file_size(std::filesystem::u8path(a.mtp), mec);
+            mtp_key += ":" + std::filesystem::u8path(a.mtp).filename().u8string() + ":" +
+                       std::to_string((unsigned long long) (mec ? 0 : msz)) + ":" +
+                       file_fingerprint(a.mtp, mec ? 0 : (uint64_t) msz);
+        }
+        so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %s", q4::engine_version(),
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
                            file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
-                           bi.kv_type.c_str(), bi.mtp ? 1 : 0);
+                           bi.kv_type.c_str(), mtp_key.c_str());
     }
 
     if (a.parallel > 1) {

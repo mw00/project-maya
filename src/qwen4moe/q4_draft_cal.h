@@ -41,6 +41,7 @@ std::vector<std::vector<int32_t>> read_ids_file(const std::string & path, uint32
 struct drafting_choice {
     bool        mtp    = false;
     bool        lookup = false;
+    int32_t     window = 4;
     float       min_p  = 0.5f;
     std::string why;  // for the `drafting: <choice> - <why>` line
     const char * name() const { return draft_choice_name(mtp, lookup); }
