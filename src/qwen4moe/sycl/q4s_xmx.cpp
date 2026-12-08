@@ -23,7 +23,7 @@ template <bool FP22> class q4s_k_xmx_hgemm;
 class q4s_k_xmx_hcmix4;
 class q4s_k_xmx_pf_hgemm;
 template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
-class q4s_k_fitq_xmx;
+template <int BN> class q4s_k_fitq_xmx_slab;
 #    endif
 
 namespace {
@@ -716,24 +716,71 @@ void q4s_xmx_pf_gemm(sycl::queue & q, const q4a_mm & a) {
 #    endif
 }
 
-bool q4s_fitq_xmx_ready(sycl::queue & q) {
-#    if defined(Q4_SYCL_XMX)
-    return q4s_xmx_xe2_ready(q);
+bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps) {
+#    if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    try {
+        const sycl::device dev = q.get_device();
+        if (!dev.is_gpu()) {
+            return false;
+        }
+        const size_t lds_avail = (caps != nullptr && caps->smem_per_block > 0u)
+                                     ? caps->smem_per_block
+                                     : (size_t) dev.get_info<sycl::info::device::local_mem_size>();
+        if (lds_avail < q4k_fitq_xmx_lds(64)) {
+            return false;
+        }
+        // Probe once per device: SYCL joint_matrix INT8 (8x16x32) capability + kernel compatibility (no arch-name switch).
+        thread_local bool         has_cache  = false;
+        thread_local sycl::device cached_dev = dev;
+        thread_local bool         cached_ok  = false;
+        if (has_cache && cached_dev == dev) {
+            return cached_ok;
+        }
+        bool ok = sycl::is_compatible<q4s_k_fitq_xmx_slab<64>>(dev) &&
+                  sycl::is_compatible<q4s_k_fitq_xmx_slab<32>>(dev);
+        if (ok) {
+            namespace ex = sycl::ext::oneapi::experimental;
+            bool has_i8  = false;
+            const auto combos = dev.get_info<ex::info::device::matrix_combinations>();
+            for (const auto & c : combos) {
+                if (c.atype == ex::matrix::matrix_type::sint8 && c.btype == ex::matrix::matrix_type::sint8 &&
+                    c.ctype == ex::matrix::matrix_type::sint32 && c.dtype == ex::matrix::matrix_type::sint32) {
+                    const bool m_ok = (c.msize == 8u || (c.msize == 0u && c.max_msize >= 8u));
+                    const bool n_ok = (c.nsize == 16u || (c.nsize == 0u && c.max_nsize >= 16u));
+                    const bool k_ok = (c.ksize == 32u || (c.ksize == 0u && c.max_ksize >= 32u));
+                    if (m_ok && n_ok && k_ok) {
+                        has_i8 = true;
+                        break;
+                    }
+                }
+            }
+            ok = has_i8;
+        }
+        has_cache  = true;
+        cached_dev = dev;
+        cached_ok  = ok;
+        return ok;
+    } catch (const sycl::exception &) {
+        return false;
+    }
 #    else
     (void) q;
+    (void) caps;
     return false;
 #    endif
 }
 
-void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx, size_t gy) {
-#    if defined(Q4_SYCL_XMX)
-    const size_t lds_bytes = q4k_fitq_xmx_lds();
+template <int BN>
+static void q4s_fitq_xmx_launch_bn(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx, size_t gy) {
+#    if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    const size_t lds_bytes = q4k_fitq_xmx_lds(BN);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
-        h.parallel_for<q4s_k_fitq_xmx>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
-                                       [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
-                                           q4s_fitq_xmx_body<q4k_fitq_xmx_nt>(q4_item(ndi), q4s_lds_ptr(lds), a);
-                                       });
+        h.parallel_for<q4s_k_fitq_xmx_slab<BN>>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
+                                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
+                                                    q4s_fitq_xmx_slab_body<q4k_fitq_xmx_nt, BN>(q4_item(ndi),
+                                                                                                q4s_lds_ptr(lds), a);
+                                                });
     });
 #    else
     (void) q;
@@ -742,6 +789,14 @@ void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx, siz
     (void) gy;
     throw q4::error("q4s_fitq_xmx_launch: XMX not compiled");
 #    endif
+}
+
+void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx, size_t gy) {
+    if (bn <= 32) {
+        q4s_fitq_xmx_launch_bn<32>(q, a, gx, gy);
+    } else {
+        q4s_fitq_xmx_launch_bn<64>(q, a, gx, gy);
+    }
 }
 
 void q4s_xmx_check(sycl::queue & q) {
@@ -757,7 +812,10 @@ void q4s_xmx_check(sycl::queue & q) {
         q4s_check_kernel<q4s_k_xmx_pf_hgemm>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
         q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
         q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
-        q4s_check_kernel<q4s_k_fitq_xmx>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx");
+        if (q4s_fitq_xmx_ready(q)) {
+            q4s_check_kernel<q4s_k_fitq_xmx_slab<64>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<64>");
+            q4s_check_kernel<q4s_k_fitq_xmx_slab<32>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<32>");
+        }
 #        define Q4_CHECK(T)                                                                                             \
             q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");        \
             q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");
@@ -792,8 +850,8 @@ void   q4s_xmx_attn_pf(sycl::queue &, const q4a_attn &) {
     throw q4::error("q4s_xmx_attn_pf: not built for this sub-group size");
 }
 void q4s_xmx_check(sycl::queue &) {}
-bool q4s_fitq_xmx_ready(sycl::queue &) { return false; }
-void q4s_fitq_xmx_launch(sycl::queue &, const q4a_fitq_xmx &, size_t, size_t) {
+bool q4s_fitq_xmx_ready(sycl::queue &, const q4_gpu_caps *) { return false; }
+void q4s_fitq_xmx_launch(sycl::queue &, const q4a_fitq_xmx &, int32_t, size_t, size_t) {
     throw q4::error("q4s_fitq_xmx_launch: not built for this sub-group size");
 }
 

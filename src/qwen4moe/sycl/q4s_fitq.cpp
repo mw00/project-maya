@@ -228,14 +228,16 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
     const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t n_blocks = N / blk_rows;
     const int32_t n_strips = N / 16;
-    // Use INT8 XMX only above verify-window ceiling (8 tokens * hc=4 = 32 rows) so drafting off == mtp == on is exact.
-    const bool    use_xmx  = q4s_fitq_xmx_ready(q) && (a.tiles != nullptr || a.T > 32);
-    const bool    big_k    = K > q4k_fitq_a8_max_fused_k;
+    // INT8 XMX produces bit-identical int32 dot products to dp4a; used for grouped MoE and dense T > 32
+    // (narrow verify/decode crossover tuned separately in step 3).
+    const bool    use_xmx    = q4s_fitq_xmx_ready(q, caps) && (a.tiles != nullptr || a.T > 32);
+    const bool    xmx_direct = use_xmx && (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0));
+    const bool    big_k      = K > q4k_fitq_a8_max_fused_k;
 
     if (a.tiles == nullptr) {
         const uint64_t per_row_act =
             q4s_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull;
-        const bool     need_part = use_xmx ? (rot_out > 1) : true;
+        const bool     need_part = use_xmx ? !xmx_direct : true;
         const uint64_t per_row   = per_row_act + (need_part ? q4s_fitq_align4((uint64_t) N) : 0ull);
         if (scratch == nullptr || scratch_floats < per_row + 64ull) {
             throw q4::error("q4s_fitq_mm_fast: insufficient FITQ device scratch");
@@ -243,8 +245,6 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
         int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, (scratch_floats - 64ull) / per_row);
         if (a.T <= 32 && max_t > 32) {
             max_t = 32;
-        } else if (max_t > 256) {
-            max_t = 256;
         }
         if (max_t < 1) {
             max_t = 1;
@@ -276,11 +276,11 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
             q4s_fitq_launch_rot_a8(q, ra, rot_in, tn, (size_t) tn, xrot_tmp);
 
             if (use_xmx) {
-                const bool    direct_out = (rot_out <= 1);
-                float *       part_f32   = direct_out ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
-                const int32_t gm         = q4k_fitq_plan_swizzle(K, caps);
-                const int32_t n_m        = (N + 63) / 64;
-                const int32_t n_n        = (tn + 63) / 64;
+                float *       part_f32 = xmx_direct ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
+                const int32_t gm       = q4k_fitq_plan_swizzle(K, caps);
+                const int32_t bn       = q4s_fitq_xmx_pick_bn(N, tn, false, caps);
+                const int32_t n_m      = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
+                const int32_t n_n      = (tn + bn - 1) / bn;
                 q4a_fitq_xmx  xa{};
                 xa.mm         = a;
                 xa.xq         = xq;
@@ -291,9 +291,9 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
                 xa.t_count    = tn;
                 xa.gm         = gm;
                 xa.grouped    = 0;
-                xa.direct_out = direct_out ? 1 : 0;
-                q4s_fitq_xmx_launch(q, xa, (size_t) (n_m * n_n), 1u);
-                if (!direct_out) {
+                xa.direct_out = xmx_direct ? 1 : 0;
+                q4s_fitq_xmx_launch(q, xa, bn, (size_t) (n_m * n_n), 1u);
+                if (!xmx_direct) {
                     q4a_fitq_fin fa{};
                     fa.mm         = a;
                     fa.part_f32   = part_f32;
@@ -353,7 +353,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
     }
     const uint64_t per_tile_act =
         64ull * (q4s_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
-    const bool     direct_out = use_xmx && (rot_out <= 1);
+    const bool     direct_out = xmx_direct;
     const uint64_t per_tile   = per_tile_act + (direct_out ? 0ull : 64ull * q4s_fitq_align4((uint64_t) N));
     if (scratch == nullptr || scratch_floats < per_tile + 64ull) {
         throw q4::error("q4s_fitq_mm_fast: insufficient FITQ device scratch for grouped prefill");
@@ -388,7 +388,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
 
         if (use_xmx) {
             float *       part_f32 = direct_out ? nullptr : bp.take<float>((uint64_t) tot_rows * (uint64_t) N);
-            const int32_t n_m      = (N + 63) / 64;
+            const int32_t n_m      = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
             q4a_fitq_xmx  xa{};
             xa.mm         = a;
             xa.xq         = xq;
@@ -399,7 +399,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
             xa.t_count    = bt;
             xa.grouped    = 1;
             xa.direct_out = direct_out ? 1 : 0;
-            q4s_fitq_xmx_launch(q, xa, (size_t) n_m, (size_t) bt);
+            q4s_fitq_xmx_launch(q, xa, 64, (size_t) n_m, (size_t) bt);
             if (!direct_out) {
                 q4a_fitq_fin fa{};
                 fa.mm         = a;
