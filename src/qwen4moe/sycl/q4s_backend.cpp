@@ -39,6 +39,7 @@
 #include "q4s_ctx.h"
 #include "q4s_fitq_xmx.h"
 #include "q4s_k2_dec.h"
+#include "q4s_k2_xmx.h"
 #include "q4s_xmx.h"
 
 #include <algorithm>
@@ -365,6 +366,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 c.fitq_tc_min_t = 8;
             }
             caps_.push_back(c);
+            q4s_run("kernel checks", [&] { q4s_k2_xmx_check(q, &caps_.back()); });
         }
     }
     ~q4s_ops() override {
@@ -960,6 +962,18 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_GDN);
         q4s_run("gdn_scan", [&] {
+            if (kernels2_ && prompt_fast_ && gemm_env() != 1 && a.seq.T_cap >= 16 && a.st.win == nullptr &&
+                q4s_k2_gdn_wy_supported(q, a, &gpu_caps(l.dev))) {
+                pf_x_valid_          = false;
+                const q4_gpu_caps & gc   = gpu_caps(l.dev);
+                const size_t        need = q4s_k2_gdn_wy_bytes(a, &gc);
+                void *              buf  = tc_scratch(l.dev, need);
+                if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
+                    ++k2_launches_;
+                    q4s_k2_gdn_wy(q, a, buf, tc_n_[(size_t) l.dev], &gc);
+                    return;
+                }
+            }
             if (prompt_fast_ && a.seq.T_cap > 1 && a.st.win == nullptr && a.S <= 128) {
                 q4s_gdn_scan_fast(q, a);
                 return;

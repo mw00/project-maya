@@ -55,6 +55,7 @@
 #    include "sycl/q4s_qsa.cpp"
 #    include "sycl/q4s_selftest.cpp"
 #    include "sycl/q4s_fitq.cpp"
+#    include "sycl/q4s_k2_dec.cpp"
 #    include "sycl/q4s_backend.cpp"
 #else
 #    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
@@ -1432,6 +1433,63 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    // SYCL MAYA_Q4_GPU_KERNELS2 GGUF isolation proof: auto activates for FITQ only (0 launches for GGUF),
+    // and --repeatable always disables kernels2 regardless of the env switch.
+#if defined(SYCL_LANGUAGE_VERSION)
+    if (!multi_only && !models.empty()) {
+        auto set_k2_env = [](const char * v) {
+#    if defined(_WIN32)
+            _putenv_s("MAYA_Q4_GPU_KERNELS2", v != nullptr ? v : "");
+#    else
+            if (v != nullptr) {
+                setenv("MAYA_Q4_GPU_KERNELS2", v, 1);
+            } else {
+                unsetenv("MAYA_Q4_GPU_KERNELS2");
+            }
+#    endif
+        };
+        const char * saved_k2_p = std::getenv("MAYA_Q4_GPU_KERNELS2");
+        const bool   had_k2     = saved_k2_p != nullptr;
+        const std::string saved_k2 = had_k2 ? std::string(saved_k2_p) : std::string();
+
+        set_k2_env("auto");
+        CHECK(!q4_gpu_kernels2_active(false, false), "kernels2 auto must be OFF for GGUF");
+        CHECK(q4_gpu_kernels2_active(true, false), "kernels2 auto must be ON for FITQ");
+        CHECK(!q4_gpu_kernels2_active(true, true), "kernels2 auto must be OFF under repeatable");
+        set_k2_env("on");
+        CHECK(q4_gpu_kernels2_active(false, false), "kernels2 on must be ON for GGUF");
+        CHECK(!q4_gpu_kernels2_active(false, true), "kernels2 on must be OFF under repeatable");
+        set_k2_env("off");
+        CHECK(!q4_gpu_kernels2_active(true, false), "kernels2 off must be OFF for FITQ");
+
+        // Run a real GGUF model through SYCL in auto mode (repeatable=false) and assert 0 kernels2 launches.
+        set_k2_env("auto");
+        try {
+            const std::string gpath = models[0];
+            auto              m     = q4::model::open(gpath);
+            q4::gpu_backend_options go;
+            go.n_ctx = 256; go.n_seq_max = 2; go.n_ubatch = 64; go.kv_type = "f32";
+            go.repeatable = false;
+            auto         ops = q4::make_gpu_dev_ops(go);
+            q4_dev_fb *  fb  = dynamic_cast<q4_dev_fb *>(ops.get());
+            auto         gpu = q4::make_dev_backend(*m, go, std::move(ops));
+            const int64_t V  = m->hp().n_vocab;
+            const int32_t s  = gpu->seq_new();
+            const auto    p  = tokens(10, (uint32_t) V, 7);
+            (void) append(*gpu, s, p, q4::logits_mode::last);
+            (void) append(*gpu, s, {p[0]}, q4::logits_mode::last);
+            const uint64_t launches = fb != nullptr ? fb->kernels2_launches() : 0u;
+            CHECK(fb != nullptr && launches == 0u,
+                  "SYCL GGUF in MAYA_Q4_GPU_KERNELS2=auto launched %llu kernels2 kernels (expected 0)",
+                  (unsigned long long) launches);
+            std::printf("  sycl kernels2 gguf-auto isolation: ok (launches=%llu)\n", (unsigned long long) launches);
+        } catch (const std::exception & e) {
+            CHECK(false, "sycl kernels2 gguf-auto isolation: %s", e.what());
+        }
+
+        set_k2_env(had_k2 ? saved_k2.c_str() : nullptr);
+    }
+#endif
     std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
     return g_fail ? 1 : 0;
 }
