@@ -646,6 +646,38 @@ class FakeInstall(TempDir):
         self.assertEqual(self.maya.qwen4_hidden(own / "model.fitq"), 2048)
 
 
+# ------------------------------------------------------------------------------------------------ the server
+class TrainedContext(TempDir):
+    """serve/server.py start_trained_context: a Qwen4 config's trained context, read from the file it serves - before
+    this the server never read it for Qwen4 (GGUF or FITQ) and the slider's top was the fallback.  For a GGUF config
+    nothing else changes: the slider's range differs only in its top (and the trained figure it shows)."""
+
+    def svc_for(self, model: Path):
+        from serve import server as SV
+        cfg = {"exe": "/b/maya-qwen4moe", "installer": {"family": "qwen4moe"},
+               "args": ["--serve", "--model", str(model), "--max-context", "131072"]}
+        svc = SimpleNamespace(trained_context=None)
+        t = SV.start_trained_context(svc, cfg)
+        t.join(timeout=30)
+        return SV, svc
+
+    def test_gguf_and_fitq(self):
+        from test_setup_qwen4moe import write_gguf
+        gguf = write_gguf(self.root / "g" / "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+                          [("general.architecture", "qwen4exp"), ("qwen4exp.context_length", 1048576),
+                           ("split.no", 0), ("split.count", 2)], ["blk.0.hc_attn_norm.weight"])
+        SV, svc = self.svc_for(gguf)
+        self.assertEqual(svc.trained_context, 1048576)
+        before = SV.models.context_range(None, 131072, "qwen4moe")
+        after = SV.models.context_range(svc.trained_context, 131072, "qwen4moe")
+        self.assertEqual({k for k in before if before[k] != after[k]}, {"max", "trained"})
+        self.assertEqual(after["max"], 1048576)
+        _, svc = self.svc_for(fitq_folder(self.root / "f") / "model.fitq")
+        self.assertEqual(svc.trained_context, 1048576)
+        from serve import server as SV2
+        self.assertIsNone(SV2.start_trained_context(SimpleNamespace(), {"args": ["--serve"]}))
+
+
 # ------------------------------------------------------------------------------------------------ the Models page
 class Page(TempDir):
     def test_trained_context_and_drafting(self):
