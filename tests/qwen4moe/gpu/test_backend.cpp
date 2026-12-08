@@ -1266,6 +1266,246 @@ void test_verify_window_norm() {
                 sizeof(cases) / sizeof(cases[0]));
 }
 
+// Verify MAYA_Q4_GPU_KERNELS2 policy (auto = on for FITQ, off for GGUF; off disables; --repeatable disables),
+// prove GGUF models launch zero kernels2 kernels in auto mode, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against
+// canonical kernels with 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
+void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
+#if !defined(Q4_GPU_SYCL)
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
+          "kernels2 auto must be off for GGUF");
+    CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/false),
+          "kernels2 auto must be on for FITQ");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::off, /*is_fitq=*/true, /*repeatable=*/false),
+          "kernels2 off must disable FITQ");
+    CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::on, /*is_fitq=*/false, /*repeatable=*/false),
+          "kernels2 on must enable GGUF");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true),
+          "kernels2 must stay off under --repeatable");
+
+    // 1. Run a real GGUF model step in auto mode (fast path ON) and assert zero kernels2 launches.
+    if (!gguf_name.empty()) {
+        const std::string path = "bench/qwen4moe/layouts/" + gguf_name + ".gguf";
+        std::ifstream     fg(path, std::ios::binary);
+        if (fg.good()) {
+            const uint64_t k2_before = q4g_kernels2_launch_count();
+            auto           m         = q4::model::load(path);
+            q4::gpu_backend_options go;
+            go.devices    = {0};
+            go.n_ctx      = 128;
+            go.n_seq_max  = 2;
+            go.n_ubatch   = 32;
+            go.kv_type    = "f32";
+            go.repeatable = false;
+            go.mtp        = false;
+            auto          g   = q4::make_gpu_backend(*m, go);
+            const int32_t seq = g->seq_new();
+            (void) append(*g, seq, {1, 2, 3, 4}, q4::logits_mode::last);
+            (void) append(*g, seq, {5}, q4::logits_mode::last);
+            const uint64_t k2_after = q4g_kernels2_launch_count();
+            CHECK(k2_after == k2_before, "GGUF model in auto mode must launch zero kernels2 kernels (got %llu)",
+                  (unsigned long long) (k2_after - k2_before));
+        }
+    }
+
+    // 2. Direct parity & invariance checks for dec_bf16_v2 and hc_up_mix_bf16_v2.
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto ops    = q4::make_gpu_dev_ops(opt);
+    auto * fb   = dynamic_cast<q4_dev_fb *>(ops.get());
+    CHECK(fb != nullptr, "kernels2 parity: q4_dev_fb missing");
+    if (fb == nullptr) {
+        return;
+    }
+    const q4_launch L{0, q4_queue_compute};
+    uint64_t        rng  = 0x243f6a8885a308d3ull;
+    auto            next = [&]() -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint32_t u = (uint32_t) ((rng * 0x2545f4914f6cdd1dull) >> 40);
+        return ((float) u / (float) (1u << 23)) - 1.0f;
+    };
+    auto to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        return (uint16_t) (u >> 16);
+    };
+
+    struct mm_case {
+        int n_out, n_in;
+    };
+    const mm_case mm_cases[] = {{64, 512}, {256, 2048}, {64, 8192}};
+    for (const mm_case & mc : mm_cases) {
+        const int             T = 4;
+        std::vector<uint16_t> hw((size_t) mc.n_out * (size_t) mc.n_in);
+        std::vector<float>    hx((size_t) T * (size_t) mc.n_in);
+        for (uint16_t & v : hw) {
+            v = to_bf16(next() * 0.5f);
+        }
+        for (float & v : hx) {
+            v = next();
+        }
+        auto * dw  = static_cast<uint8_t *>(ops->alloc(0, hw.size() * 2, q4_mem::device));
+        auto * dx  = static_cast<float *>(ops->alloc(0, hx.size() * 4, q4_mem::device));
+        auto * dy0 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) mc.n_out * 4, q4_mem::device));
+        auto * dy1 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) mc.n_out * 4, q4_mem::device));
+        auto * dy2 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) mc.n_out * 4, q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size() * 2);
+        ops->copy(L, dx, hx.data(), hx.size() * 4);
+
+        q4a_mm a{};
+        a.w.data      = dw;
+        a.w.type      = q4::T_BF16;
+        a.w.n_out     = mc.n_out;
+        a.w.n_in      = mc.n_in;
+        a.w.row_bytes = (uint64_t) mc.n_in * 2u;
+        a.x           = dx;
+        a.ldx         = mc.n_in;
+        a.y           = dy0;
+        a.ldy         = mc.n_out;
+        a.T           = T;
+        a.epi         = q4_epi_scale_silu_lo;
+        a.alpha       = 0.25f;
+        a.n_lo        = mc.n_out;
+
+        fb->set_fast(false);
+        fb->set_kernels2(false);
+        ops->mm(L, a);
+        std::vector<float> ref((size_t) T * (size_t) mc.n_out);
+        ops->copy(L, ref.data(), dy0, ref.size() * 4);
+        ops->sync(L);
+
+        auto * gops = dynamic_cast<q4g_ops_base *>(ops.get());
+        CHECK(gops != nullptr, "kernels2 parity: q4g_ops_base missing");
+        if (gops != nullptr) {
+            const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+            q4a_mm a36 = a;
+            a36.y      = dy1;
+            q4g_dec_bf16_v2(st, a36, 36);
+            q4a_mm a170 = a;
+            a170.y      = dy2;
+            q4g_dec_bf16_v2(st, a170, 170);
+            std::vector<float> y36(ref.size()), y170(ref.size());
+            ops->copy(L, y36.data(), dy1, ref.size() * 4);
+            ops->copy(L, y170.data(), dy2, ref.size() * 4);
+            ops->sync(L);
+            CHECK(std::memcmp(y36.data(), y170.data(), ref.size() * 4) == 0,
+                  "dec_bf16_v2 (%dx%d): n_cu=36 vs 170 must be bit-identical", mc.n_out, mc.n_in);
+            double max_rel = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = std::fabs((double) y36[i] - (double) ref[i]);
+                max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            }
+            CHECK(max_rel <= 1e-5, "dec_bf16_v2 (%dx%d): max_rel %.3e > 1e-5", mc.n_out, mc.n_in, max_rel);
+            q4a_mm a1 = a;
+            a1.y      = dy2;
+            a1.T      = 1;
+            q4g_dec_bf16_v2(st, a1, 36);
+            std::vector<float> y1((size_t) mc.n_out);
+            ops->copy(L, y1.data(), dy2, y1.size() * 4);
+            ops->sync(L);
+            CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
+                  "dec_bf16_v2 (%dx%d): T=1 vs T=4 tok0 must be bit-identical", mc.n_out, mc.n_in);
+        }
+        ops->release(0, dw, q4_mem::device);
+        ops->release(0, dx, q4_mem::device);
+        ops->release(0, dy0, q4_mem::device);
+        ops->release(0, dy1, q4_mem::device);
+        ops->release(0, dy2, q4_mem::device);
+    }
+
+    {
+        const int             E = 128, R = 256, HC = 4, T = 4;
+        std::vector<uint16_t> hw((size_t) HC * (size_t) E * (size_t) R);
+        std::vector<float>    hlo((size_t) T * (size_t) R);
+        std::vector<float>    hxn((size_t) T * (size_t) HC * (size_t) E);
+        for (uint16_t & v : hw) {
+            v = to_bf16(next() * 0.25f);
+        }
+        for (float & v : hlo) {
+            v = next();
+        }
+        for (float & v : hxn) {
+            v = next();
+        }
+        auto * dw  = static_cast<uint8_t *>(ops->alloc(0, hw.size() * 2, q4_mem::device));
+        auto * dlo = static_cast<float *>(ops->alloc(0, hlo.size() * 4, q4_mem::device));
+        auto * dxn = static_cast<float *>(ops->alloc(0, hxn.size() * 4, q4_mem::device));
+        auto * dm0 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        auto * dm1 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        auto * dm2 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4, q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size() * 2);
+        ops->copy(L, dlo, hlo.data(), hlo.size() * 4);
+        ops->copy(L, dxn, hxn.data(), hxn.size() * 4);
+
+        q4a_hc h{};
+        h.mix.w_up.data      = dw;
+        h.mix.w_up.type      = q4::T_BF16;
+        h.mix.w_up.n_out     = HC * E;
+        h.mix.w_up.n_in      = R;
+        h.mix.w_up.row_bytes = (uint64_t) R * 2u;
+        h.mix.w_up.scale     = 1.0f;
+        h.mix.xn             = dxn;
+        h.mix.ldx            = HC * E;
+        h.mix.lo             = dlo;
+        h.mix.ldl            = R;
+        h.mix.mixed          = dm0;
+        h.mix.ldm            = E;
+        h.mix.T              = T;
+        h.mix.hc             = HC;
+        h.mix.n_embd         = E;
+
+        fb->set_fast(false);
+        fb->set_kernels2(false);
+        ops->hc_up_mix(L, h);
+        std::vector<float> ref((size_t) T * (size_t) E);
+        ops->copy(L, ref.data(), dm0, ref.size() * 4);
+        ops->sync(L);
+
+        auto * gops = dynamic_cast<q4g_ops_base *>(ops.get());
+        if (gops != nullptr) {
+            const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+            q4a_hc_mix m36 = h.mix;
+            m36.mixed      = dm1;
+            q4g_hc_up_mix_bf16_v2(st, m36, 36);
+            q4a_hc_mix m170 = h.mix;
+            m170.mixed      = dm2;
+            q4g_hc_up_mix_bf16_v2(st, m170, 170);
+            std::vector<float> y36(ref.size()), y170(ref.size());
+            ops->copy(L, y36.data(), dm1, ref.size() * 4);
+            ops->copy(L, y170.data(), dm2, ref.size() * 4);
+            ops->sync(L);
+            CHECK(std::memcmp(y36.data(), y170.data(), ref.size() * 4) == 0,
+                  "hc_up_mix_bf16_v2: n_cu=36 vs 170 must be bit-identical");
+            double max_rel = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = std::fabs((double) y36[i] - (double) ref[i]);
+                max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            }
+            CHECK(max_rel <= 1e-5, "hc_up_mix_bf16_v2: max_rel %.3e > 1e-5", max_rel);
+            q4a_hc_mix m1 = h.mix;
+            m1.mixed      = dm2;
+            m1.T          = 1;
+            q4g_hc_up_mix_bf16_v2(st, m1, 36);
+            std::vector<float> y1((size_t) E);
+            ops->copy(L, y1.data(), dm2, y1.size() * 4);
+            ops->sync(L);
+            CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
+                  "hc_up_mix_bf16_v2: T=1 vs T=4 tok0 must be bit-identical");
+        }
+        ops->release(0, dw, q4_mem::device);
+        ops->release(0, dlo, q4_mem::device);
+        ops->release(0, dxn, q4_mem::device);
+        ops->release(0, dm0, q4_mem::device);
+        ops->release(0, dm1, q4_mem::device);
+        ops->release(0, dm2, q4_mem::device);
+    }
+    std::printf("  kernels2_gguf_zero_and_parity: ok\n");
+#else
+    (void) gguf_name;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1274,6 +1514,7 @@ int main(int argc, char ** argv) {
     bool                     multi_only      = false;
     bool                     separate_mtp    = false;
     bool                     verify_norm_only = false;
+    bool                     kernels2_only    = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
@@ -1282,9 +1523,20 @@ int main(int argc, char ** argv) {
             separate_mtp = true;
         } else if (std::string(argv[i]) == "--verify-norm-only") {
             verify_norm_only = true;
+        } else if (std::string(argv[i]) == "--kernels2-only") {
+            kernels2_only = true;
         } else {
             names.push_back(argv[i]);
         }
+    }
+    if (kernels2_only) {
+        try {
+            test_kernels2_gguf_zero_and_parity(names.empty() ? "q4tiny-sparse" : names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "kernels2: %s", e.what());
+        }
+        std::printf("test_backend (kernels2): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (verify_norm_only) {
         try {
@@ -1314,6 +1566,7 @@ int main(int argc, char ** argv) {
     if (!names.empty()) {
         try {
             test_verify_window_norm();
+            test_kernels2_gguf_zero_and_parity(names[0]);
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {
@@ -1325,6 +1578,7 @@ int main(int argc, char ** argv) {
     if (!names.empty()) {
         try {
             test_verify_window_norm();
+            test_kernels2_gguf_zero_and_parity(names[0]);
         } catch (const std::exception & e) {
             CHECK(false, "verify_window_norm: %s", e.what());
         }

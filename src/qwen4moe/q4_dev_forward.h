@@ -66,6 +66,9 @@ class q4_dev_fb {
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }
+    // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2: on for FITQ in auto, off for GGUF in auto, off under --repeatable)
+    virtual void     set_kernels2(bool on) { (void) on; }
+    virtual uint64_t kernels2_launches() const { return 0; }
     // the device scratch of the fast path's quantised inputs, taken once at creation (no allocation inside a step):
     // floats for T_cap columns of the widest input; an mm that needs more throws
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
@@ -146,6 +149,8 @@ struct q4_fwd {
     bool                    do_head  = true;    // update last_h, run head logits, run MTP alongside
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
+    bool                    kernels2 = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2; off for GGUF in auto)
+    int32_t                 draft_vocab = 0;   // draft-step head prefix rows (0: full n_vocab)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
     // residual writes of every layer whose abl_scale is not 0 (the attention / GDN output, the MoE output, in B_BLK
