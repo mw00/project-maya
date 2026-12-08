@@ -189,16 +189,63 @@ inline int q4s_k2_bf16_pick_rpb(int lpr, int32_t total_rows, const q4_gpu_caps *
     return (max_rpb >= 4) ? (max_rpb / 4) : 1;
 }
 
+struct q4s_k2_proj {
+    const uint8_t * base      = nullptr;
+    float *         y         = nullptr;
+    float *         y2        = nullptr;
+    const float *   col_scale = nullptr;
+    uint64_t        row_bytes = 0;
+    int32_t         n_out     = 0;
+    int32_t         ldy       = 0;
+    int32_t         ldy2      = 0;
+    int32_t         epi       = 0;
+    int32_t         n_lo      = 0;
+    float           alpha     = 1.0f;
+};
+
+inline q4s_k2_proj q4s_k2_make_proj(const q4a_mm & a) {
+    q4s_k2_proj p{};
+    p.base      = q4d_expert(a.w, 0);
+    p.y         = a.y;
+    p.y2        = a.y2;
+    p.col_scale = a.col_scale;
+    p.row_bytes = a.w.row_bytes;
+    p.n_out     = a.w.n_out;
+    p.ldy       = a.ldy;
+    p.ldy2      = a.ldy2;
+    p.epi       = a.epi;
+    p.n_lo      = a.n_lo;
+    p.alpha     = a.alpha;
+    return p;
+}
+
+inline void q4s_k2_proj_store(const q4s_k2_proj & p, int r, int t, float v) {
+    if (p.epi == q4_epi_scale) {
+        v = v * p.alpha;
+    } else if (p.epi == q4_epi_col) {
+        v = v * p.col_scale[t];
+    } else if (p.epi == q4_epi_scale_silu_lo) {
+        v = v * p.alpha;
+        if (r < p.n_lo) {
+            v = q4x_silu(v);
+        } else if (p.y2 != nullptr) {
+            p.y2[(int64_t) t * p.ldy2 + (r - p.n_lo)] = v;
+            return;
+        }
+    }
+    p.y[(int64_t) t * p.ldy + r] = v;
+}
+
 template <int LPR, int RPB, int TC>
-inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0) {
+inline void q4s_k2_dec_bf16_proj_body(const q4_item & it, unsigned char * lds, const q4s_k2_proj & pr,
+                                      const float * x_ptr, int32_t ldx, int32_t T, int32_t n_in, int bx0) {
     static_assert(LPR == Q4_SYCL_SG || LPR == 64 || LPR == 128, "q4s_k2_dec_bf16: invalid LPR");
-    constexpr int SGR = LPR / Q4_SYCL_SG;
-    const int     tid = it.tid();
-    const int     rho = tid / LPR;
-    const int     rl  = tid - rho * LPR;
-    const int     r   = (it.bx() - bx0) * RPB + rho;
-    const uint8_t * base = q4d_expert(a.w, 0);
-    const bool    live = (base != nullptr && r < a.w.n_out);
+    constexpr int SGR  = LPR / Q4_SYCL_SG;
+    const int     tid  = it.tid();
+    const int     rho  = tid / LPR;
+    const int     rl   = tid - rho * LPR;
+    const int     r    = (it.bx() - bx0) * RPB + rho;
+    const bool    live = (pr.base != nullptr && r < pr.n_out);
 
     float acc[TC];
     Q4_UNROLL for (int t = 0; t < TC; ++t) {
@@ -206,10 +253,10 @@ inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const 
     }
 
     if (live) {
-        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+        const uint8_t * row  = pr.base + (uint64_t) r * pr.row_bytes;
         const bool      a16  = ((uintptr_t) row & 15u) == 0u;
-        const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
-        const int       n8   = a.w.n_in >> 3;
+        const bool      xa16 = ((uintptr_t) x_ptr & 15u) == 0u && ((ldx & 3) == 0);
+        const int       n8   = n_in >> 3;
         if (rl < n8) {
             sycl::uint4 cur_q = q4s_k2_ld16_u4(row + (size_t) rl * 16u, a16);
             for (int p = rl; p < n8; p += LPR) {
@@ -222,9 +269,9 @@ inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const 
                 q4s_k2_bf16_u4_to_f8(cur_q, w);
                 const int k0 = p << 3;
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
-                    const int ct = (TC == 1 || t < a.T) ? t : 0;
+                    const int ct = (TC == 1 || t < T) ? t : 0;
                     float     x[8];
-                    q4s_k2_ld8_x(a.x + (int64_t) ct * a.ldx + k0, xa16, x);
+                    q4s_k2_ld8_x(x_ptr + (int64_t) ct * ldx + k0, xa16, x);
                     acc[t] = q4s_k2_dot8(w, x, acc[t]);
                 }
                 cur_q = nxt_q;
@@ -237,8 +284,8 @@ inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const 
         (void) lds;
         Q4_UNROLL for (int t = 0; t < TC; ++t) {
             const float v = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
-            if (live && rl == 0 && (TC == 1 || t < a.T)) {
-                q4k_mm_store<q4::T_BF16>(a, r, t, v);
+            if (live && rl == 0 && (TC == 1 || t < T)) {
+                q4s_k2_proj_store(pr, r, t, v);
             }
         }
     } else {
@@ -254,12 +301,12 @@ inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const 
         q4_sync(it);
         if (live && rl == 0) {
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
-                if (TC == 1 || t < a.T) {
+                if (TC == 1 || t < T) {
                     float v = red[(rho * TC + t) * SGR + 0];
                     Q4_UNROLL for (int k = 1; k < SGR; ++k) {
                         v = v + red[(rho * TC + t) * SGR + k];
                     }
-                    q4k_mm_store<q4::T_BF16>(a, r, t, v);
+                    q4s_k2_proj_store(pr, r, t, v);
                 }
             }
         }
@@ -268,26 +315,39 @@ inline void q4s_k2_dec_bf16_body(const q4_item & it, unsigned char * lds, const 
 
 template <int LPR, int RPB, int TC>
 void launch_k2_dec_bf16_t(sycl::queue & q, const q4a_mm & a) {
-    constexpr int NT  = LPR * RPB;
-    constexpr int SGR = LPR / Q4_SYCL_SG;
-    const size_t  gx  = (size_t) ((a.w.n_out + RPB - 1) / RPB);
-    const size_t  lds = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    constexpr int     NT    = LPR * RPB;
+    constexpr int     SGR   = LPR / Q4_SYCL_SG;
+    const size_t      gx    = (size_t) ((a.w.n_out + RPB - 1) / RPB);
+    const size_t      lds   = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    const q4s_k2_proj pr    = q4s_k2_make_proj(a);
+    const float *     x_ptr = a.x;
+    const int32_t     ldx   = a.ldx;
+    const int32_t     T     = a.T;
+    const int32_t     n_in  = a.w.n_in;
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_dec_bf16<LPR, RPB, TC>>(
             q4s_range(gx, 1, 1, NT),
             [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
-                q4s_k2_dec_bf16_body<LPR, RPB, TC>(q4_item(ndi), q4s_lds_ptr(l), a, 0);
+                q4s_k2_dec_bf16_proj_body<LPR, RPB, TC>(q4_item(ndi), q4s_lds_ptr(l), pr, x_ptr, ldx, T, n_in, 0);
             });
     });
 }
 
+// Separate scalar fields (not an array) so IGC keeps the WG-uniform projection choice in GRFs with zero stack spill.
 struct q4s_k2_dec_multi {
-    q4a_mm a[4];
-    int    n   = 0;
-    int    bx1 = 0;
-    int    bx2 = 0;
-    int    bx3 = 0;
+    q4s_k2_proj   p0{};
+    q4s_k2_proj   p1{};
+    q4s_k2_proj   p2{};
+    q4s_k2_proj   p3{};
+    const float * x    = nullptr;
+    int32_t       ldx  = 0;
+    int32_t       T    = 0;
+    int32_t       n_in = 0;
+    int           n    = 0;
+    int           bx1  = 0;
+    int           bx2  = 0;
+    int           bx3  = 0;
 };
 
 template <int LPR, int RPB, int TC>
@@ -302,15 +362,21 @@ void launch_k2_dec_bf16_multi_t(sycl::queue & q, const q4s_k2_dec_multi & m, siz
             [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
                 const q4_item it(ndi);
                 const int     bx = it.bx();
-                int           p  = 0;
+                q4s_k2_proj   pr = m.p0;
+                int           bx0 = 0;
                 if (m.n >= 2 && bx >= m.bx1) {
-                    p = 1;
-                    if (m.n >= 3 && bx >= m.bx2) {
-                        p = (m.n >= 4 && bx >= m.bx3) ? 3 : 2;
+                    if (m.n >= 4 && bx >= m.bx3) {
+                        pr  = m.p3;
+                        bx0 = m.bx3;
+                    } else if (m.n >= 3 && bx >= m.bx2) {
+                        pr  = m.p2;
+                        bx0 = m.bx2;
+                    } else {
+                        pr  = m.p1;
+                        bx0 = m.bx1;
                     }
                 }
-                const int bx0 = p == 0 ? 0 : (p == 1 ? m.bx1 : (p == 2 ? m.bx2 : m.bx3));
-                q4s_k2_dec_bf16_body<LPR, RPB, TC>(it, q4s_lds_ptr(l), m.a[p], bx0);
+                q4s_k2_dec_bf16_proj_body<LPR, RPB, TC>(it, q4s_lds_ptr(l), pr, m.x, m.ldx, m.T, m.n_in, bx0);
             });
     });
 }
@@ -618,13 +684,26 @@ void q4s_k2_dec_bf16_multi(sycl::queue & q, const q4a_mm * a, int n, const q4_gp
     const int rpb = q4s_k2_bf16_pick_rpb(lpr, tot_rows, caps);
 
     q4s_k2_dec_multi m{};
-    m.n = n;
+    m.x    = a[0].x;
+    m.ldx  = a[0].ldx;
+    m.T    = a[0].T;
+    m.n_in = a[0].w.n_in;
+    m.n    = n;
     int bx = 0;
     for (int i = 0; i < n; ++i) {
-        m.a[i] = a[i];
-        if (i == 1) m.bx1 = bx;
-        if (i == 2) m.bx2 = bx;
-        if (i == 3) m.bx3 = bx;
+        const q4s_k2_proj pr = q4s_k2_make_proj(a[i]);
+        if (i == 0) {
+            m.p0 = pr;
+        } else if (i == 1) {
+            m.p1  = pr;
+            m.bx1 = bx;
+        } else if (i == 2) {
+            m.p2  = pr;
+            m.bx2 = bx;
+        } else {
+            m.p3  = pr;
+            m.bx3 = bx;
+        }
         bx += (a[i].w.n_out + rpb - 1) / rpb;
     }
     const size_t gx = (size_t) bx;
