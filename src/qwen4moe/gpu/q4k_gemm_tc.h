@@ -780,11 +780,19 @@ struct q4a_tc_gemm {
     int32_t          n_rows;
     int32_t          ldk;
     int32_t          is_f8;
+    int32_t          swz;  // L2 CTA swizzle width (0: backend default)
 };
 
 template <int BM, int BN>
 constexpr size_t q4k_tc_hgemm_lds() {
     return (size_t) 2 * (size_t) (BM + BN) * (size_t) Q4_TC_STR * sizeof(uint16_t);
+}
+
+// Ampere+ (sm_80+) cp.async + ldmatrix 1-pass F16 kernel uses BK = 32 (not Volta's padded stride 40),
+// cutting SMEM from 40/30/20 KiB to 32/24/16 KiB and raising occupancy from 2 to 3 CTAs/SM on 100 KiB SMs.
+template <int BM, int BN>
+constexpr size_t q4k_tc_ampere_lds() {
+    return (size_t) 2 * (size_t) (BM + BN) * (size_t) Q4_TC_BK * sizeof(uint16_t);
 }
 
 template <int BM, int BN>
@@ -804,6 +812,36 @@ constexpr size_t q4k_tc_hgemm_1p_lds() {
 template <int BM, int BN>
 constexpr size_t q4k_tc_hgemm_amd_lds() {
     return (size_t) (BM + BN) * (size_t) Q4_TC_AMD_BK * sizeof(uint16_t);
+}
+
+// Group adjacent weight tiles across the token grid for L2 reuse (swz=0 keeps the v1.2.6 4-tile swizzle).
+template <int BM, int BN>
+Q4_DEV void q4k_tc_fp22_origin(const q4_item & it, const q4a_tc_gemm & a, int & r0, int & t0) {
+    r0 = it.bx() * BM;
+    t0 = it.by() * BN;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const int nr = (a.n_rows + BM - 1) / BM;
+    const int nt = (a.mm.T + BN - 1) / BN;
+    if (a.swz <= 0) {
+        if (nr % 4 == 0) {
+            const int64_t idx = (int64_t) it.by() * nr + it.bx();
+            r0 = (int) (idx / (4 * (int64_t) nt) * 4 + idx % 4) * BM;
+            t0 = (int) (idx / 4 % nt) * BN;
+        }
+    } else if (nr > 1 && nt > 1) {
+        const int     g        = a.swz < nr ? a.swz : nr;
+        const int64_t idx      = (int64_t) it.by() * nr + it.bx();
+        const int64_t strip_sz = (int64_t) g * nt;
+        const int     strip    = (int) (idx / strip_sz);
+        const int     rem      = (int) (idx - (int64_t) strip * strip_sz);
+        const int     bx_base  = strip * g;
+        const int     w_strip  = (nr - bx_base < g) ? (nr - bx_base) : g;
+        r0 = (bx_base + (rem % w_strip)) * BM;
+        t0 = (rem / w_strip) * BN;
+    }
+#else
+    (void) a;
+#endif
 }
 
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -868,8 +906,13 @@ Q4_DEV void q4k_tc_ampere(const q4_item & it, unsigned char * lds, const q4a_tc_
     const int lane = q4_lane(it);
     const int rt = (warp / 4) * MT * 16;
     const int rr = (warp % 4) * MR * 8;
-    const int t0 = it.by() * BN;
-    const int r0 = it.bx() * (MIX ? BM / 4 : BM);
+    int r0, t0;
+    if constexpr (MIX) {
+        t0 = it.by() * BN;
+        r0 = it.bx() * (BM / 4);
+    } else {
+        q4k_tc_fp22_origin<BM, BN>(it, a, r0, t0);
+    }
     float hi[MT][MR][4] = {};
     auto stage = [&](int step, int k) {
         uint16_t * x = reinterpret_cast<uint16_t *>(lds) + (step % STAGES) * PANEL;
@@ -947,27 +990,10 @@ Q4_DEV void q4k_tc_ampere(const q4_item & it, unsigned char * lds, const q4a_tc_
 }
 #endif
 
-// Group four adjacent weight tiles across the token grid for L2 reuse.
-template <int BM, int BN>
-Q4_DEV void q4k_tc_fp22_origin(const q4_item & it, const q4a_tc_gemm & a, int & r0, int & t0) {
-    r0 = it.bx() * BM;
-    t0 = it.by() * BN;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const int nr = (a.n_rows + BM - 1) / BM;
-    const int nt = (a.mm.T + BN - 1) / BN;
-    if (nr % 4 == 0) {
-        const int64_t idx = (int64_t) it.by() * nr + it.bx();
-        r0 = (int) (idx / (4 * (int64_t) nt) * 4 + idx % 4) * BM;
-        t0 = (int) (idx / 4 % nt) * BN;
-    }
-#else
-    (void) a;
-#endif
-}
-
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-// The large aligned prompt products use 16 warps per block. Each warp
-// retains two token fragments and four output fragments in FP32 registers.
+// The large prompt FP22 products use 16 warps per block. Each warp retains two
+// token fragments and four output fragments in FP32 registers. Boundary tiles
+// (n_rows or T not divisible by 128) zero-fill via cp.async src-size.
 Q4_DEV void q4k_tc_ampere_fp22(const q4_item & it, uint16_t * sm, const q4a_tc_gemm & a) {
     constexpr int BK = 16, tile = 128, panel = tile * BK;
     const int warp = q4_warp_id(it), lane = q4_lane(it);
@@ -980,16 +1006,18 @@ Q4_DEV void q4k_tc_ampere_fp22(const q4_item & it, uint16_t * sm, const q4a_tc_g
         if (it.tid() < 256) {
             const int row = it.tid() / 2, col = (it.tid() % 2) * 8;
             const int ix = q4k_tc_panel_index<BK>(row, col);
-            const int64_t xo = (int64_t) (t0 + row) * a.ldk + k + col;
-            const int64_t wo = (int64_t) (r0 + row) * a.ldk + k + col;
-            auto copy = [](uint16_t * dst, const uint16_t * src) {
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
-                             "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+            const bool x_ok = (t0 + row) < a.mm.T && (k + col) < a.ldk;
+            const bool w_ok = (r0 + row) < a.n_rows && (k + col) < a.ldk;
+            const int64_t xo = x_ok ? (int64_t) (t0 + row) * a.ldk + k + col : 0;
+            const int64_t wo = w_ok ? (int64_t) (r0 + row) * a.ldk + k + col : 0;
+            auto copy = [](uint16_t * dst, const uint16_t * src, bool ok) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                             "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
             };
-            copy(base + ix, a.x16 + xo);
-            copy(base + panel + ix, a.w16 + wo);
-            copy(base + 2 * panel + ix, a.x16_lo + xo);
-            copy(base + 3 * panel + ix, a.w16_lo + wo);
+            copy(base + ix, a.x16 + xo, x_ok);
+            copy(base + panel + ix, a.w16 + wo, w_ok);
+            copy(base + 2 * panel + ix, a.x16_lo + xo, x_ok);
+            copy(base + 3 * panel + ix, a.w16_lo + wo, w_ok);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -1030,8 +1058,10 @@ Q4_DEV void q4k_tc_ampere_fp22(const q4_item & it, uint16_t * sm, const q4a_tc_g
             for (int e = 0; e < 4; ++e) {
                 const int t = t0 + rt + i * 16 + lane / 4 + (e / 2) * 8;
                 const int r = r0 + rr + j * 8 + (lane & 3) * 2 + e % 2;
-                const float v = (hi[i][j][e] + lo[i][j][e] * (1.0f / 2048.0f)) * a.inv_wr[r] * a.inv_cs[t];
-                q4k_tc_store(a.mm, a.row_off + r, t, v, a.is_f8 != 0);
+                if (t < a.mm.T && r < a.n_rows) {
+                    const float v = (hi[i][j][e] + lo[i][j][e] * (1.0f / 2048.0f)) * a.inv_wr[r] * a.inv_cs[t];
+                    q4k_tc_store(a.mm, a.row_off + r, t, v, a.is_f8 != 0);
+                }
             }
         }
     }
@@ -1949,23 +1979,23 @@ Q4_DEV void q4k_tc_hgemm(const q4_item & it, unsigned char * lds, const q4a_tc_g
     const int lin = it.by() * gx + it.bx();
     int       swz_bx, swz_by;
     if (gx >= gy) {
-        constexpr int SWZ      = 16;
-        const int     strip_sz = SWZ * gx;
-        const int     strip    = lin / strip_sz;
-        const int     rem      = lin - strip * strip_sz;
-        const int     by_base  = strip * SWZ;
-        const int     h_strip  = (gy - by_base < SWZ) ? (gy - by_base) : SWZ;
-        swz_by                 = by_base + (rem % h_strip);
-        swz_bx                 = rem / h_strip;
+        const int SWZ      = a.swz > 0 ? a.swz : 16;
+        const int strip_sz = SWZ * gx;
+        const int strip    = lin / strip_sz;
+        const int rem      = lin - strip * strip_sz;
+        const int by_base  = strip * SWZ;
+        const int h_strip  = (gy - by_base < SWZ) ? (gy - by_base) : SWZ;
+        swz_by             = by_base + (rem % h_strip);
+        swz_bx             = rem / h_strip;
     } else {
-        constexpr int SWZ      = 8;
-        const int     strip_sz = SWZ * gy;
-        const int     strip    = lin / strip_sz;
-        const int     rem      = lin - strip * strip_sz;
-        const int     bx_base  = strip * SWZ;
-        const int     w_strip  = (gx - bx_base < SWZ) ? (gx - bx_base) : SWZ;
-        swz_bx                 = bx_base + (rem % w_strip);
-        swz_by                 = rem / w_strip;
+        const int SWZ      = a.swz > 0 ? (a.swz > 2 ? a.swz / 2 : 2) : 8;
+        const int strip_sz = SWZ * gy;
+        const int strip    = lin / strip_sz;
+        const int rem      = lin - strip * strip_sz;
+        const int bx_base  = strip * SWZ;
+        const int w_strip  = (gx - bx_base < SWZ) ? (gx - bx_base) : SWZ;
+        swz_bx             = bx_base + (rem % w_strip);
+        swz_by             = rem / w_strip;
     }
     const int r0    = swz_bx * BM;
     const int t0    = swz_by * BN;
@@ -2587,10 +2617,12 @@ struct q4a_hc_mix;
 
 #if !defined(Q4_GPU_SYCL)
 bool q4g_gemm_tc_supported();
-void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x = false, bool fp22 = true);
+void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool reuse_x = false, bool fp22 = true,
+                 const q4_gpu_caps * caps = nullptr);
 bool q4g_hc_down_tc_supported(const q4a_mm & a);
 void q4g_hc_down_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b);
 bool q4g_hc_mix4_supported(const q4a_hc_mix & a);
-void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b, int32_t t_strip, bool mix4);
+void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b, int32_t t_strip,
+                      bool mix4 = false, const q4_gpu_caps * caps = nullptr);
 void q4g_gemm_tc_check();
 #endif

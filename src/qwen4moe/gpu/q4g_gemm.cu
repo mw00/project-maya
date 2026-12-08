@@ -136,12 +136,26 @@ bool q4g_gemm_mma_supported() {
 #if defined(Q4_GPU_CUDA)
     // the code a launch runs on this device: a build without sm_70+ code JIT-compiles compute_6x PTX here, whose
     // __CUDA_ARCH__ < 700 selects the F16 twin, so the entry's own virtual architecture decides (ptxVersion = 70 for
-    // compute_70)
-    Q4G(FuncAttributes) f{};
-    if (Q4G(FuncGetAttributes)(&f, (const void *) &q4k_gemm_mma_entry<Q4_GEMM_NT, q4::T_F32>) != Q4G(Success)) {
+    // compute_70). Cached per device to avoid repeated driver attribute queries.
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
         return false;
     }
-    return f.ptxVersion >= 70;
+    static std::atomic<int8_t> cache[64] = {};
+    if (dev >= 0 && dev < 64) {
+        const int8_t s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) {
+            return s == 2;
+        }
+    }
+    Q4G(FuncAttributes) f{};
+    const bool ok =
+        Q4G(FuncGetAttributes)(&f, (const void *) &q4k_gemm_mma_entry<Q4_GEMM_NT, q4::T_F32>) == Q4G(Success) &&
+        f.ptxVersion >= 70;
+    if (dev >= 0 && dev < 64) {
+        cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
 #elif defined(Q4_GPU_HIP)
     // HIP code objects are per architecture (no JIT): the device's architecture names the body
     int dev = 0;

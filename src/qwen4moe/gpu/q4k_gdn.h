@@ -715,21 +715,24 @@ Q4_HD size_t q4k_gdn_wy_mat_tc_lds() {
     return (size_t) (4u * 64u * Q4_GDN_TC_KSTR * sizeof(uint16_t) + (2u * 64u + 512u) * sizeof(float) + 256u);
 }
 
+template <int TILE_S = 32>
 Q4_HD size_t q4k_gdn_wy_state_tc_lds() {
+    static_assert(TILE_S == 16 || TILE_S == 32, "q4k_gdn_wy_state_tc_lds: TILE_S must be 16 or 32");
+    constexpr size_t u_str = (size_t) (TILE_S + 1);
 #if defined(Q4_GPU_HIP)
-    // 1-pass scaled FP16 WMMA on AMD: 9728 B perm + 17920 B scratch = 27.6 KiB (< 32 KiB -> 2 CTAs/WGP)
-    const size_t perm = (size_t) (64u * 33u + 5u * 64u) * sizeof(float) + 64u;
-    const size_t scr  = (size_t) (32u * Q4_GDN_TC_MSTR + 64u * Q4_GDN_TC_KSTR) * sizeof(uint16_t) + 64u;
-    const size_t st3  = (size_t) (32u * Q4_GDN_TC_KSTR + 64u * Q4_GDN_TC_KSTR) * sizeof(uint16_t) +
+    // 1-pass scaled FP16 WMMA on AMD: 27.6 KiB (TILE_S=32) or 19.0 KiB (TILE_S=16)
+    const size_t perm = (size_t) (64u * u_str + 5u * 64u) * sizeof(float) + 64u;
+    const size_t scr  = (size_t) ((size_t) TILE_S * Q4_GDN_TC_MSTR + 64u * Q4_GDN_TC_KSTR) * sizeof(uint16_t) + 64u;
+    const size_t st3  = (size_t) ((size_t) TILE_S * Q4_GDN_TC_KSTR + 64u * Q4_GDN_TC_KSTR) * sizeof(uint16_t) +
                         (size_t) (8u * 64u) * sizeof(float) + 64u;
     return perm + (scr > st3 ? scr : st3) + 128u;
 #else
-    // Perm: smU[64][33] (8448 B) + eG,dC,scA,scB[2*64] (1280 B) = 9728 B (+ pad)
-    // Step 1a/1b: smM[32][136]x2 (17408 B) + smX[64][72]x2 (18432 B) = 35840 B -> total 45696 B (< 48 KB)
-    // Step 2: smWq[64][72]x2 (18432 B) + smU16[64][40]x2 (10240 B)
-    // Step 3: smUt[32][72]x2 (9216 B) + smK[64][72]x2 (18432 B) + smCol[8][64] (2048 B) = 29696 B
-    const size_t perm = (size_t) (64u * 33u + 5u * 64u) * sizeof(float) + 64u;
-    const size_t scr  = (size_t) (32u * Q4_GDN_TC_MSTR * 2u + 64u * Q4_GDN_TC_KSTR * 2u) * sizeof(uint16_t) + 64u;
+    // Perm: smU[64][TILE_S+1] + eG,dC,scA,scB[2*64]
+    // Step 1a/1b: smM[TILE_S][136]x2 + smX[64][72]x2 -> 44.6 KiB (TILE_S=32) or 32.25 KiB (TILE_S=16, 3 CTAs/SM)
+    // Step 2: smWq[64][72]x2 + smU16[64][TILE_S+8]x2
+    // Step 3: smUt[TILE_S][72]x2 + smK[64][72]x2 + smCol[NSEG][64]
+    const size_t perm = (size_t) (64u * u_str + 5u * 64u) * sizeof(float) + 64u;
+    const size_t scr  = (size_t) ((size_t) TILE_S * Q4_GDN_TC_MSTR * 2u + 64u * Q4_GDN_TC_KSTR * 2u) * sizeof(uint16_t) + 64u;
     return perm + scr + 128u;
 #endif
 }
@@ -786,16 +789,19 @@ Q4_DEV void q4k_gdn_amd_quant_row4_16(const q4_item & it, const float * vals, in
 template <int NT>
 Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t ld_row, int n_rows, int n_cols,
                                  uint16_t * smB, float * scB, float * smCol) {
-    const int tid = it.tid();
-    const int cp  = tid & 31;  // 32 column-pairs -> 64 columns
-    const int c0  = cp * 2;
-    const int seg = tid >> 5;  // 0..7 -> 8 rows per thread
-    const int s0  = seg * 8;
-    float     v0[8], v1[8];
-    float     am0 = 0.0f, am1 = 0.0f;
+    static_assert(NT == 128 || NT == 256, "q4k_gdn_amd_stage_bt: NT must be 128 or 256");
+    constexpr int NSEG = NT / 32;     // 4 or 8 row segments
+    constexpr int RPT  = 64 / NSEG;   // 16 or 8 rows per thread
+    const int     tid  = it.tid();
+    const int     cp   = tid & 31;    // 32 column-pairs -> 64 columns
+    const int     c0   = cp * 2;
+    const int     seg  = tid >> 5;    // 0..NSEG-1
+    const int     s0   = seg * RPT;
+    float         v0[RPT], v1[RPT];
+    float         am0 = 0.0f, am1 = 0.0f;
     if (c0 + 1 < n_cols) {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             const int s = s0 + m;
             if (s < n_rows) {
                 const float x0 = src[(int64_t) s * ld_row + c0];
@@ -811,7 +817,7 @@ Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t 
         }
     } else if (c0 < n_cols) {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             const int   s = s0 + m;
             const float x = s < n_rows ? src[(int64_t) s * ld_row + c0] : 0.0f;
             v0[m]         = x;
@@ -820,7 +826,7 @@ Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t 
         }
     } else {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             v0[m] = 0.0f;
             v1[m] = 0.0f;
         }
@@ -831,7 +837,7 @@ Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t 
     if (tid < 64) {
         float cm = 0.0f;
         Q4_UNROLL
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < NSEG; ++r) {
             cm = q4_max(cm, smCol[r * 64 + tid]);
         }
         const int e = q4k_gdn_expo(cm);
@@ -844,7 +850,7 @@ Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t 
     uint32_t *  h0_dst  = reinterpret_cast<uint32_t *>(smB + (size_t) c0 * Q4_GDN_TC_KSTR + s0);
     uint32_t *  h1_dst  = reinterpret_cast<uint32_t *>(smB + (size_t) (c0 + 1) * Q4_GDN_TC_KSTR + s0);
     Q4_UNROLL
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < RPT / 2; ++m) {
         h0_dst[m] = q4p_pack_h2_amd(v0[2 * m] * sc_inv0, v0[2 * m + 1] * sc_inv0);
         h1_dst[m] = q4p_pack_h2_amd(v1[2 * m] * sc_inv1, v1[2 * m + 1] * sc_inv1);
     }
@@ -929,20 +935,23 @@ Q4_DEV void q4k_gdn_quant_row4_16(const q4_item & it, const float * vals, int se
 }
 
 // Stages B[n_rows][n_cols] (row-major global) into smB_hi/lo[64][Q4_GDN_TC_KSTR] quantized per COLUMN
-// Vectorized with float2 global loads and __half2 bank-conflict-free SMEM writes (32 col pairs x 8 row segments)
+// Vectorized with float2 global loads and __half2 bank-conflict-free SMEM writes (32 col pairs x NSEG row segments)
 template <int NT>
 Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t ld_row, int n_rows, int n_cols,
                                 uint16_t * smB_hi, uint16_t * smB_lo, float * scB, float * smCol) {
-    const int tid = it.tid();
-    const int cp  = tid & 31;   // 32 column-pairs -> 64 columns
-    const int c0  = cp * 2;
-    const int seg = tid >> 5;   // 0..7 -> 8 rows per thread
-    const int s0  = seg * 8;
-    float     v0[8], v1[8];
-    float     am0 = 0.0f, am1 = 0.0f;
+    static_assert(NT == 128 || NT == 256, "q4k_gdn_stage_b_col: NT must be 128 or 256");
+    constexpr int NSEG = NT / 32;    // 4 or 8 row segments
+    constexpr int RPT  = 64 / NSEG;  // 16 or 8 rows per thread
+    const int     tid  = it.tid();
+    const int     cp   = tid & 31;   // 32 column-pairs -> 64 columns
+    const int     c0   = cp * 2;
+    const int     seg  = tid >> 5;   // 0..NSEG-1
+    const int     s0   = seg * RPT;
+    float         v0[RPT], v1[RPT];
+    float         am0 = 0.0f, am1 = 0.0f;
     if (c0 + 1 < n_cols) {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             const int s = s0 + m;
             if (s < n_rows) {
                 const float2 f2 = *reinterpret_cast<const float2 *>(src + (int64_t) s * ld_row + c0);
@@ -957,7 +966,7 @@ Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t l
         }
     } else if (c0 < n_cols) {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             const int   s = s0 + m;
             const float x = s < n_rows ? src[(int64_t) s * ld_row + c0] : 0.0f;
             v0[m]         = x;
@@ -966,7 +975,7 @@ Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t l
         }
     } else {
         Q4_UNROLL
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < RPT; ++m) {
             v0[m] = 0.0f;
             v1[m] = 0.0f;
         }
@@ -977,7 +986,7 @@ Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t l
     if (tid < 64) {
         float cm = 0.0f;
         Q4_UNROLL
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < NSEG; ++r) {
             cm = fmaxf(cm, smCol[r * 64 + tid]);
         }
         const int e = q4k_gdn_expo(cm);
@@ -988,7 +997,7 @@ Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t l
     const float sc_inv0 = smCol[c0];
     const float sc_inv1 = smCol[c0 + 1];
     Q4_UNROLL
-    for (int m = 0; m < 8; ++m) {
+    for (int m = 0; m < RPT; ++m) {
         const int    s   = s0 + m;
         const float  x0  = v0[m] * sc_inv0;
         const float  x1  = v1[m] * sc_inv1;
@@ -1820,17 +1829,22 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
 #endif
 }
 
-template <int NT, int C>
+template <int NT, int C, int TILE_S = 32>
 Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q4a_gdn a, int chunk0, int nch) {
-    static_assert(NT == 256 && C == 64, "q4k_gdn_wy_state_tc: NT = 256, C = 64");
+    static_assert(C == 64 && ((NT == 256 && TILE_S == 32) || (NT == 128 && TILE_S == 16)),
+                  "q4k_gdn_wy_state_tc: (NT, C, TILE_S) must be (256, 64, 32) or (128, 64, 16)");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int U_STR   = TILE_S + 1;
+    constexpr int U16_STR = TILE_S + 8;
+    constexpr int NW_N    = TILE_S / 16;
+    constexpr int R_PASS  = (C * 4) / NT;
     const int T = a.seq.step->T;
     if (T <= chunk0 * C) {
         return;
     }
     const int S      = a.S;
-    const int j0     = it.bx() * 32;
-    const int JB_act = q4_min(32, S - j0);
+    const int j0     = it.bx() * TILE_S;
+    const int JB_act = q4_min(TILE_S, S - j0);
     if (JB_act <= 0) {
         return;
     }
@@ -1844,7 +1858,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int jm  = tid >> 3;         // row 0..31 of M_sub
+    const int jm  = tid >> 3;         // row 0..TILE_S-1 of M_sub
     const int ic0 = (tid & 7) * 16;   // 16 cols of M_sub
     float *   M_h = q4a_gdn_ssm(a, a.seq.step->slot) + ((size_t) h * S + (size_t) j0) * S;
     float     m_reg[16];
@@ -1854,11 +1868,11 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
     }
 
     unsigned char * lp     = lds;
-    float *         smU    = q4_lds_take<float>(lp, (size_t) C * 33u);
+    float *         smU    = q4_lds_take<float>(lp, (size_t) C * (size_t) U_STR);
     float *         sm_eG  = q4_lds_take<float>(lp, C);
     float *         sm_dC  = q4_lds_take<float>(lp, C);
     float *         sm_scA = q4_lds_take<float>(lp, C);
-    float *         sm_scB = q4_lds_take<float>(lp, 2u * C);  // up to 2 slabs * 32 rows for M, or 64 cols
+    float *         sm_scB = q4_lds_take<float>(lp, 2u * C);  // up to 2 slabs * TILE_S rows for M, or 64 cols
     unsigned char * scr    = lp;
 
     const float scale    = 1.0f / q4_sqrtf((float) S);
@@ -1882,22 +1896,22 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             sm_dC[tid] = tid < Cc ? dC[tid] : 0.0f;
         }
 
-        const int wm4 = warp >> 1;
-        const int wn2 = warp & 1;
+        const int wm4 = (NW_N == 2) ? (warp >> 1) : warp;
+        const int wn2 = (NW_N == 2) ? (warp & 1) : 0;
         const int y0  = wm4 * 16;
         const int x0  = wn2 * 16;
 
-        // Quantize ALL of M_sub[32][S] ONCE per chunk into smM[32][136]x2!
+        // Quantize ALL of M_sub[TILE_S][S] ONCE per chunk into smM[TILE_S][136]x2!
         unsigned char * s1     = scr;
-        uint16_t *      smM_hi = q4_lds_take<uint16_t>(s1, (size_t) 32u * Q4_GDN_TC_MSTR);
-        uint16_t *      smM_lo = q4_lds_take<uint16_t>(s1, (size_t) 32u * Q4_GDN_TC_MSTR);
+        uint16_t *      smM_hi = q4_lds_take<uint16_t>(s1, (size_t) TILE_S * Q4_GDN_TC_MSTR);
+        uint16_t *      smM_lo = q4_lds_take<uint16_t>(s1, (size_t) TILE_S * Q4_GDN_TC_MSTR);
         uint16_t *      smX_hi = q4_lds_take<uint16_t>(s1, (size_t) C * Q4_GDN_TC_KSTR);
         uint16_t *      smX_lo = q4_lds_take<uint16_t>(s1, (size_t) C * Q4_GDN_TC_KSTR);
 
         {
             const int m_slab = (tid >> 2) & 1;  // 0 for cols 0..63, 1 for cols 64..127
             q4k_gdn_quant_row4_16(it, m_reg, tid & 3, smM_hi + (size_t) jm * Q4_GDN_TC_MSTR + ic0,
-                                  smM_lo + (size_t) jm * Q4_GDN_TC_MSTR + ic0, &sm_scB[m_slab * 32 + jm]);
+                                  smM_lo + (size_t) jm * Q4_GDN_TC_MSTR + ic0, &sm_scB[m_slab * TILE_S + jm]);
         }
 
         // Step 1a: Wk * M^T -> write smU = Uv - Wk*M^T (dead acc_wk before Step 1b -> much fewer regs!)
@@ -1912,16 +1926,19 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
             for (int k0 = 0; k0 < S; k0 += 64) {
                 const int ks_lim = q4_min(64, S - k0);
-                const int r      = tid >> 2;
                 const int seg    = tid & 3;
                 const int col0   = seg * 16;
-                float     xv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    xv[m] = (r < Cc && col0 + m < ks_lim) ? Wk[(size_t) r * S + k0 + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     xv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        xv[m] = (r < Cc && col0 + m < ks_lim) ? Wk[(size_t) r * S + k0 + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_quant_row4_16(it, xv, seg, smX_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
+                                          smX_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_quant_row4_16(it, xv, seg, smX_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
-                                      smX_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 q4_sync(it);
 
                 float    d_hi[2][4];
@@ -1956,7 +1973,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 const int   r0  = y0 + (lane >> 2);
                 const int   r1  = r0 + 8;
                 const float sa0 = sm_scA[r0], sa1 = sm_scA[r1];
-                const int   mb  = (k0 >> 6) * 32;
+                const int   mb  = (k0 >> 6) * TILE_S;
                 Q4_UNROLL
                 for (int nt = 0; nt < 2; ++nt) {
                     const int   c0  = x0 + nt * 8 + (lane & 3) * 2;
@@ -1972,11 +1989,11 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             const int r1 = r0 + 8;
             Q4_UNROLL
             for (int nt = 0; nt < 2; ++nt) {
-                const int c0          = x0 + nt * 8 + (lane & 3) * 2;
-                smU[r0 * 33 + c0]     = (r0 < Cc && c0 < JB_act ? Uv[(size_t) r0 * S + j0 + c0] : 0.0f) - acc_wk[nt][0];
-                smU[r0 * 33 + c0 + 1] = (r0 < Cc && c0 + 1 < JB_act ? Uv[(size_t) r0 * S + j0 + c0 + 1] : 0.0f) - acc_wk[nt][1];
-                smU[r1 * 33 + c0]     = (r1 < Cc && c0 < JB_act ? Uv[(size_t) r1 * S + j0 + c0] : 0.0f) - acc_wk[nt][2];
-                smU[r1 * 33 + c0 + 1] = (r1 < Cc && c0 + 1 < JB_act ? Uv[(size_t) r1 * S + j0 + c0 + 1] : 0.0f) - acc_wk[nt][3];
+                const int c0              = x0 + nt * 8 + (lane & 3) * 2;
+                smU[r0 * U_STR + c0]      = (r0 < Cc && c0 < JB_act ? Uv[(size_t) r0 * S + j0 + c0] : 0.0f) - acc_wk[nt][0];
+                smU[r0 * U_STR + c0 + 1]  = (r0 < Cc && c0 + 1 < JB_act ? Uv[(size_t) r0 * S + j0 + c0 + 1] : 0.0f) - acc_wk[nt][1];
+                smU[r1 * U_STR + c0]      = (r1 < Cc && c0 < JB_act ? Uv[(size_t) r1 * S + j0 + c0] : 0.0f) - acc_wk[nt][2];
+                smU[r1 * U_STR + c0 + 1]  = (r1 < Cc && c0 + 1 < JB_act ? Uv[(size_t) r1 * S + j0 + c0 + 1] : 0.0f) - acc_wk[nt][3];
             }
         }
 
@@ -1992,16 +2009,19 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
             for (int k0 = 0; k0 < S; k0 += 64) {
                 const int ks_lim = q4_min(64, S - k0);
-                const int r      = tid >> 2;
                 const int seg    = tid & 3;
                 const int col0   = seg * 16;
-                float     xv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    xv[m] = (r < Cc && col0 + m < ks_lim) ? xq[(size_t) r * cd + k0 + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     xv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        xv[m] = (r < Cc && col0 + m < ks_lim) ? xq[(size_t) r * cd + k0 + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_quant_row4_16(it, xv, seg, smX_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
+                                          smX_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_quant_row4_16(it, xv, seg, smX_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
-                                      smX_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 q4_sync(it);
 
                 float    d_hi[2][4];
@@ -2036,7 +2056,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 const int   r0  = y0 + (lane >> 2);
                 const int   r1  = r0 + 8;
                 const float sa0 = sm_scA[r0], sa1 = sm_scA[r1];
-                const int   mb  = (k0 >> 6) * 32;
+                const int   mb  = (k0 >> 6) * TILE_S;
                 Q4_UNROLL
                 for (int nt = 0; nt < 2; ++nt) {
                     const int   c0  = x0 + nt * 8 + (lane & 3) * 2;
@@ -2060,25 +2080,28 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
         }
 
-        // Step 2: acc_o += Wq[64][64] * smU[64][32] -> write a.o
+        // Step 2: acc_o += Wq[64][64] * smU[64][TILE_S] -> write a.o
         {
             unsigned char * s2      = scr;
             uint16_t *      smWq_hi = q4_lds_take<uint16_t>(s2, (size_t) C * Q4_GDN_TC_KSTR);
             uint16_t *      smWq_lo = q4_lds_take<uint16_t>(s2, (size_t) C * Q4_GDN_TC_KSTR);
-            uint16_t *      smU_hi  = q4_lds_take<uint16_t>(s2, (size_t) C * 40u);
-            uint16_t *      smU_lo  = q4_lds_take<uint16_t>(s2, (size_t) C * 40u);
+            uint16_t *      smU_hi  = q4_lds_take<uint16_t>(s2, (size_t) C * (size_t) U16_STR);
+            uint16_t *      smU_lo  = q4_lds_take<uint16_t>(s2, (size_t) C * (size_t) U16_STR);
 
             {
-                const int r    = tid >> 2;
                 const int seg  = tid & 3;
                 const int col0 = seg * 16;
-                float     wv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    wv[m] = r < Cc && col0 + m < Cc ? Wq[(size_t) r * C + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     wv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        wv[m] = r < Cc && col0 + m < Cc ? Wq[(size_t) r * C + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_quant_row4_16(it, wv, seg, smWq_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
+                                          smWq_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_quant_row4_16(it, wv, seg, smWq_hi + (size_t) r * Q4_GDN_TC_KSTR + col0,
-                                      smWq_lo + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
             }
             {
                 const int j   = tid >> 3;
@@ -2088,7 +2111,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 float     amax = 0.0f;
                 Q4_UNROLL
                 for (int m = 0; m < 8; ++m) {
-                    const float v = (s0 + m < Cc && j < JB_act) ? smU[(s0 + m) * 33 + j] : 0.0f;
+                    const float v = (s0 + m < Cc && j < JB_act) ? smU[(s0 + m) * U_STR + j] : 0.0f;
                     uv[m]         = v;
                     amax          = fmaxf(amax, fabsf(v));
                 }
@@ -2104,11 +2127,11 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 __half * ul = reinterpret_cast<__half *>(smU_lo);
                 Q4_UNROLL
                 for (int m = 0; m < 8; ++m) {
-                    const int    s  = s0 + m;
-                    const float  v  = uv[m] * sc_inv;
-                    const __half h0 = __float2half_rn(v);
-                    uh[s * 40 + j]  = h0;
-                    ul[s * 40 + j]  = __float2half_rn((v - __half2float(h0)) * 2048.0f);
+                    const int    s       = s0 + m;
+                    const float  v       = uv[m] * sc_inv;
+                    const __half h0      = __float2half_rn(v);
+                    uh[s * U16_STR + j]  = h0;
+                    ul[s * U16_STR + j]  = __float2half_rn((v - __half2float(h0)) * 2048.0f);
                 }
             }
             q4_sync(it);
@@ -2131,12 +2154,12 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             for (int ks = 0; ks < Cc; ks += 16) {
                 uint32_t ah0, ah1, ah2, ah3, al0, al1, al2, al3, bh0, bh1, bh2, bh3, bl0, bl1, bl2, bl3;
                 q4k_gdn_ldmatrix_x4(ah0, ah1, ah2, ah3, smWq_hi + (size_t) row_a * Q4_GDN_TC_KSTR + ks + col_a);
-                q4k_gdn_ldmatrix_x4_trans(bh0, bh1, bh2, bh3, smU_hi + (size_t) (ks + row_b) * 40u + col_b0);
+                q4k_gdn_ldmatrix_x4_trans(bh0, bh1, bh2, bh3, smU_hi + (size_t) (ks + row_b) * (size_t) U16_STR + col_b0);
                 q4k_gdn_mma_f32(d_hi[0][0], d_hi[0][1], d_hi[0][2], d_hi[0][3], ah0, ah1, ah2, ah3, bh0, bh1, d_hi[0][0], d_hi[0][1], d_hi[0][2], d_hi[0][3]);
                 q4k_gdn_mma_f32(d_hi[1][0], d_hi[1][1], d_hi[1][2], d_hi[1][3], ah0, ah1, ah2, ah3, bh2, bh3, d_hi[1][0], d_hi[1][1], d_hi[1][2], d_hi[1][3]);
 
                 q4k_gdn_ldmatrix_x4(al0, al1, al2, al3, smWq_lo + (size_t) row_a * Q4_GDN_TC_KSTR + ks + col_a);
-                q4k_gdn_ldmatrix_x4_trans(bl0, bl1, bl2, bl3, smU_lo + (size_t) (ks + row_b) * 40u + col_b0);
+                q4k_gdn_ldmatrix_x4_trans(bl0, bl1, bl2, bl3, smU_lo + (size_t) (ks + row_b) * (size_t) U16_STR + col_b0);
                 q4k_gdn_mma_f16(d_lo[0][0], d_lo[0][1], ah0, ah1, ah2, ah3, bl0, bl1, d_lo[0][0], d_lo[0][1]);
                 q4k_gdn_mma_f16(d_lo[1][0], d_lo[1][1], ah0, ah1, ah2, ah3, bl2, bl3, d_lo[1][0], d_lo[1][1]);
                 q4k_gdn_mma_f16(d_lo[0][0], d_lo[0][1], al0, al1, al2, al3, bh0, bh1, d_lo[0][0], d_lo[0][1]);
@@ -2188,11 +2211,11 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
 
             unsigned char * s3      = scr;
-            uint16_t *      smUt_hi = q4_lds_take<uint16_t>(s3, (size_t) 32u * Q4_GDN_TC_KSTR);
-            uint16_t *      smUt_lo = q4_lds_take<uint16_t>(s3, (size_t) 32u * Q4_GDN_TC_KSTR);
+            uint16_t *      smUt_hi = q4_lds_take<uint16_t>(s3, (size_t) TILE_S * Q4_GDN_TC_KSTR);
+            uint16_t *      smUt_lo = q4_lds_take<uint16_t>(s3, (size_t) TILE_S * Q4_GDN_TC_KSTR);
             uint16_t *      smK_hi  = q4_lds_take<uint16_t>(s3, (size_t) C * Q4_GDN_TC_KSTR);
             uint16_t *      smK_lo  = q4_lds_take<uint16_t>(s3, (size_t) C * Q4_GDN_TC_KSTR);
-            float *         smCol   = q4_lds_take<float>(s3, 8u * C);
+            float *         smCol   = q4_lds_take<float>(s3, (size_t) (NT / 32) * (size_t) C);
 
             {
                 const int j   = tid >> 3;
@@ -2203,7 +2226,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 Q4_UNROLL
                 for (int m = 0; m < 8; ++m) {
                     const int   s = s0 + m;
-                    const float v = (s < Cc && j < JB_act) ? sm_dC[s] * smU[s * 33 + j] : 0.0f;
+                    const float v = (s < Cc && j < JB_act) ? sm_dC[s] * smU[s * U_STR + j] : 0.0f;
                     usv[m]        = v;
                     amax          = fmaxf(amax, fabsf(v));
                 }
@@ -2229,7 +2252,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 }
             }
 
-            const int y0m = (warp >> 2) * 16;
+            const int y0m = (TILE_S == 32) ? ((warp >> 2) * 16) : 0;
             const int x0i = (warp & 3) * 16;
 
             for (int k0 = 0; k0 < S; k0 += 64) {
@@ -2304,13 +2327,16 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
         }
     }
 #elif defined(Q4_MMA_AMD_WMMA)
+    constexpr int U_STR  = TILE_S + 1;
+    constexpr int NW_N   = TILE_S / 16;
+    constexpr int R_PASS = (C * 4) / NT;
     const int T = a.seq.step->T;
     if (T <= chunk0 * C) {
         return;
     }
     const int S      = a.S;
-    const int j0     = it.bx() * 32;
-    const int JB_act = q4_min(32, S - j0);
+    const int j0     = it.bx() * TILE_S;
+    const int JB_act = q4_min(TILE_S, S - j0);
     if (JB_act <= 0) {
         return;
     }
@@ -2326,7 +2352,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
     const int row  = lane & 15;
     const int hi   = lane >> 4;
 
-    const int jm  = tid >> 3;        // row 0..31 of M_sub
+    const int jm  = tid >> 3;        // row 0..TILE_S-1 of M_sub
     const int ic0 = (tid & 7) * 16;  // 16 cols of M_sub
     float *   M_h = q4a_gdn_ssm(a, a.seq.step->slot) + ((size_t) h * S + (size_t) j0) * S;
     float     m_reg[16];
@@ -2335,7 +2361,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
         m_reg[e] = (jm < JB_act && ic0 + e < S) ? M_h[(size_t) jm * S + ic0 + e] : 0.0f;
     }
 
-    constexpr size_t SM_U_F   = (size_t) C * 33u;
+    constexpr size_t SM_U_F   = (size_t) C * (size_t) U_STR;
     constexpr size_t PERM_B   = ((SM_U_F + 5u * (size_t) C) * sizeof(float) + 63u) & ~(size_t) 63u;
     float *          smU      = reinterpret_cast<float *>(lds);
     float *          sm_eG    = smU + SM_U_F;
@@ -2346,8 +2372,8 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
 
     const float scale    = 1.0f / q4_sqrtf((float) S);
     const int   nch_live = q4_min(nch, (T - chunk0 * C + C - 1) / C);
-    const int   w_m      = warp >> 1;
-    const int   w_n      = warp & 1;
+    const int   w_m      = (NW_N == 2) ? (warp >> 1) : warp;
+    const int   w_n      = (NW_N == 2) ? (warp & 1) : 0;
     const int   y0       = w_m * 16;
     const int   x0       = w_n * 16;
 
@@ -2371,29 +2397,32 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
 
         q4_wmma_f8 acc_o = q4_wmma_f8{};
 
-        // Step 1: stage M_sub [32][S] into scaled FP16, compute u = Uv - Wk * M^T and acc_o = eG * (Q * M^T)
+        // Step 1: stage M_sub [TILE_S][S] into scaled FP16, compute u = Uv - Wk * M^T and acc_o = eG * (Q * M^T)
         {
-            constexpr size_t SM_M_H = (size_t) 32u * Q4_GDN_TC_MSTR;
+            constexpr size_t SM_M_H = (size_t) TILE_S * Q4_GDN_TC_MSTR;
             uint16_t *       smM    = reinterpret_cast<uint16_t *>(scr);
             uint16_t *       smX    = smM + SM_M_H;
 
             const int slab = (tid >> 2) & 1;
             const int seg  = tid & 3;
             q4k_gdn_amd_quant_row4_16(it, m_reg, seg, smM + (size_t) jm * Q4_GDN_TC_MSTR + ic0,
-                                      &sm_scB[slab * 32 + jm]);
+                                      &sm_scB[slab * TILE_S + jm]);
 
             q4_wmma_f8 acc_u = q4_wmma_f8{};
             for (int k0 = 0; k0 < S; k0 += 64) {
                 const int ks_lim = q4_min(64, S - k0);
-                const int r      = tid >> 2;
                 const int s4     = tid & 3;
                 const int col0   = s4 * 16;
-                float     xv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    xv[m] = (r < Cc && col0 + m < ks_lim) ? Wk[(size_t) r * S + k0 + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     xv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        xv[m] = (r < Cc && col0 + m < ks_lim) ? Wk[(size_t) r * S + k0 + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_amd_quant_row4_16(it, xv, s4, smX + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_amd_quant_row4_16(it, xv, s4, smX + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 q4_sync(it);
 
                 q4_wmma_f8 d_hi = q4_wmma_f8{};
@@ -2402,7 +2431,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                     const q4_wmma_frag bh = q4p_frag_str(smM, x0 + row, Q4_GDN_TC_MSTR, k0 + ks, hi);
                     d_hi                  = q4p_mma_fast(ah, bh, d_hi);
                 }
-                const float sb = sm_scB[(k0 >> 6) * 32 + x0 + row];
+                const float sb = sm_scB[(k0 >> 6) * TILE_S + x0 + row];
                 Q4_UNROLL
                 for (int i = 0; i < 8; ++i) {
                     const int rr = y0 + q4p_mma_row(i, hi);
@@ -2417,24 +2446,27 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 for (int i = 0; i < 8; ++i) {
                     const int rr = y0 + q4p_mma_row(i, hi);
                     if (rr < Cc && cc < JB_act) {
-                        smU[rr * 33 + cc] = Uv[(size_t) rr * S + j0 + cc] - acc_u[i];
+                        smU[rr * U_STR + cc] = Uv[(size_t) rr * S + j0 + cc] - acc_u[i];
                     } else {
-                        smU[rr * 33 + cc] = 0.0f;
+                        smU[rr * U_STR + cc] = 0.0f;
                     }
                 }
             }
 
             for (int k0 = 0; k0 < S; k0 += 64) {
                 const int ks_lim = q4_min(64, S - k0);
-                const int r      = tid >> 2;
                 const int s4     = tid & 3;
                 const int col0   = s4 * 16;
-                float     xv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    xv[m] = (r < Cc && col0 + m < ks_lim) ? xq[(size_t) r * cd + k0 + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     xv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        xv[m] = (r < Cc && col0 + m < ks_lim) ? xq[(size_t) r * cd + k0 + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_amd_quant_row4_16(it, xv, s4, smX + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_amd_quant_row4_16(it, xv, s4, smX + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 q4_sync(it);
 
                 q4_wmma_f8 d_hi = q4_wmma_f8{};
@@ -2443,7 +2475,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                     const q4_wmma_frag bh = q4p_frag_str(smM, x0 + row, Q4_GDN_TC_MSTR, k0 + ks, hi);
                     d_hi                  = q4p_mma_fast(ah, bh, d_hi);
                 }
-                const float sb = sm_scB[(k0 >> 6) * 32 + x0 + row];
+                const float sb = sm_scB[(k0 >> 6) * TILE_S + x0 + row];
                 Q4_UNROLL
                 for (int i = 0; i < 8; ++i) {
                     const int rr = y0 + q4p_mma_row(i, hi);
@@ -2458,22 +2490,25 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
         }
 
-        // Step 2: o = scale * (acc_o + Wq[64][64] * smU[64][32])
+        // Step 2: o = scale * (acc_o + Wq[64][64] * smU[64][TILE_S])
         {
             constexpr size_t SM_W_H = (size_t) C * Q4_GDN_TC_KSTR;
             uint16_t *       smWq   = reinterpret_cast<uint16_t *>(scr);
             uint16_t *       smUt   = smWq + SM_W_H;
 
             {
-                const int r    = tid >> 2;
                 const int s4   = tid & 3;
                 const int col0 = s4 * 16;
-                float     wv[16];
                 Q4_UNROLL
-                for (int m = 0; m < 16; ++m) {
-                    wv[m] = (r < Cc && col0 + m < Cc) ? Wq[(size_t) r * C + col0 + m] : 0.0f;
+                for (int rp = 0; rp < R_PASS; ++rp) {
+                    const int r = (tid >> 2) + rp * (NT >> 2);
+                    float     wv[16];
+                    Q4_UNROLL
+                    for (int m = 0; m < 16; ++m) {
+                        wv[m] = (r < Cc && col0 + m < Cc) ? Wq[(size_t) r * C + col0 + m] : 0.0f;
+                    }
+                    q4k_gdn_amd_quant_row4_16(it, wv, s4, smWq + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
                 }
-                q4k_gdn_amd_quant_row4_16(it, wv, s4, smWq + (size_t) r * Q4_GDN_TC_KSTR + col0, &sm_scA[r]);
             }
             {
                 const int j   = tid >> 3;
@@ -2483,7 +2518,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 float     amax = 0.0f;
                 Q4_UNROLL
                 for (int m = 0; m < 8; ++m) {
-                    const float v = (s0 + m < Cc && j < JB_act) ? smU[(s0 + m) * 33 + j] : 0.0f;
+                    const float v = (s0 + m < Cc && j < JB_act) ? smU[(s0 + m) * U_STR + j] : 0.0f;
                     uv[m]         = v;
                     amax          = q4_max(amax, q4_fabsf(v));
                 }
@@ -2533,7 +2568,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 m_reg[e] = m_reg[e] * egl;
             }
 
-            constexpr size_t SM_UT_H = (size_t) 32u * Q4_GDN_TC_KSTR;
+            constexpr size_t SM_UT_H = (size_t) TILE_S * Q4_GDN_TC_KSTR;
             constexpr size_t SM_K_H  = (size_t) C * Q4_GDN_TC_KSTR;
             uint16_t *       smUt    = reinterpret_cast<uint16_t *>(scr);
             uint16_t *       smK     = smUt + SM_UT_H;
@@ -2548,7 +2583,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 Q4_UNROLL
                 for (int m = 0; m < 8; ++m) {
                     const int   s = s0 + m;
-                    const float v = (s < Cc && j < JB_act) ? sm_dC[s] * smU[s * 33 + j] : 0.0f;
+                    const float v = (s < Cc && j < JB_act) ? sm_dC[s] * smU[s * U_STR + j] : 0.0f;
                     usv[m]        = v;
                     amax          = q4_max(amax, q4_fabsf(v));
                 }
@@ -2567,7 +2602,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
                 }
             }
 
-            const int y0m = (warp >> 2) * 16;
+            const int y0m = (TILE_S == 32) ? ((warp >> 2) * 16) : 0;
             const int x0i = (warp & 3) * 16;
 
             for (int k0 = 0; k0 < S; k0 += 64) {
