@@ -59,6 +59,8 @@ class q4_dev_fb {
     // batched prompt path runs (the bodies themselves are opt-in, MAYA_Q4_GPU_GEMM=f16|mma). The decode GEMV stays
     // per class (set_fast)
     virtual void set_prompt_fast(bool on) { (void) on; }
+    // verify-window norms may run the fast norm over all rows in one launch so they match T = 1 decode
+    virtual void set_verify_window(bool on) { (void) on; }
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }

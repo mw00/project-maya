@@ -121,6 +121,7 @@ class squeeze final : public q4_dev_ops, public q4_dev_fb {
     void fb(const q4_launch & l, const q4a_fb & a) override { fb_->fb(l, a); }
     void set_fast(bool on) override { fb_->set_fast(on); }
     void set_prompt_fast(bool on) override { fb_->set_prompt_fast(on); }
+    void set_verify_window(bool on) override { fb_->set_verify_window(on); }
     void set_fast_class(uint32_t cls) override { fb_->set_fast_class(cls); }
     void reserve_fast(int dev, uint64_t floats) override { fb_->reserve_fast(dev, floats); }
 

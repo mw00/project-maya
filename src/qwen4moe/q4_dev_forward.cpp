@@ -220,19 +220,6 @@ struct runner {
             a.rope_rows_per = rope_rows_per;
             a.n_rot         = (int32_t) hp.n_rot;
         }
-        // A verify window must use the same reduction as a single decoded token.
-        // Keep the token's HC streams together when their combined row count would
-        // otherwise cross the fast norm's eight-row dispatch threshold.
-        if ((st.flags & q4_step_win_rows) != 0 && rows > 8 && d.hc <= 8 &&
-            rows % d.hc == 0 && (groups == 1 || groups == d.hc) && rope == nullptr) {
-            a.rows = (int32_t) d.hc;
-            for (int64_t r = 0; r < rows; r += d.hc) {
-                a.x = x + r * ldx;
-                a.y = y + r * ldy;
-                f.ops->norm(f.L, a);
-            }
-            return;
-        }
         f.ops->norm(f.L, a);
     }
 
@@ -766,6 +753,12 @@ struct runner {
         // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
         // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
         f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
+        // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
+        struct win_guard {
+            q4_dev_fb * fb;
+            explicit win_guard(q4_dev_fb * p, bool on) : fb(p) { fb->set_verify_window(on); }
+            ~win_guard() { fb->set_verify_window(false); }
+        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0);
         if (f.do_embed) {
             if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
                 throw error("GPU backend: the input rows must come in the step record (the device table is not built)");
@@ -990,6 +983,7 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
         throw q4::error("GPU backend: an MTP draft step takes one input and its h rows");
     }
+    f.fb->set_verify_window(false);
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);

@@ -246,15 +246,10 @@ class dev_backend final : public q4::backend {
         }
         // graphs: enabled only when every participating device supports them (not HIP RDNA)
         bool all_graphs = true;
-        bool any_cc80_split = false;
         for (const q4_dev_info & di : dis) {
             all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
-            // When scaling is enabled on CUDA, q4g_norm_fast handles rows > 8 directly so verify windows do not need
-            // per-token norm splitting; keep the v1.2.6 cc >= 80 split when scaling is off.
-            any_cc80_split = any_cc80_split || (di.backend == "cuda" && !di.caps.scale_enabled && di.caps.cc >= 80);
         }
-        graphs_   = all_graphs;
-        win_rows_ = any_cc80_split;
+        graphs_ = all_graphs;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
             bool hw_graphs = true;
             for (const q4_dev_info & di : dis) {
@@ -904,8 +899,7 @@ class dev_backend final : public q4::backend {
                 }
                 si.n_out  = n_out;
                 si.slot   = seq;
-                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) |
-                           (opt.verify_window ? q4_step_window | (win_rows_ ? q4_step_win_rows : 0) : 0);
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
                 uint8_t *     rec = host_rec(0);
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 for (int d = 0; d < n_dev_; ++d) {
@@ -2821,7 +2815,6 @@ class dev_backend final : public q4::backend {
     uint32_t                         fast_mask_ = 0;
     int32_t                          prefill_   = -1;
     bool                             mtp_       = false;
-    bool                             win_rows_  = false;
     bool                             graphs_    = false;
     bool                             has_steer_ = false;
     std::vector<int>                 manual_counts_;

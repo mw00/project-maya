@@ -349,6 +349,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
     }
     void set_prompt_fast(bool on) override { tls().prompt_fast = on; }
+    void set_verify_window(bool on) override { tls().verify_window = on; }
     void set_fast_class(uint32_t cls) override { tls().fast_cls = cls; }
     void sync(const q4_launch & l) override {
         q4g_ops_base::sync(l);
@@ -755,9 +756,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
-        pf_span pf(*this, l, PF_NORM, a.rows > 8);
-        if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
-            q4g_norm_fast_supported(a, gpu_caps(l.dev).scale_enabled)) {
+        pf_span    pf(*this, l, PF_NORM, a.rows > 8);
+        const bool allow_many = gpu_caps(l.dev).scale_enabled || tls().verify_window;
+        if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast || tls().verify_window) &&
+            q4g_norm_fast_supported(a, allow_many)) {
             q4g_norm_fast(st(l), a);
             return;
         }
@@ -1315,8 +1317,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     };
 #endif
     struct tls_hints {
-        bool     fast        = false;  // this class's decode GEMV (q4fast_*)
-        bool     prompt_fast = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
+        bool     fast          = false;  // this class's decode GEMV (q4fast_*)
+        bool     prompt_fast   = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
+        bool     verify_window = false;  // verify-window fast norm over all rows (set_verify_window)
         uint32_t fast_cls    = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         deferred_moe_x moe_x{};
