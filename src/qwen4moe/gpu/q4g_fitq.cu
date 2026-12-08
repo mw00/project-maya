@@ -78,9 +78,45 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_fin_nt) q4g_fitq_fin_entry(const q4a_f
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+template <int STR, bool FOLD>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_nt) q4g_fitq_tc_f16_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_tc_f16_gemm<q4k_fitq_tc_nt>(q4_item(), lds, a);
+    q4k_fitq_tc_f16_gemm_impl<q4k_fitq_tc_nt, STR, FOLD>(q4_item(), lds, a);
+}
+
+void q4g_fitq_ensure_tc_smem(int32_t str, size_t lds) {
+    static uint32_t set_mask[2] = {0u, 0u};
+    int             dev         = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return;
+    }
+    const int      idx = (str == 72) ? 1 : 0;
+    const uint32_t bit = 1u << (unsigned) dev;
+    if ((set_mask[idx] & bit) == 0u) {
+        if (str == 72) {
+            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
+            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
+        } else {
+            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
+            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
+        }
+        (void) cudaGetLastError();
+        set_mask[idx] |= bit;
+    }
+}
+
+void q4g_fitq_launch_tc_f16(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, const q4_gpu_caps * caps) {
+    const int32_t str = q4k_fitq_tc_plan_str(caps);
+    const size_t  lds = q4k_fitq_tc_f16_lds_str(str);
+    q4g_fitq_ensure_tc_smem(str, lds);
+    const dim3 nt((unsigned) q4k_fitq_tc_nt);
+    void (*k)(const q4a_fitq_tc_f16) = nullptr;
+    if (str == 72) {
+        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false> : &q4g_fitq_tc_f16_entry<72, true>;
+    } else {
+        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false> : &q4g_fitq_tc_f16_entry<64, true>;
+    }
+    Q4_LAUNCH(k, grid, nt, lds, s, ta);
 }
 #endif
 
@@ -248,11 +284,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    big_k    = K > q4k_fitq_a8_max_fused_k;
 
     if (a.tiles == nullptr) {
-        // 2-D dense fast path: dp4a for T <= 32, matrix-unit GEMM (CUDA FP16 TC or HIP INT8 WMMA/MFMA) for T > 32.
+        // 2-D dense fast path: dp4a for T <= 32, matrix-unit GEMM (CUDA integer-exact FP16 TC or HIP INT8 WMMA/MFMA) for T > 32.
         const uint64_t per_row_act =
-            q4g_fitq_align4((uint64_t) (K / 4)) + (use_tc ? q4g_fitq_align4((uint64_t) ((K + 1) / 2)) : 0ull) +
-            (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull;
-        const bool     need_part = use_mma ? (rot_out > 1) : true;
+            q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull;
+        const bool     tc_fused  = use_tc && (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0));
+        const bool     need_part = use_tc ? !tc_fused : (use_hip ? (rot_out > 1) : true);
         const uint64_t per_row   = per_row_act + (need_part ? q4g_fitq_align4((uint64_t) N) : 0ull);
         if (scratch == nullptr || scratch_floats < per_row + 64ull) {
             throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch");
@@ -278,7 +314,6 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             int32_t *     xq       = bp.take<int32_t>((uint64_t) tn * (uint64_t) (K / 4));
             float *       x_scale  = bp.take<float>((uint64_t) tn);
             int32_t *     x_sum    = bp.take<int32_t>((uint64_t) tn);
-            uint16_t *    xh       = use_tc ? bp.take<uint16_t>((uint64_t) tn * (uint64_t) K) : nullptr;
             float *       xrot_tmp = big_k ? bp.take<float>((uint64_t) tn * (uint64_t) K) : nullptr;
 
             q4a_fitq_rot_a8 ra{};
@@ -286,7 +321,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             ra.xq      = xq;
             ra.x_scale = x_scale;
             ra.x_sum   = x_sum;
-            ra.xh      = xh;
+            ra.xh      = nullptr;
             ra.fitq    = a.w.fitq;
             ra.cols    = a.cols;
             ra.K       = K;
@@ -298,23 +333,23 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (use_tc) {
-                const bool  direct_out = (rot_out <= 1);
-                float *     part_f32   = direct_out ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
-                const int32_t gm       = q4k_fitq_plan_swizzle(K, caps);
-                const int32_t n_m      = (N + 63) / 64;
-                const int32_t n_n      = (tn + 63) / 64;
+                const bool    direct_out = tc_fused;
+                float *       part_f32   = direct_out ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
+                const int32_t gm         = q4k_fitq_plan_swizzle(K, caps);
+                const int32_t n_m        = (N + 127) / 128;
+                const int32_t n_n        = (tn + 63) / 64;
                 q4a_fitq_tc_f16 ta{};
                 ta.mm         = a;
-                ta.xh         = xh;
+                ta.xq         = xq;
                 ta.x_scale    = x_scale;
+                ta.x_sum      = x_sum;
                 ta.part_f32   = part_f32;
                 ta.t_off      = t0;
                 ta.t_count    = tn;
                 ta.gm         = gm;
                 ta.grouped    = 0;
                 ta.direct_out = direct_out ? 1 : 0;
-                Q4_LAUNCH(q4g_fitq_tc_f16_entry, dim3((unsigned) (n_m * n_n), 1u, 1u), dim3((unsigned) q4k_fitq_tc_nt),
-                          q4k_fitq_tc_f16_lds(), s, ta);
+                q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) (n_m * n_n), 1u, 1u), caps);
                 q4g_fitq_check_err("fitq_tc_f16");
                 if (!direct_out) {
                     q4a_fitq_fin fa{};
@@ -418,9 +453,8 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         return;
     }
     const uint64_t per_tile_act =
-        64ull * (q4g_fitq_align4((uint64_t) (K / 4)) + (use_tc ? q4g_fitq_align4((uint64_t) ((K + 1) / 2)) : 0ull) +
-                 (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
-    const bool     direct_out = use_mma && (rot_out <= 1);
+        64ull * (q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
+    const bool     direct_out = use_tc ? (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0)) : (use_hip && rot_out <= 1);
     const uint64_t per_tile   = per_tile_act + (direct_out ? 0ull : 64ull * q4g_fitq_align4((uint64_t) N));
     if (scratch == nullptr || scratch_floats < per_tile + 64ull) {
         throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch for grouped prefill");
@@ -436,7 +470,6 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         int32_t *     xq       = bp.take<int32_t>((uint64_t) tot_rows * (uint64_t) (K / 4));
         float *       x_scale  = bp.take<float>((uint64_t) tot_rows);
         int32_t *     x_sum    = bp.take<int32_t>((uint64_t) tot_rows);
-        uint16_t *    xh       = use_tc ? bp.take<uint16_t>((uint64_t) tot_rows * (uint64_t) K) : nullptr;
         float *       xrot_tmp = big_k ? bp.take<float>((uint64_t) tot_rows * (uint64_t) K) : nullptr;
 
         q4a_fitq_rot_a8 ra{};
@@ -444,7 +477,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         ra.xq      = xq;
         ra.x_scale = x_scale;
         ra.x_sum   = x_sum;
-        ra.xh      = xh;
+        ra.xh      = nullptr;
         ra.fitq    = a.w.fitq;
         ra.cols    = a.cols;
         ra.tiles   = a.tiles;
@@ -458,18 +491,18 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (use_tc) {
             float *       part_f32 = direct_out ? nullptr : bp.take<float>((uint64_t) tot_rows * (uint64_t) N);
-            const int32_t n_m      = (N + 63) / 64;
+            const int32_t n_m      = (N + 127) / 128;
             q4a_fitq_tc_f16 ta{};
             ta.mm         = a;
-            ta.xh         = xh;
+            ta.xq         = xq;
             ta.x_scale    = x_scale;
+            ta.x_sum      = x_sum;
             ta.part_f32   = part_f32;
             ta.t_off      = t0;
             ta.t_count    = bt;
             ta.grouped    = 1;
             ta.direct_out = direct_out ? 1 : 0;
-            Q4_LAUNCH(q4g_fitq_tc_f16_entry, dim3((unsigned) n_m, (unsigned) bt, 1u), dim3((unsigned) q4k_fitq_tc_nt),
-                      q4k_fitq_tc_f16_lds(), s, ta);
+            q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) n_m, (unsigned) bt, 1u), caps);
             q4g_fitq_check_err("fitq_tc_f16_grouped");
             if (!direct_out) {
                 q4a_fitq_fin fa{};
@@ -1135,7 +1168,10 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<8>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<8>");
     q4g_check_kernel(&q4g_fitq_fin_entry, q4k_fitq_fin_nt, "q4g_fitq_fin");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    q4g_check_kernel(&q4g_fitq_tc_f16_entry, q4k_fitq_tc_nt, "q4g_fitq_tc_f16");
+    q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0");
+    q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1");
+    q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0");
+    q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1");
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4g_fitq_mma_amd_entry, q4k_fitq_amd_nt, "q4g_fitq_mma_amd");
