@@ -1637,6 +1637,14 @@ def choose_intel_model(a, prev: dict) -> str:
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
         picks.append(QWEN4)
     was = 1 if was_glm else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0
+    q4man = Q4S.load_manifest()
+    if QWEN4 in picks and any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man)):   # (its FITQ quant offered: Qwen4
+        i = picks.index(QWEN4)                                                     #  first, as on every other PC)
+        runs = qwen4_fitq_runs_here(q4man)
+        row = rows.pop(i)
+        rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
+        picks.insert(0, picks.pop(i))
+        was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else 2 if was_glm else 1
     return picks[choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, was, a.yes)]
 
 
@@ -2841,7 +2849,18 @@ def choose_family(a, prev: dict) -> str:
     keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
     # Qwen4-35B-A3B (maya-qwen4moe): its row just after Qwen-3.8's once its download list is published
     # (tools/qwen4/download.json), or where it was set up before; --model qwen4 and a folder that holds it name it either way
-    if default == "qwen4moe" or Q4S.listed(Q4S.load_manifest()):
+    # - and its FITQ quant, once offered, puts it at the TOP of the list, recommended where this PC runs it (owner,
+    #   8 Dec 2026: "we will add this new fitq quant to the top of the model picker and recommend it ahead of anything
+    #   else"; Q4S.recommend is the one rule, asked here with this PC's own GPUs and RAM)
+    q4man = Q4S.load_manifest()
+    fitq_offered = any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man))
+    if fitq_offered:
+        runs = qwen4_fitq_runs_here(q4man)
+        rows.insert(0, (QWEN4_SHOWN, "recommended" if runs else None, qwen4_about()))
+        keys = ("qwen4moe",) + keys
+        if runs and not prev:                          # (a first setup: the recommendation pre-selected)
+            default = "qwen4moe"
+    elif default == "qwen4moe" or Q4S.listed(q4man):
         at = keys.index("qwen") + 1
         rows.insert(at, (QWEN4_SHOWN, None, qwen4_about()))
         keys = keys[:at] + ("qwen4moe",) + keys[at:]
@@ -5091,6 +5110,25 @@ def qwen4_engine_flags() -> frozenset:
     return Q4S.flags_in_help((r.stdout or "") + (r.stderr or ""))
 
 
+def qwen4_fitq_runs_here(man: dict) -> bool:
+    """Whether Q4S.recommend recommends the FITQ quant on this PC, from what the PC reports before its check: each
+    GPU's memory (NVIDIA, AMD; an integrated one as one pool with the RAM) and the RAM; False when nothing can be
+    read."""
+    try:
+        ram = mem_gb()[0]
+        cards = list(S.gpus() or [])
+        for more in (lambda: S.amd_gpus(), lambda: [g for g in S.intel_gpus() if g.get("discrete")]):
+            try:
+                cards += list(more() or [])
+            except Exception:  # noqa: BLE001 - no tools for that vendor
+                pass
+        apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in cards)
+        vrams = [float(g.get("vram_gb") or 0) for g in cards if g.get("vram_gb")]
+        return bool(Q4S.recommend(man, vrams, ram, unified=apu, ram_total_gb=ram)["fitq_runs"])
+    except Exception:  # noqa: BLE001 - no figures for this PC: not recommended
+        return False
+
+
 def qwen4_about() -> str:
     """Qwen4-35B-A3B's row in the setup's model list."""
     man = Q4S.load_manifest()
@@ -5105,7 +5143,9 @@ def qwen4_about() -> str:
     n_fitq = len([n for n in names if n in Q4S.FITQ_QUANTS])
     kinds = (f"{len(names) - n_fitq} GGUF quants (unsloth and ISTA-DASLab)" +
              (f" and {n_fitq} FITQ quant{'s' if n_fitq > 1 else ''} (Maya's repo)" if n_fitq else ""))
-    got = (f"{kinds} read in place{sizes}, the one that fits this PC suggested"
+    lead = (f"recommended: {Q4S.shown(n_first.lower())} (one file with its drafter and n-gram table), then "
+            if (n_first := next((n for n in names if n in Q4S.FITQ_QUANTS), None)) else "")
+    got = (f"{lead}{kinds} read in place{sizes}, the one that fits this PC pre-selected"
            if names else f"a GGUF of it you already have (--model-dir; {len(Q4S.OFFERED)} quants to "
            "download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
@@ -13830,10 +13870,11 @@ def qwen4_own(where):
 
 
 def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx: int, apu: bool = False,
-                       ram_total: float | None = None) -> str:
+                       ram_total: float | None = None, model_dir: Path | None = None) -> str:
     """The quant to set up, its key ("ud-q4_k_xl"): --qwen4moe-quant's (or --model's), else asked - the one set up
-    before, or the one this PC is suggested (plan D7, Q4S.suggested: the largest up to UD-Q8_K_XL whose main file fits
-    the GPUs with room for the context), the default; --yes takes it."""
+    before, or the one recommended for this PC (Q4S.recommend, the one rule: the FITQ quant, listed first, wherever it
+    fits this PC's memory and disk; else the largest GGUF whose main file fits the GPUs with room for the context),
+    the default; --yes takes it."""
     given = getattr(a, "qwen4moe_quant", None)
     if given:
         key = Q4S.key_of(given)
@@ -13845,9 +13886,13 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     if not Q4S.published(man) or not names:
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
-    best = Q4S.suggested(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
-                                                               Q4S.kv_in_args((prev or {}).get("args"))),
-                         unified=apu, ram_total_gb=ram_total)
+    disk = shutil.disk_usage(existing(model_dir)).free / 1e9 if model_dir is not None else None
+    rec = Q4S.recommend(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
+                                                             Q4S.kv_in_args((prev or {}).get("args"))),
+                        unified=apu, ram_total_gb=ram_total, disk_free_gb=disk, model_dir=model_dir)
+    best = rec["quant"]
+    if rec["fitq"] and not rec["fitq_runs"]:           # (listed first, not pre-selected: said why)
+        say(f"  ({rec['why']}: the quant that fits is pre-selected)")
     before = Q4S.name_of(Q.config_key(prev)) if prev else None
     default = before if before in names else best
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), Q4S.kv_in_args((prev or {}).get("args")))
@@ -13855,7 +13900,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     def row(n):                                        # (each quant: how it runs on this PC, at the context asked)
         v = Q4S.fit_verdict(n, vrams, ram_gb, ctx, kv, unified=apu, ram_total_gb=ram_total)
         table = "its n-gram table inside the file" if n in Q4S.FITQ_QUANTS else "its engram table"
-        return (Q4S.shown(n.lower()), "suggested" if n == best else None,
+        return (Q4S.shown(n.lower()), ("recommended" if n in Q4S.FITQ_QUANTS else "suggested") if n == best else None,
                 f"main file {Q4S.main_gb(man, n):.1f} GB, {table} "
                 f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); runs "
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
@@ -13863,7 +13908,9 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     rows = [row(n) for n in names]
     makers = "unsloth, ISTA-DASLab or Maya's FITQ" if any(n in Q4S.FITQ_QUANTS for n in names) else \
         "unsloth or ISTA-DASLab"
-    pick = choose("Quant?", [f"Which quant of {QWEN4_SHOWN} ({makers}) to set up (suggested: the largest "
+    first = ("recommended: the FITQ quant wherever this PC's memory and disk hold it; else " if
+             any(n in Q4S.FITQ_QUANTS for n in names) else "suggested: ")
+    pick = choose("Quant?", [f"Which quant of {QWEN4_SHOWN} ({makers}) to set up ({first}the largest GGUF "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13962,7 +14009,10 @@ def qwen4_check_preview(a, pc: dict) -> None:
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
     # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
     apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
-    best = Q4S.suggested(man, vrams, ram_fit, ctx, kv=kv, unified=apu, ram_total_gb=ram)
+    rec = Q4S.recommend(man, vrams, ram_fit, ctx, kv=kv, unified=apu, ram_total_gb=ram)
+    best = rec["quant"]
+    if rec["fitq"]:
+        (ok if rec["fitq_runs"] else warn)(rec["why"] + ("" if rec["fitq_runs"] else " - not recommended here"))
     if best:
         v = Q4S.fit_verdict(best, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
         ok(f"{QWEN4_SHOWN}: suggested {Q4S.shown(best.lower(), Q4S.download_gb(man, best))} - its main file "
@@ -14093,7 +14143,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
     else:
         d = models_root / QWEN4
-    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb)
+    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb,
+                                                          model_dir=d)
     if not given and inst.get("model_dir") and (Q.config_key(prev) or None) == key:
         d = Path(inst["model_dir"])                    # (the same quant set up before: where its files are)
     if own is not None:

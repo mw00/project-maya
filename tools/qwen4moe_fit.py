@@ -92,9 +92,8 @@ MIN_CONTEXT = 4096         # below this no placement is offered
 QUALITY_FLOOR = "UD-Q4_K_XL"   # D7's quant for one V100 and for a small GPU with experts in RAM
 NOT_SUGGESTED = {"BF16": "the unquantised reference: Volta has no BF16 (D9), and it reads twice the bytes of Q8_0 "
                          "per token for no measurable gain; it stays available with --quant BF16"}
-# FITQ quants (tools/qwen4/fitq_table.json) are planned like any quant but never suggested by themselves: the setup
-# offers one only where the owner has let it in (tools/qwen4moe_setup.py FITQ_LIVE), and a user picks it by name
-FITQ_NOT_SUGGESTED = "a FITQ quant: picked by name, never suggested on its own (owner's decision when it goes live)"
+# FITQ quants (tools/qwen4/fitq_table.json) are planned like any quant; suggest() weighs the GGUF table only - whether a
+# FITQ quant is the recommendation is tools/qwen4moe_setup.py recommend()'s rule (first wherever it fits the PC)
 MTP_DRAFTS = 3             # llama.cpp's default draft length (common/common.h:346), so n_rs_seq = 3 with MTP on
                            # (common/common.cpp:1750, common/common.h:418-429)
 RUNTIME_MIB = 512          # per GPU: driver context, kernel images, library workspaces (estimate; Step 9 measures)

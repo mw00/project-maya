@@ -126,7 +126,11 @@ NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant of
 FITQ_LIVE = False
 HELD = {} if FITQ_LIVE or os.environ.get("MAYA_QWEN4_FITQ", "").strip() == "1" else \
     {n: "held back until the owner's go: set up by its name only (MAYA_QWEN4_FITQ=1 lists it)" for n in FITQ_QUANTS}
-OFFERED = tuple(n for n in QUANT_NAMES if n not in NOT_OFFERED and n not in HELD)
+# The order every list offers them in: the FITQ quants FIRST (owner, 8 Dec 2026: "we will add this new fitq quant to
+# the top of the model picker and recommend it ahead of anything else"), then the GGUF quants smallest first.  Which
+# one is pre-selected is recommend()'s - the one rule.
+OFFERED = tuple([n for n in FITQ_QUANTS if n not in NOT_OFFERED and n not in HELD] +
+                [n for n in QUANT_NAMES if n not in FITQ_QUANTS and n not in NOT_OFFERED and n not in HELD])
 # the engram table each quant carries in its last part (unsloth: engram/README.md) or pairs with (ISTA-DASLab: Q8_0)
 TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
@@ -664,14 +668,81 @@ def config_key(cfg: dict):
     return ((cfg.get("installer") or {}).get("qwen4moe_quant") or None)
 
 
+def _fitq_hw(vrams: list, ram_gb: float, unified: bool, ram_total_gb):
+    """The fit planner's hardware record, as suggested() builds it from the host's own figures."""
+    if unified:
+        tot = ram_total_gb or ram_gb
+        return hw_of([apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]), tot)], tot, unified=True)
+    return hw_of(engine_cards(vrams), ram_gb)
+
+
+def fitq_need_gb(man: dict, name: str, model_dir=None) -> float:
+    """GB a FITQ quant's download still needs on this PC: its pinned files not whole in model_dir (all of them
+    without a folder)."""
+    pins = pinned(man)
+    files = fitq_files(pins, name)
+    if model_dir is None:
+        return sum(pins[h].size for h in files) / 1e9
+    return sum(pins[h].size for h in files if not part_here(pins, h, model_dir)) / 1e9
+
+
+def recommend(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+              unified: bool = False, ram_total_gb: float | None = None, disk_free_gb: float | None = None,
+              model_dir=None) -> dict:
+    """THE recommendation rule - the one place every list asks (the setup's quant and model questions, --check, the
+    Models page).  Owner, 8 Dec 2026: the FITQ quant is listed first and recommended ahead of anything else; my reading,
+    asked of the owner: never recommend a model that cannot load.  So:
+      1. a FITQ quant the setup offers (OFFERED: FITQ_LIVE, or MAYA_QWEN4_FITQ=1) is the recommendation wherever the fit
+         planner places it in this PC's memory - VRAM and RAM, one unified pool, or the CPU's RAM - with nothing left
+         to the drive (its verdict "fits", at the largest context it finds, at least the smallest of the menu), and the
+         disk holds what is still to download (disk_free_gb, when the caller knows it, with SPARE_GB to spare);
+      2. else suggested_gguf(): the largest GGUF quant that fits (plan D7).
+    Every figure is the host's own (vrams, ram_gb, unified, the disk): no constants of any PC.
+    Returns {"quant" (None: the manifest lists none), "fitq" (the FITQ quant weighed, or None), "fitq_runs" (bool),
+    "why" (one line: why FITQ is or is not the recommendation)}."""
+    names = listed(man)
+    fitq = next((n for n in names if n in FITQ_QUANTS), None)
+    out = {"quant": None, "fitq": fitq, "fitq_runs": False, "why": ""}
+    if fitq is not None:
+        try:
+            import qwen4moe_fit as QF
+            v = QF.fit(_fitq_hw(vrams, ram_gb, unified, ram_total_gb), fitq, None, kv=kv_of(kv))
+            fits = bool(v["fits"])
+            out["why"] = (f"{fitq}: {v['mode_name']} on this PC" if fits else
+                          f"{fitq}: this PC's VRAM and RAM do not hold it (it would read from the drive)")
+        except (ValueError, OSError, KeyError) as e:
+            fits = False
+            out["why"] = f"{fitq}: not planned ({e})"
+        need = fitq_need_gb(man, fitq, model_dir)
+        if fits and disk_free_gb is not None and need + SPARE_GB > float(disk_free_gb):
+            fits = False
+            out["why"] = f"{fitq}: {need:.0f} GB to download, {float(disk_free_gb):.0f} GB free on the disk"
+        out["fitq_runs"] = fits
+        if fits:
+            out["quant"] = fitq
+            return out
+    out["quant"] = suggested_gguf(man, vrams, ram_gb, ctx, kv, unified, ram_total_gb)
+    return out
+
+
+SPARE_GB = 3.0                            # (what a download keeps free beside it: disk_shortfall's spare)
+
+
 def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
-              unified: bool = False, ram_total_gb: float | None = None) -> str | None:
+              unified: bool = False, ram_total_gb: float | None = None, disk_free_gb: float | None = None,
+              model_dir=None) -> str | None:
+    """The quant pre-selected for this PC: recommend()'s (FITQ first where it runs here, else the GGUF that fits)."""
+    return recommend(man, vrams, ram_gb, ctx, kv, unified, ram_total_gb, disk_free_gb, model_dir)["quant"]
+
+
+def suggested_gguf(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+                   unified: bool = False, ram_total_gb: float | None = None) -> str | None:
     """Plan D7: the largest quant (up to UD-Q8_K_XL) whose main file fits the GPUs with room for the context; none
     fits: UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it, else the largest they hold, else the
     smallest the repo has (owner, 4 Dec 2026: a quant is never refused - it runs from the drive).  The engram table
     stays in RAM (16 of its rows are read a token).  unified: an integrated-memory PC - the budget is
     apu_budget_gb(the GPU's share, the RAM), one copy of the experts.  None: the manifest lists no quant."""
-    names = [n for n in listed(man) if n not in FITQ_QUANTS]   # (a FITQ quant: picked by name, never suggested)
+    names = [n for n in listed(man) if n not in FITQ_QUANTS]   # (FITQ: recommend()'s first step)
     if not names:
         return None
     try:

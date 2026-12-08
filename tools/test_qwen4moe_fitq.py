@@ -343,16 +343,119 @@ class HeldBack(unittest.TestCase):
         self.assertNotIn(NAME, offered)
         self.assertNotIn(KEY, catalog)
         self.assertNotIn(NAME, listed)
+        self.assertNotEqual(best, NAME)
         offered, catalog, listed, best2 = self.offered({"MAYA_QWEN4_FITQ": "1"})
-        self.assertEqual(offered[-1], NAME)
-        self.assertEqual(catalog[-1], KEY)
-        self.assertIn(NAME, listed)
-        self.assertEqual(best, best2)                      # (listed or not, never suggested by itself)
-        self.assertNotEqual(best2, NAME)
+        self.assertEqual(offered[0], NAME)                 # (owner, 8 Dec 2026: the first entry ...)
+        self.assertEqual(listed[0], NAME)
+        self.assertIn(KEY, catalog)
+        self.assertEqual(best2, NAME)                      # (... and the recommendation where it fits: one 32 GB card)
 
     def test_by_its_name_while_held(self):
         p = S.plan(S.load_manifest(), KEY, Path("/m/qwen4moe"), engine_flags=frozenset({S.MMPROJ_FLAG}))
         self.assertEqual(p["first"], Path(f"/m/qwen4moe/{FOLDER}/model.fitq"))
+
+
+class Recommend(TempDir):
+    """The one rule (tools/qwen4moe_setup.py recommend): FITQ, once offered, is pre-selected wherever the fit planner
+    places it in this PC's memory and the disk holds its download; elsewhere it stays listed first and the GGUF that
+    fits is pre-selected.  Every figure is the host's."""
+
+    def setUp(self):
+        super().setUp()
+        self.man = S.load_manifest()
+        self.live = mock.patch.object(S, "OFFERED", (NAME,) + tuple(n for n in S.OFFERED if n != NAME))
+        self.live.start()
+        self.addCleanup(self.live.stop)
+
+    def rec(self, vrams, ram, **kw):
+        return S.recommend(self.man, vrams, ram, **kw)
+
+    def test_where_it_runs_it_is_recommended(self):
+        for vrams, ram, kw in (([32.0], 64, {}), ([24.0], 64, {}), ([8.0], 64, {}), ([12.0], 32, {}),
+                               ([16.0] * 3, 64, {}), ([], 64, {}),                       # (three cards; the CPU)
+                               ([192.0], 192, {"unified": True, "ram_total_gb": 192})):
+            with self.subTest(vrams=vrams, ram=ram):
+                r = self.rec(vrams, ram, **kw)
+                self.assertTrue(r["fitq_runs"], r["why"])
+                self.assertEqual(r["quant"], NAME)
+                self.assertEqual(S.suggested(self.man, vrams, ram, **kw), NAME)
+        self.assertEqual(S.listed(self.man)[0], NAME)
+
+    def test_where_it_cannot_load_the_gguf_that_fits_is_preselected(self):
+        r = self.rec([4.0], 16)                         # (VRAM and RAM short: it would read from the drive)
+        self.assertFalse(r["fitq_runs"])
+        self.assertNotEqual(r["quant"], NAME)
+        self.assertEqual(r["quant"], S.suggested_gguf(self.man, [4.0], 16))
+        self.assertIn("do not hold it", r["why"])
+        r = self.rec([], 16)                            # (no GPU, little RAM)
+        self.assertFalse(r["fitq_runs"])
+        r = self.rec([32.0], 64, disk_free_gb=20)       # (memory enough, the disk not)
+        self.assertFalse(r["fitq_runs"])
+        self.assertIn("free on the disk", r["why"])
+        self.assertTrue(self.rec([32.0], 64, disk_free_gb=40)["fitq_runs"])
+
+    def test_files_already_there_need_no_disk(self):
+        man = {"fitq": {"repo": REPO, "revision": REV, "quants": {NAME: {"folder": FOLDER, "files": {}}}}}
+        d = fitq_folder(self.root)
+        for f in sorted(d.iterdir()):
+            man["fitq"]["quants"][NAME]["files"][f.name] = [f.stat().st_size, "0" * 64]
+        self.assertEqual(S.fitq_need_gb(man, NAME, self.root), 0.0)
+        self.assertGreater(S.fitq_need_gb(man, NAME, self.root / "empty"), 0.0)
+
+    def test_the_models_page_has_it_first(self):
+        from serve import model_pull as MP
+        q4 = {KEY: {"name": NAME, "download_gb": 30.2}, "ud-q4_k_xl": {"name": "UD-Q4_K_XL", "download_gb": 36.2}}
+        quants = ((Q.QWEN4, "ud-q4_k_xl", "UD-Q4_K_XL", "qwen4-ud-q4_k_xl"), (Q.QWEN4, KEY, NAME, f"qwen4-{KEY}"))
+        with mock.patch.object(MP, "_qwen4_downloads", return_value=q4), \
+                mock.patch.object(MP.Q, "QWEN4_QUANTS", quants), \
+                mock.patch.object(MP, "_offered", return_value=True):
+            rows = MP.catalog(self.root, glm_sizes={}, cfg={"backend": "cuda"}, ccs=[70], other_sizes={},
+                              fitq_runs=(True, ""))
+            self.assertEqual((rows[0]["id"], rows[0]["top"], rows[0]["recommended"]), (f"qwen4-{KEY}", True, True))
+            rows = MP.catalog(self.root, glm_sizes={}, cfg={"backend": "cuda"}, ccs=[70], other_sizes={},
+                              fitq_runs=(False, f"{NAME}: this PC's VRAM and RAM do not hold it"))
+            self.assertEqual(rows[0]["id"], f"qwen4-{KEY}")
+            self.assertFalse(rows[0]["recommended"])
+            self.assertIn("do not hold it", rows[0]["note"])
+        js = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
+        self.assertIn("C.models.filter((c) => c.top).map(row)", js)
+        self.assertIn('pill--accent">Recommended', js)
+
+
+class ModelPicker(unittest.TestCase):
+    """The setup's first question (maya.choose_family): with the FITQ quant offered, Qwen4-35B-A3B is the FIRST row,
+    marked recommended and pre-selected on a first setup where this PC runs it; where it does not, it stays first and
+    the default is what it was; a model set up before stays the default."""
+
+    def family(self, runs: bool, prev=None, live=True):
+        import maya
+        got = {}
+
+        def pick(question, intro, opts, default, yes, *x):
+            got["rows"], got["default"] = opts, default
+            return default
+        offered = (NAME,) + tuple(n for n in S.OFFERED if n != NAME) if live else S.OFFERED
+        with mock.patch.object(maya, "choose", pick), mock.patch.object(S, "OFFERED", offered), \
+                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=runs):
+            fam = maya.choose_family(SimpleNamespace(**{**dict(
+                model=None, qwen4moe_quant=None, model_dir=None, gguf_dir=None, draft=None, backend="cuda",
+                yes=True, hy4_quant=None, mm3_quant=None, ds4_quant=None, ling_quant=None, ik2_quant=None,
+                qwen_quant=None)}), prev or {})
+        return fam, got["rows"]
+
+    def test_first_and_recommended(self):
+        fam, rows = self.family(True)
+        self.assertEqual(fam, "qwen4moe")
+        self.assertEqual((rows[0][0], rows[0][1]), ("Qwen4-35B-A3B", "recommended"))
+        self.assertIn(f"recommended: Qwen4-35B-A3B · {NAME}", rows[0][2])
+        fam, rows = self.family(False)                 # (this PC cannot hold it: first, not pre-selected)
+        self.assertEqual(rows[0][0], "Qwen4-35B-A3B")
+        self.assertIsNone(rows[0][1])
+        self.assertNotEqual(fam, "qwen4moe")
+        prev = {"exe": "/b/maya", "args": [], "installer": {"family": "glm"}}
+        self.assertEqual(self.family(True, prev)[0], "glm")   # (set up before: its default stays)
+        fam, rows = self.family(True, live=False)       # (held back: the list as before)
+        self.assertNotEqual(rows[0][0], "Qwen4-35B-A3B")
 
 
 # ------------------------------------------------------------------------------------------------ the setup
