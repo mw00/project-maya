@@ -70,6 +70,37 @@ inline int q4_fitq_tc_min_t_env() {
     return v > 0 ? v : 0;
 }
 
+// Rebuilt shared (non-FITQ) GPU kernels switch: MAYA_Q4_GPU_KERNELS2=auto|off|on.
+// Default (auto): on for FITQ models, off for GGUF models (keeps GGUF bit-identical to v1.2.8).
+// Never active under --repeatable.
+enum class q4_gpu_kernels2_mode : int {
+    auto_mode = 0,
+    off       = 1,
+    on        = 2,
+};
+
+inline q4_gpu_kernels2_mode q4_gpu_kernels2_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_KERNELS2");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4_gpu_kernels2_mode::auto_mode;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_kernels2_mode::on;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4_gpu_kernels2_mode::off;
+    }
+    return q4_gpu_kernels2_mode::auto_mode;
+}
+
+inline bool q4_gpu_kernels2_active(bool is_fitq, bool repeatable) {
+    if (repeatable) {
+        return false;
+    }
+    const q4_gpu_kernels2_mode m = q4_gpu_kernels2_env();
+    return m == q4_gpu_kernels2_mode::on || (m == q4_gpu_kernels2_mode::auto_mode && is_fitq);
+}
+
 struct q4_gpu_caps {
     int               n_cu              = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
     int               hw_n_cu           = 0;      // real hardware compute units / SMs reported by the runtime

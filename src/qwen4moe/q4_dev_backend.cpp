@@ -275,6 +275,7 @@ class dev_backend final : public q4::backend {
             graphs_ = hw_graphs && std::atoi(e) != 0;
         }
         fb_->set_fast(false);
+        fb_->set_kernels2(q4_gpu_kernels2_active(m_.file().is_fitq(), opt.repeatable));
 
         const q4_mem_knobs        knobs = q4_mem_knobs_env();
         const q4::os::memory_info mi    = q4::os::query_memory();
