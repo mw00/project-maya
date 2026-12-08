@@ -30,6 +30,7 @@
 #    include "sycl/q4s_ple.cpp"
 #    include "sycl/q4s_qsa.cpp"
 #    include "sycl/q4s_selftest.cpp"
+#    include "sycl/q4s_fitq.cpp"
 #    include "sycl/q4s_backend.cpp"
 #else
 #    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
@@ -58,6 +59,7 @@
 #    include "gpu/q4g_qsa.cu"
 #    include "gpu/q4g_selftest.cu"
 #    include "gpu/q4g_pfil.cu"
+#    include "gpu/q4g_fitq.cu"
 #    include "gpu/q4g_backend.cu"
 #endif
 

@@ -53,6 +53,9 @@ q4_ple_table q4_ple_table_of(const q4::model & m);
 // One row: head_dim floats, decoded as the reference does (q4_ref.cpp:1722-1729).
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst);
 
+// One row by index straight from the backing table (handles both flat GGUF and sharded FITQ tables).
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst);
+
 // The open-addressing index of the cache: row id -> slot, for at most `cap` slots.
 class q4_row_index {
   public:

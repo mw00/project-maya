@@ -6,6 +6,7 @@
 
 #include "q4_fitq.h"
 
+#include "q4_canon.h"
 #include "q4_gguf.h"
 #include "q4_quant.h"
 #include "q4_threads.h"
@@ -132,19 +133,34 @@ inline uint32_t split_fine(const uint32_t * wf, int32_t t, int fine_bits) {
     }
 }
 
-inline float dot8_f32(const float * a, const float * b, int64_t n) {
-    float   acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int64_t i      = 0;
-    for (; i + 8 <= n; i += 8) {
-        for (int k = 0; k < 8; ++k) {
-            acc[k] += a[i + k] * b[i + k];
+inline float fitq_inv_sqrt_pow2(int32_t block) {
+    int32_t p = 0;
+    int32_t b = block;
+    while (b > 1) {
+        b >>= 1;
+        ++p;
+    }
+    const uint32_t base = (p & 1) ? 0x3f3504f3u : 0x3f800000u;
+    const uint32_t bits = base - ((uint32_t) (p >> 1) << 23);
+    float          out  = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float dot_fitq_canon16(const float * a, const float * b, int64_t K) {
+    const int64_t tiles_k = K / 16;
+    float         lanes[16];
+    for (int s = 0; s < 16; ++s) {
+        float acc = 0.0f;
+        for (int64_t tc = s; tc < tiles_k; tc += 16) {
+            const int64_t c0 = tc * 16;
+            for (int cc = 0; cc < 16; ++cc) {
+                acc = q4x_fma(a[c0 + cc], b[c0 + cc], acc);
+            }
         }
+        lanes[s] = acc;
     }
-    float s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    for (; i < n; ++i) {
-        s += a[i] * b[i];
-    }
-    return s;
+    return q4c_sum16(lanes);
 }
 
 inline bool fp16_finite_nonzero(uint16_t h) {
@@ -377,7 +393,7 @@ void fitq_fwht_f32(float * x, int64_t n, int32_t block) {
     if (!is_pow2(block) || n < 0 || n % block != 0) {
         throw error("fitq_fwht_f32: invalid block size");
     }
-    const float inv_sqrt = 1.0f / std::sqrt((float) block);
+    const float inv_sqrt = fitq_inv_sqrt_pow2(block);
     for (int64_t base = 0; base < n; base += block) {
         float * b = x + base;
         for (int32_t h = 1; h < block; h <<= 1) {
@@ -553,7 +569,7 @@ void fitq_matmul_f32(thread_pool * pool, const fitq_matrix_desc & m, const float
                     const float * xt = xrot.data() + t * K;
                     float *       yt = yblk.data() + t * blk_rows + r_off;
                     for (int64_t rr = 0; rr < 16; ++rr) {
-                        yt[rr] = dot8_f32(wstrip.data() + rr * K, xt, K);
+                        yt[rr] = dot_fitq_canon16(wstrip.data() + rr * K, xt, K);
                     }
                 }
             }

@@ -6,6 +6,7 @@
 #include "q4_dev_weights.h"
 
 #include "q4_dev.h"
+#include "q4_fitq.h"
 #include "q4_quant.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -43,7 +45,8 @@ bool device_type(uint32_t type) {
 #define Q4_CASE(T) case q4::T_##T:
         Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
-        return true;
+        case q4::T_FITQ:
+            return true;
         default:
             return false;
     }
@@ -87,6 +90,87 @@ struct builder {
         if (t == nullptr) {
             return w;
         }
+        if (t->type == q4::T_FITQ) {
+            if (t->fq == nullptr) {
+                throw error("tensor " + t->name + ": T_FITQ tensor is missing fitq_tensor_desc");
+            }
+            if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX || t->ne[3] != 1 || (!experts && t->ne[2] != 1)) {
+                throw error("tensor " + t->name + ": shape " + t->shape_str() + " is not a matrix the kernels take");
+            }
+            const int64_t expected_slices = experts ? t->ne[2] : 1;
+            if (t->fq->n_slices() != expected_slices || expected_slices <= 0) {
+                throw error("tensor " + t->name + ": FITQ slice count mismatch");
+            }
+            w.type      = q4::T_FITQ;
+            w.n_in      = (int32_t) t->ne[0];
+            w.n_out     = (int32_t) t->ne[1];
+            w.row_bytes = 0;
+            w.data      = t->fq->slice(0).span_base;
+            q4w_tensor & e = add(t, q4w_kind::raw, layer);
+            if (e.host_fitq == nullptr) {
+                std::vector<q4_fitq_slice_desc> hdescs((size_t) expected_slices);
+                std::unordered_set<const void *> seen_aux;
+                uint64_t                         aux_bytes = 0;
+                uint64_t                         max_sb    = 0;
+                const uint32_t *                 first_in  = t->fq->slice(0).in_signs;
+                const int32_t                    first_ri  = t->fq->slice(0).rot_in;
+                const int32_t                    first_ro  = t->fq->slice(0).rot_out;
+                bool                             all_same_in = experts && t->fq->shared_in_signs;
+                for (int64_t s = 0; s < expected_slices; ++s) {
+                    const q4::fitq_matrix_desc & md = t->fq->slice(s);
+                    if (md.rot_in != first_ri || md.rot_out != first_ro) {
+                        throw error("tensor " + t->name + ": FITQ expert slices have mismatched rotation sizes");
+                    }
+                    if (md.in_signs != first_in || md.rot_in != first_ri || md.in_perm != nullptr) {
+                        all_same_in = false;
+                    }
+                    q4_fitq_slice_desc & d = hdescs[(size_t) s];
+                    d.in_signs             = md.in_signs;
+                    d.rows_map             = md.rows_map;
+                    d.in_perm              = md.in_perm;
+                    d.off_streams          = md.off_streams;
+                    d.off_s_row            = md.off_s_row;
+                    d.off_out_signs        = md.off_out_signs;
+                    d.unit                 = md.unit;
+                    d.centre256            = md.centre256;
+                    d.rot_in               = md.rot_in;
+                    d.rot_out              = md.rot_out;
+                    d.raw_n_out            = (int32_t) md.raw_n_out;
+                    d.row_block            = md.row_block;
+                    d.code                 = md.code;
+                    if (md.span_bytes > max_sb) {
+                        max_sb = md.span_bytes;
+                    }
+                    if (md.in_signs != nullptr && seen_aux.insert(md.in_signs).second) {
+                        aux_bytes += round_up(((uint64_t) md.n_in + 31ull) / 32ull * 4ull, k_align);
+                    }
+                    if (md.rows_map != nullptr && md.row_block > 0 && seen_aux.insert(md.rows_map).second) {
+                        aux_bytes += round_up((uint64_t) (md.n_out / md.row_block) * 4ull, k_align);
+                    }
+                    if (md.in_perm != nullptr && seen_aux.insert(md.in_perm).second) {
+                        aux_bytes += round_up((uint64_t) md.n_in * 4ull, k_align);
+                    }
+                }
+                if (all_same_in) {
+                    for (q4_fitq_slice_desc & d : hdescs) {
+                        d.shared_in = 1;
+                    }
+                }
+                p.host_fitq.push_back(std::move(hdescs));
+                e.host_fitq       = p.host_fitq.back().data();
+                e.bytes           = t->nbytes;
+                e.fitq_meta_bytes = round_up((uint64_t) expected_slices * sizeof(q4_fitq_slice_desc), k_align) + aux_bytes;
+                if (experts) {
+                    e.experts      = true;
+                    e.expert_bytes = max_sb;
+                }
+            }
+            w.fitq           = e.host_fitq;
+            w.fitq_rot_in    = e.host_fitq[0].rot_in;
+            w.fitq_rot_out   = e.host_fitq[0].rot_out;
+            w.fitq_shared_in = e.host_fitq[0].shared_in;
+            return w;
+        }
         check_host(t);
         if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX || t->ne[3] != 1 || (!experts && t->ne[2] != 1)) {
             throw error("tensor " + t->name + ": shape " + t->shape_str() + " is not a matrix the kernels take");
@@ -110,6 +194,19 @@ struct builder {
     q4_wdesc host_mat(const gguf_tensor * t) {
         q4_wdesc w;
         if (t == nullptr) {
+            return w;
+        }
+        if (t->type == q4::T_FITQ_TABLE) {
+            if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX || t->ne[2] != 1 || t->ne[3] != 1) {
+                throw error("tensor " + t->name + ": shape " + t->shape_str() + " is not a matrix");
+            }
+            w.type      = t->type;
+            w.n_in      = (int32_t) t->ne[0];
+            w.n_out     = (int32_t) t->ne[1];
+            w.row_bytes = 0;
+            w.data      = t->data;
+            q4w_tensor & e = add(t, q4w_kind::host, -1);
+            e.bytes        = t->nbytes;
             return w;
         }
         check_host(t);
@@ -159,6 +256,28 @@ uint64_t alloc_bytes(const q4w_tensor & e) {
 
 }  // namespace
 
+bool q4w_tensor::is_fitq() const {
+    return t != nullptr && t->type == q4::T_FITQ && t->fq != nullptr;
+}
+
+uint64_t q4w_tensor::expert_size(size_t x) const {
+    if (is_fitq()) {
+        return t->fq->slice((int64_t) x).span_bytes;
+    }
+    return expert_bytes;
+}
+
+const uint8_t * q4w_tensor::expert_host_src(size_t x) const {
+    if (is_fitq()) {
+        return t->fq->slice((int64_t) x).span_base;
+    }
+    return t->data + (uint64_t) x * expert_bytes;
+}
+
+uint64_t q4w_tensor::max_expert_bytes() const {
+    return expert_bytes;
+}
+
 const char * q4w_tier_name(q4w_tier t) {
     switch (t) {
         case q4w_tier::vram:
@@ -180,6 +299,20 @@ bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b) {
     }
     if (a->n_dims != b->n_dims || std::memcmp(a->ne, b->ne, sizeof(a->ne)) != 0) {
         return false;
+    }
+    if (a->type == q4::T_FITQ || b->type == q4::T_FITQ) {
+        if (a->type != b->type || !a->fq || !b->fq || a->fq->n_slices() != b->fq->n_slices()) {
+            return false;
+        }
+        for (int64_t s = 0; s < a->fq->n_slices(); ++s) {
+            const q4::fitq_matrix_desc & da = a->fq->slice(s);
+            const q4::fitq_matrix_desc & db = b->fq->slice(s);
+            if (da.code != db.code || da.rot_in != db.rot_in || da.rot_out != db.rot_out || da.unit != db.unit ||
+                da.span_bytes != db.span_bytes || da.span_base != db.span_base) {
+                return false;
+            }
+        }
+        return true;
     }
     if (a->type == b->type && a->nbytes == b->nbytes && a->data && b->data && a->nbytes <= (64ull << 20)) {
         return std::memcmp(a->data, b->data, (size_t) a->nbytes) == 0;
@@ -341,12 +474,14 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         L.down_sh        = b.mat(t.ffn_down_shexp, l);
 
         if (L.mtp) {
-            L.eh_proj   = b.mat(t.nextn_eh_proj, l);
-            L.enorm     = b.vec(t.nextn_enorm, l);
-            L.hnorm     = b.vec(t.nextn_hnorm, l);
-            L.head_norm = b.vec(t.nextn_hc_head_norm, l);
-            L.head_down = b.mat(t.nextn_hc_head_down, l);
-            L.head_up   = b.mat(t.nextn_hc_head_up, l);
+            L.eh_proj        = b.mat(t.nextn_eh_proj, l);
+            L.eh_proj_embd   = b.mat(t.nextn_eh_proj_embd, l);
+            L.eh_proj_hidden = b.mat(t.nextn_eh_proj_hidden, l);
+            L.enorm          = b.vec(t.nextn_enorm, l);
+            L.hnorm          = b.vec(t.nextn_hnorm, l);
+            L.head_norm      = b.vec(t.nextn_hc_head_norm, l);
+            L.head_down      = b.mat(t.nextn_hc_head_down, l);
+            L.head_up        = b.mat(t.nextn_hc_head_up, l);
         }
     }
 
@@ -383,17 +518,19 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
     const int n_dev = p.n_dev;
     p.head_dev      = n_dev - 1;
+    p.max_alloc     = opt.max_alloc;
     p.layer_dev.assign(p.n_planned, 0);
-    // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; one expert's
-    // bytes exactly and as device slots (each expert tensor's slot rounded up to the allocation alignment)
-    std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0), eb_exact(p.n_planned, 0),
-        eb_slot(p.n_planned, 0);
+    // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; per-(layer,
+    // expert) exact bytes and device slot bytes (supports both uniform GGUF experts and variable-span FITQ experts)
+    const uint64_t        n_all_ex = (uint64_t) p.n_planned * hp.n_expert;
+    std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0);
+    std::vector<uint64_t> ex_exact((size_t) n_all_ex, 0), ex_slot((size_t) n_all_ex, 0);
     uint64_t head_bytes = 0;
     for (const q4w_tensor & e : p.tensors) {
         if (e.kind == q4w_kind::host || e.t == w.tok_embd) {
             continue;
         }
-        const uint64_t n = alloc_bytes(e);
+        const uint64_t n = alloc_bytes(e) + e.fitq_meta_bytes;
         if (e.layer < 0) {
             head_bytes += n;
         } else if (e.experts) {
@@ -401,10 +538,15 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 throw error("tensor " + e.t->name + ": " + std::to_string(e.t->ne[2]) + " experts, the model has " +
                             std::to_string(hp.n_expert));
             }
-            routed[(size_t) e.layer] += e.t->nbytes;
-            eb_exact[(size_t) e.layer] += e.expert_bytes;
-            eb_slot[(size_t) e.layer] += round_up(e.expert_bytes, k_align);
-            fixed[(size_t) e.layer] += round_up(8 * (uint64_t) e.t->ne[2], k_align) + k_align;  // table, alignment
+            const size_t base_x = (size_t) e.layer * hp.n_expert;
+            for (uint32_t x = 0; x < hp.n_expert; ++x) {
+                const uint64_t sb = e.expert_size(x);
+                routed[(size_t) e.layer] += sb;
+                ex_exact[base_x + x] += sb;
+                ex_slot[base_x + x] += round_up(sb, k_align);
+            }
+            fixed[(size_t) e.layer] +=
+                round_up(8 * (uint64_t) e.t->ne[2], k_align) + k_align + e.fitq_meta_bytes;  // table, alignment, meta
         } else {
             fixed[(size_t) e.layer] += n;
         }
@@ -561,10 +703,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     for (uint32_t x : order) {
         const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
         const int      d  = p.layer_dev[il];
-        if (room[(size_t) d] == UINT64_MAX || eb_slot[il] <= room[(size_t) d]) {
+        const uint64_t sb = ex_slot[x];
+        if (room[(size_t) d] == UINT64_MAX || sb <= room[(size_t) d]) {
             p.host.layers[il].expert_tier[e] = q4w_tier::vram;
             if (room[(size_t) d] != UINT64_MAX) {
-                room[(size_t) d] -= eb_slot[il];
+                room[(size_t) d] -= sb;
             }
         }
     }
@@ -575,7 +718,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         if (tr == q4w_tier::vram) {
             continue;
         }
-        const uint64_t eb = eb_exact[il];
+        const uint64_t eb = ex_exact[x];
         if (eb <= ram_left) {
             tr = q4w_tier::ram;
             ram_left -= eb;
@@ -607,28 +750,35 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         const uint64_t max_alloc =
             opt.max_alloc.empty() || opt.max_alloc[(size_t) e.dev] == 0 ? UINT64_MAX : opt.max_alloc[(size_t) e.dev];
         if (e.experts) {
-            const q4w_layer & L        = p.host.layers[(size_t) e.layer];
-            uint64_t          resident = 0;
-            for (q4w_tier tr : L.expert_tier) {
-                resident += tr == q4w_tier::vram ? 1 : 0;
+            const q4w_layer & L          = p.host.layers[(size_t) e.layer];
+            uint64_t          resident   = 0;
+            uint64_t          res_exact  = 0;
+            uint64_t          res_slots  = 0;
+            for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+                if (L.expert_tier[x] == q4w_tier::vram) {
+                    const uint64_t sb = e.expert_size(x);
+                    ++resident;
+                    res_exact += sb;
+                    res_slots += round_up(sb, k_align);
+                }
             }
-            if (e.expert_bytes > max_alloc) {
-                throw error("tensor " + e.t->name + ": one expert (" + gb(e.expert_bytes) +
+            if (e.max_expert_bytes() > max_alloc) {
+                throw error("tensor " + e.t->name + ": one expert (" + gb(e.max_expert_bytes()) +
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
-            e.bytes = resident * e.expert_bytes;
-            e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
+            e.bytes = res_exact;
+            e.slots = e.is_fitq() || opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
             if (e.slots) {
-                // per-expert slots and a table of their pointers
-                p.dev_bytes[(size_t) e.dev] += resident * round_up(e.expert_bytes, k_align) +
-                                               round_up(8 * (uint64_t) L.expert_tier.size(), k_align);
+                // per-expert slots and a table of their pointers (plus FITQ metadata if applicable)
+                p.dev_bytes[(size_t) e.dev] +=
+                    res_slots + round_up(8 * (uint64_t) L.expert_tier.size(), k_align) + e.fitq_meta_bytes;
                 continue;
             }
         } else if (e.kind == q4w_kind::raw && e.bytes > max_alloc) {
             throw error("tensor " + e.t->name + " (" + gb(e.bytes) + ") is larger than the device's largest allocation (" +
                         gb(max_alloc) + ")");
         }
-        p.dev_bytes[(size_t) e.dev] += alloc_bytes(e);
+        p.dev_bytes[(size_t) e.dev] += alloc_bytes(e) + e.fitq_meta_bytes;
     }
     return p;
 }
@@ -668,7 +818,7 @@ std::vector<std::string> q4w_plan::describe() const {
                   gb(ram_bytes) + "), " + std::to_string(n_file) + " in the file (" + gb(file_bytes) + ")");
     if (host_bytes > 0) {
         std::string what;
-        if (ple_tab.data != nullptr) {
+        if (ple_tab.data != nullptr || ple_tab.type == q4::T_FITQ_TABLE) {
             what = "the PLE table";
         }
         if (embd_dev < 0 && host.tok_embd.data != nullptr) {
@@ -793,12 +943,100 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
-        // the matrices: the file's bytes, unchanged
+        // FITQ metadata pool on device d: deduplicated in_signs / rows_map / in_perm plus slice descriptor arrays
+        {
+            std::unordered_map<const void *, uint64_t> aux_off;
+            std::vector<uint8_t>                       meta_img;
+            auto add_aux = [&](const void * hptr, uint64_t nbytes) -> uint64_t {
+                if (hptr == nullptr || nbytes == 0) {
+                    return UINT64_MAX;
+                }
+                auto it = aux_off.find(hptr);
+                if (it != aux_off.end()) {
+                    return it->second;
+                }
+                const uint64_t off = round_up(meta_img.size(), k_align);
+                meta_img.resize((size_t) (off + nbytes), 0);
+                std::memcpy(meta_img.data() + off, hptr, (size_t) nbytes);
+                aux_off.emplace(hptr, off);
+                return off;
+            };
+            std::vector<std::pair<q4w_tensor *, uint64_t>> desc_locs;
+            for (q4w_tensor & e : p.tensors) {
+                if (e.kind != q4w_kind::raw || e.dev != d || !e.is_fitq()) {
+                    continue;
+                }
+                const int64_t ns = e.t->fq->n_slices();
+                for (int64_t s = 0; s < ns; ++s) {
+                    const q4::fitq_matrix_desc & md = e.t->fq->slice(s);
+                    if (md.in_signs != nullptr) {
+                        add_aux(md.in_signs, ((uint64_t) md.n_in + 31ull) / 32ull * 4ull);
+                    }
+                    if (md.rows_map != nullptr && md.row_block > 0) {
+                        add_aux(md.rows_map, (uint64_t) (md.n_out / md.row_block) * 4ull);
+                    }
+                    if (md.in_perm != nullptr) {
+                        add_aux(md.in_perm, (uint64_t) md.n_in * 4ull);
+                    }
+                }
+                const uint64_t doff = round_up(meta_img.size(), k_align);
+                const uint64_t dsz  = (uint64_t) ns * sizeof(q4_fitq_slice_desc);
+                meta_img.resize((size_t) (doff + dsz), 0);
+                desc_locs.emplace_back(&e, doff);
+            }
+            if (!meta_img.empty()) {
+                const uint64_t msz   = round_up(meta_img.size(), k_align);
+                meta_img.resize((size_t) msz, 0);
+                uint8_t *      mbase = take(d, msz);
+                for (const auto & loc : desc_locs) {
+                    q4w_tensor &  e  = *loc.first;
+                    const int64_t ns = e.t->fq->n_slices();
+                    std::vector<q4_fitq_slice_desc> dd((size_t) ns);
+                    for (int64_t s = 0; s < ns; ++s) {
+                        dd[(size_t) s] = e.host_fitq[(size_t) s];
+                        const q4::fitq_matrix_desc & md = e.t->fq->slice(s);
+                        if (md.in_signs != nullptr) {
+                            dd[(size_t) s].in_signs =
+                                reinterpret_cast<const uint32_t *>(mbase + aux_off.at(md.in_signs));
+                        }
+                        if (md.rows_map != nullptr && md.row_block > 0) {
+                            dd[(size_t) s].rows_map =
+                                reinterpret_cast<const int32_t *>(mbase + aux_off.at(md.rows_map));
+                        }
+                        if (md.in_perm != nullptr) {
+                            dd[(size_t) s].in_perm =
+                                reinterpret_cast<const int32_t *>(mbase + aux_off.at(md.in_perm));
+                        }
+                    }
+                    std::memcpy(meta_img.data() + loc.second, dd.data(), dd.size() * sizeof(q4_fitq_slice_desc));
+                    e.dfitq = reinterpret_cast<q4_fitq_slice_desc *>(mbase + loc.second);
+                }
+                st.put(mbase, meta_img.data(), msz);
+            }
+        }
+        // the matrices: the file's bytes, unchanged (2-D T_FITQ spans deduplicated per device for split views)
+        std::unordered_map<const uint8_t *, uint8_t *> fitq_span_dev;
+        const uint64_t dev_max_alloc =
+            (!p.max_alloc.empty() && (size_t) d < p.max_alloc.size() && p.max_alloc[(size_t) d] > 0)
+                ? p.max_alloc[(size_t) d]
+                : (1ull << 30);
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
                 continue;
             }
             if (!e.experts) {
+                if (e.is_fitq()) {
+                    const q4::fitq_matrix_desc & md = e.t->fq->slice(0);
+                    auto                         it = fitq_span_dev.find(md.span_base);
+                    if (it != fitq_span_dev.end()) {
+                        e.dptr = it->second;
+                    } else {
+                        e.dptr = take(d, md.span_bytes);
+                        st.put(e.dptr, md.span_base, md.span_bytes);
+                        fitq_span_dev.emplace(md.span_base, e.dptr);
+                    }
+                    continue;
+                }
                 e.dptr = take(d, e.bytes);
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
@@ -811,10 +1049,47 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 continue;
             }
             e.expert_ptrs.assign(n_expert, nullptr);
-            for (size_t x = 0; x < n_expert; ++x) {
-                if (L.expert_tier[x] == q4w_tier::vram) {
-                    e.expert_ptrs[x] = take(d, e.expert_bytes);
-                    st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+            if (e.is_fitq()) {
+                // Pack VRAM-resident variable-span FITQ experts into contiguous chunks <= dev_max_alloc
+                // (avoids 20K+ small device allocations while preserving per-expert aligned device pointers).
+                const uint64_t chunk_lim = std::max<uint64_t>(dev_max_alloc, e.max_expert_bytes());
+                size_t         x         = 0;
+                while (x < n_expert) {
+                    if (L.expert_tier[x] != q4w_tier::vram) {
+                        ++x;
+                        continue;
+                    }
+                    uint64_t chunk_sz = 0;
+                    size_t   x1       = x;
+                    while (x1 < n_expert) {
+                        if (L.expert_tier[x1] == q4w_tier::vram) {
+                            const uint64_t sb = round_up(e.expert_size(x1), k_align);
+                            if (chunk_sz > 0 && chunk_sz + sb > chunk_lim) {
+                                break;
+                            }
+                            chunk_sz += sb;
+                        }
+                        ++x1;
+                    }
+                    uint8_t * base = take(d, chunk_sz);
+                    uint64_t  off  = 0;
+                    for (size_t k = x; k < x1; ++k) {
+                        if (L.expert_tier[k] != q4w_tier::vram) {
+                            continue;
+                        }
+                        const uint64_t sb = e.expert_size(k);
+                        e.expert_ptrs[k]  = base + off;
+                        st.put(e.expert_ptrs[k], e.expert_host_src(k), sb);
+                        off += round_up(sb, k_align);
+                    }
+                    x = x1;
+                }
+            } else {
+                for (size_t x = 0; x < n_expert; ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram) {
+                        e.expert_ptrs[x] = take(d, e.expert_bytes);
+                        st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+                    }
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);
@@ -828,20 +1103,26 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     }
 
     // the device views
-    std::unordered_map<const uint8_t *, const q4w_tensor *> raw;
+    std::unordered_map<const uint8_t *, const q4w_tensor *>            raw;
+    std::unordered_map<const q4_fitq_slice_desc *, const q4w_tensor *> raw_fitq;
     for (const q4w_tensor & e : p.tensors) {
         if (e.kind != q4w_kind::vec) {
-            raw.emplace(e.t->data, &e);
+            if (e.host_fitq != nullptr) {
+                raw_fitq.emplace(e.host_fitq, &e);
+            } else {
+                raw.emplace(e.t->data, &e);
+            }
         }
     }
     auto mat = [&](const q4_wdesc & h) {
         q4_wdesc v = h;
-        if (h.data == nullptr) {
+        if (h.data == nullptr && h.fitq == nullptr) {
             return v;
         }
-        const q4w_tensor * e = raw.at(h.data);
+        const q4w_tensor * e = h.fitq != nullptr ? raw_fitq.at(h.fitq) : raw.at(h.data);
         v.data               = nullptr;
         v.experts            = nullptr;
+        v.fitq               = e->dfitq;
         if (e->dptr != nullptr) {
             v.data = e->dptr;
         } else if (e->dtable != nullptr) {
@@ -867,7 +1148,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
               &q4w_layer::ssm_out, &q4w_layer::ple_key, &q4w_layer::ple_value, &q4w_layer::gate_inp,
               &q4w_layer::gate_up_exps, &q4w_layer::gate_exps, &q4w_layer::up_exps, &q4w_layer::down_exps,
               &q4w_layer::shexp_gate_inp, &q4w_layer::gate_sh, &q4w_layer::up_sh, &q4w_layer::down_sh,
-              &q4w_layer::eh_proj, &q4w_layer::head_down, &q4w_layer::head_up}) {
+              &q4w_layer::eh_proj, &q4w_layer::eh_proj_embd, &q4w_layer::eh_proj_hidden, &q4w_layer::head_down,
+              &q4w_layer::head_up}) {
             L.*f = mat(h.*f);
         }
         for (q4w_vec q4w_layer::*f :
@@ -896,6 +1178,7 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     for (q4w_tensor & e : p.tensors) {
         e.dptr   = nullptr;
         e.dtable = nullptr;
+        e.dfitq  = nullptr;
         e.expert_ptrs.clear();
     }
     p.dev      = q4w_views{};

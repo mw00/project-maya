@@ -100,7 +100,7 @@ struct q4w_layer {
     q4_wdesc              shexp_gate_inp, gate_sh, up_sh, down_sh;
 
     // MTP block
-    q4_wdesc eh_proj;
+    q4_wdesc eh_proj, eh_proj_embd, eh_proj_hidden;
     q4w_vec  enorm, hnorm, head_norm;
     q4_wdesc head_down, head_up;
 };
@@ -123,11 +123,19 @@ struct q4w_tensor {
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
     uint64_t                bytes = 0;           // bytes the device holds (raw: the resident blocks; vec: 4 * n)
+    uint64_t                fitq_meta_bytes = 0; // FITQ per-device metadata bytes (slice descs, signs, perm/map)
     const float *           host_vec = nullptr;  // vec: the host copy
+    const q4_fitq_slice_desc * host_fitq = nullptr;  // T_FITQ: host slice descriptors (unique key per tensor)
     // filled by q4w_upload
     uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
+    q4_fitq_slice_desc *    dfitq  = nullptr;    // T_FITQ: device slice descriptors ([1] or [n_expert])
+
+    bool            is_fitq() const;
+    uint64_t        expert_size(size_t x) const;
+    const uint8_t * expert_host_src(size_t x) const;
+    uint64_t        max_expert_bytes() const;
 };
 
 struct q4w_options {
@@ -172,8 +180,10 @@ struct q4w_plan {
     uint64_t                host_bytes = 0;  // the PLE table and a host-side token embedding
     bool                    uploaded   = false;
 
-    std::deque<std::vector<float>>    host_vecs;  // the host copies of the vec tensors (stable addresses)
-    std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
+    std::deque<std::vector<float>>              host_vecs;  // the host copies of the vec tensors (stable addresses)
+    std::deque<std::vector<q4_fitq_slice_desc>> host_fitq;  // the host copies of T_FITQ slice descriptors
+    std::vector<uint64_t>                       max_alloc;  // per-device max allocation limit (0: no limit)
+    std::vector<std::pair<int, void *>>         allocs;     // device allocations of q4w_upload (dev, pointer)
 
     q4w_plan()                              = default;
     q4w_plan(q4w_plan &&)                   = default;

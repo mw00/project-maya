@@ -145,6 +145,19 @@ void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst) {
     }
 }
 
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst) {
+    if (t.fitq != nullptr) {
+        t.fitq->decode_row(row, dst);
+        if (t.has_scale) {
+            for (int32_t i = 0; i < t.head_dim; ++i) {
+                dst[i] = dst[i] * t.scale;
+            }
+        }
+        return;
+    }
+    q4_ple_decode(t, t.data + row * t.row_bytes, dst);
+}
+
 // ================================================================================================================
 // q4_row_index
 
@@ -568,12 +581,7 @@ void q4_ple_cache::gather(const uint32_t * rows, size_t n, float * dst, bool pre
         for (int64_t i = b; i < e; ++i) {
             float * out = dst + (size_t) i * (size_t) t_.head_dim;
             if (t_.fitq != nullptr && slots[(size_t) i] == direct) {
-                t_.fitq->decode_row(rows[i], out);
-                if (t_.has_scale) {
-                    for (int32_t k = 0; k < t_.head_dim; ++k) {
-                        out[k] = out[k] * t_.scale;
-                    }
-                }
+                q4_ple_decode_row(t_, rows[i], out);
             } else {
                 q4_ple_decode(t_, row_data(rows[i], slots[(size_t) i]), out);
             }

@@ -54,6 +54,14 @@ void        q4s_gdn_scan_fast(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_wy(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_out(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_check(sycl::queue & q);
+// FITQ 1.0 portable canonical launchers (sycl/q4s_fitq.cpp)
+void        q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                        const q4_gpu_caps * caps);
+void        q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                            const q4_gpu_caps * caps);
+void        q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                              const q4_gpu_caps * caps);
+void        q4s_fitq_check(sycl::queue & q);
 sycl::event q4s_selftest(sycl::queue & q, const q4a_selftest & a);
 
 namespace {
@@ -344,6 +352,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_fb_check(q);
                 q4s_decode_fast_check(q);
                 q4s_dec_mm_check(q);
+                q4s_fitq_check(q);
             });
             caps_.push_back(info(d).caps);
         }
@@ -352,6 +361,12 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         for (size_t d = 0; d < q8_.size(); ++d) {
             try {
                 release((int) d, q8_[d], q4_mem::device);
+            } catch (...) {
+            }
+        }
+        for (size_t d = 0; d < fitq_.size(); ++d) {
+            try {
+                release((int) d, fitq_[d], q4_mem::device);
             } catch (...) {
             }
         }
@@ -388,6 +403,20 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
     }
 
+    void reserve_fitq(int dev, uint64_t floats) override {
+        if ((size_t) dev >= fitq_.size()) {
+            fitq_.resize((size_t) dev + 1, nullptr);
+            fitq_n_.resize((size_t) dev + 1, 0);
+        }
+        if (fitq_n_[(size_t) dev] < floats) {
+            release(dev, fitq_[(size_t) dev], q4_mem::device);
+            fitq_[(size_t) dev]   = nullptr;
+            fitq_n_[(size_t) dev] = 0;
+            fitq_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
+            fitq_n_[(size_t) dev] = floats;
+        }
+    }
+
     void fb(const q4_launch & l, const q4a_fb & a) override {
         pf_x_valid_ = false;
         sycl::queue & q = queue(l); pf_span sp(q, PF_FB); q4s_run("fallback", [&] { q4s_fb_launch(q, a); });
@@ -398,6 +427,18 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
         sycl::queue & q = queue(l);
+        if (a.w.type == q4::T_FITQ) {
+            pf_x_valid_ = false;
+            pf_span sp(q, a.tiles != nullptr ? PF_GEMM_GROUP : (a.T > 8 ? PF_GEMM : PF_GEMV));
+            q4s_run("fitq_mm", [&] {
+                const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) a.w.n_in
+                                                          : (uint64_t) std::min<int32_t>(a.T, 64) * (uint64_t) a.w.n_in;
+                uint64_t       cap_f = 0;
+                float *        buf   = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_mm(q, a, buf, cap_f, &gpu_caps(l.dev));
+            });
+            return;
+        }
         // a prompt (T > 8) of a type G4's GEMM takes: the canonical GEMM (bit for bit the GEMV's column). The F16
         // and matrix-unit bodies are the A/B (MAYA_Q4_GPU_GEMM=f16|mma) and are chosen only when forced
         const int gemm_k = gemm_env();
@@ -690,6 +731,14 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
+            if (q4a_moe_gu_type(a) == q4::T_FITQ) {
+                const uint64_t min_f =
+                    (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 2 * a.n_ff);
+                uint64_t cap_f = 0;
+                float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_moe_up(q, a, buf, cap_f, &gpu_caps(l.dev));
+                return;
+            }
             if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_up_supported(a)) {
                 q4s_moef_iq_up(q, a);
                 return;
@@ -753,6 +802,14 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
+            if (a.down.type == q4::T_FITQ) {
+                const uint64_t min_f =
+                    (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + a.n_embd);
+                uint64_t cap_f = 0;
+                float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+                q4s_fitq_moe_down(q, a, buf, cap_f, &gpu_caps(l.dev));
+                return;
+            }
             if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_down_supported(a)) {
                 q4s_moef_iq_down(q, a);
                 return;
@@ -974,9 +1031,19 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return (size_t) dev < caps_.size() ? caps_[(size_t) dev] : empty;
     }
 
+    float * fitq_buf(int dev, uint64_t min_floats, uint64_t & out_cap) {
+        if ((size_t) dev >= fitq_.size() || fitq_n_[(size_t) dev] < min_floats) {
+            reserve_fitq(dev, min_floats);
+        }
+        out_cap = fitq_n_[(size_t) dev];
+        return fitq_[(size_t) dev];
+    }
+
     std::vector<q4_gpu_caps> caps_;
     std::vector<float *>     q8_;
     std::vector<uint64_t> q8_n_;
+    std::vector<float *>  fitq_;
+    std::vector<uint64_t> fitq_n_;
     std::vector<void *>   tc_;
     std::vector<size_t>   tc_n_;
     bool                  pf_x_valid_ = false;

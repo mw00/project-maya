@@ -65,6 +65,12 @@ class q4_dev_fb {
     // the device scratch of the fast path's quantised inputs, taken once at creation (no allocation inside a step):
     // floats for T_cap columns of the widest input; an mm that needs more throws
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
+    // the device scratch for FITQ input rotations and canonical/fast MoE temporaries (zero for GGUF models;
+    // allocated once at creation so decode steps stay graph-capturable even under --repeatable)
+    virtual void reserve_fitq(int dev, uint64_t floats) {
+        (void) dev;
+        (void) floats;
+    }
 };
 
 // The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is

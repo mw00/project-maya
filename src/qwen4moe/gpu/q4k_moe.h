@@ -554,6 +554,10 @@ Q4_DEV void q4k_moe_down_slots(const q4_item & it, unsigned char * lds, const q4
 // host side: the checks of every launch (before anything is queued), and the launchers
 
 inline bool q4a_moe_weight_ok(const q4_wdesc & w) {
+    if (w.type == q4::T_FITQ) {
+        return w.fitq != nullptr && w.n_in > 0 && (w.n_in & 15) == 0 && w.n_out > 0 && (w.n_out & 15) == 0 &&
+               (w.data != nullptr || w.experts != nullptr);
+    }
     int qk = 0, bytes = 0;
     return q4d_block_of(w.type, qk, bytes) && w.n_in > 0 && w.n_in % qk == 0 && w.n_out > 0 &&
            w.row_bytes == (uint64_t) (w.n_in / qk) * (uint64_t) bytes && (w.data != nullptr || w.experts != nullptr);

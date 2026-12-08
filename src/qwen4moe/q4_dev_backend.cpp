@@ -194,6 +194,22 @@ uint64_t fast_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
     return (uint64_t) ((f + 3) & ~(int64_t) 3) * (uint64_t) std::max<int64_t>(tc, 8 * k0);
 }
 
+uint64_t fitq_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
+    const int64_t max_k   = std::max<int64_t>(fast_n_in(hp), (int64_t) hp.n_embd);
+    int64_t       max_nff = hp.n_ff_shexp;
+    for (uint32_t f : hp.n_ff_exp) {
+        max_nff = std::max<int64_t>(max_nff, (int64_t) f);
+    }
+    const int64_t t_eff   = std::max<int64_t>(tc, 8);
+    const int64_t dense   = t_eff * max_k;
+    const int64_t t_chunk = std::min<int64_t>(t_eff, 64);
+    const int64_t slots   = t_chunk * std::max<int64_t>(k0, 1);
+    const int64_t moe_up  = slots * (max_k + 2 * max_nff);
+    const int64_t moe_dn  = slots * (max_nff + (int64_t) hp.n_embd);
+    const int64_t grp     = 64 * max_k;
+    return (uint64_t) std::max<int64_t>(std::max<int64_t>(dense, grp), std::max<int64_t>(moe_up, moe_dn)) + 1024ull;
+}
+
 class dev_backend final : public q4::backend {
   public:
     dev_backend(const q4::model & m, const q4::gpu_backend_options & opt, std::unique_ptr<q4_dev_ops> ops) :
@@ -1413,6 +1429,9 @@ class dev_backend final : public q4::backend {
         if (fast_mask_ != 0) {
             fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
+        if (m_.file().is_fitq()) {
+            fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+        }
         fixed += (64ull << 20);
         return fixed;
     }
@@ -1441,6 +1460,9 @@ class dev_backend final : public q4::backend {
         n.fixed += pt.kraw_need;
         if (fast_mask_ != 0) {
             n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+        }
+        if (m_.file().is_fitq()) {
+            n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
         n.fixed += (64ull << 20);
         return n;
@@ -2132,6 +2154,9 @@ class dev_backend final : public q4::backend {
             }
             if (fast_mask_ != 0) {
                 fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
+            }
+            if (m_.file().is_fitq()) {
+                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0));
             }
         }
         sync_all();

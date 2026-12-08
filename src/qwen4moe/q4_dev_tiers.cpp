@@ -90,7 +90,7 @@ uint64_t ring_bound(const q4::hparams & hp, const q4w_plan & q, int64_t t_cap) {
     std::vector<uint64_t> lb(q.n_planned, 0);
     for (const q4w_tensor & t : q.tensors) {
         if (t.experts && t.kind == q4w_kind::raw && t.layer >= 0 && (uint32_t) t.layer < q.n_planned) {
-            lb[(size_t) t.layer] += rup(t.expert_bytes, k_al);
+            lb[(size_t) t.layer] += rup(t.max_expert_bytes(), k_al);
         }
     }
     int64_t  n_max = 0;
@@ -247,9 +247,15 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     for (const q4w_tensor & t : p1.tensors) {
         if (t.experts && t.kind == q4w_kind::raw) {
             const uint64_t ne = (uint64_t) t.t->ne[2];
-            whole += t.slots ? ne * rup(t.expert_bytes, k_al) + rup(8 * ne, k_al) : rup(t.bytes, k_al);
-            slots += ne * rup(t.expert_bytes, k_al);
-            exact += ne * t.expert_bytes;
+            uint64_t       t_slots = 0, t_exact = 0;
+            for (size_t x = 0; x < (size_t) ne; ++x) {
+                const uint64_t sb = t.expert_size(x);
+                t_exact += sb;
+                t_slots += rup(sb, k_al);
+            }
+            whole += t.slots ? t_slots + rup(8 * ne, k_al) : rup(t.bytes, k_al);
+            slots += t_slots;
+            exact += t_exact;
             tabs += rup(8 * ne, k_al) + k_al;
         }
     }
@@ -362,8 +368,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     for (const q4w_tensor & t : p1.tensors) {
         if (t.experts && t.kind == q4w_kind::raw && t.dev >= 0 && t.dev < n_dev) {
             const uint64_t ne = (uint64_t) t.t->ne[2];
-            w_whole[(size_t) t.dev] += t.slots ? ne * rup(t.expert_bytes, k_al) + rup(8 * ne, k_al) : rup(t.bytes, k_al);
-            w_slots[(size_t) t.dev] += ne * rup(t.expert_bytes, k_al);
+            uint64_t       t_slots = 0;
+            for (size_t x = 0; x < (size_t) ne; ++x) {
+                t_slots += rup(t.expert_size(x), k_al);
+            }
+            w_whole[(size_t) t.dev] += t.slots ? t_slots + rup(8 * ne, k_al) : rup(t.bytes, k_al);
+            w_slots[(size_t) t.dev] += t_slots;
             w_tabs[(size_t) t.dev] += rup(8 * ne, k_al) + k_al;
         }
     }
@@ -520,14 +530,14 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         tb.t      = &t;
         tb.dev    = t.dev;
         tb.layer  = t.layer;
-        tb.eb     = t.expert_bytes;
+        tb.eb     = t.max_expert_bytes();
         tb.off    = layer_bytes_[(size_t) t.layer];
         tb.dtable = t.dtable;
         tb.addr.assign(n_expert_, nullptr);
         for (size_t x = 0; x < t.expert_ptrs.size() && x < n_expert_; ++x) {
             tb.addr[x] = t.expert_ptrs[x];
         }
-        layer_bytes_[(size_t) t.layer] += rup(t.expert_bytes, k_al);
+        layer_bytes_[(size_t) t.layer] += rup(t.max_expert_bytes(), k_al);
         by_table_[t.dtable] = tabs_.size();
         layer_tabs_[(size_t) t.layer].push_back(tabs_.size());
         tabs_.push_back(std::move(tb));
@@ -557,18 +567,25 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         size_t   chunk;  // its chunk
         uint64_t off;    // its offset there
     };
+    auto ex_ram_bytes = [&](uint32_t il, uint32_t e) -> uint64_t {
+        uint64_t sum = 0;
+        for (size_t ti : layer_tabs_[il]) {
+            sum += rup(tabs_[ti].t->expert_size(e), k_al);
+        }
+        return sum;
+    };
     std::vector<placed_t>                       placed;
     std::vector<std::pair<uint8_t *, uint64_t>> chunks;  // the RAM tier's pinned chunks, in hot order
     uint64_t                                    used = 0, cap = 0, left = 0;
     bool                                        pin_ok = true;
     for (uint32_t x : order) {
-        left += tier_[x] == q4w_tier::ram ? layer_bytes_[x / n_expert_] : 0;
+        left += tier_[x] == q4w_tier::ram ? ex_ram_bytes(x / n_expert_, x % n_expert_) : 0;
     }
     for (uint32_t x : order) {
         if (tier_[x] != q4w_tier::ram) {
             continue;
         }
-        const uint64_t eb = layer_bytes_[x / n_expert_];
+        const uint64_t eb = ex_ram_bytes(x / n_expert_, x % n_expert_);
         if (pin_ok && used + eb > cap) {
             const uint64_t want = std::max<uint64_t>(eb, std::min(k_chunk, left));
             try {
@@ -651,11 +668,14 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     std::vector<copy_job> jobs;
     for (const placed_t & p : placed) {
         const uint32_t il = p.x / n_expert_, e = p.x % n_expert_;
-        uint8_t *      at = chunks[p.chunk].first + p.off;
+        uint8_t *      at      = chunks[p.chunk].first + p.off;
+        uint64_t       sub_off = 0;
         for (size_t ti : layer_tabs_[il]) {
-            table & tb = tabs_[ti];
-            jobs.push_back({at + tb.off, tb.t->t->data + (uint64_t) e * tb.eb, tb.eb});
-            tb.addr[e] = at + tb.off;
+            table &        tb = tabs_[ti];
+            const uint64_t sb = tb.t->expert_size(e);
+            jobs.push_back({at + sub_off, tb.t->expert_host_src(e), sb});
+            tb.addr[e] = at + sub_off;
+            sub_off += rup(sb, k_al);
         }
     }
     for (const auto & c : chunks) {
@@ -817,8 +837,9 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         }
         uint8_t * slot = slot_[(size_t) best];
         for (size_t ti : layer_tabs_[(size_t) il]) {
-            table & tb = tabs_[ti];
-            jobs.push_back({slot + tb.off, tb.t->t->data + (uint64_t) e * tb.eb, tb.eb});
+            table &        tb = tabs_[ti];
+            const uint64_t sb = tb.t->expert_size((size_t) e);
+            jobs.push_back({slot + tb.off, tb.t->expert_host_src((size_t) e), sb});
             tb.addr[(size_t) e] = slot + tb.off;
             dirty[ti]           = 1;
         }
