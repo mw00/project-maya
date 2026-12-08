@@ -2530,14 +2530,15 @@ class dev_backend final : public q4::backend {
         const uint64_t v = tiers_->picks_vram(), o = tiers_->picks_other();
         std::fprintf(stderr,
                      "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s "
-                     "(%.3f s on the bus), %llu counted steps\n",
+                     "(%.3f s on the bus), %llu counted steps, lead factor %.0f\n",
                      when, v + o > 0 ? 100.0 * (double) v / (double) (v + o) : 100.0, (unsigned long long) v,
                      (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds(),
-                     tiers_->swap_bus_seconds(), (unsigned long long) use_steps_);
+                     tiers_->swap_bus_seconds(), (unsigned long long) use_steps_, tiers_->lead_factor());
+
     }
 
     void use_step(int64_t T) {
-        if (!swap_on_ || !tiers_ || tiers_->n_ram() == 0) {
+        if (!swap_on_ || !tiers_ || tiers_->n_ram() == 0 || use_paused_) {
             return;
         }
         const bool chunk = T > q4_sel_log_rows;  // a prompt chunk: its picks come as counts by expert
@@ -2655,6 +2656,10 @@ class dev_backend final : public q4::backend {
                              (unsigned long long) tiers_->swaps());
             }
             use_win_[0] = use_win_[1] = 0;
+        }
+        // whether the swaps pay, every two turns of a layer's experts through its picks
+        if (use_steps_ % std::max<uint64_t>(1, every / 8) == 0) {
+            tiers_->judge();
         }
         if (use_steps_ % every == 0) {
             tiers_->cool();
@@ -2832,6 +2837,14 @@ class dev_backend final : public q4::backend {
         lane_times                 r;
         const q4::backend_counters keep = counters_;
         int32_t                    seq  = -1;
+        // placement stands still while the two sides are compared: every pass sees the same experts in VRAM, and
+        // the measured text does not count as use
+        struct pause {
+            bool & on;
+            bool   was;
+            explicit pause(bool & f) : on(f), was(f) { on = true; }
+            ~pause() { on = was; }
+        } hold(use_paused_);
         try {
             seq = seq_new();
             std::vector<int32_t>  toks;
@@ -2868,6 +2881,16 @@ class dev_backend final : public q4::backend {
             }
         }
         counters_ = keep;
+        if (swap_on_) {  // the measured steps' picks leave the log unread
+            try {
+                for (dev_part & pt : parts_) {
+                    ops_->fill(pt.L, q4_dev_forward_sel_log(pt.f), 0xff,
+                               (size_t) (q4_dev_forward_sel_log_ints(m_) + q4_dev_forward_sel_chunk_ints(m_, Tc_)) *
+                                   sizeof(int32_t));
+                }
+            } catch (...) {
+            }
+        }
         return r;
     }
 
@@ -3054,9 +3077,12 @@ class dev_backend final : public q4::backend {
         for (const dev_part & pt : parts_) {
             gpu_key += (gpu_key.empty() ? "" : "+") + pt.di.name;
         }
-        const std::string model_key = opt_.cal_model.empty() ? std::string("model") : opt_.cal_model;
-        const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key + "|" + share_key + "|" + cores_key +
-                                      "|" + win_key;
+        // The store keeps one record a model key: the RAM share, the cores and the window are part of the key here, so
+        // that starts which differ in them (drafting on and off place a different share) each keep their record
+        // instead of measuring again in turn.
+        const std::string model_key = (opt_.cal_model.empty() ? std::string("model") : opt_.cal_model) + "#ram" +
+                                      share_key + "c" + cores_key + "w" + win_key;
+        const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key;
         static std::mutex                                         mu;
         static std::map<std::string, std::pair<std::string, int>> decided;  // this process: the sides, the threads
         const auto apply = [&](const std::string & sides, int threads) {
@@ -3895,7 +3921,7 @@ class dev_backend final : public q4::backend {
     std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
     std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
     // experts placed by use (use_step)
-    bool                             swap_on_ = false;
+    bool                             swap_on_ = false, use_paused_ = false;
     std::string                      use_note_;
     std::vector<int32_t>             sel_host_, chunk_host_;
     std::chrono::steady_clock::time_point use_last_ = std::chrono::steady_clock::now();

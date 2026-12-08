@@ -733,6 +733,9 @@ void q4_expert_tiers::note_picks(int il, const int32_t * sel, int64_t n) {
         ++counts_[x];
         heat_[x] += 1.0f;
         ++picks_[tier_[x] == q4w_tier::vram ? 0 : 1];
+        if (!moved_.empty() && moved_[x] != 0) {
+            gain_ += (moved_[x] & 1) ? 1 : -1;
+        }
     }
 }
 
@@ -752,7 +755,32 @@ void q4_expert_tiers::note_counts(int il, const int32_t * per_expert, int64_t n_
         counts_[x] += (uint64_t) per_expert[e];
         heat_[x] += (float) per_expert[e];
         picks_[tier_[x] == q4w_tier::vram ? 0 : 1] += (uint64_t) per_expert[e];
+        if (!moved_.empty() && moved_[x] != 0) {
+            gain_ += (moved_[x] & 1) ? per_expert[e] : -per_expert[e];
+        }
     }
+}
+
+void q4_expert_tiers::judge() {
+    if (moved_.empty()) {
+        return;
+    }
+    const uint64_t n = moves_[0] + moves_[1];
+    if (n > 0) {
+        const double cost = swaps_ > 0 && upload_s_ > 0.0 ? std::max(1.0, swap_s_ / upload_s_) : 2.0;
+        const double per  = (double) gain_ / (double) n;  // picks won a swap, over about a period and a half
+        if (per < cost) {
+            lead_mult_ = std::min(lead_mult_ * 2.0, 1024.0);
+        } else if (per > 4.0 * cost) {
+            lead_mult_ = std::max(1.0, lead_mult_ * 0.5);
+        }
+    }
+    for (uint8_t & m : moved_) {
+        m = m == 1 ? 3 : (m == 2 ? 4 : 0);
+    }
+    gain_     = 0;
+    moves_[1] = moves_[0];
+    moves_[0] = 0;
 }
 
 void q4_expert_tiers::cool() {
@@ -829,6 +857,12 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
             v->layers[(size_t) ib].expert_tier[b] = q4w_tier::ram;
         }
     }
+    if (moved_.empty()) {
+        moved_.assign(tier_.size(), 0);
+    }
+    moved_[xa] = 1;
+    moved_[xb] = 2;
+    ++moves_[0];
     ++swaps_;
     upload_s_ += upload;
     swap_s_ += std::chrono::duration<double>(clk::now() - t0).count();
@@ -842,7 +876,8 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
     }
     // what a swap costs in picks: its measured time over the time the bus takes for one expert (the bus part of a
     // swap is exactly one expert's bytes). Before the first swap: 2, a swap being one upload and one copy in RAM.
-    const double ratio = swaps_ > 0 && upload_s_ > 0.0 ? std::max(1.0, swap_s_ / upload_s_) : 2.0;
+    // times the factor judge() has learned: how much more than its plain cost a swap has had to promise to pay
+    const double ratio = (swaps_ > 0 && upload_s_ > 0.0 ? std::max(1.0, swap_s_ / upload_s_) : 2.0) * lead_mult_;
     const size_t x0    = (size_t) il * n_expert_;
     const auto   t0    = clk::now();
     int          done  = 0;

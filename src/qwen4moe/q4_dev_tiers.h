@@ -161,6 +161,13 @@ class q4_expert_tiers {
     void     note_counts(int il, const int32_t * per_expert, int64_t n_expert);  // a prompt chunk's picks, by expert
     int      rebalance(const q4_launch & l, int il, const int32_t * sel, int64_t n, double budget_s);
     void     cool();
+    // judge       whether the last swaps paid: the picks that hit VRAM because an expert was moved in, less the picks
+    //             that missed because its partner was moved out, against what the swaps cost in picks. When they did
+    //             not pay, the lead a swap needs is doubled; when they paid several times over, it is halved (never
+    //             below the plain cost). The caller's rhythm; a model whose VRAM is too small for its conversation
+    //             would otherwise keep trading experts that are about equally used.
+    void     judge();
+    double   lead_factor() const { return lead_mult_; }
     uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
     uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
     uint64_t swaps() const { return swaps_; }
@@ -226,6 +233,11 @@ class q4_expert_tiers {
     bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
     bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);
     std::vector<float>                    heat_;        // [n_planned * n_expert] recent use
+    std::vector<uint8_t>                  moved_;       // [same] 0; 1, 2: moved in, out since the last judge; 3, 4:
+                                                        // the same, in the period before
+    int64_t                               gain_ = 0;    // picks won less picks lost by the moves marked
+    uint64_t                              moves_[2] = {0, 0};  // swaps of this period, of the one before
+    double                                lead_mult_ = 1.0;
     std::vector<uint8_t>                  swap_tmp_;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
