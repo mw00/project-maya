@@ -48,6 +48,8 @@
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
+#define DS4_MISS_STREAM_SIDECAR 1
+#include "ds4_miss_stream.inc"   // (DS4_MISS_STREAM: some CPU-lane experts of a request on a helper GPU)
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/f16_bits.hpp"
@@ -1769,6 +1771,69 @@ struct Model::Impl {
     std::atomic<bool> hr_tab_rec{true};    // the last 'tables' job has run (recorded hr_tab_ev); false while queued
     std::vector<int> hr_tables;      // (hq_mu) the layers whose hr_mirror the next 'tables' job copies
     std::thread helper_th;
+    // DS4_MISS_STREAM=1 (off by default; ds4_miss_stream.inc): a request's CPU-lane experts that have a pinned RAM copy
+    // split between the CPU lane and a helper GPU (DS4_MISS_STREAM_HELPER: its place in the helpers' list, else the
+    // newest architecture), which copies each over its link into a transient VRAM slot and computes it there - by the
+    // fixed costs DS4_MISS_STREAM_CPU_MS / _GPU_MS, from DS4_MISS_STREAM_MIN (2) distinct experts on; _FORCE=1: all of
+    // them (tests).  The sums are the GPU's, not the CPU lane's: not bit for bit.  A job that does not end cleanly in
+    // kMissWaitMs: the CPU lane computes its experts, no more jobs, and (ms_busy) no RAM-tier slot changes its expert
+    // and no RAM copy is freed, since a copy still under way may read them
+    // DS4_MISS_STREAM=<n> | all: up to kMaxMsLinks helpers at once, a link each (its own state, worker and split cost;
+    // DS4_MISS_STREAM_HELPER=<i>[,<i>..]: these helpers in this order, DS4_MISS_STREAM_GPU_MS=<ms>[,<ms>..]: a link each).
+    // A link whose job does not end cleanly stops alone; the others and the CPU lane go on (ms_busy: any of them)
+    static constexpr int kMaxMsLinks = 4;
+    struct MsLink {
+        std::shared_ptr<ds4_miss_stream::State> S;
+        std::thread th;
+        int helper = -1;       // its place in hlp
+        double gpu_ms = 0.42;  // the split's cost of an expert on it
+        double fixed_ms = 0.0; // ... and of a job on it before its first expert (DS4_MISS_STREAM_FIXED_MS)
+        std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i): the request's picks it took
+        unsigned seq = 0, tmask = 0;
+        bool sent = false;     // the request has a job on it
+        double wait_ms = 0.0;
+    };
+    // DS4_MISS_STREAM_STATS=<n>: the links' counts said every n jobs (1: every 1000) - a run that is killed never
+    // reaches the end's; they are said when a job does not answer, whatever this is
+    int ms_stats_n = 0;
+    // DS4_MISS_STREAM_SLOTS=<n> (6; 2 .. 8): a link's transient weight slots - its copy engine runs that many experts
+    // ahead of its kernels, which share the GPU with the helper's own.  Past two, only out of VRAM that is free
+    // beyond kMissHeadroom: a GPU short of it gets fewer, said
+    int ms_slots = 6;
+    static constexpr size_t kMissHeadroom = (size_t) 256 << 20;
+    void ms_stats_say() const {
+        for (const MsLink& lk : ms_links) {
+            const ds4_miss_stream::State& S = *lk.S;
+            const uint64_t jobs = S.stat_layers.load();
+            // (avg_job_ms: the worker's time in a job, from taking it to its end on the device; ms_per_exp: that
+            //  an expert; avg_wait_ms: what the service thread still waited after its own part)
+            const uint64_t ge = S.stat_gpu_exp.load();
+            const double job_ms = (double) S.stat_job_ns.load() / 1e6;
+            std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d] stats: layers=%llu gpu_exp=%llu fallbacks=%llu "
+                                 "avg_job_ms=%.3f ms_per_exp=%.3f avg_wait_ms=%.3f slots=%d%s\n",
+                         lk.helper, S.dev_id, (unsigned long long) jobs, (unsigned long long) ge,
+                         (unsigned long long) S.stat_fallbacks.load(), jobs > 0 ? job_ms / (double) jobs : 0.0,
+                         ge > 0 ? job_ms / (double) ge : 0.0, jobs > 0 ? lk.wait_ms / (double) jobs : 0.0,
+                         S.ring_n,
+                         S.busy.load() ? " (takes no more jobs)" : "");
+            if (S.busy.load())   // (the job it stopped at: whether its worker ever came back)
+                std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d]: its last job %s %s\n", lk.helper, S.dev_id,
+                             S.done.load(std::memory_order_acquire) == lk.seq ? "ended, at" : "has not ended: at",
+                             ds4_miss_stream::stage_name(S.stage.load(std::memory_order_relaxed)));
+        }
+        std::fprintf(stderr, "ds4: miss-stream stats: layers=%llu cpu_exp=%llu links=%zu\n",
+                     (unsigned long long) ms_stat_layers, (unsigned long long) ms_stat_cpu_exp, ms_links.size());
+    }
+    std::vector<MsLink> ms_links;   // (set at load before the service thread starts, then its alone)
+    int ms_want = 0, ms_min = 2, ms_force = 0;
+    double ms_cpu_ms = 0.25;
+    std::vector<double> ms_gpu_ms, ms_fixed_ms;   // (ms_take: the links that take jobs)
+    std::atomic<bool> ms_busy{false};
+    bool ms_keep = false;   // (the end) a link busy: the RAM copies stay
+    static constexpr double kMissWaitMs = 5000.0;
+    static constexpr size_t kMissReserve = (size_t) 64 << 20;   // off its helper's pool: the slots and scratch
+    std::vector<ds4_miss_stream::SplitEntry> ms_ent;
+    uint64_t ms_stat_layers = 0, ms_stat_cpu_exp = 0;
     // DS4_WARM_CAP_GB=<n>: the load's host share of the experts - read ahead into the page cache, or copied - at most n GB
     // (with DS4_HELPER required: the pool, this and the margin are the run's budget, named, not what RAM looks free)
     double warm_cap = -1;
@@ -2592,6 +2657,7 @@ struct Model::Impl {
         hr_cv.notify_all();
         if (hr_th.joinable()) hr_th.join();
         if (hr_busy.load()) helper_keep = true;   // (a copy that did not finish: its stage and the pool stay)
+        ms_close();   // (DS4_MISS_STREAM: its worker ends, or is left with its own memory - ms_keep)
         helper_close();   // (before any memory its stream reads or writes goes: the requests, its flags and answers)
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
@@ -2621,7 +2687,8 @@ struct Model::Impl {
         if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
             for (auto& c : chunks)
                 if (c) c->io.reset();
-        for (size_t i = 0; i < ram_chunks.size(); ++i) {
+        // (a copy out of them that never ended - a recent slot's fill, DS4_MISS_STREAM's - may still read them)
+        for (size_t i = 0; !(helper_keep || ms_keep) && i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
@@ -4146,6 +4213,7 @@ struct Model::Impl {
                                      "the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE)%s\n",
                              route_fuse_win ? "; a decode window's rows too (DS4_ROUTE_FUSE=2)" : "");
         }
+        if (helper_cfg() && !ms_config(err)) return false;   // (before the pools: its room off its helper's)
         if (helper_cfg() && !helper_open(err)) return false;
         if (helper_shared) {
             for (Dev& d : devs) if (d.id == hlp[0].id) {
@@ -5402,6 +5470,7 @@ struct Model::Impl {
             if (helper_n > 0 && !rh_lead && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
+            ms_open();   // (DS4_MISS_STREAM: before the service thread, which uses it)
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
             service = std::thread([this, core] {
                 if (core >= 0) pin_self(core);
@@ -13080,6 +13149,7 @@ struct Model::Impl {
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
+        if (ms_busy.load(std::memory_order_acquire)) return;   // (DS4_MISS_STREAM: a copy may still read a slot)
         std::vector<CSwap> rd;
         {
             std::lock_guard<std::mutex> lk(cs_mu);
@@ -13110,7 +13180,7 @@ struct Model::Impl {
                 cs_q.pop_front();
             }
             const Layer& l = L[(size_t) c.layer];
-            bool ok = true;
+            bool ok = !ms_busy.load(std::memory_order_acquire);   // (never switched in then: nothing read)
             for (int r = 0; r < 3 && ok; ++r) {
                 const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                 for (int X = 0; X < NH && ok; ++X)
@@ -13123,6 +13193,12 @@ struct Model::Impl {
         }
     }
     void swap_tick(int T) {
+        // (DS4_MISS_STREAM, a job that never ended: its copies may still read the RAM copies their experts had - no
+        //  slot changes its expert from now on, no new move starts; the recent slots only read them)
+        if (ms_busy.load(std::memory_order_acquire)) {
+            for (Layer& l : L) l.cpu_hits.clear();   // (cache_queue's to take: not kept for good)
+            return;
+        }
         if (copy_swap && copy_mode) {
             cs_switch();
             cs_since += T;
@@ -13165,6 +13241,7 @@ struct Model::Impl {
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
+        if (ms_busy.load(std::memory_order_acquire)) return;   // (cache_drain's too: the moves land, none switches)
         std::vector<Swap> ready;
         std::vector<RamSwap> rready;
         {
@@ -16477,6 +16554,379 @@ struct Model::Impl {
 
     // (after the service thread) its stream's work done before its memory goes - a take still waiting on a request no
     // device publishes ends on the quit flag; one that still does not finish: the memory kept, the process ends with it
+    // ---- DS4_MISS_STREAM (ds4_miss_stream.inc)
+    // (load, before helper_open) its settings and its links' helpers - DS4_MISS_STREAM=<n> | all: the n newest
+    // architectures of them (the most SMs first among equals), or DS4_MISS_STREAM_HELPER's list as given; each one's
+    // pool kMissReserve smaller, so its slots and scratch fit
+    bool ms_config(std::string& err) {
+        const char* v = ds4_env("DS4_MISS_STREAM");
+        const bool all = v != nullptr && std::strcmp(v, "all") == 0;
+        ms_want = all ? kMaxMsLinks : v != nullptr ? std::clamp(std::atoi(v), 0, kMaxMsLinks) : 0;
+        if (!ms_want) return true;
+        if (const char* m = ds4_env("DS4_MISS_STREAM_MIN")) ms_min = std::clamp(std::atoi(m), 1, kWin * kPicks);
+        if (const char* f = ds4_env("DS4_MISS_STREAM_FORCE")) ms_force = std::atoi(f) != 0;
+        if (const char* f = ds4_env("DS4_MISS_STREAM_SLOTS")) ms_slots = std::clamp(std::atoi(f), 2, ds4_miss_stream::kMaxRing);
+        if (const char* f = ds4_env("DS4_MISS_STREAM_STATS")) {
+            const int n = std::atoi(f);
+            ms_stats_n = n == 1 ? 1000 : std::max(0, n);
+        }
+        if (const char* c = ds4_env("DS4_MISS_STREAM_CPU_MS")) ms_cpu_ms = std::atof(c);
+        if (!(ms_cpu_ms > 0.0)) {
+            err = "DS4_MISS_STREAM_CPU_MS: a positive time in ms";
+            return false;
+        }
+        auto list = [](const char* s) {   // (a comma list's fields)
+            std::vector<std::string> out;
+            for (std::string f; s != nullptr;) {
+                const char* c = std::strchr(s, ',');
+                out.push_back(c != nullptr ? std::string(s, c) : std::string(s));
+                s = c != nullptr ? c + 1 : nullptr;
+            }
+            return out;
+        };
+        struct Cand {
+            int h, major, minor, sms;
+        };
+        std::vector<Cand> cand;
+        for (size_t i = 0; i < hlp.size(); ++i) {
+            cudaDeviceProp pr{};
+            if (hlp[i].id < 0 || cudaGetDeviceProperties(&pr, hlp[i].id) != cudaSuccess || pr.integrated) continue;
+            cand.push_back({(int) i, pr.major, pr.minor, pr.multiProcessorCount});
+        }
+        (void) cudaGetLastError();
+        std::vector<Cand> take;
+        if (const char* h = ds4_env("DS4_MISS_STREAM_HELPER"); h != nullptr && std::atoi(h) >= 0) {
+            for (const std::string& f : list(h)) {
+                char* end = nullptr;
+                const long x = std::strtol(f.c_str(), &end, 10);
+                if (f.empty() || *end != 0 || x < 0 || x >= (long) hlp.size()) {
+                    err = std::string("DS4_MISS_STREAM_HELPER=") + h + ": places in the helpers' list, 0 .. " +
+                          std::to_string(hlp.size() - 1);
+                    return false;
+                }
+                bool dup = false;
+                for (const Cand& c : take) dup = dup || c.h == (int) x;
+                for (const Cand& c : cand)
+                    if (!dup && c.h == (int) x && (int) take.size() < kMaxMsLinks) take.push_back(c);
+            }
+        } else {
+            std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+                return std::tie(b.major, b.minor, b.sms) < std::tie(a.major, a.minor, a.sms);
+            });
+            for (const Cand& c : cand)
+                if ((int) take.size() < ms_want) take.push_back(c);
+        }
+        if (take.empty()) {
+            std::fprintf(stderr, "ds4: miss-stream off: no helper GPU for it (DS4_MISS_STREAM)\n");
+            ms_want = 0;
+            return true;
+        }
+        const std::vector<std::string> gm = list(ds4_env("DS4_MISS_STREAM_GPU_MS"));
+        // DS4_MISS_STREAM_FIXED_MS=<ms>[,<ms>..] (0): what a job on a link costs whatever it holds - its rows in, its
+        // sums out, the worker's wake - so the split does not give a link one expert that the CPU lane would have
+        // finished sooner (ds4_miss_stream.inc's split)
+        const std::vector<std::string> fm = list(ds4_env("DS4_MISS_STREAM_FIXED_MS"));
+        for (size_t k = 0; k < take.size(); ++k) {
+            const int arch = take[k].major * 10 + take[k].minor;
+            double g_ms = arch >= 120 ? 0.42 : arch >= 80 ? 0.60 : 1.60;
+            if (!gm.empty()) {   // (one time: every link's; else a link's own, the list's last for the rest)
+                g_ms = std::atof(gm[std::min(k, gm.size() - 1)].c_str());
+                if (!(g_ms > 0.0)) {
+                    err = "DS4_MISS_STREAM_GPU_MS: positive times in ms, one or a link each";
+                    return false;
+                }
+            }
+            double f_ms = 0.0;
+            if (!fm.empty()) {
+                const std::string& fs = fm[std::min(k, fm.size() - 1)];
+                char* end = nullptr;
+                f_ms = std::strtod(fs.c_str(), &end);
+                if (fs.empty() || *end != 0 || !(f_ms >= 0.0)) {
+                    err = "DS4_MISS_STREAM_FIXED_MS: times in ms, 0 or more, one or a link each";
+                    return false;
+                }
+            }
+            MsLink lk;
+            lk.helper = take[k].h;
+            lk.gpu_ms = g_ms;
+            lk.fixed_ms = f_ms;
+            ms_links.push_back(std::move(lk));
+            HelperCtx& H = hlp[(size_t) take[k].h];
+            if (!helper_shared && H.cap > 2 * kMissReserve) H.cap = (H.cap - kMissReserve) & ~(size_t) 255;
+        }
+        return true;
+    }
+    // (load, the experts placed, before the service thread) each link's streams and buffers on its helper, then its
+    // worker; what a link needs missing: said, and that link off
+    void ms_open() {
+        if (!ms_want) return;
+        size_t maxb = 0;
+        for (const Layer& l : L)
+            if (l.lay.fmt == gg::kFmtMXFP4 && l.nm == 1 && l.n_cls <= 1) maxb = std::max(maxb, align256(l.blob));
+        // (the layouts its layers' experts come in: one of each kernel choice - the format and each role's type)
+        std::vector<const Layer*> kinds;
+        for (const Layer& l : L) {
+            if (l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.n_cls > 1) continue;
+            bool seen = false;
+            for (const Layer* k : kinds)
+                seen = seen || (std::memcmp(k->lay.gg_type, l.lay.gg_type, sizeof l.lay.gg_type) == 0 &&
+                                std::memcmp(k->lay.k2, l.lay.k2, sizeof l.lay.k2) == 0 && k->lay.cb == l.lay.cb);
+            if (!seen) kinds.push_back(&l);
+        }
+        std::vector<MsLink> made;
+        for (MsLink& lk : ms_links) {
+            std::string why;
+            if (!pk.gguf || !copy_mode || NH != 1 || rh_lead || rh_serve || maxb == 0 || g.dim > kMaxDim)
+                why = "it takes a GGUF's experts copied into RAM on one node (copy mode), helpers of this engine";
+            else
+                lk.S = ds4_miss_stream::open(hlp[(size_t) lk.helper].id, lk.helper, maxb, g.dim, g.ff, why, ms_slots,
+                                             kMissHeadroom);
+            if (lk.S == nullptr) {
+                std::fprintf(stderr, "ds4: miss-stream off on helper %d: %s\n", lk.helper, why.c_str());
+                continue;
+            }
+            // (every kernel its jobs launch, once, now: a first launch beside the helper's waiting take kernel would
+            //  not end under CUDA's lazy module loading - ds4_miss_stream.inc's warm)
+            bool warmed = true;
+            for (const Layer* k : kinds) warmed = warmed && ds4_miss_stream::warm(*lk.S, k->lay, g.dim, g.ff, g.lim);
+            if (!warmed) {
+                std::fprintf(stderr, "ds4: miss-stream off on helper %d: its kernels' first launches did not go in\n",
+                             lk.helper);
+                ds4_miss_stream::release(*lk.S);
+                continue;
+            }
+            lk.picks.reserve((size_t) kWin * kPicks);
+            lk.S->job.exps.reserve((size_t) kWin * kPicks);
+            made.push_back(std::move(lk));
+        }
+        ms_links = std::move(made);
+        ms_ent.reserve((size_t) kWin * kPicks);
+        for (size_t k = 0; k < ms_links.size(); ++k) {
+            MsLink& lk = ms_links[k];
+            char short_of[96] = "";
+            if (lk.S->ring_n < ms_slots)
+                std::snprintf(short_of, sizeof short_of, " (of %d asked: its free VRAM past %.0f MiB)", ms_slots,
+                              (double) kMissHeadroom / 1048576.0);
+            std::fprintf(stderr, "ds4: miss-stream on helper %d (GPU %d), %dx%.1f MiB%s, min=%d, force=%d (cpu %.2f ms, gpu "
+                                 "%.2f ms an expert, fixed=%.2f ms a job; link %zu of %zu; warmed %zu kernel tuples; "
+                                 "DS4_MISS_STREAM)\n",
+                         lk.helper, lk.S->dev_id, lk.S->ring_n, (double) maxb / 1048576.0, short_of, ms_min, ms_force,
+                         ms_cpu_ms, lk.gpu_ms, lk.fixed_ms, k + 1, ms_links.size(), kinds.size());
+            lk.th = std::thread(ds4_miss_stream::worker, lk.S);
+        }
+    }
+    // (the end, the service thread joined) the counts; each link's worker joined and its memory freed - or, after a
+    // job of its that never ended, the worker left with the memory it owns (nothing of the engine's:
+    // ds4_miss_stream.inc) and the RAM copies kept (ms_keep)
+    void ms_close() {
+        if (ms_links.empty()) return;
+        uint64_t gpu_exp = 0, fallbacks = 0;
+        for (MsLink& lk : ms_links) {
+            ds4_miss_stream::State& S = *lk.S;
+            const uint64_t jobs = S.stat_layers.load();
+            gpu_exp += S.stat_gpu_exp.load();
+            fallbacks += S.stat_fallbacks.load();
+            const double job_ms = (double) S.stat_job_ns.load() / 1e6;
+            std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d] stats: layers=%llu gpu_exp=%llu fallbacks=%llu "
+                                 "avg_job_ms=%.3f ms_per_exp=%.3f avg_wait_ms=%.3f slots=%d\n",
+                         lk.helper, S.dev_id, (unsigned long long) jobs, (unsigned long long) S.stat_gpu_exp.load(),
+                         (unsigned long long) S.stat_fallbacks.load(), jobs > 0 ? job_ms / (double) jobs : 0.0,
+                         S.stat_gpu_exp.load() > 0 ? job_ms / (double) S.stat_gpu_exp.load() : 0.0,
+                         jobs > 0 ? lk.wait_ms / (double) jobs : 0.0, S.ring_n);
+            {
+                std::lock_guard<std::mutex> g_(S.mu);
+                S.quit = true;
+            }
+            S.cv.notify_all();
+            if (S.busy.load()) {
+                ms_keep = true;
+                if (lk.th.joinable()) lk.th.detach();
+            } else {
+                if (lk.th.joinable()) lk.th.join();
+                ds4_miss_stream::release(S);
+            }
+            lk.S.reset();
+        }
+        std::fprintf(stderr, "ds4: miss-stream stats: layers=%llu gpu_exp=%llu cpu_exp=%llu fallbacks=%llu links=%zu\n",
+                     (unsigned long long) ms_stat_layers, (unsigned long long) gpu_exp,
+                     (unsigned long long) ms_stat_cpu_exp, (unsigned long long) fallbacks, ms_links.size());
+        ms_links.clear();
+    }
+    // (the service thread, a request's CPU-lane picks sorted by expert) the experts the split gives the links that
+    // still answer: out of `picks` into their link's, their rows and RAM copies into its job, the jobs to the
+    // workers - all at once.  false: none
+    bool ms_take(const Layer& l, const Req& r, int T, std::vector<std::pair<int, int>>& picks) {
+        for (MsLink& lk : ms_links) lk.sent = false;
+        if (!copy_mode || !cp_dma || NH != 1 || l.ram.empty() || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.n_cls > 1 ||
+            T > ds4_miss_stream::kJobRows || (lane_par && lane_par_layer(l)) || (store && store->covers(l.il)))
+            return false;
+        int act[kMaxMsLinks], na = 0;   // (the links that take jobs: the split's)
+        ms_gpu_ms.clear();
+        ms_fixed_ms.clear();
+        for (size_t k = 0; k < ms_links.size(); ++k) {
+            MsLink& lk = ms_links[k];
+            if (lk.S->busy.load(std::memory_order_relaxed) || align256(l.blob) > lk.S->buf_bytes) continue;
+            act[na++] = (int) k;
+            ms_gpu_ms.push_back(lk.gpu_ms);
+            ms_fixed_ms.push_back(lk.fixed_ms);
+            lk.S->job.exps.clear();
+            lk.picks.clear();
+            lk.tmask = 0;
+        }
+        if (na == 0) return false;
+        ms_ent.clear();
+        for (size_t a = 0; a < picks.size();) {   // (an expert once, whatever its rows: the CPU lane's entries split it)
+            size_t b = a;
+            while (b < picks.size() && picks[b].first == picks[a].first) ++b;
+            const int e = picks[a].first;
+            ms_ent.push_back({(int) (b - a), l.ram[(size_t) e] >= 0 && b - a <= (size_t) ds4_miss_stream::kRows &&
+                                                 !(l.hr_n > 0 && hr_filling(l, e))});
+            a = b;
+        }
+        const std::vector<int> to = ds4_miss_stream::split(ms_ent, ms_gpu_ms, ms_cpu_ms, ms_min, ms_force != 0,
+                                                           ms_fixed_ms);
+        size_t keep = 0, a = 0, n_gpu = 0;
+        for (size_t q = 0; q < ms_ent.size(); ++q) {
+            const size_t b = a + (size_t) ms_ent[q].rows;
+            if (to[q] < 0) {
+                for (; a < b; ++a) picks[keep++] = picks[a];
+                continue;
+            }
+            MsLink& lk = ms_links[(size_t) act[to[q]]];
+            ds4_miss_stream::ExpItem ex;
+            const uint8_t* from = ram_part[(size_t) l.ram[(size_t) picks[a].first]][0];
+            for (int q3 = 0; q3 < 3; ++q3) ex.src[q3] = from + cp_lay[(size_t) l.il][(size_t) q3];
+            ex.n_tok = 0;
+            for (; a < b; ++a) {
+                const int t = picks[a].second / kPicks, i = picks[a].second % kPicks;
+                ex.tok[ex.n_tok] = t;
+                ex.w[ex.n_tok++] = r.w[t][i];
+                lk.tmask |= 1u << t;
+                lk.picks.push_back(picks[a]);
+            }
+            lk.S->job.exps.push_back(ex);
+            ++n_gpu;
+        }
+        picks.resize(keep);
+        ms_stat_cpu_exp += ms_ent.size() - n_gpu;
+        if (n_gpu == 0) return false;
+        ++ms_stat_layers;
+        if (ms_stats_n > 0 && ms_stat_layers % (uint64_t) ms_stats_n == 0) ms_stats_say();
+        const size_t D = (size_t) g.dim;
+        for (int k = 0; k < na; ++k) {
+            MsLink& lk = ms_links[(size_t) act[k]];
+            ds4_miss_stream::State& S = *lk.S;
+            ds4_miss_stream::Job& j = S.job;
+            if (j.exps.empty()) continue;
+            j.T = T;
+            j.dim = g.dim;
+            j.ff = g.ff;
+            j.limit = g.lim;
+            j.lay = l.lay;
+            for (int q3 = 0; q3 < 3; ++q3) j.role_bytes[q3] = mx_part_bytes(l, q3);
+            // (each expert's rows, after one another, into the link's own pinned buffer: the request's slot is the
+            //  ring's again once it is answered, and the device rounds and computes these rows alone)
+            j.rows = 0;
+            for (ds4_miss_stream::ExpItem& ex : j.exps) {
+                ex.off = j.rows;
+                for (int n = 0; n < ex.n_tok; ++n)
+                    std::memcpy(S.hx + (size_t) (ex.off + n) * D, r.x[ex.tok[n]], D * sizeof(float));
+                j.rows += ex.n_tok;
+            }
+            S.stat_layers.fetch_add(1, std::memory_order_relaxed);
+            S.stat_gpu_exp.fetch_add(j.exps.size(), std::memory_order_relaxed);
+            lk.seq = ds4_miss_stream::submit(S);
+            lk.sent = true;
+        }
+        return true;
+    }
+    // (the service thread, after its own part of the request) each link's sums waited for - kMissWaitMs for them all -
+    // and added into the answer; a link with no clean answer by then: busy for good (ms_busy: the RAM tier's guards),
+    // and its picks on the CPU lane now (as a helper's that failed) - the other links go on
+    void ms_answer(const Layer& l, const Req& r, Resp& rp, int T, std::vector<Ent>& ents) {
+        const size_t D = (size_t) g.dim;
+        const double t0 = now_ms();
+        for (MsLink& lk : ms_links) {
+            if (!lk.sent) continue;
+            ds4_miss_stream::State& S = *lk.S;
+            bool ok = true;
+            for (unsigned n = 0; S.done.load(std::memory_order_acquire) != lk.seq; ++n) {
+                if ((n & 1023) == 0 && now_ms() - t0 > kMissWaitMs) {
+                    ok = false;
+                    break;
+                }
+                cpu_relax();
+            }
+            ok = ok && S.ok.load(std::memory_order_relaxed);
+            lk.wait_ms += now_ms() - t0;
+            if (ok) {   // (the job is the worker's no more: each expert's rows added into their tokens' sums)
+                for (const ds4_miss_stream::ExpItem& ex : S.job.exps)
+                    for (int n = 0; n < ex.n_tok; ++n) {
+                        const int t = ex.tok[n];
+                        const float* y = S.hout + (size_t) (ex.off + n) * D;
+                        float* o = rp.part[t];
+                        if (rp.cpu[t])
+                            for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                        else
+                            for (size_t e = 0; e < D; ++e) o[e] = y[e];
+                        rp.cpu[t] = 1;
+                    }
+                continue;
+            }
+            ms_busy.store(true, std::memory_order_release);
+            S.busy.store(true, std::memory_order_release);
+            S.stat_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "ds4: miss-stream CUDA%d: no clean answer in %.0f ms - the CPU lane takes its experts from "
+                                 "now on, its memory and the RAM copies kept, no more RAM-tier moves\n",
+                         S.dev_id, now_ms() - t0);
+            {   // (what the job was at: read without the worker's leave - it may still be in it)
+                const bool ended = S.done.load(std::memory_order_acquire) == lk.seq;
+                const int sg = S.stage.load(std::memory_order_relaxed), ei = S.stage_exp.load(std::memory_order_relaxed);
+                const int ce = S.cuda_err.load(std::memory_order_relaxed);
+                const size_t ne = S.job.exps.size();
+                const int rows = ei >= 0 && (size_t) ei < ne ? S.job.exps[(size_t) ei].n_tok : 0;
+                std::fprintf(stderr, "ds4: miss-stream CUDA%d: layer %d, %d rows, %zu experts: the job %s at %s, expert %d "
+                                     "(%d rows; types %d %d %d)%s%s\n",
+                             S.dev_id, l.il, S.job.rows, ne, ended ? "failed" : "has not ended, last seen",
+                             ds4_miss_stream::stage_name(sg), ei, rows, l.lay.gg_type[0], l.lay.gg_type[1],
+                             l.lay.gg_type[2], ce != 0 ? ": " : "", ce != 0 ? cudaGetErrorString((cudaError_t) ce) : "");
+                ms_stats_say();
+            }
+            float wv[kWin * kPicks];
+            int tok_of[kWin * kPicks];
+            int nslots = 0;
+            ents.clear();
+            for (size_t a = 0; a < lk.picks.size();) {
+                Ent en;
+                en.e = lk.picks[a].first;
+                en.slot0 = nslots;
+                en.n = 0;
+                while (a < lk.picks.size() && lk.picks[a].first == en.e && en.n < kc::kExl3CpuMaxN) {
+                    const int t = lk.picks[a].second / kPicks, i = lk.picks[a].second % kPicks;
+                    en.tok[en.n++] = t;
+                    tok_of[nslots] = t;
+                    wv[nslots] = r.w[t][i];
+                    ++nslots;
+                    ++a;
+                }
+                ents.push_back(en);
+            }
+            cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim);
+            for (int t = 0; t < T; ++t) {
+                if (!((lk.tmask >> t) & 1u)) continue;
+                float* o = rp.part[t];
+                if (!rp.cpu[t])
+                    for (size_t e = 0; e < D; ++e) o[e] = 0.0f;
+                for (int sl = 0; sl < nslots; ++sl) {
+                    if (tok_of[sl] != t) continue;
+                    const float* y = c_yd.data() + (size_t) sl * D;
+                    for (size_t e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
+                }
+                rp.cpu[t] = 1;
+            }
+        }
+    }
+
     void helper_close() {
         for (HelperCtx& H : hlp) helper_close_one(H);
     }
@@ -16700,6 +17150,8 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
+                // (DS4_MISS_STREAM: the experts its split gives the helper GPU leave the CPU lane's picks here)
+                const bool ms_sent = !ms_links.empty() && !picks.empty() && ms_take(l, r, T, picks);
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
                     en.e = picks[a].first;
@@ -16774,6 +17226,7 @@ struct Model::Impl {
                     if (l.mtp) st.draft_cpu += nslots;
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
+                if (ms_sent) ms_answer(l, r, rp, T, hents);
                 if (hon) {   // (each helper with experts of the layer: its picks, its flag, its sums added into the answer)
                     for (size_t hi = 0; hi < hlp.size(); ++hi) {
                         if (htab_of(l, hlp[hi]) == nullptr) continue;
@@ -25390,5 +25843,8 @@ Model::Tiers Model::tiers() const {
     t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / 1e9;
     return t;
 }
+
+// (the DeepSeek experts' geometry - dim 5120, ff 2304 - a job of more than 1.5 s late, the first 3 said)
+int miss_stream_selftest(int dev, bool warm) { return ds4_miss_stream::selftest(dev, warm, 5120, 2304, 1500, 3); }
 
 }  // namespace maya::ds4

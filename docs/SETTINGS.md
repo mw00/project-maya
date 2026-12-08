@@ -1921,6 +1921,33 @@ model's files (each read again, so those prompts are not timed); a difference fa
 | `MAYA_DS4_HELPER_RECENT_WIN` | 8 | the decode steps a layer's uses are counted over (1-64) |
 | `MAYA_DS4_HELPER_RECENT_FILLS` | 2 | new recent slots a layer a step at most (1-16) |
 
+`MAYA_DS4_MISS_STREAM=<n>|all` (off by default) lets helper GPUs compute some of the experts a decode step would
+otherwise leave to the CPU lane. For each layer the experts of the request that no GPU holds are split between the
+CPU lane and up to `n` links (1 to 4, or `all`), one per helper GPU. A link copies its experts from their pinned RAM
+copies into transient weight slots on the helper GPU, computes them there for the rows that picked them, and returns
+the sums, which the service thread adds to the answer. The split is a deterministic greedy one by cost (the settings
+below); the CPU lane keeps what it would finish sooner. A link that gives no clean answer within 5 seconds is stopped
+for good, the CPU lane takes its experts from then on, and a line says where the job was. It needs a GGUF model whose
+experts are copied into RAM on one NUMA node and at least one helper GPU (`MAYA_DS4_HELPER`); links are taken from the
+helper GPUs, newest architecture first, unless `MAYA_DS4_MISS_STREAM_HELPER` names them. Each link's helper pool gives
+up 64 MiB for its slots and scratch, and every kernel a link's jobs use is launched once at load for 1 up to the
+window's rows (CUDA's lazy module loading would otherwise stall a first launch beside the helper's own waiting
+kernel). `maya-ds4 --miss-stream-selftest <CUDA id>` runs a link's jobs beside a kernel that does not end on one GPU,
+without a model, and exits 0 when no job was late, 1 when some were, 2 when the test could not run;
+`--miss-stream-selftest-cold` does the same without the load's launches.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_MISS_STREAM` | off (0) | `1` to `4`, or `all`: the number of links, on the helper GPUs |
+| `MAYA_DS4_MISS_STREAM_HELPER` | by architecture | comma list of places in the helper list (`MAYA_DS4_HELPER`, counted from 0) to use as links, in place of the newest |
+| `MAYA_DS4_MISS_STREAM_MIN` | 2 | the fewest eligible experts a request needs before any of them goes to a link (unless forced) |
+| `MAYA_DS4_MISS_STREAM_FORCE` | off (0) | `1`: give the links every expert they can take, whatever the cost estimate says |
+| `MAYA_DS4_MISS_STREAM_CPU_MS` | 0.25 | the split's cost of one expert on the CPU lane, ms |
+| `MAYA_DS4_MISS_STREAM_GPU_MS` | 0.42 (sm 12.x), 0.60 (sm 8.x), 1.60 (older) | the split's cost of one expert on a link, ms; one value for every link or one for each |
+| `MAYA_DS4_MISS_STREAM_FIXED_MS` | 0 | what a job costs a link before its first expert, whatever it holds, ms; one value for every link or one for each. A request with only a few experts then stays on the CPU lane |
+| `MAYA_DS4_MISS_STREAM_SLOTS` | 6 | a link's transient weight slots (2 to 8), so its copies run ahead of its kernels. Slots past 2 are only made from VRAM that stays free beyond 256 MiB; a GPU short of it gets fewer, and a line says so |
+| `MAYA_DS4_MISS_STREAM_STATS` | off (0) | N: each link's counts (layers, experts, fallbacks, average job time) printed every N jobs; `1` means every 1000 |
+
 ## DeepSeek: where the measured hipBLASLt picks are kept (AMD)
 
 On AMD the engine measures hipBLASLt's kernels for each prompt GEMM shape at its first use on a GPU and keeps the

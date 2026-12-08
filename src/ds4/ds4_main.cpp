@@ -3981,6 +3981,10 @@ int main(int argc, char** argv) {
             std::printf("maya-ds4 %s (build %s)\n", MAYA_RELEASE, MAYA_BUILD_ID);
             return 0;
         }
+        else if (a == "--miss-stream-selftest" || a == "--miss-stream-selftest-cold") {   // (a GPU, no model)
+            const bool warm = a == "--miss-stream-selftest";
+            return maya::ds4::miss_stream_selftest(std::atoi(val(a.c_str()).c_str()), warm);
+        }
         else if (a == "--ids") {   // (@FILE: the ids from a file - a long prompt's are more than one argument may hold)
             ids_s = val("--ids");
             if (!ids_s.empty() && ids_s[0] == '@') {

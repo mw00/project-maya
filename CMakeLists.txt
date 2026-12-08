@@ -726,6 +726,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_multi_attn_plan_test.cpp")
   target_link_libraries(ds4_multi_attn_plan_test PRIVATE maya_warnings)
   add_test(NAME ds4_multi_attn_plan_test COMMAND ds4_multi_attn_plan_test)
 endif()
+# CPU-only deterministic miss-stream split, independent of CUDA availability.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_miss_stream_test.cpp")
+  add_executable(ds4_miss_stream_test EXCLUDE_FROM_ALL tests/ds4_miss_stream_test.cpp)
+  target_link_libraries(ds4_miss_stream_test PRIVATE maya_warnings)
+  add_test(NAME ds4_miss_stream_test COMMAND ds4_miss_stream_test)
+endif()
 # DeepSeek's prompt-path and memory rules (src/ds4/ds4_prompt_mem.hpp; pure functions, CPU only, so a build without
 # the suite builds it by name)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_prompt_mem_test.cpp")
