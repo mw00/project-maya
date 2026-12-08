@@ -723,12 +723,14 @@ struct fitq_view_builder {
                     fitq_json tj = fitq_parse_json(raw.data(), raw.size(), tpath);
                     std::vector<std::string> tokens(vocab_size);
                     std::vector<int32_t>     ttypes(vocab_size, 1);  // 1 = normal
+                    std::vector<uint8_t>     named(vocab_size, 0);
                     bool                     have_any = false;
                     if (const fitq_json * jm = tj.get("model")) {
                         if (const fitq_json * jv = jm->get("vocab"); jv && jv->is_obj()) {
                             for (const auto & kv : jv->obj) {
                                 if (kv.second.is_int() && kv.second.i >= 0 && kv.second.i < (int64_t) vocab_size) {
                                     tokens[(size_t) kv.second.i] = kv.first;
+                                    named[(size_t) kv.second.i]  = 1;
                                     have_any                     = true;
                                 }
                             }
@@ -742,6 +744,7 @@ struct fitq_view_builder {
                             if (jid && jid->is_int() && jid->i >= 0 && jid->i < (int64_t) vocab_size && jcnt &&
                                 jcnt->is_str()) {
                                 tokens[(size_t) jid->i] = jcnt->s;
+                                named[(size_t) jid->i]  = 1;
                                 if (jsp && jsp->is_bool() && jsp->b) {
                                     ttypes[(size_t) jid->i] = 3;  // 3 = control/special
                                 }
@@ -750,6 +753,16 @@ struct fitq_view_builder {
                         }
                     }
                     if (have_any) {
+                        // An id the tokenizer does not name (the embedding has more rows than the tokenizer has
+                        // tokens) gets the name and the type the GGUF files of the same model give it, "[PAD<id>]"
+                        // and unused (5), so that the two views of one vocabulary are the same list: a drafter
+                        // file made for the model is checked against it token by token (q4_model.cpp).
+                        for (size_t i = 0; i < tokens.size(); ++i) {
+                            if (!named[i]) {
+                                tokens[i] = "[PAD" + std::to_string(i) + "]";
+                                ttypes[i] = 5;
+                            }
+                        }
                         add_kv_str_arr("tokenizer.ggml.tokens", std::move(tokens));
                         add_kv_i32_arr("tokenizer.ggml.token_type", ttypes);
                     }
