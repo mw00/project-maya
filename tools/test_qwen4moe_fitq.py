@@ -652,14 +652,17 @@ class Docs(unittest.TestCase):
 
     def test_readme_and_docs(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        row = next(line for line in readme.splitlines() if "qwen4-fitq-4.0bpw" in line)
-        self.assertLess(readme.index("qwen4-fitq-4.0bpw"), readme.index("qwen4-ud-q4_k_xl"))
-        self.assertIn(REPO, row)
-        self.assertNotIn("tok/s", row)
+        if not S.FITQ_LIVE:                            # (the README's row goes in with the switch, the release commit)
+            self.assertNotIn("qwen4-fitq-4.0bpw", readme)
+        else:
+            row = next(line for line in readme.splitlines() if "qwen4-fitq-4.0bpw" in line)
+            self.assertLess(readme.index("qwen4-fitq-4.0bpw"), readme.index("qwen4-ud-q4_k_xl"))
+            self.assertIn(REPO, row)
+            self.assertNotIn("tok/s", row)
         doc = (ROOT / "docs" / "qwen4moe" / "FITQ.md").read_text(encoding="utf-8")
         for want in ("recommended", "qwen4-fitq-4.0bpw", "--repeatable", "MAYA_Q4_GPU_FITQ_FAST"):
             self.assertIn(want, doc)
-        for never in ("V100 32", "Jupiter", "Uranus", "Sun", "8065S", "B580", "tok/s"):
+        for never in ("V100 32", "Jupiter", "Uranus", "Sun", "8065S", "B580", "tok/s", "RTX 30", "MAYA_Q4_GPU_SCALE"):
             self.assertNotIn(never, doc)
 
 

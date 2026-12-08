@@ -69,9 +69,8 @@ The fit planner places it like any Qwen4 quant (`tools/qwen4moe_fit.py --quant F
 | No usable GPU | on the CPU |
 
 Plan on about 32 GB of RAM beside the card for the n-gram table, the token embedding and the experts a small card
-cannot hold. NVIDIA from the V100 (Linux and Windows; RTX 30 and newer use their 8-bit tensor cores), AMD Radeon (HIP),
-Intel Arc (SYCL, text only for now, as for the GGUF quants) and the CPU. Every kernel size comes from what the card
-reports (its compute units, cache, shared memory and matrix units), not from a list of cards.
+cannot hold. NVIDIA from the V100 (Linux and Windows), AMD Radeon (HIP), Intel Arc (SYCL, text only for now, as for
+the GGUF quants) and the CPU.
 
 ## What works as for the GGUF quants
 
@@ -87,7 +86,6 @@ reports (its compute units, cache, shared memory and matrix units), not from a l
 |---|---|
 | `--repeatable` | the exact FP32 path: bit-identical tokens on every backend |
 | `MAYA_Q4_GPU_FITQ_FAST=0` | GPU: the exact path without `--repeatable` (the 8-bit fast path is the default) |
-| `MAYA_Q4_GPU_SCALE`, `MAYA_Q4_GPU_N_SM_OVERRIDE` | the same hardware-scaling switches as for the GGUF quants |
 | `--drafting off` | no drafting (plain decoding) |
 | `--qwen4moe-quant <name>` | another quant than the recommended one |
 

@@ -107,7 +107,8 @@ def describe(hdr: dict) -> dict:
                 codes[v["code"]] = codes.get(v["code"], 0) + 1
     meta = hdr.get("meta") or {}
     return {"model_type": tc.get("model_type"), "n_layer": tc.get("num_hidden_layers"),
-            "n_expert": tc.get("num_experts"), "n_mtp": tc.get("mtp_num_hidden_layers") or 0,
+            "n_expert": tc.get("num_experts"), "n_ff_exp": tc.get("moe_intermediate_size"),
+            "n_mtp": tc.get("mtp_num_hidden_layers") or 0,
             "n_ctx_train": tc.get("max_position_embeddings"), "hidden": tc.get("hidden_size"),
             "vocab": tc.get("vocab_size"), "partial": meta.get("partial"), "has_mtp": roles.get("mtp", 0) > 0,
             "has_table": roles.get("table", 0) > 0, "codes": dict(sorted(codes.items()))}
@@ -152,18 +153,17 @@ def facts(hdr: dict, path: str | None = None, size: int | None = None) -> dict:
             other_top += b
     output += other_top
     main = sum(e + o for e, o in layers) + sum(mtp) + output + token
+    # bits a weight in the routed experts: their bytes (row scales and sign vectors counted) over their weights - every
+    # dimension from the header (gate, up and down of each expert), None when the header does not give them
+    dims = (d["n_layer"], d["n_expert"], d["hidden"], d["n_ff_exp"])
+    weights = n_layer * int(d["n_expert"]) * 3 * int(d["hidden"]) * int(d["n_ff_exp"]) if all(dims) else 0
     file_bytes = size if size is not None else hdr.get("_file_bytes", 0)
     return {"format": "fitq", "main": [[path, file_bytes]] if path else [], "main_bytes": main,
             "engram": [path, file_bytes, "FITQ"] if path else None, "engram_bytes": engram,
             "token_embd": [token, "Q8_0"], "output": output, "tied": False, "layers": layers, "mtp": mtp,
             "vision_bytes": vision, "header_bytes": hdr.get("_header_bytes", 0), "kinds": dict(sorted(kinds.items())),
-            "codes": d["codes"], "n_ctx_train": d["n_ctx_train"]}
-
-
-def expert_bits(row: dict, geom: dict) -> float:
-    """Bits a weight in the routed experts: their bytes (sign vectors and row scales included) over their weights."""
-    weights = geom["n_layer"] * geom["n_expert"] * 3 * geom["n_embd"] * geom.get("n_ff_exp", 512)
-    return sum(e for e, _ in row["layers"]) * 8 / weights if weights else 0.0
+            "codes": d["codes"], "n_ctx_train": d["n_ctx_train"],
+            "expert_bits": sum(e for e, _ in layers) * 8 / weights if weights else None}
 
 
 def load_table(path: str = TABLE) -> dict:

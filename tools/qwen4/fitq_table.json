@@ -207,6 +207,7 @@
     "t6": 19
    },
    "n_ctx_train": 1048576,
+   "expert_bits": 3.8876001993815104,
    "header_sha256": "648209aabfbb0af66ae42bf55eb4811ba82c3bb236949b5f31adc7c054f30eaa"
   }
  },

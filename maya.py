@@ -1640,7 +1640,7 @@ def choose_intel_model(a, prev: dict) -> str:
     q4man = Q4S.load_manifest()
     if QWEN4 in picks and any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man)):   # (its FITQ quant offered: Qwen4
         i = picks.index(QWEN4)                                                     #  first, as on every other PC)
-        runs = qwen4_fitq_runs_here(q4man)
+        runs = qwen4_fitq_runs_here(q4man, prev)
         row = rows.pop(i)
         rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
         picks.insert(0, picks.pop(i))
@@ -2855,7 +2855,7 @@ def choose_family(a, prev: dict) -> str:
     q4man = Q4S.load_manifest()
     fitq_offered = any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man))
     if fitq_offered:
-        runs = qwen4_fitq_runs_here(q4man)
+        runs = qwen4_fitq_runs_here(q4man, prev)
         rows.insert(0, (QWEN4_SHOWN, "recommended" if runs else None, qwen4_about()))
         keys = ("qwen4moe",) + keys
         if runs and not prev:                          # (a first setup: the recommendation pre-selected)
@@ -5110,21 +5110,54 @@ def qwen4_engine_flags() -> frozenset:
     return Q4S.flags_in_help((r.stdout or "") + (r.stderr or ""))
 
 
-def qwen4_fitq_runs_here(man: dict) -> bool:
-    """Whether Q4S.recommend recommends the FITQ quant on this PC, from what the PC reports before its check: each
-    GPU's memory (NVIDIA, AMD; an integrated one as one pool with the RAM) and the RAM; False when nothing can be
-    read."""
+def qwen4_pc_now() -> dict:
+    """This PC's GPUs as the setup's PC check names them, read without asking anything (NVIDIA, AMD, discrete Intel),
+    for a figure before check_pc: {"backend", "gpus"}; no GPU: {"backend": "cpu", "gpus": []}."""
+    for backend, read in (("cuda", lambda: S.gpus()), ("hip", lambda: S.amd_gpus()),
+                          ("intel", lambda: [g for g in S.intel_gpus() if g.get("discrete")])):
+        try:
+            cards = list(read() or [])
+        except Exception:  # noqa: BLE001 - no tools for that vendor
+            cards = []
+        if cards:
+            return {"backend": backend, "gpus": cards}
+    return {"backend": "cpu", "gpus": []}
+
+
+def qwen4_host(pc: dict, model_dir: Path | None = None) -> dict:
+    """The host's own figures every Qwen4 recommendation is asked with - the one place they are gathered (the setup's
+    model list and quant question, --check, the Models page): each GPU's memory for the model and the RAM beside it
+    (ling_memory: an APU's pool counted once), the total RAM, whether the memory is unified, and the free disk where
+    the model's files go (None: not known)."""
+    ram = mem_gb()[0]
+    vrams, ram_fit = ling_memory(pc, ram)
+    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    disk = shutil.disk_usage(existing(Path(model_dir))).free / 1e9 if model_dir is not None else None
+    return {"vrams": vrams, "ram_gb": ram_fit, "unified": apu, "ram_total_gb": ram, "disk_free_gb": disk,
+            "model_dir": Path(model_dir) if model_dir is not None else None}
+
+
+def qwen4_recommend(man: dict, pc: dict | None = None, model_dir: Path | None = None, ctx: int | None = None,
+                    kv: str | None = None) -> dict:
+    """Q4S.recommend (the one rule) with qwen4_host's figures of this PC (pc None: qwen4_pc_now)."""
+    h = qwen4_host(pc if pc is not None else qwen4_pc_now(), model_dir)
+    return Q4S.recommend(man, h["vrams"], h["ram_gb"], ctx or Q4S.DEFAULT_CONTEXT, Q4S.kv_of(kv), unified=h["unified"],
+                         ram_total_gb=h["ram_total_gb"], disk_free_gb=h["disk_free_gb"], model_dir=h["model_dir"])
+
+
+def qwen4_models_dir(prev: dict | None = None) -> Path:
+    """Where a Qwen4 setup puts its files when nothing says otherwise: the config before's models folder, else the
+    setup's default (set_up_qwen4moe's)."""
+    inst = (prev or {}).get("installer") or {}
+    root = Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models"
+    return root / QWEN4
+
+
+def qwen4_fitq_runs_here(man: dict, prev: dict | None = None) -> bool:
+    """Whether the one rule recommends the FITQ quant on this PC (qwen4_recommend, its default models folder); False
+    when nothing can be read."""
     try:
-        ram = mem_gb()[0]
-        cards = list(S.gpus() or [])
-        for more in (lambda: S.amd_gpus(), lambda: [g for g in S.intel_gpus() if g.get("discrete")]):
-            try:
-                cards += list(more() or [])
-            except Exception:  # noqa: BLE001 - no tools for that vendor
-                pass
-        apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in cards)
-        vrams = [float(g.get("vram_gb") or 0) for g in cards if g.get("vram_gb")]
-        return bool(Q4S.recommend(man, vrams, ram, unified=apu, ram_total_gb=ram)["fitq_runs"])
+        return bool(qwen4_recommend(man, model_dir=qwen4_models_dir(prev))["fitq_runs"])
     except Exception:  # noqa: BLE001 - no figures for this PC: not recommended
         return False
 
@@ -13887,6 +13920,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
     disk = shutil.disk_usage(existing(model_dir)).free / 1e9 if model_dir is not None else None
+    # (the figures are qwen4_host's: set_up_qwen4moe gathers vrams, ram_gb, apu and ram_total with it)
     rec = Q4S.recommend(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
                                                              Q4S.kv_in_args((prev or {}).get("args"))),
                         unified=apu, ram_total_gb=ram_total, disk_free_gb=disk, model_dir=model_dir)
@@ -14002,14 +14036,14 @@ def qwen4_check_preview(a, pc: dict) -> None:
     """--check with Qwen4-35B-A3B: the quant this PC is suggested (plan D7), how the one asked for runs, and where its
     engine computes now.  A quant is never refused as too big: a fit that the memory does not hold says the drive
     (owner, 4 Dec 2026)."""
-    ram = mem_gb()[0]
-    vrams, ram_fit = ling_memory(pc, ram)
+    # (the host's figures as every recommendation gathers them: qwen4_host - an APU, or a CUDA device whose memory is
+    #  the PC's, a DGX Spark or a Jetson, as one pool)
+    h = qwen4_host(pc, qwen4_models_dir())
+    vrams, ram_fit, apu, ram = h["vrams"], h["ram_gb"], h["unified"], h["ram_total_gb"]
     man = Q4S.load_manifest()
     ctx = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
-    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
-    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
-    rec = Q4S.recommend(man, vrams, ram_fit, ctx, kv=kv, unified=apu, ram_total_gb=ram)
+    rec = qwen4_recommend(man, pc, qwen4_models_dir(), ctx, kv)
     best = rec["quant"]
     if rec["fitq"]:
         (ok if rec["fitq_runs"] else warn)(rec["why"] + ("" if rec["fitq_runs"] else " - not recommended here"))
@@ -14119,10 +14153,10 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
 
     pc = check_pc(a, "qwen4moe")                       # 1
     intel = pc.get("backend") == "intel"
-    ram_gb = mem_gb()[0]
-    vrams, ram_fit = ling_memory(pc, ram_gb)
-    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
-    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    # (the host's figures as every recommendation gathers them: qwen4_host - an APU, or a CUDA device whose memory is
+    #  the PC's, a DGX Spark or a Jetson, as one pool; review, 4 Dec 2026)
+    h = qwen4_host(pc)
+    vrams, ram_fit, apu, ram_gb = h["vrams"], h["ram_gb"], h["unified"], h["ram_total_gb"]
 
     step(2, "your choices")                            # 2
     man = Q4S.load_manifest()

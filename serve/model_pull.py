@@ -155,21 +155,17 @@ def _nvidia_ccs(backend: str) -> list:
     return found
 
 
-def _qwen4_fitq_runs(backend: str) -> tuple:
-    """(whether the setup's one recommendation rule - tools/qwen4moe_setup.py recommend - recommends the FITQ quant on
-    this PC, its reason) from this PC's own figures: its cards of this backend (serve/models.py machine_gpus; a unified
-    one as its pool) and its RAM.  (False, "") when they cannot be read."""
+def _qwen4_fitq_runs(cfg: dict | None = None) -> tuple:
+    """(whether the setup's one recommendation rule recommends the FITQ quant on this PC, its reason), asked as the
+    setup asks it - maya.qwen4_recommend with maya.qwen4_host's figures (each GPU's memory, the RAM, the free disk of
+    the models folder) - so the page and the setup never disagree.  (False, "") when they cannot be read."""
     try:
-        import qwen4moe_fit as QF
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
         import qwen4moe_setup as S                     # (tools/)
-        cards = models.machine_gpus(backend)
-        ram = float(models.hy4_ram_gb() or 0.0)
-        unified = any(QF.is_unified(g) for g in cards)
-        vrams = [float((models.apu_gpu_gib([g]) if QF.is_unified(g) else None) or g.get("vram_gb") or 0)
-                 for g in cards]
-        rec = S.recommend(S.load_manifest(), vrams, ram, unified=unified, ram_total_gb=ram)
+        rec = maya.qwen4_recommend(S.load_manifest(), model_dir=maya.qwen4_models_dir(cfg))
         return bool(rec["fitq_runs"]), rec["why"]
-    except Exception:  # noqa: BLE001 - no figures: not recommended, nothing said
+    except (Exception, SystemExit):  # noqa: BLE001 - no figures: not recommended, nothing said
         return False, ""
 
 
@@ -208,7 +204,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                        "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
                        "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None}
                 if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (FITQ: the first row, recommended where it runs)
-                    runs, why = fitq_runs if fitq_runs is not None else _qwen4_fitq_runs(backend)
+                    runs, why = fitq_runs if fitq_runs is not None else _qwen4_fitq_runs(cfg)
                     row.update(top=True, recommended=bool(runs))
                     if not runs and why:
                         row["note"] = "; ".join(x for x in (why, row["note"]) if x)

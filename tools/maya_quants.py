@@ -17,6 +17,7 @@ The files already published keep their names (their manifests list them).
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -309,7 +310,17 @@ QWEN4_EXPERT_TYPES = {                                                        # 
 # inside; docs/qwen4moe/FITQ.md), in Maya's own repo: their routed experts' bits a weight, from the file's header (the
 # experts' bytes - sign vectors and row scales included - over their weights; tools/qwen4/download.json "fitq")
 QWEN4_FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
-QWEN4_FITQ_BITS = {"FITQ-4.0bpw": 15653545984 * 8 / (40 * 256 * 3 * 2048 * 512)}   # 3.89
+def _fitq_bits() -> dict:
+    """{FITQ quant: its routed experts' bits a weight} from tools/qwen4/fitq_table.json (the header's own figures,
+    tools/qwen4/fitq_table.py); {} when the table cannot be read."""
+    try:
+        rows = json.loads((Path(__file__).resolve().parent / "qwen4" / "fitq_table.json").read_text(encoding="utf-8"))
+        return {n: float(r["expert_bits"]) for n, r in rows["quants"].items() if r.get("expert_bits")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+QWEN4_FITQ_BITS = _fitq_bits()                                     # ({"FITQ-4.0bpw": 3.89})
 QWEN4_NAMES = {**{n.lower(): n for n in QWEN4_EXPERT_TYPES},      # key -> quant's name ("ud-q4_k_xl": "UD-Q4_K_XL")
                **{n.lower(): n for n in QWEN4_FITQ_BITS}}
 # the model by its name alone (its files then asked, or --qwen4moe-quant): tools/qwen4moe_setup.py's MODEL_IDS (MODEL's
