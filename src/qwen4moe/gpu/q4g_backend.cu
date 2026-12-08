@@ -996,8 +996,26 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         return false;
     }
+    bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
+        const auto & caps = gpu_caps(l.dev);
+        if (tls().kernels2 && decmm_ && tls().fast &&
+            q4g_dec_bf16_v2_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
+            q4g_dec_bf16_v2_swiglu(st(l), down, shgu, ld_shgu, caps.n_cu);
+            kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+            q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
         if (gdnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_gdn_fast_supported(g)) {
+            const int n_cu = gpu_caps(l.dev).n_cu;
+            if (tls().kernels2 && n_cu <= g.Hv) {
+                q4g_gdn_step_t1_v2(st(l), g, n_cu);
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
             q4g_gdn_step_t1(st(l), g);
             return true;
         }
@@ -1064,6 +1082,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
+        if (tls().kernels2 && attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_router_v2_supported(a)) {
+            q4g_router_v2(st(l), a);
+            kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+            q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_router_fast_supported(a)) {
             q4g_router_fast(st(l), a);
             return;

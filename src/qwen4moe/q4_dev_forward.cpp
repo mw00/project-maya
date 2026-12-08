@@ -587,14 +587,28 @@ struct runner {
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         float * const sgl  = B(B_SG);             // [T] the shared gate's logit
         float * const sg   = B(B_SG) + f.T_cap;   // [T] its sigmoid
-        const bool sh = L.down_sh.data != nullptr;
+        const bool sh         = L.down_sh.data != nullptr;
+        bool       sh_gu_done = false;
         if (sh) {
             if (L.shexp_gate_inp.data == nullptr || L.gate_sh.data == nullptr) {
                 throw error("GPU backend: a shared expert without its gate or gate projection is not built");
             }
-            q4a_mm rg[2] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
-                            mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1)};
-            mm_multi(q4fast_router, rg, 2);
+            const int64_t nsh = L.up_sh.n_out;
+            if (f.kernels2 && f.fast != 0 && T <= 8 && L.gate_inp.type == q4::T_BF16 &&
+                L.shexp_gate_inp.type == q4::T_BF16 && L.gate_sh.type == q4::T_BF16 && L.up_sh.type == q4::T_BF16 &&
+                L.gate_inp.n_in == d.E && L.shexp_gate_inp.n_in == d.E && L.gate_sh.n_in == d.E &&
+                L.up_sh.n_in == d.E) {
+                q4a_mm rg_gu[4] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
+                                   mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1),
+                                   mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
+                                   mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
+                mm_multi(q4fast_shexp, rg_gu, 4);
+                sh_gu_done = true;
+            } else {
+                q4a_mm rg[2] = {mka(L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne),
+                                mka(L.shexp_gate_inp, B(B_CUR), d.E, T, sgl, 1)};
+                mm_multi(q4fast_router, rg, 2);
+            }
         } else {  // no shared expert: G7 adds a zero row
             mmc(q4fast_router, L.gate_inp, B(B_CUR), d.E, T, B(B_RL), ne);
             f.ops->fill(f.L, sgl, 0, (size_t) T * sizeof(float));
@@ -717,14 +731,6 @@ struct runner {
         }
         if (sh) {
             const int64_t nsh = L.up_sh.n_out;
-            q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
-                            mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
-            f.fb->set_fast_class(q4fast_shexp);
-            f.fb->set_fast((f.fast & q4fast_shexp) != 0);
-            if (!q4_dev_shexp_gu_swiglu(*f.ops, f.L, gu[0], gu[1], B(B_SHACT))) {
-                q4_dev_mm_multi(*f.ops, f.L, gu, 2);
-                elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
-            }
             q4a_mm a{};
             a.w         = L.down_sh;
             a.x         = B(B_SHACT);
@@ -734,8 +740,29 @@ struct runner {
             a.T         = (int32_t) T;
             a.epi       = q4_epi_col;
             a.col_scale = sg;
+            f.fb->set_fast_class(q4fast_shexp);
             f.fb->set_fast((f.fast & q4fast_shexp) != 0);
-            f.ops->mm(f.L, a);
+            bool down_done = false;
+            if (!sh_gu_done) {
+                q4a_mm gu[2] = {mka(L.gate_sh, B(B_CUR), d.E, T, B(B_SHGU), 2 * nsh),
+                                mka(L.up_sh, B(B_CUR), d.E, T, B(B_SHGU) + nsh, 2 * nsh)};
+                if (!q4_dev_shexp_gu_swiglu(*f.ops, f.L, gu[0], gu[1], B(B_SHACT))) {
+                    q4_dev_mm_multi(*f.ops, f.L, gu, 2);
+                    down_done = q4_dev_shexp_down_swiglu(*f.ops, f.L, a, B(B_SHGU), (int32_t) (2 * nsh));
+                    if (!down_done) {
+                        elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                    }
+                }
+            } else {
+                down_done = q4_dev_shexp_down_swiglu(*f.ops, f.L, a, B(B_SHGU), (int32_t) (2 * nsh));
+                if (!down_done) {
+                    elem(q4_elem_swiglu, B(B_SHGU), 2 * nsh, B(B_SHGU) + nsh, 2 * nsh, B(B_SHACT), nsh, T, nsh);
+                }
+            }
+            if (!down_done) {
+                f.fb->set_fast((f.fast & q4fast_shexp) != 0);
+                f.ops->mm(f.L, a);
+            }
         }
         // the down pass is the routed experts' own: the launcher reads the class's precision and the flag, and the
         // shared expert's mm above left both of its own behind

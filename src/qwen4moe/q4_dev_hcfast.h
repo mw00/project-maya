@@ -17,6 +17,7 @@ class q4_dev_hcfast_ops {
     virtual ~q4_dev_hcfast_ops() = default;
     virtual void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) = 0;
     virtual bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) = 0;
+    virtual bool shexp_down_swiglu(const q4_launch &, const q4a_mm &, const float *, int32_t) { return false; }
     virtual bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) = 0;
     virtual bool moe_pf_up(const q4_launch &, const q4a_moe &) { return false; }
 };
@@ -39,6 +40,14 @@ inline bool q4_dev_shexp_gu_swiglu(q4_dev_ops & ops, const q4_launch & l, const 
                                    float * y) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
         return f->shexp_gu_swiglu(l, gate, up, y);
+    }
+    return false;
+}
+
+inline bool q4_dev_shexp_down_swiglu(q4_dev_ops & ops, const q4_launch & l, const q4a_mm & down, const float * shgu,
+                                     int32_t ld_shgu) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->shexp_down_swiglu(l, down, shgu, ld_shgu);
     }
     return false;
 }

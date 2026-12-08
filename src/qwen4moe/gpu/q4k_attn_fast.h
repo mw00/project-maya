@@ -535,6 +535,112 @@ inline bool q4g_qsa_pool_fast_supported(const q4a_qsa_pool & a) {
 void q4g_qsa_pool_fast(q4g_stream_t s, const q4a_qsa_pool & a, int pools_cap);
 #endif
 
+// Single-WG multi-token logit-select router (MAYA_Q4_GPU_KERNELS2): 8 tokens per 256-thread WG (one 32-lane
+// sub-group per token, portable wave32 and wave64), zero LDS, zero barriers, vectorized 16-byte loads of 8
+// logits/lane, top-k selected directly on logits, expf evaluated only on the k0 picks.
+template <int NT>
+Q4_DEV void q4k_router_v2(const q4_item & it, const q4a_router & a) {
+    static_assert(NT == 256, "q4k_router_v2: NT is 256");
+    const int  tid    = it.tid();
+    const int  g32    = tid >> 5;
+    const int  lane32 = tid & 31;
+    const int  t      = it.bx() * 8 + g32;
+    const bool live   = t < a.T;
+    const int  k_il   = a.k_il > 0 ? a.k_il : a.k0;
+    const int  ld     = a.ld > 0 ? a.ld : a.ne;
+
+    float lv[8];
+    if (live) {
+        const float * row = a.logits + (int64_t) t * ld;
+        const bool    a16 = ((uintptr_t) row & 15u) == 0u;
+        if (a16) {
+            const q4f_w4 u0 = q4f_ld16(row + 4 * lane32);
+            const q4f_w4 u1 = q4f_ld16(row + 128 + 4 * lane32);
+            lv[0] = q4_as_f32(u0.v[0]); lv[1] = q4_as_f32(u0.v[1]);
+            lv[2] = q4_as_f32(u0.v[2]); lv[3] = q4_as_f32(u0.v[3]);
+            lv[4] = q4_as_f32(u1.v[0]); lv[5] = q4_as_f32(u1.v[1]);
+            lv[6] = q4_as_f32(u1.v[2]); lv[7] = q4_as_f32(u1.v[3]);
+        } else {
+            const float * p0 = row + 4 * lane32;
+            const float * p1 = row + 128 + 4 * lane32;
+            lv[0] = p0[0]; lv[1] = p0[1]; lv[2] = p0[2]; lv[3] = p0[3];
+            lv[4] = p1[0]; lv[5] = p1[1]; lv[6] = p1[2]; lv[7] = p1[3];
+        }
+    } else {
+        Q4_UNROLL
+        for (int k = 0; k < 8; ++k) {
+            lv[k] = q4_neg_inf();
+        }
+    }
+
+    int32_t my_sel   = 0;
+    float   my_logit = q4_neg_inf();
+    float   max_l    = q4_neg_inf();
+    for (int j = 0; j < a.k0; ++j) {
+        q4m_pick best;
+        best.v = lv[0];
+        best.i = 4 * lane32;
+        Q4_UNROLL
+        for (int k = 1; k < 4; ++k) {
+            q4m_pick o;
+            o.v  = lv[k];
+            o.i  = 4 * lane32 + k;
+            best = q4m_pick_better(best, o);
+        }
+        Q4_UNROLL
+        for (int k = 0; k < 4; ++k) {
+            q4m_pick o;
+            o.v  = lv[4 + k];
+            o.i  = 128 + 4 * lane32 + k;
+            best = q4m_pick_better(best, o);
+        }
+        Q4_UNROLL
+        for (int off = 16; off >= 1; off >>= 1) {
+            q4m_pick o;
+            o.v  = q4_shfl_xor(it, best.v, off);
+            o.i  = q4_shfl_xor(it, best.i, off);
+            best = q4m_pick_better(best, o);
+        }
+        if (j == 0) {
+            max_l = best.v;
+        }
+        const int bi = best.i;
+        if (bi < 128) {
+            if ((bi >> 2) == lane32) {
+                lv[bi & 3] = q4_neg_inf();
+            }
+        } else {
+            if (((bi - 128) >> 2) == lane32) {
+                lv[4 + (bi & 3)] = q4_neg_inf();
+            }
+        }
+        if (lane32 == j) {
+            my_sel   = bi;
+            my_logit = best.v;
+        }
+    }
+
+    const float my_w   = (live && lane32 < a.k0) ? q4x_expf(my_logit - max_l) : 0.0f;
+    const float wsum   = q4_sum16(it, lane32 < 16 ? my_w : 0.0f);
+    const float wclamp = q4_max(wsum, q4m_weight_sum_floor);
+
+    if (live && lane32 < a.k0) {
+        a.wts[(int64_t) t * a.k0 + lane32] = my_w / wclamp;
+        a.sel[(int64_t) t * a.k0 + lane32] = my_sel;
+    }
+    if (live && a.counts != nullptr && lane32 < k_il && lane32 < a.k0) {
+        q4_atomic_add(&a.counts[my_sel], 1);
+    }
+    if (live && lane32 == 0) {
+        a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
+    }
+}
+
+inline bool q4g_router_v2_supported(const q4a_router & a) {
+    return a.T >= 1 && a.ne == 256 && a.k0 >= 1 && a.k0 <= 16 && a.n_groups <= 1;
+}
+
 void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a);
 void q4g_router_fast(q4g_stream_t s, const q4a_router & a);
+void q4g_router_v2(q4g_stream_t s, const q4a_router & a);
 void q4g_attn_fast_check();

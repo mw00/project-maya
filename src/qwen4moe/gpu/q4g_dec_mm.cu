@@ -42,6 +42,13 @@ __global__ void Q4_LAUNCH_BOUNDS(NT)
     q4k_dec_bf16_v2_multi<NT, G32, TC>(q4_item(), lds, a, b, c, d, s0, s1, s2);
 }
 
+template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_dec_bf16_v2_swiglu_entry(const q4a_mm a, const float * shgu, int32_t ld_shgu) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_bf16_v2_swiglu<NT, TC>(q4_item(), lds, a, shgu, ld_shgu);
+}
+
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_dec_q8_0<G32, TC>(q4_item(), lds, a, 0);
@@ -236,6 +243,27 @@ void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
 #undef Q4_DEC_BF16V2M_PICK
     Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0], b[1], b[2], b[3], s0, s1,
               s2);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu) {
+    q4a_check_mm(a, "gemv");
+    const int    tc   = q4_gemv_tc(a.T);
+    const int    nt   = q4g_dec_bf16_v2_nt(1, a.w.n_out, n_cu);
+    const int    rpb  = nt / 32;
+    const int    grid = (a.w.n_out + rpb - 1) / rpb;
+    const size_t qlds = (size_t) tc * (size_t) a.w.n_in * sizeof(float);
+    void (*k)(const q4a_mm, const float *, int32_t) = nullptr;
+#define Q4_DEC_BF16V2SW_PICK(TC)                                                                        \
+    k = (nt == 128) ? &q4k_dec_bf16_v2_swiglu_entry<128, TC> : &q4k_dec_bf16_v2_swiglu_entry<256, TC>;
+    switch (tc) {
+        case 1: Q4_DEC_BF16V2SW_PICK(1); break;
+        case 2: Q4_DEC_BF16V2SW_PICK(2); break;
+        case 4: Q4_DEC_BF16V2SW_PICK(4); break;
+        default: Q4_DEC_BF16V2SW_PICK(8); break;
+    }
+#undef Q4_DEC_BF16V2SW_PICK
+    Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a, shgu, ld_shgu);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
@@ -613,6 +641,14 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_V2(q4k_dec_bf16_v2_multi_entry, 256, 4, "q4k_dec_bf16_v2_multi")
     Q4_DEC_CHK_V2(q4k_dec_bf16_v2_multi_entry, 256, 8, "q4k_dec_bf16_v2_multi")
 #undef Q4_DEC_CHK_V2
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 1>, 128, "q4k_dec_bf16_v2_swiglu<128, 1>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 2>, 128, "q4k_dec_bf16_v2_swiglu<128, 2>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 4>, 128, "q4k_dec_bf16_v2_swiglu<128, 4>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 8>, 128, "q4k_dec_bf16_v2_swiglu<128, 8>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<256, 1>, 256, "q4k_dec_bf16_v2_swiglu<256, 1>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<256, 2>, 256, "q4k_dec_bf16_v2_swiglu<256, 2>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<256, 4>, 256, "q4k_dec_bf16_v2_swiglu<256, 4>");
+    q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<256, 8>, 256, "q4k_dec_bf16_v2_swiglu<256, 8>");
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_dec_q4k_hw16_entry<64, 1, 1>, 64, "q4k_dec_q4k_hw16<64, 1, 1>");
     q4g_check_kernel(&q4k_dec_q4k_hw16_entry<128, 2, 1>, 128, "q4k_dec_q4k_hw16<128, 2, 1>");

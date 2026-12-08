@@ -1859,8 +1859,112 @@ inline bool q4g_dec_bf16_v2_multi_supported(const q4a_mm * a, int n) {
     return true;
 }
 
+// Fused SwiGLU + BF16 shared-expert down GEMV (MAYA_Q4_GPU_KERNELS2, G32 = 1): issues all weight loads
+// up front before staging silu(gate)*up into shared memory, then multiplies across TC tokens with 0-LDS
+// wave shuffle reduction. Eliminates the separate SwiGLU launch and B_SHACT DRAM round-trip.
+template <int NT, int TC>
+Q4_DEV void q4k_dec_bf16_v2_swiglu(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * shgu,
+                                   int32_t ld_shgu) {
+    static_assert(NT == 128 || NT == 256, "q4k_dec_bf16_v2_swiglu: NT is 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_bf16_v2_swiglu: TC is 1, 2, 4 or 8");
+    constexpr int   R    = NT / 32;
+    const int       n    = a.w.n_in;
+    const int       n8   = n >> 3;
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       tid  = it.tid();
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       r    = it.bx() * R + w32;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float *         xs   = (float *) lds;
+
+    // Phase 0: issue weight loads up front for the 2-pass case (n == 512 -> n8 == 64) before SwiGLU + barrier.
+    q4f_w4 u0{}, u1{};
+    if (live && n8 == 64) {
+        const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+        if ((r & 1) == 0) {
+            u0 = q4d_ld16_g(row + 16 * lane);
+            u1 = q4d_ld16_g(row + 16 * (lane + 32));
+        } else {
+            u1 = q4d_ld16_g(row + 16 * (lane + 32));
+            u0 = q4d_ld16_g(row + 16 * lane);
+        }
+    }
+
+    // Phase 1: cooperatively compute silu(gate) * up into shared memory [a.T][n].
+    const int tot = a.T * n;
+    for (int idx = tid; idx < tot; idx += NT) {
+        const int   t  = idx / n;
+        const int   k  = idx - t * n;
+        const float gv = shgu[(int64_t) t * ld_shgu + k];
+        const float uv = shgu[(int64_t) t * ld_shgu + n + k];
+        xs[idx]        = q4x_silu(gv) * uv;
+    }
+    q4_sync(it);
+
+    // Phase 2: multiply loaded BF16 weights against LDS SwiGLU activations across TC tokens.
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    auto acc_lds = [&](const q4f_w4 & uv, int i8) {
+        const float w0 = q4_as_f32((uv.v[0] & 0xffffu) << 16);
+        const float w1 = q4_as_f32(uv.v[0] & 0xffff0000u);
+        const float w2 = q4_as_f32((uv.v[1] & 0xffffu) << 16);
+        const float w3 = q4_as_f32(uv.v[1] & 0xffff0000u);
+        const float w4 = q4_as_f32((uv.v[2] & 0xffffu) << 16);
+        const float w5 = q4_as_f32(uv.v[2] & 0xffff0000u);
+        const float w6 = q4_as_f32((uv.v[3] & 0xffffu) << 16);
+        const float w7 = q4_as_f32(uv.v[3] & 0xffff0000u);
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                const float * xp = xs + t * n + 8 * i8;
+                float         x0, x1, x2, x3, x4, x5, x6, x7;
+                q4d_ld4_x(xp, true, x0, x1, x2, x3);
+                q4d_ld4_x(xp + 4, true, x4, x5, x6, x7);
+                acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+            }
+        }
+    };
+    if (live) {
+        if (n8 == 64) {
+            acc_lds(u0, lane);
+            acc_lds(u1, lane + 32);
+        } else {
+            const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+            for (int i = lane; i < n8; i += 32) {
+                acc_lds(q4d_ld16_g(row + 16 * i), i);
+            }
+        }
+    }
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        float v = q4_sum16(it, acc[t]);
+        v       = v + q4_shfl_xor(it, v, 16);
+        if (live && lane == 0 && (TC == 1 || t < a.T)) {
+            q4k_mm_store<q4::T_BF16>(a, r, t, v);
+        }
+    }
+}
+
+inline bool q4g_dec_bf16_v2_swiglu_supported(const q4a_mm & a, const float * shgu, int32_t ld_shgu,
+                                             size_t smem_per_block = 0) {
+    if (!q4g_dec_bf16_v2_supported(a) || shgu == nullptr || ld_shgu < 2 * a.w.n_in || a.w.n_in > 512) {
+        return false;
+    }
+    if (((uintptr_t) a.w.data & 15u) != 0u || (a.w.row_bytes & 15u) != 0u) {
+        return false;
+    }
+    const size_t lds = (size_t) q4_gemv_tc(a.T) * (size_t) a.w.n_in * sizeof(float);
+    return smem_per_block == 0 || lds <= smem_per_block;
+}
+
 void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu);
 void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
+void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
 void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0);
 void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu = 0);
 void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu = 0);
