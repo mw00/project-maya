@@ -101,6 +101,154 @@ inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_
     return ks;
 }
 
+// Fast branchless 4-step row decoder for 16x16 FITQ tiles: decodes steps t = 4*rr + {0,1,2,3} into q0..q3
+// (bit-identical to calling q4k_fitq_decode_step 4 times, with 3-4 uint32_t loads instead of 16 and zero switches).
+template <int CODE>
+Q4_DEV void q4k_fitq_decode_row4(const uint32_t * w, int32_t rr, uint32_t & q0, uint32_t & q1, uint32_t & q2,
+                                 uint32_t & q3) {
+    if constexpr (CODE == 4 || CODE == 5 || CODE == 6) {
+        // Q3 coarse (kS_c = 8, L = 32, 16 coarse words) + 2/3/4-bit fine
+        const uint32_t c0 = w[(rr - 1) & 15];
+        const uint32_t c1 = w[rr];
+        const uint32_t x0 = (c0 << 8) | (c1 >> 24);
+        const uint32_t x1 = (c0 << 16) | (c1 >> 16);
+        const uint32_t x2 = (c0 << 24) | (c1 >> 8);
+        const uint32_t x3 = c1;
+
+        const uint32_t a0 = x0 * 0xA4B0A0D3u, b0 = x0 * 0xCA260199u;
+        const uint32_t a1 = x1 * 0x56A38BFBu, b1 = x1 * 0xE0A3BAE7u;
+        const uint32_t a2 = x2 * 0x67BC822Du, b2 = x2 * 0x30541CA5u;
+        const uint32_t a3 = x3 * 0xED744423u, b3 = x3 * 0x6764AA37u;
+
+        const uint32_t cv0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + (b0 & 0x0F0F0F0Fu);
+        const uint32_t cv1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + (b1 & 0x0F0F0F0Fu);
+        const uint32_t cv2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + (b2 & 0x0F0F0F0Fu);
+        const uint32_t cv3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + (b3 & 0x0F0F0F0Fu);
+
+        if constexpr (CODE == 4) {
+            const uint32_t f = w[16 + rr];
+            q0               = cv0 + 4u * (f & 0x03030303u);
+            q1               = cv1 + 4u * ((f >> 2) & 0x03030303u);
+            q2               = cv2 + 4u * ((f >> 4) & 0x03030303u);
+            q3               = cv3 + 4u * ((f >> 6) & 0x03030303u);
+        } else if constexpr (CODE == 5) {
+            const uint32_t * wf = w + 16 + 3 * (rr >> 1);
+            uint32_t         f0, f1, f2, f3;
+            if ((rr & 1) == 0) {
+                const uint32_t u0 = wf[0];
+                const uint32_t u1 = wf[1];
+                f0                = u0 & 0x07070707u;
+                f1                = (u0 >> 3) & 0x07070707u;
+                f2                = u1 & 0x07070707u;
+                f3                = (u1 >> 3) & 0x07070707u;
+            } else {
+                const uint32_t u0 = wf[0];
+                const uint32_t u1 = wf[1];
+                const uint32_t u2 = wf[2];
+                f0                = u2 & 0x07070707u;
+                f1                = (u2 >> 3) & 0x07070707u;
+                f2                = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                f3                = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            }
+            q0 = 4u * cv0 + 7u * f0;
+            q1 = 4u * cv1 + 7u * f1;
+            q2 = 4u * cv2 + 7u * f2;
+            q3 = 4u * cv3 + 7u * f3;
+        } else {
+            const uint32_t u0 = w[16 + (rr << 1)];
+            const uint32_t u1 = w[16 + (rr << 1) + 1];
+            q0                = 4u * cv0 + 3u * (u0 & 0x0F0F0F0Fu);
+            q1                = 4u * cv1 + 3u * ((u0 >> 4) & 0x0F0F0F0Fu);
+            q2                = 4u * cv2 + 3u * (u1 & 0x0F0F0F0Fu);
+            q3                = 4u * cv3 + 3u * ((u1 >> 4) & 0x0F0F0F0Fu);
+        }
+    } else if constexpr (CODE == 3) {
+        // t3p5: Q2 coarse (kS_c = 6, L = 24, 12 coarse words = 384 bits) + 2-bit fine
+        const int32_t  s0 = rr == 0 ? 366 : (24 * rr - 18);
+        const int32_t  wi = s0 >> 5;
+        const int32_t  bo = s0 & 31;
+        const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
+        const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
+        const uint32_t w0 = w[wi];
+        const uint32_t w1 = w[w1i];
+        const uint32_t w2 = w[w2i];
+        const uint32_t p0 = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+        const uint32_t p1 = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+        const uint32_t x0 = p0 >> 8;
+        const uint32_t x1 = ((p0 << 6) | (p1 >> 26)) >> 8;
+        const uint32_t x2 = ((p0 << 12) | (p1 >> 20)) >> 8;
+        const uint32_t x3 = ((p0 << 18) | (p1 >> 14)) >> 8;
+
+        const uint32_t a0 = x0 * 0xA4B0A0D3u;
+        const uint32_t a1 = x1 * 0x56A38BFBu;
+        const uint32_t a2 = x2 * 0x67BC822Du;
+        const uint32_t a3 = x3 * 0xED744423u;
+        const uint32_t f  = w[12 + rr];
+        q0                = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + 4u * (f & 0x03030303u);
+        q1                = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + 4u * ((f >> 2) & 0x03030303u);
+        q2                = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + 4u * ((f >> 4) & 0x03030303u);
+        q3                = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + 4u * ((f >> 6) & 0x03030303u);
+    } else if constexpr (CODE == 2) {
+        // t3: monolithic SyAv (kS = 12, L = 32, 24 words = 768 bits); s0 is a multiple of 4, bo <= 28 so 3 words suffice
+        const int32_t  s0  = rr == 0 ? 748 : (48 * rr - 20);
+        const int32_t  wi  = s0 >> 5;
+        const int32_t  bo  = s0 & 31;
+        const int32_t  w1i = wi + 1 < 24 ? wi + 1 : 0;
+        const int32_t  w2i = wi + 2 < 24 ? wi + 2 : wi - 22;
+        const uint32_t w0  = w[wi];
+        const uint32_t w1  = w[w1i];
+        const uint32_t w2  = w[w2i];
+        const uint32_t p0  = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+        const uint32_t p1  = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+        const uint32_t p2  = w2 << bo;
+        const uint32_t x0  = p0;
+        const uint32_t x1  = (p0 << 12) | (p1 >> 20);
+        const uint32_t x2  = (p0 << 24) | (p1 >> 8);
+        const uint32_t x3  = (p1 << 4) | (p2 >> 28);
+
+        const uint32_t m0 = x0 * 0x229C08B7u;
+        const uint32_t m1 = x1 * 0x1721C301u;
+        const uint32_t m2 = x2 * 0x1CBE79B1u;
+        const uint32_t m3 = x3 * 0xEF93FDEDu;
+        q0                = (m0 & 0x87878787u) * 0x11u + m0;
+        q1                = (m1 & 0x87878787u) * 0x11u + m1;
+        q2                = (m2 & 0x87878787u) * 0x11u + m2;
+        q3                = (m3 & 0x87878787u) * 0x11u + m3;
+    } else {
+        const int32_t t0 = rr << 2;
+        q0               = q4k_fitq_decode_step((int8_t) CODE, w, t0 + 0);
+        q1               = q4k_fitq_decode_step((int8_t) CODE, w, t0 + 1);
+        q2               = q4k_fitq_decode_step((int8_t) CODE, w, t0 + 2);
+        q3               = q4k_fitq_decode_step((int8_t) CODE, w, t0 + 3);
+    }
+}
+
+template <int TC, int CODE>
+Q4_DEV void q4k_fitq_dp4a_loop(const uint8_t * streams, int32_t tb, int32_t tg, int32_t rr, int32_t kt0, int32_t kt1,
+                               const int32_t * xq_base, int32_t k4_stride, int32_t tc_n, int32_t (&acc)[TC]) {
+    for (int32_t kt = kt0 + tg; kt < kt1; kt += 16) {
+        const uint32_t * tw = reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb);
+        uint32_t         q0, q1, q2, q3;
+        q4k_fitq_decode_row4<CODE>(tw, rr, q0, q1, q2, q3);
+        const int32_t qs0  = (int32_t) (q0 ^ 0x80808080u);
+        const int32_t qs1  = (int32_t) (q1 ^ 0x80808080u);
+        const int32_t qs2  = (int32_t) (q2 ^ 0x80808080u);
+        const int32_t qs3  = (int32_t) (q3 ^ 0x80808080u);
+        const int32_t k4_0 = kt << 2;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const int32_t * xp = xq_base + (int64_t) ti * k4_stride + k4_0;
+                int32_t         a  = acc[ti];
+                a                  = q4_dp4a(qs0, xp[0], a);
+                a                  = q4_dp4a(qs1, xp[1], a);
+                a                  = q4_dp4a(qs2, xp[2], a);
+                a                  = q4_dp4a(qs3, xp[3], a);
+                acc[ti]            = a;
+            }
+        }
+    }
+}
+
 // Helper: compute 16-row strip dot products over K-tiles [kt0, kt1) for tc_n <= TC rows starting at xq_base
 // (row stride = k4_stride int32s), reducing into red_i[0..15] for each token and writing direct or part_i32.
 template <int NT, int TC>
@@ -129,33 +277,34 @@ Q4_DEV void q4k_fitq_dp4a_strip_run(const q4_item & it, int32_t * red_i, const u
 
     if (d.code >= 0) {
         const uint8_t * const streams = base + d.off_streams + (uint64_t) raw_rt * (uint64_t) n_kt * (uint64_t) tb;
-        for (int32_t kt = kt0 + tg; kt < kt1; kt += 16) {
-            const uint32_t * tw   = reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb);
-            const int32_t    k4_0 = kt << 2;
-            Q4_UNROLL for (int32_t c4 = 0; c4 < 4; ++c4) {
-                const uint32_t q  = q4k_fitq_decode_step(d.code, tw, (rr << 2) + c4);
-                const int32_t  qs = (int32_t) (q ^ 0x80808080u);
-                const int32_t  k4 = k4_0 + c4;
-                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
-                    if (ti < tc_n) {
-                        acc[ti] = q4_dp4a(qs, xq_base[(int64_t) ti * k4_stride + k4], acc[ti]);
-                    }
-                }
-            }
+        switch (d.code) {
+            case 4: q4k_fitq_dp4a_loop<TC, 4>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            case 5: q4k_fitq_dp4a_loop<TC, 5>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            case 2: q4k_fitq_dp4a_loop<TC, 2>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            case 3: q4k_fitq_dp4a_loop<TC, 3>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            case 6: q4k_fitq_dp4a_loop<TC, 6>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            case 1: q4k_fitq_dp4a_loop<TC, 1>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
+            default: q4k_fitq_dp4a_loop<TC, 0>(streams, tb, tg, rr, kt0, kt1, xq_base, k4_stride, tc_n, acc); break;
         }
     } else {
         // plain8: raw row-major uint8_t [raw_n_out, K]
         const uint8_t * const row_ptr = base + d.off_streams + (uint64_t) (raw_r0 + rr) * (uint64_t) K;
         for (int32_t kt = kt0 + tg; kt < kt1; kt += 16) {
             const uint32_t * qw   = reinterpret_cast<const uint32_t *>(row_ptr + (uint64_t) (kt << 4));
+            const int32_t    qs0  = (int32_t) (qw[0] ^ 0x80808080u);
+            const int32_t    qs1  = (int32_t) (qw[1] ^ 0x80808080u);
+            const int32_t    qs2  = (int32_t) (qw[2] ^ 0x80808080u);
+            const int32_t    qs3  = (int32_t) (qw[3] ^ 0x80808080u);
             const int32_t    k4_0 = kt << 2;
-            Q4_UNROLL for (int32_t c4 = 0; c4 < 4; ++c4) {
-                const int32_t qs = (int32_t) (qw[c4] ^ 0x80808080u);
-                const int32_t k4 = k4_0 + c4;
-                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
-                    if (ti < tc_n) {
-                        acc[ti] = q4_dp4a(qs, xq_base[(int64_t) ti * k4_stride + k4], acc[ti]);
-                    }
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    const int32_t * xp = xq_base + (int64_t) ti * k4_stride + k4_0;
+                    int32_t         a  = acc[ti];
+                    a                  = q4_dp4a(qs0, xp[0], a);
+                    a                  = q4_dp4a(qs1, xp[1], a);
+                    a                  = q4_dp4a(qs2, xp[2], a);
+                    a                  = q4_dp4a(qs3, xp[3], a);
+                    acc[ti]            = a;
                 }
             }
         }
