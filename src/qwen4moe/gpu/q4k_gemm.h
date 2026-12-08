@@ -448,12 +448,20 @@ Q4_DEV void q4k_gemm_f16(const q4_item & it, unsigned char * lds, const q4a_mm &
 inline void q4a_check_gemm(const q4a_mm & a, const char * what) {
     int         qk = 0, bytes = 0;
     std::string why;
-    if (!q4d_block_of(a.w.type, qk, bytes)) {
+    if (a.w.type == q4::T_I8G128) {
+        if (a.w.n_in <= 0 || a.w.n_out < 0 || (a.w.n_in % 128) != 0) {
+            why = "n_in must be a positive multiple of 128 for i8g128";
+        } else if (a.w.row_bytes != q4_i8g128_row_bytes(a.w.n_in)) {
+            why = "row_bytes does not match i8g128 and n_in";
+        }
+    } else if (!q4d_block_of(a.w.type, qk, bytes)) {
         why = "no decoder for this type";
     } else if (a.w.n_in <= 0 || a.w.n_out < 0 || a.w.n_in % qk != 0) {
         why = "n_in must be a positive multiple of the block size";
     } else if (a.w.row_bytes != (uint64_t) (a.w.n_in / qk) * (uint64_t) bytes) {
         why = "row_bytes does not match the type and n_in";
+    }
+    if (!why.empty()) {
     } else if (a.T < 1 || a.T > 65535) {
         why = "T must be 1 to 65535";
     } else if (a.tiles != nullptr && (a.n_tiles <= 0 || a.cols == nullptr)) {

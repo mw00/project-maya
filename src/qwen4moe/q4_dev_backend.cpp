@@ -367,6 +367,7 @@ class dev_backend final : public q4::backend {
             graphs_ = hw_graphs && std::atoi(e) != 0;
         }
         fb_->set_fast(false);
+        fb_->set_kernels2(false);
 
         const q4_mem_knobs        knobs = q4_mem_knobs_env();
         const q4::os::memory_info mi    = q4::os::query_memory();
@@ -604,7 +605,8 @@ class dev_backend final : public q4::backend {
             if (swap_on_) {  // every log row reads "no pick" until a step writes it
                 for (dev_part & pt : parts_) {
                     ops_->fill(pt.L, q4_dev_forward_sel_log(pt.f), 0xff,
-                               (size_t) q4_dev_forward_sel_log_ints(m_) * sizeof(int32_t));
+                               (size_t) (q4_dev_forward_sel_log_ints(m_) + q4_dev_forward_sel_chunk_ints(m_, Tc_)) *
+                                   sizeof(int32_t));
                 }
             }
             setup_ram_experts();
@@ -2104,7 +2106,7 @@ class dev_backend final : public q4::backend {
             wo0.mtp     = mtp_;
             wo0.embd    = 0;
             wo0.backend = dis[0].backend;
-            wo0.dense8  = q4_gpu_dense8_env() && !opt_.repeatable && dis[0].backend != "SYCL";
+            wo0.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
             if (!opt_.split.empty()) {
                 wo0.split = opt_.split;
                 const q4w_plan p_split = q4w_make_plan(m_, wo0);
@@ -2245,7 +2247,7 @@ class dev_backend final : public q4::backend {
         wo.mtp          = mtp_;
         wo.embd         = 0;
         wo.backend      = dis[0].backend;
-        wo.dense8       = q4_gpu_dense8_env() && !opt_.repeatable && dis[0].backend != "SYCL";
+        wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         wo.layer_counts = layer_counts;
 
         std::vector<bool>        kv_ram((size_t) n_dev_, false);
@@ -2527,9 +2529,11 @@ class dev_backend final : public q4::backend {
     void use_line(const char * when) const {
         const uint64_t v = tiers_->picks_vram(), o = tiers_->picks_other();
         std::fprintf(stderr,
-                     "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s\n",
+                     "maya-qwen4moe: expert picks %s: %.1f%% served from VRAM (%llu of %llu), %llu swaps in %.3f s "
+                     "(%.3f s on the bus), %llu counted steps\n",
                      when, v + o > 0 ? 100.0 * (double) v / (double) (v + o) : 100.0, (unsigned long long) v,
-                     (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds());
+                     (unsigned long long) (v + o), (unsigned long long) tiers_->swaps(), tiers_->swap_seconds(),
+                     tiers_->swap_bus_seconds(), (unsigned long long) use_steps_);
     }
 
     void use_step(int64_t T) {
@@ -2544,6 +2548,7 @@ class dev_backend final : public q4::backend {
         const q4::hparams & hp   = m_.hp();
         const int64_t       k0   = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         const size_t        n    = (size_t) q4_dev_forward_sel_log_ints(m_);
+        const size_t        n_ch = chunk ? (size_t) hp.n_layer_all * (size_t) Tc_ * (size_t) k0 : 0;
         const uint64_t      v0 = tiers_->picks_vram(), o0 = tiers_->picks_other();
         sel_host_.resize(n);
         struct seen_layer {
@@ -2555,6 +2560,12 @@ class dev_backend final : public q4::backend {
             int32_t * const log = q4_dev_forward_sel_log(pt.f);
             ops_->copy(pt.L, sel_host_.data(), log, n * sizeof(int32_t));  // (done when it returns)
             ops_->fill(pt.L, log, 0xff, n * sizeof(int32_t));
+            if (n_ch > 0) {  // a chunk on the per-slot path left its selections, a layer each (rows past T: no pick)
+                chunk_host_.resize(n_ch);
+                int32_t * const cl = q4_dev_forward_sel_chunk(pt.f);
+                ops_->copy(pt.L, chunk_host_.data(), cl, n_ch * sizeof(int32_t));
+                ops_->fill(pt.L, cl, 0xff, n_ch * sizeof(int32_t));
+            }
             for (uint32_t il = 0; il < hp.n_layer_all && il < plan_.layer_dev.size(); ++il) {
                 if (&parts_[(size_t) plan_.layer_dev[il]] != &pt) {
                     continue;
@@ -2562,7 +2573,23 @@ class dev_backend final : public q4::backend {
                 if (chunk) {
                     int32_t * const cnt = sel_host_.data() + (size_t) q4_dev_forward_sel_rows_ints(m_) +
                                           (size_t) il * (size_t) hp.n_expert;
-                    if (cnt[0] >= 0) {  // (the layer wrote them: the batched path ran)
+                    if (cnt[0] < 0 && n_ch > 0) {
+                        // the per-slot path: count its selection here
+                        const int32_t * sl   = chunk_host_.data() + (size_t) il * (size_t) Tc_ * (size_t) k0;
+                        const int64_t   k_il = std::min<int64_t>(k0, il < hp.n_expert_used.size() ? hp.n_expert_used[il] : k0);
+                        if (sl[0] >= 0) {
+                            std::fill(cnt, cnt + hp.n_expert, 0);
+                            for (int64_t t = 0; t < T && t < Tc_; ++t) {
+                                for (int64_t j = 0; j < k_il; ++j) {
+                                    const int32_t x = sl[t * k0 + j];
+                                    if (x >= 0 && (uint32_t) x < hp.n_expert) {
+                                        ++cnt[x];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (cnt[0] >= 0) {  // (the layer's counts: the batched path wrote them, or the lines above)
                         tiers_->note_counts((int) il, cnt, hp.n_expert);
                         // its picked experts as a list, for the swaps below
                         int32_t * const rows = sel_host_.data() + (size_t) il * q4_sel_log_rows * (size_t) k0;
@@ -3870,7 +3897,7 @@ class dev_backend final : public q4::backend {
     // experts placed by use (use_step)
     bool                             swap_on_ = false;
     std::string                      use_note_;
-    std::vector<int32_t>             sel_host_;
+    std::vector<int32_t>             sel_host_, chunk_host_;
     std::chrono::steady_clock::time_point use_last_ = std::chrono::steady_clock::now();
     double                           use_step_s_ = 0.0;        // a recent step's time (the smaller of the last two)
     uint64_t                         use_steps_ = 0, use_win_[2] = {0, 0};  // steps; the window's picks: VRAM, other

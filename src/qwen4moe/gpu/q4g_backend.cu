@@ -690,12 +690,27 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
 #endif
-        // Dense 8-bit group-128 decode GEMV (MAYA_Q4_GPU_DENSE8=on, OFF by default; handles any T in strips of 8).
+        // Dense 8-bit group-128 decode GEMV (MAYA_Q4_GPU_DENSE8, handles any T in strips of 8).
         if (a.w.type == q4::T_I8G128 && a.cols == nullptr && a.tiles == nullptr) {
-            pf_span        pf(*this, l, PF_GEMV, a.T > 8);
-            const uint64_t rb    = q4_i8g128_row_bytes(a.w.n_in);
-            const uint64_t rfl   = rb / sizeof(float);
-            const int      n_cu  = gpu_caps(l.dev).n_cu;
+            pf_span   pf(*this, l, PF_GEMV, a.T > 8);
+            const int n_cu = gpu_caps(l.dev).n_cu;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+                q4a_mm k = a;
+                k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
+                k.x      = a.x + (int64_t) t0 * a.ldx;
+                k.y      = a.y + (int64_t) t0 * a.ldy;
+                if (a.y2 != nullptr) {
+                    k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+                }
+                if (a.col_scale != nullptr) {
+                    k.col_scale = a.col_scale + t0;
+                }
+                q4g_dec_i8g128_f32x(s, k, n_cu);
+            }
+#else
+            const uint64_t rb  = q4_i8g128_row_bytes(a.w.n_in);
+            const uint64_t rfl = rb / sizeof(float);
             for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
                 q4a_mm k = a;
                 k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
@@ -711,6 +726,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4g_quant_i8g128(s, k.x, k.ldx, k.T, k.w.n_in, xq);
                 q4g_dec_i8g128(s, k, xq, n_cu);
             }
+#endif
             return;
         }
         // Rebuilt 16-bit BF16 decode GEMV (MAYA_Q4_GPU_KERNELS2: on for FITQ in auto, off for GGUF in auto).
@@ -921,6 +937,24 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (tls().kernels2 && decmm_ && multi_ && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+            tls().fast_cls != q4fast_head && q4g_dec_mixed_v2_multi_supported(a, n)) {
+            bool any_i8 = false;
+            for (int i = 0; i < n; ++i) {
+                if (a[i].w.type == q4::T_I8G128) {
+                    any_i8 = true;
+                    break;
+                }
+            }
+            if (any_i8) {
+                q4g_dec_mixed_v2_multi(s_cur, a, n, gpu_caps(l.dev).n_cu);
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+#else
         if (q4g_dec_i8g128_multi_supported(a, n)) {
             const uint64_t rb  = q4_i8g128_row_bytes(a[0].w.n_in);
             const uint64_t rfl = rb / sizeof(float);
@@ -929,6 +963,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_dec_i8g128_multi(s_cur, a, n, xq, gpu_caps(l.dev).n_cu);
             return;
         }
+#endif
         if (tls().kernels2 && decmm_ && multi_ && (tls().fast || tls().fast_cls == q4fast_gdn) &&
             tls().fast_cls != q4fast_head && q4g_dec_bf16_v2_multi_supported(a, n)) {
             q4g_dec_bf16_v2_multi(s_cur, a, n, gpu_caps(l.dev).n_cu);
@@ -1192,6 +1227,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
         const auto & caps = gpu_caps(l.dev);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (down.w.type == q4::T_I8G128 &&
+            q4g_dec_i8g128_swiglu_f32_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
+            q4g_dec_i8g128_swiglu_f32(st(l), down, shgu, ld_shgu, caps.n_cu);
+            return true;
+        }
+#endif
         if (down.w.type == q4::T_I8G128 &&
             q4g_dec_i8g128_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
             q4g_dec_i8g128_swiglu(st(l), down, shgu, ld_shgu, caps.n_cu);

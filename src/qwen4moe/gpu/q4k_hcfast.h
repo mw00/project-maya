@@ -950,7 +950,7 @@ inline bool q4g_hc_up_mix_bf16_v2_supported(const q4a_hc_mix & a, size_t smem_pe
     return true;
 }
 
-// Dense 8-bit group-128 HC up-mix (T_I8G128, MAYA_Q4_GPU_DENSE8=on, OFF by default):
+// Dense 8-bit group-128 HC up-mix (T_I8G128, MAYA_Q4_GPU_DENSE8=auto|off|on; auto = on for FITQ, off for GGUF):
 // One 32-lane sub-group per output element (4 streams x 8 lanes/stream). Issues both 16B weight loads and
 // both group scales up front before cooperatively quantising lo[0..T-1][0..255] into T_I8G128 in shared memory.
 // Exact int32 group dot products with ascending FMA order; keeps xn in full FP32. Invariant to T and n_cu.

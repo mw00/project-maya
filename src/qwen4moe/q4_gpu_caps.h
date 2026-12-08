@@ -10,6 +10,8 @@
 //   MAYA_Q4_GPU_SCALE=off|auto|on     enable adaptive >80-unit scaling paths (default: off; flips to auto after
 //                                     RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
 //   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
+//   MAYA_Q4_GPU_DENSE8=auto|off|on    enable 8-bit group-128 dense weights (default: auto = on for FITQ, off for GGUF,
+//                                     never active under --repeatable)
 
 #pragma once
 
@@ -97,13 +99,30 @@ inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool re
     return is_fitq;
 }
 
-// Reads MAYA_Q4_GPU_DENSE8 (off | on). Default is off; never active under --repeatable.
-inline bool q4_gpu_dense8_env() {
+// Reads MAYA_Q4_GPU_DENSE8 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models,
+// never active under --repeatable). Reuses q4_gpu_scale_mode for off/auto/on.
+inline q4_gpu_scale_mode q4_gpu_dense8_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_DENSE8");
-    if (e == nullptr || *e == '\0') {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4_gpu_scale_mode::auto_mode;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4_gpu_scale_mode::off;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_scale_mode::on;
+    }
+    return q4_gpu_scale_mode::auto_mode;
+}
+
+inline bool q4_gpu_dense8_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    if (repeatable || mode == q4_gpu_scale_mode::off) {
         return false;
     }
-    return std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0;
+    if (mode == q4_gpu_scale_mode::on) {
+        return true;
+    }
+    return is_fitq;
 }
 
 // Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),

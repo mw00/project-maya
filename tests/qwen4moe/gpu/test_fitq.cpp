@@ -1639,6 +1639,64 @@ Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {
         const std::vector<float> y1 = d_y1.download();
         q4t::check_bits("dense_T1_vs_T64_row0", y1.data(), ym_36.data(), (size_t) m_N);
     }
+#    if defined(SYCL_LANGUAGE_VERSION)
+    {
+        // SYCL I1 proof: N=4096, K=2048, T=192 diverges XMX BN tile (c36->BN=64, c170->BN=32) AND L2 swizzle,
+        // and row 0 matches T=1 decode bit-for-bit.
+        const int32_t s_K = 2048, s_N = 4096, s_T = 192;
+        const int32_t swz36  = q4k_fitq_plan_swizzle(s_K, &c36);
+        const int32_t swz170 = q4k_fitq_plan_swizzle(s_K, &c170);
+        Q4T_CHECK(swz36 != swz170, "SYCL L2 swizzle plan must differ between 2 MiB and 64 MiB L2");
+        const int32_t bn36  = q4s_fitq_xmx_pick_bn(s_N, s_T, false, &c36);
+        const int32_t bn170 = q4s_fitq_xmx_pick_bn(s_N, s_T, false, &c170);
+        Q4T_CHECK(bn36 == 64 && bn170 == 32, "SYCL XMX BN tile must adapt between n_cu=36 (BN=64) and n_cu=170 (BN=32)");
+        std::fprintf(stderr, "  [SYCL I1] xmx_ready=%d bn36=%d bn170=%d swz36=%d swz170=%d\n",
+                     (int) q4s_fitq_xmx_ready(q4t::queue(), &c36), bn36, bn170, swz36, swz170);
+
+        synth_fitq         sf = make_synth_matrix(r, q4::FITQ_T4, s_K, s_N, s_K, 128);
+        std::vector<float> h_x((size_t) s_T * (size_t) s_K);
+        for (float & v : h_x) {
+            v = r.uniform();
+        }
+        q4t::dev_buf<uint8_t>            d_span(sf.span);
+        q4t::dev_buf<uint32_t>           d_ins(sf.in_signs);
+        q4_fitq_slice_desc               dd = sf.sdesc;
+        dd.in_signs                         = d_ins.p;
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(std::vector<q4_fitq_slice_desc>{dd});
+        q4t::dev_buf<float>              d_x(h_x);
+        q4t::dev_buf<float>              d_y((size_t) s_T * (size_t) s_N);
+        const uint64_t                   scr_n = 8ull << 20;
+        q4t::dev_buf<float>              d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+        q4t::dev_buf<float>              d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = s_K;
+        a.w.n_out        = s_N;
+        a.w.data         = d_span.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = s_K;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_x.p;
+        a.ldx            = s_K;
+        a.y              = d_y.p;
+        a.ldy            = s_N;
+
+        a.T = s_T;
+        run_fitq_mm_dev(a, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> ys_36 = d_y.download();
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> ys_170 = d_y.download();
+        q4t::check_bits("sycl_xmx_T192_36_vs_170", ys_170.data(), ys_36.data(), ys_36.size());
+
+        a.T = 1;
+        q4t::dev_buf<float> d_y1((size_t) s_N);
+        a.y = d_y1.p;
+        run_fitq_mm_dev(a, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> y1 = d_y1.download();
+        q4t::check_bits("sycl_T1_vs_T192_row0", y1.data(), ys_36.data(), (size_t) s_N);
+    }
+#    endif
 #endif
 
     // 3. MoE up & down (8 active experts on real GPU; 4 on CPU emu): plans MUST differ, bits MUST match.
@@ -1749,6 +1807,85 @@ Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {
         q4t::check_bits("moe_up_36_vs_170", act_170.data(), act_36.data(), act_36.size());
         q4t::check_bits("moe_down_36_vs_170", out_170.data(), out_36.data(), out_36.size());
     }
+#if defined(SYCL_LANGUAGE_VERSION)
+    {
+        // SYCL MoE verify (mT=2, E=2048, nff=512, k0=8): c36 selects fused device-grouped slab128 on down
+        // (16 slabs * 8 slots = 128 >= 72) while c170 selects portable dp4a split-K (128 < 340); bits MUST match.
+        const int32_t E = 2048, nff = 512, n_exp = 6, k0 = 8, mT = 2;
+        const bool    s36  = q4s_fitq_use_slab128(E, k0, 128, &c36);
+        const bool    s170 = q4s_fitq_use_slab128(E, k0, 128, &c170);
+        Q4T_CHECK(s36 && !s170, "SYCL MoE slab128 plan must differ between n_cu=36 (slab128) and n_cu=170 (split-K)");
+
+        std::vector<synth_fitq> dn_sf;
+        std::vector<uint8_t>    dn_blob;
+        std::vector<uint64_t>   dn_off((size_t) n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            dn_sf.push_back(make_synth_matrix(r, q4::FITQ_T4, nff, E, nff, 128));
+            dn_off[(size_t) e] = dn_blob.size();
+            dn_blob.insert(dn_blob.end(), dn_sf.back().span.begin(), dn_sf.back().span.end());
+            dn_blob.resize(align64(dn_blob.size()), 0);
+        }
+        q4t::dev_buf<uint8_t>               d_dnb(dn_blob);
+        std::vector<q4t::dev_buf<uint32_t>> d_dn_in;
+        std::vector<q4_fitq_slice_desc>     dn_sd((size_t) n_exp);
+        std::vector<const uint8_t *>        dn_ep((size_t) n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            d_dn_in.emplace_back(dn_sf[(size_t) e].in_signs);
+            dn_sd[(size_t) e]          = dn_sf[(size_t) e].sdesc;
+            dn_sd[(size_t) e].in_signs = d_dn_in.back().p;
+            dn_ep[(size_t) e]          = d_dnb.p + dn_off[(size_t) e];
+        }
+        q4t::dev_buf<q4_fitq_slice_desc> d_dnsd(dn_sd);
+        q4t::dev_buf<const uint8_t *>    d_dnep(dn_ep);
+
+        std::vector<float>   h_act((size_t) mT * (size_t) k0 * (size_t) (2 * nff));
+        std::vector<float>   h_sh((size_t) mT * (size_t) E, 0.0f);
+        std::vector<int32_t> h_sel((size_t) mT * (size_t) k0);
+        std::vector<float>   h_wts((size_t) mT * (size_t) k0, 1.0f / (float) k0);
+        for (float & v : h_act) {
+            v = r.uniform();
+        }
+        for (int s = 0; s < mT * k0; ++s) {
+            h_sel[(size_t) s] = s % n_exp;  // deliberate expert reuse across tokens 0 and 1
+        }
+        q4t::dev_buf<float>   d_act(h_act), d_sh(h_sh), d_wts(h_wts);
+        q4t::dev_buf<int32_t> d_sel(h_sel);
+        q4t::dev_buf<float>   d_out(std::vector<float>((size_t) mT * (size_t) E, 0.0f));
+        const uint64_t        scr_n = 8ull << 20;
+        q4t::dev_buf<float>   d_scr36(std::vector<float>((size_t) scr_n, 0.0f));
+        q4t::dev_buf<float>   d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+        q4a_moe ma{};
+        ma.down.type         = q4::T_FITQ;
+        ma.down.n_in         = nff;
+        ma.down.n_out        = E;
+        ma.down.experts      = d_dnep.p;
+        ma.down.fitq         = d_dnsd.p;
+        ma.down.fitq_rot_in  = nff;
+        ma.down.fitq_rot_out = 128;
+        ma.act               = d_act.p;
+        ma.lda               = 2 * nff;
+        ma.sh                = d_sh.p;
+        ma.ldh               = E;
+        ma.out               = d_out.p;
+        ma.ldo               = E;
+        ma.sel               = d_sel.p;
+        ma.lsel              = k0;
+        ma.wts               = d_wts.p;
+        ma.lwt               = k0;
+        ma.T                 = mT;
+        ma.k0                = k0;
+        ma.k_il              = k0;
+        ma.n_embd            = E;
+        ma.n_ff              = nff;
+
+        run_fitq_moe_down_dev(ma, d_scr36.p, scr_n, &c36, true);
+        const std::vector<float> out_36 = d_out.download();
+        run_fitq_moe_down_dev(ma, d_scr170.p, scr_n, &c170, true);
+        const std::vector<float> out_170 = d_out.download();
+        q4t::check_bits("sycl_moe_verify_slab128_vs_splitk_36_vs_170", out_170.data(), out_36.data(), out_36.size());
+    }
+#endif
 
     // 4. Canonical exact (--repeatable) path: TC planner differs between n_cu=36 and 170, bits MUST match.
     {

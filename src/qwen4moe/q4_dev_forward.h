@@ -208,6 +208,10 @@ constexpr int32_t q4_sel_log_rows = 8;
 int32_t *         q4_dev_forward_sel_log(const q4_fwd & f);
 int64_t           q4_dev_forward_sel_log_ints(const q4::model & m);  // both parts
 int64_t           q4_dev_forward_sel_rows_ints(const q4::model & m); // the rows' part (the counts follow)
+// A prompt chunk that does not take the batched path (a GGUF model with experts outside VRAM) has no counts: it
+// leaves its whole selection [T][k0] a layer in a third part, [n_layer_all][T_cap][k0], after the other two.
+int32_t *         q4_dev_forward_sel_chunk(const q4_fwd & f);
+int64_t           q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_cap);
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
