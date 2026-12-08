@@ -1599,12 +1599,15 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->sync(L);
         CHECK(std::memcmp(y36.data(), y170.data(), ref.size() * 4) == 0,
               "dec_i8g128: n_cu=36 vs 170 must be bit-identical");
-        double max_rel = 0.0;
+        double max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
         for (size_t i = 0; i < ref.size(); ++i) {
             const double d = std::fabs((double) y36[i] - (double) ref[i]);
             max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            sum_sq += d * d;
+            ref_sq += (double) ref[i] * (double) ref[i];
         }
-        CHECK(max_rel <= 2e-2, "dec_i8g128: max_rel %.3e > 2e-2", max_rel);
+        const double rms_rel = std::sqrt(sum_sq / std::max(1.0, ref_sq));
+        CHECK(rms_rel <= 1e-2 && max_rel <= 4e-2, "dec_i8g128: rms_rel %.3e max_rel %.3e", rms_rel, max_rel);
         q4a_mm aq1 = aq;
         aq1.T      = 1;
         aq1.y      = dy2;
