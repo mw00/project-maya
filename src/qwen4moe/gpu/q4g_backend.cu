@@ -16,6 +16,7 @@
 // Gathered columns (cols) keep the canonical path; the grouped ones (tiles) take q4g_pf_gemm when the prompt switch and
 // MAYA_Q4_GPU_GEMM let it, and the canonical grouped GEMM otherwise.
 
+#include "../q4_fitq_scratch.h"
 #include "../q4_dev_forward.h"
 #include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
@@ -93,6 +94,9 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
                      const q4_gpu_caps * caps, bool fast);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
+bool q4g_fitq_cu_dec_supported();
+bool q4g_fitq_tc_f16_supported();
+bool q4g_fitq_tc_f16_str72_supported();
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
 
@@ -319,8 +323,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_fitq_check();
             const q4g_device_info di = q4g_query_device(runtime_id(d));
             dev_caps              dc{};
-            dc.gpu      = di.caps;
-            dc.gemm_tc  = q4g_gemm_tc_supported();
+            dc.gpu                   = di.caps;
+            dc.gpu.fitq_cu_dec       = q4g_fitq_cu_dec_supported();
+            dc.gpu.fitq_tc_f16       = q4g_fitq_tc_f16_supported();
+            dc.gpu.fitq_tc_f16_str72 = q4g_fitq_tc_f16_str72_supported();
+            dc.gemm_tc               = q4g_gemm_tc_supported();
             dc.gemm_mma = q4g_gemm_mma_supported();
             dc.pf_tc    = q4g_pf_tc_supported();
             caps_.push_back(dc);
@@ -414,6 +421,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             fitq_n_[(size_t) dev] = 0;
             fitq_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             fitq_n_[(size_t) dev] = floats;
+            // Zero the fixed-address split-K prefix once at creation so self-zeroing atomic accumulators start clean.
+            const uint64_t sk_f = std::min<uint64_t>(q4_fitq_splitk_floats(&gpu_caps(dev)), floats);
+            if (sk_f > 0) {
+                Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
+                Q4G_CHECK(Q4G(Memset)(fitq_[(size_t) dev], 0, (size_t) sk_f * sizeof(float)));
+            }
         }
     }
 
@@ -452,12 +465,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const bool     use_fast =
                 fitq_fast_ && (tls().fast || (a.T > 8 && tls().prompt_fast) ||
                                ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)));
-            const uint64_t min_f = a.tiles != nullptr ? 64ull * (uint64_t) (a.w.n_in + a.w.n_out)
-                                                      : (uint64_t) std::min<int32_t>(a.T, 64) *
-                                                            (uint64_t) (a.w.n_in + a.w.n_out);
-            uint64_t       cap_f = 0;
-            float *        buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_mm(s, a, buf, cap_f, &gpu_caps(l.dev), use_fast);
+            const q4_gpu_caps & gc    = gpu_caps(l.dev);
+            const uint64_t      min_f = q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out,
+                                                              a.tiles != nullptr, use_fast, &gc);
+            uint64_t            cap_f = 0;
+            float *             buf   = fitq_buf(l.dev, min_f, cap_f);
+            q4g_fitq_mm(s, a, buf, cap_f, &gc, use_fast);
             return;
         }
         // a prompt (T > 8) of a type G4's GEMM takes: the canonical GEMM (bit for bit the GEMV's column), or, for a
@@ -965,11 +978,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const bool         mr = q4a_moe_merged(a);
         const uint32_t     ty = q4a_moe_gu_type(a);
         if (ty == q4::T_FITQ) {
-            const uint64_t min_f =
-                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_embd + 4 * a.n_ff);
-            uint64_t cap_f = 0;
-            float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_moe_up(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
+            const bool          use_fast = fitq_fast_ && tls().fast;
+            const q4_gpu_caps & gc       = gpu_caps(l.dev);
+            const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_embd, 2 * a.n_ff, use_fast, &gc);
+            uint64_t            cap_f    = 0;
+            float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+            q4g_fitq_moe_up(s, a, buf, cap_f, &gc, use_fast);
             return;
         }
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
@@ -1057,11 +1071,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
         if (a.down.type == q4::T_FITQ) {
-            const uint64_t min_f =
-                (uint64_t) std::max<int32_t>(a.k_il, 1) * (uint64_t) (a.n_ff + 2 * a.n_embd);
-            uint64_t cap_f = 0;
-            float *  buf   = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_moe_down(s, a, buf, cap_f, &gpu_caps(l.dev), fitq_fast_ && tls().fast);
+            const bool          use_fast = fitq_fast_ && tls().fast;
+            const q4_gpu_caps & gc       = gpu_caps(l.dev);
+            const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_ff, a.n_embd, use_fast, &gc);
+            uint64_t            cap_f    = 0;
+            float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+            q4g_fitq_moe_down(s, a, buf, cap_f, &gc, use_fast);
             return;
         }
         bool               use_fast    = false;
@@ -1511,9 +1526,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         return b;
     }
-    float * fitq_buf(int dev, uint64_t min_floats, uint64_t & out_cap) {
+    float * fitq_buf(int dev, uint64_t min_floats, uint64_t & out_cap) {  // reserve_fitq took it at creation
         if ((size_t) dev >= fitq_.size() || fitq_n_[(size_t) dev] < min_floats) {
-            reserve_fitq(dev, min_floats);
+            throw q4::error("GPU backend: FITQ scratch buffer was not reserved for " + std::to_string(min_floats) +
+                            " floats (reserved " +
+                            std::to_string((size_t) dev < fitq_n_.size() ? fitq_n_[(size_t) dev] : 0ull) + ")");
         }
         out_cap = fitq_n_[(size_t) dev];
         return fitq_[(size_t) dev];

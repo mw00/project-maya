@@ -1224,6 +1224,12 @@ int run(int argc, char ** argv) {
                 g.devices.assign(1, 0);
             }
             g.layer_counts = a.layer_split_vals;
+            if (!a.ignore_cal) {  // what the backend measures on this PC at its start is kept with the rest
+                g.cal_file = a.cal_file;
+            }
+            g.cal_model     = q4::cal_model_key(a.model);
+            g.cal_engine    = q4::engine_version();
+            g.cal_remeasure = a.recalibrate;
             return q4::make_gpu_backend(mm, g);
         }
 #endif

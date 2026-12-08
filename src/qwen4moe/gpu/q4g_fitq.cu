@@ -4,16 +4,19 @@
 // gpu/q4g_fitq.cu - CUDA, HIP, and CPU-emulation launchers for FITQ 1.0 kernels:
 //   - Canonical exact FP32 (--repeatable): gpu/q4k_fitq_canon.h
 //   - Fast A8 dp4a decode/verify & fallback GEMM: gpu/q4k_fitq_rot_a8.h, gpu/q4k_fitq_dp4a.h
-//   - Fast CUDA Volta/Turing/Ampere+ FP16 Tensor Core prefill (sm_70..120): gpu/q4k_fitq_tc_f16.h
+//   - Fast CUDA FP16 Tensor Core prefill (caps->has_tc_f16): gpu/q4k_fitq_tc_f16.h
 //   - Fast AMD HIP INT8 WMMA/MFMA prefill (RDNA3/3.5/4, CDNA2/3/4, dp4a fallback): gpu/q4k_fitq_mma_amd.h
 // Never uses Q4_WARP; sizes grids, split-K, and L2 swizzle from q4_gpu_caps.
 
+#include "../q4_fitq_scratch.h"
 #include "q4g_ctx.h"
 #include "q4k_fitq_amd_dec.h"
 #include "q4k_fitq_amd_rot.h"
 #include "q4k_fitq_canon.h"
 #include "q4k_fitq_cu_dec.h"
 #include "q4k_fitq_dp4a.h"
+#include "q4k_fitq_imma.h"
+#include "q4k_fitq_imma_check.h"
 #include "q4k_fitq_mma_amd.h"
 #include "q4k_fitq_rot_a8.h"
 #include "q4k_fitq_tc_f16.h"
@@ -52,7 +55,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_moe_down_comb_entry(const
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Fast A8 dp4a + Volta/Turing/Ampere+ FP16 TC entry points
+// Fast A8 dp4a + CUDA FP16 TC entry points
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_entry(const q4a_fitq_rot_a8 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -92,43 +95,6 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_cu_slab_nt) q4g_fitq_cu_slab128_entry(
     q4k_fitq_cu_slab128<q4k_fitq_cu_slab_nt, TC>(q4_item(), lds, a);
 }
 
-struct q4g_fitq_cu_splitk_buf {
-    static constexpr int32_t max_slabs = 2048;
-    static constexpr int32_t max_tc    = 8;
-    int32_t *                acc_i32   = nullptr;
-    uint32_t *               done_cnt  = nullptr;
-};
-
-q4g_fitq_cu_splitk_buf q4g_fitq_cu_get_splitk() {
-    static std::mutex             mu;
-    static q4g_fitq_cu_splitk_buf bufs[16];
-    int                           dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        return {};
-    }
-    std::lock_guard<std::mutex> lk(mu);
-    auto &                      b = bufs[dev];
-    if (b.acc_i32 == nullptr) {
-        const size_t acc_bytes =
-            (size_t) q4g_fitq_cu_splitk_buf::max_slabs * (size_t) q4g_fitq_cu_splitk_buf::max_tc * 128u * sizeof(int32_t);
-        const size_t cnt_bytes = (size_t) q4g_fitq_cu_splitk_buf::max_slabs * sizeof(uint32_t);
-        if (cudaMalloc(&b.acc_i32, acc_bytes) != cudaSuccess || cudaMalloc(&b.done_cnt, cnt_bytes) != cudaSuccess) {
-            if (b.acc_i32 != nullptr) {
-                (void) cudaFree(b.acc_i32);
-                b.acc_i32 = nullptr;
-            }
-            if (b.done_cnt != nullptr) {
-                (void) cudaFree(b.done_cnt);
-                b.done_cnt = nullptr;
-            }
-            return {};
-        }
-        (void) cudaMemset(b.acc_i32, 0, acc_bytes);
-        (void) cudaMemset(b.done_cnt, 0, cnt_bytes);
-    }
-    return b;
-}
-
 void q4g_fitq_check_err(const char * what);
 
 void q4g_fitq_cu_launch_slab128(q4g_stream_t s, const q4a_fitq_cu_dec & arg, int32_t tc, unsigned gx, unsigned gy,
@@ -147,45 +113,297 @@ void q4g_fitq_cu_launch_slab128(q4g_stream_t s, const q4a_fitq_cu_dec & arg, int
     q4g_fitq_check_err("fitq_cu_slab128");
 }
 
-template <int STR, bool FOLD>
+template <int STR, bool FOLD, int BN = 64>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_nt) q4g_fitq_tc_f16_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_tc_f16_gemm_impl<q4k_fitq_tc_nt, STR, FOLD>(q4_item(), lds, a);
+    q4k_fitq_tc_f16_gemm_impl<q4k_fitq_tc_nt, STR, FOLD, BN>(q4_item(), lds, a);
 }
 
-void q4g_fitq_ensure_tc_smem(int32_t str, size_t lds) {
-    static uint32_t set_mask[2] = {0u, 0u};
-    int             dev         = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
-        return;
+// Per-device cached capability probe following v1.2.8 q4g_cuda_kernel_capable_dev: checks device CC, entry
+// binaryVersion and ptxVersion >= 70, required shared memory, and (for opt-in STR=72) cudaFuncSetAttribute status.
+bool q4g_fitq_cu_dec_capable_cur() {
+    static std::atomic<int8_t> cache[64] = {};
+    int                        dev       = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return false;
     }
-    const int      idx = (str == 72) ? 1 : 0;
-    const uint32_t bit = 1u << (unsigned) dev;
-    if ((set_mask[idx] & bit) == 0u) {
-        if (str == 72) {
-            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
-            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
-        } else {
-            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
-            (void) cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds);
+    if (dev < 64) {
+        const int8_t s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) {
+            return s == 2;
         }
-        (void) cudaGetLastError();
-        set_mask[idx] |= bit;
     }
+    const bool ok = q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<1>, 70, q4k_fitq_cu_slab_lds(1)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<2>, 70, q4k_fitq_cu_slab_lds(2)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<4>, 70, q4k_fitq_cu_slab_lds(4)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<8>, 70, q4k_fitq_cu_slab_lds(8));
+    if (dev < 64) {
+        cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
 }
 
-void q4g_fitq_launch_tc_f16(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, const q4_gpu_caps * caps) {
-    const int32_t str = q4k_fitq_tc_plan_str(caps);
-    const size_t  lds = q4k_fitq_tc_f16_lds_str(str);
-    q4g_fitq_ensure_tc_smem(str, lds);
-    const dim3 nt((unsigned) q4k_fitq_tc_nt);
+bool q4g_fitq_tc_f16_capable_cur() {
+    static std::atomic<int8_t> cache[64] = {};
+    int                        dev       = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return false;
+    }
+    if (dev < 64) {
+        const int8_t s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) {
+            return s == 2;
+        }
+    }
+    const size_t          lds64 = q4k_fitq_tc_f16_lds_str(64, 64);
+    const size_t          lds32 = q4k_fitq_tc_f16_lds_str(64, 32);
+    const q4g_device_info di    = q4g_query_device(dev);
+    const size_t          sblk  = di.caps.smem_per_block;
+    const size_t          avail = di.caps.smem_optin > sblk ? di.caps.smem_optin : sblk;
+    bool                  ok    = (avail >= lds64) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 64>, 70, lds64) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 64>, 70, lds64) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 32>, 70, lds32) &&
+                                  q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 32>, 70, lds32);
+    if (ok && lds64 > sblk) {
+        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false, 64>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
+        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true, 64>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
+        if (e0 != cudaSuccess || e1 != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    }
+    if (dev < 64) {
+        cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
+}
+
+bool q4g_fitq_tc_f16_str72_capable_cur() {
+    static std::atomic<int8_t> cache[64] = {};
+    int                        dev       = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return false;
+    }
+    if (dev < 64) {
+        const int8_t s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) {
+            return s == 2;
+        }
+    }
+    const size_t          lds72   = q4k_fitq_tc_f16_lds_str(72, 64);
+    const size_t          lds72_3 = q4k_fitq_tc_f16_lds_str(72, 32);
+    const q4g_device_info di      = q4g_query_device(dev);
+    const size_t          s_sm    = di.caps.smem_per_sm;
+    bool                  ok      = (s_sm >= lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 64>, 70, lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 64>, 70, lds72) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 32>, 70, lds72_3) &&
+                                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 32>, 70, lds72_3);
+    if (ok) {
+        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false, 64>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
+        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true, 64>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
+        if (e0 != cudaSuccess || e1 != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    }
+    if (dev < 64) {
+        cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
+}
+
+void q4g_fitq_launch_tc_f16(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, int32_t bn,
+                            const q4_gpu_caps * caps) {
+    const int32_t want_str = q4k_fitq_tc_plan_str(caps);
+    const int32_t str      = (want_str == 72 && q4g_fitq_tc_f16_str72_capable_cur()) ? 72 : 64;
+    const size_t  lds      = q4k_fitq_tc_f16_lds_str(str, bn);
+    const dim3    nt((unsigned) q4k_fitq_tc_nt);
     void (*k)(const q4a_fitq_tc_f16) = nullptr;
-    if (str == 72) {
-        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false> : &q4g_fitq_tc_f16_entry<72, true>;
+    if (bn == 32) {
+        if (str == 72) {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false, 32> : &q4g_fitq_tc_f16_entry<72, true, 32>;
+        } else {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false, 32> : &q4g_fitq_tc_f16_entry<64, true, 32>;
+        }
     } else {
-        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false> : &q4g_fitq_tc_f16_entry<64, true>;
+        if (str == 72) {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<72, false, 64> : &q4g_fitq_tc_f16_entry<72, true, 64>;
+        } else {
+            k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_f16_entry<64, false, 64> : &q4g_fitq_tc_f16_entry<64, true, 64>;
+        }
     }
     Q4_LAUNCH(k, grid, nt, lds, s, ta);
+}
+#endif
+
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_imma_group_nt) q4g_fitq_imma_group_entry(const q4a_fitq_imma_group a) {
+    q4k_fitq_imma_group_slots<q4k_fitq_imma_group_nt>(q4_item(), a);
+}
+
+template <int TN>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_imma_mv_nt) q4g_fitq_imma_mv_entry(const q4a_fitq_imma_mv a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_imma_mv<q4k_fitq_imma_mv_nt, TN>(q4_item(), lds, a);
+}
+
+template <int NT, int BN>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_fitq_imma_gemm_entry(const q4a_fitq_imma_gemm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_imma_gemm<NT, BN>(q4_item(), lds, a);
+}
+
+enum class q4g_fitq_imma_mode : int { auto_mode = 0, off = 1, on = 2 };
+
+q4g_fitq_imma_mode q4g_fitq_imma_env_mode() {
+    static const q4g_fitq_imma_mode m = [] {
+        const char * e = std::getenv("MAYA_Q4_FITQ_IMMA");
+        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+            return q4g_fitq_imma_mode::auto_mode;
+        }
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
+            return q4g_fitq_imma_mode::off;
+        }
+        if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0) {
+            return q4g_fitq_imma_mode::on;
+        }
+        return q4g_fitq_imma_mode::auto_mode;
+    }();
+    return m;
+}
+
+bool q4g_fitq_imma_hw_capable() {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache cap_mv1;
+    static q4g_cuda_cap_cache cap_mv2;
+    static q4g_cuda_cap_cache cap_gemm64;
+    static q4g_cuda_cap_cache cap_gemm128;
+    return cap_mv1.query(&q4g_fitq_imma_mv_entry<1>, 80, q4k_fitq_imma_mv_lds(1)) &&
+           cap_mv2.query(&q4g_fitq_imma_mv_entry<2>, 80, q4k_fitq_imma_mv_lds(2)) &&
+           cap_gemm64.query(&q4g_fitq_imma_gemm_entry<128, 64>, 80, q4k_fitq_imma_gemm_lds(64)) &&
+           cap_gemm128.query(&q4g_fitq_imma_gemm_entry<256, 128>, 80, q4k_fitq_imma_gemm_lds(128));
+#    else
+    return true;
+#    endif
+}
+
+struct q4g_fitq_imma_selfcheck_cache {
+    std::mutex mu;
+    int8_t     state[64] = {};  // 0 = unchecked, 1 = failed (fallback), 2 = passed
+};
+
+q4g_fitq_imma_selfcheck_cache & q4g_fitq_imma_sc_cache() {
+    static q4g_fitq_imma_selfcheck_cache c;
+    return c;
+}
+
+bool q4g_fitq_imma_run_selfcheck(bool inject_fault = false, bool record_cache = true) {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return false;
+    }
+    auto &                      cache = q4g_fitq_imma_sc_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (record_cache && !inject_fault && cache.state[dev] != 0) {
+        return cache.state[dev] == 2;
+    }
+    auto lg = [](const q4a_fitq_imma_group & a) -> bool {
+        Q4_LAUNCH(q4g_fitq_imma_group_entry, dim3(1u, 1u, 1u), dim3((unsigned) q4k_fitq_imma_group_nt), 0, nullptr, a);
+        return Q4G(GetLastError)() == Q4G(Success);
+    };
+    auto lmv = [](const q4a_fitq_imma_mv & a, int32_t tn_tiles, unsigned gx, unsigned gy, unsigned gz) -> bool {
+        const size_t lds = q4k_fitq_imma_mv_lds(tn_tiles);
+        if (tn_tiles == 2) {
+            Q4_LAUNCH(q4g_fitq_imma_mv_entry<2>, dim3(gx, gy, gz), dim3((unsigned) q4k_fitq_imma_mv_nt), lds, nullptr, a);
+        } else {
+            Q4_LAUNCH(q4g_fitq_imma_mv_entry<1>, dim3(gx, gy, gz), dim3((unsigned) q4k_fitq_imma_mv_nt), lds, nullptr, a);
+        }
+        return Q4G(GetLastError)() == Q4G(Success);
+    };
+    auto lgm = [](const q4a_fitq_imma_gemm & a, int32_t bn, dim3 grid) -> bool {
+        const size_t lds = q4k_fitq_imma_gemm_lds(bn);
+        if (bn == 128) {
+            auto * k = &q4g_fitq_imma_gemm_entry<256, 128>;
+            Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm128_nt), lds, nullptr, a);
+        } else {
+            auto * k = &q4g_fitq_imma_gemm_entry<128, 64>;
+            Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm64_nt), lds, nullptr, a);
+        }
+        return Q4G(GetLastError)() == Q4G(Success);
+    };
+    std::string why;
+    const bool  ok = q4k_imma_chk::run_imma_selftest(lg, lmv, lgm, why, inject_fault);
+    if (!ok) {
+        (void) Q4G(GetLastError)();
+        if (record_cache) {
+            std::fprintf(stderr, "[fitq] device %d: INT8 IMMA self-check failed (%s); using shared fallback path\n",
+                         dev, why.c_str());
+        }
+    }
+    if (record_cache) {
+        cache.state[dev] = ok ? 2 : 1;
+    }
+    return ok;
+}
+
+bool q4g_fitq_has_imma(q4g_stream_t s, const q4_gpu_caps * caps) {
+    const q4g_fitq_imma_mode mode = q4g_fitq_imma_env_mode();
+    if (mode == q4g_fitq_imma_mode::off || caps == nullptr || !caps->has_sm80_mma || !q4g_fitq_imma_hw_capable()) {
+        return false;
+    }
+    if (mode == q4g_fitq_imma_mode::on) {
+        return true;
+    }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return false;
+    }
+    {
+        auto &                      cache = q4g_fitq_imma_sc_cache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.state[dev] != 0) {
+            return cache.state[dev] == 2;
+        }
+    }
+    // Never run alloc/sync self-check mid-graph capture; fall back safely until checked eagerly.
+    Q4G(StreamCaptureStatus) st = Q4G(StreamCaptureStatusNone);
+    if (Q4G(StreamIsCapturing)(s, &st) != Q4G(Success) || st != Q4G(StreamCaptureStatusNone)) {
+        return false;
+    }
+    return q4g_fitq_imma_run_selfcheck();
+}
+
+void q4g_fitq_check_err(const char * what);
+
+void q4g_fitq_launch_imma_mv(q4g_stream_t s, const q4a_fitq_imma_mv & arg, int32_t tn_tiles, unsigned gx, unsigned gy,
+                             unsigned gz) {
+    const dim3   nt((unsigned) q4k_fitq_imma_mv_nt);
+    const dim3   grid(gx, gy, gz);
+    const size_t lds = q4k_fitq_imma_mv_lds(tn_tiles);
+    if (tn_tiles == 2) {
+        Q4_LAUNCH(q4g_fitq_imma_mv_entry<2>, grid, nt, lds, s, arg);
+    } else {
+        Q4_LAUNCH(q4g_fitq_imma_mv_entry<1>, grid, nt, lds, s, arg);
+    }
+    q4g_fitq_check_err("fitq_imma_mv");
+}
+
+void q4g_fitq_launch_imma_gemm(q4g_stream_t s, const q4a_fitq_imma_gemm & arg, int32_t bn, dim3 grid) {
+    const size_t lds = q4k_fitq_imma_gemm_lds(bn);
+    if (bn == 128) {
+        auto * k = &q4g_fitq_imma_gemm_entry<256, 128>;
+        Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm128_nt), lds, s, arg);
+    } else {
+        auto * k = &q4g_fitq_imma_gemm_entry<128, 64>;
+        Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm64_nt), lds, s, arg);
+    }
+    q4g_fitq_check_err("fitq_imma_gemm");
 }
 #endif
 
@@ -233,45 +451,6 @@ void q4g_fitq_check_err(const char * what) {
 }
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-// Per-device zero-initialized self-zeroing atomic split-K workspace for AMD decode slabs.
-struct q4g_fitq_amd_splitk_buf {
-    static constexpr int32_t max_slabs = 1024;
-    static constexpr int32_t max_tc    = 16;
-    int32_t *                acc_i32   = nullptr;
-    uint32_t *               done_cnt  = nullptr;
-};
-
-q4g_fitq_amd_splitk_buf q4g_fitq_amd_get_splitk() {
-    static std::mutex              mu;
-    static q4g_fitq_amd_splitk_buf bufs[16];
-    int                            dev = 0;
-    (void) hipGetDevice(&dev);
-    if (dev < 0 || dev >= 16) {
-        return {};
-    }
-    std::lock_guard<std::mutex> lk(mu);
-    auto &                      b = bufs[dev];
-    if (b.acc_i32 == nullptr) {
-        const size_t acc_bytes =
-            (size_t) q4g_fitq_amd_splitk_buf::max_slabs * (size_t) q4g_fitq_amd_splitk_buf::max_tc * 128u * sizeof(int32_t);
-        const size_t cnt_bytes = (size_t) q4g_fitq_amd_splitk_buf::max_slabs * sizeof(uint32_t);
-        if (hipMalloc(&b.acc_i32, acc_bytes) != hipSuccess || hipMalloc(&b.done_cnt, cnt_bytes) != hipSuccess) {
-            if (b.acc_i32 != nullptr) {
-                (void) hipFree(b.acc_i32);
-                b.acc_i32 = nullptr;
-            }
-            if (b.done_cnt != nullptr) {
-                (void) hipFree(b.done_cnt);
-                b.done_cnt = nullptr;
-            }
-            return {};
-        }
-        (void) hipMemset(b.acc_i32, 0, acc_bytes);
-        (void) hipMemset(b.done_cnt, 0, cnt_bytes);
-    }
-    return b;
-}
-
 void q4g_fitq_amd_launch_rot1(q4g_stream_t s, const q4a_fitq_amd_dec & arg, int32_t tc, unsigned gx, unsigned gy) {
     const dim3 nt((unsigned) q4k_fitq_amd_dec_nt);
     const dim3 grid(gx, gy, 1u);
@@ -377,9 +556,20 @@ struct q4g_fitq_bump {
     }
 };
 
+bool q4g_fitq_has_cu_dec(const q4_gpu_caps * caps) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    (void) caps;
+    return q4g_fitq_cu_dec_capable_cur();
+#else
+    (void) caps;
+    return false;
+#endif
+}
+
 bool q4g_fitq_has_tc_f16(const q4_gpu_caps * caps) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    return caps != nullptr && caps->cc >= 70;
+    (void) caps;
+    return q4g_fitq_tc_f16_capable_cur();
 #else
     (void) caps;
     return false;
@@ -394,7 +584,15 @@ bool q4g_fitq_has_mma_amd() {
 #endif
 }
 
-// Launch Stage 1 (rot_a8): uses single-pass fused kernel when K <= 4096, else 2-pass rot_in + quant_row_a8.
+bool q4g_fitq_rot_a8_fits_smem(int32_t K, const q4_gpu_caps * caps) {
+    if (K > q4k_fitq_a8_max_fused_k) {
+        return false;
+    }
+    const size_t blk_smem = (caps != nullptr && caps->smem_per_block > 0) ? caps->smem_per_block : 49152u;
+    return q4k_fitq_rot_a8_lds(K, q4k_fitq_nt) <= blk_smem;
+}
+
+// Launch Stage 1 (rot_a8): uses single-pass fused kernel when K fits block SMEM (<= 4096), else 2-pass rot_in + quant_row_a8.
 void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot_in, int32_t n_rows, unsigned gx,
                          float * xrot_tmp, const q4_gpu_caps * caps) {
     const dim3 nt((unsigned) q4k_fitq_nt);
@@ -427,7 +625,7 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
         return;
     }
 #endif
-    if (ra.K <= q4k_fitq_a8_max_fused_k) {
+    if (q4g_fitq_rot_a8_fits_smem(ra.K, caps)) {
         const dim3 grid = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
         Q4_LAUNCH(q4g_fitq_rot_a8_entry, grid, nt, q4k_fitq_rot_a8_lds(ra.K, q4k_fitq_nt), s, ra);
         q4g_fitq_check_err("fitq_rot_a8");
@@ -470,47 +668,56 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t n_blocks = N / blk_rows;
     const int32_t n_strips = N / 16;
-    // Integer-exact FP16 TC matches dp4a bit-for-bit; cu_slab128 handles T <= 16 (coalesced plain8 + fused slab128),
-    // while TC GEMM takes over above T = 16 and for grouped MoE prefill.
+    // Integer-exact matrix-unit GEMM (cc >= 8.0 INT8 IMMA for all T; FP16 TC above fitq_tc_min_t; cu_slab128 below).
     const int32_t eff_cu        = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
-    const bool    use_tc        = q4g_fitq_has_tc_f16(caps) && (a.tiles != nullptr || a.T > 16);
-    const bool    use_hip       = q4g_fitq_has_mma_amd() && (a.tiles != nullptr || a.T > 32);
+    (void) eff_cu;
+    const int32_t cu_tc_min_t   = (caps != nullptr && caps->fitq_tc_min_t > 0) ? caps->fitq_tc_min_t : 16;
+    const int32_t hip_tc_min_t  = (caps != nullptr && caps->fitq_tc_min_t > 0) ? caps->fitq_tc_min_t : 32;
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+    const bool    use_imma      = q4g_fitq_has_imma(s, caps) && rot_out <= 128 && ((rot_out & (rot_out - 1)) == 0);
+#else
+    const bool    use_imma      = false;
+#endif
+    const bool    use_cu_dec    = !use_imma && q4g_fitq_has_cu_dec(caps);
+    (void) use_cu_dec;
+    const bool    use_tc        = !use_imma && q4g_fitq_has_tc_f16(caps) && (a.tiles != nullptr || a.T > cu_tc_min_t);
+    const bool    use_hip       = q4g_fitq_has_mma_amd() && (a.tiles != nullptr || a.T > hip_tc_min_t);
     const bool    use_hip_fused = use_hip && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0;
-    const bool    use_mma       = use_tc || use_hip;
-    const bool    big_k         = K > q4k_fitq_a8_max_fused_k;
+    const bool    use_mma       = use_imma || use_tc || use_hip;
+    const bool    big_k         = !q4g_fitq_rot_a8_fits_smem(K, caps);
+    const auto    sk_view       = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
+    const uint64_t work_base    = sk_view.reserved_floats;
+    const uint64_t work_cap     = scratch_floats > work_base ? (scratch_floats - work_base) : 0ull;
 
     if (a.tiles == nullptr) {
-        // 2-D dense fast path: dp4a for T <= 32, matrix-unit GEMM (CUDA integer-exact FP16 TC or HIP INT8 WMMA/MFMA) for T > 32.
+        // 2-D dense fast path: integer-exact IMMA (cc >= 8.0) / slab128+FP16 TC / HIP WMMA+MFMA / dp4a fallback.
         const uint64_t per_row_act =
             q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull;
         const bool     tc_fused  = use_tc && (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0));
-        const bool     need_part = use_tc ? !tc_fused : (use_hip ? (rot_out > 1 && !use_hip_fused) : true);
+        const bool     cu_fused  = use_cu_dec && !use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0;
+        const bool     need_part =
+            (use_imma || tc_fused || cu_fused || use_hip_fused) ? false : (use_hip ? (rot_out > 1) : true);
         const uint64_t per_row   = per_row_act + (need_part ? q4g_fitq_align4((uint64_t) N) : 0ull);
-        if (scratch == nullptr || scratch_floats < per_row + 64ull) {
+        if (scratch == nullptr || work_cap < per_row + 64ull) {
             throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch");
         }
-        // Keep chunking independent of T for T <= 32 so off == mtp == on stays bit-identical.
-        int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, (scratch_floats - 64ull) / per_row);
+        // Bound tokens per launch by scratch capacity and grid-Y limit (65535); keep T <= 32 chunking invariant.
+        const uint64_t max_t_cap = std::min<uint64_t>(65535ull, (work_cap - 64ull) / per_row);
+        int32_t        max_t     = (int32_t) std::min<uint64_t>((uint64_t) a.T, max_t_cap);
         if (a.T <= 32 && max_t > 32) {
             max_t = 32;
-        } else if (tc_fused && max_t > 2048) {
-            max_t = 2048;
-        } else if (use_hip_fused && max_t > 512) {
-            max_t = 512;
-        } else if (!tc_fused && !use_hip_fused && max_t > 256) {
-            max_t = 256;
         }
         if (max_t < 1) {
             max_t = 1;
         }
-        // For T <= 32, cap ks using T_ref = 32 so ks NEVER varies between T=1 and verify windows (T*hc <= 32).
+        // For portable dp4a decode/verify (T <= 32), plan ks with T_ref = 32 so split-K is independent of T.
         const uint64_t part_cap_32 =
-            scratch_floats > (32ull * per_row_act + 64ull) ? (scratch_floats - 32ull * per_row_act - 64ull) : 0ull;
+            work_cap > (32ull * per_row_act + 64ull) ? (work_cap - 32ull * per_row_act - 64ull) : 0ull;
         const int32_t ks_dec = (!use_mma && a.T <= 32) ? q4k_fitq_plan_ks(N, 1, K, caps, part_cap_32, 32) : 1;
 
         for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
             const int32_t tn = std::min(max_t, a.T - t0);
-            q4g_fitq_bump bp{scratch, scratch_floats, 0};
+            q4g_fitq_bump bp{scratch, scratch_floats, work_base};
             int32_t *     xq       = bp.take<int32_t>((uint64_t) tn * (uint64_t) (K / 4));
             float *       x_scale  = bp.take<float>((uint64_t) tn);
             int32_t *     x_sum    = bp.take<int32_t>((uint64_t) tn);
@@ -531,13 +738,67 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             ra.mode    = 0;
             q4g_fitq_run_rot_a8(s, ra, rot_in, tn, (unsigned) tn, xrot_tmp, caps);
 
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+            if (use_imma) {
+                const int32_t n_slabs = (N + 127) >> 7;
+                if (tn <= 16) {
+                    const int32_t  tn_tiles = (tn <= 8) ? 1 : 2;
+                    const uint64_t tc_max   = (uint64_t) (tn_tiles * 8);
+                    const uint64_t rem_f    = bp.cap > bp.pos ? (bp.cap - bp.pos) : 0ull;
+                    const int32_t  max_sl =
+                        (int32_t) std::min<uint64_t>(rem_f / (tc_max * 128ull + 4ull), (uint64_t) INT32_MAX);
+                    const int32_t ks_im = q4k_fitq_imma_plan_ks(N, 1, K, tn_tiles, caps, max_sl);
+                    int32_t *     acc_p = nullptr;
+                    uint32_t *    cnt_p = nullptr;
+                    if (ks_im > 1) {
+                        const uint64_t acc_n = (uint64_t) n_slabs * tc_max * 128ull;
+                        const uint64_t cnt_n = (uint64_t) n_slabs;
+                        acc_p                = bp.take<int32_t>(acc_n);
+                        cnt_p                = bp.take<uint32_t>(cnt_n);
+                        if (acc_p != nullptr && cnt_p != nullptr) {
+                            (void) Q4G(MemsetAsync)(acc_p, 0, (size_t) (acc_n * sizeof(int32_t)), s);
+                            (void) Q4G(MemsetAsync)(cnt_p, 0, (size_t) (cnt_n * sizeof(uint32_t)), s);
+                        }
+                    }
+                    const int32_t eff_ks = (ks_im > 1 && acc_p != nullptr && cnt_p != nullptr) ? ks_im : 1;
+                    q4a_fitq_imma_mv ia{};
+                    ia.mm       = a;
+                    ia.xq       = xq;
+                    ia.x_scale  = x_scale;
+                    ia.x_sum    = x_sum;
+                    ia.acc_i32  = acc_p;
+                    ia.done_cnt = cnt_p;
+                    ia.t_off    = t0;
+                    ia.t_count  = tn;
+                    ia.ks       = eff_ks;
+                    ia.mode     = 0;
+                    q4g_fitq_launch_imma_mv(s, ia, tn_tiles, (unsigned) n_slabs, (unsigned) eff_ks, 1u);
+                } else {
+                    const int32_t bn  = q4k_fitq_imma_plan_bn(N, tn, caps);
+                    const int32_t gm  = q4k_fitq_imma_plan_swizzle(K, caps);
+                    const int32_t n_n = (tn + bn - 1) / bn;
+                    q4a_fitq_imma_gemm ga{};
+                    ga.mm      = a;
+                    ga.xq      = xq;
+                    ga.x_scale = x_scale;
+                    ga.x_sum   = x_sum;
+                    ga.t_off   = t0;
+                    ga.t_count = tn;
+                    ga.gm      = gm;
+                    ga.grouped = 0;
+                    q4g_fitq_launch_imma_gemm(s, ga, bn, dim3((unsigned) (n_slabs * n_n), 1u, 1u));
+                }
+                continue;
+            }
+#endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (use_tc) {
                 const bool    direct_out = tc_fused;
                 float *       part_f32   = direct_out ? nullptr : bp.take<float>((uint64_t) tn * (uint64_t) N);
                 const int32_t gm         = q4k_fitq_plan_swizzle(K, caps);
+                const int32_t bn         = q4k_fitq_tc_pick_bn(N, tn, caps);
                 const int32_t n_m        = (N + 127) / 128;
-                const int32_t n_n        = (tn + 63) / 64;
+                const int32_t n_n        = (tn + bn - 1) / bn;
                 q4a_fitq_tc_f16 ta{};
                 ta.mm         = a;
                 ta.xq         = xq;
@@ -549,7 +810,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 ta.gm         = gm;
                 ta.grouped    = 0;
                 ta.direct_out = direct_out ? 1 : 0;
-                q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) (n_m * n_n), 1u, 1u), caps);
+                q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) (n_m * n_n), 1u, 1u), bn, caps);
                 q4g_fitq_check_err("fitq_tc_f16");
                 if (!direct_out) {
                     q4a_fitq_fin fa{};
@@ -650,16 +911,15 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 if (use_amd_slab) {
                     const int32_t tc     = (tn == 1) ? 1 : 16;
                     const int32_t gz     = (tn + tc - 1) / tc;
-                    const auto    sk     = q4g_fitq_amd_get_splitk();
-                    const int32_t max_sl = sk.acc_i32 != nullptr ? (q4g_fitq_amd_splitk_buf::max_slabs / std::max(gz, 1)) : 0;
+                    const int32_t max_sl = sk_view.acc_i32 != nullptr ? (sk_view.cap_slabs / std::max(gz, 1)) : 0;
                     const int32_t ks_amd = n_slabs <= 16 ? q4k_fitq_amd_plan_ks(N, 1, K, caps, max_sl) : 1;
                     q4a_fitq_amd_dec ha{};
                     ha.mm       = a;
                     ha.xq       = xq;
                     ha.x_scale  = x_scale;
                     ha.x_sum    = x_sum;
-                    ha.acc_i32  = sk.acc_i32;
-                    ha.done_cnt = sk.done_cnt;
+                    ha.acc_i32  = sk_view.acc_i32;
+                    ha.done_cnt = sk_view.done_cnt;
                     ha.t_off    = t0;
                     ha.t_count  = tn;
                     ha.ks       = ks_amd;
@@ -671,21 +931,19 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            if (!use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0) {
+            if (use_cu_dec && !use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0) {
                 const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
                 const int32_t n_slabs = N / 128;
                 const int32_t gz      = (tn + tc - 1) / tc;
-                const auto    sk      = q4g_fitq_cu_get_splitk();
-                const int32_t max_sl  = sk.acc_i32 != nullptr ? q4g_fitq_cu_splitk_buf::max_slabs : 0;
-                const int32_t ks_cu =
-                    (rot_out <= 1 && n_slabs >= eff_cu * 2) ? 1 : q4k_fitq_cu_plan_ks(N, gz, K, caps, max_sl);
+                const bool    need_sk = (sk_view.acc_i32 != nullptr) && ((int64_t) n_slabs * (int64_t) gz < (int64_t) eff_cu * 2);
+                const int32_t ks_cu   = need_sk ? q4k_fitq_cu_plan_ks(N, gz, K, caps, sk_view.cap_slabs) : 1;
                 q4a_fitq_cu_dec ca{};
                 ca.mm       = a;
                 ca.xq       = xq;
                 ca.x_scale  = x_scale;
                 ca.x_sum    = x_sum;
-                ca.acc_i32  = sk.acc_i32;
-                ca.done_cnt = sk.done_cnt;
+                ca.acc_i32  = sk_view.acc_i32;
+                ca.done_cnt = sk_view.done_cnt;
                 ca.t_off    = t0;
                 ca.t_count  = tn;
                 ca.ks       = ks_cu;
@@ -743,19 +1001,22 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const uint64_t per_tile_act =
         64ull * (q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
     const bool     direct_out =
-        use_tc ? (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0)) : ((use_hip && rot_out <= 1) || use_hip_fused);
+        use_imma ? true
+                 : (use_tc ? (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0))
+                           : ((use_hip && rot_out <= 1) || use_hip_fused));
     const uint64_t per_tile   = per_tile_act + (direct_out ? 0ull : 64ull * q4g_fitq_align4((uint64_t) N));
-    if (scratch == nullptr || scratch_floats < per_tile + 64ull) {
+    if (scratch == nullptr || work_cap < per_tile + 64ull) {
         throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch for grouped prefill");
     }
-    int32_t max_bt = (int32_t) std::min<uint64_t>((uint64_t) a.n_tiles, (scratch_floats - 64ull) / per_tile);
+    int32_t max_bt = (int32_t) std::min<uint64_t>((uint64_t) a.n_tiles,
+                                                  std::min<uint64_t>(65535ull, (work_cap - 64ull) / per_tile));
     if (max_bt < 1) {
         max_bt = 1;
     }
     for (int32_t t0 = 0; t0 < a.n_tiles; t0 += max_bt) {
         const int32_t bt       = std::min(max_bt, a.n_tiles - t0);
         const int32_t tot_rows = bt * 64;
-        q4g_fitq_bump bp{scratch, scratch_floats, 0};
+        q4g_fitq_bump bp{scratch, scratch_floats, work_base};
         int32_t *     xq       = bp.take<int32_t>((uint64_t) tot_rows * (uint64_t) (K / 4));
         float *       x_scale  = bp.take<float>((uint64_t) tot_rows);
         int32_t *     x_sum    = bp.take<int32_t>((uint64_t) tot_rows);
@@ -777,6 +1038,21 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         ra.mode    = 2;
         q4g_fitq_run_rot_a8(s, ra, rot_in, tot_rows, (unsigned) bt, xrot_tmp, caps);
 
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+        if (use_imma) {
+            const int32_t n_m = (N + 127) >> 7;
+            q4a_fitq_imma_gemm ga{};
+            ga.mm      = a;
+            ga.xq      = xq;
+            ga.x_scale = x_scale;
+            ga.x_sum   = x_sum;
+            ga.t_off   = t0;
+            ga.t_count = bt;
+            ga.grouped = 1;
+            q4g_fitq_launch_imma_gemm(s, ga, 64, dim3((unsigned) n_m, (unsigned) bt, 1u));
+            continue;
+        }
+#endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (use_tc) {
             float *       part_f32 = direct_out ? nullptr : bp.take<float>((uint64_t) tot_rows * (uint64_t) N);
@@ -791,7 +1067,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             ta.t_count    = bt;
             ta.grouped    = 1;
             ta.direct_out = direct_out ? 1 : 0;
-            q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) n_m, (unsigned) bt, 1u), caps);
+            q4g_fitq_launch_tc_f16(s, ta, dim3((unsigned) n_m, (unsigned) bt, 1u), 64, caps);
             q4g_fitq_check_err("fitq_tc_f16_grouped");
             if (!direct_out) {
                 q4a_fitq_fin fa{};
@@ -900,22 +1176,28 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
     const int32_t  k_il    = a.k_il;
     const bool     shared0 = (w0.fitq_shared_in != 0);
     const bool     shared1 = (!mr && a.up.fitq_shared_in != 0);
-    const bool     big_k   = K > q4k_fitq_a8_max_fused_k;
+    const bool     big_k   = !q4g_fitq_rot_a8_fits_smem(K, caps);
     const int32_t  x_mult  = mr ? (shared0 ? 1 : k_il) : ((!shared0 || !shared1) ? k_il : 1);
     const int32_t  proj_n  = w0.n_out;
-    // Cap ks against T_ref = 8 so split-K never varies between T=1 and T=2..8
+    const auto     sk_view    = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
+    const uint64_t work_base  = sk_view.reserved_floats;
+    const uint64_t work_cap   = scratch_floats > work_base ? (scratch_floats - work_base) : 0ull;
+    const bool     use_cu_dec = q4g_fitq_has_cu_dec(caps);
+    (void) use_cu_dec;
+    // Cap portable dp4a ks against T_ref = 8 so split-K never varies between T=1 and T=2..8.
     const uint64_t act_per_t = (uint64_t) x_mult * (q4g_fitq_align4((uint64_t) (K / 4)) +
                                                     (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
     const uint64_t gu_per_t  = (uint64_t) k_il * q4g_fitq_align4((uint64_t) (2 * nff));
     const uint64_t fixed_8   = 8ull * (act_per_t + gu_per_t) + 64ull;
-    const uint64_t part_cap8 = scratch_floats > fixed_8 ? (scratch_floats - fixed_8) : 0ull;
+    const uint64_t part_cap8 = work_cap > fixed_8 ? (work_cap - fixed_8) : 0ull;
     const int32_t  ks        = q4k_fitq_plan_ks(proj_n, k_il, K, caps, part_cap8, 8 * k_il);
     const uint64_t need_1    = act_per_t + gu_per_t + (uint64_t) ks * (uint64_t) k_il * (uint64_t) proj_n;
-    if (scratch == nullptr || scratch_floats < need_1 + 64ull) {
+    if (scratch == nullptr || work_cap < need_1 + 64ull) {
         throw q4::error("q4g_fitq_moe_up_fast: insufficient FITQ device scratch");
     }
-    int32_t max_t = (int32_t) std::min<uint64_t>(64ull, std::min<uint64_t>((uint64_t) a.T,
-                                                                            (scratch_floats - 64ull) / need_1));
+    const uint64_t grid_t_lim = std::max<uint64_t>(1ull, 65535ull / (uint64_t) std::max<int32_t>(k_il, 1));
+    int32_t max_t = (int32_t) std::min<uint64_t>(grid_t_lim,
+                                                 std::min<uint64_t>((uint64_t) a.T, (work_cap - 64ull) / need_1));
     if (max_t < 1) {
         max_t = 1;
     }
@@ -947,12 +1229,76 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
         ra.mode    = is_shared ? 0 : 1;
         q4g_fitq_run_rot_a8(s, ra, rot_in, x_rows, (unsigned) x_rows, xrot_tmp, caps);
 
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+        if (q4g_fitq_has_imma(s, caps) && rot_out <= 128 && ((rot_out & (rot_out - 1)) == 0)) {
+            const int32_t  n_slabs  = (w.n_out + 127) >> 7;
+            const uint64_t part_cap = (part_i32 != nullptr) ? ((uint64_t) ks * (uint64_t) slots * (uint64_t) proj_n) : 0ull;
+            uint64_t       pos_i32  = 0ull;
+            q4k_imma_gtile * gtiles = nullptr;
+            int32_t *        gnt    = nullptr;
+            const uint64_t   gt_i32 = q4g_fitq_align4(((uint64_t) slots * sizeof(q4k_imma_gtile) + 3ull) / 4ull);
+            if (tn > 1 && part_i32 != nullptr && part_cap >= gt_i32 + 16ull) {
+                gtiles  = reinterpret_cast<q4k_imma_gtile *>(part_i32);
+                gnt     = part_i32 + gt_i32;
+                pos_i32 = gt_i32 + 4ull;
+                q4a_fitq_imma_group ga{};
+                ga.sel      = a.sel;
+                ga.tiles    = gtiles;
+                ga.n_tiles  = gnt;
+                ga.t_off    = t0;
+                ga.t_count  = tn;
+                ga.k_il     = k_il;
+                ga.lsel     = a.lsel;
+                ga.shared_x = is_shared ? 1 : 0;
+                Q4_LAUNCH(q4g_fitq_imma_group_entry, dim3(1u, 1u, 1u), dim3((unsigned) q4k_fitq_imma_group_nt), 0, s,
+                          ga);
+                q4g_fitq_check_err("fitq_imma_group_up");
+            }
+            const uint64_t rem_i32 = part_cap > pos_i32 ? (part_cap - pos_i32) : 0ull;
+            const int32_t  max_sl  = (int32_t) std::min<uint64_t>(rem_i32 / (8ull * 128ull + 4ull), (uint64_t) INT32_MAX);
+            const int32_t  ks_im   = q4k_fitq_imma_plan_ks(w.n_out, slots, K, 1, caps, max_sl);
+            int32_t *      acc_p   = nullptr;
+            uint32_t *     cnt_p   = nullptr;
+            if (ks_im > 1) {
+                const uint64_t acc_n = (uint64_t) n_slabs * (uint64_t) slots * 8ull * 128ull;
+                const uint64_t cnt_n = (uint64_t) n_slabs * (uint64_t) slots;
+                if (pos_i32 + q4g_fitq_align4(acc_n) + cnt_n <= part_cap) {
+                    acc_p = part_i32 + pos_i32;
+                    cnt_p = reinterpret_cast<uint32_t *>(part_i32 + pos_i32 + q4g_fitq_align4(acc_n));
+                    (void) Q4G(MemsetAsync)(acc_p, 0, (size_t) (acc_n * sizeof(int32_t)), s);
+                    (void) Q4G(MemsetAsync)(cnt_p, 0, (size_t) (cnt_n * sizeof(uint32_t)), s);
+                }
+            }
+            const int32_t eff_ks = (ks_im > 1 && acc_p != nullptr && cnt_p != nullptr) ? ks_im : 1;
+            q4a_fitq_imma_mv ia{};
+            ia.w        = w;
+            ia.xq       = xq;
+            ia.x_scale  = x_scale;
+            ia.x_sum    = x_sum;
+            ia.sel      = a.sel;
+            ia.gtiles   = gtiles;
+            ia.gn_tiles = gnt;
+            ia.y_moe    = y_dst;
+            ia.acc_i32  = acc_p;
+            ia.done_cnt = cnt_p;
+            ia.ldy_moe  = 2 * nff;
+            ia.t_off    = t0;
+            ia.t_count  = tn;
+            ia.k_il     = k_il;
+            ia.lsel     = a.lsel;
+            ia.ks       = eff_ks;
+            ia.mode     = (gtiles != nullptr) ? 3 : 1;
+            ia.shared_x = is_shared ? 1 : 0;
+            q4g_fitq_launch_imma_mv(s, ia, 1, (unsigned) n_slabs, (unsigned) eff_ks, (unsigned) slots);
+            return;
+        }
+#endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        if ((rot_out <= 1 || rot_out == 128) && (w.n_out & 127) == 0 && (K & 15) == 0) {
+        if (use_cu_dec && (rot_out <= 1 || rot_out == 128) && (w.n_out & 127) == 0 && (K & 15) == 0) {
+            const int32_t eff_cu  = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
             const int32_t n_slabs = w.n_out / 128;
-            const auto    sk      = q4g_fitq_cu_get_splitk();
-            const int32_t max_sl  = sk.acc_i32 != nullptr ? q4g_fitq_cu_splitk_buf::max_slabs : 0;
-            const int32_t ks_cu   = q4k_fitq_cu_plan_ks(w.n_out, slots, K, caps, max_sl);
+            const bool    need_sk = (sk_view.acc_i32 != nullptr) && ((int64_t) n_slabs * (int64_t) slots < (int64_t) eff_cu * 2);
+            const int32_t ks_cu   = need_sk ? q4k_fitq_cu_plan_ks(w.n_out, slots, K, caps, sk_view.cap_slabs) : 1;
             q4a_fitq_cu_dec ca{};
             ca.w        = w;
             ca.xq       = xq;
@@ -960,8 +1306,8 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
             ca.x_sum    = x_sum;
             ca.sel      = a.sel;
             ca.y_moe    = y_dst;
-            ca.acc_i32  = sk.acc_i32;
-            ca.done_cnt = sk.done_cnt;
+            ca.acc_i32  = sk_view.acc_i32;
+            ca.done_cnt = sk_view.done_cnt;
             ca.ldy_moe  = 2 * nff;
             ca.t_off    = t0;
             ca.t_count  = tn;
@@ -1026,7 +1372,7 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
         const int32_t tn    = std::min(max_t, a.T - t0);
         const int32_t slots = tn * k_il;
-        q4g_fitq_bump bp{scratch, scratch_floats, 0};
+        q4g_fitq_bump bp{scratch, scratch_floats, work_base};
         int32_t *     xq       = bp.take<int32_t>((uint64_t) (tn * x_mult) * (uint64_t) (K / 4));
         float *       x_scale  = bp.take<float>((uint64_t) (tn * x_mult));
         int32_t *     x_sum    = bp.take<int32_t>((uint64_t) (tn * x_mult));
@@ -1070,19 +1416,25 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
     const int32_t  blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t  n_blocks = E / blk_rows;
     const int32_t  n_strips = E / 16;
-    const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
+    const bool     big_k    = !q4g_fitq_rot_a8_fits_smem(K, caps);
+    const auto     sk_view    = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
+    const uint64_t work_base  = sk_view.reserved_floats;
+    const uint64_t work_cap   = scratch_floats > work_base ? (scratch_floats - work_base) : 0ull;
+    const bool     use_cu_dec = q4g_fitq_has_cu_dec(caps);
+    (void) use_cu_dec;
     const uint64_t act_per_t = (uint64_t) k_il * (q4g_fitq_align4((uint64_t) (K / 4)) +
                                                   (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
     const uint64_t dn_per_t  = (uint64_t) k_il * q4g_fitq_align4((uint64_t) E);
     const uint64_t fixed_8   = 8ull * (act_per_t + dn_per_t) + 64ull;
-    const uint64_t part_cap8 = scratch_floats > fixed_8 ? (scratch_floats - fixed_8) : 0ull;
+    const uint64_t part_cap8 = work_cap > fixed_8 ? (work_cap - fixed_8) : 0ull;
     const int32_t  ks        = q4k_fitq_plan_ks(E, k_il, K, caps, part_cap8, 8 * k_il);
     const uint64_t need_1    = act_per_t + dn_per_t + (uint64_t) ks * (uint64_t) k_il * (uint64_t) E;
-    if (scratch == nullptr || scratch_floats < need_1 + 64ull) {
+    if (scratch == nullptr || work_cap < need_1 + 64ull) {
         throw q4::error("q4g_fitq_moe_down_fast: insufficient FITQ device scratch");
     }
-    int32_t max_t = (int32_t) std::min<uint64_t>(64ull, std::min<uint64_t>((uint64_t) a.T,
-                                                                            (scratch_floats - 64ull) / need_1));
+    const uint64_t grid_t_lim = std::max<uint64_t>(1ull, 65535ull / (uint64_t) std::max<int32_t>(k_il, 1));
+    int32_t max_t = (int32_t) std::min<uint64_t>(grid_t_lim,
+                                                 std::min<uint64_t>((uint64_t) a.T, (work_cap - 64ull) / need_1));
     if (max_t < 1) {
         max_t = 1;
     }
@@ -1091,7 +1443,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
         const int32_t tn    = std::min(max_t, a.T - t0);
         const int32_t slots = tn * k_il;
-        q4g_fitq_bump bp{scratch, scratch_floats, 0};
+        q4g_fitq_bump bp{scratch, scratch_floats, work_base};
         int32_t *     xq       = bp.take<int32_t>((uint64_t) slots * (uint64_t) (K / 4));
         float *       x_scale  = bp.take<float>((uint64_t) slots);
         int32_t *     x_sum    = bp.take<int32_t>((uint64_t) slots);
@@ -1116,12 +1468,75 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
         ra.mode    = 1;
         q4g_fitq_run_rot_a8(s, ra, rot_in, slots, (unsigned) slots, xrot_tmp, caps);
 
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+        if (q4g_fitq_has_imma(s, caps) && rot_out <= 128 && ((rot_out & (rot_out - 1)) == 0)) {
+            const int32_t    n_slabs  = (E + 127) >> 7;
+            const uint64_t   part_cap = (part_i32 != nullptr) ? ((uint64_t) ks * (uint64_t) slots * (uint64_t) E) : 0ull;
+            uint64_t         pos_i32  = 0ull;
+            q4k_imma_gtile * gtiles   = nullptr;
+            int32_t *        gnt      = nullptr;
+            const uint64_t   gt_i32   = q4g_fitq_align4(((uint64_t) slots * sizeof(q4k_imma_gtile) + 3ull) / 4ull);
+            if (tn > 1 && part_i32 != nullptr && part_cap >= gt_i32 + 16ull) {
+                gtiles  = reinterpret_cast<q4k_imma_gtile *>(part_i32);
+                gnt     = part_i32 + gt_i32;
+                pos_i32 = gt_i32 + 4ull;
+                q4a_fitq_imma_group ga{};
+                ga.sel      = a.sel;
+                ga.tiles    = gtiles;
+                ga.n_tiles  = gnt;
+                ga.t_off    = t0;
+                ga.t_count  = tn;
+                ga.k_il     = k_il;
+                ga.lsel     = a.lsel;
+                ga.shared_x = 0;
+                Q4_LAUNCH(q4g_fitq_imma_group_entry, dim3(1u, 1u, 1u), dim3((unsigned) q4k_fitq_imma_group_nt), 0, s,
+                          ga);
+                q4g_fitq_check_err("fitq_imma_group_down");
+            }
+            const uint64_t rem_i32 = part_cap > pos_i32 ? (part_cap - pos_i32) : 0ull;
+            const int32_t  max_sl  = (int32_t) std::min<uint64_t>(rem_i32 / (8ull * 128ull + 4ull), (uint64_t) INT32_MAX);
+            const int32_t  ks_im   = q4k_fitq_imma_plan_ks(E, slots, K, 1, caps, max_sl);
+            int32_t *      acc_p   = nullptr;
+            uint32_t *     cnt_p   = nullptr;
+            if (ks_im > 1) {
+                const uint64_t acc_n = (uint64_t) n_slabs * (uint64_t) slots * 8ull * 128ull;
+                const uint64_t cnt_n = (uint64_t) n_slabs * (uint64_t) slots;
+                if (pos_i32 + q4g_fitq_align4(acc_n) + cnt_n <= part_cap) {
+                    acc_p = part_i32 + pos_i32;
+                    cnt_p = reinterpret_cast<uint32_t *>(part_i32 + pos_i32 + q4g_fitq_align4(acc_n));
+                    (void) Q4G(MemsetAsync)(acc_p, 0, (size_t) (acc_n * sizeof(int32_t)), s);
+                    (void) Q4G(MemsetAsync)(cnt_p, 0, (size_t) (cnt_n * sizeof(uint32_t)), s);
+                }
+            }
+            const int32_t eff_ks = (ks_im > 1 && acc_p != nullptr && cnt_p != nullptr) ? ks_im : 1;
+            q4a_fitq_imma_mv ia{};
+            ia.w        = a.down;
+            ia.xq       = xq;
+            ia.x_scale  = x_scale;
+            ia.x_sum    = x_sum;
+            ia.sel      = a.sel;
+            ia.gtiles   = gtiles;
+            ia.gn_tiles = gnt;
+            ia.y_moe    = down_tmp;
+            ia.acc_i32  = acc_p;
+            ia.done_cnt = cnt_p;
+            ia.ldy_moe  = E;
+            ia.t_off    = t0;
+            ia.t_count  = tn;
+            ia.k_il     = k_il;
+            ia.lsel     = a.lsel;
+            ia.ks       = eff_ks;
+            ia.mode     = (gtiles != nullptr) ? 3 : 1;
+            ia.shared_x = 0;
+            q4g_fitq_launch_imma_mv(s, ia, 1, (unsigned) n_slabs, (unsigned) eff_ks, (unsigned) slots);
+        } else
+#endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        if ((rot_out <= 1 || rot_out == 128) && (E & 127) == 0 && (K & 15) == 0) {
+        if (use_cu_dec && (rot_out <= 1 || rot_out == 128) && (E & 127) == 0 && (K & 15) == 0) {
+            const int32_t eff_cu  = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
             const int32_t n_slabs = E / 128;
-            const auto    sk      = q4g_fitq_cu_get_splitk();
-            const int32_t max_sl  = sk.acc_i32 != nullptr ? q4g_fitq_cu_splitk_buf::max_slabs : 0;
-            const int32_t ks_cu   = q4k_fitq_cu_plan_ks(E, slots, K, caps, max_sl);
+            const bool    need_sk = (sk_view.acc_i32 != nullptr) && ((int64_t) n_slabs * (int64_t) slots < (int64_t) eff_cu * 2);
+            const int32_t ks_cu   = need_sk ? q4k_fitq_cu_plan_ks(E, slots, K, caps, sk_view.cap_slabs) : 1;
             q4a_fitq_cu_dec ca{};
             ca.w        = a.down;
             ca.xq       = xq;
@@ -1129,8 +1544,8 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
             ca.x_sum    = x_sum;
             ca.sel      = a.sel;
             ca.y_moe    = down_tmp;
-            ca.acc_i32  = sk.acc_i32;
-            ca.done_cnt = sk.done_cnt;
+            ca.acc_i32  = sk_view.acc_i32;
+            ca.done_cnt = sk_view.done_cnt;
             ca.ldy_moe  = E;
             ca.t_off    = t0;
             ca.t_count  = tn;
@@ -1237,18 +1652,22 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
     const size_t  rot_lds  = q4k_fitq_rot_lds(rot_in);
     const dim3    nt((unsigned) q4k_fitq_nt);
 
+    const uint64_t sk_off = (scratch_floats > q4_fitq_splitk_floats(caps)) ? q4_fitq_splitk_floats(caps) : 0ull;
+    float *        work   = scratch != nullptr ? (scratch + sk_off) : nullptr;
+    const uint64_t wcap   = scratch_floats > sk_off ? (scratch_floats - sk_off) : 0ull;
+
     if (a.tiles == nullptr) {
-        if (scratch == nullptr || scratch_floats < (uint64_t) K) {
+        if (work == nullptr || wcap < (uint64_t) K) {
             throw q4::error("q4g_fitq_mm: insufficient FITQ device scratch");
         }
-        const int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, scratch_floats / (uint64_t) K);
+        const int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, wcap / (uint64_t) K);
         for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
             const int32_t tn = std::min(max_t, a.T - t0);
             const int32_t tc = q4k_fitq_pick_tc(n_blocks, tn, blk_rows, caps);
 
             q4a_fitq_rot ra{};
             ra.x      = a.x;
-            ra.y      = scratch;
+            ra.y      = work;
             ra.fitq   = a.w.fitq;
             ra.cols   = a.cols;
             ra.K      = K;
@@ -1262,7 +1681,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
 
             q4a_fitq_mm ma{};
             ma.mm       = a;
-            ma.xrot     = scratch;
+            ma.xrot     = work;
             ma.t_off    = t0;
             ma.t_count  = tn;
             ma.blk_rows = blk_rows;
@@ -1278,10 +1697,10 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
         return;
     }
     const uint64_t tile_floats = 64ull * (uint64_t) K;
-    if (scratch == nullptr || scratch_floats < tile_floats) {
+    if (work == nullptr || wcap < tile_floats) {
         throw q4::error("q4g_fitq_mm: insufficient FITQ device scratch for grouped prefill");
     }
-    const int32_t max_bt = (int32_t) std::min<uint64_t>((uint64_t) a.n_tiles, scratch_floats / tile_floats);
+    const int32_t max_bt = (int32_t) std::min<uint64_t>((uint64_t) a.n_tiles, wcap / tile_floats);
     const int32_t tc     = q4k_fitq_pick_tc(n_blocks, 8, blk_rows, caps);
     const size_t  mm_lds = q4k_fitq_mm_lds(tc, blk_rows);
 
@@ -1290,7 +1709,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
 
         q4a_fitq_rot ra{};
         ra.x      = a.x;
-        ra.y      = scratch;
+        ra.y      = work;
         ra.fitq   = a.w.fitq;
         ra.cols   = a.cols;
         ra.tiles  = a.tiles;
@@ -1305,7 +1724,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
 
         q4a_fitq_mm ma{};
         ma.mm       = a;
-        ma.xrot     = scratch;
+        ma.xrot     = work;
         ma.t_off    = t0;
         ma.t_count  = bt;
         ma.blk_rows = blk_rows;
@@ -1329,7 +1748,9 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
         q4g_fitq_moe_up_fast(s, a, scratch, scratch_floats, caps);
         return;
     }
-    (void) caps;
+    const uint64_t sk_off   = (scratch_floats > q4_fitq_splitk_floats(caps)) ? q4_fitq_splitk_floats(caps) : 0ull;
+    float *        work     = scratch != nullptr ? (scratch + sk_off) : nullptr;
+    const uint64_t wcap     = scratch_floats > sk_off ? (scratch_floats - sk_off) : 0ull;
     const int32_t  K        = a.n_embd;
     const int32_t  nff      = a.n_ff;
     const int32_t  k_il     = a.k_il;
@@ -1338,10 +1759,11 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
     const uint64_t x_per_t  = (uint64_t) (mr ? (shared0 ? 1 : k_il) : ((!shared0 || !shared1) ? k_il : 1)) * (uint64_t) K;
     const uint64_t gu_per_t = (uint64_t) k_il * (uint64_t) (2 * nff);
     const uint64_t need_1   = x_per_t + gu_per_t;
-    if (scratch == nullptr || scratch_floats < need_1) {
+    if (work == nullptr || wcap < need_1) {
         throw q4::error("q4g_fitq_moe_up: insufficient FITQ device scratch");
     }
-    const int32_t max_t = (int32_t) std::min<uint64_t>(64ull, std::min<uint64_t>((uint64_t) a.T, scratch_floats / need_1));
+    const uint64_t grid_t_lim = std::max<uint64_t>(1ull, 65535ull / (uint64_t) std::max<int32_t>(k_il, 1));
+    const int32_t  max_t      = (int32_t) std::min<uint64_t>(grid_t_lim, std::min<uint64_t>((uint64_t) a.T, wcap / need_1));
     const dim3    nt((unsigned) q4k_fitq_nt);
 
     auto run_proj = [&](const q4_wdesc & w, bool is_shared, float * xrot, float * y_dst, int32_t t0, int32_t tn) {
@@ -1388,8 +1810,8 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
 
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
         const int32_t tn     = std::min(max_t, a.T - t0);
-        float *       xrot   = scratch;
-        float *       gu_tmp = scratch + (uint64_t) tn * x_per_t;
+        float *       xrot   = work;
+        float *       gu_tmp = work + (uint64_t) tn * x_per_t;
         if (mr) {
             run_proj(a.gate_up, shared0, xrot, gu_tmp, t0, tn);
         } else {
@@ -1426,7 +1848,9 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
         q4g_fitq_moe_down_fast(s, a, scratch, scratch_floats, caps);
         return;
     }
-    (void) caps;
+    const uint64_t sk_off   = (scratch_floats > q4_fitq_splitk_floats(caps)) ? q4_fitq_splitk_floats(caps) : 0ull;
+    float *        work     = scratch != nullptr ? (scratch + sk_off) : nullptr;
+    const uint64_t wcap     = scratch_floats > sk_off ? (scratch_floats - sk_off) : 0ull;
     const int32_t  K        = a.n_ff;
     const int32_t  E        = a.n_embd;
     const int32_t  k_il     = a.k_il;
@@ -1438,16 +1862,17 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
     const uint64_t x_per_t  = (uint64_t) k_il * (uint64_t) K;
     const uint64_t d_per_t  = (uint64_t) k_il * (uint64_t) E;
     const uint64_t need_1   = x_per_t + d_per_t;
-    if (scratch == nullptr || scratch_floats < need_1) {
+    if (work == nullptr || wcap < need_1) {
         throw q4::error("q4g_fitq_moe_down: insufficient FITQ device scratch");
     }
-    const int32_t max_t = (int32_t) std::min<uint64_t>(64ull, std::min<uint64_t>((uint64_t) a.T, scratch_floats / need_1));
+    const uint64_t grid_t_lim = std::max<uint64_t>(1ull, 65535ull / (uint64_t) std::max<int32_t>(k_il, 1));
+    const int32_t  max_t      = (int32_t) std::min<uint64_t>(grid_t_lim, std::min<uint64_t>((uint64_t) a.T, wcap / need_1));
     const dim3    nt((unsigned) q4k_fitq_nt);
 
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
         const int32_t tn       = std::min(max_t, a.T - t0);
-        float *       xrot     = scratch;
-        float *       down_tmp = scratch + (uint64_t) tn * x_per_t;
+        float *       xrot     = work;
+        float *       down_tmp = work + (uint64_t) tn * x_per_t;
 
         q4a_fitq_rot ra{};
         ra.x      = a.act;
@@ -1508,6 +1933,30 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
     }
 }
 
+bool q4g_fitq_cu_dec_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return q4g_fitq_cu_dec_capable_cur();
+#else
+    return false;
+#endif
+}
+
+bool q4g_fitq_tc_f16_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return q4g_fitq_tc_f16_capable_cur();
+#else
+    return false;
+#endif
+}
+
+bool q4g_fitq_tc_f16_str72_supported() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return q4g_fitq_tc_f16_str72_capable_cur();
+#else
+    return false;
+#endif
+}
+
 void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_rot_in_entry, q4k_fitq_nt, "q4g_fitq_rot_in");
     q4g_check_kernel(&q4g_fitq_mm_canon_entry<1>, q4k_fitq_nt, "q4g_fitq_mm_canon<1>");
@@ -1530,14 +1979,36 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_dp4a_blk128_entry<8>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a_blk128<8>");
     q4g_check_kernel(&q4g_fitq_fin_entry, q4k_fitq_fin_nt, "q4g_fitq_fin");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    q4g_check_kernel(&q4g_fitq_cu_slab128_entry<1>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_1");
-    q4g_check_kernel(&q4g_fitq_cu_slab128_entry<2>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_2");
-    q4g_check_kernel(&q4g_fitq_cu_slab128_entry<4>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_4");
-    q4g_check_kernel(&q4g_fitq_cu_slab128_entry<8>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_8");
-    q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0");
-    q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1");
-    q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0");
-    q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1");
+    if (q4g_fitq_cu_dec_supported()) {
+        q4g_check_kernel(&q4g_fitq_cu_slab128_entry<1>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_1");
+        q4g_check_kernel(&q4g_fitq_cu_slab128_entry<2>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_2");
+        q4g_check_kernel(&q4g_fitq_cu_slab128_entry<4>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_4");
+        q4g_check_kernel(&q4g_fitq_cu_slab128_entry<8>, q4k_fitq_cu_slab_nt, "q4g_fitq_cu_slab128_8");
+    }
+    if (q4g_fitq_tc_f16_supported()) {
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, false, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f0_bn32");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<64, true, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_64_f1_bn32");
+    }
+    if (q4g_fitq_tc_f16_str72_supported()) {
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true, 64>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1_bn64");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, false, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f0_bn32");
+        q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1_bn32");
+    }
+#endif
+#if Q4K_FITQ_IMMA_HOST_ENABLED
+    q4g_check_kernel(&q4g_fitq_imma_group_entry, q4k_fitq_imma_group_nt, "q4g_fitq_imma_group");
+    q4g_check_kernel(&q4g_fitq_imma_mv_entry<1>, q4k_fitq_imma_mv_nt, "q4g_fitq_imma_mv<1>");
+    q4g_check_kernel(&q4g_fitq_imma_mv_entry<2>, q4k_fitq_imma_mv_nt, "q4g_fitq_imma_mv<2>");
+    q4g_check_kernel(&q4g_fitq_imma_gemm_entry<128, 64>, q4k_fitq_imma_gemm64_nt, "q4g_fitq_imma_gemm<128,64>");
+    q4g_check_kernel(&q4g_fitq_imma_gemm_entry<256, 128>, q4k_fitq_imma_gemm128_nt, "q4g_fitq_imma_gemm<256,128>");
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_fitq_imma_env_mode() == q4g_fitq_imma_mode::auto_mode && q4g_fitq_imma_hw_capable()) {
+        (void) q4g_fitq_imma_run_selfcheck();
+    }
+#    endif
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4g_fitq_mma_amd_entry, q4k_fitq_amd_nt, "q4g_fitq_mma_amd");
