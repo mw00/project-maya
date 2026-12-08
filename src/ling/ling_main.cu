@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <mutex>
 #include <deque>
@@ -17,6 +18,7 @@
 #include "ling_parity.hpp"
 #include "ling_hash.hpp"
 #include "ling_kv_store.hpp"
+#include "ling_kv_lock.hpp"
 #include "ling_sys.hpp"
 #include "ds4_watchdog.hpp"
 
@@ -43,6 +45,7 @@
 #include <vector>
 
 namespace {
+
 
 std::vector<int> parse_ints(const std::string& buf) {
     std::vector<int> ids;
@@ -939,8 +942,22 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     // when it sees "INFO vision=ling", so the multi path must report them too or picture requests 400.
     // The base line is unconditional (text-only runs need engine.info as well).
     const int vis_on = model.vision() != nullptr ? 1 : 0;
-    std::printf("INFO engine=ling engine_kind=ling model=Ling-3.2-air context=%d ctx=%d vision=%d\n",
-                model.max_ctx(), model.max_ctx(), vis_on);
+    const int vis_lend = (vis_on && std::strcmp(model.vision_room(), "tail") == 0) ? 1 : 0;
+    const size_t cache_mib = (model.experts_vram() > 0 && model.vram_gb() > 0.0)
+                                 ? (size_t) std::llround(model.vram_gb() * 1024.0)
+                                 : 0u;
+    const bool mtp_loaded = has_mtp && default_spec_k != 0;   // same mtp= meaning as the single path
+    const bool spec_on = mtp_multi_on || (has_mtp && default_spec_k > 0);
+    const char* spec_str = spec_on ? "mtp" : "off";           // multi never runs prompt-lookup drafting
+    std::printf("INFO engine=ling arch=bailingmoe3 engine_kind=ling model=Ling-3.2-air context=%d ctx=%d kv=%s "
+                "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f dspark=0 mtp=%d spec=%s vision=%d vision_lend=%d "
+                "experts=%zu vram_slots=%zu ram_slots=%zu ssd_slots=%zu expert_slots=%zu expert_cache_mib=%zu "
+                "cpu_threads=%d pcie_share=%.2f\n",
+                model.max_ctx(), model.max_ctx(), ling::kv_fmt_name(model.kv_fmt(), model.kv_q8()),
+                model.vram_gb(), model.ram_gb(), model.ssd_gb(),
+                mtp_loaded ? 1 : 0, spec_str, vis_on, vis_lend,
+                model.experts_all(), model.experts_vram(), model.experts_ram(), model.experts_ssd(),
+                model.experts_vram(), cache_mib, model.cpu_threads(), model.pcie_share());
     if (const ling::VisionGeo* vg = model.vision()) {
         std::printf("INFO vision=ling image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
                     "vision_max_pixels=%d vision_min_pixels=%d vision_room=%s vision_room_mib=%zu\n",
@@ -958,6 +975,13 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     in.start();
     auto now_ms = []() -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    // stats() does a device sync and CK() throws on a sticky CUDA error.  Error/cancel paths must never
+    // throw from bookkeeping: return a zero snapshot and flag it so cumulative deltas can be skipped.
+    bool stats_ok_now = true;
+    auto safe_stats = [&]() -> ling::TierStats {
+        try { stats_ok_now = true; return model.stats(); }
+        catch (const std::exception&) { stats_ok_now = false; return ling::TierStats{}; }
     };
     auto is_eos = [&](int tok) -> bool { return c.is_stop_id(tok); };
 
@@ -988,6 +1012,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         std::vector<std::vector<std::pair<int, double>>> draft_dists;   // q per draft (sampled verify)
         int mtp_streak = 0;              // auto-spec adaptive streak
         unsigned long long d_acc = 0, d_off = 0, d_rounds = 0;
+        unsigned long long hit0 = 0, look0 = 0;   // expert-tier baseline at admit, for DONE hit/lookup fields
+        int round_produced = 0;                   // tokens this conversation produced in the current round
         ~Req() { if (dlog) cudaFree(dlog); }
     };
     std::vector<std::unique_ptr<Req>> reqs((size_t) nseq);
@@ -1028,13 +1054,30 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     // checkpoint (KDA + block payloads) on demand.
     const std::string rdir_multi = model.opts().restore_dir;
     std::deque<ling::Model::KdaSnapshot> disk_snaps;
+    // Volatile RAM-side holders of disk blobs.  Rebuilt from live RAM state on
+    // demand; never persisted, so a killed engine leaves no stale holders.
+    ling::kv_index::RamHolderLedger holder_ledger;
+
     if (!rdir_multi.empty()) {
         std::vector<std::string> skipped;
         std::vector<ling::Model::KdaSnapshot> catalog;
         (void) model.load_restore_catalog(rdir_multi, catalog, &skipped);
+        // The live catalog queue is small.  Keep the longest prefixes, not an
+        // arbitrary directory-order tail, so a restart can still hit the deep
+        // checkpoints that save the most prefill.
+        std::stable_sort(catalog.begin(), catalog.end(),
+                         [](const ling::Model::KdaSnapshot& a,
+                            const ling::Model::KdaSnapshot& b) {
+                             return a.tokens.size() > b.tokens.size();
+                         });
         for (auto& ds : catalog) {
-            if (disk_snaps.size() >= 16) disk_snaps.pop_front();
+            if (disk_snaps.size() >= 16) disk_snaps.pop_back();
             disk_snaps.push_back(std::move(ds));
+        }
+        if (ling::cache::cache_dbg_enabled()) {
+            std::fprintf(stderr, "ling dbg kv: catalog loaded=%zu top_tokens=%zu\n",
+                         disk_snaps.size(),
+                         disk_snaps.empty() ? (size_t) 0 : disk_snaps.front().tokens.size());
         }
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         std::fprintf(stderr, "ling restore: multi disk points at %s (cap %zu MiB, loaded %zu, lazy-catalog%s)\n",
@@ -1118,6 +1161,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         std::vector<RamBlockRef> blocks;     // kContiguousMla
         // kPagedRefs: the snapshot owns these segment refs; no MLA copy lives here.
         ling::Model::PagingPrefixSnap paged;
+        std::string kda_id;                  // cached hash for the volatile holder ledger
     };
     std::deque<RamSnap> ram_snaps;
     std::unordered_map<std::string, RamBlock> ram_blocks;
@@ -1172,8 +1216,26 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         for (const auto& v : s.convs) b += v.size() * sizeof(float);
         return b;
     };
-    auto drop_ram_snap = [&](size_t i) {
+    auto drop_ram_snap = [&](size_t i, const char* reason) {
         RamSnap& r = ram_snaps[i];
+        if (ling::cache::cache_dbg_enabled()) {
+            const char* dbg_kind = ling::cache::ram_snap_kind_name(r.kind);
+            const size_t dbg_n = r.kind == ling::cache::RamSnapKind::kPagedRefs
+                                     ? (size_t) r.paged.n_tok
+                                     : r.snap.tokens.size();
+            size_t dbg_refs = 0;
+            if (r.kind == ling::cache::RamSnapKind::kPagedRefs) {
+                dbg_refs = r.paged.refs_held;
+            } else if (r.kind == ling::cache::RamSnapKind::kContiguousMla) {
+                for (const auto& br : r.blocks) {
+                    auto it0 = ram_blocks.find(br.id);
+                    if (it0 != ram_blocks.end()) dbg_refs += it0->second.refs;
+                }
+            }
+            std::fprintf(stderr,
+                         "ling dbg ram: drop slot=%d n=%zu kind=%s used=%llu refs=%zu reason=%s\n",
+                         r.slot, dbg_n, dbg_kind, (unsigned long long) r.used, dbg_refs, reason);
+        }
         if (r.kind == ling::cache::RamSnapKind::kPagedRefs) {
             const size_t held = r.paged.refs_held;
             model.paging_release_prefix(r.paged);
@@ -1181,19 +1243,66 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         }
         for (const auto& br : r.blocks) {
             auto it = ram_blocks.find(br.id);
-            if (it != ram_blocks.end() && it->second.refs > 0 && --it->second.refs == 0) {
-                ram_block_bytes -= ram_block_payload_bytes(it->second);
-                ram_blocks.erase(it);
+            if (it != ram_blocks.end()) {
+                const uint32_t old_refs = it->second.refs;
+                const uint32_t new_refs = old_refs > 0 ? old_refs - 1 : old_refs;
+                if (old_refs > 0 && new_refs == 0) {
+                    ram_block_bytes -= ram_block_payload_bytes(it->second);
+                    ram_blocks.erase(it);
+                }
+                if (ling::cache::cache_dbg_enabled()) {
+                    std::fprintf(stderr,
+                                 "ling dbg ram: block slot=%d hash=%s refs_old=%u refs_new=%u\n",
+                                 r.slot, br.id.c_str(), old_refs, new_refs);
+                }
             }
         }
         ram_snaps_bytes -= ram_snap_bytes(ram_snaps[i]);
         ram_snaps.erase(ram_snaps.begin() + (std::ptrdiff_t) i);
     };
-    size_t ram_seg_tok = 16384;
-    if (const char* e = std::getenv("MAYA_LING_RAM_SEG_TOK")) {
-        const long v = std::strtol(e, nullptr, 10);
-        if (v >= 1024 && v <= 1048576) ram_seg_tok = (size_t) v;
+
+    // Derive the volatile holder ledger from the actual RAM state.  Doing this
+    // on demand (instead of incrementally persisting counts) means there is no
+    // state to go stale: a fresh process starts with an empty RAM cache and an
+    // empty ledger, so a killed engine can never leave stale holders behind.
+    auto refresh_holder_ledger = [&]() {
+        holder_ledger.clear();
+        for (const auto& kv : ram_blocks)
+            if (!kv.second.disk_id.empty()) holder_ledger.add_seg(kv.second.disk_id);
+        const ling::sys::RestoreExpect ex = model.restore_expect();
+        for (auto& s : ram_snaps) {
+            if (!s.has_mla) continue;
+            const ling::Model::KdaSnapshot& k =
+                s.kind == ling::cache::RamSnapKind::kPagedRefs ? s.paged.kda : s.snap;
+            if (k.states.empty()) continue;
+            // Hashing ~78 MiB of KDA on every admit is wasteful; compute once
+            // per snapshot and reuse the cached id afterwards.
+            if (s.kda_id.empty())
+                s.kda_id = ling::paging_restore::content_kda_id(k.states, k.convs, ex);
+            holder_ledger.add_kda(s.kda_id);
+        }
+    };
+
+    // A killed engine leaves disk files from unfinished spills.  With an empty
+    // RAM cache the correct holder set is empty, so a single GC pass here can
+    // safely remove those orphans before any new write happens.
+    if (!ram_flush_dir.empty()) {
+        refresh_holder_ledger();
+        ling::kv_index::Db idx;
+        std::string ierr;
+        size_t expired = 0, files = 0, rows = 0;
+        if (idx.open(ram_flush_dir, ierr)) {
+            (void) idx.gc(ram_flush_dir, nullptr, &expired, &files, ierr, &holder_ledger, &rows);
+            if (expired || files || rows)
+                std::fprintf(stderr, "ling kv-store: startup gc expired=%zu files=%zu rows=%zu\n",
+                             expired, files, rows);
+        }
     }
+
+
+    // RAM and disk must use the same logical segment boundary.  The only
+    // accepted env is MAYA_LING_KV_SEG_TOK; legacy aliases have been removed.
+    const size_t ram_seg_tok = ling::kv_store::segment_tokens_from_env();
     // Move a full MLA payload into per-(block, layer) RAM shards.  A block is
     // reused when another snapshot has the same cumulative prefix hash, not
     // merely the same slot/epoch: blocks are immutable, so equal prefix means
@@ -1259,8 +1368,14 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     it = ram_blocks.emplace(id, std::move(rb)).first;
                     ++created;
                 } else {
+                    const uint32_t old_refs = it->second.refs;
                     ++it->second.refs;
                     ++reused;
+                    if (ling::cache::cache_dbg_enabled()) {
+                        std::fprintf(stderr,
+                                     "ling dbg ram: block slot=%d hash=%s refs_old=%u refs_new=%u\n",
+                                     r.slot, id.c_str(), old_refs, it->second.refs);
+                    }
                 }
                 r.blocks.push_back({id, (uint32_t) bi, l, cnt});
             }
@@ -1326,8 +1441,22 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     // uses, then drop the host copy.  The block id remains in the pool so other
     // snapshots (and this snapshot before its checkpoint is written) can still
     // reference it; materialize_ram() reads it back on demand.
-    auto spill_ram_block = [&](RamBlock& b) -> bool {
-        if (!b.disk_id.empty()) return true;
+    auto spill_ram_block = [&](RamBlock& b, std::vector<std::string>* created,
+                               std::vector<std::string>* new_rows) -> bool {
+        if (!b.disk_id.empty()) {
+            // A spilled block whose payload is already cleared can only be
+            // referenced again if its .seg file still exists.  Never trust a
+            // stale disk_id: the index may have evicted that file after the
+            // checkpoint which first referenced it aged out.
+            std::error_code ec;
+            const auto p = ling::paging_restore::seg_file(ram_flush_dir, b.disk_id);
+            if (!std::filesystem::exists(p, ec) || ec) {
+                std::fprintf(stderr, "ling ram: spilled block file missing id=%s\n",
+                             b.disk_id.c_str());
+                return false;
+            }
+            return true;
+        }
         if (b.lat.empty()) return false;
         ling::sys::RestoreExpect one = model.restore_expect();
         one.n_mla_layers = 1;
@@ -1342,10 +1471,30 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             return false;
         }
         const std::string id = ling::kv_store::content_segment_id(payload, one, b.n_tokens);
+        std::error_code existed_ec;
+        const bool existed = std::filesystem::exists(
+            ling::paging_restore::seg_file(ram_flush_dir, id), existed_ec) && !existed_ec;
         if (!ling::paging_restore::save_segment_file(ram_flush_dir, id, one, b.n_tokens, payload, err, 0)) {
             std::fprintf(stderr, "ling ram: block flush failed: %s\n", err.c_str());
             return false;
         }
+        std::error_code size_ec;
+        const uint64_t seg_bytes = (uint64_t) std::filesystem::file_size(
+            ling::paging_restore::seg_file(ram_flush_dir, id), size_ec);
+        if (size_ec) {
+            std::fprintf(stderr, "ling ram: block size failed id=%s: %s\n",
+                         id.c_str(), size_ec.message().c_str());
+            return false;
+        }
+        std::string note_err;
+        bool row_new = false;
+        if (!ling::kv_store::note_spilled_segment(ram_flush_dir, id, seg_bytes, note_err, &row_new)) {
+            std::fprintf(stderr, "ling ram: segment index note failed id=%s: %s\n",
+                         id.c_str(), note_err.c_str());
+            return false;
+        }
+        if (!existed && created) created->push_back(id);
+        if (row_new && new_rows) new_rows->push_back(id);
         ram_block_bytes -= ram_block_payload_bytes(b);
         b.disk_id = id;
         std::vector<uint8_t>().swap(b.lat);
@@ -1361,6 +1510,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         RamSnap& r = ram_snaps[i];
         if (r.kind != ling::cache::RamSnapKind::kPagedRefs || !r.has_mla || r.paged.refs_held == 0)
             return 0;
+        if ((size_t) r.paged.n_tok % ram_seg_tok != 0) return 0;
         const size_t before = ram_snap_bytes(r);
         ling::Model::KdaSnapshot mat;
         std::string err;
@@ -1369,10 +1519,12 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                          r.slot, (size_t) r.paged.n_tok, err.c_str());
             return 0;
         }
+        refresh_holder_ledger();
         ling::kv_store::Options opt;
         opt.root = ram_flush_dir;
         opt.cap_bytes = (uint64_t) model.opts().restore_dir_max_mb * (1ULL << 20);
         opt.seg_tok = ling::kv_store::segment_tokens_from_env();
+        opt.holders = &holder_ledger;
         std::string rid;
         if (!ling::kv_store::save(mat, model.restore_expect(), opt, err, &rid)) {
             std::fprintf(stderr, "ling ram: paged cold checkpoint failed slot=%d n=%zu: %s\n",
@@ -1389,7 +1541,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         while (disk_snaps.size() > 16) disk_snaps.pop_back();
         const int slot = r.slot;
         const size_t n_tok = (size_t) r.paged.n_tok;
-        drop_ram_snap(i);
+        drop_ram_snap(i, "flush");
         std::fprintf(stderr, "ling ram: paged cold flush slot=%d n=%zu released=%.1f MiB rid=%s\n",
                      slot, n_tok, (double) before / (1024.0 * 1024.0), rid.c_str());
         return before;
@@ -1404,28 +1556,81 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         if (r.kind == ling::cache::RamSnapKind::kPagedRefs) return flush_paging_snap(i);
         if (r.kind != ling::cache::RamSnapKind::kContiguousMla) return 0;
         if (!r.has_mla || r.blocks.empty()) return 0;
+        // v7: only 16K KDA block boundaries may become disk checkpoints.
+        if (r.snap.tokens.size() % ram_seg_tok != 0) return 0;
         const size_t before = ram_snap_bytes(r) + ram_block_bytes;
         const uint32_t n_mla = model.restore_expect().n_mla_layers;
         const size_t n_blocks = (r.snap.tokens.size() + ram_seg_tok - 1) / ram_seg_tok;
         std::vector<std::vector<ling::paging_restore::SegRef>> refs(n_blocks);
+        std::vector<std::string> new_segs;
+        std::vector<std::string> new_rows;
+        auto rollback_new_segs = [&]() {
+            for (const auto& id : new_segs) {
+                // A spill clears the host payload, so the .seg file is the only
+                // copy.  Read it back before dropping the file; a RamBlock with
+                // a disk_id pointing at a deleted file would poison every later
+                // cold flush and materialize_ram() attempt.
+                bool holders = false;
+                for (auto& kv : ram_blocks) {
+                    RamBlock& b = kv.second;
+                    if (b.disk_id != id) continue;
+                    holders = true;
+                    if (b.lat.empty() && b.kpe.empty()) {
+                        std::vector<uint8_t> lat;
+                        std::vector<uint16_t> kpe;
+                        if (!load_ram_block(b, lat, kpe)) continue;  // keep the file
+                        b.lat = std::move(lat);
+                        b.kpe = std::move(kpe);
+                        ram_block_bytes += ram_block_payload_bytes(b);
+                    }
+                    b.disk_id.clear();
+                }
+                // Only drop the file when no RAM block still points at it.  If
+                // a holder exists but its file could not be read back, keep
+                // the file: deleting it would leave a stale disk_id with no
+                // payload and no data to recover from.
+                if (!holders) {
+                    std::error_code ec;
+                    std::filesystem::remove(ling::paging_restore::seg_file(ram_flush_dir, id), ec);
+                    std::string ierr;
+                    (void) ling::kv_store::forget_spilled_segment(ram_flush_dir, id, ierr);
+                }
+            }
+            // Rows inserted by this spill must be removed regardless of
+            // whether a RAM block still holds the payload; otherwise they
+            // become unreferenced cap entries until the next GC.
+            for (const auto& id : new_rows) {
+                std::string ierr;
+                (void) ling::kv_store::forget_spilled_segment(ram_flush_dir, id, ierr);
+            }
+            new_segs.clear();
+            new_rows.clear();
+        };
         for (const auto& br : r.blocks) {
-            if (br.block >= n_blocks || br.layer >= n_mla) return 0;
+            if (br.block >= n_blocks || br.layer >= n_mla) { rollback_new_segs(); return 0; }
             auto it = ram_blocks.find(br.id);
-            if (it == ram_blocks.end()) return 0;
-            if (!spill_ram_block(it->second)) return 0;
+            if (it == ram_blocks.end()) { rollback_new_segs(); return 0; }
+            if (!spill_ram_block(it->second, &new_segs, &new_rows)) { rollback_new_segs(); return 0; }
             refs[br.block].resize(n_mla);
             refs[br.block][br.layer] = {it->second.disk_id, (int) br.n_tokens};
         }
         for (const auto& block : refs)
-            if (block.size() != n_mla) return 0;
+            if (block.size() != n_mla) { rollback_new_segs(); return 0; }
+        // RAM still holds every spilled block in ram_blocks; the SQLite index
+        // cannot see that.  The volatile holder ledger is derived here so
+        // eviction treats those files as referenced without pinning them in
+        // index.db (which would survive a crash).
+        refresh_holder_ledger();
         ling::kv_store::Options opt;
         opt.root = ram_flush_dir;
         opt.cap_bytes = (uint64_t) model.opts().restore_dir_max_mb * (1ULL << 20);
         opt.seg_tok = ram_seg_tok;
+        opt.holders = &holder_ledger;
         std::string rid, err;
         if (!ling::kv_store::save_checkpoint_refs(r.snap, refs, model.restore_expect(), opt, err, &rid)) {
             std::fprintf(stderr, "ling ram: cold checkpoint failed slot=%d n=%zu: %s\n",
                          r.slot, r.snap.tokens.size(), err.c_str());
+            rollback_new_segs();
             return 0;
         }
         ling::Model::KdaSnapshot cat;
@@ -1441,7 +1646,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         const size_t released = before - ram_block_bytes;
         std::fprintf(stderr, "ling ram: cold flush slot=%d n=%zu released=%.1f MiB rid=%s\n",
                      r.slot, r.snap.tokens.size(), (double) released / (1024.0 * 1024.0), rid.c_str());
-        drop_ram_snap(i);
+        drop_ram_snap(i, "flush");
         return released;
     };
 
@@ -1484,7 +1689,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             for (size_t i = 0; i < ram_snaps.size();) {
                 if (ram_snaps[i].slot == slot && ram_snaps[i].kind == r.kind &&
                     ram_snaps[i].paged.tokens == head && ram_snaps[i].paged.pics == pics)
-                    drop_ram_snap(i);
+                    drop_ram_snap(i, "replace");
                 else ++i;
             }
             ram_snaps_bytes += ram_snap_bytes(r);
@@ -1502,7 +1707,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 for (size_t i = 1; i < ram_snaps.size(); ++i)
                     if (ram_snaps[i].used < ram_snaps[oldest].used) oldest = i;
                 if (ram_flush_on && flush_ram_snap(oldest) > 0) continue;
-                drop_ram_snap(oldest);
+                drop_ram_snap(oldest, "cap");
             }
             return;
         }
@@ -1550,7 +1755,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         // Replace only after a successful save, so a failure never drops a good snapshot.
         for (size_t i = 0; i < ram_snaps.size();) {
             if (ram_snaps[i].slot == slot && ram_snaps[i].snap.tokens == head &&
-                ram_snaps[i].snap.pics == pics && ram_snaps[i].has_mla == include_mla) drop_ram_snap(i);
+                ram_snaps[i].snap.pics == pics && ram_snaps[i].has_mla == include_mla)
+                drop_ram_snap(i, "replace");
             else ++i;
         }
         ram_snaps_bytes += ram_snap_bytes(r);
@@ -1572,7 +1778,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                         (victim == ram_snaps.size() || ram_snaps[i].used < ram_snaps[victim].used))
                         victim = i;
                 if (victim == ram_snaps.size()) break;
-                drop_ram_snap(victim);
+                drop_ram_snap(victim, "keep");
                 --count;
             }
         }
@@ -1585,7 +1791,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 if (victim == ram_snaps.size() || ram_snaps[i].used < ram_snaps[victim].used) victim = i;
             }
             if (victim != ram_snaps.size()) {
-                drop_ram_snap(victim);
+                drop_ram_snap(victim, "cap");
                 continue;
             }
             if (ram_flush_on) {
@@ -1611,7 +1817,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             size_t oldest = 0;
             for (size_t i = 1; i < ram_snaps.size(); ++i)
                 if (ram_snaps[i].used < ram_snaps[oldest].used) oldest = i;
-            drop_ram_snap(oldest);
+            drop_ram_snap(oldest, "lru");
         }
     };
 
@@ -1636,11 +1842,44 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         q.logits = q.dlog;   // no sync: the copy and the next sample's argmax drain on the same stream
     };
 
+    ling::TierStats multi_stat0 = safe_stats();
+    bool have_multi_stat0 = stats_ok_now;
+    // finish_req() runs inside the per-slot loop, before the single step_finish() drains the GPU streams.
+    // Expert-tier counters are only visible after that drain, so queue the DONE figures here and emit the
+    // line after step_finish() with its final hits/lookups.  The snapshot/slot release still happen now.
+    struct PendingDone {
+        int rid, produced, round_produced;
+        size_t prompt_tokens;
+        double prompt_ms, decode_ms;
+        std::string why;
+        unsigned long long d_acc, d_off, reused, hit0, look0;
+    };
+    std::vector<PendingDone> pending_dones;
+    auto flush_pending_dones = [&](size_t total_tokens) {
+        if (pending_dones.empty()) return;
+        const ling::TierStats st = safe_stats();
+        // Per-request counters are still zero here; the round's global delta is authoritative.  Split it
+        // by the tokens each finished request produced so hits/lookups stay proportional and are not
+        // counted twice.  The aggregate STAT below uses the same baseline before advancing it.
+        const bool have_delta = stats_ok_now && have_multi_stat0 && total_tokens > 0 &&
+                                st.picks >= multi_stat0.picks && st.vram_hits >= multi_stat0.vram_hits;
+        const unsigned long long dp = have_delta ? st.picks - multi_stat0.picks : 0;
+        const unsigned long long dh = have_delta ? st.vram_hits - multi_stat0.vram_hits : 0;
+        for (const auto& p : pending_dones) {
+            const unsigned long long lookups = have_delta ? dp * (unsigned long long) p.round_produced / total_tokens : 0;
+            const unsigned long long hits = have_delta ? dh * (unsigned long long) p.round_produced / total_tokens : 0;
+            std::printf("DONE %d %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", p.rid, p.produced,
+                        p.prompt_tokens, p.prompt_ms, p.decode_ms, p.why.c_str(), p.d_acc, p.d_off, p.reused,
+                        hits, lookups);
+        }
+        std::fflush(stdout);
+        pending_dones.clear();
+    };
+
     auto finish_req = [&](Req& q, const char* why) {
         if (g_dbg_vis) std::fprintf(stderr, "[dbg] finish rid=%d why=%s produced=%d\n", q.rid, why, q.produced);
-        std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0 0 0\n", q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
-                    now_ms() - q.t1, why);
-        std::fflush(stdout);
+        pending_dones.push_back({q.rid, q.produced, q.round_produced, q.r.ids.size(), q.prompt_ms, now_ms() - q.t1,
+                                 why, q.d_acc, q.d_off, q.reused, q.hit0, q.look0});
         // (Sharing snapshot is captured at prefill completion, where KDA sits exactly at the
         // prompt end.  Do NOT capture here: after decode the KDA has advanced past the prompt.)
         // Tail RAM snapshot (RAM only): q.live now includes the generated tokens and the KDA has
@@ -1674,6 +1913,13 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         q->slot = slot;
         q->r = std::move(r);
         q->rng.seed(q->r.seed ? q->r.seed : (0x9E3779B97F4A7C15ull * ++counter));
+        const ling::TierStats admit_st = safe_stats();
+        q->hit0 = admit_st.vram_hits;
+        q->look0 = admit_st.picks;
+        // Refresh the volatile holder ledger before any restore/materialize can
+        // expire a disk block; the RAM state may have changed since the last flush.
+        refresh_holder_ledger();
+
         q->max_new = std::min(q->r.max_new > 0 ? q->r.max_new : model.seq_ctx(),
                               std::max(0, model.seq_ctx() - (int) q->r.ids.size() - 1));
         // Read GENI pictures before the reuse decisions: their (start, hash) signature decides whether a
@@ -1815,7 +2061,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             if (best_cat >= 0) {
                 ling::Model::KdaSnapshot mat;
                 std::string merr;
-                if (model.materialize_restore(disk_snaps[(size_t) best_cat], mat, merr)) {
+                if (model.materialize_restore(disk_snaps[(size_t) best_cat], mat, merr,
+                                              &holder_ledger)) {
                     ling::Model::PagingPrefixSnap ps;
                     std::string perr;
                     if (model.paging_promote_prefix(mat, ps, perr) && ps.refs_held > 0) {
@@ -1860,7 +2107,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         auto restore_disk_catalog = [&](const ling::Model::KdaSnapshot& cat, size_t len) -> bool {
             ling::Model::KdaSnapshot mat;
             std::string merr;
-            if (!model.materialize_restore(cat, mat, merr)) {
+            if (!model.materialize_restore(cat, mat, merr, &holder_ledger)) {
                 std::fprintf(stderr, "ling restore: materialize skipped: %s\n", merr.c_str());
                 return false;
             }
@@ -1881,8 +2128,21 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         // image embeddings are re-applied to the suffix prefill (restore paths clear images_).
         if (best != nullptr) {
             int reused = 0;
-            if (best_from_ram && best_ram_idx < ram_snaps.size())
+            if (best_from_ram && best_ram_idx < ram_snaps.size()) {
+                const RamSnap& hit = ram_snaps[best_ram_idx];
+                const uint64_t old_used = hit.used;
                 ram_snaps[best_ram_idx].used = ++ram_clock;
+                if (ling::cache::cache_dbg_enabled()) {
+                    const size_t hit_n = hit.kind == ling::cache::RamSnapKind::kPagedRefs
+                                             ? (size_t) hit.paged.n_tok
+                                             : hit.snap.tokens.size();
+                    std::fprintf(stderr,
+                                 "ling dbg ram: touch slot=%d n=%zu used_old=%llu used_new=%llu kind=%s\n",
+                                 hit.slot, hit_n, (unsigned long long) old_used,
+                                 (unsigned long long) ram_snaps[best_ram_idx].used,
+                                 ling::cache::ram_snap_kind_name(hit.kind));
+                }
+            }
             bool imported = false;
             try {
                 imported = model.paging_import_prefix(slot, *best, &reused);
@@ -1902,83 +2162,27 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 if (best_from_ram)
                     std::fprintf(stderr, "ling ram: paged restore slot=%d reused=%d\n", slot, reused);
             }
-        } else if (ram_snaps_on && !model.paging_enabled()) {
-            // RAM checkpoints: longest strict prefix.  Same slot + epoch means the slot's arena still
-            // holds those MLA rows (append-only), so only the KDA state is restored (zero-copy);
-            // otherwise the snapshot's MLA copy goes back over H2D.
-            const RamSnap* best_ram = nullptr;
+        } else if (!model.paging_enabled()) {
+            // Non-paging: choose the longest strict prefix across RAM and disk.
+            // Ties prefer RAM (zero-copy / no disk read).  A disk restore rewrites
+            // this slot's arena, so only a strictly longer disk prefix wins.
             size_t best_ram_idx = ram_snaps.size();
             size_t best_ram_len = 0;
-            for (size_t i = 0; i < ram_snaps.size(); ++i) {
-                const RamSnap& r = ram_snaps[i];
-                const size_t n = r.snap.tokens.size();
-                if (n > best_ram_len && n < q->r.ids.size() &&
-                    std::equal(r.snap.tokens.begin(), r.snap.tokens.end(), q->r.ids.begin()) &&
-                    pics_match_prefix(r.snap.pics, q->pic_sig, n) &&
-                    ((r.slot == slot && r.epoch == slot_epoch[(size_t) slot]) || r.has_mla)) {
-                    best_ram_len = n;
-                    best_ram_idx = i;
-                    best_ram = &r;
+            if (ram_snaps_on) {
+                for (size_t i = 0; i < ram_snaps.size(); ++i) {
+                    const RamSnap& r = ram_snaps[i];
+                    const size_t n = r.snap.tokens.size();
+                    if (n > best_ram_len && n < q->r.ids.size() &&
+                        std::equal(r.snap.tokens.begin(), r.snap.tokens.end(), q->r.ids.begin()) &&
+                        pics_match_prefix(r.snap.pics, q->pic_sig, n) &&
+                        ((r.slot == slot && r.epoch == slot_epoch[(size_t) slot]) || r.has_mla)) {
+                        best_ram_len = n;
+                        best_ram_idx = i;
+                    }
                 }
+                std::fprintf(stderr, "ling ram: match slot=%d prompt=%zu best=%zu entries=%zu\n",
+                             slot, q->r.ids.size(), best_ram_len, ram_snaps.size());
             }
-            std::fprintf(stderr, "ling ram: match slot=%d prompt=%zu best=%zu entries=%zu\n",
-                         slot, q->r.ids.size(), best_ram_len, ram_snaps.size());
-            if (best_ram != nullptr) {
-                const bool zero_copy = best_ram->slot == slot && best_ram->epoch == slot_epoch[(size_t) slot];
-                ram_snaps[best_ram_idx].used = ++ram_clock;   // refresh on use (LRU-ish)
-                try {
-                    if (zero_copy) {
-                        // The arena is append-only and untouched: restore the KDA only, zero-copy.
-                        model.restore_kda_snapshot(best_ram->snap, /*kda_only=*/true);
-                        // The prefill will overwrite rows [n, ...): any same-lineage snapshot that
-                        // extends past n would zero-copy stale MLA rows on a later turn.
-                        for (size_t i = 0; i < ram_snaps.size();) {
-                            if (ram_snaps[i].slot == slot && ram_snaps[i].epoch == slot_epoch[(size_t) slot] &&
-                                ram_snaps[i].snap.tokens.size() > best_ram_len) drop_ram_snap(i);
-                            else ++i;
-                        }
-                    } else {
-                        ling::Model::KdaSnapshot mat;
-                        if (!materialize_ram(*best_ram, mat))
-                            throw std::runtime_error("RAM shard materialize failed");
-                        model.restore_kda_snapshot(mat, /*kda_only=*/false);
-                        // A foreign snapshot rewrote this slot's arena: invalidate the old lineage.
-                        slot_epoch[(size_t) slot] = ++next_epoch;
-                    }
-                    q->reused = best_ram_len;
-                    std::fprintf(stderr, "ling ram: restored slot=%d reused=%zu (%s)\n", slot, best_ram_len,
-                                 zero_copy ? "zero-copy" : "mla-copy");
-                } catch (const std::exception& e) {
-                    // The arena may be partially written: make sure no stale snapshot is zero-copied.
-                    slot_epoch[(size_t) slot] = ++next_epoch;
-                    model.reset();   // drop the partially restored KDA; prefill restarts from 0
-                    std::fprintf(stderr, "ling ram: restore skipped: %s\n", e.what());
-                }
-            } else {
-                // Cold start: fall back to the disk snapshots loaded at startup.
-                if (!disk_snaps.empty()) {
-                    size_t best_ds_idx = disk_snaps.size();
-                    size_t best_ds_len = 0;
-                    for (size_t i = 0; i < disk_snaps.size(); ++i) {
-                        const auto& ds = disk_snaps[i];
-                        const size_t n = ds.tokens.size();
-                        if (n > best_ds_len && n < q->r.ids.size() &&
-                            std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin()) &&
-                            pics_match_prefix(ds.pics, q->pic_sig, n)) {
-                            best_ds_len = n;
-                            best_ds_idx = i;
-                        }
-                    }
-                    if (best_ds_idx < disk_snaps.size()) {
-                        if (!restore_disk_catalog(disk_snaps[best_ds_idx], best_ds_len))
-                            disk_snaps.erase(disk_snaps.begin() + (std::ptrdiff_t) best_ds_idx);
-                    }
-                }
-            }
-        } else if (!model.paging_enabled() && !disk_snaps.empty()) {
-            // Plain (non-paging) multi-serve: restore the best matching disk snapshot into this
-            // slot.  seq_bind(slot) already routed this conversation's KDA/MLA buffers into Layer,
-            // so restore_kda_snapshot writes into the right session.
             size_t best_ds_idx = disk_snaps.size();
             size_t best_ds_len = 0;
             for (size_t i = 0; i < disk_snaps.size(); ++i) {
@@ -1991,7 +2195,54 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     best_ds_idx = i;
                 }
             }
-            if (best_ds_idx < disk_snaps.size()) {
+            const bool use_ram = best_ram_len > 0 &&
+                                 (best_ds_len == 0 || best_ram_len >= best_ds_len);
+            if (use_ram) {
+                const RamSnap& r = ram_snaps[best_ram_idx];
+                const bool zero_copy = r.slot == slot && r.epoch == slot_epoch[(size_t) slot];
+                const uint64_t old_used = r.used;
+                ram_snaps[best_ram_idx].used = ++ram_clock;   // refresh on use (LRU-ish)
+                if (ling::cache::cache_dbg_enabled()) {
+                    std::fprintf(stderr,
+                                 "ling dbg ram: touch slot=%d n=%zu used_old=%llu used_new=%llu kind=%s\n",
+                                 r.slot, r.snap.tokens.size(), (unsigned long long) old_used,
+                                 (unsigned long long) r.used,
+                                 ling::cache::ram_snap_kind_name(r.kind));
+                }
+                try {
+                    if (zero_copy) {
+                        // The arena is append-only and untouched: restore the KDA only, zero-copy.
+                        model.restore_kda_snapshot(r.snap, /*kda_only=*/true);
+                        // The prefill will overwrite rows [n, ...): any same-lineage snapshot that
+                        // extends past n would zero-copy stale MLA rows on a later turn.
+                        for (size_t i = 0; i < ram_snaps.size();) {
+                            if (ram_snaps[i].slot == slot &&
+                                ram_snaps[i].epoch == slot_epoch[(size_t) slot] &&
+                                ram_snaps[i].snap.tokens.size() > best_ram_len)
+                                drop_ram_snap(i, "prune");
+                            else ++i;
+                        }
+                    } else {
+                        ling::Model::KdaSnapshot mat;
+                        if (!materialize_ram(r, mat))
+                            throw std::runtime_error("RAM shard materialize failed");
+                        model.restore_kda_snapshot(mat, /*kda_only=*/false);
+                        // A foreign snapshot rewrote this slot's arena: invalidate the old lineage.
+                        slot_epoch[(size_t) slot] = ++next_epoch;
+                    }
+                    q->reused = best_ram_len;
+                    std::fprintf(stderr, "ling ram: restored slot=%d reused=%zu (%s)\n",
+                                 slot, best_ram_len, zero_copy ? "zero-copy" : "mla-copy");
+                } catch (const std::exception& e) {
+                    // The arena may be partially written: make sure no stale snapshot is zero-copied.
+                    slot_epoch[(size_t) slot] = ++next_epoch;
+                    model.reset();   // drop the partially restored KDA; prefill restarts from 0
+                    std::fprintf(stderr, "ling ram: restore skipped: %s\n", e.what());
+                }
+            } else if (best_ds_idx < disk_snaps.size()) {
+                // Plain (non-paging) multi-serve: restore the best matching disk snapshot into this
+                // slot.  seq_bind(slot) already routed this conversation's KDA/MLA buffers into Layer,
+                // so restore_kda_snapshot writes into the right session.
                 if (!restore_disk_catalog(disk_snaps[best_ds_idx], best_ds_len))
                     disk_snaps.erase(disk_snaps.begin() + (std::ptrdiff_t) best_ds_idx);
             }
@@ -2062,7 +2313,15 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         }
     };
 
+    // Engine-wide STAT: the server consumes STAT centrally (no rid), so emit one aggregate line
+    // per decode round instead of three interleaved per-conversation lines.
+    unsigned long long multi_dacc = 0, multi_doff = 0, multi_drounds = 0;
+    unsigned long long multi_dacc0 = 0, multi_doff0 = 0, multi_drounds0 = 0;
+
     while (!quit && !g_sig_quit.load()) {
+        size_t round_tokens = 0;   // tokens produced by all conversations in this round
+        for (auto& rq : reqs) if (rq) rq->round_produced = 0;
+        const double round_t0 = now_ms();
         std::string line;
         bool got = false;
         while (in.try_next(line)) { got = true; handle_line(line); }
@@ -2119,6 +2378,10 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                                 cpos = (size_t) sp.second;   // never cut inside a picture
                         if (cpos > (size_t) p0 && cpos < q.r.ids.size()) cuts.push_back(cpos);
                     };
+                    // KDA v7: one KDA block per 16K MLA segment boundary.  These
+                    // are the only snapshots eligible for disk cold flush.
+                    for (size_t b = ((size_t) p0 + ram_seg_tok - 1) / ram_seg_tok * ram_seg_tok;
+                         b < q.r.ids.size(); b += ram_seg_tok) add_cut(b);
                     add_cut(q.r.shared_mark);
                     add_cut(q.r.tail_mark);
                     for (size_t mk : q.r.marks) add_cut(mk);
@@ -2137,12 +2400,13 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                                 std::vector<std::pair<int64_t, uint64_t>> ppics;
                                 for (const auto& pic : q.pic_sig)
                                     if ((size_t) pic.first < seg_end) ppics.push_back(pic);
+                                const bool kda_boundary = (seg_end % ram_seg_tok == 0);
                                 if (ram_snaps_on && model.paging_enabled()) {
                                     push_ram_snap(pref, q.slot, /*include_mla=*/true, (int) seg_end, ppics);
                                 } else {
                                     push_share_snap(pref, q.slot, ppics);
-                                    if (!model.paging_enabled() &&
-                                        (!q.pic_sig.empty() || ram_snap_prompt_max > 0)) {
+                                    if (ram_snaps_on && !model.paging_enabled() &&
+                                        (kda_boundary || !q.pic_sig.empty() || ram_snap_prompt_max > 0)) {
                                         push_ram_snap(pref, q.slot, /*include_mla=*/true, (int) seg_end, ppics);
                                         saved_cut_ram = true;
                                     }
@@ -2158,6 +2422,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     std::printf("ERR prefill failed: %s\nDONE %d 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n",
                                 e.what(), q.rid, q.r.ids.size(), now_ms() - t0);
                     std::fflush(stdout);
+                    flush_pending_dones(round_tokens);
                     return 3;
                 } catch (const std::exception& e) {
                     // Per-request failure (typically the KV segment pool running out on CoW): answer
@@ -2192,11 +2457,16 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 // Persist a disk restore point at the exact prompt boundary (KDA not advanced yet).
                 ling::Model::KdaSnapshot dsp;
                 bool have_dsp = false;
-                if (!rdir_multi.empty() && q.live.size() >= 8) {
+                const size_t prompt_seg_tok = ling::kv_store::segment_tokens_from_env();
+                if (!rdir_multi.empty() && q.live.size() >= 8 &&
+                    q.live.size() % prompt_seg_tok == 0) {
                     model.save_kda_snapshot(dsp, q.live, q.pic_sig, /*include_mla=*/true);
                     have_dsp = true;
+                    // Snapshots taken during prefill may be new since admit's
+                    // refresh; rebuild the ledger before this write can evict.
+                    refresh_holder_ledger();
                     std::string dserr;
-                    if (!model.save_restore_disk(dsp, rdir_multi, dserr) && !dserr.empty())
+                    if (!model.save_restore_disk(dsp, rdir_multi, dserr, &holder_ledger) && !dserr.empty())
                         std::fprintf(stderr, "ling restore: multi save skipped: %s\n", dserr.c_str());
                 }
                 // Prompt-boundary RAM checkpoint for picture turns: the next turn shares the prompt
@@ -2222,6 +2492,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     std::printf("T %d %d\n", q.rid, tok);
                     std::fflush(stdout);
                     ++q.produced;
+                    ++q.round_produced;
+                    ++round_tokens;
                     if (is_eos(tok) || q.cancel || q.pause || q.produced >= q.max_new) return false;
                     return true;
                 };
@@ -2297,6 +2569,9 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     q.d_acc += (unsigned long long) kept;
                     q.d_off += (unsigned long long) K;
                     ++q.d_rounds;
+                    multi_dacc += (unsigned long long) kept;
+                    multi_doff += (unsigned long long) K;
+                    ++multi_drounds;
                 }
                 if (alive) { alive = emit(bonus_tok); q.live.push_back(bonus_tok); }
                 q.mtp_cur = bonus_tok;              // next round's base; never sampled again
@@ -2311,6 +2586,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 std::printf("T %d %d\n", q.rid, tok);
                 std::fflush(stdout);
                 ++q.produced;
+                ++q.round_produced;
+                ++round_tokens;
                 const bool stop = is_eos(tok) || q.cancel || q.pause || q.produced >= q.max_new ||
                                   q.pos >= model.max_ctx() - 1;
                 if (stop) {
@@ -2322,17 +2599,26 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 }
             }
             } catch (const ling::GpuFaultError& e) {
-                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel 0 0 0 0 0\n",
-                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms);
+                const ling::TierStats err_st = safe_stats();
+                const unsigned long long err_hits = err_st.vram_hits > q.hit0 ? err_st.vram_hits - q.hit0 : 0;
+                const unsigned long long err_lookups = err_st.picks > q.look0 ? err_st.picks - q.look0 : 0;
+                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel %llu %llu %zu %llu %llu\n",
+                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
+                            q.d_acc, q.d_off, q.reused, err_hits, err_lookups);
                 std::fflush(stdout);
+                flush_pending_dones(round_tokens);
                 return 3;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[ling] catch slot=%d\n", s);
                 // Per-request failure (e.g. the KV segment pool ran out on CoW): answer this request
                 // with an error and free its slot.  No reset/release here -- those synchronise the GPU
                 // and a pool-exhausted request may leave a stalled stream; admit() resets the slot.
-                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel 0 0 0 0 0\n",
-                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms);
+                const ling::TierStats err_st = safe_stats();
+                const unsigned long long err_hits = err_st.vram_hits > q.hit0 ? err_st.vram_hits - q.hit0 : 0;
+                const unsigned long long err_lookups = err_st.picks > q.look0 ? err_st.picks - q.look0 : 0;
+                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel %llu %llu %zu %llu %llu\n",
+                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
+                            q.d_acc, q.d_off, q.reused, err_hits, err_lookups);
                 std::fflush(stdout);
                 busy[(size_t) s] = false;
                 reqs[(size_t) s].reset();
@@ -2345,7 +2631,51 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 model.step_finish();               // one route/fault check for the whole round
             } catch (const ling::GpuFaultError& e) {
                 std::fprintf(stderr, "[ling] GPU fault in step_finish: %s\n", e.what());
+                flush_pending_dones(round_tokens);
                 return 3;
+            }
+        }
+        flush_pending_dones(round_tokens);
+        if (round_tokens > 0) {
+            const double t_stat = now_ms();
+            const ling::TierStats s1 = safe_stats();
+            // safe_stats() can return a zero snapshot on a sticky CUDA error.  Never let that poison the
+            // monotonic baselines: skip this STAT and leave the last good baseline in place.
+            const bool st_ok = stats_ok_now && have_multi_stat0 &&
+                               s1.picks >= multi_stat0.picks && s1.vram_hits >= multi_stat0.vram_hits &&
+                               s1.ram_fetch >= multi_stat0.ram_fetch && s1.ssd_fetch >= multi_stat0.ssd_fetch &&
+                               s1.admitted >= multi_stat0.admitted;
+            if (st_ok) {
+                const unsigned long long dp = s1.picks - multi_stat0.picks;
+                const unsigned long long dh = s1.vram_hits - multi_stat0.vram_hits;
+                const unsigned long long dram = s1.ram_fetch - multi_stat0.ram_fetch;
+                const unsigned long long dssd = s1.ssd_fetch - multi_stat0.ssd_fetch;
+                const unsigned long long dpro = s1.admitted - multi_stat0.admitted;
+                const double dms = t_stat - round_t0;
+                const double per_tok = 1.0 / (double) round_tokens;
+                std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.2f disk=%.2f promo=%.2f "
+                            "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
+                            "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
+                            "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=0.0 verify_ms=0.0 "
+                            "vision_room=%s graphs=%llu launches=%llu\n",
+                            dms > 0.0 ? 1000.0 * (double) round_tokens / dms : 0.0,
+                            dms / (double) round_tokens,
+                            dp > 0 ? (double) dh / (double) dp : 1.0,
+                            (double) dram * per_tok, (double) dssd * per_tok, (double) dpro * per_tok,
+                            model.experts_vram(), model.experts_vram(), model.experts_ram(), model.experts_ram(),
+                            model.experts_ssd(), model.vram_gb(), model.ram_gb(), model.ssd_gb(), model.kv_gb(),
+                            multi_drounds - multi_drounds0, multi_dacc - multi_dacc0, multi_doff - multi_doff0,
+                            model.vision_room(), s1.graph_captures, s1.launches_per_tok);
+                std::fflush(stdout);
+                multi_stat0 = s1;
+                multi_dacc0 = multi_dacc;
+                multi_doff0 = multi_doff;
+                multi_drounds0 = multi_drounds;
+                have_multi_stat0 = true;
+            } else if (stats_ok_now) {
+                // A previous snapshot failed; rebase on the first good one instead of emitting bogus deltas.
+                multi_stat0 = s1;
+                have_multi_stat0 = true;
             }
         }
     }
@@ -2495,9 +2825,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         ling::Model::KdaSnapshot sp;
         model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty());
-        if (persist_disk && !rdir.empty()) {
+        // Single-session mode has no multi-serve RAM holder ledger; pass nullptr.
+        // v7 disk checkpoints only exist at segment boundaries.
+        if (persist_disk && !rdir.empty() &&
+            toks.size() % ling::kv_store::segment_tokens_from_env() == 0) {
             std::string serr;
-            if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
+            if (!model.save_restore_disk(sp, rdir, serr, nullptr) && !serr.empty()) {
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
@@ -2694,7 +3027,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (!cand.rid.empty() && cand.states.empty()) {
                     ling::Model::KdaSnapshot mat;
                     std::string merr;
-                    if (model.materialize_restore(cand, mat, merr)) {
+                    // Single-session mode has no multi-serve RAM holder ledger.
+                    if (model.materialize_restore(cand, mat, merr, nullptr)) {
                         try {
                             model.restore_kda_snapshot(mat);
                             reused = best_len;
@@ -3333,6 +3667,22 @@ int main(int argc, char** argv) {
     }
 
     if (const char* sd = std::getenv("LING_SEAM_DIR")) opt.seam_dir = sd;
+
+    // One engine per KV directory.  Resolve the same root kv_store uses:
+    // MAYA_LING_PAGING_DIR wins, otherwise --restore-dir.  flock is released by
+    // the kernel even on SIGKILL, so a crashed engine cannot leave a stale lock.
+    std::string kv_root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) kv_root = pd;
+    else kv_root = opt.restore_dir;
+    ling::KvDirLock kv_lock;
+    if (!kv_root.empty()) {
+        std::string lock_err;
+        if (!kv_lock.acquire(kv_root, lock_err)) {
+            std::fprintf(stderr, "maya-ling: %s\n", lock_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "ling kv-store: locked %s\n", kv_root.c_str());
+    }
 
     try {
         const auto t_load0 = std::chrono::steady_clock::now();

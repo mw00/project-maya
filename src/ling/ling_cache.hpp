@@ -8,10 +8,23 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace ling {
 namespace cache {
+
+// Single opt-in gate for the KV prefix-tree regression logs.  The value is
+// read once, on first use, and is off unless explicitly set to a non-zero
+// string.  Keeping the gate here lets both the engine and the header-only
+// store agree without changing any production call signature.
+inline bool cache_dbg_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAYA_LING_DBG_CACHE");
+        return v && *v && *v != '0';
+    }();
+    return enabled;
+}
 
 // What a RAM snapshot carries.  The distinction matters because a paged
 // snapshot owns segment refs, while a contiguous snapshot owns RAM block refs.
