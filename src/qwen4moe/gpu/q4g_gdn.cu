@@ -75,7 +75,7 @@ unsigned q4g_gdn_cdiv(int64_t n, int64_t d) {
 bool q4g_gdn_wy_tc_v70_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -225,12 +225,17 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     const unsigned sgx32      = q4g_gdn_cdiv(a.S, 32);
     const unsigned sgx16      = q4g_gdn_cdiv(a.S, 16);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache c_state16;
     const bool   use_1p_lds = q4g_gdn_wy_tc_v70_capable_cur();
     const int    eff_cu     = caps != nullptr && caps->n_cu > 0 ? caps->n_cu : scale_n_cu;
     // On Volta 1-pass (19 KiB SMEM for TILE_S=16 -> up to 5 CTAs/SM), prefer TILE_S=16 when TILE_S=32
     // produces fewer than 2 waves of CTAs across the device (avoiding partial-wave tail); bit-identical to TILE_S=32.
-    const bool   use_s16    = use_1p_lds ? (eff_cu > 0 && (int) sgx32 * a.Hv < 2 * eff_cu)
-                                         : (scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu));
+    // On cc >= 8.0, gate TILE_S=16 on its own per-device capability + SMEM probe before launching.
+    const bool   s16_ok     = use_1p_lds ||
+                              c_state16.query(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 80,
+                                              q4k_gdn_wy_state_tc_lds<16>());
+    const bool   use_s16    = s16_ok && (use_1p_lds ? (eff_cu > 0 && (int) sgx32 * a.Hv < 2 * eff_cu)
+                                                    : (scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu)));
     const size_t lds_s16    = use_1p_lds ? q4k_gdn_wy_state_tc_1p_lds<16>() : q4k_gdn_wy_state_tc_lds<16>();
     const size_t lds_s32    = use_1p_lds ? q4k_gdn_wy_state_tc_1p_lds<32>() : q4k_gdn_wy_state_tc_lds<32>();
 #else

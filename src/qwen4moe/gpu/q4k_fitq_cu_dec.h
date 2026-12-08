@@ -127,7 +127,11 @@ template <int TC, int CODE>
 static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
     const uint8_t * base, uint64_t off_streams, int32_t raw_r0, int32_t rr, int32_t kh, int32_t K, int32_t n_kt,
     int32_t kt_b, int32_t kt_e, const int32_t * xq, int32_t x_row0, int32_t tn, int32_t acc[TC]) {
-    const int32_t k4 = K >> 2;
+    const int32_t   k4 = K >> 2;
+    const int32_t * xp[TC];
+    Q4_UNROLL for (int t = 0; t < TC; ++t) {
+        xp[t] = (t < tn) ? (xq + (int64_t) (x_row0 + t) * k4) : nullptr;
+    }
     if constexpr (CODE < 0) {
         const uint8_t * row_p = base + off_streams + (uint64_t) (raw_r0 + rr) * (uint64_t) K;
         for (int32_t kt = kt_b + kh; kt < kt_e; kt += 2) {
@@ -137,8 +141,8 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
             const int32_t w2 = (int32_t) (qv.z ^ 0x80808080u);
             const int32_t w3 = (int32_t) (qv.w ^ 0x80808080u);
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
-                if (t < tn) {
-                    const int4 xv = *reinterpret_cast<const int4 *>(xq + (int64_t) (x_row0 + t) * k4 + kt * 4);
+                if (xp[t] != nullptr) {
+                    const int4 xv = *reinterpret_cast<const int4 *>(xp[t] + kt * 4);
                     acc[t]        = __dp4a(w0, xv.x, acc[t]);
                     acc[t]        = __dp4a(w1, xv.y, acc[t]);
                     acc[t]        = __dp4a(w2, xv.z, acc[t]);
@@ -165,8 +169,8 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
                 const int32_t w2 = (int32_t) (q2 ^ 0x80808080u);
                 const int32_t w3 = (int32_t) (q3 ^ 0x80808080u);
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
-                    if (t < tn) {
-                        const int4 xv = *reinterpret_cast<const int4 *>(xq + (int64_t) (x_row0 + t) * k4 + kt * 4);
+                    if (xp[t] != nullptr) {
+                        const int4 xv = *reinterpret_cast<const int4 *>(xp[t] + kt * 4);
                         acc[t]        = __dp4a(w0, xv.x, acc[t]);
                         acc[t]        = __dp4a(w1, xv.y, acc[t]);
                         acc[t]        = __dp4a(w2, xv.z, acc[t]);
@@ -196,14 +200,14 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     const int32_t rr   = lane & 15;  // 0..15 (row within 16-row strip)
     const int32_t kh   = lane >> 4;  // 0 or 1 (K-half within warp)
 
-    int32_t            N        = 0;
-    int32_t            K        = 0;
-    const uint8_t *    base     = nullptr;
-    q4_fitq_slice_desc d{};
-    int32_t            x_row0   = 0;
-    int32_t            out_col0 = 0;
-    int32_t            tn       = 1;
-    bool               use_mm   = true;
+    int32_t                    N        = 0;
+    int32_t                    K        = 0;
+    const uint8_t *            base     = nullptr;
+    const q4_fitq_slice_desc * dp       = nullptr;
+    int32_t                    x_row0   = 0;
+    int32_t                    out_col0 = 0;
+    int32_t                    tn       = 1;
+    bool                       use_mm   = true;
 
     if (a.mode == 0) {
         N = a.mm.w.n_out;
@@ -218,7 +222,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         tn       = (a.t_count - x_row0) < TC ? (a.t_count - x_row0) : TC;
         out_col0 = a.t_off + x_row0;
         base     = a.mm.w.data;
-        d        = a.mm.w.fitq[0];
+        dp       = a.mm.w.fitq;
         use_mm   = true;
     } else {
         N = a.w.n_out;
@@ -230,30 +234,36 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         const int32_t j  = z_i - lt * a.k_il;
         const int32_t e  = a.sel[(int64_t) (a.t_off + lt) * a.lsel + j];
         base             = a.w.experts != nullptr ? a.w.experts[e] : nullptr;
-        d                = a.w.fitq[e];
+        dp               = a.w.fitq + e;
         x_row0           = a.shared_x != 0 ? lt : z_i;
         out_col0         = z_i;
         tn               = 1;
         use_mm           = false;
     }
-    if (base == nullptr) {
+    if (base == nullptr || dp == nullptr) {
         return;
     }
 
-    const int32_t log_m0 = slab * 128;
+    const int32_t          log_m0     = slab * 128;
+    const int32_t          d_code     = dp->code;
+    const int32_t          d_rot_out  = dp->rot_out;
+    const int32_t          d_row_blk  = dp->row_block;
+    const int32_t * const  d_rows_map = dp->rows_map;
+    const uint64_t         d_off_str  = dp->off_streams;
+    const uint64_t         d_off_srow = dp->off_s_row;
 
     // Coalesced 128B fast path for unrotated plain8 projections (e.g. lm_head): 8 lanes/row loading uint4.
-    if (a.mode == 0 && d.code < 0 && a.ks == 1 && d.rot_out <= 1 && (K & 127) == 0) {
+    if (a.mode == 0 && d_code < 0 && a.ks == 1 && d_rot_out <= 1 && (K & 127) == 0) {
         const int32_t          sub       = lane & 7;
         const int32_t          r_grp     = lane >> 3;  // 0..3
         const int32_t          k4        = K >> 2;
-        const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+        const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d_off_srow);
         for (int32_t grp = 0; grp < 4; ++grp) {
             const int32_t row   = log_m0 + wid * 16 + grp * 4 + r_grp;
-            const int32_t lb    = (d.row_block > 0) ? (row / d.row_block) : 0;
-            const int32_t rb    = (d.rows_map != nullptr) ? d.rows_map[lb] : lb;
-            const int32_t raw_r = (d.row_block > 0) ? (rb * d.row_block + (row - lb * d.row_block)) : row;
-            const uint8_t * wp  = base + d.off_streams + (uint64_t) raw_r * (uint64_t) K;
+            const int32_t lb    = (d_row_blk > 0) ? (row / d_row_blk) : 0;
+            const int32_t rb    = (d_rows_map != nullptr) ? d_rows_map[lb] : lb;
+            const int32_t raw_r = (d_row_blk > 0) ? (rb * d_row_blk + (row - lb * d_row_blk)) : row;
+            const uint8_t * wp  = base + d_off_str + (uint64_t) raw_r * (uint64_t) K;
             int32_t         pacc[TC];
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
                 pacc[t] = 0;
@@ -293,9 +303,9 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     }
 
     const int32_t lr_st  = log_m0 + wid * 16;
-    const int32_t lb_st  = (d.row_block > 0) ? (lr_st / d.row_block) : 0;
-    const int32_t rb_st  = (d.rows_map != nullptr) ? d.rows_map[lb_st] : lb_st;
-    const int32_t raw_r0 = (d.row_block > 0) ? (rb_st * d.row_block + (lr_st - lb_st * d.row_block)) : lr_st;
+    const int32_t lb_st  = (d_row_blk > 0) ? (lr_st / d_row_blk) : 0;
+    const int32_t rb_st  = (d_rows_map != nullptr) ? d_rows_map[lb_st] : lb_st;
+    const int32_t raw_r0 = (d_row_blk > 0) ? (rb_st * d_row_blk + (lr_st - lb_st * d_row_blk)) : lr_st;
 
     const int32_t n_kt = K >> 4;
     const int32_t kt_b = (ks_i * n_kt) / a.ks;
@@ -306,15 +316,15 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         acc[t] = 0;
     }
 
-    switch (d.code) {
-        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        default: q4k_fitq_cu_slab_kloop<TC, 6>(base, d.off_streams, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+    switch (d_code) {
+        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        default: q4k_fitq_cu_slab_kloop<TC, 6>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
     }
 
     // Combine kh=0 and kh=1 via 1 warp shuffle (0 barriers!)
@@ -371,10 +381,10 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     const int32_t r_base = lane << 2;
     const int32_t st_ep  = lane >> 2;
     const int32_t lr_ep  = log_m0 + st_ep * 16;
-    const int32_t lb_ep  = (d.row_block > 0) ? (lr_ep / d.row_block) : 0;
-    const int32_t rb_ep  = (d.rows_map != nullptr) ? d.rows_map[lb_ep] : lb_ep;
+    const int32_t lb_ep  = (d_row_blk > 0) ? (lr_ep / d_row_blk) : 0;
+    const int32_t rb_ep  = (d_rows_map != nullptr) ? d_rows_map[lb_ep] : lb_ep;
     const int32_t raw_ep =
-        ((d.row_block > 0) ? (rb_ep * d.row_block + (lr_ep - lb_ep * d.row_block)) : lr_ep) + ((lane & 3) << 2);
+        ((d_row_blk > 0) ? (rb_ep * d_row_blk + (lr_ep - lb_ep * d_row_blk)) : lr_ep) + ((lane & 3) << 2);
 
     int4 dv;
     if (a.ks == 1) {
@@ -388,27 +398,27 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         dv.w               = atomicExch(gp + 3, 0);
     }
 
-    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d_off_srow);
     const float            sr0       = q4_f16_to_f32(s_row_ptr[raw_ep + 0]);
     const float            sr1       = q4_f16_to_f32(s_row_ptr[raw_ep + 1]);
     const float            sr2       = q4_f16_to_f32(s_row_ptr[raw_ep + 2]);
     const float            sr3       = q4_f16_to_f32(s_row_ptr[raw_ep + 3]);
 
-    const bool  is_plain  = (d.code < 0);
-    const float centre_s8 = (is_plain ? 128.0f : ((float) d.centre256 * (1.0f / 256.0f))) - 128.0f;
-    const float unit      = is_plain ? 1.0f : d.unit;
+    const bool  is_plain  = (d_code < 0);
+    const float centre_s8 = (is_plain ? 128.0f : ((float) dp->centre256 * (1.0f / 256.0f))) - 128.0f;
+    const float unit      = is_plain ? 1.0f : dp->unit;
     const float xs        = a.x_scale[x_row0 + wid];
     const float xsum_f    = (float) a.x_sum[x_row0 + wid];
     const float us        = unit * xs;
     const float bias      = centre_s8 * xsum_f;
 
     uint32_t sign_mask = 0u;
-    if (d.rot_out == 128 && d.off_out_signs != UINT64_MAX) {
-        const uint32_t * const out_signs = reinterpret_cast<const uint32_t *>(base + d.off_out_signs);
+    if (d_rot_out == 128 && dp->off_out_signs != UINT64_MAX) {
+        const uint32_t * const out_signs = reinterpret_cast<const uint32_t *>(base + dp->off_out_signs);
         sign_mask                        = (out_signs[raw_ep >> 5] >> (raw_ep & 31)) & 0xFu;
     }
     float v0, v1, v2, v3;
-    q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3, d.rot_out == 128, sign_mask,
+    q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3, d_rot_out == 128, sign_mask,
                             v0, v1, v2, v3);
 
     const int32_t oc = out_col0 + wid;

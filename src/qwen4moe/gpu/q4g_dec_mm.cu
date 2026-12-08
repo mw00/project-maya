@@ -4,6 +4,15 @@
 // decode GEMVs (F32, BF16, Q5_K, Q8_0) and fused Q5_K shared-expert gate+up+SwiGLU (gpu/q4k_dec_mm.h).
 //
 #include "q4k_dec_mm.h"
+#include "q4k_i8g128_imma.h"
+#include "q4k_i8g128_imma_check.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
 
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_f32_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -93,6 +102,18 @@ __global__ void Q4_LAUNCH_BOUNDS(NT)
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_dec_i8g128_swiglu_f32<NT, TC>(q4_item(), lds, a, shgu, ld_shgu);
 }
+
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+template <int BM, int BN, int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_i8g128_imma_gemm_entry(const q4a_i8g128_imma_gemm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_gemm<BM, BN, NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_i8g128_imma_hc_mix4_entry(const q4a_i8g128_imma_hc_mix4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_hc_mix4<NT>(q4_item(), lds, a);
+}
+#endif
 
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -424,10 +445,25 @@ void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu,
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+inline int q4g_dec_i8g128_f32x_g32(int n_in, int tot_out) {
+    // T_I8G128 processes 16 elements/lane (2x BF16's 8 elements/lane), so fewer warps/row keeps more rows/CTA
+    // and cuts redundant L2 activation reads at T=2..8 while still saturating all SMs (T-independent for parity).
+    if (n_in >= 4096 && tot_out <= 256) {
+        return 8;
+    }
+    if (n_in >= 4096 && tot_out <= 512) {
+        return 4;
+    }
+    if (n_in >= 2048 && tot_out <= 768) {
+        return 4;
+    }
+    return 1;
+}
+
 void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu) {
     q4a_check_i8g128(a, "dec_i8g128_f32x");
     const int    tc   = q4_gemv_tc(a.T);
-    const int    g32  = q4g_dec_bf16_v2_g32(a.w.n_in, a.w.n_out);
+    const int    g32  = q4g_dec_i8g128_f32x_g32(a.w.n_in, a.w.n_out);
     const int    nt   = q4g_dec_bf16_v2_nt(g32, a.w.n_out, n_cu);
     const int    rpb  = (nt / 32) / g32;
     const int    grid = (a.w.n_out + rpb - 1) / rpb;
@@ -461,7 +497,7 @@ void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
         tot_out += a[i].w.n_out;
     }
     const int    tc   = q4_gemv_tc(a[0].T);
-    const int    g32  = q4g_dec_bf16_v2_g32(a[0].w.n_in, tot_out);
+    const int    g32  = q4g_dec_i8g128_f32x_g32(a[0].w.n_in, tot_out);
     const int    nt   = q4g_dec_bf16_v2_nt(g32, tot_out, n_cu);
     const int    rpb  = (nt / 32) / g32;
     const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
@@ -830,6 +866,368 @@ void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up,
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+// ================================================================================================================
+// T_I8G128 INT8 Tensor Core IMMA prompt path (cc >= 8.0 hardware + w32 emulation): per-device capability probe,
+// FITQ-only start-up self-check, launch counter, and dense GEMM / fused 4-stream HC up-mix launchers.
+
+namespace {
+
+std::atomic<uint64_t> & q4g_i8g128_imma_launch_counter() {
+    static std::atomic<uint64_t> c{0};
+    return c;
+}
+
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+
+enum class q4g_i8_imma_mode : int {
+    auto_mode       = 0,
+    off             = 1,
+    on              = 2,
+    force_unchecked = 3,
+};
+
+q4g_i8_imma_mode q4g_i8_imma_parse_mode(const char * e) {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4g_i8_imma_mode::auto_mode;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4g_i8_imma_mode::off;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4g_i8_imma_mode::on;
+    }
+    if (std::strcmp(e, "force_unchecked") == 0) {
+        return q4g_i8_imma_mode::force_unchecked;
+    }
+    return q4g_i8_imma_mode::auto_mode;
+}
+
+q4g_i8_imma_mode q4g_i8_imma_env_mode() {
+    const char * e = std::getenv("MAYA_Q4_DENSE8_IMMA");
+    if (e != nullptr && *e != '\0') {
+        return q4g_i8_imma_parse_mode(e);
+    }
+    return q4g_i8_imma_parse_mode(std::getenv("MAYA_Q4_FITQ_IMMA"));
+}
+
+bool q4g_i8g128_imma_hw_capable() {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    static q4g_cuda_cap_cache c_128_64;
+    static q4g_cuda_cap_cache c_64_128;
+    static q4g_cuda_cap_cache c_32_64;
+    static q4g_cuda_cap_cache c_mix4;
+    return c_128_64.query(&q4k_i8g128_imma_gemm_entry<128, 64, 256>, 80, q4k_i8g128_imma_gemm_lds(128, 64)) &&
+           c_64_128.query(&q4k_i8g128_imma_gemm_entry<64, 128, 256>, 80, q4k_i8g128_imma_gemm_lds(64, 128)) &&
+           c_32_64.query(&q4k_i8g128_imma_gemm_entry<32, 64, 128>, 80, q4k_i8g128_imma_gemm_lds(32, 64)) &&
+           c_mix4.query(&q4k_i8g128_imma_hc_mix4_entry<256>, 80, q4k_i8g128_imma_hc_mix4_lds());
+#    else
+    return true;
+#    endif
+}
+
+struct q4g_i8_imma_sc_cache_t {
+    std::mutex          mu;
+    std::atomic<int8_t> state[64] = {};  // 0 = unchecked, 1 = failed (fallback), 2 = passed
+};
+
+q4g_i8_imma_sc_cache_t & q4g_i8_imma_sc_cache() {
+    static q4g_i8_imma_sc_cache_t c;
+    return c;
+}
+
+bool q4g_i8_imma_launch_gemm_raw(q4g_stream_t s, int32_t bm, int32_t bn, const q4a_i8g128_imma_gemm & ga) {
+    q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+    const unsigned grid_x = (unsigned) (((ga.mm.w.n_out + bm - 1) / bm) * ((ga.mm.T + bn - 1) / bn));
+    const size_t   lds    = q4k_i8g128_imma_gemm_lds(bm, bn);
+    if (bm == 128 && bn == 64) {
+        auto * k = &q4k_i8g128_imma_gemm_entry<128, 64, 256>;
+        Q4_LAUNCH(k, dim3(grid_x, 1u, 1u), dim3(256u), lds, s, ga);
+    } else if (bm == 64 && bn == 128) {
+        auto * k = &q4k_i8g128_imma_gemm_entry<64, 128, 256>;
+        Q4_LAUNCH(k, dim3(grid_x, 1u, 1u), dim3(256u), lds, s, ga);
+    } else {
+        auto * k = &q4k_i8g128_imma_gemm_entry<32, 64, 128>;
+        Q4_LAUNCH(k, dim3(grid_x, 1u, 1u), dim3(128u), lds, s, ga);
+    }
+    return Q4G(GetLastError)() == Q4G(Success);
+}
+
+bool q4g_i8_imma_launch_mix4_raw(q4g_stream_t s, const q4a_i8g128_imma_hc_mix4 & ma) {
+    q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+    const dim3   grid((unsigned) ((ma.mix.n_embd + 31) / 32), (unsigned) ((ma.mix.T + 63) / 64), 1u);
+    const size_t lds = q4k_i8g128_imma_hc_mix4_lds();
+    auto *       k   = &q4k_i8g128_imma_hc_mix4_entry<256>;
+    Q4_LAUNCH(k, grid, dim3(256u), lds, s, ma);
+    return Q4G(GetLastError)() == Q4G(Success);
+}
+
+q4k_i8_imma_chk::chk_status q4g_i8_imma_run_selfcheck(bool inject_fault = false, bool record_cache = true,
+                                                      q4k_i8_imma_chk::i8g128_selftest_coverage * out_cov = nullptr,
+                                                      bool loud_on_fail = false, bool inject_alloc_fail = false) {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return q4k_i8_imma_chk::chk_status::mismatch_or_err;
+    }
+    auto &                      cache = q4g_i8_imma_sc_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (record_cache && !inject_fault && !inject_alloc_fail && out_cov == nullptr) {
+        const int8_t cur = cache.state[dev].load(std::memory_order_acquire);
+        if (cur != 0) {
+            if (cur != 2 && loud_on_fail) {
+                std::fprintf(stderr,
+                             "[dense8] IMMA=on requested on device %d, but the T_I8G128 INT8 IMMA self-check "
+                             "previously failed on this device; using portable fallback path\n",
+                             dev);
+            }
+            return cur == 2 ? q4k_i8_imma_chk::chk_status::passed : q4k_i8_imma_chk::chk_status::mismatch_or_err;
+        }
+    }
+    auto lg = [](int32_t bm, int32_t bn, const q4a_i8g128_imma_gemm & ga) -> bool {
+        return q4g_i8_imma_launch_gemm_raw(nullptr, bm, bn, ga);
+    };
+    auto lm = [](const q4a_i8g128_imma_hc_mix4 & ma) -> bool {
+        return q4g_i8_imma_launch_mix4_raw(nullptr, ma);
+    };
+    std::string                       why;
+    const q4k_i8_imma_chk::chk_status st =
+        q4k_i8_imma_chk::run_i8g128_imma_selftest(lg, lm, why, inject_fault, out_cov, inject_alloc_fail);
+    if (st == q4k_i8_imma_chk::chk_status::alloc_failed) {
+        (void) Q4G(GetLastError)();
+        if (record_cache || loud_on_fail) {
+            std::fprintf(stderr,
+                         "[dense8] device %d: T_I8G128 INT8 IMMA self-check skipped due to temporary memory "
+                         "allocation failure (%s); using portable fallback path for this load\n",
+                         dev, why.c_str());
+        }
+        return st;
+    }
+    if (st != q4k_i8_imma_chk::chk_status::passed) {
+        (void) Q4G(GetLastError)();
+        if (loud_on_fail) {
+            std::fprintf(stderr,
+                         "[dense8] IMMA=on requested on device %d, but T_I8G128 INT8 IMMA self-check failed (%s); "
+                         "using portable fallback path\n",
+                         dev, why.c_str());
+        } else if (record_cache) {
+            std::fprintf(stderr,
+                         "[dense8] device %d: T_I8G128 INT8 IMMA self-check failed (%s); using portable fallback path\n",
+                         dev, why.c_str());
+        }
+        if (record_cache) {
+            cache.state[dev].store(1, std::memory_order_release);
+        }
+        return st;
+    }
+    if (record_cache) {
+        cache.state[dev].store(2, std::memory_order_release);
+    }
+    return st;
+}
+
+void q4g_i8_imma_prepare_mode(q4_gpu_caps * caps, q4g_i8_imma_mode mode, bool inject_fault = false,
+                              bool inject_alloc_fail = false) {
+    if (caps == nullptr) {
+        return;
+    }
+    int dev = 0;
+    (void) Q4G(GetDevice)(&dev);
+    if (mode == q4g_i8_imma_mode::off) {
+        caps->i8g128_imma_state = caps->has_sm80_mma ? 3 : 0;
+        return;
+    }
+    const bool hw_ok = caps->has_sm80_mma && q4g_i8g128_imma_hw_capable();
+    if (!hw_ok) {
+        if (mode == q4g_i8_imma_mode::on || mode == q4g_i8_imma_mode::force_unchecked) {
+            const char * mname = (mode == q4g_i8_imma_mode::on) ? "on" : "force_unchecked";
+            std::fprintf(stderr,
+                         "[dense8] IMMA=%s requested on device %d, but device capability (cc %d.%d) or compiled "
+                         "sm_80+ binary probe is not met; using portable fallback path\n",
+                         mname, dev, caps->cc_major, caps->cc_minor);
+            caps->i8g128_imma_state = 1;
+        } else {
+            caps->i8g128_imma_state = 0;
+        }
+        return;
+    }
+    if (mode == q4g_i8_imma_mode::force_unchecked) {
+        std::fprintf(stderr,
+                     "[dense8] device %d: IMMA=force_unchecked (test-only): skipping T_I8G128 INT8 IMMA self-check\n",
+                     dev);
+        caps->i8g128_imma_state = 4;
+        return;
+    }
+    const bool                        loud = (mode == q4g_i8_imma_mode::on);
+    const q4k_i8_imma_chk::chk_status st =
+        q4g_i8_imma_run_selfcheck(inject_fault, /*record_cache=*/!inject_fault, nullptr, loud, inject_alloc_fail);
+    caps->i8g128_imma_state = (st == q4k_i8_imma_chk::chk_status::passed) ? 2 : 1;
+}
+
+bool q4g_i8g128_imma_ready(q4g_stream_t s, const q4_gpu_caps * caps) {
+    if (caps == nullptr || !caps->has_sm80_mma) {
+        return false;
+    }
+    if (caps->i8g128_imma_state == 2 || caps->i8g128_imma_state == 4) {
+        return true;
+    }
+    if (caps->i8g128_imma_state == 1 || caps->i8g128_imma_state == 3) {
+        return false;
+    }
+    const q4g_i8_imma_mode mode = q4g_i8_imma_env_mode();
+    if (mode == q4g_i8_imma_mode::off || !q4g_i8g128_imma_hw_capable()) {
+        return false;
+    }
+    if (mode == q4g_i8_imma_mode::force_unchecked) {
+        return true;
+    }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return false;
+    }
+    const int8_t cur = q4g_i8_imma_sc_cache().state[dev].load(std::memory_order_acquire);
+    if (cur != 0) {
+        return cur == 2;
+    }
+    Q4G(StreamCaptureStatus) st = Q4G(StreamCaptureStatusNone);
+    if (Q4G(StreamIsCapturing)(s, &st) != Q4G(Success) || st != Q4G(StreamCaptureStatusNone)) {
+        return false;
+    }
+    return q4g_i8_imma_run_selfcheck(false, true, nullptr, mode == q4g_i8_imma_mode::on) ==
+           q4k_i8_imma_chk::chk_status::passed;
+}
+
+#endif  // Q4K_I8G128_IMMA_HOST_ENABLED
+
+}  // namespace
+
+uint64_t q4g_i8g128_imma_launch_count() {
+    return q4g_i8g128_imma_launch_counter().load(std::memory_order_relaxed);
+}
+
+void q4g_i8g128_imma_prepare(q4_gpu_caps * caps) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    q4g_i8_imma_prepare_mode(caps, q4g_i8_imma_env_mode());
+#else
+    if (caps != nullptr) {
+        caps->i8g128_imma_state = 0;
+    }
+#endif
+}
+
+bool q4g_i8g128_imma_mm_supported(q4g_stream_t s, const q4a_mm & a, const q4_gpu_caps * caps) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    if (a.w.type != q4::T_I8G128 || a.w.data == nullptr || a.y == nullptr || a.cols != nullptr || a.tiles != nullptr ||
+        a.T <= 0 || a.w.n_out <= 0 || a.w.n_in <= 0 || (a.w.n_in % 128) != 0) {
+        return false;
+    }
+    if (((uintptr_t) a.w.data & 15u) != 0u || (a.w.row_bytes & 15u) != 0u ||
+        a.w.row_bytes < q4_i8g128_row_bytes(a.w.n_in)) {
+        return false;
+    }
+    return q4g_i8g128_imma_ready(s, caps);
+#else
+    (void) s;
+    (void) a;
+    (void) caps;
+    return false;
+#endif
+}
+
+void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, const q4_gpu_caps * caps) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    if (a.w.type != q4::T_I8G128 || a.w.data == nullptr || a.y == nullptr || a.w.n_in <= 0 || (a.w.n_in % 128) != 0 ||
+        a.w.n_out <= 0 || a.T <= 0 || a.w.row_bytes < q4_i8g128_row_bytes(a.w.n_in) ||
+        ((uintptr_t) a.w.data & 15u) != 0u || (a.w.row_bytes & 15u) != 0u) {
+        throw q4::error("q4g_i8g128_imma_mm: invalid T_I8G128 launch arguments");
+    }
+    if (xq == nullptr || ((uintptr_t) xq & 15u) != 0u) {
+        throw q4::error("q4g_i8g128_imma_mm: unaligned or null xq");
+    }
+    const q4k_i8_imma_tile tile = q4k_i8g128_imma_plan_tile(a.w.n_out, a.T, caps);
+    q4a_i8g128_imma_gemm   ga{};
+    ga.mm    = a;
+    ga.xq    = xq;
+    ga.xq_rb = q4_i8g128_row_bytes(a.w.n_in);
+    ga.gm    = q4k_i8g128_imma_plan_swizzle(a.w.n_in, tile.bm, caps);
+    if (!q4g_i8_imma_launch_gemm_raw(s, tile.bm, tile.bn, ga)) {
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+#else
+    (void) s;
+    (void) a;
+    (void) xq;
+    (void) caps;
+    throw q4::error("q4g_i8g128_imma_mm: not enabled on this target");
+#endif
+}
+
+bool q4g_i8g128_imma_hc_mix4_supported(q4g_stream_t s, const q4a_hc_mix & a, const q4_gpu_caps * caps) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    if (a.w_up.type != q4::T_I8G128 || a.w_up.data == nullptr || a.xn == nullptr || a.mixed == nullptr || a.hc != 4 ||
+        a.n_embd <= 0 || a.T <= 0 || a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0) {
+        return false;
+    }
+    if (((uintptr_t) a.w_up.data & 15u) != 0u || (a.w_up.row_bytes & 15u) != 0u ||
+        a.w_up.row_bytes < q4_i8g128_row_bytes(a.w_up.n_in)) {
+        return false;
+    }
+    return q4g_i8g128_imma_ready(s, caps);
+#else
+    (void) s;
+    (void) a;
+    (void) caps;
+    return false;
+#endif
+}
+
+void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t * xq, const q4_gpu_caps * caps) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    (void) caps;
+    if (xq == nullptr || ((uintptr_t) xq & 15u) != 0u) {
+        throw q4::error("q4g_i8g128_imma_hc_mix4: unaligned or null xq");
+    }
+    q4a_i8g128_imma_hc_mix4 ma{};
+    ma.mix   = a;
+    ma.xq    = xq;
+    ma.xq_rb = q4_i8g128_row_bytes(a.w_up.n_in);
+    if (!q4g_i8_imma_launch_mix4_raw(s, ma)) {
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+#else
+    (void) s;
+    (void) a;
+    (void) xq;
+    (void) caps;
+    throw q4::error("q4g_i8g128_imma_hc_mix4: not enabled on this target");
+#endif
+}
+
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+// Test-only hooks for emulation & unit tests (declared directly in tests).
+void q4g_i8g128_imma_test_reset() {
+    auto &                      cache = q4g_i8_imma_sc_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    for (int i = 0; i < 64; ++i) {
+        cache.state[i].store(0, std::memory_order_release);
+    }
+}
+
+void q4g_i8g128_imma_test_prepare_mode(q4_gpu_caps * caps, const char * mode_str, bool inject_fault,
+                                       bool inject_alloc_fail) {
+    q4g_i8_imma_prepare_mode(caps, q4g_i8_imma_parse_mode(mode_str), inject_fault, inject_alloc_fail);
+}
+
+int q4g_i8g128_imma_test_run_selftest(bool inject_fault, std::string & why,
+                                      q4k_i8_imma_chk::i8g128_selftest_coverage * out_cov, bool inject_alloc_fail) {
+    auto lg = [](int32_t bm, int32_t bn, const q4a_i8g128_imma_gemm & ga) -> bool {
+        return q4g_i8_imma_launch_gemm_raw(nullptr, bm, bn, ga);
+    };
+    auto lm = [](const q4a_i8g128_imma_hc_mix4 & ma) -> bool {
+        return q4g_i8_imma_launch_mix4_raw(nullptr, ma);
+    };
+    return (int) q4k_i8_imma_chk::run_i8g128_imma_selftest(lg, lm, why, inject_fault, out_cov, inject_alloc_fail);
+}
+#endif
+
 void q4g_dec_mm_check() {
 #define Q4_DEC_CHK_TC(FN, G, NAME)                                                                  \
     q4g_check_kernel(&FN<G, 1>, q4k_dec_nt, NAME "<" #G ", 1>");                                    \
@@ -929,5 +1327,13 @@ void q4g_dec_mm_check() {
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<64, 1, 1>, 64, "q4k_dec_q5k_multi_hw16<64, 1, 1>");
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<128, 2, 1>, 128, "q4k_dec_q5k_multi_hw16<128, 2, 1>");
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<128, 4, 1>, 128, "q4k_dec_q5k_multi_hw16<128, 4, 1>");
+#endif
+#if Q4K_I8G128_IMMA_HOST_ENABLED
+    if (q4g_i8g128_imma_hw_capable()) {
+        q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<128, 64, 256>, 256, "q4k_i8g128_imma_gemm<128, 64, 256>");
+        q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<64, 128, 256>, 256, "q4k_i8g128_imma_gemm<64, 128, 256>");
+        q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<32, 64, 128>, 128, "q4k_i8g128_imma_gemm<32, 64, 128>");
+        q4g_check_kernel(&q4k_i8g128_imma_hc_mix4_entry<256>, 256, "q4k_i8g128_imma_hc_mix4<256>");
+    }
 #endif
 }

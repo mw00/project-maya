@@ -730,10 +730,10 @@ Q4_HD size_t q4k_gdn_wy_state_tc_1p_lds() {
 template <int TILE_S = 32>
 Q4_HD size_t q4k_gdn_wy_state_tc_lds() {
     static_assert(TILE_S == 16 || TILE_S == 32, "q4k_gdn_wy_state_tc_lds: TILE_S must be 16 or 32");
-    constexpr size_t u_str = (size_t) (TILE_S + 1);
 #if defined(Q4_GPU_HIP)
     return q4k_gdn_wy_state_tc_1p_lds<TILE_S>();
 #else
+    constexpr size_t u_str = (size_t) (TILE_S + 1);
     // Perm: smU[64][TILE_S+1] + eG,dC,scA,scB[2*64]
     // Step 1a/1b: smM[TILE_S][136]x2 + smX[64][72]x2 -> 44.6 KiB (TILE_S=32) or 32.25 KiB (TILE_S=16, 3 CTAs/SM)
     // Step 2: smWq[64][72]x2 + smU16[64][TILE_S+8]x2

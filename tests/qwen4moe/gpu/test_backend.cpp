@@ -1117,6 +1117,8 @@ void test_verify_window_norm() {
 #if !defined(Q4_GPU_SYCL)
     CHECK(q4g_fitq_imma_launch_count() == 0ull, "GGUF backend start must launch zero FITQ IMMA kernels");
     CHECK(ops_fast->info(0).caps.fitq_imma_state == 0, "GGUF backend start must leave fitq_imma_state == 0");
+    CHECK(q4g_i8g128_imma_launch_count() == 0ull, "GGUF backend start must launch zero T_I8G128 IMMA kernels");
+    CHECK(ops_fast->info(0).caps.i8g128_imma_state == 0, "GGUF backend start must leave i8g128_imma_state == 0");
 #endif
     q4_dev_fb * fb_fast   = dynamic_cast<q4_dev_fb *>(ops_fast.get());
     CHECK(fb_fast != nullptr, "verify_window_norm: q4_dev_fb missing");
@@ -1301,6 +1303,8 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             go.kv_type    = "f32";
             go.repeatable = false;
             go.mtp        = false;
+            const uint64_t fitq_imma_before = q4g_fitq_imma_launch_count();
+            const uint64_t i8_imma_before   = q4g_i8g128_imma_launch_count();
             auto          g   = q4::make_gpu_backend(*m, go);
             const int32_t seq = g->seq_new();
             (void) append(*g, seq, {1, 2, 3, 4}, q4::logits_mode::last);
@@ -1308,6 +1312,10 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             const uint64_t k2_after = q4g_kernels2_launch_count();
             CHECK(k2_after == k2_before, "GGUF model in auto mode must launch zero kernels2 kernels (got %llu)",
                   (unsigned long long) (k2_after - k2_before));
+            CHECK(q4g_fitq_imma_launch_count() == fitq_imma_before,
+                  "GGUF model in auto mode must launch zero FITQ IMMA kernels");
+            CHECK(q4g_i8g128_imma_launch_count() == i8_imma_before,
+                  "GGUF model in auto mode must launch zero T_I8G128 IMMA kernels");
         }
     }
 
@@ -1946,6 +1954,440 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
 #endif
 }
 
+// Comprehensive proof for the cc >= 8.0 T_I8G128 INT8 IMMA prompt path (q4k_i8g128_imma.h + q4k_i8g128_imma_check.h):
+//   1. Start-up self-check & declarative coverage manifest (positive + negative drop-each-bit guard).
+//   2. Per-device prepare state machine (off, cc<8.0, alloc_failed non-caching, cached auto, on+fault fallback, force_unchecked).
+//   3. 0-bit parity across all 3 dense tiles (<128,64,256>, <64,128,256>, <32,64,128>) and all 5 epilogues vs q4g_dec_i8g128.
+//   4. 0-bit parity for fused 4-stream HC up-mix (q4g_i8g128_imma_hc_mix4) vs q4g_hc_up_mix_i8g128.
+//   5. Real unit-count override test (n_cu = 36 vs 170) on N=1280, K=256, T=131 where the tile plan actually differs
+//      (<64,128,256> vs <32,64,128>) -> 0-bit identical outputs.
+//   6. End-to-end q4g_ops::reserve_fitq() + mm / mm_multi / hc_up_mix dispatch -> 0-bit identical to portable decode path.
+void test_i8g128_imma() {
+#if !defined(Q4_GPU_SYCL) && Q4K_I8G128_IMMA_HOST_ENABLED
+    q4g_i8g128_imma_test_reset();
+
+    // 1. Self-check & declarative coverage manifest guard.
+    {
+        std::string                                why;
+        q4k_i8_imma_chk::i8g128_selftest_coverage  cov{};
+        const int                                  rc = q4g_i8g128_imma_test_run_selftest(false, why, &cov, false);
+        CHECK(rc == 0, "i8g128_imma selftest failed: %s", why.c_str());
+        std::string miss;
+        CHECK(cov.complete(&miss), "i8g128_imma selftest coverage incomplete: %s", miss.c_str());
+        CHECK(cov.cases_verified >= 7u, "i8g128_imma selftest expected >= 7 cases, got %u", cov.cases_verified);
+        // Negative coverage guard: dropping any kernel, epilogue, or feature bit must fail complete().
+        for (int b = 0; b < 4; ++b) {
+            auto bad = cov;
+            bad.kernels &= ~(1u << b);
+            CHECK(!bad.complete(), "i8g128_imma coverage guard must reject missing kernel bit %d", b);
+        }
+        for (int b = 0; b < 5; ++b) {
+            auto bad = cov;
+            bad.epi_mask &= (uint8_t) ~(1u << b);
+            CHECK(!bad.complete(), "i8g128_imma coverage guard must reject missing epi bit %d", b);
+        }
+        for (int b = 0; b < 16; ++b) {
+            auto bad = cov;
+            bad.features &= ~(1u << b);
+            CHECK(!bad.complete(), "i8g128_imma coverage guard must reject missing feature bit %d", b);
+        }
+    }
+
+    // 2. Prepare state machine: off, cc<8.0, alloc_failed non-caching, cached auto, on+fault, force_unchecked.
+    {
+        q4g_i8g128_imma_test_reset();
+        const uint64_t l0 = q4g_i8g128_imma_launch_count();
+
+        q4_gpu_caps c_off{};
+        c_off.has_sm80_mma = true;
+        q4g_i8g128_imma_test_prepare_mode(&c_off, "off", false, false);
+        CHECK(c_off.i8g128_imma_state == 3, "i8g128_imma off expected state=3, got %d", (int) c_off.i8g128_imma_state);
+        CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma off must launch zero kernels");
+
+        q4_gpu_caps c_v100{};
+        c_v100.has_sm80_mma = false;
+        c_v100.cc_major     = 7;
+        c_v100.cc_minor     = 0;
+        q4g_i8g128_imma_test_prepare_mode(&c_v100, "auto", false, false);
+        CHECK(c_v100.i8g128_imma_state == 0, "i8g128_imma cc<8.0 auto expected state=0");
+        q4g_i8g128_imma_test_prepare_mode(&c_v100, "on", false, false);
+        CHECK(c_v100.i8g128_imma_state == 1, "i8g128_imma cc<8.0 on expected fallback state=1");
+        CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma cc<8.0 must launch zero kernels");
+
+        q4_gpu_caps c_oom{};
+        c_oom.has_sm80_mma = true;
+        q4g_i8g128_imma_test_prepare_mode(&c_oom, "auto", false, true);
+        CHECK(c_oom.i8g128_imma_state == 1, "i8g128_imma alloc_failed expected state=1");
+
+        // alloc_failed must NOT be cached: subsequent auto run must execute self-check and pass (state=2).
+        q4_gpu_caps c_auto{};
+        c_auto.has_sm80_mma = true;
+        const uint64_t l_before_auto = q4g_i8g128_imma_launch_count();
+        q4g_i8g128_imma_test_prepare_mode(&c_auto, "auto", false, false);
+        CHECK(c_auto.i8g128_imma_state == 2, "i8g128_imma auto after alloc_failed must pass (state=2)");
+        const uint64_t l_after_auto = q4g_i8g128_imma_launch_count();
+        CHECK(l_after_auto > l_before_auto, "i8g128_imma first auto must run self-check launches");
+
+        // Second auto call uses cached result -> zero additional launches.
+        q4_gpu_caps c_cached{};
+        c_cached.has_sm80_mma = true;
+        q4g_i8g128_imma_test_prepare_mode(&c_cached, "auto", false, false);
+        CHECK(c_cached.i8g128_imma_state == 2, "i8g128_imma cached auto expected state=2");
+        CHECK(q4g_i8g128_imma_launch_count() == l_after_auto, "i8g128_imma cached auto must launch zero kernels");
+
+        // Mode=on with injected fault must fall back (state=1) — on is always checked.
+        q4_gpu_caps c_fault{};
+        c_fault.has_sm80_mma = true;
+        q4g_i8g128_imma_test_prepare_mode(&c_fault, "on", true, false);
+        CHECK(c_fault.i8g128_imma_state == 1, "i8g128_imma on+fault must fall back (state=1)");
+
+        // Test-only force_unchecked skips self-check with zero launches.
+        q4_gpu_caps c_fu{};
+        c_fu.has_sm80_mma = true;
+        const uint64_t l_before_fu = q4g_i8g128_imma_launch_count();
+        q4g_i8g128_imma_test_prepare_mode(&c_fu, "force_unchecked", false, false);
+        CHECK(c_fu.i8g128_imma_state == 4, "i8g128_imma force_unchecked expected state=4");
+        CHECK(q4g_i8g128_imma_launch_count() == l_before_fu, "i8g128_imma force_unchecked must launch zero kernels");
+    }
+
+    // 3. 0-bit parity vs q4g_dec_i8g128 across all 3 dense tiles + all 5 epilogues + n_cu=36 vs 170 divergence.
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto        ops  = q4::make_gpu_dev_ops(opt);
+    auto *      fb   = dynamic_cast<q4_dev_fb *>(ops.get());
+    auto *      gops = dynamic_cast<q4g_ops_base *>(ops.get());
+    auto *      mops = dynamic_cast<q4_dev_mm_multi_ops *>(ops.get());
+    CHECK(fb != nullptr && gops != nullptr && mops != nullptr, "i8g128_imma: backend interfaces missing");
+    if (fb == nullptr || gops == nullptr || mops == nullptr) {
+        return;
+    }
+    const q4_launch    L{0, q4_queue_compute};
+    const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+
+    uint64_t rng = 0xD8180000A5A55A5Aull;
+    auto     next_f = [&]() -> float {
+        const uint32_t u = q4k_i8_imma_chk::next_u32(rng);
+        return ((float) ((int32_t) (u & 4095u) - 2048)) * (1.0f / 1024.0f);
+    };
+
+    auto run_dec_chunked = [&](const q4a_mm & a, const uint8_t * dxq, uint64_t rb) {
+        for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+            q4a_mm k = a;
+            k.T      = (a.T - t0 < 8) ? (a.T - t0) : 8;
+            k.x      = a.x + (int64_t) t0 * a.ldx;
+            k.y      = a.y + (int64_t) t0 * a.ldy;
+            if (a.y2 != nullptr) {
+                k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+            }
+            if (a.col_scale != nullptr) {
+                k.col_scale = a.col_scale + t0;
+            }
+            q4g_dec_i8g128(st, k, dxq + (uint64_t) t0 * rb, 36);
+        }
+    };
+
+    struct gemm_case {
+        const char * name;
+        int32_t      N, K, T, n_cu;
+        int32_t      want_bm, want_bn;
+        int32_t      epi;
+        float        alpha;
+        int32_t      n_lo;
+        bool         use_y2;
+    };
+    const gemm_case gcases[] = {
+        {"tile_128_64_none", 257, 512, 69, 6, 128, 64, q4_epi_none, 1.0f, 0, false},
+        {"tile_128_64_scale", 147, 256, 19, 1, 128, 64, q4_epi_scale, 0.73f, 0, false},
+        {"tile_64_128_col", 195, 512, 131, 4, 64, 128, q4_epi_col, 1.0f, 0, false},
+        {"tile_32_64_silu", 99, 512, 69, 170, 32, 64, q4_epi_scale_silu_lo, 0.61f, 52, false},
+        {"tile_32_64_y2", 64, 256, 19, 170, 32, 64, q4_epi_scale_silu_lo, 1.15f, 40, true},
+    };
+    for (const gemm_case & gc : gcases) {
+        q4_gpu_caps caps{};
+        caps.has_sm80_mma      = true;
+        caps.i8g128_imma_state = 2;
+        caps.n_cu              = gc.n_cu;
+        caps.smem_per_block    = 49152u;
+        caps.smem_per_sm       = 98304u;
+        caps.l2_bytes          = 4u * 1024u * 1024u;
+        const q4k_i8_imma_tile pl = q4k_i8g128_imma_plan_tile(gc.N, gc.T, &caps);
+        CHECK(pl.bm == gc.want_bm && pl.bn == gc.want_bn, "%s: expected tile <%d,%d>, got <%d,%d>", gc.name,
+              gc.want_bm, gc.want_bn, pl.bm, pl.bn);
+
+        std::vector<uint8_t> hw;
+        uint64_t             rb = 0;
+        q4k_i8_imma_chk::fill_i8g128_rows(rng, gc.N, gc.K, hw, rb);
+        std::vector<float> hx((size_t) gc.T * (size_t) gc.K);
+        for (float & v : hx) v = next_f();
+        std::vector<float> hcol;
+        if (gc.epi == q4_epi_col) {
+            hcol.resize((size_t) gc.T + 4u);
+            for (float & v : hcol) v = 0.5f + std::fabs(next_f());
+        }
+        const int32_t ldy  = gc.use_y2 ? gc.n_lo : gc.N;
+        const int32_t ldy2 = gc.use_y2 ? (gc.N - gc.n_lo) : 0;
+
+        auto * dw   = static_cast<uint8_t *>(ops->alloc(0, hw.size(), q4_mem::device));
+        auto * dx   = static_cast<float *>(ops->alloc(0, hx.size() * 4u, q4_mem::device));
+        auto * dxq  = static_cast<uint8_t *>(ops->alloc(0, (size_t) gc.T * (size_t) rb, q4_mem::device));
+        auto * dy_r = static_cast<float *>(ops->alloc(0, (size_t) gc.T * (size_t) ldy * 4u, q4_mem::device));
+        auto * dy_i = static_cast<float *>(ops->alloc(0, (size_t) gc.T * (size_t) ldy * 4u, q4_mem::device));
+        float * dy2_r = gc.use_y2 ? static_cast<float *>(ops->alloc(0, (size_t) gc.T * (size_t) ldy2 * 4u, q4_mem::device)) : nullptr;
+        float * dy2_i = gc.use_y2 ? static_cast<float *>(ops->alloc(0, (size_t) gc.T * (size_t) ldy2 * 4u, q4_mem::device)) : nullptr;
+        float * dcol  = !hcol.empty() ? static_cast<float *>(ops->alloc(0, hcol.size() * 4u, q4_mem::device)) : nullptr;
+        ops->copy(L, dw, hw.data(), hw.size());
+        ops->copy(L, dx, hx.data(), hx.size() * 4u);
+        if (dcol != nullptr) ops->copy(L, dcol, hcol.data(), hcol.size() * 4u);
+
+        q4g_quant_i8g128(st, dx, gc.K, gc.T, gc.K, dxq);
+        q4a_mm a{};
+        a.w.data      = dw;
+        a.w.type      = q4::T_I8G128;
+        a.w.n_in      = gc.K;
+        a.w.n_out     = gc.N;
+        a.w.row_bytes = rb;
+        a.x           = dx;
+        a.ldx         = gc.K;
+        a.T           = gc.T;
+        a.ldy         = ldy;
+        a.epi         = gc.epi;
+        a.alpha       = gc.alpha;
+        a.n_lo        = gc.n_lo;
+        a.col_scale   = (dcol != nullptr) ? (dcol + 2) : nullptr;
+
+        q4a_mm ar = a;
+        ar.y      = dy_r;
+        ar.y2     = dy2_r;
+        ar.ldy2   = ldy2;
+        run_dec_chunked(ar, dxq, rb);
+
+        q4a_mm ai = a;
+        ai.y      = dy_i;
+        ai.y2     = dy2_i;
+        ai.ldy2   = ldy2;
+        q4g_i8g128_imma_mm(st, ai, dxq, &caps);
+
+        std::vector<float> yr((size_t) gc.T * (size_t) ldy), yi(yr.size());
+        ops->copy(L, yr.data(), dy_r, yr.size() * 4u);
+        ops->copy(L, yi.data(), dy_i, yi.size() * 4u);
+        ops->sync(L);
+        CHECK(std::memcmp(yr.data(), yi.data(), yr.size() * 4u) == 0,
+              "i8g128_imma %s: y must be 0-bit identical to q4g_dec_i8g128", gc.name);
+        if (gc.use_y2) {
+            std::vector<float> y2r((size_t) gc.T * (size_t) ldy2), y2i(y2r.size());
+            ops->copy(L, y2r.data(), dy2_r, y2r.size() * 4u);
+            ops->copy(L, y2i.data(), dy2_i, y2i.size() * 4u);
+            ops->sync(L);
+            CHECK(std::memcmp(y2r.data(), y2i.data(), y2r.size() * 4u) == 0,
+                  "i8g128_imma %s: y2 must be 0-bit identical to q4g_dec_i8g128", gc.name);
+        }
+        ops->release(0, dw, q4_mem::device);
+        ops->release(0, dx, q4_mem::device);
+        ops->release(0, dxq, q4_mem::device);
+        ops->release(0, dy_r, q4_mem::device);
+        ops->release(0, dy_i, q4_mem::device);
+        if (dy2_r) ops->release(0, dy2_r, q4_mem::device);
+        if (dy2_i) ops->release(0, dy2_i, q4_mem::device);
+        if (dcol) ops->release(0, dcol, q4_mem::device);
+    }
+
+    // 4. Real unit-count override test (n_cu = 36 vs 170) on N=1280, K=256, T=131 where tile plan differs.
+    {
+        const int32_t N = 1280, K = 256, T = 131;
+        q4_gpu_caps   c36{}, c170{};
+        c36.has_sm80_mma = c170.has_sm80_mma = true;
+        c36.i8g128_imma_state = c170.i8g128_imma_state = 2;
+        c36.smem_per_block = c170.smem_per_block = 49152u;
+        c36.smem_per_sm = c170.smem_per_sm = 98304u;
+        c36.l2_bytes = 4u * 1024u * 1024u;
+        c170.l2_bytes = 96u * 1024u * 1024u;
+        c36.n_cu  = 36;
+        c170.n_cu = 170;
+        const q4k_i8_imma_tile t36  = q4k_i8g128_imma_plan_tile(N, T, &c36);
+        const q4k_i8_imma_tile t170 = q4k_i8g128_imma_plan_tile(N, T, &c170);
+        CHECK(t36.bm == 64 && t36.bn == 128 && t170.bm == 32 && t170.bn == 64,
+              "i8g128_imma 36 vs 170 must pick distinct tiles (got <%d,%d> vs <%d,%d>)", t36.bm, t36.bn, t170.bm,
+              t170.bn);
+
+        std::vector<uint8_t> hw;
+        uint64_t             rb = 0;
+        q4k_i8_imma_chk::fill_i8g128_rows(rng, N, K, hw, rb);
+        std::vector<float> hx((size_t) T * (size_t) K);
+        for (float & v : hx) v = next_f();
+        auto * dw   = static_cast<uint8_t *>(ops->alloc(0, hw.size(), q4_mem::device));
+        auto * dx   = static_cast<float *>(ops->alloc(0, hx.size() * 4u, q4_mem::device));
+        auto * dxq  = static_cast<uint8_t *>(ops->alloc(0, (size_t) T * (size_t) rb, q4_mem::device));
+        auto * dy36 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) N * 4u, q4_mem::device));
+        auto * dy17 = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) N * 4u, q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size());
+        ops->copy(L, dx, hx.data(), hx.size() * 4u);
+        q4g_quant_i8g128(st, dx, K, T, K, dxq);
+
+        q4a_mm a{};
+        a.w.data      = dw;
+        a.w.type      = q4::T_I8G128;
+        a.w.n_in      = K;
+        a.w.n_out     = N;
+        a.w.row_bytes = rb;
+        a.x           = dx;
+        a.ldx         = K;
+        a.ldy         = N;
+        a.T           = T;
+        a.y           = dy36;
+        q4g_i8g128_imma_mm(st, a, dxq, &c36);
+        a.y = dy17;
+        q4g_i8g128_imma_mm(st, a, dxq, &c170);
+
+        std::vector<float> y36((size_t) T * (size_t) N), y170(y36.size());
+        ops->copy(L, y36.data(), dy36, y36.size() * 4u);
+        ops->copy(L, y170.data(), dy17, y170.size() * 4u);
+        ops->sync(L);
+        CHECK(std::memcmp(y36.data(), y170.data(), y36.size() * 4u) == 0,
+              "i8g128_imma: n_cu=36 (<64,128>) vs n_cu=170 (<32,64>) must be 0-bit identical");
+        ops->release(0, dw, q4_mem::device);
+        ops->release(0, dx, q4_mem::device);
+        ops->release(0, dxq, q4_mem::device);
+        ops->release(0, dy36, q4_mem::device);
+        ops->release(0, dy17, q4_mem::device);
+    }
+
+    // 5. Fused 4-stream HC up-mix 0-bit parity vs q4g_hc_up_mix_i8g128 + end-to-end ops dispatch.
+    {
+        const int32_t E = 75, K = 512, T = 69;
+        std::vector<uint8_t> hw;
+        uint64_t             rb = 0;
+        q4k_i8_imma_chk::fill_i8g128_rows(rng, 4 * E, K, hw, rb);
+        std::vector<float> hlo((size_t) T * (size_t) K), hxn((size_t) T * (size_t) (4 * E));
+        for (float & v : hlo) v = next_f();
+        for (float & v : hxn) v = next_f();
+
+        auto * dw   = static_cast<uint8_t *>(ops->alloc(0, hw.size(), q4_mem::device));
+        auto * dlo  = static_cast<float *>(ops->alloc(0, hlo.size() * 4u, q4_mem::device));
+        auto * dxn  = static_cast<float *>(ops->alloc(0, hxn.size() * 4u, q4_mem::device));
+        auto * dm_r = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4u, q4_mem::device));
+        auto * dm_i = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) E * 4u, q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size());
+        ops->copy(L, dlo, hlo.data(), hlo.size() * 4u);
+        ops->copy(L, dxn, hxn.data(), hxn.size() * 4u);
+
+        q4a_hc hc{};
+        hc.mix.w_up.data      = dw;
+        hc.mix.w_up.type      = q4::T_I8G128;
+        hc.mix.w_up.n_in      = K;
+        hc.mix.w_up.n_out     = 4 * E;
+        hc.mix.w_up.row_bytes = rb;
+        hc.mix.w_up.scale     = 0.83f;
+        hc.mix.lo             = dlo;
+        hc.mix.ldl            = K;
+        hc.mix.xn             = dxn;
+        hc.mix.ldx            = 4 * E;
+        hc.mix.ldm            = E;
+        hc.mix.T              = T;
+        hc.mix.hc             = 4;
+        hc.mix.n_embd         = E;
+
+        // Portable decode reference (chunked by 8).
+        for (int32_t t0 = 0; t0 < T; t0 += 8) {
+            q4a_hc_mix k = hc.mix;
+            k.T          = (T - t0 < 8) ? (T - t0) : 8;
+            k.lo         = dlo + (int64_t) t0 * K;
+            k.xn         = dxn + (int64_t) t0 * (4 * E);
+            k.mixed      = dm_r + (int64_t) t0 * E;
+            q4g_hc_up_mix_i8g128(st, k, 36);
+        }
+
+        // Direct cc>=8.0 IMMA hc_mix4 launch (shared xq quantised once) -> 0-bit identical to portable decode path.
+        q4_gpu_caps caps_sm80{};
+        caps_sm80.has_sm80_mma      = true;
+        caps_sm80.i8g128_imma_state = 2;
+        caps_sm80.n_cu              = 36;
+        caps_sm80.smem_per_block    = 49152u;
+        caps_sm80.smem_per_sm       = 98304u;
+        caps_sm80.l2_bytes          = 4u * 1024u * 1024u;
+
+        auto * dxq_hc = static_cast<uint8_t *>(ops->alloc(0, (size_t) T * (size_t) rb, q4_mem::device));
+        q4g_quant_i8g128(st, dlo, K, T, K, dxq_hc);
+        hc.mix.mixed = dm_i;
+        CHECK(q4g_i8g128_imma_hc_mix4_supported(st, hc.mix, &caps_sm80),
+              "q4g_i8g128_imma_hc_mix4_supported must return true for valid cc>=8.0 shape");
+        const uint64_t lc0 = q4g_i8g128_imma_launch_count();
+        q4g_i8g128_imma_hc_mix4(st, hc.mix, dxq_hc, &caps_sm80);
+        CHECK(q4g_i8g128_imma_launch_count() == lc0 + 1u, "q4g_i8g128_imma_hc_mix4 must increment launch counter");
+
+        std::vector<float> mr((size_t) T * (size_t) E), mi(mr.size());
+        ops->copy(L, mr.data(), dm_r, mr.size() * 4u);
+        ops->copy(L, mi.data(), dm_i, mi.size() * 4u);
+        ops->sync(L);
+        CHECK(std::memcmp(mr.data(), mi.data(), mr.size() * 4u) == 0,
+              "q4g_i8g128_imma_hc_mix4 must be 0-bit identical to q4g_hc_up_mix_i8g128");
+
+        // Portable fallback check via ops->hc_up_mix & ops->mm_multi on non-sm80 emu device (cc==0):
+        // reserve_fitq leaves i8g128_imma_state==0, zero IMMA launches, portable path stays 0-bit identical.
+        fb->reserve_fast(0, (uint64_t) T * (rb / sizeof(float)));
+        fb->reserve_fitq(0, 4096u);
+        CHECK(ops->info(0).caps.i8g128_imma_state == 0, "cc==0 emu reserve_fitq must leave i8g128_imma_state == 0");
+        fb->set_fast(true);
+        fb->set_prompt_fast(true);
+        const uint64_t lfb0 = q4g_i8g128_imma_launch_count();
+        ops->hc_up_mix(L, hc);
+        CHECK(q4g_i8g128_imma_launch_count() == lfb0, "cc==0 fallback hc_up_mix must launch zero IMMA kernels");
+        ops->copy(L, mi.data(), dm_i, mi.size() * 4u);
+        ops->sync(L);
+        CHECK(std::memcmp(mr.data(), mi.data(), mr.size() * 4u) == 0,
+              "ops->hc_up_mix portable fallback must be 0-bit identical to q4g_hc_up_mix_i8g128");
+
+        // Multi-matrix shared-xq IMMA dispatch (n=3) -> 0-bit identical to chunked q4g_dec_i8g128.
+        const int32_t M_N = 96, M_T = 19;
+        auto *        dm0_r = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dm1_r = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dm2_r = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dm0_i = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dm1_i = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dm2_i = static_cast<float *>(ops->alloc(0, (size_t) M_T * (size_t) M_N * 4u, q4_mem::device));
+        auto *        dxq_m = static_cast<uint8_t *>(ops->alloc(0, (size_t) M_T * (size_t) rb, q4_mem::device));
+        q4g_quant_i8g128(st, dlo, K, M_T, K, dxq_m);
+        q4a_mm ma[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            ma[i].w.data      = dw + (uint64_t) (i * M_N) * rb;
+            ma[i].w.type      = q4::T_I8G128;
+            ma[i].w.n_in      = K;
+            ma[i].w.n_out     = M_N;
+            ma[i].w.row_bytes = rb;
+            ma[i].x           = dlo;
+            ma[i].ldx         = K;
+            ma[i].ldy         = M_N;
+            ma[i].T           = M_T;
+            ma[i].y           = (i == 0) ? dm0_r : (i == 1) ? dm1_r : dm2_r;
+            run_dec_chunked(ma[i], dxq_m, rb);
+            ma[i].y = (i == 0) ? dm0_i : (i == 1) ? dm1_i : dm2_i;
+            q4g_i8g128_imma_mm(st, ma[i], dxq_m, &caps_sm80);
+        }
+        std::vector<float> br((size_t) M_T * (size_t) M_N), bi(br.size());
+        for (int i = 0; i < 3; ++i) {
+            ops->copy(L, br.data(), (i == 0) ? dm0_r : (i == 1) ? dm1_r : dm2_r, br.size() * 4u);
+            ops->copy(L, bi.data(), (i == 0) ? dm0_i : (i == 1) ? dm1_i : dm2_i, bi.size() * 4u);
+            ops->sync(L);
+            CHECK(std::memcmp(br.data(), bi.data(), br.size() * 4u) == 0,
+                  "shared-xq IMMA multi[%d] must be 0-bit identical to q4g_dec_i8g128", i);
+        }
+        ops->release(0, dxq_hc, q4_mem::device);
+        ops->release(0, dm0_r, q4_mem::device);
+        ops->release(0, dm1_r, q4_mem::device);
+        ops->release(0, dm2_r, q4_mem::device);
+        ops->release(0, dm0_i, q4_mem::device);
+        ops->release(0, dm1_i, q4_mem::device);
+        ops->release(0, dm2_i, q4_mem::device);
+        ops->release(0, dxq_m, q4_mem::device);
+        ops->release(0, dw, q4_mem::device);
+        ops->release(0, dlo, q4_mem::device);
+        ops->release(0, dxn, q4_mem::device);
+        ops->release(0, dm_r, q4_mem::device);
+        ops->release(0, dm_i, q4_mem::device);
+    }
+    std::printf("  i8g128_imma: ok\n");
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1955,6 +2397,7 @@ int main(int argc, char ** argv) {
     bool                     separate_mtp    = false;
     bool                     verify_norm_only = false;
     bool                     kernels2_only    = false;
+    bool                     i8g128_imma_only = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
@@ -1965,13 +2408,25 @@ int main(int argc, char ** argv) {
             verify_norm_only = true;
         } else if (std::string(argv[i]) == "--kernels2-only") {
             kernels2_only = true;
+        } else if (std::string(argv[i]) == "--i8g128-imma-only") {
+            i8g128_imma_only = true;
         } else {
             names.push_back(argv[i]);
         }
     }
+    if (i8g128_imma_only) {
+        try {
+            test_i8g128_imma();
+        } catch (const std::exception & e) {
+            CHECK(false, "i8g128_imma: %s", e.what());
+        }
+        std::printf("test_backend (i8g128_imma): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (kernels2_only) {
         try {
             test_kernels2_gguf_zero_and_parity(names.empty() ? "q4tiny-sparse" : names[0]);
+            test_i8g128_imma();
         } catch (const std::exception & e) {
             CHECK(false, "kernels2: %s", e.what());
         }

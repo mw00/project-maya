@@ -71,6 +71,16 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_w512_entry(const q
     q4k_fitq_rot_a8_w512<q4k_fitq_nt>(q4_item(), nullptr, a);
 }
 
+__global__ void Q4_LAUNCH_BOUNDS(32) q4g_fitq_rot_a8_w512_1w_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_rot_a8_w512_1w<32>(q4_item(), nullptr, a);
+}
+
+template <int K_SPEC, int NT_K>
+__global__ void Q4_LAUNCH_BOUNDS(NT_K) q4g_fitq_rot_a8_fast_k_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8_fast_k<K_SPEC>(q4_item(), lds, a);
+}
+
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_quant_row_a8_entry(const q4a_fitq_rot_a8 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_quant_row_a8<q4k_fitq_nt>(q4_item(), lds, a);
@@ -130,9 +140,14 @@ __global__ void __launch_bounds__(q4k_fitq_tc_v70_bn64_nt, 2) q4g_fitq_tc_v70_bn
     q4k_fitq_tc_v70_bn64_impl<q4k_fitq_tc_v70_bn64_nt, FOLD>(q4_item(), lds, a);
 }
 
-__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn128_nt, 2) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn128_nt) q4g_fitq_v70_deq_w_entry(const q4a_fitq_v70_deq_w a) {
+    q4k_fitq_v70_deq_w_f16_impl<q4k_fitq_tc_v70_bn128_nt>(q4_item(), a);
+}
+
+template <bool FOLD, bool PREDEQ = false>
+__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn128_nt, 1) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_tc_v70_bn128_impl<q4k_fitq_tc_v70_bn128_nt>(q4_item(), lds, a);
+    q4k_fitq_tc_v70_bn128_impl<q4k_fitq_tc_v70_bn128_nt, FOLD, PREDEQ>(q4_item(), lds, a);
 }
 
 void q4g_fitq_launch_tc_v70_bn64(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid) {
@@ -143,6 +158,20 @@ void q4g_fitq_launch_tc_v70_bn64(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim
     } else {
         Q4_LAUNCH(q4g_fitq_tc_v70_bn64_entry<true>, grid, nt, lds, s, ta);
     }
+}
+
+void q4g_fitq_launch_tc_v70_bn128(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, dim3 grid, bool predeq) {
+    const dim3   nt((unsigned) q4k_fitq_tc_v70_bn128_nt);
+    const size_t lds = q4k_fitq_tc_v70_bn128_lds();
+    void (*k)(const q4a_fitq_tc_f16) = nullptr;
+    if (predeq) {
+        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_v70_bn128_entry<false, true>
+                                   : &q4g_fitq_tc_v70_bn128_entry<true, true>;
+    } else {
+        k = (ta.mm.w.n_in <= 1024) ? &q4g_fitq_tc_v70_bn128_entry<false, false>
+                                   : &q4g_fitq_tc_v70_bn128_entry<true, false>;
+    }
+    Q4_LAUNCH(k, grid, nt, lds, s, ta);
 }
 
 bool q4g_fitq_tc_v70_capable_cur() {
@@ -161,15 +190,25 @@ bool q4g_fitq_tc_v70_capable_cur() {
     // PTX mma.sync.aligned.m8n8k4 is defined exclusively for the SM 7.0 ISA; verify both device CC == 7.0
     // and compiled binaryVersion == 70 plus per-device shared-memory fit.
     bool ok = (di.caps.cc == 70) &&
+              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_v70_deq_w_entry, 70, 0) &&
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<false>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
               q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry, 70, q4k_fitq_tc_v70_bn128_lds());
+              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
+              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
+              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, true>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
+              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, true>, 70, q4k_fitq_tc_v70_bn128_lds());
     if (ok) {
-        Q4G(FuncAttributes) a64_0{}, a64_1{}, a128{};
-        if (Q4G(FuncGetAttributes)(&a64_0, (const void *) &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
+        Q4G(FuncAttributes) adw{}, a64_0{}, a64_1{}, a128_0{}, a128_1{}, a128p_0{}, a128p_1{};
+        if (Q4G(FuncGetAttributes)(&adw, (const void *) &q4g_fitq_v70_deq_w_entry) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a64_0, (const void *) &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
             Q4G(FuncGetAttributes)(&a64_1, (const void *) &q4g_fitq_tc_v70_bn64_entry<true>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128, (const void *) &q4g_fitq_tc_v70_bn128_entry) != Q4G(Success) ||
-            a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 || a128.binaryVersion != 70) {
+            Q4G(FuncGetAttributes)(&a128_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, false>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a128_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, false>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a128p_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, true>) != Q4G(Success) ||
+            Q4G(FuncGetAttributes)(&a128p_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, true>) != Q4G(Success) ||
+            adw.binaryVersion != 70 || a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 ||
+            a128_0.binaryVersion != 70 || a128_1.binaryVersion != 70 ||
+            a128p_0.binaryVersion != 70 || a128p_1.binaryVersion != 70) {
             (void) Q4G(GetLastError)();
             ok = false;
         }
@@ -932,10 +971,39 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
     }
 #else
     if (ra.xh == nullptr && ra.K == 512 && rot_in == 512 && caps != nullptr && caps->warp == 32) {
-        const dim3 grid = (ra.mode == 2) ? dim3(gx, 8u, 1u) : dim3((gx + 7u) / 8u, 1u, 1u);
-        Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, grid, nt, 0, s, ra);
-        q4g_fitq_check_err("fitq_rot_a8_w512");
+        if (ra.mode == 2) {
+            Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, dim3(gx, 8u, 1u), nt, 0, s, ra);
+            q4g_fitq_check_err("fitq_rot_a8_w512");
+        } else {
+            const size_t lds512 = q4k_fitq_rot_a8_lds(512, 128);
+            const size_t sm_lim = (caps->smem_per_block > 0) ? caps->smem_per_block : (size_t) 49152u;
+            if (lds512 <= sm_lim) {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<512, 128>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(128u), lds512, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_fast_k512");
+            } else {
+                Q4_LAUNCH(q4g_fitq_rot_a8_w512_1w_entry, dim3(gx, 1u, 1u), dim3(32u), 0, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_w512_1w");
+            }
+        }
         return;
+    }
+    if (ra.xh == nullptr && rot_in == ra.K && (ra.K == 2048 || ra.K == 4096) && caps != nullptr && caps->warp == 32) {
+        const dim3   grid   = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
+        const int    nt_k   = 512;
+        const size_t lds_k  = q4k_fitq_rot_a8_lds(ra.K, nt_k);
+        const size_t sm_lim = (caps->smem_per_block > 0) ? caps->smem_per_block : (size_t) 49152u;
+        if (lds_k <= sm_lim) {
+            if (ra.K == 2048) {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<2048, 512>;
+                Q4_LAUNCH(k, grid, dim3(512u), lds_k, s, ra);
+            } else {
+                auto * k = &q4g_fitq_rot_a8_fast_k_entry<4096, 512>;
+                Q4_LAUNCH(k, grid, dim3(512u), lds_k, s, ra);
+            }
+            q4g_fitq_check_err("fitq_rot_a8_fast_k");
+            return;
+        }
     }
 #endif
     if (q4g_fitq_rot_a8_fits_smem(ra.K, caps)) {
@@ -1019,19 +1087,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             (use_imma || tc_fused || cu_fused || use_hip_fused) ? false : (use_hip ? (rot_out > 1) : true);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         const bool     use_v70    = use_tc && q4g_fitq_tc_v70_capable_cur();
-        const uint64_t n_pad128   = (uint64_t) ((N + 127) & ~127);
         const bool     want128_ok = use_v70 && (a.T >= 128) &&
                                     ((int64_t) ((N + 127) / 128) * (int64_t) ((a.T + 127) / 128) >= (int64_t) eff_cu);
-        const bool     v70_fold128 =
-            want128_ok && (K > 1024) &&
-            (work_cap >= 128ull * per_row_act + n_pad128 * 128ull +
-                             (need_part ? 128ull * q4g_fitq_align4((uint64_t) N) : 0ull) + 64ull);
-#else
-        const bool     v70_fold128 = false;
-        const uint64_t n_pad128    = 0ull;
 #endif
         const uint64_t per_row =
-            per_row_act + (need_part ? q4g_fitq_align4((uint64_t) N) : 0ull) + (v70_fold128 ? n_pad128 : 0ull);
+            per_row_act + (need_part ? q4g_fitq_align4((uint64_t) N) : 0ull);
         if (scratch == nullptr || work_cap < per_row + 64ull) {
             throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch");
         }
@@ -1059,14 +1119,6 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         // Bound tokens per launch by scratch capacity and grid-Y limit (65535); keep T <= 32 chunking invariant.
         const uint64_t max_t_cap = std::min<uint64_t>(65535ull, (act_cap - 64ull) / per_row);
         int32_t        max_t     = (int32_t) std::min<uint64_t>((uint64_t) a.T, max_t_cap);
-        if (v70_fold128) {
-            const uint64_t per_blk =
-                128ull * (per_row_act + (need_part ? q4g_fitq_align4((uint64_t) N) : 0ull) + n_pad128);
-            const uint64_t n_blks = (work_cap > 64ull) ? ((work_cap - 64ull) / per_blk) : 0ull;
-            if (n_blks >= 1ull) {
-                max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, n_blks * 128ull);
-            }
-        }
         if (a.T <= 32 && max_t > 32) {
             max_t = 32;
         }
@@ -1207,33 +1259,47 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 const int32_t n_m        = (N + 127) / 128;
                 bool          launched   = false;
                 if (use_v70) {
-                    const bool    want128 = want128_ok && (tn >= 128) &&
-                                            ((int64_t) n_m * (int64_t) ((tn + 127) / 128) >= (int64_t) eff_cu);
-                    int32_t *     fbuf    = nullptr;
-                    bool          use128  = want128;
-                    if (use128 && K > 1024) {
-                        const int32_t n_n128 = (tn + 127) / 128;
-                        fbuf                 = bp.take<int32_t>((uint64_t) n_m * (uint64_t) n_n128 * 128ull * 128ull);
-                        if (fbuf == nullptr) {
-                            use128 = false;
-                        }
-                    }
+                    const bool use128 = want128_ok && (tn >= 128) &&
+                                        ((int64_t) n_m * (int64_t) ((tn + 127) / 128) >= (int64_t) eff_cu);
                     q4a_fitq_tc_f16 ta{};
                     ta.mm         = a;
                     ta.xq         = xq;
                     ta.x_scale    = x_scale;
                     ta.x_sum      = x_sum;
                     ta.part_f32   = part_f32;
-                    ta.fold_buf   = fbuf;
+                    ta.fold_buf   = nullptr;
                     ta.t_off      = t0;
                     ta.t_count    = tn;
                     ta.gm         = gm;
                     ta.grouped    = 0;
                     ta.direct_out = direct_out ? 1 : 0;
                     if (use128) {
-                        const int32_t n_n128 = (tn + 127) / 128;
-                        Q4_LAUNCH(q4g_fitq_tc_v70_bn128_entry, dim3((unsigned) (n_m * n_n128), 1u, 1u),
-                                  dim3((unsigned) q4k_fitq_tc_v70_bn128_nt), q4k_fitq_tc_v70_bn128_lds(), s, ta);
+                        const int32_t  n_n128   = (tn + 127) / 128;
+                        const uint64_t rem_f    = bp.cap > bp.pos ? (bp.cap - bp.pos) : 0ull;
+                        const uint64_t max_rows = (K > 0) ? ((rem_f * 2ull) / (uint64_t) K) : 0ull;
+                        const int32_t  strip    = (int32_t) std::min<uint64_t>((uint64_t) N, (max_rows & ~127ull));
+                        const bool     do_predeq = (n_n128 >= 2) && (strip >= 128) && ((K & 31) == 0) &&
+                                                   ((int64_t) ((strip + 127) / 128) * (int64_t) n_n128 >= (int64_t) eff_cu);
+                        if (do_predeq) {
+                            uint16_t * w_f16 = bp.take<uint16_t>((uint64_t) strip * (uint64_t) K);
+                            for (int32_t m0 = 0; m0 < N; m0 += strip) {
+                                const int32_t mc   = std::min(strip, N - m0);
+                                const int32_t nm_c = (mc + 127) / 128;
+                                q4a_fitq_v70_deq_w dw{};
+                                dw.w       = a.w;
+                                dw.dst     = w_f16;
+                                dw.row_off = m0;
+                                dw.n_rows  = mc;
+                                Q4_LAUNCH(q4g_fitq_v70_deq_w_entry, dim3((unsigned) nm_c, (unsigned) (K / 32), 1u),
+                                          dim3((unsigned) q4k_fitq_tc_v70_bn128_nt), 0, s, dw);
+                                ta.w_f16   = w_f16;
+                                ta.m_off   = m0;
+                                ta.m_count = mc;
+                                q4g_fitq_launch_tc_v70_bn128(s, ta, dim3((unsigned) (nm_c * n_n128), 1u, 1u), true);
+                            }
+                        } else {
+                            q4g_fitq_launch_tc_v70_bn128(s, ta, dim3((unsigned) (n_m * n_n128), 1u, 1u), false);
+                        }
                     } else {
                         const int32_t n_n64 = (tn + 63) / 64;
                         q4g_fitq_launch_tc_v70_bn64(s, ta, dim3((unsigned) (n_m * n_n64), 1u, 1u));
@@ -2822,6 +2888,10 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_moe_down_comb_entry, q4k_fitq_nt, "q4g_fitq_moe_down_comb");
     q4g_check_kernel(&q4g_fitq_rot_a8_entry, q4k_fitq_nt, "q4g_fitq_rot_a8");
     q4g_check_kernel(&q4g_fitq_rot_a8_w512_entry, q4k_fitq_nt, "q4g_fitq_rot_a8_w512");
+    q4g_check_kernel(&q4g_fitq_rot_a8_w512_1w_entry, 32, "q4g_fitq_rot_a8_w512_1w");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<512, 128>, 128, "q4g_fitq_rot_a8_fast_k<512,128>");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<2048, 512>, 512, "q4g_fitq_rot_a8_fast_k<2048,512>");
+    q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<4096, 512>, 512, "q4g_fitq_rot_a8_fast_k<4096,512>");
     q4g_check_kernel(&q4g_fitq_quant_row_a8_entry, q4k_fitq_nt, "q4g_fitq_quant_row_a8");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<1>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<1>");
     q4g_check_kernel(&q4g_fitq_dp4a_entry<2>, q4k_fitq_dp4a_nt, "q4g_fitq_dp4a<2>");
@@ -2852,9 +2922,13 @@ void q4g_fitq_check() {
         q4g_check_kernel(&q4g_fitq_tc_f16_entry<72, true, 32>, q4k_fitq_tc_nt, "q4g_fitq_tc_f16_72_f1_bn32");
     }
     if (q4g_fitq_tc_v70_capable_cur()) {
+        q4g_check_kernel(&q4g_fitq_v70_deq_w_entry, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_v70_deq_w");
         q4g_check_kernel(&q4g_fitq_tc_v70_bn64_entry<false>, q4k_fitq_tc_v70_bn64_nt, "q4g_fitq_tc_v70_bn64_f0");
         q4g_check_kernel(&q4g_fitq_tc_v70_bn64_entry<true>, q4k_fitq_tc_v70_bn64_nt, "q4g_fitq_tc_v70_bn64_f1");
-        q4g_check_kernel(&q4g_fitq_tc_v70_bn128_entry, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_tc_v70_bn128");
+        q4g_check_kernel(&q4g_fitq_tc_v70_bn128_entry<false, false>, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_tc_v70_bn128_f0");
+        q4g_check_kernel(&q4g_fitq_tc_v70_bn128_entry<true, false>, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_tc_v70_bn128_f1");
+        q4g_check_kernel(&q4g_fitq_tc_v70_bn128_entry<false, true>, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_tc_v70_bn128_p0");
+        q4g_check_kernel(&q4g_fitq_tc_v70_bn128_entry<true, true>, q4k_fitq_tc_v70_bn128_nt, "q4g_fitq_tc_v70_bn128_p1");
     }
 #endif
 #if Q4K_FITQ_IMMA_HOST_ENABLED
