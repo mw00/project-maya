@@ -95,7 +95,7 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps);
+                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_cu_dec_supported();
 bool q4g_fitq_tc_f16_supported();
 bool q4g_fitq_tc_f16_str72_supported();
@@ -290,17 +290,9 @@ void pf_fold() {
 }
 
 
-namespace {
-
 std::atomic<uint64_t> & q4g_kernels2_global_counter() {
     static std::atomic<uint64_t> n{0};
     return n;
-}
-
-}  // namespace
-
-uint64_t q4g_kernels2_launch_count() {
-    return q4g_kernels2_global_counter().load(std::memory_order_relaxed);
 }
 
 // ================================================================================================================
@@ -1078,6 +1070,21 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return false;
     }
     bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (q4a_moe_merged(e) && e.gate_up.type == q4::T_FITQ) {
+            const bool use_fast = fitq_fast_ && (tls().fast || tls().prompt_fast);
+            if (!use_fast) {
+                return false;
+            }
+            const q4_gpu_caps & gc    = gpu_caps(l.dev);
+            const uint64_t      min_f = q4_fitq_mm_min_floats(e.T, e.gate_up.n_in, e.gate_up.n_out,
+                                                              e.gate_up.fitq_rot_out, true, true, &gc);
+            uint64_t            cap_f = 0;
+            float *             buf   = fitq_buf(l.dev, min_f, cap_f);
+            pf_span             pf(*this, l, PF_GEMM_GROUP, true);
+            return q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true);
+        }
+#endif
 #if defined(Q4_GPU_HIP)
         if (q4a_moe_merged(e) && e.gate_up.type == q4::T_FITQ) {
             const bool use_fast = fitq_fast_ && (tls().fast || tls().prompt_fast);
@@ -1092,7 +1099,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             uint64_t            cap_f = 0;
             float *             buf   = fitq_buf(l.dev, min_f, cap_f);
             pf_span             pf(*this, l, PF_GEMM_GROUP, true);
-            if (!q4g_fitq_moe_pf_up(s, e, buf, cap_f, &gc)) {
+            if (!q4g_fitq_moe_pf_up(s, e, buf, cap_f, &gc, true)) {
                 return false;
             }
             q4a_elem sw{};
@@ -1738,6 +1745,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 };
 
 }  // namespace
+
+uint64_t q4g_kernels2_launch_count() {
+    return q4g_kernels2_global_counter().load(std::memory_order_relaxed);
+}
 
 namespace q4 {
 

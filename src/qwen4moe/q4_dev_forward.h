@@ -167,6 +167,10 @@ struct q4_fwd {
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
+    // Placement by use (q4_dev_tiers.h): with sel_log, every MoE layer of a step of at most q4_sel_log_rows inputs
+    // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
+    // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
+    bool                    sel_log = false;
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
@@ -195,6 +199,15 @@ struct q4_fwd {
 // attn_slots: per-device fast decode attention slots_max (0: default 64).
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
                                           bool with_ple = true, int32_t attn_slots = 0);
+
+// The selection log of placement by use: [n_layer_all][q4_sel_log_rows][k0] expert ids at the end of dev_i32 (its
+// ints are part of q4_dev_forward_ints). A row a step did not write keeps what the backend filled it with.
+// After those rows come [n_layer_all][n_expert] counts: a batched prompt chunk leaves there how many of its inputs
+// picked each expert of a layer (the grouped path counts them on the device anyway).
+constexpr int32_t q4_sel_log_rows = 8;
+int32_t *         q4_dev_forward_sel_log(const q4_fwd & f);
+int64_t           q4_dev_forward_sel_log_ints(const q4::model & m);  // both parts
+int64_t           q4_dev_forward_sel_rows_ints(const q4::model & m); // the rows' part (the counts follow)
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
