@@ -230,16 +230,49 @@ inline int q4g_shexp_g32(int n_out, int scale_cu) {
 #endif
 }
 
-// Shape-only G32 planner for rebuilt BF16 decode (invariant to n_cu and T so reduction order never changes),
-// paired with a caps-driven NT planner (128 vs 256) that preserves identical per-row reduction trees.
-inline int q4g_dec_bf16_v2_g32(int n_in, int tot_out) {
-    if (n_in >= 4096 && tot_out <= 512) {
-        return 8;
-    }
-    if (n_in >= 1024 && tot_out <= 1536) {
-        return 4;
+// G32 of the rebuilt decode products: how many 32-lane sub-groups share one row. It fixes the per-row reduction
+// order, so it is a function of the layer's shape alone - never of the unit count, cache size or T - ensuring every
+// device and every batch size sums each row identically. Named shape classes (first match wins; 1 sub-group/row
+// otherwise): a wide row in a narrow-output layer splits across more sub-groups so the layer fills its work-groups;
+// a tall-output layer keeps 1 sub-group/row to minimise redundant activation reads.
+struct q4g_dec_g32_class {
+    int min_n_in;  // minimum input width (elements per row)
+    int max_rows;  // maximum output rows
+    int g32;       // 32-lane sub-groups assigned per output row
+};
+
+template <int N>
+constexpr int q4g_dec_g32_pick(const q4g_dec_g32_class (&cls)[N], int n_in, int rows) {
+    for (int i = 0; i < N; ++i) {
+        if (n_in >= cls[i].min_n_in && rows <= cls[i].max_rows) {
+            return cls[i].g32;
+        }
     }
     return 1;
+}
+
+// BF16 decode shape classes (8 elements per lane per pass): wide-K narrow-N -> 8, medium-K medium-N -> 4, else 1.
+constexpr q4g_dec_g32_class q4g_dec_bf16_v2_classes[] = {{4096, 512, 8}, {1024, 1536, 4}};
+// 8-bit group-128 decode shape classes (16 elements per lane per pass, 2x BF16): fewer sub-groups per row at equal K.
+constexpr q4g_dec_g32_class q4g_dec_i8g128_classes[] = {{4096, 256, 8}, {4096, 512, 4}, {2048, 768, 4}};
+
+static_assert(q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 4096, 512) == 8 &&
+                  q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 4096, 513) == 4 &&
+                  q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 1024, 1536) == 4 &&
+                  q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 1023, 16) == 1 &&
+                  q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 8192, 1537) == 1,
+              "BF16 decode shape classes");
+static_assert(q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 256) == 8 &&
+                  q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 512) == 4 &&
+                  q4g_dec_g32_pick(q4g_dec_i8g128_classes, 2048, 768) == 4 &&
+                  q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 768) == 4 &&
+                  q4g_dec_g32_pick(q4g_dec_i8g128_classes, 2047, 16) == 1 &&
+                  q4g_dec_g32_pick(q4g_dec_i8g128_classes, 8192, 769) == 1,
+              "8-bit decode shape classes");
+
+// Paired with a caps-driven NT planner (128 vs 256) that preserves identical per-row reduction trees.
+inline int q4g_dec_bf16_v2_g32(int n_in, int tot_out) {
+    return q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, n_in, tot_out);
 }
 
 inline int q4g_dec_bf16_v2_nt(int g32, int tot_out, int n_cu) {
@@ -446,18 +479,7 @@ void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu,
 }
 
 inline int q4g_dec_i8g128_f32x_g32(int n_in, int tot_out) {
-    // T_I8G128 processes 16 elements/lane (2x BF16's 8 elements/lane), so fewer warps/row keeps more rows/CTA
-    // and cuts redundant L2 activation reads at T=2..8 while still saturating all SMs (T-independent for parity).
-    if (n_in >= 4096 && tot_out <= 256) {
-        return 8;
-    }
-    if (n_in >= 4096 && tot_out <= 512) {
-        return 4;
-    }
-    if (n_in >= 2048 && tot_out <= 768) {
-        return 4;
-    }
-    return 1;
+    return q4g_dec_g32_pick(q4g_dec_i8g128_classes, n_in, tot_out);
 }
 
 void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu) {
