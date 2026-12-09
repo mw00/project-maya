@@ -173,6 +173,36 @@ class q4_expert_tiers {
     uint64_t swaps() const { return swaps_; }
     double   swap_seconds() const { return swap_s_; }
     double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
+    // SPARE VRAM LENT TO EXPERTS. Device memory the backend holds for something else and is not using now (pages of
+    // the attention cache the context has not reached, the prompt chunks' scratch while single tokens are decoded)
+    // can hold copies of RAM-held experts meanwhile. The backend names such memory in blocks:
+    //   spare_add    a block (its device, address and bytes; `group` is the caller's own tag); it starts out of use;
+    //   spare_in     the block may hold experts from now on;
+    //   spare_out    the block is needed back: every expert staged in it goes back to its RAM copy (which never
+    //                moved), the tables are rewritten, and the block holds nothing. spare_out_group does it for
+    //                every block of a group on a device with one rewrite of the tables;
+    //   spare_fill   stages the hottest RAM-held experts of the device's layers into the free room of its blocks
+    //                (one plain copy an expert over the bus), within budget_s seconds; rebalance() also stages a
+    //                hot expert there before it looks for a swap partner.
+    // A staged expert counts as held in VRAM. Its bytes are the same wherever they are read from, so staging and
+    // taking back change no answer. Blocks are filled front to back and emptied whole.
+    int      spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group);
+    void     spare_in(int id);
+    void     spare_out(const q4_launch & l, int id);
+    void     spare_in_group(int dev, int group);
+    void     spare_out_group(const q4_launch & l, int dev, int group);
+    void     spare_out_ids(const q4_launch & l, const std::vector<int> & ids);  // several blocks, one table write
+    // reads every staged expert of the device back and compares it with its RAM copy: the number that differ (tests)
+    uint64_t spare_check(const q4_launch & l, int dev);
+    uint64_t spare_stagings() const { return n_stagings_; }       // experts staged since the start
+    bool     spare_live(int id) const { return id >= 0 && (size_t) id < spare_.size() && spare_[(size_t) id].live; }
+    int      spare_fill(const q4_launch & l, int dev, double budget_s);
+    uint64_t spare_staged() const { return n_staged_; }           // experts staged now
+    uint64_t spare_staged_bytes() const { return staged_bytes_; } // their bytes
+    uint64_t spare_live_bytes() const;                            // bytes of the blocks in use
+    // the most bytes one expert of a layer on `dev` takes in a block (every tensor of it, aligned)
+    uint64_t expert_footprint_max(int dev) const;
+
     // the profile's counts of `path` added to the routing counts at half weight (a start that goes on from what
     // earlier sessions learned); a file that does not fit these tiers is ignored
     void     seed_counts(const std::string & path);
@@ -229,6 +259,22 @@ class q4_expert_tiers {
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
+    // spare VRAM
+    struct spare_block {
+        int                   dev = 0, group = 0;
+        uint8_t *             ptr = nullptr;
+        uint64_t              bytes = 0, used = 0;
+        bool                  live = false;
+        std::vector<uint32_t> held;  // il * n_expert + e of the experts staged in it
+    };
+    bool     stage_one(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty);
+    void     unstage_block(spare_block & b, std::vector<uint8_t> & dirty);
+    void     write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty);
+    uint64_t footprint(uint32_t x) const;
+    std::vector<spare_block>              spare_;
+    std::vector<int32_t>                  staged_in_;   // [n_planned * n_expert] its block, -1: not staged
+    std::unordered_map<uint32_t, std::vector<const uint8_t *>> home_;  // a staged expert's RAM addresses, per table
+    uint64_t                              n_staged_ = 0, staged_bytes_ = 0, n_stagings_ = 0;
     // placement by use
     bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
     bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);

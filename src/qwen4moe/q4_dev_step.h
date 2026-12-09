@@ -335,6 +335,7 @@ class q4_kv_pages {
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none
     int32_t                      n_pages(int32_t slot) const;
     int32_t                      n_free() const { return (int32_t) free_.size(); }
+    const std::vector<int32_t> & free_list() const { return free_; }  // the pages no slot holds
     int32_t                      page_cells() const { return page_cells_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
 

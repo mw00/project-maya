@@ -804,6 +804,251 @@ void q4_expert_tiers::seed_counts(const std::string & path) {
     }
 }
 
+uint64_t q4_expert_tiers::footprint(uint32_t x) const {
+    const uint32_t il = x / n_expert_, e = x % n_expert_;
+    uint64_t       n  = 0;
+    for (size_t ti : layer_tabs_[il]) {
+        n += rup(tabs_[ti].t->expert_size(e), k_al);
+    }
+    return n;
+}
+
+uint64_t q4_expert_tiers::expert_footprint_max(int dev) const {
+    uint64_t most = 0;
+    for (uint32_t il = 0; il < n_planned_; ++il) {
+        if (layer_tabs_[il].empty() || tabs_[layer_tabs_[il][0]].dev != dev) {
+            continue;
+        }
+        uint64_t n = 0;
+        for (size_t ti : layer_tabs_[il]) {
+            n += rup(tabs_[ti].t->max_expert_bytes(), k_al);
+        }
+        most = std::max(most, n);
+    }
+    return most;
+}
+
+uint64_t q4_expert_tiers::spare_live_bytes() const {
+    uint64_t n = 0;
+    for (const spare_block & b : spare_) {
+        n += b.live ? b.bytes : 0;
+    }
+    return n;
+}
+
+int q4_expert_tiers::spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group) {
+    spare_block b;
+    b.dev   = dev;
+    b.group = group;
+    b.ptr   = ptr;
+    b.bytes = bytes;
+    spare_.push_back(std::move(b));
+    return (int) spare_.size() - 1;
+}
+
+void q4_expert_tiers::spare_in(int id) {
+    if (id >= 0 && (size_t) id < spare_.size()) {
+        spare_[(size_t) id].live = true;
+    }
+}
+
+void q4_expert_tiers::spare_in_group(int dev, int group) {
+    for (spare_block & b : spare_) {
+        if (b.dev == dev && b.group == group) {
+            b.live = true;
+        }
+    }
+}
+
+void q4_expert_tiers::write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty) {
+    for (uint32_t il = 0; il < n_planned_ && il < dirty.size(); ++il) {
+        if (dirty[il]) {
+            for (size_t ti : layer_tabs_[il]) {
+                write_table(q4_launch{tabs_[ti].dev, l.queue}, tabs_[ti]);
+            }
+        }
+    }
+}
+
+void q4_expert_tiers::unstage_block(spare_block & b, std::vector<uint8_t> & dirty) {
+    for (uint32_t x : b.held) {
+        const uint32_t il = x / n_expert_, e = x % n_expert_;
+        const auto     it = home_.find(x);
+        if (it == home_.end()) {
+            continue;
+        }
+        size_t k = 0;
+        for (size_t ti : layer_tabs_[il]) {
+            tabs_[ti].addr[e] = it->second[k++];
+        }
+        home_.erase(it);
+        tier_[x]      = q4w_tier::ram;
+        staged_in_[x] = -1;
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::ram;
+            }
+        }
+        staged_bytes_ -= std::min(staged_bytes_, footprint(x));
+        --n_staged_;
+        dirty[il] = 1;
+    }
+    b.held.clear();
+    b.used = 0;
+}
+
+void q4_expert_tiers::spare_out(const q4_launch & l, int id) {
+    if (id < 0 || (size_t) id >= spare_.size()) {
+        return;
+    }
+    spare_block &        b = spare_[(size_t) id];
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    unstage_block(b, dirty);
+    b.live = false;
+    write_dirty(l, dirty);
+}
+
+void q4_expert_tiers::spare_out_group(const q4_launch & l, int dev, int group) {
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    for (spare_block & b : spare_) {
+        if (b.dev == dev && b.group == group) {
+            unstage_block(b, dirty);
+            b.live = false;
+        }
+    }
+    write_dirty(l, dirty);
+}
+
+void q4_expert_tiers::spare_out_ids(const q4_launch & l, const std::vector<int> & ids) {
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    for (int id : ids) {
+        if (id >= 0 && (size_t) id < spare_.size()) {
+            unstage_block(spare_[(size_t) id], dirty);
+            spare_[(size_t) id].live = false;
+        }
+    }
+    write_dirty(l, dirty);
+}
+
+uint64_t q4_expert_tiers::spare_check(const q4_launch & l, int dev) {
+    uint64_t             bad = 0;
+    std::vector<uint8_t> got;
+    for (const spare_block & b : spare_) {
+        if (b.dev != dev) {
+            continue;
+        }
+        for (uint32_t x : b.held) {
+            const uint32_t il = x / n_expert_, e = x % n_expert_;
+            const auto     it = home_.find(x);
+            if (it == home_.end()) {
+                ++bad;
+                continue;
+            }
+            size_t k = 0;
+            bool   same = true;
+            for (size_t ti : layer_tabs_[il]) {
+                const uint64_t sb = tabs_[ti].t->expert_size(e);
+                got.resize((size_t) sb);
+                ops_.copy(q4_launch{dev, l.queue}, got.data(), tabs_[ti].addr[e], (size_t) sb);
+                same = same && std::memcmp(got.data(), it->second[k++], (size_t) sb) == 0;
+            }
+            bad += same ? 0 : 1;
+        }
+    }
+    return bad;
+}
+
+// A RAM-held expert into the first block of its device with room: one copy a tensor from the pinned RAM slot, which
+// stays as it is (the expert's home). The caller writes the tables of the layers marked dirty.
+bool q4_expert_tiers::stage_one(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty) {
+    const uint32_t il = x / n_expert_, e = x % n_expert_;
+    if (tier_[x] != q4w_tier::ram || layer_tabs_[il].empty()) {
+        return false;
+    }
+    const int      dev  = tabs_[layer_tabs_[il][0]].dev;
+    const uint64_t need = footprint(x);
+    for (spare_block & b : spare_) {
+        if (!b.live || b.dev != dev || b.used + need > b.bytes) {
+            continue;
+        }
+        for (size_t ti : layer_tabs_[il]) {
+            if (tabs_[ti].addr[e] == nullptr || tabs_[ti].dev != dev) {
+                return false;
+            }
+        }
+        if (staged_in_.empty()) {
+            staged_in_.assign(tier_.size(), -1);
+        }
+        std::vector<const uint8_t *> home;
+        for (size_t ti : layer_tabs_[il]) {
+            table &        tb = tabs_[ti];
+            const uint64_t sb = tb.t->expert_size(e);
+            ops_.copy(q4_launch{dev, l.queue}, b.ptr + b.used, tb.addr[e], (size_t) sb);
+            home.push_back(tb.addr[e]);
+            tb.addr[e] = b.ptr + b.used;
+            b.used += rup(sb, k_al);
+        }
+        home_[x]      = std::move(home);
+        tier_[x]      = q4w_tier::vram;
+        staged_in_[x] = (int32_t) (&b - spare_.data());
+        b.held.push_back(x);
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::vram;
+            }
+        }
+        ++n_staged_;
+        ++n_stagings_;
+        staged_bytes_ += need;
+        dirty[il] = 1;
+        return true;
+    }
+    return false;
+}
+
+int q4_expert_tiers::spare_fill(const q4_launch & l, int dev, double budget_s) {
+    using clk = std::chrono::steady_clock;
+    if (heat_.empty()) {
+        return 0;
+    }
+    uint64_t room = 0;
+    for (const spare_block & b : spare_) {
+        room += b.live && b.dev == dev ? b.bytes - b.used : 0;
+    }
+    if (room == 0) {
+        return 0;
+    }
+    std::vector<std::pair<float, uint32_t>> want;  // (-use, expert): the most used first
+    for (uint32_t il = 0; il < n_planned_; ++il) {
+        if (layer_tabs_[il].empty() || tabs_[layer_tabs_[il][0]].dev != dev) {
+            continue;
+        }
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            const uint32_t x = il * n_expert_ + e;
+            if (tier_[x] == q4w_tier::ram && heat_[x] > 0.0f) {
+                want.emplace_back(-heat_[x], x);
+            }
+        }
+    }
+    std::sort(want.begin(), want.end());
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    const auto           t0   = clk::now();
+    int                  done = 0, missed = 0;
+    for (const auto & w : want) {
+        if (stage_one(l, w.second, dirty)) {
+            ++done;
+            missed = 0;
+        } else if (++missed > 8) {
+            break;  // (no block has room for the last few: full)
+        }
+        if ((done & 15) == 0 && std::chrono::duration<double>(clk::now() - t0).count() >= budget_s) {
+            break;
+        }
+    }
+    write_dirty(l, dirty);
+    return done;
+}
+
 bool q4_expert_tiers::same_sizes(int ia, uint32_t a, int ib, uint32_t b) const {
     const std::vector<size_t> & ta = layer_tabs_[(size_t) ia];
     const std::vector<size_t> & tb = layer_tabs_[(size_t) ib];
@@ -888,6 +1133,11 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
             continue;
         }
         const uint32_t a    = (uint32_t) sel[s];
+        // spare room first: a copy there costs one expert over the bus and moves nobody out
+        if (!spare_.empty() && (double) heat_[x0 + a] > lead_mult_ && stage_one(l, (uint32_t) (x0 + a), dirty)) {
+            ++done;
+            continue;
+        }
         const double   need = (double) heat_[x0 + a] - ratio;  // a partner must be colder than this
         if (need <= 0.0) {
             continue;
@@ -911,6 +1161,7 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
             const size_t y0 = (size_t) ib * n_expert_;
             for (uint32_t b = 0; b < n_expert_; ++b) {
                 if (tier_[y0 + b] != q4w_tier::vram || (best_e >= 0 && heat_[y0 + b] >= best_h) ||
+                    (!staged_in_.empty() && staged_in_[y0 + b] >= 0) ||  // (a staged copy has no slot of its own)
                     !same_sizes(il, a, ib, b)) {
                     continue;
                 }

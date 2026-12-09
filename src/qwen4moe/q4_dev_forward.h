@@ -213,6 +213,11 @@ int64_t           q4_dev_forward_sel_rows_ints(const q4::model & m); // the rows
 int32_t *         q4_dev_forward_sel_chunk(const q4_fwd & f);
 int64_t           q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_cap);
 
+// The scratch buffers (indices into q4_fwd::buf) whose content is read outside the step that wrote it: the residual
+// rows the backend copies between devices, and the MTP block's draft rows. A backend that keeps a second, smaller set
+// of scratch for short steps shares these with the full set; every other buffer is free between two steps.
+std::vector<int> q4_dev_forward_kept_bufs();
+
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
 

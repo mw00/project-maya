@@ -1177,6 +1177,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     return n;
 }
 
+std::vector<int> q4_dev_forward_kept_bufs() {
+    return {B_RES, B_HD};
+}
+
 float * q4_dev_forward_res(q4_fwd & f) {
     return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
 }
