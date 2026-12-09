@@ -76,6 +76,7 @@ int main(int argc, char ** argv) {
     if (hipGetDeviceCount(&n_dev) != hipSuccess) {
         n_dev = 1;
     }
+    q4sb::g_more = [] { return q4emu::last_message(); };  // why the emulation refused a launch
 #endif
     int level = 1;
 #if defined(Q4_GPU_EMU) && defined(Q4_EMU_WARP)
