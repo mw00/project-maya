@@ -13406,34 +13406,46 @@ int main(int argc, char** argv) {
             // load goes on on the cache path below.  No budget known (Linux, AMD), or all of them under it: none.
             size_t file_b = 0;        // (their bytes)
             bool by_budget = false;   // (the pinning held to the budget: no refusal met)
-            if (uint64_t left = 0; !(getenv("IK2_PIN_CAP_GB") && *getenv("IK2_PIN_CAP_GB")) && pin_budget_left(left)) {
+            const char* cap_env = getenv("IK2_PIN_CAP_GB");
+            const bool has_pin_cap = cap_env && *cap_env;
+            {
+                uint64_t left = 0;
+                const bool known = pin_budget_left(left);
+                if (known || has_pin_cap) {
 #ifdef _WIN32
-                const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
+                    const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
 #else
-                const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
+                    const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
 #endif
-                size_t need = 0;
-                std::vector<int> idx;
-                for (int l = 0; l < c.n_layer; ++l)
-                    for (int e = 0; e < c.E; ++e)
-                        if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
+                    size_t need = 0;
+                    std::vector<int> idx;
+                    for (int l = 0; l < c.n_layer; ++l)
+                        for (int e = 0; e < c.E; ++e)
+                            if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
-                // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
-                //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
-                //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
-                const size_t room = pin_budget_room(), cap = (size_t) maya::core::winpin::experts_cap(left, room);
+                    // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
+                    //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
+                    //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
+                    const size_t room = pin_budget_room();
+                    size_t cap = known ? (size_t) maya::core::winpin::experts_cap(left, room) : SIZE_MAX;
 #else
-                const size_t room = pin_budget_room(), cap = left > room ? (size_t) left - room : 0;
+                    const size_t room = pin_budget_room();
+                    size_t cap = known ? (left > room ? (size_t) left - room : 0) : SIZE_MAX;
 #endif
-                if (need > cap) {
-                    by_budget = true;
-                    if (!off_value.empty())
-                        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
-                    size_t acc = 0;
-                    for (int i : idx) {
-                        Layer& Ly = M.L[i / c.E];
-                        if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
-                        else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                    if (has_pin_cap) {
+                        const size_t env_cap = (size_t) (std::max(0.0, std::atof(cap_env)) * 1073741824.0);
+                        cap = std::min(cap, env_cap);
+                    }
+                    if (need > cap) {
+                        by_budget = true;
+                        if (!off_value.empty())
+                            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                        size_t acc = 0;
+                        for (int i : idx) {
+                            Layer& Ly = M.L[i / c.E];
+                            if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
+                            else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                        }
                     }
                 }
             }
