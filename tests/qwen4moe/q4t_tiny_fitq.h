@@ -331,6 +331,7 @@ struct tiny_fitq_opts {
     int64_t  n_vocab  = 640;   // at least 512: the draft head's prefix needs that many rows to be allowed
     int64_t  n_embd   = 64;    // the hidden size: a multiple of 64
     int64_t  n_ff     = 32;    // the width of a routed expert (and of the shared one): a multiple of 16
+    int64_t  idx_dim  = 16;    // the indexer's head size: a multiple of 16
     int64_t  n_layers = 4;     // layer il is a linear-attention layer when il is even, a full-attention one when odd
     int64_t  n_expert = 8;     // routed experts a layer; expert e and e + 4 have the same byte sizes, no others
     int64_t  n_used   = 2;     // experts an input picks
@@ -347,7 +348,7 @@ inline std::string make_tiny_fitq(const std::filesystem::path & dir, const tiny_
 
     const int64_t V = o.n_vocab, E = o.n_embd, hc = 4, hc_dim = E * hc, hc_lr = 16;
     const int64_t n_head = E / 32, n_head_kv = 1, hd = 32, nq = n_head * hd, nkv = n_head_kv * hd;
-    const int64_t idx_heads = 2, idx_dim = 16, idx_budget = 8, idx_ratio = 2;
+    const int64_t idx_heads = 2, idx_dim = o.idx_dim, idx_budget = 8, idx_ratio = 2;
     const int64_t S = 16, Hk = 2, Hv = 4, kd = S * Hk, vd = S * Hv, cd = 2 * kd + vd, d_conv = 4;
     const int64_t n_expert = o.n_expert, n_used = o.n_used, n_ff = o.n_ff, n_ff_sh = o.n_ff;
     const int64_t ple_ngram = 3, ple_hpg = 1, ple_heads = 2, ple_hd = E / 2, ple_conv_k = 4;  // 2 * ple_hd == E

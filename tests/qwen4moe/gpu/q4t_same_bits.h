@@ -22,6 +22,8 @@
 //   answers       the model with half of its routed experts in RAM, swapping as it runs, gives the rows and tokens
 //                 of the same model with the swapping off, bit for bit, and swaps did happen; the counts the device
 //                 log gave are the counts the host takes inside the step
+//   lend          idle prompt scratch and unused attention-cache pages lent to RAM-held experts: with the lending
+//                 on, off, and on with the engine's own byte check, the same rows, tokens and state record
 //   profile       a first start says it places by position and writes a profile; the next start says it places by
 //                 use and its profile is the first one's at half weight plus its own picks; the same through a
 //                 folder whose name is not ASCII; a start with the other drafting mode still uses the profile and
@@ -48,8 +50,11 @@
 // code does not depend on the width); a device runs level 2.
 //
 // The cases compare runs bit for bit, which says nothing where a device does not give the same rows twice. So on a
-// device every model is probed first (the case `twice`); a model whose long steps are not reproducible there has its
-// prompts fed in steps of eight inputs in the other cases, with a line that says so, and `twice` reports the fault.
+// device every model is probed first (the case `twice`): where a model's rows are not reproducible, every case that
+// runs that model FAILS with the reason, without being run.
+//
+// What a run did not test is never counted as passed: a case this platform or this model cannot run is printed and
+// counted as skipped with its reason, and a run that tested nothing ends with exit code 77.
 #pragma once
 
 #include "gpu/q4a_moe.h"
@@ -66,6 +71,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -92,6 +98,14 @@ namespace fs = std::filesystem;
 inline int g_fail = 0, g_ok = 0;
 inline int g_skip = 0;  // halves of cases left out for want of a model file
 inline int g_na   = 0;  // cases this platform or this model cannot run
+inline int g_out  = 0;  // cases left out of this run by its level
+inline std::vector<std::string> g_na_why;  // the cases not possible here, each with its reason
+
+// thrown by a case that cannot run here (one device where two are needed, a model with no drafter block, ...): the
+// case is printed and counted as skipped, never as passed
+struct not_possible {
+    std::string why;
+};
 // what the device layer has to add to an error (the emulation keeps the reason of a refused launch); set by the driver
 inline std::function<std::string()> g_more;
 
@@ -135,7 +149,7 @@ inline const char * const k_env[] = {
     "MAYA_Q4_GPU_VRAM_MIB",       "MAYA_Q4_GPU_EXPERTS_VRAM",   "MAYA_Q4_GPU_EXPERTS_RAM",       "MAYA_Q4_GPU_KV_RAM",
     "MAYA_Q4_EXPERT_PROFILE",     "MAYA_Q4_EXPERT_PROFILE_OUT", "MAYA_Q4_GPU_EXPERT_TABLES",     "MAYA_Q4_GPU_EXPERT_SWAP",
     "MAYA_Q4_GPU_RAM_EXPERTS",    "MAYA_Q4_GPU_DRAFT_VOCAB",    "MAYA_Q4_GPU_RAM_EXPERTS_STATS", "MAYA_Q4_GPU_KERNELS2",
-    "MAYA_Q4_GPU_FITQ_FAST",
+    "MAYA_Q4_GPU_FITQ_FAST",      "MAYA_Q4_GPU_EXPERT_LEND",    "MAYA_Q4_GPU_EXPERT_LEND_CHECK",
 };
 
 inline void env_clear() {
@@ -236,22 +250,22 @@ struct tiny {
     mutable std::string        unstable_at;
 };
 
-// The inputs a prompt is fed in at most (0: the backend's own step). The cases below compare runs bit for bit, which
-// means nothing on a device whose long steps are not reproducible for a model; there the prompt goes in steps of
-// eight (the case `twice` reports the fault, the other cases still hold the rest to the bit).
-inline int64_t g_chunk = 0;
 
-inline tiny load_fitq(const setup & s, int64_t n_layers = 4, int64_t n_embd = 64, int64_t n_ff = 64) {
+
+inline tiny load_fitq(const setup & s, int64_t n_layers = 4, int64_t n_embd = 64, int64_t n_ff = 64,
+                      int64_t idx_dim = 16) {
     tiny t;
     t.name = "tiny FITQ (" + std::to_string(n_layers) + " layers, width " + std::to_string(n_embd) + ", experts " +
-             std::to_string(n_ff) + ")";
+             std::to_string(n_ff) + (idx_dim != 16 ? ", indexer " + std::to_string(idx_dim) : std::string()) + ")";
     t.fitq = true;
     q4t::tiny_fitq_opts o;
     o.n_layers = n_layers;
     o.n_embd   = n_embd;
     o.n_ff     = n_ff;
-    t.m        = q4::model::load(q4t::make_tiny_fitq(
-        s.tmp / ("fitq" + std::to_string(n_layers) + "-" + std::to_string(n_embd) + "-" + std::to_string(n_ff)), o));
+    o.idx_dim  = idx_dim;
+    t.m        = q4::model::load(q4t::make_tiny_fitq(s.tmp / ("fitq" + std::to_string(n_layers) + "-" +
+                                                              std::to_string(n_embd) + "-" + std::to_string(n_ff) + "-" +
+                                                              std::to_string(idx_dim)), o));
     return t;
 }
 
@@ -358,7 +372,6 @@ inline std::vector<float> append(q4::backend & b, int32_t s, const std::vector<i
     std::vector<float> out;
     o.logits     = mode;
     o.logits_out = &out;
-    o.chunk      = g_chunk;
     b.append(s, in, o);
     return out;
 }
@@ -579,8 +592,6 @@ inline bool chunk_rows_stable(const setup & s, const tiny & t, std::string & whe
     const int64_t          V    = t.m->hp().n_vocab;
     const std::vector<int> lens = s.level >= 2 ? std::vector<int>{12, 24, 33, 60} : std::vector<int>{12};
     const int              reps = s.level >= 2 ? 3 : 1;
-    const int64_t          keep = g_chunk;
-    g_chunk                     = 0;
     bool ok = true;
     for (int half = 0; half < (s.level >= 2 ? 2 : 1) && ok; ++half) {
         for (size_t li = 0; li < lens.size() && ok; ++li) {
@@ -612,7 +623,6 @@ inline bool chunk_rows_stable(const setup & s, const tiny & t, std::string & whe
             }
         }
     }
-    g_chunk = keep;
     return ok;
 }
 
@@ -622,10 +632,44 @@ inline void probe(const setup & s, const tiny & t) {
     }
 }
 
+// how far the rows y are from the rows r: ||y - r|| / ||r||
+inline double rel_dist(const std::vector<float> & y, const std::vector<float> & r) {
+    double d2 = 0, r2 = 0;
+    for (size_t i = 0; i < r.size() && i < y.size(); ++i) {
+        d2 += ((double) y[i] - r[i]) * ((double) y[i] - r[i]);
+        r2 += (double) r[i] * r[i];
+    }
+    return std::sqrt(d2 / std::max(r2, 1e-30));
+}
+
+// The rows of a long step on the fast path stay near the exact path's rows for the same inputs: whatever a fast
+// kernel does with a shape (takes it, or leaves it to the general path), it must not compute something else. The
+// bar is wide (these models have random weights, which amplify rounding); rows from unwritten memory are far past it.
+constexpr double k_fast_bar = 0.35;
+
 inline void case_twice(const setup & s, const tiny & t) {
     probe(s, t);
     SB_CHECK(t.probed == 1, "%s twice: %s", t.name.c_str(), t.unstable_at.c_str());
-    std::printf("  twice, %s: done\n", t.name.c_str());
+    const int64_t V = t.m->hp().n_vocab;
+    double        worst = 0.0;
+    for (int len : s.level >= 2 ? std::vector<int>{12, 33} : std::vector<int>{12}) {
+        const std::vector<int32_t> p = tokens(len, (uint32_t) V, 71 + (uint32_t) len);
+        std::vector<float>         rows[2];
+        for (int exact = 0; exact < 2; ++exact) {
+            env_scope e({{"MAYA_Q4_GPU_RAM_EXPERTS", t.fitq && !exact ? "gpu" : nullptr}});
+            start     st;
+            st.repeatable = exact != 0;
+            auto          b  = make(*t.m, st);
+            const int32_t sq = b->seq_new();
+            rows[exact]      = append(*b, sq, p, q4::logits_mode::all);
+            b->seq_free(sq);
+        }
+        const double d = rel_dist(rows[0], rows[1]);
+        worst          = std::max(worst, d);
+        SB_CHECK(d <= k_fast_bar, "%s twice: a step of %d inputs on the fast path is %.3g away from the exact path "
+                 "(bar %.2f): the fast path computes something else", t.name.c_str(), len, d, k_fast_bar);
+    }
+    std::printf("  twice, %s: done (fast against exact: %.3g)\n", t.name.c_str(), worst);
 }
 
 // ---- counts ---------------------------------------------------------------------------------------------------
@@ -964,13 +1008,12 @@ inline void case_swap(const setup &, const tiny & t) {
 inline void case_cards(const setup & s, const tiny & t) {
     const char * n = t.name.c_str();
     if (s.n_dev < 2) {
-        std::printf("  cards, %s: skipped: one device (needs two)\n", n);
-        ++g_na;
-        return;
+        throw not_possible{"one device (the case needs two)"};
     }
     const uint32_t   nl = t.m->hp().n_layer;
     std::vector<int> counts = {(int) (nl / 2), (int) (nl - nl / 2)};
     rig              r(*t.m, 50, false, std::string(), counts);
+    int              tested = 0;
     for (int d = 0; d < 2; ++d) {
         // the layers of this device: wholly in VRAM, partly, wholly outside
         int full = -1, out = -1;
@@ -993,6 +1036,7 @@ inline void case_cards(const setup & s, const tiny & t) {
                         "the shortage)\n", n, d);
             continue;
         }
+        ++tested;
         // every VRAM-held expert of the other layers of the device is in use; only the wholly resident layer is cold
         for (uint32_t il = 0; il < r.np; ++il) {
             if (r.plan.layer_dev[il] != d || (int) il == full) {
@@ -1016,7 +1060,10 @@ inline void case_cards(const setup & s, const tiny & t) {
                  "layer %d (wholly in VRAM): %d swaps", n, d, out, full, done);
         SB_CHECK(check_tables(r, "after the swap across layers") == 0, "%s cards: wrong tables on device %d", n, d);
     }
-    std::printf("  cards, %s: done\n", n);
+    if (tested == 0) {
+        throw not_possible{"the plan left no device with a layer wholly in VRAM beside one wholly outside"};
+    }
+    std::printf("  cards, %s: done (%d devices)\n", n, tested);
 }
 
 // ---- answers: the model with experts in RAM, swapping as it runs --------------------------------------------
@@ -1048,8 +1095,11 @@ inline void case_answers(const setup & s, const tiny & t) {
     }
     long long swaps = -1;
     {
+        // (lending off: with idle VRAM to lend, a hot expert is staged there instead of traded, and this case is
+        // about the trades; the case `lend` holds the staging to the same bits)
         env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"},
                      {"MAYA_Q4_GPU_RAM_EXPERTS", side},
+                     {"MAYA_Q4_GPU_EXPERT_LEND", "off"},
                      {"MAYA_Q4_GPU_RAM_EXPERTS_STATS", "1"}});
         stderr_capture cap(s.tmp / "answers-stderr.txt");
         {
@@ -1100,9 +1150,7 @@ inline void case_profile(const setup & s, const tiny & t, const char * folder, b
     std::error_code            ec;
     fs::create_directories(dir, ec);
     if (ec || !fs::is_directory(dir)) {
-        std::printf("  profile, %s: skipped: this platform cannot make the folder (%s)\n", n, ec.message().c_str());
-        ++g_na;
-        return;
+        throw not_possible{"this platform cannot make the folder (" + ec.message() + ")"};
     }
     const fs::path cal  = dir / "qwen4moe-calibration-tiny.json";
     const fs::path prof = dir / "expert-profile-tiny.bin";
@@ -1118,6 +1166,13 @@ inline void case_profile(const setup & s, const tiny & t, const char * folder, b
         r1          = run(*b, p, 2, V, false, false);
     }
     SB_CHECK(says_first(r1.desc) && !says_by_use(r1.desc), "%s profile: a first start does not say so: %s", n, r1.desc.c_str());
+    if (!non_ascii) {  // with no calibration file nothing is kept, and the start line must say that instead
+        env_scope   e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side}});
+        const auto  b = make(*t.m, start());
+        const std::string d = b->info().description;
+        SB_CHECK(d.find("not kept") != std::string::npos && !says_first(d) && !says_by_use(d),
+                 "%s profile: a start with no calibration file must say that the use is not kept: %s", n, d.c_str());
+    }
     SB_CHECK(read_profile(prof, p1) && p1.total() > 0, "%s profile: the first start wrote no profile beside the store", n);
     {
         env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side}});
@@ -1210,6 +1265,63 @@ inline void case_profile_exact(const setup & s, const tiny & t) {
     std::printf("  profile, %s, exact mode: done\n", n);
 }
 
+// ---- idle VRAM lent to experts --------------------------------------------------------------------------------
+// The scratch of the prompt steps (idle while tokens are decoded) and the attention cache's unused pages can hold
+// RAM-held experts meanwhile. With the lending on, off, and on with the engine's own byte check after every step:
+// the same rows, tokens and state record, bit for bit; and with it on the start line says so.
+inline void case_lend(const setup & s, const tiny & t) {
+    const char *               n = t.name.c_str();
+    const int64_t              V = t.m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 83);
+    const char * const         side = t.fitq ? "gpu" : nullptr;
+    run_out                    off, on, chk;
+    long long                  staged = -1;
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_EXPERT_LEND", "off"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side}});
+        auto      b = make(*t.m, start());
+        off         = run(*b, p, 4, V, true);
+    }
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_EXPERT_LEND", "on"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side},
+                     {"MAYA_Q4_GPU_RAM_EXPERTS_STATS", "1"}});
+        stderr_capture cap(s.tmp / "lend-stderr.txt");
+        {
+            auto b = make(*t.m, start());
+            on     = run(*b, p, 4, V, true);
+            // a second conversation on the same backend: its prompt takes the lent scratch back and gives it again
+            const run_out again = run(*b, p, 4, V, true);
+            SB_CHECK(same_bits(again.rows, on.rows) && again.state == on.state, "%s lend: the same conversation again on "
+                     "the lending backend gives other rows, first at row %lld", n, first_diff(again.rows, on.rows, V));
+        }
+        const std::string text = cap.end();
+        const size_t      at   = text.rfind(" experts staged");
+        if (at != std::string::npos) {
+            size_t b0 = at;
+            while (b0 > 0 && text[b0 - 1] >= '0' && text[b0 - 1] <= '9') {
+                --b0;
+            }
+            staged = b0 == at ? -1 : std::atoll(text.substr(b0, at - b0).c_str());
+        }
+    }
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_EXPERT_LEND", "on"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side},
+                     {"MAYA_Q4_GPU_EXPERT_LEND_CHECK", "1"}});
+        auto      b = make(*t.m, start());
+        chk         = run(*b, p, 4, V, true);
+    }
+    SB_CHECK(off.desc.find("lent to experts") == std::string::npos, "%s lend: lending switched off, the start line says it "
+             "lends: %s", n, off.desc.c_str());
+    SB_CHECK(on.desc.find("lent to experts") != std::string::npos, "%s lend: lending switched on, the start line does not "
+             "say so (nothing to lend on this model?): %s", n, on.desc.c_str());
+    SB_CHECK(same_bits(on.rows, off.rows) && on.toks == off.toks, "%s lend: with lending the rows differ from the run "
+             "without, first at row %lld", n, first_diff(on.rows, off.rows, V));
+    SB_CHECK(on.state == off.state && on.drafts == off.drafts, "%s lend: with lending the state record differs", n);
+    SB_CHECK(same_bits(chk.rows, off.rows) && chk.state == off.state, "%s lend: with lending and its byte check the rows "
+             "differ, first at row %lld", n, first_diff(chk.rows, off.rows, V));
+    SB_CHECK(staged >= 0, "%s lend: the end-of-run line does not tell how many experts were staged in lent memory", n);
+    std::printf("  lend, %s: done (%lld experts staged in lent memory at the end)\n", n, staged);
+}
+
 // ---- the drafter block's K/V-only step ------------------------------------------------------------------------
 // On a trunk step the drafter block writes its K and V and the indexer keys only. With the routing counts taken
 // inside the step (a profile asked for, swapping off) the block runs in full instead: the same K, V and pools must
@@ -1219,9 +1331,7 @@ inline void case_kv_only(const setup & s, const tiny & t) {
     const int64_t              V = t.m->hp().n_vocab;
     const std::vector<int32_t> p = tokens(9, (uint32_t) V, 41);
     if (!t.m->has_mtp()) {
-        std::printf("  kv_only, %s: skipped: the model has no drafter block\n", n);
-        ++g_na;
-        return;
+        throw not_possible{"the model has no drafter block"};
     }
     const char * const side = t.fitq ? "gpu" : nullptr;
     for (int exact = 0; exact < 2; ++exact) {
@@ -1315,9 +1425,7 @@ inline void case_prefix(const setup &, const tiny & t) {
     const int64_t              V = t.m->hp().n_vocab;
     const std::vector<int32_t> p = tokens(10, (uint32_t) V, 53);
     if (!t.m->has_mtp() || V < 512) {
-        std::printf("  prefix, %s: skipped: the model has no drafter block or fewer than 512 tokens\n", n);
-        ++g_na;
-        return;
+        throw not_possible{"the model has no drafter block or fewer than 512 tokens"};
     }
     const char * const side = t.fitq ? "gpu" : nullptr;
     const char * const k2   = t.fitq ? nullptr : "on";  // (a GGUF model has the prefix only with the rebuilt kernels on)
@@ -1580,7 +1688,7 @@ inline void case_cpu_side_gguf(const setup &, const tiny & t) {
 
 // ---- the run --------------------------------------------------------------------------------------------------
 // args: [--only CASE] [--gguf-dir DIR] [--gguf NAME] [--lean | --full]; returns the exit code: 0 ok, 1 failures,
-// 77 when a model file was missing (what could run passed, but the run is not complete)
+// 77 when a model file was missing (what could run passed, but the run is not complete) or nothing was tested
 inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     setup s;
@@ -1616,19 +1724,31 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         }
         if (s.level < level) {
             std::printf("%s: not in this run (level %d of 2; it runs from level %d)\n", name, s.level, level);
+            ++g_out;
         }
         return s.level >= level;
     };
     const auto guard = [](const std::string & name, const std::function<void()> & fn) {
         const auto t0 = std::chrono::steady_clock::now();
         const int  f0 = g_fail;
+        bool na = false;
         try {
             fn();
+        } catch (const not_possible & np) {
+            na = g_fail == f0;  // (a case that already failed a check stays failed)
+            if (na) {
+                ++g_na;
+                g_na_why.push_back(name + ": " + np.why);
+                std::printf("%s: skipped: %s\n", name.c_str(), np.why.c_str());
+            }
         } catch (const std::exception & e) {
             const std::string more = g_more ? g_more() : std::string();
             SB_CHECK(false, "%s: %s%s%s", name.c_str(), e.what(), more.empty() ? "" : " | ", more.c_str());
         }
         env_clear();
+        if (na) {
+            return;
+        }
         g_ok += g_fail == f0 ? 1 : 0;
         std::printf("%s: %s (%.1f s)\n", name.c_str(), g_fail == f0 ? "ok" : "FAILED",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1639,6 +1759,22 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         const tiny gguf_unit = load_gguf(s, s.gguf_unit, "the cases on the tiers alone");
         const tiny gguf_run  = s.gguf_run == s.gguf_unit ? tiny() : load_gguf(s, s.gguf_run, "the cases that run the model");
         const tiny & g_run   = s.gguf_run == s.gguf_unit ? gguf_unit : gguf_run;
+        // On a device a case that runs a model needs the device to give the same rows twice for that model: where
+        // it does not, the case fails here with the reason (what it would compare means nothing).
+        const auto repeats = [&](const tiny & t, const std::string & name) {
+            try {
+                probe(s, t);
+            } catch (const std::exception & e) {
+                t.probed      = 2;
+                t.unstable_at = e.what();
+            }
+            if (t.probed == 2) {
+                SB_CHECK(false, "%s: not run: this device does not give the same rows twice for this model (%s), so a "
+                         "comparison of two runs proves nothing", name.c_str(), t.unstable_at.c_str());
+                std::printf("%s: FAILED (not run)\n", name.c_str());
+            }
+            return t.probed != 2;
+        };
         const auto pair = [&](const char * name, int level, const tiny & f, const tiny & g,
                               const std::function<void(const tiny &)> & fn, bool runs_model = true) {
             if (!want(name, level)) {
@@ -1648,30 +1784,27 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
                 if (!t->m) {
                     continue;
                 }
-                g_chunk = 0;
-                if (s.level >= 2 && runs_model) {  // (a device: see g_chunk)
-                    try {
-                        probe(s, *t);
-                    } catch (const std::exception &) {
-                    }
-                    if (t->probed == 2) {
-                        g_chunk = 8;
-                        std::printf("%s, %s: the prompt goes in steps of 8 (%s)\n", name, t->fitq ? "FITQ" : "GGUF",
-                                    t->unstable_at.c_str());
-                    }
+                const std::string full = std::string(name) + (t->fitq ? ", FITQ" : ", GGUF");
+                if (s.level >= 2 && runs_model && std::string(name) != "twice" && !repeats(*t, full)) {
+                    continue;
                 }
-                guard(std::string(name) + (t->fitq ? ", FITQ" : ", GGUF"), [&] { fn(*t); });
-                g_chunk = 0;
+                guard(full, [&] { fn(*t); });
             }
         };
         pair("twice", 0, fitq_run, g_run, [&](const tiny & t) { case_twice(s, t); });
         if (s.only == "twice_small" || (s.only.empty() && s.level >= 2)) {
             // FITQ widths below the kernels' tiles (a device only: the emulation has no tiles to fall short of)
-            const int64_t shapes[4][2] = {{64, 32}, {64, 128}, {128, 256}, {256, 128}};
+            // and indexer heads of 16 (the main shape), 32, 64 and 128: a tensor-core score kernel takes some of
+            // these and must leave the others to the general path
+            const int64_t shapes[7][3] = {{64, 32, 16}, {64, 128, 16}, {128, 256, 16}, {256, 128, 16},
+                                          {64, 64, 32}, {64, 64, 64}, {128, 64, 128}};
             for (const auto & sh : shapes) {
-                const tiny t = load_fitq(s, 2, sh[0], sh[1]);
-                guard("twice, FITQ, width " + std::to_string(sh[0]) + ", experts " + std::to_string(sh[1]),
-                      [&] { case_twice(s, t); });
+                guard("twice, FITQ, width " + std::to_string(sh[0]) + ", experts " + std::to_string(sh[1]) +
+                          ", indexer " + std::to_string(sh[2]),
+                      [&] {
+                          const tiny t = load_fitq(s, 2, sh[0], sh[1], sh[2]);
+                          case_twice(s, t);
+                      });
             }
         }
         pair("counts", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_counts(s, t); }, false);
@@ -1679,8 +1812,10 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         pair("capped", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_capped(s, t); }, false);
         pair("cards", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_cards(s, t); }, false);
         pair("answers", 0, fitq_run, g_run, [&](const tiny & t) { case_answers(s, t); });
-        pair("profile", 1, fitq_run, g_run, [&](const tiny & t) {
-            case_profile(s, t, t.fitq ? "start-fitq" : "start-gguf", false);
+        pair("lend", 1, fitq_run, g_run, [&](const tiny & t) { case_lend(s, t); });
+        pair("profile", 1, fitq_run, g_run,
+             [&](const tiny & t) { case_profile(s, t, t.fitq ? "start-fitq" : "start-gguf", false); });
+        pair("profile_path", 1, fitq_run, g_run, [&](const tiny & t) {  // a folder whose name is not ASCII
             case_profile(s, t, t.fitq ? "d\xC3\xA9part-\xE6\xA8\xA1\xE5\x9E\x8B-fitq" : "d\xC3\xA9part-\xE6\xA8\xA1\xE5\x9E\x8B-gguf", true);
         });
         pair("profile_mode", 1, fitq_run, g_run, [&](const tiny & t) { case_profile_mode(s, t); });
@@ -1693,12 +1828,9 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
             guard("prefix, GGUF", [&] { case_prefix(s, g_run); });
         }
         if (want("cpu_side", 0)) {
-            if (s.level >= 2) {
-                probe(s, fitq_run);
-                g_chunk = fitq_run.probed == 2 ? 8 : 0;
+            if (s.level < 2 || repeats(fitq_run, "cpu_side, FITQ")) {
+                guard("cpu_side, FITQ", [&] { case_cpu_side_fitq(s, fitq_run); });
             }
-            guard("cpu_side, FITQ", [&] { case_cpu_side_fitq(s, fitq_run); });
-            g_chunk = 0;
             if (gguf_unit.m) {
                 guard("cpu_side, GGUF", [&] { case_cpu_side_gguf(s, gguf_unit); });
             }
@@ -1707,9 +1839,16 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         SB_CHECK(false, "same_bits: %s", e.what());
     }
     fs::remove_all(s.tmp, ec);
-    std::printf("test_same_bits: %s (%d failures, %d cases ok, %d skipped for a missing model file, %d not possible "
-                "here)\n", g_fail ? "FAILED" : (g_skip ? "incomplete" : "ok"), g_fail, g_ok, g_skip, g_na);
-    return g_fail ? 1 : (g_skip > 0 ? 77 : 0);  // (77: a model file was missing, so the run is not a pass)
+    for (const std::string & w : g_na_why) {
+        std::printf("skipped, not possible here: %s\n", w.c_str());
+    }
+    const bool nothing = g_ok == 0 && g_fail == 0;
+    std::printf("test_same_bits: %s (%d failures; %d cases passed; skipped: %d for a missing model file, %d not possible "
+                "here; %d left out of this run by its level)\n",
+                g_fail ? "FAILED" : (nothing ? "NOTHING TESTED" : (g_skip ? "incomplete" : "ok")), g_fail, g_ok, g_skip,
+                g_na, g_out);
+    // 77: a model file was missing or nothing at all was tested, so the run is not a pass
+    return g_fail ? 1 : (g_skip > 0 || nothing ? 77 : 0);
 }
 
 }  // namespace q4sb
