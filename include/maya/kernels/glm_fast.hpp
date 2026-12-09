@@ -265,8 +265,10 @@ void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_hea
 bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int qk_nope,
                 int kv_lora, float* ctx, cudaStream_t s, bool lat_q8);
 /// mla_attend of T tokens in a few launches (up to kMlaTokMax tokens each; the tensor-core attention: NVIDIA sm_80+,
+/// and on Volta the v70 rows kernel for T > 1 - the verify window's batched call; a single token keeps mla_decode_v70;
 /// kv_lora 512): token t's q_abs at q_abs + t * q_stride, its n_sel[t] cells at cells + t * c_stride, its ctx at
-/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit.  false: not available here (mla_attend per token)
+/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit on sm_80, mla()'s v70 arithmetic to rounding on
+/// Volta.  false: not available here (mla_attend per token)
 constexpr int kMlaTokMax = 8;
 bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat, const int* cells, int64_t c_stride,
                       const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
@@ -274,8 +276,9 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
 /// mla_attend_batch for tokens of DIFFERENT sequences (the batched rows of several conversations): token t's latents at
 /// lat[t] and its n_sel[t] cells at cells[t] (each its own cache: the resident rows, or a streamed layer's slot rows),
 /// the partials in the caller's `part` (mla_rows_part_floats() a token, room for part_tokens tokens: launches of
-/// min(part_tokens, kMlaTokMax) tokens) - each token's sums mla_attend's bit for bit.  false: not available here
-/// (mla_rows_ok), nothing launched
+/// min(part_tokens, kMlaTokMax) tokens).  On sm_80 each token's sums are mla_attend's bit for bit; on Volta
+/// (mla_rows_ok's v70 tier) they are mla()'s v70 arithmetic to rounding, the rows' splits being their own 16 slots.
+/// false: not available here (mla_rows_ok), nothing launched
 size_t mla_rows_part_floats(int n_head, int kv_lora);
 bool mla_rows_ok(int kv_lora);
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,

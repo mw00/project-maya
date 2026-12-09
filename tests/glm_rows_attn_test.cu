@@ -1,26 +1,32 @@
 // tests/glm_rows_attn_test.cu - the batched rows' DSA attention and selection (glm_rows.cu, MAYA_GLM_ROWS_ATTN) against
-// the per-row path the rows take without it, on random inputs (needs an NVIDIA GPU of compute capability 8.0+, no model), compared
-// bitwise:
+// the per-row path the rows take without it, on random inputs (needs an NVIDIA GPU of compute capability 7.0+ with the
+// tensor-core attention, no model), compared bitwise on sm_80+:
 //   per row (the reference): gf::mla(q_i, ...) over that row's own latent cache - resident, or a streamed layer's slot
 //     rows after glm_kv_resolve - into its q8_1 output;
 //   batched: gf::mla_q_abs for every row at once, each row's selection resolved into its own slot-cell buffer when its
 //     cache is streamed, gf::mla_attend_rows over all the rows (each its own cache and cells), gf::mla_out for every
 //     row at once.
+// On Volta (sm_70) the reference runs mla_decode_v70, whose splits target the SM count, while the rows kernel fits its
+// partials' 16 slots a row - the same kernels and per-tile arithmetic at different split boundaries, so the online
+// softmax's accumulation order differs and the outputs may differ in their last FP16 / int8 places; there a row whose
+// bytes differ passes as glmd_batch_parity's score rule instead (the dequantized q8_1 rows rel L2 < 3e-3).
 // 2..16 rows, each its own conversation with its own context length (from a few positions, where the selection is
 // every pool, to ~60K), resident and streamed caches mixed, some rows later positions of the row before's conversation
-// (a verify window's rows; streamed: one resolve over the run's cells, as the engine), FP16 rows and INT8 records, and launches of fewer tokens than rows (part_tokens).  And the
+// (a verify window's rows; streamed: one resolve over the run's cells, as the engine), FP16 rows and INT8 records, and launches of fewer tokens than rows (part_tokens);  and the verify window's own batched call (mla_attend_batch: rows of one conversation over its one cache, per-row cells) with the same comparison.  And the
 // rows' selections in one launch (gf::dsa_select_rows) against dsa_select a row, cell for cell; and MAYA_GLM_ROWS_SMALL's
 // pieces: the rows' scores (dsa_score_rows), KV resolves (glm_kv_resolve_rows: each selected cell reads its position's
 // bytes, as glm_kv_resolve's) and the experts' grouping with a thread an entry, against the one-a-row / one-thread
 // kernels.  `--select-mb`: the
 // multi-block selection (MAYA_GLM_DSA_SELECT_MB) gated by a tie-heavy shapes sweep against the one-block kernel;
 // `--select-bench`: the two arms' launch times and out.
+#include "maya/kernels/glmd_fast.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +41,39 @@ namespace k = maya::kernels;
 
 namespace {
 
-int g_fail = 0, g_checks = 0;
+int g_fail = 0, g_checks = 0, g_close = 0;
+bool g_v70 = false;   // (set in main: Volta's rows kernel, compared with the tolerance below)
+
+// the fp16 bits to float (the test's scales and q8_1 d are normal)
+float h2f(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    uint32_t u = sign;
+    if (e > 0 && e < 31) u |= (e - 15 + 127) << 23 | m << 13;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// Volta's comparison (glmd_batch_parity's mla rule): the two q8_1 rows dequantized, rel L2 < kV70Tol
+double g_max_rel = 0.0;
+bool rows_close(const uint8_t* a, const uint8_t* b, size_t bytes) {
+    const glmd::Q81* x = (const glmd::Q81*) a;
+    const glmd::Q81* y = (const glmd::Q81*) b;
+    double diff = 0.0, ref = 0.0;
+    for (size_t i = 0; i < bytes / sizeof(glmd::Q81); ++i) {
+        const float dx = h2f(x[i].d), dy = h2f(y[i].d);
+        for (int j = 0; j < 32; ++j) {
+            const float r = (float) x[i].qs[j] * dx;
+            ref += (double) r * r;
+            const float d = r - (float) y[i].qs[j] * dy;
+            diff += (double) d * d;
+        }
+    }
+    const double rel = std::sqrt(diff) / std::max(std::sqrt(ref), 1e-12);
+    g_max_rel = std::max(g_max_rel, rel);
+    return rel < 3e-3;
+}
+
 
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
@@ -264,6 +302,11 @@ void run(bool q8, int n, int part_tokens, double p_streamed, double p_dup, uint3
         streamed_dup += i > 0 && row_seq[(size_t) i] == row_seq[(size_t) i - 1] && seqs[(size_t) row_seq[(size_t) i]].streamed;
         ++g_checks;
         if (std::memcmp(a.data() + (size_t) i * out_row, b.data() + (size_t) i * out_row, out_row) != 0) {
+            // Volta: the split boundaries differ from mla()'s (the comment up top) - the tolerance instead
+            if (g_v70 && rows_close(a.data() + (size_t) i * out_row, b.data() + (size_t) i * out_row, out_row)) {
+                ++g_close;
+                continue;
+            }
             size_t at = 0;
             while (a[(size_t) i * out_row + at] == b[(size_t) i * out_row + at]) ++at;
             std::fprintf(stderr, "FAIL: %s, %d rows (%d a launch), row %d (context %d, %d cells, %s): differs from "
@@ -279,6 +322,103 @@ void run(bool q8, int n, int part_tokens, double p_streamed, double p_dup, uint3
                 *std::max_element(n_sel.begin(), n_sel.end()), g_fail ? "(failures so far)" : "same");
     for (void* p : {(void*) cells_all, (void*) slot_ref_all, (void*) slot_bat_all, (void*) q, (void*) out_ref, (void*) out_bat, (void*) aq, (void*) actx, (void*) part}) cudaFree(p);
     for (Seq& sq : seqs) free_seq(sq);
+}
+
+// the verify window's batched call (glm_window.cu:608): T rows of ONE conversation over its one cache -
+// mla_attend_batch's geometry (lat shared, cells t * nsm, each row its own n_sel) - against mla() a row, run()'s
+// comparison rule.  Resident, as the window's batched path (kv streaming resolves a token at a time)
+void run_window(bool q8, int n, uint32_t seed, cudaStream_t s, const uint16_t* wk_b, const uint16_t* wv_b) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const int row = q8 ? gf::lat8_rec_bytes(kLora) : kLora * 2;
+    const int ctx = 400 + (int) (u01(rng) * 58000);
+    const int64_t n_blocks = (ctx + kPage - 1) / kPage;
+    const size_t bytes = (size_t) n_blocks * kPage * row;
+    std::vector<uint8_t> h(bytes);
+    for (int64_t p = 0; p < n_blocks * kPage; ++p) {
+        uint8_t* rp = h.data() + (size_t) p * row;
+        if (!q8) {
+            for (int c = 0; c < kLora; ++c) {
+                const uint16_t v = f16(nd(rng) * 0.5f);
+                std::memcpy(rp + 2 * c, &v, 2);
+            }
+        } else {
+            for (int c = 0; c < kLora; ++c) rp[c] = (uint8_t) (int8_t) std::clamp((int) std::lround(nd(rng) * 40.0f), -127, 127);
+            for (int b = 0; b < kLora / 32; ++b) {
+                const uint16_t sc = f16(0.004f + 0.01f * (float) u01(rng));
+                std::memcpy(rp + kLora + 2 * b, &sc, 2);
+            }
+        }
+    }
+    uint8_t* full = dalloc<uint8_t>(bytes);
+    ck(cudaMemcpy(full, h.data(), bytes, cudaMemcpyHostToDevice), "cache");
+    const uint16_t* lat = (const uint16_t*) full;
+    // each row's selection (the window's W.cells: a row of the buffer a token, cell for cell as run()'s)
+    int* cells_all = dalloc<int>((size_t) n * kNSelMax);
+    ck(cudaMemset(cells_all, 0xff, (size_t) n * kNSelMax * sizeof(int)), "padding");
+    std::vector<int> nsel((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        const int n_vis = ctx / kPage;
+        const int top = std::max(1, (int) (u01(rng) * kTopPools) % n_vis + 1);
+        std::uniform_int_distribution<int> any(0, n_vis - 1);
+        std::set<int> seen;
+        std::vector<int> c((size_t) top * kPage + kPage - 1, -1);
+        while ((int) seen.size() < top) {
+            const int pi = any(rng);
+            if (seen.insert(pi).second)
+                for (int j = 0; j < kPage; ++j) c[(size_t) (seen.size() - 1) * kPage + j] = pi * kPage + j;
+        }
+        ck(cudaMemcpy(cells_all + (size_t) i * kNSelMax, c.data(), c.size() * 4, cudaMemcpyHostToDevice), "cells");
+        nsel[(size_t) i] = (int) c.size();
+    }
+    const int64_t qd = (int64_t) kHead * kNope, ad = (int64_t) kHead * kLora;
+    const size_t out_row = (size_t) kHead * kVHead / 32 * 36;
+    float* q = dalloc<float>((size_t) n * qd);
+    {
+        std::vector<float> hq((size_t) n * qd);
+        for (auto& x : hq) x = nd(rng);
+        ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
+    }
+    uint8_t* out_ref = dalloc<uint8_t>((size_t) n * out_row);
+    uint8_t* out_bat = dalloc<uint8_t>((size_t) n * out_row);
+    ck(cudaMemset(out_bat, 0xA5, (size_t) n * out_row), "poison");
+    float* aq = dalloc<float>((size_t) n * ad);
+    float* actx = dalloc<float>((size_t) n * ad);
+    for (int i = 0; i < n; ++i)
+        gf::mla(q + (size_t) i * qd, wk_b, wv_b, lat, cells_all + (size_t) i * kNSelMax, nsel[(size_t) i], kHead,
+                kNope, kLora, kVHead, out_ref + (size_t) i * out_row, s, q8);
+    gf::mla_q_abs(q, qd, wk_b, kHead, kNope, kLora, n, aq, ad, s);
+    if (!gf::mla_attend_batch(aq, ad, lat, cells_all, kNSelMax, nsel.data(), n, kHead, kNope, kLora, actx, ad, s, q8)) {
+        std::fprintf(stderr, "FAIL: window of %d rows: mla_attend_batch is not available\n", n);
+        ++g_fail;
+        return;
+    }
+    gf::mla_out(actx, ad, wv_b, kHead, kLora, kVHead, n, out_bat, (int64_t) out_row, s);
+    ck(cudaStreamSynchronize(s), "window");
+    ck(cudaGetLastError(), "kernels");
+    std::vector<uint8_t> a((size_t) n * out_row), b((size_t) n * out_row);
+    ck(cudaMemcpy(a.data(), out_ref, a.size(), cudaMemcpyDeviceToHost), "out ref");
+    ck(cudaMemcpy(b.data(), out_bat, b.size(), cudaMemcpyDeviceToHost), "out bat");
+    int close = 0;
+    for (int i = 0; i < n; ++i) {
+        ++g_checks;
+        if (std::memcmp(a.data() + (size_t) i * out_row, b.data() + (size_t) i * out_row, out_row) != 0) {
+            if (g_v70 && rows_close(a.data() + (size_t) i * out_row, b.data() + (size_t) i * out_row, out_row)) {
+                ++g_close;
+                ++close;
+                continue;
+            }
+            std::fprintf(stderr, "FAIL: %s window, %d rows: row %d (%d cells) differs from mla()\n", q8 ? "int8" : "fp16",
+                         n, i, nsel[(size_t) i]);
+            ++g_fail;
+        }
+    }
+    std::printf("  %s window %2d rows, one cache: cells %d..%d - %s\n", q8 ? "int8" : "fp16", n,
+                *std::min_element(nsel.begin(), nsel.end()), *std::max_element(nsel.begin(), nsel.end()),
+                g_fail ? "(failures so far)" : "same");
+    for (void* p : {(void*) full, (void*) cells_all, (void*) q, (void*) out_ref, (void*) out_bat, (void*) aq,
+                    (void*) actx}) cudaFree(p);
 }
 
 // the rows' selection in one launch (gf::dsa_select_rows) against dsa_select a row: n rows of random scores (ties
@@ -672,6 +812,7 @@ int main(int argc, char** argv) {
         std::printf("glm_rows_attn_test: SKIP - no tensor-core attention on %s (sm_%d%d)\n", pr.name, pr.major, pr.minor);
         return 0;
     }
+    g_v70 = pr.major == 7 && pr.minor < 5;   // (the rows' v70 kernel: the tolerance below)
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(777);
@@ -685,7 +826,8 @@ int main(int argc, char** argv) {
         for (auto& x : w) x = bf16(nd(rng) * 0.05f);
         ck(cudaMemcpy(wv_b, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "wv_b");
     }
-    std::printf("glm_rows_attn_test on %s: the rows' attention in one launch against mla() a row, bitwise\n", pr.name);
+    std::printf("glm_rows_attn_test on %s: the rows' attention in one launch against mla() a row, %s\n", pr.name,
+                g_v70 ? "rel L2 < 3e-3 (Volta's splits differ from mla()'s)" : "bitwise");
     uint32_t seed = 1;
     for (const bool q8 : {false, true})
         for (const int n : {2, 3, 4, 5, 7, 8, 9, 12, 16})
@@ -707,6 +849,9 @@ int main(int argc, char** argv) {
         f0 = g_fail;
     };
     verdict("the attention of 2..16 rows in one launch");
+    for (const bool q8 : {false, true})
+        for (const int n : {2, 3, 4, 8}) run_window(q8, n, 2100 + (uint32_t) (n + (q8 ? 100 : 0)), s, wk_b, wv_b);
+    verdict("the verify window's batched attention (rows of one conversation, one cache)");
     for (const int n : {1, 2, 4, 7, 8, 16}) run_select(n, 900 + (uint32_t) n, s);
     verdict("selections of 1..16 rows in one launch");
     run_select_shapes(700, s);
@@ -725,6 +870,9 @@ int main(int argc, char** argv) {
         std::printf("glm_rows_attn_test: FAILED (%d failed checks, %d cases)\n", g_fail, g_checks);
         return 1;
     }
+    if (g_close)
+        std::printf("glm_rows_attn_test: %d rows bitwise, %d within the Volta tolerance, worst rel L2 %.2e\n",
+                    g_checks - g_close, g_close, g_max_rel);
     std::printf("glm_rows_attn_test: OK (%d rows, each mla()'s bytes)\n", g_checks);
     return 0;
 }

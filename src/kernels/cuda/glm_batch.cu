@@ -1311,6 +1311,218 @@ __global__ void __launch_bounds__(128) mla_dec_combine_kernel(const float* __res
     ctx[(size_t) KV * h + c] = acc * invL;
 }
 
+// the batched rows' v70 attention (glmf's mla_attend_rows on Volta): a row's partial slots, as glm_fast's MLA_NC, so
+// the rows' partials buffer (mla_rows_part_floats) is this kernel's own
+constexpr int kV7NC = 16;
+// a row's cells a slot: whole 32-cell tiles, at most kV7NC slots - a function of the row's cell count alone, so a row's
+// sums are the same whichever rows share its launch (mla_cblk's rule, the v70 tile instead of the mma chunk)
+__host__ __device__ __forceinline__ int v7_rblk(int n_sel) {
+    const int tiles = (n_sel + T2_C - 1) / T2_C;
+    return T2_C * max(1, (tiles + kV7NC - 1) / kV7NC);   // (the CUDA max: std::max miscompiles on the device)
+}
+// a launch's rows, as glm_fast's MlaToks: each row's own cell count, latent cache and selected cells (rows of different
+// conversations: a streamed layer's slot rows)
+constexpr int kV7RTok = 8;   // as glmf::kMlaTokMax
+struct MlaV7Rows {
+    int n_sel[kV7RTok];
+    const uint16_t* lat[kV7RTok];
+    const int* cells[kV7RTok];
+};
+// mla_attn_v70_kernel<true>'s arithmetic with the row axis of glm_fast's mla_split_mma_kernel: a block (slot, 32 heads,
+// row) over that row's cells [blockIdx.x * rblk, + rblk), its partial to part[(row * kV7NC + slot)][head] (the rows'
+// layout glm_fast.cu merges), merged by mla_dec_combine_rows_v70 below
+__global__ void __launch_bounds__(256, 1) mla_attn_rows_v70_kernel(const float* __restrict__ q_abs, int64_t q_stride,
+                                                                   MlaV7Rows rt, int n_head, float scale,
+                                                                   float* __restrict__ part, bool q8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // Pascal (sm_6x): no tensor cores - the rows' v70 path runs on Volta only
+#else
+    using namespace nvcuda;
+    constexpr int KV = 512, RPT = T2_C * (KV / 8) / 256;   // a tile's 16-byte row pieces a thread
+    static_assert(T2_H == 32 && T2_C == 32 && T2_KP == 2 && T2_TPH == 8 && T2_CPT == 4, "the v70 roles assume tc2's tiles");
+    extern __shared__ __align__(128) unsigned char v7_sm[];
+    __half* sq = (__half*) v7_sm;                           // T2_H x T2_LD
+    __half* srow = sq + T2_H * T2_LD;                       // T2_C x T2_LD
+    float* spart = (float*) (srow + T2_C * T2_LD);          // T2_KP x T2_H x T2_C
+    __half* sp16 = (__half*) (spart + T2_KP * T2_H * T2_C); // T2_H x T2_CP
+    float* sm = (float*) (sp16 + T2_H * T2_CP);             // T2_H max
+    float* sl = sm + T2_H;                                  // T2_H sums
+    float* sc = sl + T2_H;                                  // T2_H this tile's rescale
+    __shared__ int s_cell[T2_C];
+    const int tk = blockIdx.z, h0 = blockIdx.y * T2_H, tid = threadIdx.x, wp = tid >> 5, L = tid & 31;
+    const int n_sel = rt.n_sel[tk], cblk = v7_rblk(n_sel);
+    // the cells [cb0, ns) of this row: the slot's
+    const int cb0 = blockIdx.x * cblk;
+    if (cb0 >= n_sel) return;   // (an empty slot: the combine reads only this row's n_chunks slots)
+    const int ns = min(n_sel, cb0 + cblk);
+    const int* cl = rt.cells[tk];
+    const uint16_t* lat = rt.lat[tk];
+    const float* qa = q_abs + (size_t) tk * q_stride + (size_t) h0 * KV;
+    for (int i = tid; i < T2_H * KV; i += 256) sq[(i / KV) * T2_LD + i % KV] = __float2half_rn(qa[i]);
+    if (tid < T2_H) {
+        sm[tid] = -INFINITY;
+        sl[tid] = 0.0f;
+    }
+    // Q.K^T roles (tc2's): score tile (st_r, st_c), k-part kp
+    const int st_c = wp & 1, st_r = (wp >> 1) & 1, kp = wp >> 2;
+    // softmax roles: head hh, its columns c0 .. c0 + 3
+    const int hh = tid / T2_TPH, c0 = (tid % T2_TPH) * T2_CPT;
+    // P.V roles: the warp's 16 heads (pr) and 128 dims (cbase); the lane's quad pair (rb, cb), j, hi
+    const int pr = wp & 1, cbase = (wp >> 1) * 128;
+    const int j = L & 3, hi = L >> 4, qp = (L >> 2) & 3, rb = qp & 1, cb = qp >> 1;
+    const int ra = 8 * rb + (L & 1) + 4 * hi;   // the lane's accumulator rows ra, ra + 2 of the warp's 16
+    float o[8][8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[g][i] = 0.0f;
+    uint4 pre[RPT];
+    const auto fetch = [&](int i0) {
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            const int cell = i0 + rr < ns ? cl[i0 + rr] : -1;
+            pre[r] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                     : q8      ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
+                               : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+        }
+    };
+    if (ns > cb0) fetch(cb0);
+    for (int i0 = cb0; i0 < ns; i0 += T2_C) {
+        __syncthreads();   // (the last tile's P.V has read srow and sp16)
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            *(uint4*) (srow + rr * T2_LD + c8 * 8) = pre[r];
+        }
+        if (tid < T2_C) s_cell[tid] = i0 + tid < ns ? cl[i0 + tid] : -1;
+        __syncthreads();
+        if (i0 + T2_C < ns) fetch(i0 + T2_C);   // in flight while this tile computes
+        {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+            wmma::fill_fragment(sacc, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < T2_KW; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, sq + st_r * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::load_matrix_sync(fb, srow + st_c * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::mma_sync(sacc, fa, fb, sacc);
+            }
+            wmma::store_matrix_sync(spart + kp * T2_H * T2_C + st_r * 16 * T2_C + st_c * 16, sacc, T2_C,
+                                    wmma::mem_row_major);
+        }
+        __syncthreads();
+        {
+            float sv[T2_CPT];
+            float mt = -INFINITY;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const int c = c0 + jj;
+                const float v = spart[hh * T2_C + c] + spart[T2_H * T2_C + hh * T2_C + c];
+                sv[jj] = s_cell[c] >= 0 ? v * scale : -INFINITY;
+                mt = fmaxf(mt, sv[jj]);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, x));
+            const float mo = sm[hh], mn = fmaxf(mo, mt);
+            float ps = 0.0f;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const float p = sv[jj] > -INFINITY ? expf(sv[jj] - mn) : 0.0f;
+                ps += p;
+                sp16[hh * T2_CP + c0 + jj] = __float2half_rn(p);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, x);
+            __syncwarp();
+            if (tid % T2_TPH == 0) {
+                const float corr = mo > -INFINITY ? expf(mo - mn) : 0.0f;
+                sl[hh] = sl[hh] * corr + ps;
+                sm[hh] = mn;
+                sc[hh] = corr;
+            }
+        }
+        __syncthreads();
+        // O = O * corr + P V: A = P's row (16 pr +) 8 rb + j + 4 hi, cells 4 st ..; B (.row) = the latent row 4 st + j,
+        // dims cbase + 16 g + 8 cb + 4 hi ..
+        {
+            const float k0 = sc[pr * 16 + ra], k1 = sc[pr * 16 + ra + 2];
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[g][i] *= ((i >> 1) & 1) ? k1 : k0;
+#pragma unroll
+            for (int st = 0; st < T2_C / 4; ++st) {
+                const uint2 a = *(const uint2*) (sp16 + (pr * 16 + 8 * rb + j + 4 * hi) * T2_CP + 4 * st);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint2 b = *(const uint2*) (srow + (4 * st + j) * T2_LD + cbase + 16 * g + 8 * cb + 4 * hi);
+                    v7_mma884rr(o[g], a.x, a.y, b.x, b.y);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // the slot's partial: the context as summed (unnormalised), then each head's max and sum - part's rows layout
+    // (row * kV7NC + slot) * n_head + head, as glm_fast's mla_split_mma_kernel writes it
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int hl = pr * 16 + ra + 2 * x;
+        float* orow = part + (((size_t) tk * kV7NC + blockIdx.x) * n_head + h0 + hl) * (KV + 2) + cbase;
+#pragma unroll
+        for (int g = 0; g < 8; ++g)
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                if (((i >> 1) & 1) != x) continue;
+                orow[16 * g + 8 * cb + (i & 4) + (L & 2)] = o[g][i];
+                orow[16 * g + 8 * cb + (i & 4) + (L & 2) + 1] = o[g][i + 1];
+            }
+    }
+    if (tid < T2_H) {
+        float* ph = part + (((size_t) tk * kV7NC + blockIdx.x) * n_head + h0 + tid) * (KV + 2);
+        ph[KV] = sm[tid];
+        ph[KV + 1] = sl[tid];
+    }
+#endif
+}
+
+// the rows' merge (mla_dec_combine_kernel with the row axis): a block per (head, 128 columns, row), this row's
+// slots' weights once into shared memory, then one coalesced pass over them; ctx = sum w O / sum w l
+__global__ void __launch_bounds__(128) mla_dec_combine_rows_v70(const float* __restrict__ part, MlaV7Rows rt, int n_head,
+                                                                float* __restrict__ ctx, int64_t ctx_stride) {
+    constexpr int KV = 512;
+    __shared__ float s_w[64];
+    __shared__ float s_L;
+    const int h = blockIdx.x, tk = blockIdx.z, tid = threadIdx.x;
+    const int n_split = (rt.n_sel[tk] + v7_rblk(rt.n_sel[tk]) - 1) / v7_rblk(rt.n_sel[tk]);
+    const size_t st = (size_t) n_head * (KV + 2);
+    const float* ph = part + (size_t) tk * kV7NC * st + (size_t) h * (KV + 2);
+    if (tid < 32) {
+        float M = -INFINITY;
+        for (int b = tid; b < n_split; b += 32) M = fmaxf(M, ph[b * st + KV]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+        float Lsum = 0.0f;
+        for (int b = tid; b < n_split; b += 32) {
+            const float mb = ph[b * st + KV];
+            const float w = mb == -INFINITY ? 0.0f : expf(mb - M);
+            s_w[b] = w;
+            Lsum += w * ph[b * st + KV + 1];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) Lsum += __shfl_xor_sync(0xffffffffu, Lsum, o);
+        if (tid == 0) s_L = Lsum;
+    }
+    __syncthreads();
+    const float invL = s_L > 0.0f ? 1.0f / s_L : 0.0f;
+    const int c = blockIdx.y * 128 + tid;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int b = 0; b < n_split; ++b) acc += s_w[b] * ph[b * st + c];
+    ctx[(size_t) tk * ctx_stride + (size_t) KV * h + c] = acc * invL;
+}
+
 // The same tensor-core attention with the context O in the wmma accumulator registers (four 16-wide column tiles a
 // warp) instead of shared memory: 58368 bytes a block, so Turing (64 KB) runs it - by @dummerjindabin (#10).  The
 // per-chunk rescale multiplies the fragments' elements by their rows, which assumes the sm_75+ accumulator layout
@@ -2811,6 +3023,79 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
     mla_attn_v70_kernel<true><<<dim3((unsigned) n_split, (unsigned) groups), 256, kV7Smem, s>>>(
         q_abs, lat, cells, nullptr, n_sel, n_head, scale, ctx, lat_q8, cblk, part);
     mla_dec_combine_kernel<<<dim3((unsigned) n_head, (unsigned) (kv_lora / 128)), 128, 0, s>>>(part, n_split, n_head, ctx);
+    return true;
+#endif
+}
+
+// whether the rows' v70 attention runs on this device (Volta sm_70/sm_72, the kernel's shared memory); the device
+// check once, shared by mla_rows_v70_ok and mla_attend_rows_v70 (as mla_decode_v70's ok[16])
+#if !defined(MAYA_USE_HIP)
+static bool v70_rows_ready(int dev) {
+    static int ok[16] = {};
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        ok[dev] = major == 7 && minor < 5 &&
+                          cudaFuncSetAttribute(mla_attn_rows_v70_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               (int) kV7Smem) == cudaSuccess
+                      ? 1
+                      : -1;
+        cudaGetLastError();
+        if (ok[dev] == 1)
+            std::fprintf(stderr, "glm_batch: CUDA%d the rows' attention: the split one-pass kernel (mma.m8n8k4)\n", dev);
+    }
+    return ok[dev] == 1;
+}
+#endif
+
+// glmf's mla_rows_ok's Volta tier: this device runs mla_attend_rows_v70 (sm_70, kv_lora 512, the opt-outs as
+// mla_decode_v70's: MAYA_GLM_MLA_V70=0 keeps the rows per-row)
+bool mla_rows_v70_ok(int kv_lora) {
+#if defined(MAYA_USE_HIP)
+    (void) kv_lora;
+    return false;   // (Volta only)
+#else
+    static const bool want = [] {
+        const char* v = getenv("MAYA_GLM_MLA_V70");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!want || kv_lora != 512) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 16) return false;
+    return v70_rows_ready(dev);
+#endif
+}
+
+// the batched rows' attention on Volta (glmf::mla_attend_rows's second tier, as mla_split_attend's): up to kV7RTok
+// rows a launch, each its own latents and cells, at most kV7NC splits a row into the caller's part
+// (mla_rows_part_floats a token) and the merge into ctx.  The arithmetic is mla_decode_v70's per tile; a row's
+// splits are its own 16 slots (mla_decode_v70 targets the SM count), so its sums match mla()'s only to rounding
+bool mla_attend_rows_v70(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
+                         const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
+                         float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
+#if defined(MAYA_USE_HIP)
+    (void) q_abs, (void) q_stride, (void) lat, (void) cells, (void) n_sel, (void) T, (void) n_head, (void) qk_nope;
+    (void) kv_lora, (void) ctx, (void) ctx_stride, (void) part, (void) part_tokens, (void) s, (void) lat_q8;
+    return false;   // (Volta only)
+#else
+    if (T < 1 || n_head % T2_H != 0 || part == nullptr || part_tokens < 1 || !mla_rows_v70_ok(kv_lora)) return false;
+    const int G = std::max(1, std::min(part_tokens, kV7RTok));
+    const float scale = 1.0f / std::sqrt((float) qk_nope);   // (mla_split_attend's v70 tier's scale)
+    for (int t0 = 0; t0 < T; t0 += G) {
+        const int nt = std::min(G, T - t0);
+        MlaV7Rows rt{};
+        for (int i = 0; i < nt; ++i) {
+            rt.n_sel[i] = n_sel[t0 + i];
+            rt.lat[i] = lat[t0 + i];
+            rt.cells[i] = cells[t0 + i];
+        }
+        mla_attn_rows_v70_kernel<<<dim3((unsigned) kV7NC, (unsigned) (n_head / T2_H), (unsigned) nt), 256, kV7Smem, s>>>(
+            q_abs + (size_t) t0 * q_stride, q_stride, rt, n_head, scale, part, lat_q8);
+        mla_dec_combine_rows_v70<<<dim3((unsigned) n_head, (unsigned) (kv_lora / 128), (unsigned) nt), 128, 0, s>>>(
+            part, rt, n_head, ctx + (size_t) t0 * ctx_stride, ctx_stride);
+    }
     return true;
 #endif
 }
