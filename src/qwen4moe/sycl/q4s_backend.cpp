@@ -356,18 +356,11 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_fb_check(q);
                 q4s_decode_fast_check(q);
                 q4s_dec_mm_check(q);
-                q4s_fitq_check(q);
-                q4s_k2_dec_check(q);
             });
-            q4_gpu_caps c = info(d).caps;
-            if (q4_fitq_tc_min_t_env() == 0 && q4s_fitq_xmx_ready(q, &c)) {
-                // INT8 XMX 8x16x32 computes 16 tokens per B-tile; cross over above half a tile (8)
-                // unless MAYA_Q4_FITQ_TC_MIN_T overrides it.
-                c.fitq_tc_min_t = 8;
-            }
-            caps_.push_back(c);
-            q4s_run("kernel checks", [&] { q4s_k2_xmx_check(q, &caps_.back()); });
+            caps_.push_back(info(d).caps);
         }
+        fitq_checked_.assign((size_t) n_devices(), 0u);
+        k2_checked_.assign((size_t) n_devices(), 0u);
     }
     ~q4s_ops() override {
         for (size_t d = 0; d < q8_.size(); ++d) {
@@ -390,8 +383,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const char * k2s = std::getenv("MAYA_Q4_GPU_KERNELS2_STATS");
         if (k2s != nullptr && std::atoi(k2s) != 0) {
-            std::fprintf(stderr, "maya-qwen4moe: SYCL kernels2=%s launches=%" PRIu64 "\n",
-                         k2_ever_on_ ? "on" : "off", k2_launches_);
+            std::fprintf(stderr,
+                         "maya-qwen4moe: SYCL kernels2=%s launches=%" PRIu64 " fitq_checks=%u k2_checks=%u\n",
+                         k2_ever_on_ ? "on" : "off", k2_launches_, fitq_checks_done_, k2_checks_done_);
             std::fflush(stderr);
         }
     }
@@ -405,6 +399,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void set_kernels2(bool on) override {
         kernels2_ = on;
         k2_ever_on_ |= on;
+        if (on) {
+            ensure_k2_checked();
+        }
     }
     uint64_t kernels2_launches() const override { return k2_launches_; }
     void sync(const q4_launch & l) override {
@@ -427,6 +424,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void reserve_fitq(int dev, uint64_t floats) override {
+        ensure_fitq_checked(dev);
         if ((size_t) dev >= fitq_.size()) {
             fitq_.resize((size_t) dev + 1, nullptr);
             fitq_n_.resize((size_t) dev + 1, 0);
@@ -455,6 +453,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         sycl::queue & q = queue(l);
         if (a.w.type == q4::T_FITQ) {
+            ensure_fitq_checked(l.dev);
             pf_x_valid_ = false;
             pf_span sp(q, a.tiles != nullptr ? PF_GEMM_GROUP : (a.T > 8 ? PF_GEMM : PF_GEMV));
             q4s_run("fitq_mm", [&] {
@@ -487,6 +486,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                             return;
                         }
                     }
+                    ensure_k2_checked(l.dev);
                     q4s_k2_dec_i8g128(q, a, &gpu_caps(l.dev));
                     return;
                 }
@@ -556,6 +556,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_x_valid_ = false;
         pf_span sp_v(q, PF_GEMV);
         if (q4s_k2_dec_i8g128_supported(a)) {
+            ensure_k2_checked(l.dev);
             if (kernels2_) {
                 ++k2_launches_;
             }
@@ -676,6 +677,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                         }
                         for (int i = 0; i < n; ++i) {
                             if (a[i].w.type == q4::T_I8G128) {
+                                ensure_k2_checked(l.dev);
                                 q4s_k2_dec_i8g128(q, a[i], &gpu_caps(l.dev));
                             } else {
                                 q4s_xmx_gemm(q, a[i]);
@@ -687,6 +689,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
         }
         if (q4s_k2_dec_i8g128_multi_supported(a, n)) {
+            ensure_k2_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
             if (kernels2_) {
@@ -863,6 +866,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
         if ((down.w.type == q4::T_I8G128 || (kernels2_ && fast_ && down.w.type == q4::T_BF16)) &&
             q4s_k2_shexp_down_swiglu_supported(down, shgu, ld_shgu)) {
+            ensure_k2_checked(l.dev);
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
             if (kernels2_) {
@@ -915,6 +919,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
             if (q4a_moe_gu_type(a) == q4::T_FITQ) {
+                ensure_fitq_checked(l.dev);
                 const bool          use_fast = fitq_fast_ && fast_;
                 const q4_gpu_caps & gc       = gpu_caps(l.dev);
                 const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_embd, 2 * a.n_ff, use_fast, &gc);
@@ -987,6 +992,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
             if (a.down.type == q4::T_FITQ) {
+                ensure_fitq_checked(l.dev);
                 const bool          use_fast = fitq_fast_ && fast_;
                 const q4_gpu_caps & gc       = gpu_caps(l.dev);
                 const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_ff, a.n_embd, use_fast, &gc);
@@ -1131,6 +1137,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const bool     mr = q4a_moe_merged(a);
         const q4_wdesc w  = mr ? a.gate_up : a.gate;
+        if (w.n_in <= 0 || (w.n_in % 32) != 0 || a.down.n_in <= 0 || (a.down.n_in % 32) != 0) {
+            return false;
+        }
         if (!q4s_moevf_supported(w.type, w.row_bytes) || !q4s_moevf_supported(a.down.type, a.down.row_bytes)) {
             return false;
         }
@@ -1201,7 +1210,42 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
     bool                  kernels2_     = false;  // MAYA_Q4_GPU_KERNELS2 (auto: FITQ only; off for GGUF)
     bool                  k2_ever_on_   = false;  // true if kernels2 was enabled on any step
-    uint64_t              k2_launches_  = 0;      // count of kernels2 launches (for GGUF isolation verification)
+    uint64_t              k2_launches_      = 0;      // count of kernels2 launches (for GGUF isolation verification)
+    uint32_t              fitq_checks_done_ = 0;      // number of devices that ran lazy FITQ kernel checks
+    uint32_t              k2_checks_done_   = 0;      // number of devices that ran lazy kernels2 kernel checks
+    std::vector<uint8_t>  fitq_checked_;
+    std::vector<uint8_t>  k2_checked_;
+
+    void ensure_fitq_checked(int dev) {
+        if (dev < 0 || (size_t) dev >= fitq_checked_.size() || fitq_checked_[(size_t) dev]) {
+            return;
+        }
+        sycl::queue & q = queue(q4_launch{dev, q4_queue_compute});
+        q4s_run("fitq kernel checks", [&] { q4s_fitq_check(q); });
+        if (q4_fitq_tc_min_t_env() == 0 && q4s_fitq_xmx_ready(q, &caps_[(size_t) dev])) {
+            // INT8 XMX 8x16x32 computes 16 tokens per B-tile; cross over above half a tile (8)
+            // unless MAYA_Q4_FITQ_TC_MIN_T overrides it.
+            caps_[(size_t) dev].fitq_tc_min_t = 8;
+        }
+        fitq_checked_[(size_t) dev] = 1u;
+        ++fitq_checks_done_;
+    }
+
+    void ensure_k2_checked(int dev = -1) {
+        const int d0 = dev >= 0 ? dev : 0;
+        const int d1 = dev >= 0 ? std::min(dev + 1, n_devices()) : n_devices();
+        for (int d = d0; d < d1; ++d) {
+            if (!k2_checked_[(size_t) d]) {
+                sycl::queue & q = queue(q4_launch{d, q4_queue_compute});
+                q4s_run("kernels2 kernel checks", [&] {
+                    q4s_k2_dec_check(q);
+                    q4s_k2_xmx_check(q, &caps_[(size_t) d]);
+                });
+                k2_checked_[(size_t) d] = 1u;
+                ++k2_checks_done_;
+            }
+        }
+    }
     uint32_t              fast_cls_     = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
     uint32_t              prec2_       = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2
     // Fast A8 dp4a / INT8 XMX path for FITQ 1.0 (on by default when not --repeatable; 0 forces canonical FP32).

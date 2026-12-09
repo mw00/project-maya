@@ -262,10 +262,27 @@ std::string cal_host_key(const std::string & gpu, const std::string & driver) {
     return b;
 }
 
-std::string cal_model_key(const std::string & path) {
+std::string cal_model_key(const std::string & given) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    const uintmax_t bytes = std::filesystem::file_size(std::filesystem::u8path(path), ec);
-    const auto      u8    = std::filesystem::u8path(path).filename().u8string();  // (std::u8string under C++20)
+    // A model named by its folder (FITQ: the folder holds one *.fitq file) is keyed on that file: a folder has no
+    // size of its own, and the file is what a new download replaces.
+    std::string path = given;
+    if (fs::is_directory(fs::u8path(given), ec)) {
+        std::vector<fs::path> found;
+        for (fs::directory_iterator it(fs::u8path(given), ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".fitq" && it->is_regular_file(ec)) {
+                found.push_back(it->path());
+            }
+        }
+        if (found.size() == 1) {
+            const auto f8 = found[0].u8string();
+            path          = std::string(f8.begin(), f8.end());
+        }
+    }
+    ec.clear();
+    const uintmax_t bytes = fs::file_size(fs::u8path(path), ec);
+    const auto      u8    = fs::u8path(path).filename().u8string();  // (std::u8string under C++20)
     const std::string name(u8.begin(), u8.end());
     return slug(name) + ":" + std::to_string((unsigned long long) (ec ? 0 : bytes));
 }

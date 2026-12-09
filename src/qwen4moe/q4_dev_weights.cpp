@@ -748,6 +748,18 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
     // ---- each tensor's device and device bytes
     p.dev_bytes.assign((size_t) n_dev, 0);
+    // (opt.expert_tables_partial) the devices that hold a layer with an expert outside VRAM
+    std::vector<uint8_t> dev_partial((size_t) n_dev, 0);
+    if (opt.expert_tables_partial) {
+        for (uint32_t il = 0; il < p.n_planned; ++il) {
+            for (q4w_tier tr : p.host.layers[il].expert_tier) {
+                if (tr != q4w_tier::vram) {
+                    dev_partial[(size_t) p.layer_dev[il]] = 1;
+                    break;
+                }
+            }
+        }
+    }
     for (q4w_tensor & e : p.tensors) {
         if (e.kind == q4w_kind::host) {
             e.dev = -1;
@@ -784,7 +796,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
             e.bytes = res_exact;
-            e.slots = e.is_fitq() || opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
+            e.slots = e.is_fitq() || opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc ||
+                      dev_partial[(size_t) e.dev] != 0;
             if (e.slots) {
                 // per-expert slots and a table of their pointers (plus FITQ metadata if applicable)
                 p.dev_bytes[(size_t) e.dev] +=
@@ -1036,10 +1049,89 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         }
         // the matrices: the file's bytes, unchanged (2-D T_FITQ spans deduplicated per device for split views)
         std::unordered_map<const uint8_t *, uint8_t *> fitq_span_dev;
-        const uint64_t dev_max_alloc =
-            (!p.max_alloc.empty() && (size_t) d < p.max_alloc.size() && p.max_alloc[(size_t) d] > 0)
-                ? p.max_alloc[(size_t) d]
-                : (1ull << 30);
+        // Every matrix, every resident expert and every expert pointer table of the device is packed into slabs, each
+        // item at its own 256-byte-aligned address inside one. One allocation an item is what the plan counted only
+        // if the device gave out exactly the bytes asked for: a device allocator rounds every allocation up to its
+        // own granule (2 MiB on CUDA), and over hundreds of dense matrices and tables, or tens of thousands of
+        // experts just above a granule (a Q8_0 expert matrix of 1.0625 MiB took 2 MiB), the card held hundreds of MiB
+        // to gigabytes more than p.dev_bytes. Packed, it holds what the plan counted, whatever the granule.
+        // A slab is at most the device's largest allocation (the plan's, the capability record's); a device that
+        // names none gets slabs of a sixteenth of its memory, so that one still finds room on a card other programs
+        // have fragmented and sixteen granules are the most the rounding can add; with no figure at all, one slab.
+        struct slab_item {
+            uint8_t ** out_u8 = nullptr;
+            void **    out_v  = nullptr;
+            uint64_t   need   = 0;
+        };
+        std::vector<slab_item> items;
+        {
+            std::unordered_map<const uint8_t *, int> span_seen;
+            for (q4w_tensor & e : p.tensors) {
+                if (e.kind != q4w_kind::raw || e.dev != d) {
+                    continue;
+                }
+                if (!e.experts) {
+                    if (e.is_fitq()) {
+                        const q4::fitq_matrix_desc & md = e.t->fq->slice(0);
+                        if (span_seen.emplace(md.span_base, 1).second) {
+                            items.push_back({&e.dptr, nullptr, round_up(md.span_bytes == 0 ? 1 : md.span_bytes, k_align)});
+                        }
+                        continue;
+                    }
+                    items.push_back({&e.dptr, nullptr, round_up(e.bytes == 0 ? 1 : e.bytes, k_align)});
+                    continue;
+                }
+                if (!e.slots) {  // every expert resident, one item
+                    items.push_back({&e.dptr, nullptr, round_up(e.bytes == 0 ? 1 : e.bytes, k_align)});
+                    continue;
+                }
+                const q4w_layer & L        = p.host.layers[(size_t) e.layer];
+                const size_t      n_expert = L.expert_tier.size();
+                e.expert_ptrs.assign(n_expert, nullptr);
+                for (size_t x = 0; x < n_expert; ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram) {
+                        const uint64_t sb = e.expert_size(x);
+                        items.push_back({&e.expert_ptrs[x], nullptr, round_up(sb == 0 ? 1 : sb, k_align)});
+                    }
+                }
+                const uint64_t tab = round_up(8 * (uint64_t) n_expert == 0 ? 1 : 8 * (uint64_t) n_expert, k_align);
+                items.push_back({nullptr, &e.dtable, tab});
+                if (e.is_fitq()) {
+                    items.push_back({nullptr, &e.lane_dtable, tab});
+                }
+            }
+            const q4_dev_info di       = ops.info(d);
+            uint64_t          slab_cap = (!p.max_alloc.empty() && (size_t) d < p.max_alloc.size()) ? p.max_alloc[(size_t) d] : 0;
+            if (di.max_alloc > 0) {
+                slab_cap = slab_cap > 0 ? std::min<uint64_t>(slab_cap, di.max_alloc) : di.max_alloc;
+            }
+            if (slab_cap == 0) {
+                slab_cap = di.mem_total > 0 ? di.mem_total / 16 : UINT64_MAX;
+            }
+            for (size_t i = 0; i < items.size();) {
+                uint64_t slab_bytes = 0;
+                size_t   j          = i;
+                while (j < items.size()) {
+                    if (j > i && (items[j].need > slab_cap || slab_bytes > slab_cap - items[j].need)) {
+                        break;
+                    }
+                    slab_bytes += items[j].need;
+                    ++j;
+                }
+                uint8_t * slab = take(d, slab_bytes);
+                uint64_t  off  = 0;
+                for (size_t k = i; k < j; ++k) {
+                    if (items[k].out_u8 != nullptr) {
+                        *items[k].out_u8 = slab + off;
+                    }
+                    if (items[k].out_v != nullptr) {
+                        *items[k].out_v = slab + off;
+                    }
+                    off += items[k].need;
+                }
+                i = j;
+            }
+        }
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
                 continue;
@@ -1051,7 +1143,6 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     if (it != fitq_span_dev.end()) {
                         e.dptr = it->second;
                     } else {
-                        e.dptr = take(d, md.span_bytes);
                         st.put(e.dptr, md.span_base, md.span_bytes);
                         fitq_span_dev.emplace(md.span_base, e.dptr);
                     }
@@ -1122,72 +1213,29 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                             th.join();
                         }
                     }
-                    e.dptr = take(d, e.bytes);
                     st.put(e.dptr, qbuf.data(), e.bytes);
                     continue;
                 }
-                e.dptr = take(d, e.bytes);
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
             }
             const q4w_layer & L        = p.host.layers[(size_t) e.layer];
             const size_t      n_expert = L.expert_tier.size();
-            if (!e.slots) {  // every expert resident, in one allocation
-                e.dptr = take(d, e.bytes);
+            if (!e.slots) {  // every expert resident, one item
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
             }
-            e.expert_ptrs.assign(n_expert, nullptr);
-            {
-                // The resident experts of a tensor are packed into contiguous allocations of at most dev_max_alloc,
-                // each expert at its own aligned address inside one. One allocation an expert would be what the
-                // plan counted only if the device gave out exactly the bytes asked for; a device allocator rounds
-                // every allocation up to its own granule, and an expert just above a granule then takes up to twice
-                // its size (a Q8_0 expert matrix of 1.0625 MiB took 2 MiB a piece: tens of thousands of them ran a
-                // card out of memory that the plan had filled only to its budget). Packed, the device holds what
-                // the plan counted, whatever the granule. FITQ experts (variable spans) and GGUF experts (one size)
-                // go the same way.
-                const uint64_t chunk_lim = std::max<uint64_t>(dev_max_alloc, e.max_expert_bytes());
-                size_t         x         = 0;
-                while (x < n_expert) {
-                    if (L.expert_tier[x] != q4w_tier::vram) {
-                        ++x;
-                        continue;
-                    }
-                    uint64_t chunk_sz = 0;
-                    size_t   x1       = x;
-                    while (x1 < n_expert) {
-                        if (L.expert_tier[x1] == q4w_tier::vram) {
-                            const uint64_t sb = round_up(e.expert_size(x1), k_align);
-                            if (chunk_sz > 0 && chunk_sz + sb > chunk_lim) {
-                                break;
-                            }
-                            chunk_sz += sb;
-                        }
-                        ++x1;
-                    }
-                    uint8_t * base = take(d, chunk_sz);
-                    uint64_t  off  = 0;
-                    for (size_t k = x; k < x1; ++k) {
-                        if (L.expert_tier[k] != q4w_tier::vram) {
-                            continue;
-                        }
-                        const uint64_t sb = e.expert_size(k);
-                        e.expert_ptrs[k]  = base + off;
-                        st.put(e.expert_ptrs[k], e.expert_host_src(k), sb);
-                        off += round_up(sb, k_align);
-                    }
-                    x = x1;
+            for (size_t x = 0; x < n_expert; ++x) {
+                if (L.expert_tier[x] == q4w_tier::vram) {
+                    st.put(e.expert_ptrs[x], e.expert_host_src(x), e.expert_size(x));
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);
             for (size_t x = 0; x < n_expert; ++x) {
                 table[x] = (uint64_t) (uintptr_t) e.expert_ptrs[x];
             }
-            e.dtable = take(d, 8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
             if (e.is_fitq()) {  // the same entries until the tiers are built (q4_expert_tiers writes both)
-                e.lane_dtable = take(d, 8 * (uint64_t) n_expert);
                 st.put(e.lane_dtable, table.data(), 8 * (uint64_t) n_expert);
             }
         }

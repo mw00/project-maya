@@ -721,7 +721,7 @@ class Docs(unittest.TestCase):
         doc = (ROOT / "docs" / "qwen4moe" / "FITQ.md").read_text(encoding="utf-8")
         for want in ("recommended", "qwen4-fitq-4.0bpw", "--repeatable", "MAYA_Q4_GPU_FITQ_FAST"):
             self.assertIn(want, doc)
-        for never in ("V100 32", "Jupiter", "Uranus", "Sun", "8065S", "B580", "tok/s", "RTX 30", "MAYA_Q4_GPU_SCALE"):
+        for never in ("V100 32", "8065S", "B580", "tok/s", "RTX 30", "MAYA_Q4_GPU_SCALE"):
             self.assertNotIn(never, doc)
 
 

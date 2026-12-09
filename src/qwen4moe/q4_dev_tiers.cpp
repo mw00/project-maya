@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -174,24 +175,28 @@ std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_p
     if (path.empty() || n_expert == 0) {
         return order;
     }
-    std::ifstream f(path);
+    std::ifstream f(std::filesystem::u8path(path));
     std::string   magic;
     uint64_t      nl = 0, ne = 0;
     if (!f || !(f >> magic >> nl >> ne) || magic != "q4-expert-profile") {
         throw error("expert profile " + path + ": not a q4-expert-profile file");
     }
-    if (nl != n_planned || ne != n_expert) {
-        throw error("expert profile " + path + ": " + std::to_string(nl) + " layers of " + std::to_string(ne) +
-                    " experts, the model plans " + std::to_string(n_planned) + " of " + std::to_string(n_expert));
+    // The file may hold more layers than this start plans (the MTP block's, written by a start that drafted) or
+    // fewer (written without it): the planned ones are read, a layer the file does not have counts 0.
+    if (ne != n_expert) {
+        throw error("expert profile " + path + ": layers of " + std::to_string(ne) + " experts, the model has " +
+                    std::to_string(n_expert));
     }
     std::vector<uint64_t> cnt((size_t) n_planned * n_expert, 0);
     uint64_t              il = 0, e = 0, c = 0;
     while (f >> il >> e >> c) {
-        if (il >= n_planned || e >= n_expert) {
+        if (il >= nl || e >= n_expert) {
             throw error("expert profile " + path + ": layer " + std::to_string(il) + " expert " + std::to_string(e) +
                         " is out of range");
         }
-        cnt[(size_t) (il * n_expert + e)] = c;
+        if (il < n_planned) {
+            cnt[(size_t) (il * n_expert + e)] = c;
+        }
     }
     if (!f.eof()) {
         throw error("expert profile " + path + ": a line is not <layer> <expert> <count>");
@@ -207,9 +212,14 @@ std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_p
 }
 
 void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint32_t n_expert,
-                             const std::vector<uint64_t> & counts) {
+                             const std::vector<uint64_t> & counts, const std::vector<q4_profile_row> & more,
+                             uint32_t n_layers) {
+    namespace fs = std::filesystem;
+    for (const q4_profile_row & r : more) {
+        n_layers = std::max(n_layers, r.layer + 1);
+    }
     std::ostringstream o;
-    o << "q4-expert-profile " << n_planned << ' ' << n_expert << '\n';
+    o << "q4-expert-profile " << std::max(n_planned, n_layers) << ' ' << n_expert << '\n';
     for (uint32_t il = 0; il < n_planned; ++il) {
         for (uint32_t e = 0; e < n_expert; ++e) {
             const size_t x = (size_t) il * n_expert + e;
@@ -218,10 +228,32 @@ void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint3
             }
         }
     }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << o.str();
-    if (!f) {
-        throw error("expert profile " + path + ": cannot write it");
+    for (const q4_profile_row & r : more) {
+        if (r.layer >= n_planned && r.expert < n_expert && r.count > 0) {
+            o << r.layer << ' ' << r.expert << ' ' << r.count << '\n';
+        }
+    }
+    // Beside the file first, then in its place: a process stopped while it writes leaves the old profile whole.
+    const fs::path dst = fs::u8path(path), tmp = fs::u8path(path + ".new");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << o.str();
+        f.flush();
+        if (!f) {
+            throw error("expert profile " + path + ": cannot write it");
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, dst, ec);
+    if (ec) {  // (a file system that does not rename over a file: written in place)
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+        f << o.str();
+        f.flush();
+        if (!f) {
+            throw error("expert profile " + path + ": cannot write it (" + ec.message() + ")");
+        }
     }
 }
 
@@ -264,13 +296,17 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint64_t w_fixed = sub0(total, whole) + tabs;  // (`whole`: the expert tensors' part of `total`)
     const uint64_t w_all   = total;
 
-    // the KV pages: in VRAM below a 64K context; from 64K up in RAM when VRAM is short of every expert
+    // the KV pages: in VRAM below a 64K context; from 64K up in RAM when they must, or when the plan says the experts
+    // they would bring back cost more than the pages do (q4_kv_to_ram); MAYA_Q4_GPU_KV_RAM=1 moves them always
     const uint64_t room_kv = sub0(s.usable, need.fixed + need.kv);
+    const uint32_t k_used  = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
     if (k.kv_ram >= 0) {
         s.kv_ram = k.kv_ram == 1 && need.kv > 0;
     } else {
         s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
-                   need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2;
+                   need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2 &&
+                   q4_kv_to_ram(need.kv, w_all - room_kv, s.usable < need.fixed + need.kv + w_fixed, need.n_seq, k_used,
+                                m.hp().n_expert);
     }
     const uint64_t dev_other = need.fixed + (s.kv_ram ? 0 : need.kv);
     if (s.usable < dev_other + w_fixed) {
@@ -397,8 +433,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
             const uint64_t dev_est = nd.fixed + std::min(sub0(s.usable[(size_t) d], nd.fixed), w_total[(size_t) d]);
             const uint64_t pleft   = di.integrated ? sub0(s.pin_budget, integrated_takes + dev_est)
                                                    : sub0(s.pin_budget, pin_kv_used);
-            s.kv_ram[(size_t) d] = nd.n_ctx >= 65536 && nd.kv > 0 && room_kv < w_total[(size_t) d] &&
-                                   nd.kv <= pleft / 2;
+            const uint32_t k_used = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
+            s.kv_ram[(size_t) d]  = nd.n_ctx >= 65536 && nd.kv > 0 && room_kv < w_total[(size_t) d] &&
+                                    nd.kv <= pleft / 2 &&
+                                    q4_kv_to_ram(nd.kv, w_total[(size_t) d] - room_kv,
+                                                 s.usable[(size_t) d] < nd.fixed + nd.kv + w_fixed[(size_t) d], nd.n_seq,
+                                                 k_used, m.hp().n_expert);
         }
         if (s.kv_ram[(size_t) d]) {
             pin_kv_used += nd.kv;
@@ -707,12 +747,25 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     }
 }
 
-q4_expert_tiers::~q4_expert_tiers() {
-    if (!profile_out.empty()) {
-        try {
-            q4_expert_profile_write(profile_out, n_planned_, n_expert_, counts_);
-        } catch (...) {
+bool q4_expert_tiers::profile_save(std::string * why) const {
+    if (profile_out.empty()) {
+        return true;
+    }
+    try {
+        q4_expert_profile_write(profile_out, n_planned_, n_expert_, counts_, carried_, profile_layers);
+    } catch (const std::exception & e) {
+        if (why != nullptr) {
+            *why = e.what();
         }
+        return false;
+    }
+    return true;
+}
+
+q4_expert_tiers::~q4_expert_tiers() {
+    try {
+        profile_save(nullptr);
+    } catch (...) {
     }
     release_all();
 }
@@ -790,18 +843,323 @@ void q4_expert_tiers::cool() {
 }
 
 void q4_expert_tiers::seed_counts(const std::string & path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
     std::string   tag;
     uint64_t      np = 0, ne = 0;
-    if (!f || !(f >> tag >> np >> ne) || tag != "q4-expert-profile" || np != n_planned_ || ne != n_expert_) {
+    if (!f || !(f >> tag >> np >> ne) || tag != "q4-expert-profile" || ne != n_expert_) {
         return;
     }
+    carried_.clear();
+    profile_layers = std::max<uint32_t>(profile_layers, (uint32_t) std::min<uint64_t>(np, UINT32_MAX));
     uint64_t il = 0, e = 0, c = 0;
     while (f >> il >> e >> c) {
         if (il < n_planned_ && e < n_expert_) {
             counts_[(size_t) il * n_expert_ + (size_t) e] += c / 2;
+        } else if (il < np && e < n_expert_) {
+            // a layer this start does not plan (the MTP block's, with drafting off): kept as it is for the next write
+            carried_.push_back(q4_profile_row{(uint32_t) il, (uint32_t) e, c});
         }
     }
+}
+
+uint64_t q4_expert_tiers::footprint(uint32_t x) const {
+    const uint32_t il = x / n_expert_, e = x % n_expert_;
+    uint64_t       n  = 0;
+    for (size_t ti : layer_tabs_[il]) {
+        n += rup(tabs_[ti].t->expert_size(e), k_al);
+    }
+    return n;
+}
+
+uint64_t q4_expert_tiers::expert_footprint_max(int dev) const {
+    uint64_t most = 0;
+    for (uint32_t il = 0; il < n_planned_; ++il) {
+        if (layer_tabs_[il].empty() || tabs_[layer_tabs_[il][0]].dev != dev) {
+            continue;
+        }
+        uint64_t n = 0;
+        for (size_t ti : layer_tabs_[il]) {
+            n += rup(tabs_[ti].t->max_expert_bytes(), k_al);
+        }
+        most = std::max(most, n);
+    }
+    return most;
+}
+
+uint64_t q4_expert_tiers::spare_live_bytes() const {
+    uint64_t n = 0;
+    for (const spare_block & b : spare_) {
+        n += b.live ? b.bytes : 0;
+    }
+    return n;
+}
+
+int q4_expert_tiers::spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group) {
+    spare_block b;
+    b.dev   = dev;
+    b.group = group;
+    b.ptr   = ptr;
+    b.bytes = bytes;
+    spare_.push_back(std::move(b));
+    return (int) spare_.size() - 1;
+}
+
+void q4_expert_tiers::spare_in(int id) {
+    if (id >= 0 && (size_t) id < spare_.size()) {
+        spare_[(size_t) id].live = true;
+        spare_full_for_.clear();
+    }
+}
+
+void q4_expert_tiers::spare_in_group(int dev, int group) {
+    for (spare_block & b : spare_) {
+        if (b.dev == dev && b.group == group) {
+            b.live = true;
+        }
+    }
+    spare_full_for_.clear();
+}
+
+void q4_expert_tiers::write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty) {
+    for (uint32_t il = 0; il < n_planned_ && il < dirty.size(); ++il) {
+        if (dirty[il]) {
+            for (size_t ti : layer_tabs_[il]) {
+                write_table(q4_launch{tabs_[ti].dev, l.queue}, tabs_[ti]);
+            }
+        }
+    }
+}
+
+void q4_expert_tiers::unstage_block(spare_block & b, std::vector<uint8_t> & dirty) {
+    for (uint32_t x : b.held) {
+        const uint32_t il = x / n_expert_, e = x % n_expert_;
+        const auto     it = home_.find(x);
+        if (it == home_.end()) {
+            continue;
+        }
+        size_t k = 0;
+        for (size_t ti : layer_tabs_[il]) {
+            tabs_[ti].addr[e] = it->second[k++];
+        }
+        home_.erase(it);
+        tier_[x]      = q4w_tier::ram;
+        staged_in_[x] = -1;
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::ram;
+            }
+        }
+        staged_bytes_ -= std::min(staged_bytes_, footprint(x));
+        --n_staged_;
+        dirty[il] = 1;
+    }
+    b.held.clear();
+    b.used = 0;
+    spare_full_for_.clear();
+}
+
+void q4_expert_tiers::spare_out(const q4_launch & l, int id) {
+    if (id < 0 || (size_t) id >= spare_.size()) {
+        return;
+    }
+    spare_block &        b = spare_[(size_t) id];
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    unstage_block(b, dirty);
+    b.live = false;
+    write_dirty(l, dirty);
+}
+
+void q4_expert_tiers::spare_out_group(const q4_launch & l, int dev, int group) {
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    for (spare_block & b : spare_) {
+        if (b.dev == dev && b.group == group) {
+            unstage_block(b, dirty);
+            b.live = false;
+        }
+    }
+    write_dirty(l, dirty);
+}
+
+void q4_expert_tiers::spare_out_ids(const q4_launch & l, const std::vector<int> & ids) {
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    for (int id : ids) {
+        if (id >= 0 && (size_t) id < spare_.size()) {
+            unstage_block(spare_[(size_t) id], dirty);
+            spare_[(size_t) id].live = false;
+        }
+    }
+    write_dirty(l, dirty);
+}
+
+uint64_t q4_expert_tiers::spare_check(const q4_launch & l, int dev) {
+    uint64_t             bad = 0;
+    std::vector<uint8_t> got;
+    for (const spare_block & b : spare_) {
+        if (b.dev != dev) {
+            continue;
+        }
+        for (uint32_t x : b.held) {
+            const uint32_t il = x / n_expert_, e = x % n_expert_;
+            const auto     it = home_.find(x);
+            if (it == home_.end()) {
+                ++bad;
+                continue;
+            }
+            size_t k = 0;
+            bool   same = true;
+            for (size_t ti : layer_tabs_[il]) {
+                const uint64_t sb = tabs_[ti].t->expert_size(e);
+                got.resize((size_t) sb);
+                ops_.copy(q4_launch{dev, l.queue}, got.data(), tabs_[ti].addr[e], (size_t) sb);
+                same = same && std::memcmp(got.data(), it->second[k++], (size_t) sb) == 0;
+            }
+            bad += same ? 0 : 1;
+        }
+    }
+    return bad;
+}
+
+// A RAM-held expert into the first block of its device with room: one copy a tensor from the pinned RAM slot, which
+// stays as it is (the expert's home). The caller writes the tables of the layers marked dirty.
+bool q4_expert_tiers::stage_one(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty) {
+    const uint32_t il = x / n_expert_, e = x % n_expert_;
+    if (tier_[x] != q4w_tier::ram || layer_tabs_[il].empty()) {
+        return false;
+    }
+    const int      dev  = tabs_[layer_tabs_[il][0]].dev;
+    const uint64_t need = footprint(x);
+    // (a scan that found no room for this many bytes is not repeated until a block gains room: a full set of blocks
+    // is asked for room by every pick of every step)
+    if (dev >= 0 && (size_t) dev < spare_full_for_.size() && need >= spare_full_for_[(size_t) dev]) {
+        return false;
+    }
+    for (spare_block & b : spare_) {
+        if (!b.live || b.dev != dev || b.used + need > b.bytes) {
+            continue;
+        }
+        for (size_t ti : layer_tabs_[il]) {
+            if (tabs_[ti].addr[e] == nullptr || tabs_[ti].dev != dev) {
+                return false;
+            }
+        }
+        if (staged_in_.empty()) {
+            staged_in_.assign(tier_.size(), -1);
+        }
+        std::vector<const uint8_t *> home;
+        for (size_t ti : layer_tabs_[il]) {
+            table &        tb = tabs_[ti];
+            const uint64_t sb = tb.t->expert_size(e);
+            ops_.copy(q4_launch{dev, l.queue}, b.ptr + b.used, tb.addr[e], (size_t) sb);
+            home.push_back(tb.addr[e]);
+            tb.addr[e] = b.ptr + b.used;
+            b.used += rup(sb, k_al);
+        }
+        home_[x]      = std::move(home);
+        tier_[x]      = q4w_tier::vram;
+        staged_in_[x] = (int32_t) (&b - spare_.data());
+        b.held.push_back(x);
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::vram;
+            }
+        }
+        ++n_staged_;
+        ++n_stagings_;
+        staged_bytes_ += need;
+        dirty[il] = 1;
+        return true;
+    }
+    if (dev >= 0) {
+        if ((size_t) dev >= spare_full_for_.size()) {
+            spare_full_for_.resize((size_t) dev + 1, UINT64_MAX);
+        }
+        spare_full_for_[(size_t) dev] = std::min(spare_full_for_[(size_t) dev], need);
+    }
+    return false;
+}
+
+// No free room: the block whose staged experts are used least gives way to expert x when x is used more than all of
+// them together by more than a copy has to promise (lead_mult_, as for free room). Giving way costs nothing (their RAM
+// copies never moved), so the staged set follows the use like the experts with a slot of their own do. `cold` is the
+// caller's list of the device's blocks by use, coldest first, built here on the first call.
+bool q4_expert_tiers::stage_over(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty,
+                                 std::vector<std::pair<float, uint32_t>> & cold, bool & cold_made) {
+    const uint32_t il = x / n_expert_;
+    if (tier_[x] != q4w_tier::ram || layer_tabs_[il].empty()) {
+        return false;
+    }
+    const int      dev  = tabs_[layer_tabs_[il][0]].dev;
+    const uint64_t need = footprint(x);
+    if (!cold_made) {
+        cold_made = true;
+        for (size_t i = 0; i < spare_.size(); ++i) {
+            const spare_block & b = spare_[i];
+            if (b.live && b.dev == dev && !b.held.empty()) {
+                float h = 0.0f;
+                for (uint32_t y : b.held) {
+                    h += heat_[y];
+                }
+                cold.emplace_back(h, (uint32_t) i);
+            }
+        }
+        std::sort(cold.begin(), cold.end());
+    }
+    for (size_t k = 0; k < cold.size(); ++k) {
+        spare_block & b = spare_[cold[k].second];
+        if ((double) heat_[x] - lead_mult_ <= (double) cold[k].first) {
+            return false;  // (the list is in order: no later block is colder)
+        }
+        if (b.bytes < need || b.held.empty()) {
+            continue;
+        }
+        unstage_block(b, dirty);
+        cold.erase(cold.begin() + (std::ptrdiff_t) k);
+        return stage_one(l, x, dirty);
+    }
+    return false;
+}
+
+int q4_expert_tiers::spare_fill(const q4_launch & l, int dev, double budget_s) {
+    using clk = std::chrono::steady_clock;
+    if (heat_.empty()) {
+        return 0;
+    }
+    uint64_t room = 0;
+    for (const spare_block & b : spare_) {
+        room += b.live && b.dev == dev ? b.bytes - b.used : 0;
+    }
+    if (room == 0) {
+        return 0;
+    }
+    std::vector<std::pair<float, uint32_t>> want;  // (-use, expert): the most used first
+    for (uint32_t il = 0; il < n_planned_; ++il) {
+        if (layer_tabs_[il].empty() || tabs_[layer_tabs_[il][0]].dev != dev) {
+            continue;
+        }
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            const uint32_t x = il * n_expert_ + e;
+            if (tier_[x] == q4w_tier::ram && heat_[x] > 0.0f) {
+                want.emplace_back(-heat_[x], x);
+            }
+        }
+    }
+    std::sort(want.begin(), want.end());
+    std::vector<uint8_t> dirty(n_planned_, 0);
+    const auto           t0   = clk::now();
+    int                  done = 0, missed = 0;
+    for (const auto & w : want) {
+        if (stage_one(l, w.second, dirty)) {
+            ++done;
+            missed = 0;
+        } else if (++missed > 8) {
+            break;  // (no block has room for the last few: full)
+        }
+        if ((done & 15) == 0 && std::chrono::duration<double>(clk::now() - t0).count() >= budget_s) {
+            break;
+        }
+    }
+    write_dirty(l, dirty);
+    return done;
 }
 
 bool q4_expert_tiers::same_sizes(int ia, uint32_t a, int ib, uint32_t b) const {
@@ -883,11 +1241,20 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
     int          done  = 0;
     std::vector<uint8_t>  dirty(n_planned_, 0);
     std::vector<uint32_t> hopeless;  // experts of this call whose sizes have no partner cold enough anywhere
+    std::vector<std::pair<float, uint32_t>> cold;  // (stage_over's list)
+    bool                                    cold_made = false;
     for (int64_t s = 0; s < n; ++s) {
         if (sel[s] < 0 || (uint32_t) sel[s] >= n_expert_ || tier_[x0 + (size_t) sel[s]] != q4w_tier::ram) {
             continue;
         }
         const uint32_t a    = (uint32_t) sel[s];
+        // spare room first: a copy there costs one expert over the bus and moves nobody out; with the room full,
+        // in place of the staged experts that are used least
+        if (!spare_.empty() && (double) heat_[x0 + a] > lead_mult_ &&
+            (stage_one(l, (uint32_t) (x0 + a), dirty) || stage_over(l, (uint32_t) (x0 + a), dirty, cold, cold_made))) {
+            ++done;
+            continue;
+        }
         const double   need = (double) heat_[x0 + a] - ratio;  // a partner must be colder than this
         if (need <= 0.0) {
             continue;
@@ -911,6 +1278,7 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
             const size_t y0 = (size_t) ib * n_expert_;
             for (uint32_t b = 0; b < n_expert_; ++b) {
                 if (tier_[y0 + b] != q4w_tier::vram || (best_e >= 0 && heat_[y0 + b] >= best_h) ||
+                    (!staged_in_.empty() && staged_in_[y0 + b] >= 0) ||  // (a staged copy has no slot of its own)
                     !same_sizes(il, a, ib, b)) {
                     continue;
                 }

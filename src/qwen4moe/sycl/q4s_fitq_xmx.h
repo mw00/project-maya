@@ -230,7 +230,7 @@ inline void q4s_fitq_decode_row4_sg16(const sycl::sub_group & sg, const uint32_t
 
 // CODE >= 0: compile-time trellis code; CODE == -1: plain8; CODE == -2: runtime fallback for rare codes (0, 1, 2).
 template <int CODE, int BN>
-inline void q4s_fitq_xmx_stage(const sycl::sub_group & sg, int32_t tid, int32_t sgi, int32_t ln, int32_t k0, int32_t K,
+Q4S_ALWAYS_INLINE void q4s_fitq_xmx_stage(const sycl::sub_group & sg, int32_t tid, int32_t sgi, int32_t ln, int32_t k0, int32_t K,
                                int32_t n_kt, int32_t k4_stride, int32_t nc, int32_t rt_code, int32_t tb,
                                const uint8_t * base, uint64_t off_streams, const int32_t my_raw_r0[2],
                                const int32_t my_plain_r[2], const int32_t * xq_all, int32_t rid_base,
@@ -292,7 +292,7 @@ inline void q4s_fitq_xmx_stage(const sycl::sub_group & sg, int32_t tid, int32_t 
 }
 
 template <int CODE, int BN, int RM>
-inline void q4s_fitq_xmx_kloop(
+Q4S_ALWAYS_INLINE void q4s_fitq_xmx_kloop(
     const q4_item & it, const sycl::sub_group & sg, int32_t tid, int32_t sgi, int32_t ln, int32_t K, int32_t n_kt,
     int32_t k4_stride, int32_t nc, int32_t rt_code, int32_t tb, const uint8_t * base, uint64_t off_streams,
     const int32_t my_raw_r0[2], const int32_t my_plain_r[2], const int32_t * xq_all, int32_t rid_base,
@@ -371,7 +371,7 @@ inline void q4s_fitq_xmx_kloop(
 }
 
 template <int NT, int BN>
-inline void q4s_fitq_xmx_slab_body(const q4_item & it, unsigned char * lds, const q4a_fitq_xmx & a) {
+Q4S_ALWAYS_INLINE void q4s_fitq_xmx_slab_body(const q4_item & it, unsigned char * lds, const q4a_fitq_xmx & a) {
     static_assert(NT == q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab_body: requires NT == 256");
     static_assert(BN == 64 || BN == 32, "q4s_fitq_xmx_slab_body: BN must be 64 or 32");
     namespace mx = sycl::ext::oneapi::experimental::matrix;

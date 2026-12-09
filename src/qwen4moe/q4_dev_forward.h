@@ -51,6 +51,21 @@ struct q4a_fb {
     int32_t       lwt = 0;
 };
 
+// The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
+// and inputs into; gpu/q4g_backend.cu tc_buf), as capacities: what the largest step of a device can ask for.
+struct q4_tc_budget {
+    uint64_t w16    = 0;  // uint16s for w16 and w16_lo (each)
+    uint64_t x16    = 0;  // uint16s for x16
+    uint64_t x16_lo = 0;  // uint16s for x16_lo
+    uint64_t wr     = 0;  // floats for inv_wr
+    uint64_t cs     = 0;  // floats for inv_cs
+    uint64_t hcg    = 0;  // floats for hc_gate
+
+    uint64_t bytes() const {
+        return (2u * w16 + x16 + x16_lo) * sizeof(uint16_t) + (wr + cs + hcg) * sizeof(float);
+    }
+};
+
 class q4_dev_fb {
   public:
     virtual ~q4_dev_fb() = default;
@@ -74,6 +89,13 @@ class q4_dev_fb {
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
     // the device scratch for FITQ input rotations and canonical/fast MoE temporaries (zero for GGUF models;
     // allocated once at creation so decode steps stay graph-capturable even under --repeatable)
+    // The prompt workspace taken at placement (b.bytes() == 0: given back), so that a prompt chunk allocates nothing
+    // and cannot run out of memory in the middle of a prompt. The plan counts b.bytes() on the device whether or not
+    // the backend takes it here (a backend without this hook grows the buffers into the room the plan left).
+    virtual void reserve_tc(int dev, const q4_tc_budget & b) {
+        (void) dev;
+        (void) b;
+    }
     virtual void reserve_fitq(int dev, uint64_t floats) {
         (void) dev;
         (void) floats;
@@ -213,8 +235,18 @@ int64_t           q4_dev_forward_sel_rows_ints(const q4::model & m); // the rows
 int32_t *         q4_dev_forward_sel_chunk(const q4_fwd & f);
 int64_t           q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_cap);
 
+// The scratch buffers (indices into q4_fwd::buf) whose content is read outside the step that wrote it: the residual
+// rows the backend copies between devices, and the MTP block's draft rows. A backend that keeps a second, smaller set
+// of scratch for short steps shares these with the full set; every other buffer is free between two steps.
+std::vector<int> q4_dev_forward_kept_bufs();
+
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
+
+// The peak of the prompt workspace (q4_tc_budget) for a device stage that reads prompt chunks of up to T_cap inputs:
+// from the model's shapes, the head's and the MTP block's included when the device holds them. Zero for T_cap <= 8
+// (no prompt-sized step). The backend counts it in the plan (dev_need, dev_base_fixed) and hands it to reserve_tc.
+q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp);
 
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);

@@ -85,7 +85,7 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_wmma_entry(const q4a_tc_g
 
 template <int BM, int BN, bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_v70_bf16_entry(const q4a_tc_gemm a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_hgemm_v70_bf16<BM, BN, IS_I8>(q4_item(), lds, a);
 #else
@@ -95,7 +95,7 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_v70_bf16_entry(const q4a
 
 template <bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_v70_bf16_entry(const q4a_tc_gemm a, const float * xn, int ldx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_mix4_v70_bf16<IS_I8>(q4_item(), lds, a, xn, ldx);
 #else
@@ -108,7 +108,7 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_v70_bf16_entry(const q4a_
 template <bool IS_I8 = false>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hc_down_v70_bf16_entry(
     const q4a_mm a0, const q4a_mm a1, const uint16_t * x16, const float * inv_cs, int32_t ldk) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_hc_down_v70_bf16<IS_I8>(q4_item(), lds, a0, a1, x16, inv_cs, ldk);
 #else
@@ -133,31 +133,23 @@ bool q4g_tc_v70_bf16_capable() {
         }
     }
     const q4g_device_info di = q4g_query_device(dev);
-    auto check_v70 = [&](const void * fn, size_t sm) {
-        if (!q4g_cuda_kernel_capable_dev(dev, fn, 70, sm)) {
-            return false;
-        }
-        Q4G(FuncAttributes) attr{};
-        if (Q4G(FuncGetAttributes)(&attr, fn) != Q4G(Success) || attr.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            return false;
-        }
-        return true;
+    auto check_hmma884 = [&](const void * fn, size_t sm) {
+        return q4g_cuda_kernel_capable_range_dev(dev, fn, 70, 75, sm);
     };
     const bool ok =
-        (di.caps.cc == 70) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, false>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, false>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, false>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, false>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
-        check_v70((const void *) &q4k_tc_mix4_v70_bf16_entry<false>, q4k_tc_v70_mix4_bf16_lds()) &&
-        check_v70((const void *) &q4k_tc_hc_down_v70_bf16_entry<false>, q4k_tc_v70_hc_down_bf16_lds()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, true>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, true>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, true>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
-        check_v70((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, true>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
-        check_v70((const void *) &q4k_tc_mix4_v70_bf16_entry<true>, q4k_tc_v70_mix4_bf16_lds()) &&
-        check_v70((const void *) &q4k_tc_hc_down_v70_bf16_entry<true>, q4k_tc_v70_hc_down_bf16_lds());
+        di.caps.has_hmma884 &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, false>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, false>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, false>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, false>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
+        check_hmma884((const void *) &q4k_tc_mix4_v70_bf16_entry<false>, q4k_tc_v70_mix4_bf16_lds()) &&
+        check_hmma884((const void *) &q4k_tc_hc_down_v70_bf16_entry<false>, q4k_tc_v70_hc_down_bf16_lds()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 128, true>, q4k_tc_v70_hgemm_bf16_lds<128, 128>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<128, 64, true>, q4k_tc_v70_hgemm_bf16_lds<128, 64>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 128, true>, q4k_tc_v70_hgemm_bf16_lds<64, 128>()) &&
+        check_hmma884((const void *) &q4k_tc_hgemm_v70_bf16_entry<64, 64, true>, q4k_tc_v70_hgemm_bf16_lds<64, 64>()) &&
+        check_hmma884((const void *) &q4k_tc_mix4_v70_bf16_entry<true>, q4k_tc_v70_mix4_bf16_lds()) &&
+        check_hmma884((const void *) &q4k_tc_hc_down_v70_bf16_entry<true>, q4k_tc_v70_hc_down_bf16_lds());
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -547,10 +539,10 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 template <uint32_t WTYPE>
-void q4g_tc_launch_hgemm_hip_bf16_t(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_cu) {
+void q4g_tc_launch_hgemm_hip_bf16_t(q4g_stream_t s, const q4a_tc_gemm & g, int n_cu) {
     q4g_tc_tile tile{64, 64};
-    if (scale_n_cu > 0) {
-        tile = q4g_tc_pick_tile(g.n_rows, g.mm.T, scale_n_cu, true);
+    if (n_cu > 0) {
+        tile = q4g_tc_pick_tile(g.n_rows, g.mm.T, n_cu, true);
     } else if (g.n_rows >= 128 && g.mm.T >= 128) {
         tile = {128, 128};
     } else if (g.n_rows >= 128) {
@@ -664,10 +656,11 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         ga.ldk     = ldk;
         ga.is_f8   = 0;
         ga.swz     = swz;
+        const int eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0;
         if (a.w.type == q4::T_I8G128) {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, scale_n_cu);
+            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, eff_cu);
         } else {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, scale_n_cu);
+            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, eff_cu);
         }
         return;
     }

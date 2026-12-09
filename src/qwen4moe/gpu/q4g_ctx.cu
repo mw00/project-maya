@@ -253,12 +253,12 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
             }
 
-            // the probe: the warp the kernels were compiled for must be the device's
+            // the probe: the warp the kernels were compiled for must be the device's, plus compiled ISA feature bits
             int * dout = nullptr;
-            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 2 * sizeof(int)));
-            int  hout[2] = { 0, 0 };
+            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 3 * sizeof(int)));
+            int  hout[3] = { 0, 0, 0 };
             auto probe   = [&] {
-                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 2 * sizeof(int), d.q[q4_queue_compute]));
+                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 3 * sizeof(int), d.q[q4_queue_compute]));
                 Q4_LAUNCH(q4g_probe_kernel, dim3(1), dim3(64), 0, d.q[q4_queue_compute], dout);
                 Q4G_CTX(Q4G(GetLastError)());
                 Q4G_CTX(Q4G(MemcpyAsync)(hout, dout, sizeof hout, Q4G(MemcpyDeviceToHost), d.q[q4_queue_compute]));
@@ -277,6 +277,11 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                                 "), the kernels were built for " + std::to_string(hout[0]) +
                                 ": rebuild for this architecture without a wave64 override");
             }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            q4g_cuda_record_probe_isa_bits(d.rt, hout[2]);
+            di.caps.has_hmma884  = (di.cc >= 70 && di.cc < 75) && ((hout[2] & q4g_probe_isa_hmma884) != 0);
+            di.caps.has_hmma1688 = (di.cc >= 75 && di.cc < 80) && ((hout[2] & q4g_probe_isa_hmma1688) != 0);
+#endif
         }
         // peer access between the devices that offer it (copies work without it, through the host)
         for (size_t i = 0; i < ids.size(); ++i) {

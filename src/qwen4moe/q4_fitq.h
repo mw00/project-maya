@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace q4 {
@@ -197,6 +198,8 @@ std::string fitq_sha256_hex(const void * data, size_t n);
 // ---------------------------------------------------------------------------------------------------------------
 // Strict JSON DOM (with duplicate-key detection and raw source byte spans)
 
+struct fitq_json_member;  // one key and its value of an object, in source order (defined below)
+
 struct fitq_json {
     enum class kind : uint8_t { null_v, bool_v, int_v, real_v, str_v, arr_v, obj_v };
 
@@ -206,7 +209,7 @@ struct fitq_json {
     double                                    f    = 0.0;
     std::string                               s;
     std::vector<fitq_json>                    arr;
-    std::vector<std::pair<std::string, fitq_json>> obj;
+    std::vector<fitq_json_member>             obj;
     std::unordered_map<std::string, size_t>   obj_idx;
     size_t                                    raw_begin = 0;  // byte offset in source JSON text
     size_t                                    raw_end   = 0;
@@ -221,6 +224,15 @@ struct fitq_json {
     bool              is_obj() const { return type == kind::obj_v; }
     double            as_double() const { return type == kind::int_v ? (double) i : f; }
     const fitq_json * get(const std::string & key) const;
+};
+
+// Not std::pair<std::string, fitq_json>: std::pair's constructor constraints need fitq_json complete inside its own
+// definition, which clang with libstdc++ 15 rejects.
+struct fitq_json_member {
+    std::string first;
+    fitq_json   second;
+
+    fitq_json_member(std::string key, fitq_json value) : first(std::move(key)), second(std::move(value)) {}
 };
 
 // Parses a JSON document strictly (rejects duplicate keys, trailing garbage, NaN/Inf).

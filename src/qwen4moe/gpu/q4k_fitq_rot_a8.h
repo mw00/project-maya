@@ -654,7 +654,7 @@ Q4_DEV void q4k_fitq_rot_a8_fast_k_one(const q4_item & it, float * s, float * re
         const bool a16  = (((uintptr_t) x_row) & 15u) == 0u;
 
         if constexpr (K_SPEC == 512) {
-            // NT = 128 (4 warps x 32 lanes x 4 elems): 1 warp per V100 SM sub-core, 20 SHFL total, 0 bank conflicts
+            // NT = 128 (4 warps x 32 lanes x 4 elems): 1 warp per sub-core of a 4-partition SM, 20 SHFL total, 0 bank conflicts
             int32_t *      red_i = reinterpret_cast<int32_t *>(red_f + 128);
             float          v[4];
             const int      base = tid << 2;

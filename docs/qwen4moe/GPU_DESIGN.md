@@ -405,10 +405,13 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
   otherwise into `host_mapped` memory, which is the same physical memory there;
 - hardware capabilities (`q4_gpu_caps`, `src/qwen4moe/q4_gpu_caps.h`): probed once per device and printed at start-up
   (compute units — SMs on CUDA, CUs on HIP, Xe-cores on SYCL — L2/MALL cache, shared memory, fast mode and scaling
-  state). `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default `off`) controls adaptive launch sizing for large GPUs
-  above 80 compute units (experimental above 80 units, not yet run on a real large card; `auto` activates strictly
-  above 80 units, `on` forces it on any card). `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the
-  reported compute-unit count so large-GPU launch paths can be exercised on smaller test cards.
+  state). `MAYA_Q4_GPU_SCALE` (`auto` | `off` | `on`, default `auto`) controls adaptive launch sizing, which derives
+  launch sizes from the device's unit count: `auto` activates it strictly above 80 units and keeps the fixed sizes
+  at 80 units or below, `off` keeps the fixed sizes on every card, `on` forces adaptive sizing on any card. The
+  start-up line ends its scaling state with `scale auto:off` on a card of 80 units or fewer and `scale auto:on` on
+  a larger one (`scale off` / `scale on` when the switch is set). `--repeatable` takes the canonical path in every
+  state. `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the reported compute-unit count so
+  large-GPU launch paths can be exercised on smaller test cards.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
@@ -825,6 +828,27 @@ Routed experts, decode (T ≤ 8):
   gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
   `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
   always stays on the canonical path.
+- FITQ and shared-kernel switches (`src/qwen4moe/q4_gpu_caps.h`, `q4_dev_backend.cpp`; user-facing table in
+  `docs/qwen4moe/FITQ.md`, "Switches"). None of them is active under `--repeatable`:
+  - `MAYA_Q4_GPU_FITQ_FAST` (default `1`; `0`: FITQ weights through the canonical FP32 products instead of the A8
+    dp4a / FP16 tensor-core path; `DENSE8` and `KERNELS2` stay as they are);
+  - `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF, which so stays
+    bit-identical to v1.2.8): the rebuilt shared kernels (BF16 decode GEMV and prompt GEMM, HC mix, attention, the
+    draft head's vocabulary prefix); their rounding can differ in the last bits from the canonical kernels;
+  - `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF): raw 2-D BF16 matrices
+    (not the token embedding or the output heads) converted at load to 8-bit group-128 rows (`T_I8G128`), half the
+    VRAM, slightly different arithmetic;
+  - `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` | `off` | `N`, default `auto`): the MTP draft head scores an adaptive prefix of
+    the vocabulary (slab-aligned to 128, widened on a miss), only with `KERNELS2` on; drafts are verified, so the
+    tokens do not change;
+  - `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on, GGUF included): routed experts placed by
+    use (`q4_dev_tiers.h`), the counts kept as `expert-profile-<quant>.bin` beside the calibration store; same bits
+    (lane parity B);
+  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default `auto`): RAM-held FITQ experts read by the device or
+    computed by the host, measured once and kept in the calibration store; same bits;
+  - `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` | `on` | `off`, default `auto`; the second follows the first
+    when unset): INT8 IMMA tensor-core products on CUDA compute capability 8.0 and newer, bit-identical to the dp4a
+    path, behind a per-device start-up self-check that falls back to dp4a when it fails.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot

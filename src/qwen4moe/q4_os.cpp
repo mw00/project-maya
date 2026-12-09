@@ -2202,6 +2202,66 @@ int cpu_count_online() {
     return h > 0 ? (int) h : 1;
 }
 
+uint64_t l1d_cache_bytes() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+    if (!info.empty() && GetLogicalProcessorInformation(info.data(), &len)) {
+        for (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION & e : info) {
+            if (e.Relationship == RelationCache && e.Cache.Level == 1 && e.Cache.Type == CacheData && e.Cache.Size > 0) {
+                return (uint64_t) e.Cache.Size;
+            }
+        }
+    }
+    return 0;
+#else
+#    if defined(_SC_LEVEL1_DCACHE_SIZE)
+    const long n = ::sysconf(_SC_LEVEL1_DCACHE_SIZE);
+    if (n > 0) {
+        return (uint64_t) n;
+    }
+#    endif
+#    if defined(__linux__)
+    // (sysconf knows no cache sizes on some C libraries and CPUs: the kernel's own list, the data or unified level 1)
+    for (int i = 0; i < 4; ++i) {
+        const std::string dir = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(i) + "/";
+        std::string       level, type, size;
+        std::FILE *       f = nullptr;
+        char              b[64];
+        const auto        read = [&](const char * name, std::string & out) {
+            f = std::fopen((dir + name).c_str(), "r");
+            if (f == nullptr) {
+                return false;
+            }
+            out = std::fgets(b, sizeof b, f) != nullptr ? std::string(b) : std::string();
+            std::fclose(f);
+            while (!out.empty() && std::isspace((unsigned char) out.back())) {
+                out.pop_back();
+            }
+            return !out.empty();
+        };
+        if (!read("level", level) || !read("type", type) || !read("size", size)) {
+            continue;
+        }
+        if (level == "1" && (type == "Data" || type == "Unified")) {
+            char *             end = nullptr;
+            unsigned long long v   = std::strtoull(size.c_str(), &end, 10);
+            if (end != nullptr && (*end == 'K' || *end == 'k')) {
+                v <<= 10;
+            } else if (end != nullptr && (*end == 'M' || *end == 'm')) {
+                v <<= 20;
+            }
+            if (v > 0) {
+                return (uint64_t) v;
+            }
+        }
+    }
+#    endif
+    return 0;
+#endif
+}
+
 int cpu_count() {
 #if defined(_WIN32)
     if (GetActiveProcessorGroupCount() <= 1) {

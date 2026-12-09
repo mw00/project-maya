@@ -7,8 +7,9 @@
 //
 // Shared environment switches:
 //   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>     test-only override of effective unit count (SMs / CUs / Xe-cores)
-//   MAYA_Q4_GPU_SCALE=off|auto|on     enable adaptive >80-unit scaling paths (default: off; flips to auto after
-//                                     RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
+//   MAYA_Q4_GPU_SCALE=auto|off|on     adaptive launch sizing from the device's unit count (default: auto = active
+//                                     above 80 units only, so GPUs <= 80 units keep the fixed sizes; off = fixed
+//                                     sizes on every GPU; on = adaptive sizing on any GPU)
 //   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
 //   MAYA_Q4_GPU_DENSE8=auto|off|on    enable 8-bit group-128 dense weights (default: auto = on for FITQ, off for GGUF,
 //                                     never active under --repeatable)
@@ -35,13 +36,11 @@ inline const char * q4_gpu_scale_mode_name(q4_gpu_scale_mode m) {
     return "off";
 }
 
-// Reads MAYA_Q4_GPU_SCALE (off | auto | on). Default is off until high-SM (>80) scaling is verified on RTX 5090.
+// Reads MAYA_Q4_GPU_SCALE (auto | off | on). Default (unset or empty) is auto: adaptive sizing above 80 units,
+// fixed sizes at 80 units or below. Any other value that is not auto / on / 1 selects off, the fixed sizes.
 inline q4_gpu_scale_mode q4_gpu_scale_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_SCALE");
-    if (e == nullptr || *e == '\0') {
-        return q4_gpu_scale_mode::off;
-    }
-    if (std::strcmp(e, "auto") == 0) {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4_gpu_scale_mode::auto_mode;
     }
     if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
@@ -151,11 +150,14 @@ struct q4_gpu_caps {
     size_t            smem_optin        = 0;      // max opt-in shared memory per work-group, bytes
     size_t            l2_bytes          = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
     bool              has_sm80_mma      = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
+    bool              has_hmma884       = false;  // probed per device: mma.sync.aligned.m8n8k4 available & built
+    bool              has_hmma1688      = false;  // probed per device: mma.sync.aligned.m16n8k8 + ldmatrix available & built
     bool              fitq_cu_dec       = false;  // probed per device: CUDA FITQ slab128 decode entry valid
     bool              fitq_tc_f16       = false;  // probed per device: CUDA FITQ FP16 TC entry valid & SMEM fits
     bool              fitq_tc_f16_str72 = false;  // probed per device: CUDA FITQ FP16 TC STR=72 opt-in SMEM set ok
     int8_t            fitq_imma_state   = 0;      // FITQ IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
     int8_t            i8g128_imma_state = 0;      // T_I8G128 IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
+    int8_t            sm75_tc_state     = 0;      // HMMA1688 TC per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
     int               fitq_tc_min_t     = 0;      // dense FITQ matrix-unit cross-over T (derived from caps or env)
     q4_gpu_scale_mode scale_mode        = q4_gpu_scale_mode::off;
     bool              scale_enabled     = false;  // true when adaptive scaling is active on this device

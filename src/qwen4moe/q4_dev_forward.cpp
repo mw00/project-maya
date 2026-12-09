@@ -1177,6 +1177,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     return n;
 }
 
+std::vector<int> q4_dev_forward_kept_bufs() {
+    return {B_RES, B_HD};
+}
+
 float * q4_dev_forward_res(q4_fwd & f) {
     return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
 }
@@ -1189,6 +1193,60 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
            3 * (int64_t) q4a_moe_tile_cap(T_cap, (int32_t) std::max<int64_t>(d.k0, 1), (int32_t) d.ne) +
            (int64_t) T_cap * std::max<int64_t>(d.k0, 1) + q4_dev_forward_sel_log_ints(m) +
            q4_dev_forward_sel_chunk_ints(m, T_cap);
+}
+
+q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp) {
+    q4_tc_budget b;
+    if (T_cap <= 8) {
+        return b;
+    }
+    const q4::hparams & hp  = m.hp();
+    const dims          d   = dims_of(m, T_cap, n_ctx);
+    const uint64_t      T   = (uint64_t) T_cap;
+    const uint64_t      k0  = (uint64_t) std::max<int64_t>(d.k0, 1);
+    const auto          r32 = [](int64_t v) -> uint64_t { return (uint64_t) ((std::max<int64_t>(v, 0) + 31) & ~31); };
+
+    uint64_t w16 = 0;
+    auto     add_mm = [&](int64_t n_out, int64_t n_in) {
+        w16 = std::max<uint64_t>(w16, (uint64_t) std::max<int64_t>(n_out, 0) * r32(n_in));
+    };
+    add_mm(d.cd + d.vd, d.E);   // GDN qkvz
+    add_mm(d.E, d.vd);          // GDN out
+    add_mm(2 * d.nq_max, d.E);  // QSA / dense q_full
+    add_mm(d.E, d.nq_max);      // QSA / dense out
+    add_mm(2 * d.nsh, d.E);     // shared expert gate|up
+    add_mm(d.E, d.nsh);         // shared expert down
+    add_mm(d.D, d.lo_max);      // HC up_mix
+    add_mm(d.lo_max, d.D);      // HC down
+    if (is_head) {
+        add_mm(hp.n_vocab, d.E);  // output head
+    }
+    if (has_mtp) {
+        add_mm(d.D, 2 * d.D);  // MTP eh_proj
+    }
+    w16 = std::max<uint64_t>(w16, T * (uint64_t) d.npad * 2u);  // QSA prefill score_buf
+    if (d.Hv > 0 && hp.ssm_d_state > 0) {
+        w16 = std::max<uint64_t>(w16, q4a_gdn_wy_floats((int32_t) d.Hv, (int32_t) hp.ssm_d_state, T_cap) * 2u);
+    }
+    // (the three limits below are tc_buf's own: it never holds more of w16, inv_wr or hc_gate than this, whatever a
+    // step asks for)
+    b.w16 = std::min<uint64_t>(w16, 32ULL << 20);
+
+    int64_t max_in = std::max<int64_t>({d.E, d.D, d.nq_max, d.vd, d.nsh, d.lo_max});
+    if (has_mtp) {
+        max_in = std::max<int64_t>(max_in, 2 * d.D);
+    }
+    b.x16_lo = T * r32(max_in);
+    b.x16    = std::max<uint64_t>(b.x16_lo, T * k0 * r32(std::max<int64_t>(d.E, d.nff_max)));
+
+    uint64_t max_out = (uint64_t) std::max<int64_t>({d.cd + d.vd, 2 * d.nq_max, d.D});
+    if (is_head) {
+        max_out = std::max<uint64_t>(max_out, (uint64_t) hp.n_vocab);
+    }
+    b.wr  = std::min<uint64_t>(max_out, 32768ULL);
+    b.cs  = T * k0;
+    b.hcg = T >= 128u ? std::min<uint64_t>(T, 512ULL) * (uint64_t) d.D : 0u;
+    return b;
 }
 
 int64_t q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_cap) {

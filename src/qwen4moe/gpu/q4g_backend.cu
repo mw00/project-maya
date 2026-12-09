@@ -50,6 +50,7 @@
 #include "q4k_ple.h"
 #include "q4k_qsa.h"
 #include "q4k_selftest.h"
+#include "q4k_sm75_tc_check.h"
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +79,12 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
                    const q4_gpu_caps * caps);
 void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_check();
+bool q4g_gdn_wy_tc_hmma1688_hw_ok();
+bool q4g_gdn_wy_tc_selfcheck_launch(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats,
+                                    bool use_s16);
+bool q4g_qsa_tc_hmma1688_hw_ok();
+bool q4g_qsa_score_ref_selfcheck_launch(q4g_stream_t s, const q4a_qsa_sel & a, int max_pools);
+bool q4g_qsa_score_tc_selfcheck_launch(q4g_stream_t s, const q4a_qsa_sel & a, int max_pools);
 
 // G4's launchers (gpu/q4g_gemm.cu; no header declares them)
 void q4g_gemm(q4g_stream_t s, const q4a_mm & a);
@@ -103,6 +110,135 @@ bool q4g_fitq_tc_f16_str72_supported();
 void q4g_fitq_prepare_imma(q4_gpu_caps * caps);
 void q4g_fitq_check();
 q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a);
+
+void q4g_sm75_tc_prepare_mode(q4_gpu_caps * caps, q4k_sm75_chk::mode_t mode, bool inject_fault = false,
+                              bool inject_alloc_fail = false,
+                              q4k_sm75_chk::sm75_selftest_coverage * out_cov = nullptr) {
+    if (caps == nullptr) {
+        return;
+    }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        caps->sm75_tc_state = 0;
+        return;
+    }
+    if (mode == q4k_sm75_chk::mode_t::off) {
+        caps->sm75_tc_state = caps->has_hmma1688 ? 3 : 0;
+        q4k_sm75_chk::state_cache().state[dev].store(caps->sm75_tc_state, std::memory_order_release);
+        return;
+    }
+    const bool hw_ok = caps->has_hmma1688 && q4g_gdn_wy_tc_hmma1688_hw_ok() && q4g_qsa_tc_hmma1688_hw_ok();
+    if (!hw_ok) {
+        if (mode == q4k_sm75_chk::mode_t::on || mode == q4k_sm75_chk::mode_t::force_unchecked) {
+            const char * mname = (mode == q4k_sm75_chk::mode_t::on) ? "on" : "force_unchecked";
+            std::fprintf(stderr,
+                         "[sm75_tc] MAYA_Q4_SM75_TC=%s requested on device %d, but device capability (cc %d.%d) or "
+                         "compiled HMMA1688 binary probe is not met; using general path\n",
+                         mname, dev, caps->cc_major, caps->cc_minor);
+            caps->sm75_tc_state = 1;
+        } else {
+            caps->sm75_tc_state = 0;
+        }
+        return;
+    }
+    if (mode == q4k_sm75_chk::mode_t::force_unchecked) {
+        std::fprintf(stderr,
+                     "[sm75_tc] device %d: MAYA_Q4_SM75_TC=force_unchecked (test-only): skipping HMMA1688 self-check\n",
+                     dev);
+        caps->sm75_tc_state = 4;
+        q4k_sm75_chk::state_cache().state[dev].store(4, std::memory_order_release);
+        return;
+    }
+    auto &                      cache = q4k_sm75_chk::state_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const bool                  record_cache = !inject_fault && !inject_alloc_fail && out_cov == nullptr;
+    if (record_cache) {
+        const int8_t cur = cache.state[dev].load(std::memory_order_acquire);
+        if (cur == 1 || cur == 2) {
+            caps->sm75_tc_state = cur;
+            return;
+        }
+    }
+    auto lg_tc = [](const q4a_gdn & a, float * wy_buf, uint64_t wy_floats, bool use_s16) -> bool {
+        return q4g_gdn_wy_tc_selfcheck_launch(nullptr, a, wy_buf, wy_floats, use_s16);
+    };
+    auto lg_ref = [](const q4a_gdn & a) -> bool {
+        q4g_gdn_scan(nullptr, a);
+        return Q4G(GetLastError)() == Q4G(Success);
+    };
+    auto lq_tc = [](const q4a_qsa_sel & a, int max_pools) -> bool {
+        return q4g_qsa_score_tc_selfcheck_launch(nullptr, a, max_pools);
+    };
+    auto lq_ref = [](const q4a_qsa_sel & a, int max_pools) -> bool {
+        return q4g_qsa_score_ref_selfcheck_launch(nullptr, a, max_pools);
+    };
+    std::string                    why;
+    const q4k_sm75_chk::chk_status st = q4k_sm75_chk::run_sm75_tc_selftest(
+        lg_tc, lg_ref, lq_tc, lq_ref, why, inject_fault, out_cov, inject_alloc_fail);
+    if (st == q4k_sm75_chk::chk_status::alloc_failed) {
+        (void) Q4G(GetLastError)();
+        std::fprintf(stderr,
+                     "[sm75_tc] device %d: HMMA1688 self-check skipped due to temporary allocation failure (%s); "
+                     "using general path for this load\n",
+                     dev, why.c_str());
+        caps->sm75_tc_state = 1;
+        return;
+    }
+    if (st != q4k_sm75_chk::chk_status::passed) {
+        (void) Q4G(GetLastError)();
+        std::fprintf(stderr, "[sm75_tc] device %d: HMMA1688 self-check failed (%s); using general path\n",
+                     dev, why.c_str());
+        if (record_cache) {
+            cache.state[dev].store(1, std::memory_order_release);
+        }
+        caps->sm75_tc_state = 1;
+        return;
+    }
+    if (record_cache) {
+        cache.state[dev].store(2, std::memory_order_release);
+    }
+    caps->sm75_tc_state = 2;
+}
+
+void q4g_sm75_tc_prepare(q4_gpu_caps * caps) {
+    q4g_sm75_tc_prepare_mode(caps, q4k_sm75_chk::env_mode());
+}
+
+// Start-up self-checks of a FITQ load: run each only when its kernels can actually be selected.
+//   fitq_int8  INT8 matrix products of the fast FITQ path (off in exact mode, when fast scratch is not reserved, or MAYA_Q4_GPU_FITQ_FAST=0)
+//   dense8     INT8 matrix products of 8-bit dense layers (off in exact mode or when MAYA_Q4_GPU_DENSE8=off)
+//   k2_tc      HMMA1688 chunked DeltaNet & QSA score (off in exact mode, when fast scratch is not reserved, MAYA_Q4_GPU_GEMMTC=0, or MAYA_Q4_GPU_KERNELS2=off)
+struct q4g_fitq_selfchecks {
+    bool fitq_int8 = false;
+    bool dense8    = false;
+    bool k2_tc     = false;
+};
+
+q4g_fitq_selfchecks q4g_fitq_selfchecks_for(bool repeatable, bool fast_reserved, bool fitq_fast, bool gemmtc,
+                                            q4_gpu_scale_mode dense8, q4_gpu_scale_mode kernels2) {
+    q4g_fitq_selfchecks r;
+    if (repeatable) {
+        return r;
+    }
+    r.fitq_int8 = fast_reserved && fitq_fast;
+    r.dense8    = dense8 != q4_gpu_scale_mode::off;
+    r.k2_tc     = fast_reserved && gemmtc && kernels2 != q4_gpu_scale_mode::off;
+    return r;
+}
+
+#if defined(Q4_GPU_EMU)
+void q4g_sm75_tc_test_reset() {
+    auto & cache = q4k_sm75_chk::state_cache();
+    for (int i = 0; i < 64; ++i) {
+        cache.state[i].store(0, std::memory_order_release);
+    }
+}
+void q4g_sm75_tc_test_prepare(q4_gpu_caps * caps, const char * mode_str, bool inject_fault = false,
+                              bool inject_alloc_fail = false,
+                              q4k_sm75_chk::sm75_selftest_coverage * out_cov = nullptr) {
+    q4g_sm75_tc_prepare_mode(caps, q4k_sm75_chk::parse_mode(mode_str), inject_fault, inject_alloc_fail, out_cov);
+}
+#endif
 
 // ================================================================================================================
 // the fallback kernels (q4a_fb, q4_dev_forward.h; the bodies in gpu/q4k_fb.h, shared with sycl/q4s_backend.cpp):
@@ -296,12 +432,25 @@ std::atomic<uint64_t> & q4g_kernels2_global_counter() {
     return n;
 }
 
+// Counts every launch handed an 8-bit group-128 (T_I8G128) weight, decode and prompt alike.
+std::atomic<uint64_t> & q4g_dense8_global_counter() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+
+void q4g_dense8_note(const q4_wdesc & w) {
+    if (w.type == q4::T_I8G128) {
+        q4g_dense8_global_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // ================================================================================================================
 // the ops object
 
 class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops, public q4_dev_hcfast_ops {
   public:
-    explicit q4g_ops(const std::vector<int> & devices) : q4g_ops_base(devices) {
+    explicit q4g_ops(const std::vector<int> & devices, bool repeatable = false)
+        : q4g_ops_base(devices), repeatable_(repeatable) {
         for (int d = 0; d < n_devices(); ++d) {
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
@@ -398,10 +547,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             di.caps.fitq_tc_f16_str72 = caps_[(size_t) dev].gpu.fitq_tc_f16_str72;
             di.caps.fitq_imma_state   = caps_[(size_t) dev].gpu.fitq_imma_state;
             di.caps.i8g128_imma_state = caps_[(size_t) dev].gpu.i8g128_imma_state;
+            di.caps.sm75_tc_state     = caps_[(size_t) dev].gpu.sm75_tc_state;
         }
         return di;
     }
     void reserve_fast(int dev, uint64_t floats) override {
+        if (dev >= 0) {
+            if ((size_t) dev >= fast_dev_.size()) {
+                fast_dev_.resize((size_t) dev + 1, 0);
+            }
+            fast_dev_[(size_t) dev] = 1;
+        }
         if ((size_t) dev >= q8_.size()) {
             q8_.resize((size_t) dev + 1, nullptr);
             q8_n_.resize((size_t) dev + 1, 0);
@@ -413,23 +569,37 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q8_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             q8_n_[(size_t) dev] = floats;
         }
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        // Pre-allocate Tensor-Core prompt scratch buffers once when VRAM headroom permits so the first prompt does
-        // not pay repeated lazy device free (implicit sync) + allocation stalls as tensor shapes grow.
-        // Scale the reserve to free VRAM so tighter 8-12 GB cards do not lose ~208 MiB upfront: >= 4 GiB free keeps
-        // the full ~208 MiB reserve (unchanged on 16-32+ GB cards), 2-4 GiB takes half (~104 MiB), 1-2 GiB takes a
-        // quarter (~52 MiB).
-        if (gemmtc_ && ((size_t) dev >= tc_.size() || tc_[(size_t) dev].cap_w16 == 0)) {
-            Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
-            size_t free_b = 0, total_b = 0;
-            if (dev_gemm_tc(dev) && Q4G(MemGetInfo)(&free_b, &total_b) == Q4G(Success) &&
-                free_b > (1024ULL << 20)) {
-                const uint64_t div = free_b >= (4096ULL << 20) ? 1ULL : (free_b >= (2048ULL << 20) ? 2ULL : 4ULL);
-                (void) tc_buf(dev, (32ULL << 20) / div, (16ULL << 20) / div, 32768ULL / div, 16384ULL / div,
-                              (4ULL << 20) / div, true);
-            }
+    }
+
+    void reserve_tc(int dev, const q4_tc_budget & b) override {
+        if (dev < 0) {
+            return;
         }
-#endif
+        if (b.bytes() == 0) {
+            if ((size_t) dev < tc_.size()) {
+                q4g_tc_bufs & t = tc_[(size_t) dev];
+                release(dev, t.w16, q4_mem::device);
+                release(dev, t.w16_lo, q4_mem::device);
+                release(dev, t.x16, q4_mem::device);
+                release(dev, t.x16_lo, q4_mem::device);
+                release(dev, t.inv_wr, q4_mem::device);
+                release(dev, t.inv_cs, q4_mem::device);
+                release(dev, t.hc_gate, q4_mem::device);
+                t = q4g_tc_bufs{};
+            }
+            return;
+        }
+        if (!gemmtc_) {
+            return;
+        }
+        if (!dev_gemm_tc(dev) && !dev_pf_tc(dev)) {
+            return;
+        }
+        const uint64_t x16 = std::max(b.x16, b.x16_lo);
+        (void) tc_buf(dev, b.w16, x16, b.wr, b.cs, b.hcg, false);
+        if (b.x16_lo > 0) {
+            (void) tc_buf(dev, 0, b.x16_lo, 0, 0, 0, true);
+        }
     }
 
     void reserve_fitq(int dev, uint64_t floats) override {
@@ -452,8 +622,23 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         if (dev >= 0 && (size_t) dev < caps_.size()) {
             Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
-            q4g_fitq_prepare_imma(&caps_[(size_t) dev].gpu);
-            q4g_i8g128_imma_prepare(&caps_[(size_t) dev].gpu);
+            q4_gpu_caps &             gc       = caps_[(size_t) dev].gpu;
+            const bool                fast_dev = (size_t) dev < fast_dev_.size() && fast_dev_[(size_t) dev] != 0;
+            const q4g_fitq_selfchecks sc =
+                q4g_fitq_selfchecks_for(repeatable_, fast_dev, fitq_fast_, gemmtc_, q4_gpu_dense8_env(),
+                                        q4_gpu_kernels2_env());
+            gc.fitq_imma_state   = 0;
+            gc.i8g128_imma_state = 0;
+            gc.sm75_tc_state     = 0;
+            if (sc.fitq_int8) {
+                q4g_fitq_prepare_imma(&gc);
+            }
+            if (sc.dense8) {
+                q4g_i8g128_imma_prepare(&gc);
+            }
+            if (sc.k2_tc) {
+                q4g_sm75_tc_prepare(&gc);
+            }
         }
     }
 
@@ -475,6 +660,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void mm(const q4_launch & l, const q4a_mm & a) override {
+        q4g_dense8_note(a.w);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         tls().hc_bf16.x = nullptr;
 #endif
@@ -879,6 +1065,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
         const q4g_stream_t s_cur = st(l);
+        for (int i = 0; a != nullptr && i < n; ++i) {
+            q4g_dense8_note(a[i].w);
+        }
         // Dense 8-bit group-128 prompt multi-GEMM on cc >= 8.0: quantise x once per chunk into pre-reserved q8_buf.
         if (a != nullptr && n >= 2 && a[0].T > 8 && a[0].w.type == q4::T_I8G128 &&
             gemm_env() != 4 && gemm_env() != 1 && gemm_env() != 2 &&
@@ -1100,11 +1289,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const bool allow_many = gpu_caps(l.dev).scale_enabled || tls().verify_window || tls().kernels2;
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast || tls().verify_window) &&
             q4g_norm_fast_supported(a, allow_many)) {
-            q4g_norm_fast(st(l), a);
-            if (tls().kernels2 && a.rows > 8) {
+            if (tls().kernels2) {
+                q4g_norm_fast_v2(st(l), a);
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
             }
+            q4g_norm_fast(st(l), a);
             return;
         }
         q4g_norm(st(l), a);
@@ -1119,6 +1310,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_steer(st(l), a);
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
+        q4g_dense8_note(a.mix.w_up);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         tls().hc_bf16.x = nullptr;
 #endif
@@ -1306,18 +1498,26 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
             q4g_hc_combine_norm_supported(c, n, tls().kernels2)) {
+#if !defined(Q4_GPU_HIP)
+            if (tls().kernels2) {
+                q4g_hc_combine_norm_v2(st(l), c, n);
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+#endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (tls().kernels2 && c.hc == 4 && c.T >= 32 && gemmtc_ && gemm_env() == 0 && dev_gemm_tc(l.dev)) {
                 const int32_t       ldk = q4k_tc_ldk(c.hc * c.n_embd);
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, 0, (uint64_t) c.T * (uint64_t) ldk, 0, 0, 0, false);
-                q4g_hc_combine_norm(st(l), c, n, tb.x16, ldk);
+                q4g_hc_combine_norm(st(l), c, n, tb.x16, ldk, true);
                 tls().hc_bf16 = {n.y, tb.x16, c.T, ldk, l.dev};
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 return;
             }
 #endif
-            q4g_hc_combine_norm(st(l), c, n);
+            q4g_hc_combine_norm(st(l), c, n, nullptr, 0, tls().kernels2);
             if (tls().kernels2 && c.T > 8) {
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -1330,6 +1530,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         norm(l, n);
     }
     bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
+        q4g_dense8_note(gate.w);
+        q4g_dense8_note(up.w);
         if (decmm_ && tls().fast && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
             q4g_shexp_gu_swiglu(st(l), gate, up, y, gpu_caps(l.dev).scale_n_cu());
             return true;
@@ -1337,6 +1539,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return false;
     }
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
+        q4g_dense8_note(down.w);
         const auto & caps = gpu_caps(l.dev);
         if (down.w.type == q4::T_I8G128 &&
             q4g_dec_i8g128_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
@@ -1730,7 +1933,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
             const uint64_t cap_f   = tb.cap_w16 / 2u;
             if (cap_f >= per_ch) {
-                if (tls().kernels2 && gpu_caps(l.dev).cc == 70) {
+                if (tls().kernels2 && !gpu_caps(l.dev).has_sm80_mma) {
                     kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                     q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2070,6 +2273,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     std::vector<q4g_tc_bufs> tc_;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
+    std::vector<uint8_t>  fast_dev_;   // 1: fast scratch reserved for this device
+    bool                  repeatable_ = false;
     std::vector<float *>  fitq_;
     std::vector<uint64_t> fitq_n_;
 };
@@ -2080,10 +2285,14 @@ uint64_t q4g_kernels2_launch_count() {
     return q4g_kernels2_global_counter().load(std::memory_order_relaxed);
 }
 
+uint64_t q4g_dense8_launch_count() {
+    return q4g_dense8_global_counter().load(std::memory_order_relaxed);
+}
+
 namespace q4 {
 
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
-    return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices));
+    return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices, opt.repeatable));
 }
 
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {

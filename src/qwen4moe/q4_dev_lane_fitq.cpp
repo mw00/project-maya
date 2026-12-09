@@ -210,11 +210,14 @@ struct job {
     std::vector<float *>      gu_rows, d_rows;  // [nt]
 };
 
-// strips of one matrix an item takes: about one strip of a 2048-wide matrix, so that a burst is many short items
-// and a thread the system took away holds back little
+// Strips of one matrix an item takes: as many as fit the level-1 data cache of a core (a strip's 16 rows of n_in
+// weights are decoded and summed where they lie), so that a burst is many short items and a thread the system took
+// away holds back little. A system that does not say its cache size gets the smallest item there is, one strip. The
+// result does not depend on it (the sums are integers).
 int32_t strips_per_item(const q4_lane_fitq_mat & m) {
-    const int64_t per_strip = (int64_t) m.n_in * 16;
-    return (int32_t) std::max<int64_t>(1, 32768 / std::max<int64_t>(per_strip, 1));
+    static const int64_t l1d       = (int64_t) q4::os::l1d_cache_bytes();
+    const int64_t        per_strip = (int64_t) m.n_in * 16;
+    return (int32_t) std::max<int64_t>(1, l1d / std::max<int64_t>(per_strip, 1));
 }
 
 void for_all(q4_lane_pool * pool, int64_t n, const std::function<void(int64_t)> & fn) {
@@ -454,6 +457,10 @@ std::string q4_lane_fitq_check(const q4_lane_fitq_mat & m) {
         return "a row map in blocks of " + num(d.row_block);
     }
     return std::string();
+}
+
+std::string q4_lane_fitq_kernels() {
+    return q4::cpu::lane_name(q4::cpu::default_lane());
 }
 
 void q4_lane_fitq_quant(const q4_fitq_slice_desc & d, const float * x, int32_t K, int8_t * q, float & scale,

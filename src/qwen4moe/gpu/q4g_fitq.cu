@@ -135,7 +135,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_nt) q4g_fitq_tc_f16_entry(const q4a
 }
 
 template <bool FOLD>
-__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn64_nt, 2) q4g_fitq_tc_v70_bn64_entry(const q4a_fitq_tc_f16 a) {
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn64_nt, 2) q4g_fitq_tc_v70_bn64_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_tc_v70_bn64_impl<q4k_fitq_tc_v70_bn64_nt, FOLD>(q4_item(), lds, a);
 }
@@ -145,7 +145,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn128_nt) q4g_fitq_v70_deq_w_en
 }
 
 template <bool FOLD, bool PREDEQ = false>
-__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn128_nt, 1) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn128_nt, 1) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_tc_v70_bn128_impl<q4k_fitq_tc_v70_bn128_nt, FOLD, PREDEQ>(q4_item(), lds, a);
 }
@@ -177,7 +177,7 @@ void q4g_fitq_launch_tc_v70_bn128(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, di
 bool q4g_fitq_tc_v70_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -187,32 +187,21 @@ bool q4g_fitq_tc_v70_capable_cur() {
         }
     }
     const q4g_device_info di = q4g_query_device(dev);
-    // PTX mma.sync.aligned.m8n8k4 is defined exclusively for the SM 7.0 ISA; verify both device CC == 7.0
-    // and compiled binaryVersion == 70 plus per-device shared-memory fit.
-    bool ok = (di.caps.cc == 70) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_v70_deq_w_entry, 70, 0) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<false>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, true>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, true>, 70, q4k_fitq_tc_v70_bn128_lds());
-    if (ok) {
-        Q4G(FuncAttributes) adw{}, a64_0{}, a64_1{}, a128_0{}, a128_1{}, a128p_0{}, a128p_1{};
-        if (Q4G(FuncGetAttributes)(&adw, (const void *) &q4g_fitq_v70_deq_w_entry) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a64_0, (const void *) &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a64_1, (const void *) &q4g_fitq_tc_v70_bn64_entry<true>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128p_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, true>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128p_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, true>) != Q4G(Success) ||
-            adw.binaryVersion != 70 || a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 ||
-            a128_0.binaryVersion != 70 || a128_1.binaryVersion != 70 ||
-            a128p_0.binaryVersion != 70 || a128p_1.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            ok = false;
-        }
-    }
+    // PTX mma.sync.aligned.m8n8k4 requires probed has_hmma884 plus per-entry [70, 75) binary and SMEM fit.
+    const bool ok = di.caps.has_hmma884 &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_v70_deq_w_entry, 70, 75, 0) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn64_entry<false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn64_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn64_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds());
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -224,7 +213,7 @@ bool q4g_fitq_tc_v70_capable_cur() {
 bool q4g_fitq_cu_dec_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -246,7 +235,7 @@ bool q4g_fitq_cu_dec_capable_cur() {
 bool q4g_fitq_tc_f16_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -266,12 +255,12 @@ bool q4g_fitq_tc_f16_capable_cur() {
                                   q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 32>, 70, lds32) &&
                                   q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 32>, 70, lds32);
     if (ok && lds64 > sblk) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
-        if (e0 != cudaSuccess || e1 != cudaSuccess) {
-            (void) cudaGetLastError();
+        const q4g_error_t e0 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<64, false, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds64);
+        const q4g_error_t e1 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<64, true, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds64);
+        if (e0 != Q4G(Success) || e1 != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }
@@ -284,7 +273,7 @@ bool q4g_fitq_tc_f16_capable_cur() {
 bool q4g_fitq_tc_f16_str72_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -303,12 +292,12 @@ bool q4g_fitq_tc_f16_str72_capable_cur() {
                                     q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 32>, 70, lds72_3) &&
                                     q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 32>, 70, lds72_3);
     if (ok) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
-        if (e0 != cudaSuccess || e1 != cudaSuccess) {
-            (void) cudaGetLastError();
+        const q4g_error_t e0 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<72, false, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds72);
+        const q4g_error_t e1 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<72, true, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds72);
+        if (e0 != Q4G(Success) || e1 != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }
@@ -361,7 +350,16 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_fitq_imma_gemm_entry(const q4a_fitq_imm
 
 enum class q4g_fitq_imma_mode : int { auto_mode = 0, off = 1, on = 2, force_unchecked = 3 };
 
-q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e) {
+// "force_unchecked" (skipping the start-up self-check) is a test hook: only test builds accept it from the env.
+constexpr bool q4g_fitq_imma_force_unchecked_default =
+#if defined(Q4_GPU_EMU) || defined(Q4_TEST_BUILD)
+    true;
+#else
+    false;
+#endif
+
+q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e,
+                                            bool allow_force_unchecked = q4g_fitq_imma_force_unchecked_default) {
     if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4g_fitq_imma_mode::auto_mode;
     }
@@ -372,7 +370,7 @@ q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e) {
         return q4g_fitq_imma_mode::on;
     }
     if (std::strcmp(e, "force_unchecked") == 0) {
-        return q4g_fitq_imma_mode::force_unchecked;
+        return allow_force_unchecked ? q4g_fitq_imma_mode::force_unchecked : q4g_fitq_imma_mode::auto_mode;
     }
     return q4g_fitq_imma_mode::auto_mode;
 }
@@ -467,7 +465,7 @@ q4k_imma_chk::imma_chk_status q4g_fitq_imma_run_selfcheck(bool inject_fault = fa
         q4k_imma_chk::run_imma_selftest(lg, lmv, lgm, why, inject_fault, out_cov, inject_alloc_fail);
     if (st == q4k_imma_chk::imma_chk_status::alloc_failed) {
         (void) Q4G(GetLastError)();
-        // Never cache a temporary VRAM allocation failure for the process (X4); fall back for this load only.
+        // Never cache a temporary VRAM allocation failure for the process; fall back for this load only.
         if (record_cache || loud_on_fail) {
             std::fprintf(stderr,
                          "[fitq] device %d: INT8 IMMA self-check skipped due to temporary memory allocation failure "
@@ -540,7 +538,7 @@ bool q4g_fitq_has_imma(q4g_stream_t s, const q4_gpu_caps * caps) {
     if (caps == nullptr || !caps->has_sm80_mma) {
         return false;
     }
-    // Fast path (X7): resolved once per device into dev_caps at reserve_fitq() (zero mutex / API overhead per launch).
+    // Fast path: resolved once per device into dev_caps at reserve_fitq() (zero mutex / API overhead per launch).
     if (caps->fitq_imma_state == 2 || caps->fitq_imma_state == 4) {
         return true;
     }
@@ -786,8 +784,8 @@ int32_t q4g_fitq_amd_prepare_splitk(q4g_stream_t s, int32_t N, int32_t n_slots, 
             cnt_out = nullptr;
             return 1;
         }
-        (void) hipMemsetAsync(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
-        (void) hipMemsetAsync(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
+        (void) Q4G(MemsetAsync)(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
+        (void) Q4G(MemsetAsync)(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
         return ks_amd;
     }
     acc_out = nullptr;
@@ -848,6 +846,27 @@ void q4g_fitq_check_w(const q4_wdesc & w, const char * who) {
     if (w.n_in <= 0 || w.n_out <= 0 || (w.n_in & 15) != 0 || (w.n_out & 15) != 0) {
         throw q4::error(std::string(who) + ": FITQ matrix dimensions must be positive multiples of 16");
     }
+}
+
+bool q4g_fitq_fast_shape_ok(const q4_wdesc & w, const char ** reason) {
+    const int32_t K        = w.n_in;
+    const int32_t N        = w.n_out;
+    const int32_t rot_in   = w.fitq_rot_in > 1 ? w.fitq_rot_in : 1;
+    const int32_t rot_out  = w.fitq_rot_out > 1 ? w.fitq_rot_out : 1;
+    const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
+    if ((rot_in & (rot_in - 1)) != 0 || (K % rot_in) != 0) {
+        if (reason != nullptr) {
+            *reason = "rot_in must be a power of two dividing K";
+        }
+        return false;
+    }
+    if ((rot_out & (rot_out - 1)) != 0 || (N % blk_rows) != 0) {
+        if (reason != nullptr) {
+            *reason = "rot_out must be a power of two and max(rot_out, 16) must divide N";
+        }
+        return false;
+    }
+    return true;
 }
 
 uint64_t q4g_fitq_align4(uint64_t n) {
@@ -1066,7 +1085,14 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    use_hip_fused =
         use_hip_raw && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0 &&
         hip_smem_lim >= q4k_fitq_mma_amd_slab128_lds();
-    const bool    use_hip = use_hip_fused || (use_hip_raw && hip_smem_lim >= q4k_fitq_mma_amd_lds());
+    if (use_hip_raw && (K & 63) != 0) {
+        static bool noted_k64 = false;
+        if (!noted_k64) {
+            noted_k64 = true;
+            fprintf(stderr, "q4g_fitq_mm_fast: K=%d not a multiple of 64; routing HIP MMA to general dp4a path\n", K);
+        }
+    }
+    const bool    use_hip = use_hip_fused || (use_hip_raw && (K & 63) == 0 && hip_smem_lim >= q4k_fitq_mma_amd_lds());
 #else
     const bool    use_hip       = false;
     const bool    use_hip_fused = false;
@@ -1195,7 +1221,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #if Q4K_FITQ_IMMA_HOST_ENABLED
             if (use_imma) {
                 const int32_t n_slabs = (N + 127) >> 7;
-                // Cross-over between decode/verify imma_mv (<= 16 tokens) and prompt imma_gemm follows caps->fitq_tc_min_t (X5).
+                // Cross-over between decode/verify imma_mv (<= 16 tokens) and prompt imma_gemm follows caps->fitq_tc_min_t.
                 const int32_t imma_gemm_min_t = (caps != nullptr && caps->fitq_tc_min_t > 0)
                                                     ? caps->fitq_tc_min_t
                                                     : q4k_fitq_imma_mv_max_t;
@@ -2409,8 +2435,18 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
         return;
     }
     if (fast) {
-        q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps);
-        return;
+        const char * reason = nullptr;
+        if (q4g_fitq_fast_shape_ok(a.w, &reason)) {
+            q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps);
+            return;
+        }
+        static std::atomic<bool> logged_shape{false};
+        if (!logged_shape.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[fitq] shape K=%d N=%d rot_in=%d rot_out=%d unsupported by fast path (%s); using general path\n",
+                         a.w.n_in, a.w.n_out, a.w.fitq_rot_in, a.w.fitq_rot_out,
+                         reason != nullptr ? reason : "invalid shape");
+        }
     }
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
@@ -2939,7 +2975,7 @@ void q4g_fitq_check() {
         q4g_check_kernel(&q4g_fitq_imma_gemm_entry<128, 64>, q4k_fitq_imma_gemm64_nt, "q4g_fitq_imma_gemm<128,64>");
         q4g_check_kernel(&q4g_fitq_imma_gemm_entry<256, 128>, q4k_fitq_imma_gemm128_nt, "q4g_fitq_imma_gemm<256,128>");
     }
-    // Note (X1): Do NOT run the IMMA self-check here; q4g_fitq_check() runs for every model including GGUF.
+    // Note: Do NOT run the IMMA self-check here; q4g_fitq_check() runs for every model including GGUF.
     // The self-check runs only from q4g_fitq_prepare_imma() inside reserve_fitq() when a FITQ model is loaded.
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)

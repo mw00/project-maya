@@ -40,19 +40,11 @@ Q4_DEV q4f_w4 q4h_ld16_g(const void * p) {
 
 Q4_DEV void q4h_ld4(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        const float4 fv = *reinterpret_cast<const float4 *>(p);
-        v0              = fv.x;
-        v1              = fv.y;
-        v2              = fv.z;
-        v3              = fv.w;
-#else
         const q4f_w4 u = q4f_ld16(p);
         v0             = q4_as_f32(u.v[0]);
         v1             = q4_as_f32(u.v[1]);
         v2             = q4_as_f32(u.v[2]);
         v3             = q4_as_f32(u.v[3]);
-#endif
     } else {
         v0 = p[0];
         v1 = p[1];
@@ -68,15 +60,6 @@ Q4_DEV void q4h_st4(float * p, bool a16, float v0, float v1, float v2, float v3)
     p[1] = v1;
     p[2] = v2;
     p[3] = v3;
-#elif defined(Q4_GPU_CUDA)
-    if (a16) {
-        *reinterpret_cast<float4 *>(p) = make_float4(v0, v1, v2, v3);
-    } else {
-        p[0] = v0;
-        p[1] = v1;
-        p[2] = v2;
-        p[3] = v3;
-    }
 #else
     if (a16) {
         q4f_w4 u;
@@ -92,6 +75,45 @@ Q4_DEV void q4h_st4(float * p, bool a16, float v0, float v1, float v2, float v3)
         p[3] = v3;
     }
 #endif
+}
+
+// Rebuilt-kernel 16-byte vector load/store helpers (used by KERNELS2 / DENSE8 bodies; v1.2.8 GGUF kernels use q4h_ld4/st4).
+Q4_DEV void q4h_ld4_v2(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a16) {
+        const float4 fv = *reinterpret_cast<const float4 *>(p);
+        v0              = fv.x;
+        v1              = fv.y;
+        v2              = fv.z;
+        v3              = fv.w;
+        return;
+    }
+#endif
+    q4h_ld4(p, a16, v0, v1, v2, v3);
+}
+
+Q4_DEV void q4h_st4_v2(float * p, bool a16, float v0, float v1, float v2, float v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a16) {
+        *reinterpret_cast<float4 *>(p) = make_float4(v0, v1, v2, v3);
+        return;
+    }
+#endif
+    q4h_st4(p, a16, v0, v1, v2, v3);
+}
+
+Q4_DEV void q4h_scale_store4_v2(float * yr, bool ya16, const float * wr, bool wa16, int e, float scale, float v0,
+                                float v1, float v2, float v3) {
+    float o0 = v0 * scale, o1 = v1 * scale, o2 = v2 * scale, o3 = v3 * scale;
+    if (wr != nullptr) {
+        float w0, w1, w2, w3;
+        q4h_ld4_v2(wr + e, wa16, w0, w1, w2, w3);
+        o0 = o0 * w0;
+        o1 = o1 * w1;
+        o2 = o2 * w2;
+        o3 = o3 * w3;
+    }
+    q4h_st4_v2(yr + e, ya16, o0, o1, o2, o3);
 }
 
 Q4_DEV float q4h_block_sum256(const q4_item & it, float * red, float acc) {
@@ -184,13 +206,13 @@ Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool 
     float o0 = v0 * scale, o1 = v1 * scale, o2 = v2 * scale, o3 = v3 * scale;
     if (wr != nullptr) {
         float w0, w1, w2, w3;
-        q4h_ld4(wr + e, wa16, w0, w1, w2, w3);
+        q4h_ld4_v2(wr + e, wa16, w0, w1, w2, w3);
         o0 = o0 * w0;
         o1 = o1 * w1;
         o2 = o2 * w2;
         o3 = o3 * w3;
     }
-    q4h_st4(yr + e, ya16, o0, o1, o2, o3);
+    q4h_st4_v2(yr + e, ya16, o0, o1, o2, o3);
     if (x16_row != nullptr) {
         const uint32_t u0 = q4_as_u32(o0), u1 = q4_as_u32(o1), u2 = q4_as_u32(o2), u3 = q4_as_u32(o3);
         const uint32_t p0 = ((u0 + 0x7fffu + ((u0 >> 16) & 1u)) >> 16) |
@@ -205,12 +227,13 @@ Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool 
 
 template <int NT>
 Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
-                                const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0) {
+                                const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0,
+                                bool one_wg_per_tok = false) {
     static_assert(NT == 256, "q4k_hc_combine_norm: NT is 256");
     const int tid = it.tid();
     const int E   = c.n_embd;
     const int n4  = E >> 2;
-    if (c.hc == 4 && c.T > 8) {
+    if (one_wg_per_tok && c.hc == 4 && c.T > 8) {
         // Prompt path: 1 CTA per token reads blk[t] ONCE into registers and loops across all 4 streams (saves 3x blk HBM reads).
         const int t = it.bx();
         if (t >= c.T) {
@@ -338,6 +361,202 @@ Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q
     }
     if (ok1) {
         q4h_scale_store4(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7);
+    }
+}
+
+// Rebuilt (KERNELS2) fast RMSNorm using 16-byte vector loads/stores; GGUF uses v1.2.8 q4k_norm_fast.
+template <int NT>
+Q4_DEV void q4k_norm_fast_v2(const q4_item & it, unsigned char * lds, const q4a_norm & a) {
+    static_assert(NT == 256, "q4k_norm_fast_v2: NT is 256");
+    const int r = it.bx();
+    if (r >= a.rows) {
+        return;
+    }
+    const int     tid  = it.tid();
+    const int     n    = a.n;
+    const int     n4   = n >> 2;
+    const float * xr   = a.x + (int64_t) r * a.ldx;
+    float *       yr   = a.y + (int64_t) r * a.ldy;
+    const float * wr   = a.w != nullptr ? a.w + (int64_t) (r % a.w_groups) * n : nullptr;
+    const bool    xa16 = ((uintptr_t) xr & 15u) == 0u;
+    const bool    ya16 = ((uintptr_t) yr & 15u) == 0u;
+    const bool    wa16 = wr != nullptr && ((uintptr_t) wr & 15u) == 0u;
+    float *       red  = (float *) lds;
+    float         acc  = 0.0f;
+
+    if (n4 <= 2 * NT) {
+        float      v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        float      v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+        const bool ok0 = tid < n4;
+        const bool ok1 = (tid + NT) < n4;
+        if (ok0) {
+            q4h_ld4_v2(xr + 4 * tid, xa16, v0, v1, v2, v3);
+            acc = q4_fma(v0, v0, q4_fma(v1, v1, q4_fma(v2, v2, q4_fma(v3, v3, acc))));
+        }
+        if (ok1) {
+            q4h_ld4_v2(xr + 4 * (tid + NT), xa16, v4, v5, v6, v7);
+            acc = q4_fma(v4, v4, q4_fma(v5, v5, q4_fma(v6, v6, q4_fma(v7, v7, acc))));
+        }
+        const float ss    = q4h_block_sum256(it, red, acc);
+        const float scale = 1.0f / q4_sqrtf(ss / (float) n + a.eps);
+        if (ok0) {
+            q4h_scale_store4_v2(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3);
+        }
+        if (ok1) {
+            q4h_scale_store4_v2(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7);
+        }
+        return;
+    }
+
+    for (int i = tid; i < n4; i += NT) {
+        float a0, a1, a2, a3;
+        q4h_ld4_v2(xr + 4 * i, xa16, a0, a1, a2, a3);
+        acc = q4_fma(a0, a0, q4_fma(a1, a1, q4_fma(a2, a2, q4_fma(a3, a3, acc))));
+    }
+    const float ss    = q4h_block_sum256(it, red, acc);
+    const float scale = 1.0f / q4_sqrtf(ss / (float) n + a.eps);
+    for (int i = tid; i < n4; i += NT) {
+        float a0, a1, a2, a3;
+        q4h_ld4_v2(xr + 4 * i, xa16, a0, a1, a2, a3);
+        q4h_scale_store4_v2(yr, ya16, wr, wa16, 4 * i, scale, a0, a1, a2, a3);
+    }
+}
+
+// Rebuilt (KERNELS2) fused HC combine + RMSNorm using 16-byte vector loads/stores; GGUF uses v1.2.8 q4k_hc_combine_norm.
+template <int NT>
+Q4_DEV void q4k_hc_combine_norm_v2(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
+                                   const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0) {
+    static_assert(NT == 256, "q4k_hc_combine_norm_v2: NT is 256");
+    const int tid = it.tid();
+    const int E   = c.n_embd;
+    const int n4  = E >> 2;
+    if (c.hc == 4 && c.T > 8) {
+        const int t = it.bx();
+        if (t >= c.T) {
+            return;
+        }
+        const float * blk  = c.blk + (int64_t) t * c.ldb;
+        const bool    ba16 = ((uintptr_t) blk & 15u) == 0u;
+        float *       red  = (float *) lds;
+        float         b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        float         b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+        const bool    ok0 = tid < n4;
+        const bool    ok1 = (tid + NT) < n4;
+        if (ok0) {
+            q4h_ld4_v2(blk + 4 * tid, ba16, b0, b1, b2, b3);
+        }
+        if (ok1) {
+            q4h_ld4_v2(blk + 4 * (tid + NT), ba16, b4, b5, b6, b7);
+        }
+        Q4_UNROLL
+        for (int s = 0; s < 4; ++s) {
+            const int     r    = t * 4 + s;
+            const float   winj = 2.0f * q4x_sigmoid(c.inject[(int64_t) t * 4 + s]);
+            float *       res  = c.res + (int64_t) t * c.ldr + (int64_t) s * E;
+            float *       yr   = n.y + (int64_t) r * n.ldy;
+            const float * wr   = n.w != nullptr ? n.w + (int64_t) (r % n.w_groups) * E : nullptr;
+            const bool    ra16 = ((uintptr_t) res & 15u) == 0u;
+            const bool    ya16 = ((uintptr_t) yr & 15u) == 0u;
+            const bool    wa16 = wr != nullptr && ((uintptr_t) wr & 15u) == 0u;
+            float         v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            float         v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+            float         acc = 0.0f;
+            if (ok0) {
+                const int e = 4 * tid;
+                float     r0, r1, r2, r3;
+                q4h_ld4_v2(res + e, ra16, r0, r1, r2, r3);
+                v0 = b0 * winj + r0;
+                v1 = b1 * winj + r1;
+                v2 = b2 * winj + r2;
+                v3 = b3 * winj + r3;
+                q4h_st4_v2(res + e, ra16, v0, v1, v2, v3);
+                acc = q4_fma(v0, v0, q4_fma(v1, v1, q4_fma(v2, v2, q4_fma(v3, v3, acc))));
+            }
+            if (ok1) {
+                const int e = 4 * (tid + NT);
+                float     r4, r5, r6, r7;
+                q4h_ld4_v2(res + e, ra16, r4, r5, r6, r7);
+                v4 = b4 * winj + r4;
+                v5 = b5 * winj + r5;
+                v6 = b6 * winj + r6;
+                v7 = b7 * winj + r7;
+                q4h_st4_v2(res + e, ra16, v4, v5, v6, v7);
+                acc = q4_fma(v4, v4, q4_fma(v5, v5, q4_fma(v6, v6, q4_fma(v7, v7, acc))));
+            }
+            const float ss    = q4h_block_sum256(it, red, acc);
+            const float scale = 1.0f / q4_sqrtf(ss / (float) E + n.eps);
+            uint16_t * x16_s = x16 != nullptr ? (x16 + (int64_t) t * ldk + (int64_t) s * E) : nullptr;
+            if (ok0) {
+                q4h_scale_store4_bf16(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3, x16_s);
+            }
+            if (ok1) {
+                q4h_scale_store4_bf16(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7, x16_s);
+            }
+            if (s < 3) {
+                q4_sync(it);
+            }
+        }
+        if (x16 != nullptr && ldk > 4 * E) {
+            uint16_t * row16 = x16 + (int64_t) t * ldk;
+            for (int k = 4 * E + tid; k < ldk; k += NT) {
+                row16[k] = 0u;
+            }
+        }
+        return;
+    }
+    const int r = it.bx();
+    if (r >= n.rows) {
+        return;
+    }
+    const int     t    = r / c.hc;
+    const int     s    = r - t * c.hc;
+    const float   winj = 2.0f * q4x_sigmoid(c.inject[(int64_t) t * c.hc + s]);
+    float *       res  = c.res + (int64_t) t * c.ldr + (int64_t) s * E;
+    const float * blk  = c.blk + (int64_t) t * c.ldb;
+    float *       yr   = n.y + (int64_t) r * n.ldy;
+    const float * wr   = n.w != nullptr ? n.w + (int64_t) (r % n.w_groups) * E : nullptr;
+    const bool    ra16 = ((uintptr_t) res & 15u) == 0u;
+    const bool    ba16 = ((uintptr_t) blk & 15u) == 0u;
+    const bool    ya16 = ((uintptr_t) yr & 15u) == 0u;
+    const bool    wa16 = wr != nullptr && ((uintptr_t) wr & 15u) == 0u;
+    float *       red  = (float *) lds;
+
+    float      v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    float      v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+    float      acc = 0.0f;
+    const bool ok0 = tid < n4;
+    const bool ok1 = (tid + NT) < n4;
+    if (ok0) {
+        const int e = 4 * tid;
+        float     r0, r1, r2, r3, b0, b1, b2, b3;
+        q4h_ld4_v2(res + e, ra16, r0, r1, r2, r3);
+        q4h_ld4_v2(blk + e, ba16, b0, b1, b2, b3);
+        v0 = b0 * winj + r0;
+        v1 = b1 * winj + r1;
+        v2 = b2 * winj + r2;
+        v3 = b3 * winj + r3;
+        q4h_st4_v2(res + e, ra16, v0, v1, v2, v3);
+        acc = q4_fma(v0, v0, q4_fma(v1, v1, q4_fma(v2, v2, q4_fma(v3, v3, acc))));
+    }
+    if (ok1) {
+        const int e = 4 * (tid + NT);
+        float     r4, r5, r6, r7, b4, b5, b6, b7;
+        q4h_ld4_v2(res + e, ra16, r4, r5, r6, r7);
+        q4h_ld4_v2(blk + e, ba16, b4, b5, b6, b7);
+        v4 = b4 * winj + r4;
+        v5 = b5 * winj + r5;
+        v6 = b6 * winj + r6;
+        v7 = b7 * winj + r7;
+        q4h_st4_v2(res + e, ra16, v4, v5, v6, v7);
+        acc = q4_fma(v4, v4, q4_fma(v5, v5, q4_fma(v6, v6, q4_fma(v7, v7, acc))));
+    }
+    const float ss    = q4h_block_sum256(it, red, acc);
+    const float scale = 1.0f / q4_sqrtf(ss / (float) E + n.eps);
+    if (ok0) {
+        q4h_scale_store4_v2(yr, ya16, wr, wa16, 4 * tid, scale, v0, v1, v2, v3);
+    }
+    if (ok1) {
+        q4h_scale_store4_v2(yr, ya16, wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7);
     }
 }
 
@@ -1021,7 +1240,7 @@ Q4_DEV void q4k_hc_up_mix_i8g128(const q4_item & it, unsigned char * lds, const 
         const float * lp  = a.lo + (int64_t) t * a.ldl + g * 128 + 4 * lane32;
         const bool    a16 = ((uintptr_t) lp & 15u) == 0u;
         float         v0, v1, v2, v3;
-        q4h_ld4(lp, a16, v0, v1, v2, v3);
+        q4h_ld4_v2(lp, a16, v0, v1, v2, v3);
         v0 = q4h_finite_f32(v0);
         v1 = q4h_finite_f32(v1);
         v2 = q4h_finite_f32(v2);
@@ -1116,7 +1335,7 @@ inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per
 
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
-                         uint16_t * x16 = nullptr, int32_t ldk = 0);
+                         uint16_t * x16 = nullptr, int32_t ldk = 0, bool kernels2 = false);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
 void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
 void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
@@ -1128,4 +1347,7 @@ inline bool q4g_hc_rank256_supported(const q4a_hc_mix & a) {
 }
 void q4g_hc_mix_rank256(q4g_stream_t s, const q4a_hc_mix & a);
 #endif
+void q4g_norm_fast_v2(q4g_stream_t s, const q4a_norm & a);
+void q4g_hc_combine_norm_v2(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
+                            uint16_t * x16 = nullptr, int32_t ldk = 0);
 void q4g_hcfast_check();

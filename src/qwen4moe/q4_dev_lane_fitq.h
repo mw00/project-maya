@@ -86,6 +86,10 @@ struct q4_lane_fitq_slot {
 // q4_lane_fitq_check refuses, for a null row, or for a gate_up that does not have 2 * down.n_in rows.
 void q4_lane_fitq_slots(const q4_lane_fitq_slot * slots, int32_t n, q4_lane_pool * pool);
 
+// The CPU kernels the lane's integer sums go through, one token ("avx2", "avx512+vnni", ...): part of the key under
+// which a PC's CPU-or-card measurement is kept, so that other kernels measure again.
+std::string q4_lane_fitq_kernels();
+
 // The rounded input row of step 1 above, for the tests: q[0 .. K) int8, its scale and its sum.
 void q4_lane_fitq_quant(const q4_fitq_slice_desc & d, const float * x, int32_t K, int8_t * q, float & scale,
                         int32_t & xsum);

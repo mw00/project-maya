@@ -179,7 +179,7 @@ Q4_DEV void q4k_fitq_amd_rot512_row(const q4_item & it, int lane, const float * 
     Q4_UNROLL for (int m = 1; m < Q4_WARP; m <<= 1) {
         const bool hi = (lane & m) != 0;
         Q4_UNROLL for (int i = 0; i < rpl; ++i) {
-            const float o = __shfl_xor(v[i], m, Q4_WARP);
+            const float o = q4_shfl_xor(it, v[i], m);
             v[i]          = hi ? (o - v[i]) : (v[i] + o);
         }
     }
@@ -210,7 +210,7 @@ Q4_DEV void q4k_fitq_amd_rot512_row(const q4_item & it, int lane, const float * 
     }
     int32_t wsum = local_sum;
     Q4_UNROLL for (int off = Q4_WARP >> 1; off > 0; off >>= 1) {
-        wsum += __shfl_xor(wsum, off, Q4_WARP);
+        wsum += q4_shfl_xor(it, wsum, off);
     }
     if (lane == 0) {
         *sc_out = scale;
@@ -292,7 +292,7 @@ Q4_DEV void q4k_fitq_amd_rot_wide_row(const q4_item & it, int tid, int wid, int 
         Q4_UNROLL for (int m = 1; m < Q4_WARP; m <<= 1) {
             const bool hi = (lane & m) != 0;
             Q4_UNROLL for (int i = 0; i < ept; ++i) {
-                const float o = __shfl_xor(v[i], m, Q4_WARP);
+                const float o = q4_shfl_xor(it, v[i], m);
                 v[i]          = hi ? (o - v[i]) : (v[i] + o);
             }
         }
@@ -368,7 +368,7 @@ Q4_DEV void q4k_fitq_amd_rot_wide_row(const q4_item & it, int tid, int wid, int 
 
         int32_t wsum = local_sum;
         Q4_UNROLL for (int off = Q4_WARP >> 1; off > 0; off >>= 1) {
-            wsum += __shfl_xor(wsum, off, Q4_WARP);
+            wsum += q4_shfl_xor(it, wsum, off);
         }
         int32_t * const red_i = reinterpret_cast<int32_t *>(red_f + 8);
         if (lane == 0) {
