@@ -2107,6 +2107,7 @@
    "covers": [
     "setting:MAYA_HTTP_BACKLOG",
     "setting:MAYA_MODEL_MANAGEMENT",
+    "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
     "setting:MAYA_CPU_SENSOR_ROOT"
    ],
