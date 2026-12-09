@@ -6720,11 +6720,12 @@ struct Model::Impl {
             return;
         }
         // (a pinned copy in one part, any format - cp_pin's: DMA'd from where it lies, as above; the readers' memcpy
-        // into staging first was the 4-GPU prompt's limit on the IQ quants, ~2.7 GB/s a GPU; DS4_FLOW_COPY_DMA=1; unset: not.
+        // into staging first was the 4-GPU prompt's limit on the IQ quants, ~2.7 GB/s a GPU; DS4_FLOW_COPY_DMA=1; unset:
+        // only for --mmap-experts auto's part copy (flow_copy_dma, set in copy_experts).
         // One RX 7900 XTX beside dual-channel DDR4 read prompts of 16-1K new tokens 42-49% faster with it (4K: 28%) -
         // the staging's memcpy was the limit there too, every streamed expert crossing the RAM three times instead of
-        // once - the same bytes; opt-in until more setups, Windows among them, are measured)
-        static const bool copy_dma = std::getenv("DS4_FLOW_COPY_DMA") != nullptr && std::atoi(std::getenv("DS4_FLOW_COPY_DMA")) != 0;
+        // once - the same bytes; opt-in elsewhere until more setups, Windows among them, are measured)
+        const bool copy_dma = flow_copy_dma;
         if (in_ram && copy_mode && cp_dma && copy_dma && NH == 1) {
             const uint8_t* p = ram_part[(size_t) l.ram[(size_t) e]][0];
             for (int r = 0; r < 3; ++r) it.src[r] = p + cp_lay[(size_t) l.il][(size_t) r] + mx_read_off(l, mi, r);
@@ -9075,11 +9076,25 @@ struct Model::Impl {
 #endif
         const int force_all = tri_of(ds4_env("DS4_COPY_ALL"));
         const bool auto_all = o.mmap_experts < 0 && copy_all_auto(all, can, (double) kAutoCopyRoom, integ, force_all);
-        double budget = strict_ram ? all : (o.mmap_experts == 0 ? std::min(all, can) : auto_all ? all : 0.0);
+        double part_min = kAutoPartMin;   // (DS4_COPY_PART_MIN=<share>: above 1 never a part)
+        if (const char* v = ds4_env("DS4_COPY_PART_MIN")) part_min = std::atof(v);
+        const bool auto_part = o.mmap_experts < 0 && !auto_all &&
+                               copy_part_auto(all, can, (double) kAutoCopyRoom, part_min, integ, force_all);
+        double budget = strict_ram ? all
+                                   : (o.mmap_experts == 0 || auto_part ? std::min(all, can) : auto_all ? all : 0.0);
+        // the prompt path DMAs the copies from where they lie: DS4_FLOW_COPY_DMA=0/1; unset: on for auto's part copy
+        // (the configuration #1075 measured), off otherwise as before
+        const int dma_env = tri_of(ds4_env("DS4_FLOW_COPY_DMA"));
+        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part;
         if (auto_all)
             std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can "
                                  "get (%.1f GB): copied into RAM (--mmap-experts on keeps them in the files)\n",
                          all / 1e9, can / 1e9);
+        else if (auto_part)
+            std::fprintf(stderr, "ds4: --mmap-experts auto: the RAM this process can get (%.1f GB) holds %.0f %% of the CPU "
+                                 "lane's experts (%.1f GB): the most-routed copied, the others read in place, the "
+                                 "prompt path DMAs the copies (DS4_COPY_PART_MIN=%.2f; --mmap-experts on copies none)\n",
+                         can / 1e9, 100.0 * can / all, all / 1e9, part_min);
         else if (o.mmap_experts < 0 && integ && force_all < 0 && all + (double) kAutoCopyRoom <= can)
             std::fprintf(stderr, "ds4: --mmap-experts auto: an integrated GPU shares this RAM - the CPU lane's experts "
                                  "(%.1f GB) stay in the files (DS4_COPY_ALL=1 copies them when they fit)\n", all / 1e9);
@@ -9655,6 +9670,7 @@ struct Model::Impl {
     // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
     // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
     bool cp_dma = false;
+    bool flow_copy_dma = false;   // (the prompt path DMAs copied experts from where they lie - copy_experts decides)
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
     // #794 (Windows, NVIDIA): every GPU's free VRAM in MiB now (-1: the driver's read failed), the current device kept
     std::vector<long long> free_mib_all() const {
