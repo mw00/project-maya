@@ -40,19 +40,11 @@ Q4_DEV q4f_w4 q4h_ld16_g(const void * p) {
 
 Q4_DEV void q4h_ld4(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        const float4 fv = *reinterpret_cast<const float4 *>(p);
-        v0              = fv.x;
-        v1              = fv.y;
-        v2              = fv.z;
-        v3              = fv.w;
-#else
         const q4f_w4 u = q4f_ld16(p);
         v0             = q4_as_f32(u.v[0]);
         v1             = q4_as_f32(u.v[1]);
         v2             = q4_as_f32(u.v[2]);
         v3             = q4_as_f32(u.v[3]);
-#endif
     } else {
         v0 = p[0];
         v1 = p[1];
@@ -68,15 +60,6 @@ Q4_DEV void q4h_st4(float * p, bool a16, float v0, float v1, float v2, float v3)
     p[1] = v1;
     p[2] = v2;
     p[3] = v3;
-#elif defined(Q4_GPU_CUDA)
-    if (a16) {
-        *reinterpret_cast<float4 *>(p) = make_float4(v0, v1, v2, v3);
-    } else {
-        p[0] = v0;
-        p[1] = v1;
-        p[2] = v2;
-        p[3] = v3;
-    }
 #else
     if (a16) {
         q4f_w4 u;
@@ -92,6 +75,31 @@ Q4_DEV void q4h_st4(float * p, bool a16, float v0, float v1, float v2, float v3)
         p[3] = v3;
     }
 #endif
+}
+
+// Rebuilt-kernel 16-byte vector load/store helpers (used by KERNELS2 / DENSE8 bodies; v1.2.8 GGUF kernels use q4h_ld4/st4).
+Q4_DEV void q4h_ld4_v2(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a16) {
+        const float4 fv = *reinterpret_cast<const float4 *>(p);
+        v0              = fv.x;
+        v1              = fv.y;
+        v2              = fv.z;
+        v3              = fv.w;
+        return;
+    }
+#endif
+    q4h_ld4(p, a16, v0, v1, v2, v3);
+}
+
+Q4_DEV void q4h_st4_v2(float * p, bool a16, float v0, float v1, float v2, float v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a16) {
+        *reinterpret_cast<float4 *>(p) = make_float4(v0, v1, v2, v3);
+        return;
+    }
+#endif
+    q4h_st4(p, a16, v0, v1, v2, v3);
 }
 
 Q4_DEV float q4h_block_sum256(const q4_item & it, float * red, float acc) {
@@ -184,13 +192,13 @@ Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool 
     float o0 = v0 * scale, o1 = v1 * scale, o2 = v2 * scale, o3 = v3 * scale;
     if (wr != nullptr) {
         float w0, w1, w2, w3;
-        q4h_ld4(wr + e, wa16, w0, w1, w2, w3);
+        q4h_ld4_v2(wr + e, wa16, w0, w1, w2, w3);
         o0 = o0 * w0;
         o1 = o1 * w1;
         o2 = o2 * w2;
         o3 = o3 * w3;
     }
-    q4h_st4(yr + e, ya16, o0, o1, o2, o3);
+    q4h_st4_v2(yr + e, ya16, o0, o1, o2, o3);
     if (x16_row != nullptr) {
         const uint32_t u0 = q4_as_u32(o0), u1 = q4_as_u32(o1), u2 = q4_as_u32(o2), u3 = q4_as_u32(o3);
         const uint32_t p0 = ((u0 + 0x7fffu + ((u0 >> 16) & 1u)) >> 16) |
@@ -1021,7 +1029,7 @@ Q4_DEV void q4k_hc_up_mix_i8g128(const q4_item & it, unsigned char * lds, const 
         const float * lp  = a.lo + (int64_t) t * a.ldl + g * 128 + 4 * lane32;
         const bool    a16 = ((uintptr_t) lp & 15u) == 0u;
         float         v0, v1, v2, v3;
-        q4h_ld4(lp, a16, v0, v1, v2, v3);
+        q4h_ld4_v2(lp, a16, v0, v1, v2, v3);
         v0 = q4h_finite_f32(v0);
         v1 = q4h_finite_f32(v1);
         v2 = q4h_finite_f32(v2);

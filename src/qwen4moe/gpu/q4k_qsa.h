@@ -435,6 +435,7 @@ Q4_DEV void q4k_qsa_mma_v70_m8n8k4(float & d0, float & d1, float & d2, float & d
 }
 #endif
 
+template <bool FAST_Q8 = false>
 Q4_DEV void q4k_qsa_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t * src_row, uint32_t kt, int p_loc,
                                int b) {
     __half * out = reinterpret_cast<__half *>(dst) + b * 32;
@@ -448,17 +449,31 @@ Q4_DEV void q4k_qsa_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t * sr
         return;
     }
     if (kt == q4a_kv_q8_0) {
-        const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
-        if (dst_d != nullptr) {
-            dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(bp16[0]));
-        }
-        __half2 *     o2    = reinterpret_cast<__half2 *>(out);
-        const __half2 c1152 = __float2half2_rn(1152.0f);
-        Q4_UNROLL
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t u  = (uint32_t) bp16[1 + j] ^ 0x8080u;
-            const uint32_t hb = __byte_perm(u, 0x0064u, 0x4140u);
-            o2[j]             = __hsub2(*reinterpret_cast<const __half2 *>(&hb), c1152);
+        if constexpr (FAST_Q8) {
+            const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
+            if (dst_d != nullptr) {
+                dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(bp16[0]));
+            }
+            __half2 *     o2    = reinterpret_cast<__half2 *>(out);
+            const __half2 c1152 = __float2half2_rn(1152.0f);
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t u  = (uint32_t) bp16[1 + j] ^ 0x8080u;
+                const uint32_t hb = __byte_perm(u, 0x0064u, 0x4140u);
+                o2[j]             = __hsub2(*reinterpret_cast<const __half2 *>(&hb), c1152);
+            }
+        } else {
+            const uint8_t * bp = src_row + b * 34;
+            const uint16_t  dh = (uint16_t) (bp[0] | ((uint16_t) bp[1] << 8));
+            if (dst_d != nullptr) {
+                dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(dh));
+            }
+            const int8_t * q  = reinterpret_cast<const int8_t *>(bp + 2);
+            __half2 *      o2 = reinterpret_cast<__half2 *>(out);
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                o2[j] = __floats2half2_rn((float) q[2 * j], (float) q[2 * j + 1]);
+            }
         }
     } else if (kt == q4a_kv_f16) {
         const uint4 * s4 = reinterpret_cast<const uint4 *>(src_row + b * 64);
@@ -561,7 +576,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
         const int       b       = e - p_loc * n_kblks;
         const int       p       = pbase + p_loc;
         const uint8_t * src_row = p < nv_max ? q4a_pool_key(a.kv, st.slot, p, a.kp, idim) : nullptr;
-        q4k_qsa_load_k_blk(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
+        q4k_qsa_load_k_blk<false>(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
     }
 
     const int w_m = warp >> 2;  // 0..1 -> 16 tokens
@@ -810,7 +825,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
         const int       b       = e - p_loc * n_kblks;
         const int       p       = pbase + p_loc;
         const uint8_t * src_row = p < nv_max ? q4a_pool_key(a.kv, st.slot, p, a.kp, idim) : nullptr;
-        q4k_qsa_load_k_blk(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
+        q4k_qsa_load_k_blk<true>(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
     }
 
     const int w_m       = warp >> 2;
