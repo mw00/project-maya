@@ -20,7 +20,7 @@
 
 #include <cstdint>
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 Q4_DEV float q4g_fast_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 Q4_DEV float q4g_fast_silu(float x) { return x / (1.0f + __expf(-x)); }
 Q4_DEV float q4g_fast_softplus(float x) { return x > 20.0f ? x : __logf(1.0f + __expf(x)); }

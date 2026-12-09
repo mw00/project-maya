@@ -102,8 +102,9 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
     }
     const int eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 1;
     const int sched  = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : eff_cu;
-    // Once we have >= 2 slabs per scheduling unit, wave fill is >= 67% and zero-atomic ks=1 wins.
-    if (n_slabs >= 2 * sched) {
+    // Once we have >= 1 slab per scheduling unit, fused wave32 dec512 fills the chip with zero split-K
+    // atomics and zero separate input-rotation launch; only split K when n_slabs < sched.
+    if (n_slabs >= sched) {
         return 1;
     }
     const size_t  lds       = q4k_fitq_amd_dec_lds(tc);
@@ -131,15 +132,16 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
         return 1;
     }
 
-    auto fill_num = [&](int32_t g) -> double {
-        const int32_t waves = (g + sched - 1) / sched;
-        return (double) g / (double) (waves * sched);
+    auto wave_cap = [&](int32_t g) -> int64_t {
+        const int64_t waves = ((int64_t) g + (int64_t) sched - 1) / (int64_t) sched;
+        return waves * (int64_t) sched;
     };
 
-    const double base_fill = fill_num(n_slabs);
-    int32_t      best_ks   = 1;
-    double       best_fill = base_fill;
-    bool         best_2x   = (n_slabs >= 2 * sched);
+    const int64_t base_cap = wave_cap(n_slabs);
+    int32_t       best_ks  = 1;
+    int64_t       best_g   = n_slabs;
+    int64_t       best_cap = base_cap;
+    bool          best_2x  = (n_slabs >= 2 * sched);
 
     for (int32_t ks = 2; ks <= max_ks; ++ks) {
         const int32_t g = n_slabs * ks;
@@ -149,25 +151,29 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
         if (g > target_ctas && n_slabs >= sched) {
             continue;
         }
-        const double f     = fill_num(g);
-        const bool   is_2x = (g >= 2 * sched);
+        const int64_t cap   = wave_cap(g);
+        const bool    is_2x = (g >= 2 * sched);
         if (n_slabs >= sched) {
-            // Only pay split-K atomics when n_slabs >= sched if wave-fill jumps substantially (>= +15%).
-            if (f >= base_fill + 0.15 && (best_ks == 1 || f > best_fill + 1e-6)) {
-                best_ks   = ks;
-                best_fill = f;
-                best_2x   = is_2x;
+            // Only pay split-K atomics when n_slabs >= sched if wave-fill jumps by at least +15 percentage points.
+            const bool big_jump =
+                (int64_t) 100 * (int64_t) g * base_cap >= ((int64_t) 100 * (int64_t) n_slabs + (int64_t) 15 * base_cap) * cap;
+            if (big_jump && (best_ks == 1 || (int64_t) g * best_cap > best_g * cap)) {
+                best_ks  = ks;
+                best_g   = g;
+                best_cap = cap;
+                best_2x  = is_2x;
             }
         } else {
             // When n_slabs < sched, strongly prefer filling >= 2*sched with highest wave-fill and smallest ks.
             const bool better =
                 (best_ks == 1) ||
                 (is_2x && !best_2x) ||
-                (is_2x == best_2x && f > best_fill + 1e-6);
+                (is_2x == best_2x && (int64_t) g * best_cap > best_g * cap);
             if (better) {
-                best_ks   = ks;
-                best_fill = f;
-                best_2x   = is_2x;
+                best_ks  = ks;
+                best_g   = g;
+                best_cap = cap;
+                best_2x  = is_2x;
             }
         }
     }
@@ -273,6 +279,34 @@ Q4_DEV void q4k_fitq_amd_epi_128_wave(const q4_item & it, int lane, const int32_
 #    endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+using q4_amd_gptr_u32 = const uint32_t __attribute__((address_space(1))) *;
+using q4_amd_gptr_u2  = const uint2 __attribute__((address_space(1))) *;
+using q4_amd_gptr_u4  = const uint4 __attribute__((address_space(1))) *;
+Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
+    return reinterpret_cast<q4_amd_gptr_u32>(reinterpret_cast<uintptr_t>(p));
+}
+Q4_DEV q4_amd_gptr_u2 q4_amd_as_global_u2(const void * p) {
+    return reinterpret_cast<q4_amd_gptr_u2>(reinterpret_cast<uintptr_t>(p));
+}
+Q4_DEV q4_amd_gptr_u4 q4_amd_as_global_u4(const void * p) {
+    return reinterpret_cast<q4_amd_gptr_u4>(reinterpret_cast<uintptr_t>(p));
+}
+#else
+using q4_amd_gptr_u32 = const uint32_t *;
+using q4_amd_gptr_u2  = const uint2 *;
+using q4_amd_gptr_u4  = const uint4 *;
+Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
+    return reinterpret_cast<const uint32_t *>(p);
+}
+Q4_DEV q4_amd_gptr_u2 q4_amd_as_global_u2(const void * p) {
+    return reinterpret_cast<const uint2 *>(p);
+}
+Q4_DEV q4_amd_gptr_u4 q4_amd_as_global_u4(const void * p) {
+    return reinterpret_cast<const uint4 *>(p);
+}
+#endif
+
 // ----------------------------------------------------------------------------------------------------------------
 // Kernel 1: Coalesced plain8 decode for rot_out == 1 (e.g. lm_head).
 // 8 lanes per output row reading uint4 (16 bytes) contiguous along K -> 128 B contiguous cache line per step.
@@ -340,23 +374,50 @@ Q4_DEV void q4k_fitq_amd_plain8_rot1(const q4_item & it, const q4a_fitq_amd_dec 
     }
 
     if (d.code < 0) {
-        const uint32_t * const row_u32 =
-            reinterpret_cast<const uint32_t *>(base + d.off_streams + (uint64_t) raw_r * (uint64_t) K);
-        for (int32_t k4 = kl << 2; k4 < k4_n; k4 += 32) {
-            const uint4   wv  = *reinterpret_cast<const uint4 *>(row_u32 + k4);
-            const int32_t qs0 = (int32_t) (wv.x ^ 0x80808080u);
-            const int32_t qs1 = (int32_t) (wv.y ^ 0x80808080u);
-            const int32_t qs2 = (int32_t) (wv.z ^ 0x80808080u);
-            const int32_t qs3 = (int32_t) (wv.w ^ 0x80808080u);
-            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
-                if (ti < tc_n) {
-                    const int4 xv = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
-                    int32_t    s  = acc[ti];
-                    s             = q4_dp4a(qs0, xv.x, s);
-                    s             = q4_dp4a(qs1, xv.y, s);
-                    s             = q4_dp4a(qs2, xv.z, s);
-                    s             = q4_dp4a(qs3, xv.w, s);
-                    acc[ti]       = s;
+        const uint8_t * const row_b = base + d.off_streams + (uint64_t) raw_r * (uint64_t) K;
+        if constexpr (TC == 1) {
+            int32_t s = 0;
+            int32_t k4 = kl << 2;
+            for (; k4 + 32 < k4_n; k4 += 64) {
+                const uint4 w0 = *q4_amd_as_global_u4(row_b + (uint64_t) k4 * 4ull);
+                const uint4 w1 = *q4_amd_as_global_u4(row_b + (uint64_t) (k4 + 32) * 4ull);
+                const int4  x0 = *reinterpret_cast<const int4 *>(xq_base + k4);
+                const int4  x1 = *reinterpret_cast<const int4 *>(xq_base + k4 + 32);
+                s              = q4_dp4a((int32_t) (w0.x ^ 0x80808080u), x0.x, s);
+                s              = q4_dp4a((int32_t) (w0.y ^ 0x80808080u), x0.y, s);
+                s              = q4_dp4a((int32_t) (w0.z ^ 0x80808080u), x0.z, s);
+                s              = q4_dp4a((int32_t) (w0.w ^ 0x80808080u), x0.w, s);
+                s              = q4_dp4a((int32_t) (w1.x ^ 0x80808080u), x1.x, s);
+                s              = q4_dp4a((int32_t) (w1.y ^ 0x80808080u), x1.y, s);
+                s              = q4_dp4a((int32_t) (w1.z ^ 0x80808080u), x1.z, s);
+                s              = q4_dp4a((int32_t) (w1.w ^ 0x80808080u), x1.w, s);
+            }
+            for (; k4 < k4_n; k4 += 32) {
+                const uint4 w0 = *q4_amd_as_global_u4(row_b + (uint64_t) k4 * 4ull);
+                const int4  x0 = *reinterpret_cast<const int4 *>(xq_base + k4);
+                s              = q4_dp4a((int32_t) (w0.x ^ 0x80808080u), x0.x, s);
+                s              = q4_dp4a((int32_t) (w0.y ^ 0x80808080u), x0.y, s);
+                s              = q4_dp4a((int32_t) (w0.z ^ 0x80808080u), x0.z, s);
+                s              = q4_dp4a((int32_t) (w0.w ^ 0x80808080u), x0.w, s);
+            }
+            acc[0] = s;
+        } else {
+            for (int32_t k4 = kl << 2; k4 < k4_n; k4 += 32) {
+                const uint4   wv  = *q4_amd_as_global_u4(row_b + (uint64_t) k4 * 4ull);
+                const int32_t qs0 = (int32_t) (wv.x ^ 0x80808080u);
+                const int32_t qs1 = (int32_t) (wv.y ^ 0x80808080u);
+                const int32_t qs2 = (int32_t) (wv.z ^ 0x80808080u);
+                const int32_t qs3 = (int32_t) (wv.w ^ 0x80808080u);
+                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                    if (ti < tc_n) {
+                        const int4 xv = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                        int32_t    s  = acc[ti];
+                        s             = q4_dp4a(qs0, xv.x, s);
+                        s             = q4_dp4a(qs1, xv.y, s);
+                        s             = q4_dp4a(qs2, xv.z, s);
+                        s             = q4_dp4a(qs3, xv.w, s);
+                        acc[ti]       = s;
+                    }
                 }
             }
         }
@@ -387,34 +448,6 @@ Q4_DEV void q4k_fitq_amd_plain8_rot1(const q4_item & it, const q4a_fitq_amd_dec 
 // ----------------------------------------------------------------------------------------------------------------
 // Shared packed trellis dp4a inner loop parameterized by code, TC, and K-group stride (KG_STEP = 2 or 4).
 // Wave-uniform kt layout: all lanes in a wave share the same kt, enabling scalar broadcast of xq!
-
-#if defined(__HIP_DEVICE_COMPILE__)
-using q4_amd_gptr_u32 = const uint32_t __attribute__((address_space(1))) *;
-using q4_amd_gptr_u2  = const uint2 __attribute__((address_space(1))) *;
-using q4_amd_gptr_u4  = const uint4 __attribute__((address_space(1))) *;
-Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
-    return reinterpret_cast<q4_amd_gptr_u32>(reinterpret_cast<uintptr_t>(p));
-}
-Q4_DEV q4_amd_gptr_u2 q4_amd_as_global_u2(const void * p) {
-    return reinterpret_cast<q4_amd_gptr_u2>(reinterpret_cast<uintptr_t>(p));
-}
-Q4_DEV q4_amd_gptr_u4 q4_amd_as_global_u4(const void * p) {
-    return reinterpret_cast<q4_amd_gptr_u4>(reinterpret_cast<uintptr_t>(p));
-}
-#else
-using q4_amd_gptr_u32 = const uint32_t *;
-using q4_amd_gptr_u2  = const uint2 *;
-using q4_amd_gptr_u4  = const uint4 *;
-Q4_DEV q4_amd_gptr_u32 q4_amd_as_global_u32(const void * p) {
-    return reinterpret_cast<const uint32_t *>(p);
-}
-Q4_DEV q4_amd_gptr_u2 q4_amd_as_global_u2(const void * p) {
-    return reinterpret_cast<const uint2 *>(p);
-}
-Q4_DEV q4_amd_gptr_u4 q4_amd_as_global_u4(const void * p) {
-    return reinterpret_cast<const uint4 *>(p);
-}
-#endif
 
 #if Q4_WARP == 32
 // Wave32 1-strip coalesced pair-tile packed trellis dp4a loop.

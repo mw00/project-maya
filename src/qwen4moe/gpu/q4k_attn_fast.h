@@ -17,10 +17,10 @@
 #include <cstdint>
 
 constexpr int q4k_attn_fast_nt    = 256;
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 constexpr int q4k_attn_fast_chunk = 16;
 #else
-constexpr int q4k_attn_fast_chunk = 32;  // the split the HIP and SYCL verify windows reproduce
+constexpr int q4k_attn_fast_chunk = 32;  // the split the SYCL verify windows reproduce
 #endif
 
 Q4A_HD int32_t q4k_attn_fast_ns(int32_t n_kept, int32_t slots_max = q4a_attn_slots) {
@@ -139,15 +139,16 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             const int b_id = lane >> 2;
             const int sub8 = (lane & 3) * 8;
             const int eoff = b_id * 32 + sub8;
+            constexpr int n_r4 = (q4k_attn_fast_chunk + 7) / 8;
             Q4_UNROLL
-            for (int r4 = 0; r4 < 4; ++r4) {
+            for (int r4 = 0; r4 < n_r4; ++r4) {
                 const int jj = r4 * 8 + w32;
                 if (jj < nc) {
                     const int cell = cl[jj];
                     if (cell >= 0) {
                         const uint8_t * krow = q4a_k_row(a.kv, st.slot, cell, g);
                         const uint8_t * bp   = krow + (size_t) b_id * 34u;
-                        const float     d    = q4_f16_to_f32((uint16_t) q4d_le16(bp));
+                        const float     d    = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp));
                         const uint32_t  qw0  = q4q_ld32h(bp + 2 + sub8);
                         const uint32_t  qw1  = q4q_ld32h(bp + 6 + sub8);
                         const float     k0   = (float) (int) (int8_t) (qw0 & 0xffu);
@@ -244,7 +245,11 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             const int h = g16;
             float     m = ninf;
             if (h < grp) {
-                m = q4_max(xs[h * 32 + l16], xs[h * 32 + l16 + 16]);
+                if constexpr (q4k_attn_fast_chunk <= 16) {
+                    m = xs[h * 32 + l16];
+                } else {
+                    m = q4_max(xs[h * 32 + l16], xs[h * 32 + l16 + 16]);
+                }
             }
             m = q4_max16(it, m);
             if (h < grp && l16 == 0) {
@@ -256,7 +261,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             continue;
         }
         if (tid < grp * 32) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
             xs[tid] = cl[tid & 31] >= 0 ? __expf(xs[tid] - mc[tid >> 5]) : 0.0f;
 #else
             xs[tid] = cl[tid & 31] >= 0 ? q4x_expf(xs[tid] - mc[tid >> 5]) : 0.0f;
@@ -272,7 +277,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     ls[h] = lc;
                 } else {
                     const float m2  = q4_max(ms[h], mc[h]);
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
                     const float fa_ = __expf(ms[h] - m2);
                     const float fb_ = __expf(mc[h] - m2);
 #else
@@ -298,7 +303,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     float vv;
                     if constexpr (hip_q8_g8) {
                         const uint8_t * bp = q4a_v_row(a.kv, st.slot, cell, g) + (size_t) (tid >> 5) * 34u;
-                        vv = q4_f16_to_f32((uint16_t) q4d_le16(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
+                        vv = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
                     } else if constexpr (KT_C != 0xffffffffu) {
                         vv = q4k_kv_val<KT_C>(vr[jj], tid);
                     } else {
@@ -384,7 +389,7 @@ Q4_DEV void q4k_attn_fast_merge(const q4_item & it, unsigned char * lds, const q
         m = q4_max(m, base[(int64_t) s * (256 + 2) + 256]);
     }
     if (tid < ns) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         wv[tid] = __expf(base[(int64_t) tid * (256 + 2) + 256] - m);
 #else
         wv[tid] = q4x_expf(base[(int64_t) tid * (256 + 2) + 256] - m);
@@ -404,7 +409,7 @@ Q4_DEV void q4k_attn_fast_merge(const q4_item & it, unsigned char * lds, const q
     if (a.pregate) {
         a.pregate[row + tid] = att;
     }
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
     a.out[row + tid] = att * (1.0f / (1.0f + __expf(-a.gate[row + tid])));
 #else
     a.out[row + tid] = att * q4x_sigmoid(a.gate[row + tid]);
@@ -518,7 +523,7 @@ inline bool q4g_router_fast_supported(const q4a_router & a) {
     return a.T >= 1 && a.T <= 8 && a.ne == 256 && a.k0 >= 1 && a.k0 <= 16 && a.n_groups <= 1;
 }
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 inline bool q4g_attn_prep_fast_supported(const q4a_attn_prep & a) {
     return a.seq.T_cap >= 1 && a.seq.T_cap <= 8 && a.kv.hd == 256 && a.kv.kv_type == q4a_kv_q8_0 &&
            (a.idim == 0 || a.idim == 128) && (a.n_rot == 0 || a.n_rot == 64 || a.n_rot == 128 || a.n_rot == 256);

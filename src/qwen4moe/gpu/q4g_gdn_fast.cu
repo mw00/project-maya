@@ -60,7 +60,7 @@ void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a) {
 }
 
 void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu) {
-    if (n_cu > a.Hv) {
+    if (n_cu > 2 * a.Hv) {
         q4g_gdn_step_t1(s, a);
         return;
     }

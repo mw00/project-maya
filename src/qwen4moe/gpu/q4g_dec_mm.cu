@@ -276,7 +276,7 @@ constexpr int q4g_dec_g32_pick(const q4g_dec_g32_class (&cls)[N], int n_in, int 
 // BF16 decode shape classes (8 elements per lane per pass): wide-K narrow-N -> 8, medium-K medium-N -> 4, else 1.
 constexpr q4g_dec_g32_class q4g_dec_bf16_v2_classes[] = {{4096, 512, 8}, {1024, 1536, 4}};
 // 8-bit group-128 decode shape classes (16 elements per lane per pass, 2x BF16): fewer sub-groups per row at equal K.
-constexpr q4g_dec_g32_class q4g_dec_i8g128_classes[] = {{4096, 256, 8}, {4096, 512, 4}, {2048, 768, 4}};
+constexpr q4g_dec_g32_class q4g_dec_i8g128_classes[] = {{4096, 320, 8}, {4096, 512, 4}, {2048, 768, 4}};
 
 static_assert(q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 4096, 512) == 8 &&
                   q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 4096, 513) == 4 &&
@@ -284,7 +284,7 @@ static_assert(q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 4096, 512) == 8 &&
                   q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 1023, 16) == 1 &&
                   q4g_dec_g32_pick(q4g_dec_bf16_v2_classes, 8192, 1537) == 1,
               "BF16 decode shape classes");
-static_assert(q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 256) == 8 &&
+static_assert(q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 320) == 8 &&
                   q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 512) == 4 &&
                   q4g_dec_g32_pick(q4g_dec_i8g128_classes, 2048, 768) == 4 &&
                   q4g_dec_g32_pick(q4g_dec_i8g128_classes, 4096, 768) == 4 &&

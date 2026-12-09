@@ -512,22 +512,34 @@ struct runner {
         const int64_t nq = nh * hd, nkv = nkvh * hd;
         const q4a_kv  kv = kv_of(il);
         const q4a_seq q  = seq();
-        if (L.qsa) {
-            if (kv_only) {
-                mmc(q4fast_qsa, L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
-            } else {
-                q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
-                                mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
-                mm_multi(q4fast_qsa, iq, 2);
-            }
-        }
-        if (kv_only) {
-            q4a_mm kv2[2] = {mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
-            mm_multi(q4fast_attn, kv2, 2);
+        const bool fuse_iqkv = L.qsa && !kv_only && L.wq.type == q4::T_FITQ &&
+                               L.idx_k.type == q4::T_I8G128 && L.idx_q.type == q4::T_I8G128 &&
+                               L.wk.type == q4::T_I8G128 && L.wv.type == q4::T_I8G128 &&
+                               (((f.fast & q4fast_qsa) != 0) == ((f.fast & q4fast_attn) != 0));
+        if (fuse_iqkv) {
+            mmc(q4fast_attn, L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq);
+            q4a_mm iqkv[4] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
+                              mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim),
+                              mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+            mm_multi(q4fast_attn, iqkv, 4);
         } else {
-            q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq), mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv),
-                             mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
-            mm_multi(q4fast_attn, qkv, 3);
+            if (L.qsa) {
+                if (kv_only) {
+                    mmc(q4fast_qsa, L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim);
+                } else {
+                    q4a_mm iq[2] = {mka(L.idx_k, B(B_CUR), d.E, T, B(B_KRAW), d.idim),
+                                    mka(L.idx_q, B(B_CUR), d.E, T, B(B_QI), d.ih * d.idim)};
+                    mm_multi(q4fast_qsa, iq, 2);
+                }
+            }
+            if (kv_only) {
+                q4a_mm kv2[2] = {mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+                mm_multi(q4fast_attn, kv2, 2);
+            } else {
+                q4a_mm qkv[3] = {mka(L.wq, B(B_CUR), d.E, T, B(B_QF), 2 * nq),
+                                 mka(L.wk, B(B_CUR), d.E, T, B(B_K), nkv), mka(L.wv, B(B_CUR), d.E, T, B(B_V), nkv)};
+                mm_multi(q4fast_attn, qkv, 3);
+            }
         }
         q4a_attn_prep p{};
         p.seq    = q;

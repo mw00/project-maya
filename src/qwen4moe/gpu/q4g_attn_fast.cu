@@ -33,7 +33,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_attn_fast_nt) q4k_router_v2_top8_entry(cons
 }
 #endif
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 // One warp (32 threads) per row of attn_prep (hd = 256, or idim = 128, Q8_0 KV, n_rot in {0,64,128,256}):
 // zero shared memory, zero __syncthreads(), coalesced 32-lane loads/stores and warp-shuffle norm + Q8_0 quant.
 __global__ void Q4_LAUNCH_BOUNDS(32) q4k_attn_prep_fast_entry(const q4a_attn_prep a) {
@@ -519,6 +519,8 @@ void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_router_fast_warp_entry, 32, "q4k_router_fast_warp");
     q4g_check_kernel(&q4k_router_v2_top8_entry, q4k_attn_fast_nt, "q4k_router_v2_top8");
     q4g_check_kernel(&q4k_router_v2_entry<32>, 32, "q4k_router_v2<32>");
+#endif
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
     q4g_check_kernel(&q4k_attn_prep_fast_entry, 32, "q4k_attn_prep_fast");
     q4g_check_kernel(&q4k_qsa_score_fast_entry, 64, "q4k_qsa_score_fast");
     q4g_check_kernel(&q4k_qsa_tail_fast_entry, 32, "q4k_qsa_tail_fast");

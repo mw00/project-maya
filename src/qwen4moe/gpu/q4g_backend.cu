@@ -1605,7 +1605,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
         if (gdnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_gdn_fast_supported(g)) {
             const int sched = gpu_caps(l.dev).sched_units();
-            if (tls().kernels2 && sched <= g.Hv) {
+            if (tls().kernels2 && sched <= 2 * g.Hv) {
                 q4g_gdn_step_t1_v2(st(l), g, sched);
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -1963,8 +1963,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
         pf_span pf(*this, l, PF_ATTN_PREP, a.seq.T_cap > 8);
-#if defined(Q4_GPU_CUDA)
-        if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_attn_prep_fast_supported(a)) {
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
+        if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && gpu_caps(l.dev).warp == 32 &&
+            q4g_attn_prep_fast_supported(a)) {
             q4g_attn_prep_fast(st(l), a);
             return;
         }
@@ -1973,8 +1974,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void qsa_pool(const q4_launch & l, const q4a_qsa & a) override {
         pf_span pf(*this, l, PF_QSA_POOL, a.pool.seq.T_cap > 8);
-#if defined(Q4_GPU_CUDA)
-        if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_qsa_pool_fast_supported(a.pool)) {
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
+        if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && gpu_caps(l.dev).warp == 32 &&
+            q4g_qsa_pool_fast_supported(a.pool)) {
             q4g_qsa_pool_fast(st(l), a.pool, a.pools_cap);
             return;
         }
@@ -2003,7 +2005,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_qsa_select_pf(st(l), a.sel, a.max_pools, nullptr, 0);
             return;
         }
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_qsa_score_fast_supported(a.sel)) {
             q4g_qsa_score_fast(st(l), a.sel, a.max_pools);
             return;
