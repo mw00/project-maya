@@ -7,11 +7,39 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include "ds4_limits.hpp"
 
 namespace maya::ds4 {
 
 constexpr int kMaRows = kWin;   // a multi step's rows at most
+
+// DS4_MULTI_TBO: where a multi step's rows split in two halves (the two micro-batches), at the end of a conversation's
+// rows: `split` conversations in the first half, ta and tb rows in the halves.  Only between conversations that have
+// rows, the halves as even as the lengths let them be, the larger first on a tie
+struct MaSplit {
+    int split = 0, ta = 0, tb = 0;
+};
+
+inline MaSplit ma_split(const int* lens, int n) {
+    MaSplit out;
+    if (n < 2 || lens == nullptr) return out;
+    int total = 0;
+    for (int i = 0; i < n; ++i) {
+        if (lens[i] <= 0) return out;
+        total += lens[i];
+    }
+    int ta = 0, best = total + 1;
+    for (int i = 1; i < n; ++i) {
+        ta += lens[i - 1];
+        const int distance = std::abs(2 * ta - total);
+        if (distance < best || (distance == best && ta >= total - ta)) {
+            best = distance;
+            out = {i, ta, total - ta};
+        }
+    }
+    return out;
+}
 
 struct MaRun {
     int seq = 0, r0 = 0, n = 0;   // the conversation, its first row, its rows
