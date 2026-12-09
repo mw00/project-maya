@@ -243,7 +243,14 @@ class q4_step_builder {
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
     // back before it is rethrown. The PLE cache must have been made over the model's own table (the constructor
     // checks it).
-    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec);
+    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple = false);
+
+    // Decodes the PLE rows computed by build(..., /*defer_ple=*/true) into rec + off_ple.
+    // start_ple_async runs the decode on opt_.pool without blocking when possible (returns true if wait_ple_async must
+    // be called before reading rec + off_ple; otherwise decodes synchronously and returns false).
+    void finish_ple(int64_t T, uint8_t * rec);
+    bool start_ple_async(int64_t T, uint8_t * rec);
+    void wait_ple_async(int64_t T, uint8_t * rec);
 
     // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
@@ -272,6 +279,7 @@ class q4_step_builder {
     q4_ple_params           pp_;
     q4_ple_table            tab_;    // the model's PLE table (resolved once; data nullptr without PLE)
     int32_t                 kpool_ = 0;
+    std::vector<int32_t>    pin_;    // input positions of the step being built (reused across steps)
     std::vector<uint32_t>   rows_;   // PLE rows of the step being built
 };
 

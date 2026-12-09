@@ -92,6 +92,8 @@ struct thread_pool::impl {
 
     // the current job
     const std::function<void(int64_t, int64_t)> * fn = nullptr;
+    std::function<void(int64_t, int64_t)>         async_fn;
+    bool                                          async_live = false;
     int64_t              n        = 0;
     int64_t              chunk    = 1;
     int64_t              n_chunks = 0;
@@ -185,6 +187,12 @@ thread_pool::thread_pool(int n_threads, numa::mode pin) : p_(new impl) {
 }
 
 thread_pool::~thread_pool() {
+    if (p_->async_live) {
+        try {
+            wait_async();
+        } catch (...) {
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(p_->mtx);
         p_->stop = true;
@@ -203,6 +211,9 @@ int thread_pool::worker_cpu(int i) const {
 }
 
 void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk) {
+    if (p_->async_live) {
+        wait_async();
+    }
     if (n <= 0) {
         return;
     }
@@ -236,6 +247,64 @@ void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int6
     if (p_->err) {
         std::exception_ptr e = p_->err;
         p_->err = nullptr;
+        std::rethrow_exception(e);
+    }
+}
+
+void thread_pool::start_async(int64_t n, std::function<void(int64_t, int64_t)> fn, int64_t min_chunk) {
+    if (p_->async_live) {
+        wait_async();
+    }
+    if (n <= 0) {
+        return;
+    }
+    min_chunk = std::max<int64_t>(1, min_chunk);
+    if (p_->workers.empty()) {
+        p_->err = nullptr;
+        try {
+            fn(0, n);
+        } catch (...) {
+            p_->err = std::current_exception();
+        }
+        p_->async_live = true;
+        return;
+    }
+    const int64_t nw     = (int64_t) p_->workers.size();
+    const int64_t target = (n + nw * 4 - 1) / (nw * 4);
+    const int64_t chunk  = std::max(min_chunk, target);
+    {
+        std::lock_guard<std::mutex> lk(p_->mtx);
+        p_->async_fn   = std::move(fn);
+        p_->fn         = &p_->async_fn;
+        p_->n          = n;
+        p_->chunk      = chunk;
+        p_->n_chunks   = (n + chunk - 1) / chunk;
+        p_->next.store(0);
+        p_->active     = (int) p_->workers.size();
+        p_->err        = nullptr;
+        p_->async_live = true;
+        ++p_->generation;
+    }
+    p_->cv_start.notify_all();
+}
+
+void thread_pool::wait_async() {
+    if (!p_->async_live) {
+        return;
+    }
+    if (!p_->workers.empty()) {
+        p_->run_chunks();
+        std::unique_lock<std::mutex> lk(p_->mtx);
+        p_->cv_done.wait(lk, [&] { return p_->active == 0; });
+        p_->fn         = nullptr;
+        p_->async_fn   = nullptr;
+        p_->async_live = false;
+    } else {
+        p_->async_live = false;
+    }
+    if (p_->err) {
+        std::exception_ptr e = p_->err;
+        p_->err              = nullptr;
         std::rethrow_exception(e);
     }
 }

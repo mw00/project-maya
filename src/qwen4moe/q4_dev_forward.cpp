@@ -987,6 +987,9 @@ struct runner {
                 }
             }
             if (L.ple) {
+                if (f.before_ple) {
+                    f.before_ple();
+                }
                 ple(L);
             }
             ablate_res();  // (capture, res mode: the residual the attention mixer reads)

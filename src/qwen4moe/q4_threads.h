@@ -46,6 +46,11 @@ public:
     // fn must not call parallel_for on the same pool. An exception thrown by fn is rethrown here (the first one).
     void parallel_for(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk = 1);
 
+    // Asynchronous variant: starts worker threads on fn(begin, end) over [0, n) without blocking the caller.
+    // Must be matched with wait_async() before the next parallel_for / start_async call or pool destruction.
+    void start_async(int64_t n, std::function<void(int64_t, int64_t)> fn, int64_t min_chunk = 1);
+    void wait_async();
+
     // How the threads are placed, one line ("40 threads, pinned one per physical core over 2 nodes (20/20)"; "8
     // threads, not pinned").
     const std::string & placement() const { return placement_; }

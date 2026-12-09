@@ -19,6 +19,7 @@
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -214,6 +215,8 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
+    // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
+    std::function<void()> before_ple;
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp

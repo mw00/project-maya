@@ -31,6 +31,7 @@
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
+#include "q4_threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -488,10 +489,16 @@ class dev_backend final : public q4::backend {
         max_pg_                   = (int32_t) ((opt.n_ctx + page_cells_ - 1) / page_cells_);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, page_cells_, n_s_, max_pg_));
 
+        const int step_threads = std::min(std::max(1, q4::physical_core_count()), 16);
+        if (step_threads > 1) {
+            step_pool_.reset(new q4::thread_pool(step_threads, q4::numa::mode::off));
+        }
+
         q4_step_options so;
         so.tok_rows     = true;
         so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
         so.zero_tail    = false;
+        so.pool         = step_pool_.get();
         so.n_slots      = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
@@ -1127,7 +1134,9 @@ class dev_backend final : public q4::backend {
         }
 
         size_t snap_i    = 0;
-        int    ev_rec_up = -1;
+        int    ev_rec_up    = -1;
+        int    ev_ple_up    = -1;
+        int    ev_slot_free = -1;
         struct rec_ev_guard {
             q4_dev_ops * ops;
             int &        ev;
@@ -1140,18 +1149,30 @@ class dev_backend final : public q4::backend {
                     ev = -1;
                 }
             }
-        } rec_guard{ops_.get(), ev_rec_up};
+        } rec_guard{ops_.get(), ev_rec_up}, ple_guard{ops_.get(), ev_ple_up}, slot_guard{ops_.get(), ev_slot_free};
+        auto wait_rec_events = [&]() {
+            if (ev_rec_up >= 0) {
+                q4_dev_wait(*ops_, ev_rec_up);
+                ops_->event_free(ev_rec_up);
+                ev_rec_up = -1;
+            }
+            if (ev_ple_up >= 0) {
+                q4_dev_wait(*ops_, ev_ple_up);
+                ops_->event_free(ev_ple_up);
+                ev_ple_up = -1;
+            }
+            if (ev_slot_free >= 0) {
+                ops_->event_free(ev_slot_free);
+                ev_slot_free = -1;
+            }
+        };
         try {
             int64_t done = 0;
             while (done < in.n) {
                 const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
                 const int64_t seg_n   = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
-                    if (ev_rec_up >= 0) {
-                        q4_dev_wait(*ops_, ev_rec_up);
-                        ops_->event_free(ev_rec_up);
-                        ev_rec_up = -1;
-                    }
+                    wait_rec_events();
                     const bool stopped =
                         run_pipelined_segment(seq, S, in, opt, done, seg_end, pipe_mb, rows, res);
                     if (stopped) {
@@ -1183,17 +1204,58 @@ class dev_backend final : public q4::backend {
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
-                if (ev_rec_up >= 0) {
-                    q4_dev_wait(*ops_, ev_rec_up);
-                    ops_->event_free(ev_rec_up);
-                    ev_rec_up = -1;
-                }
-                uint8_t *     rec = host_rec(0);
-                const q4_step st  = builder_->build(S.cells, si, rec);
+                wait_rec_events();
+                uint8_t *  rec       = host_rec(0);
+                const bool defer_ple = builder_->layout().dims.ple && T >= 32 && ple_dev_ == 0 && parts_[0].has_ple &&
+                                       parts_[0].f.plan != nullptr && !parts_[0].f.plan->dev.layers.empty() &&
+                                       !parts_[0].f.plan->dev.layers[0].ple && step_pool_ != nullptr &&
+                                       step_pool_->size() > 1 && !lane_step(parts_[0], (int32_t) T);
+                const q4_step st       = builder_->build(S.cells, si, rec, defer_ple);
+                bool          ple_live = defer_ple && builder_->start_ple_async(T, rec);
+                struct ple_async_guard {
+                    q4_step_builder * b;
+                    q4_fwd &          fwd;
+                    int64_t           T;
+                    uint8_t *         rec;
+                    bool &            live;
+                    ~ple_async_guard() {
+                        fwd.before_ple = nullptr;
+                        if (live) {
+                            live = false;
+                            try {
+                                b->wait_ple_async(T, rec);
+                            } catch (...) {
+                            }
+                        }
+                    }
+                } ple_scope{builder_.get(), parts_[0].f, T, rec, ple_live};
                 for (int d = 0; d < n_dev_; ++d) {
                     parts_[(size_t) d].f.rec = parts_[(size_t) d].rec_slots[0];
                     upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
-                                       parts_[(size_t) d].rec_slots[0]);
+                                       parts_[(size_t) d].rec_slots[0], defer_ple);
+                }
+                if (defer_ple) {
+                    const bool async_copy = rec_pin_[0] != nullptr && parts_[0].di.backend != "emu";
+                    if (async_copy) {
+                        ev_slot_free = ops_->event_record(parts_[0].L);
+                    }
+                    parts_[0].f.before_ple = [&]() {
+                        if (ple_live) {
+                            ple_live = false;
+                            builder_->wait_ple_async(T, rec);
+                        }
+                        const size_t ple_bytes =
+                            (size_t) T * (size_t) builder_->layout().dims.n_embd * sizeof(float);
+                        if (async_copy) {
+                            const q4_launch lc{0, q4_queue_copy};
+                            ops_->event_wait(lc, ev_slot_free);
+                            ops_->copy(lc, parts_[0].f.rec + st.off_ple, rec + st.off_ple, ple_bytes);
+                            ev_ple_up = ops_->event_record(lc);
+                            ops_->event_wait(parts_[0].L, ev_ple_up);
+                        } else {
+                            ops_->copy(parts_[0].L, parts_[0].f.rec + st.off_ple, rec + st.off_ple, ple_bytes);
+                        }
+                    };
                 }
                 if (n_dev_ == 1 && !last_step && rec_pin_[0] != nullptr) {
                     // rec_pin_[0] is page-locked so upload_step_record's copies are asynchronous; wait for them
@@ -1202,6 +1264,7 @@ class dev_backend final : public q4::backend {
                 }
                 const auto t_step = std::chrono::steady_clock::now();
                 run_step(st);
+                parts_[0].f.before_ple = nullptr;
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
@@ -4391,10 +4454,17 @@ class dev_backend final : public q4::backend {
     }
 
     void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
-                            uint8_t * dst) {
+                            uint8_t * dst, bool skip_ple = false) {
         const q4_step_layout & lay = builder_->layout();
-        if (st.T <= 0 || (n_dev_ == 1 && st.T * 2 >= lay.dims.T_cap)) {
+        if (!skip_ple && (st.T <= 0 || (n_dev_ == 1 && st.T * 2 >= lay.dims.T_cap))) {
             ops_->copy(l, dst, rec, lay.bytes);
+            return;
+        }
+        if (skip_ple && n_dev_ == 1 && lay.dims.ple && st.T * 2 >= lay.dims.T_cap) {
+            ops_->copy(l, dst, rec, lay.off_ple);
+            if (lay.bytes > lay.off_out) {
+                ops_->copy(l, dst + lay.off_out, rec + lay.off_out, lay.bytes - lay.off_out);
+            }
             return;
         }
         ops_->copy(l, dst, rec, q4_step_header_bytes);
@@ -4420,7 +4490,7 @@ class dev_backend final : public q4::backend {
             ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
                        (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
         }
-        if (pt.has_ple && lay.dims.ple) {
+        if (!skip_ple && pt.has_ple && lay.dims.ple) {
             ops_->copy(l, dst + st.off_ple, rec + st.off_ple,
                        (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
         }
@@ -4553,6 +4623,7 @@ class dev_backend final : public q4::backend {
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
+    std::unique_ptr<q4::thread_pool> step_pool_;
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<std::vector<uint8_t>> rec_h_;
     std::vector<uint8_t *>           rec_pin_;

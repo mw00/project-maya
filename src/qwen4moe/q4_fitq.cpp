@@ -741,9 +741,16 @@ void fitq_table_desc::decode_shard_row(uint32_t shard_idx, uint16_t scale_f16, c
     } else if (sh.code == FITQ_PLAIN8) {
         fitq_decode_int8row_f32(row_data, scale_f16, sh.head_dim, dst);
     } else {
-        std::vector<uint32_t> tmp(sh.row_words);
-        std::memcpy(tmp.data(), row_data, (size_t) sh.row_words * 4);
-        fitq_decode_packedrow_f32(sh.code, tmp.data(), scale_f16, sh.unit, sh.head_dim, dst);
+        constexpr uint32_t k_stack_words = 256;
+        if (sh.row_words <= k_stack_words) {
+            uint32_t tmp[k_stack_words];
+            std::memcpy(tmp, row_data, (size_t) sh.row_words * 4);
+            fitq_decode_packedrow_f32(sh.code, tmp, scale_f16, sh.unit, sh.head_dim, dst);
+        } else {
+            std::vector<uint32_t> tmp(sh.row_words);
+            std::memcpy(tmp.data(), row_data, (size_t) sh.row_words * 4);
+            fitq_decode_packedrow_f32(sh.code, tmp.data(), scale_f16, sh.unit, sh.head_dim, dst);
+        }
     }
 }
 
