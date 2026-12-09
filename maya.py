@@ -6579,7 +6579,7 @@ HY4_Q4X_ENV = "HY4_Q4X"                            # maya-hy4's 4-bit expert cop
 def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = False) -> dict:
     """An existing Qwen4 GGUF config from before v1.2.6 (no --mtp in args, not explicitly opted out with --qwen4moe-mtp
     builtin): wire the updated Q8_0 MTP drafter (2.0 GB, without re-downloading the model) once the engine takes --mtp.
-    Never a FITQ config: it drafts with the layer inside model.fitq unless its setup was asked for the file.
+    Never a FITQ config: setup picks its drafter by whether the whole model fits in VRAM with the file (or as asked).
     If the file is already on disk it is wired immediately; on an interactive start it offers the 2.0 GB download;
     unattended / --bench starts never block or prompt."""
     if not Q4S.is_config(cfg) or cfg.get("backend") == "intel":
@@ -6592,7 +6592,7 @@ def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = Fals
         return cfg
     model = args[args.index("--model") + 1] if "--model" in args[:-1] else None
     if Q4S.is_fitq(inst.get("qwen4moe_quant") or "") or (model is not None and Q4S.is_fitq_file(model)):
-        return cfg                                     # (FITQ: the layer inside model.fitq - owner, 9 Dec 2026)
+        return cfg                                     # (FITQ: setup picks the drafter by the VRAM rule; never at start)
     if Q4S.MTP_FLAG not in qwen4_engine_flags():
         return cfg
     man = Q4S.load_manifest()
@@ -14247,8 +14247,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             ok("FITQ: --qwen4moe-engram does not apply - model.fitq carries its own n-gram table")
         if given_mtp == "q8" and not Q4S.FITQ_MTP_FILE:
             ok("FITQ: --qwen4moe-mtp q8 does not apply yet - the MTP layer inside model.fitq drafts")
-        # (the layer inside model.fitq by default - owner, 9 Dec 2026; the Q8_0 drafter file when asked for, now or
-        #  at an earlier setup that recorded the choice as asked: installer.mtp_explicit)
+        # (the Q8_0 drafter file where the whole model fits in VRAM with it, else the layer inside model.fitq -
+        #  owner, 9 Dec 2026; an explicit choice from now or an earlier setup, installer.mtp_explicit, is kept)
         asked = given_mtp or (inst.get("mtp") if same and inst.get("mtp_explicit") else None)
         if key is not None:                             # (the file where this PC holds it: fitq_mtp)
             mtp, why = Q4S.fitq_mtp(Q4S.name_of(key), vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb,
@@ -14256,7 +14256,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             ok(f"drafter: {why}")
         else:                                           # (a FITQ model of the user's own: no planner row - as asked)
             mtp = "q8" if asked == "q8" and Q4S.FITQ_MTP_FILE else Q4S.fitq_default_mtp()
-        table, mtp_explicit = None, asked is not None
+        table, mtp_explicit = None, asked is not None and mtp == asked
     options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
             f"the {table} table of the repo's engram/ folder" if table else
@@ -14492,9 +14492,9 @@ def main() -> int:
                          f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
                          f"quant's own, in its last file")
     ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
-                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (the GGUF "
-                         "quants' default, 2.0 GB, faster drafting without re-downloading the model), builtin = the "
-                         "MTP block inside the main file (a FITQ quant's default)")
+                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (2.0 GB; "
+                         "default for GGUF quants, and for FITQ when the whole model fits in VRAM with it), "
+                         "builtin = the MTP block inside the main file (default for FITQ otherwise)")
     ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
                     help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "

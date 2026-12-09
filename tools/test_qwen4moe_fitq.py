@@ -505,25 +505,54 @@ class Plan(TempDir):
         self.assertIsNone(S.plan(man, KEY, self.root, mtp=S.fitq_default_mtp(), engine_flags=self.FLAGS)["mtp"])
 
     def test_the_drafter_by_default_and_when_asked(self):
-        """fitq_mtp: the layer inside the file by default on every PC (owner, 9 Dec 2026); the drafter file when
-        asked for, wherever the planner places the model in VRAM and RAM with it, a small card included (said when
-        it changes the mode); the planner counts the file (about 0.9 GB more on the GPU, its token embedding on the
-        host)."""
+        """fitq_mtp (owner, 9 Dec 2026): the Q8_0 drafter file where the whole model fits in VRAM (or unified memory)
+        with it; the layer inside model.fitq otherwise (any expert outside VRAM, on any card count, or no GPU info);
+        explicit q8 or builtin honoured (small cards included, unless q8 would push part of the model to the drive)."""
         self.assertEqual(S.fitq_default_mtp(), "builtin")
-        for vrams in ([80.0], [32.0], [24.0], [12.0], [8.0], [8.0, 8.0]):
-            with self.subTest(vrams=vrams):
-                self.assertEqual(S.fitq_mtp(NAME, vrams, 64, 32768)[0], "builtin")
-                self.assertEqual(S.fitq_mtp(NAME, vrams, 64, 32768, asked="builtin")[0], "builtin")
-                self.assertEqual(S.fitq_mtp(NAME, vrams, 64, 32768, asked="q8")[0], "q8")
-        hw = F.make_hw([20.0], 64)                     # (resident without it, hybrid with it: as asked, and said)
-        inside = F.fit(hw, NAME, 32768, mtp="main")
-        filed = F.fit(hw, NAME, 32768, mtp="file")
-        self.assertGreater(filed["gpus"][0]["mtp"], inside["gpus"][0]["mtp"] + 5 * 10 ** 8)   # (+0.9 GB on the GPU)
-        got, why = S.fitq_mtp(NAME, [20.0], 64, 32768, asked="q8")
-        self.assertEqual(got, "q8")
-        if inside["mode"] != filed["mode"]:
-            self.assertIn("instead of", why)
+        # 1) Whole model fits in VRAM (or unified memory) with the file -> Q8_0 drafter file
+        for vrams, ram, ctx, kw in (([80.0], 64, 131072, {}), ([32.0], 64, 131072, {}), ([24.0], 64, 131072, {}),
+                                    ([16.0, 16.0], 64, 131072, {}),
+                                    ([160.0], 192, 131072, {"unified": True, "ram_total_gb": 192})):
+            with self.subTest(fits_with_file=vrams):
+                got, why = S.fitq_mtp(NAME, vrams, ram, ctx, **kw)
+                self.assertEqual(got, "q8", why)
+                self.assertIn("the whole model fits", why)
+                got_b, why_b = S.fitq_mtp(NAME, vrams, ram, ctx, asked="builtin", **kw)
+                self.assertEqual(got_b, "builtin", why_b)
+                self.assertIn("as asked", why_b)
+        # 2) Whole model fits ONLY without the file -> built-in block with outside-VRAM count
+        for vrams, ctx in (([22.0], 131072), ([21.0], 32768), ([12.0, 12.0], 131072)):
+            with self.subTest(only_without_file=vrams, ctx=ctx):
+                hw = F.make_hw(vrams, 64)
+                inside = F.fit(hw, NAME, ctx, mtp="main")
+                filed = F.fit(hw, NAME, ctx, mtp="file")
+                self.assertEqual(inside["mode"], "gpu")
+                self.assertEqual(filed["mode"], "gpu+ram")
+                got, why = S.fitq_mtp(NAME, vrams, 64, ctx)
+                self.assertEqual(got, "builtin", why)
+                self.assertIn("would stay outside VRAM", why)
+                got_q, why_q = S.fitq_mtp(NAME, vrams, 64, ctx, asked="q8")
+                self.assertEqual(got_q, "q8", why_q)
+                self.assertIn("instead of", why_q)
+        # 3) Small cards (1 or 2 cards) -> built-in block with outside-VRAM count; explicit q8 -> file
+        for vrams in ([16.0], [12.0], [8.0], [8.0, 8.0]):
+            with self.subTest(small=vrams):
+                got, why = S.fitq_mtp(NAME, vrams, 64, 131072)
+                self.assertEqual(got, "builtin", why)
+                self.assertIn("would stay outside VRAM", why)
+                self.assertEqual(S.fitq_mtp(NAME, vrams, 64, 131072, asked="q8")[0], "q8")
+        # 4) No GPU info -> built-in block
+        for vrams in ([], [0.0], None):
+            with self.subTest(no_gpu=vrams):
+                got, why = S.fitq_mtp(NAME, vrams, 64, 131072)
+                self.assertEqual(got, "builtin", why)
+                self.assertIn("no GPU memory information", why)
+        # Planner counts the file (+0.9 GB on the GPU); FITQ_MTP_FILE off -> always built-in
+        hw = F.make_hw([20.0], 64)
+        self.assertGreater(F.fit(hw, NAME, 32768, mtp="file")["gpus"][0]["mtp"],
+                           F.fit(hw, NAME, 32768, mtp="main")["gpus"][0]["mtp"] + 5 * 10 ** 8)
         with mock.patch.object(S, "FITQ_MTP_FILE", False):
+            self.assertEqual(S.fitq_mtp(NAME, [32.0], 64)[0], "builtin")
             self.assertEqual(S.fitq_mtp(NAME, [32.0], 64, asked="q8")[0], "builtin")
 
     def test_the_drafter_asked_for_on_a_small_card(self):
@@ -661,25 +690,26 @@ class FakeInstall(TempDir):
         return SimpleNamespace(**base)
 
     def test_the_whole_setup_by_name(self):
-        got, out = self.run_setup(self.args())
+        got, out = self.run_setup(self.args())         # (default 32 GB card: whole model fits in VRAM with the file)
         self.assertIsInstance(got, Path, out)
         self.assertEqual(got.name, f"maya-qwen4-{KEY}.json")
         cfg = json.loads(got.read_text(encoding="utf-8"))
         ar = cfg["args"]
+        drafter = str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf")
         self.assertEqual(ar[ar.index("--model") + 1], str(self.first))
         self.assertNotIn("--ple", ar)
-        self.assertNotIn("--mtp", ar)                  # (the layer inside model.fitq drafts: the default)
+        self.assertEqual(ar[ar.index("--mtp") + 1], drafter)
         self.assertEqual(ar[ar.index("--mmproj") + 1], str(self.d / "mmproj-F16.gguf"))
         self.assertEqual(ar[ar.index("--drafting") + 1], "auto")
         self.assertEqual(self.tok_first, self.first)
         inst = cfg["installer"]
         self.assertEqual((inst["quant"], inst["qwen4moe_quant"], inst["mtp"], inst["engram"]),
-                         (NAME, KEY, "builtin", None))   # (the default on every PC: fitq_default_mtp)
+                         (NAME, KEY, "q8", None))
         self.assertNotIn("mtp_explicit", inst)
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 0.95,
                                                                        "top_k": 20}, "high"))
         self.assertIn("FITQ quant", out)
-        self.assertIn("inside model.fitq", out)
+        self.assertIn("drafter: the Q8_0 MTP file: the whole model fits in VRAM with it", out)
         self.assertIn("pictures: ON - mmproj-F16.gguf", out)
 
     def test_table_and_mtp_options_do_not_apply(self):
@@ -690,53 +720,91 @@ class FakeInstall(TempDir):
         self.assertNotIn("--ple", ar)
         self.assertIn("--mtp", ar)                     # (q8 asked: the drafter file)
 
-    def test_the_q8_drafter_file_when_asked(self):
-        """The layer inside model.fitq is the FITQ default (owner, 9 Dec 2026); --qwen4moe-mtp q8 takes the GGUF
-        quants' Q8_0 drafter file (FITQ_MTP_FILE on: the engine takes --mtp beside a .fitq file) and is kept by a
-        later setup with no choice given; with the switch off, the layer in the file."""
+    def test_the_drafter_rule_and_explicit_choices(self):
+        """FITQ drafter rule end-to-end: Q8_0 file where the whole model fits in VRAM with it (1 or 2 cards),
+        built-in block where it fits only without the file, on small cards, or with no GPU info; explicit choices
+        kept on re-setup; a config from an earlier default (no mtp_explicit) follows the rule on re-setup."""
         self.assertTrue(S.FITQ_MTP_FILE)
         drafter = str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf")
+        # Big card (32 GB): file by default, explicit builtin honoured and kept on re-setup
         got, out = self.run_setup(self.args())
+        cfg_big = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_big["args"][cfg_big["args"].index("--mtp") + 1], drafter)
+        self.assertIn("the whole model fits in VRAM with it", out)
+        self.assertNotIn("mtp_explicit", cfg_big["installer"])
+        got, out = self.run_setup(self.args(qwen4moe_mtp="builtin"), prev=cfg_big)
+        cfg_bi = json.loads(got.read_text(encoding="utf-8"))
+        self.assertNotIn("--mtp", cfg_bi["args"])
+        self.assertEqual((cfg_bi["installer"]["mtp"], cfg_bi["installer"].get("mtp_explicit")), ("builtin", True))
+        self.assertIn("drafter: the MTP layer inside model.fitq, as asked", out)
+        got, out = self.run_setup(self.args(), prev=cfg_bi)       # (explicit builtin kept on big card)
         self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
-        self.assertIn("drafter: the MTP layer inside model.fitq (the default", out)
+        # Morning's default config (builtin, no mtp_explicit) re-run with no choice -> follows the rule
+        morning = dict(cfg_bi, installer={k: v for k, v in cfg_bi["installer"].items() if k != "mtp_explicit"})
+        got, out = self.run_setup(self.args(), prev=morning)
+        re_big = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(re_big["args"][re_big["args"].index("--mtp") + 1], drafter)
+        self.assertNotIn("mtp_explicit", re_big["installer"])
+        small = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 8.0}], "archs": [70]}
+        got, out = self.run_setup(self.args(), pc=small, prev=morning)
+        self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+        # Card where model fits only without the file (22 GB at default 128K): built-in
+        border = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 22.0}], "archs": [70]}
+        got, out = self.run_setup(self.args(), pc=border)
+        self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+        self.assertIn("would stay outside VRAM", out)
+        # Two cards: 2x16 GB fits with file -> file; 2x12 GB fits only without -> built-in; 2x8 GB -> built-in
+        two_big = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 16.0}, {"index": 1, "vram_gb": 16.0}],
+                   "archs": [70, 70]}
+        two_mid = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 12.0}, {"index": 1, "vram_gb": 12.0}],
+                   "archs": [70, 70]}
+        two_small = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 8.0}, {"index": 1, "vram_gb": 8.0}],
+                     "archs": [70, 70]}
+        got, out = self.run_setup(self.args(), pc=two_big)
+        self.assertEqual(json.loads(got.read_text(encoding="utf-8"))["args"][
+            json.loads(got.read_text(encoding="utf-8"))["args"].index("--mtp") + 1], drafter)
+        for pc_ in (two_mid, two_small):
+            got, out = self.run_setup(self.args(), pc=pc_)
+            self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+            self.assertIn("would stay outside VRAM", out)
+        # No GPU info: built-in
+        no_gpu = {"backend": "cpu", "gpus": [], "archs": []}
+        got, out = self.run_setup(self.args(), pc=no_gpu)
+        self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+        self.assertIn("no GPU memory information", out)
+        # FITQ_MTP_FILE off: always built-in even on big card or when asked
         with mock.patch.object(S, "FITQ_MTP_FILE", False):
+            got, out = self.run_setup(self.args())
+            self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
             got, out = self.run_setup(self.args(qwen4moe_mtp="q8"))
             self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
-        got, out = self.run_setup(self.args(qwen4moe_mtp="q8"))
+
+    def test_the_q8_drafter_file_asked_for_on_a_small_card(self):
+        """--qwen4moe-mtp q8 on an 8 GB card: the drafter file, downloaded, pinned and kept on re-setup."""
+        small = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 8.0}], "archs": [70]}
+        drafter = str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf")
+        got, out = self.run_setup(self.args(qwen4moe_mtp="q8"), pc=small)
+        self.assertIsInstance(got, Path, out)
         cfg = json.loads(got.read_text(encoding="utf-8"))
         ar = cfg["args"]
         self.assertEqual(ar[ar.index("--mtp") + 1], drafter)
         self.assertEqual((cfg["installer"]["mtp"], cfg["installer"].get("mtp_explicit")), ("q8", True))
         self.assertIn("drafter: the Q8_0 MTP file, as asked", out)
-        got, out = self.run_setup(self.args(), prev=cfg)      # (asked for before: kept)
+        got, out = self.run_setup(self.args(), pc=small, prev=cfg)        # (explicit q8 kept on small card)
         again = json.loads(got.read_text(encoding="utf-8"))
         self.assertEqual(again["args"][again["args"].index("--mtp") + 1], drafter)
-        got, out = self.run_setup(self.args(qwen4moe_mtp="builtin"), prev=cfg)
-        cfg = json.loads(got.read_text(encoding="utf-8"))
-        self.assertNotIn("--mtp", cfg["args"])
-        self.assertEqual(cfg["installer"]["mtp"], "builtin")
-        old = dict(again, installer={k: v for k, v in again["installer"].items() if k != "mtp_explicit"})
-        got, out = self.run_setup(self.args(), prev=old)      # (the file by the earlier default, not asked: the layer)
+        got, out = self.run_setup(self.args(), pc=small)                  # (default on small card: built-in)
         self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
-
-    def test_the_q8_drafter_file_asked_for_on_a_small_card(self):
-        """--qwen4moe-mtp q8 on an 8 GB card: the drafter file, downloaded and pinned as on a big card."""
-        small = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 8.0}], "archs": [70]}
-        got, out = self.run_setup(self.args(qwen4moe_mtp="q8"), pc=small)
-        self.assertIsInstance(got, Path, out)
-        cfg = json.loads(got.read_text(encoding="utf-8"))
-        ar = cfg["args"]
-        self.assertEqual(ar[ar.index("--mtp") + 1], str(self.d / "MTP" / "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"))
-        self.assertEqual(cfg["installer"]["mtp"], "q8")
-        got, out = self.run_setup(self.args(), pc=small)
-        self.assertNotIn("--mtp", json.loads(got.read_text(encoding="utf-8"))["args"])
+        self.assertIn("would stay outside VRAM", out)
 
     def test_a_start_does_not_add_the_drafter_file_to_a_fitq_config(self):
-        """qwen4_mtp_migrate (the pre-v1.2.6 GGUF configs' upgrade at a start) leaves a FITQ config without --mtp as
-        it is: no offer, no download, no --mtp."""
-        got, out = self.run_setup(self.args())
+        """qwen4_mtp_migrate (the pre-v1.2.6 GGUF configs' upgrade at a start) leaves a FITQ config that the rule
+        gave the built-in block as it is: no offer, no download, no --mtp."""
+        small = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 8.0}], "archs": [70]}
+        got, out = self.run_setup(self.args(), pc=small)
         cfg = json.loads(got.read_text(encoding="utf-8"))
         self.assertNotIn("--mtp", cfg["args"])
+        self.assertNotIn("mtp_explicit", cfg["installer"])
         with mock.patch.object(S, "load_manifest", return_value=self.man), \
                 mock.patch.object(self.maya, "qwen4_engine_flags", return_value=frozenset({S.MTP_FLAG})), \
                 mock.patch.object(self.maya, "offer_download", mock.Mock(side_effect=AssertionError("download"))):
