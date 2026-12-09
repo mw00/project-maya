@@ -138,6 +138,55 @@ Every main file carries the model's MTP block (`blk.40`), and Maya also hosts th
 `mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16 arithmetic, and F32 (1.8 GB) doubles the size for no
 gain (plan section 6, D9). `BF16`, `F32` and `off` are offered too (`--qwen4moe-vision`, `--no-vision`). The Qwen3-VL vision encoder (`--mmproj`) runs across CPU and GPU backends (NVIDIA CUDA, AMD HIP and Intel Arc SYCL).
 
+## Experts placed by use
+
+The model has 256 routed experts in each layer and uses 8 of them for a token. When your GPUs cannot hold all of them,
+maya-qwen4moe keeps the ones the model picks most in VRAM and the rest in RAM, and moves them as the subject of the
+conversation changes, so the experts the model needs now are the ones on the card. The answers are the same as with any
+other placement. This applies to the GGUF quants and to FITQ alike, on NVIDIA, AMD and Intel GPUs. It does nothing when
+every expert fits in VRAM, and the CPU-only path has no VRAM to place them in.
+
+**What it keeps.** The counts of which experts were picked are the expert profile, one file a quant beside the
+calibration file: `<model folder>/maya-qwen4moe/expert-profile-<quant>.bin` (`expert-profile.bin` for a GGUF of your
+own). It is written while the model runs (after the first stretch of use, then each time the counted steps have
+doubled) and when the engine stops, and read at the next start. Older use fades, so the profile follows what you do now.
+Deleting the file starts it again from nothing (the next start places by position).
+
+**What the start line says** (the engine's `maya-qwen4moe: backend ...` line in the log, after the count of routed
+experts in VRAM and in RAM):
+
+| When | The start line says |
+|---|---|
+| First start (no profile yet) | `experts placed by position for this first start, then by use, and moved between VRAM and RAM as use shifts` |
+| A profile from earlier starts | `experts placed by the use this PC has seen and moved between VRAM and RAM as use shifts` |
+| No calibration file in the config | `experts placed by position and moved between VRAM and RAM as use shifts; no calibration file is set, so the use is not kept and the next start places by position again` |
+| The profile cannot be written | the line above it, then `; the use cannot be kept for the next start (<why>)` |
+| Exact mode (`--repeatable`) | `experts placed by position and not moved (exact mode has no placement by use)` |
+| Switched off | `experts placed by position and not moved (placement by use is switched off)` |
+| Every expert fits in VRAM | nothing about placement: no expert is in RAM |
+
+With FITQ the line usually goes on with `idle prompt scratch and unused attention cache lent to experts`: VRAM that is
+idle most of the time holds extra experts too (`MAYA_Q4_GPU_EXPERT_LEND`).
+
+**Several cards.** The line starts with the cards (`2 GPUs: [0] ... [1] ...`) and then reads the same way. Each card
+holds the layers the split gave it, and keeps the most used experts of those layers in its VRAM; an expert moves between
+its card and RAM, never from one card to another.
+
+**Turning it off.** `MAYA_Q4_GPU_EXPERT_SWAP=off` in the environment (or in the config's `env` entries): the experts
+are placed by their position in the file and stay there, and no profile is read or written. Exact mode never places by
+use. Every other switch of the engine: [qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md).
+
+**Small cards.** On an 8, 12 or 16 GB card the recommended FITQ quant runs with the experts that do not fit in RAM,
+placed this way; no smaller quant is needed. What to expect, and which switches matter:
+[qwen4moe/FITQ.md](qwen4moe/FITQ.md), "Small cards".
+
+## Large GPUs
+
+On a GPU of more than 80 compute units (SMs on NVIDIA, CUs on AMD, Xe-cores on Intel), the engine sizes its prompt,
+decode and attention launches from the card's unit count, so a large card is kept busy. This is on by default
+(`MAYA_Q4_GPU_SCALE=auto`); a GPU of 80 units or fewer runs exactly as before. `MAYA_Q4_GPU_SCALE=off` keeps the fixed
+sizes on every card. The start line shows the state: `scale auto:on` or `scale auto:off`.
+
 ## Context and memory
 
 The default context is 32K - the engine starts at `min(32768, the trained context)`. The setup and the Models page
