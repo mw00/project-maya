@@ -3357,6 +3357,7 @@ bool q4g_fitq_moe_pf_down_can_bf16(const q4a_moe & a, const q4_gpu_caps * caps) 
         return false;
     }
 #    if defined(Q4_GPU_CUDA)
+    (void) caps;
     return rot_out <= 1 || (rot_out == 128 && (N & 127) == 0);
 #    else
     if (q4g_fitq_has_mma_amd() && (K & 63) == 0) {
