@@ -101,8 +101,19 @@ int main() {
         CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, 1));
         CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, 0));
         CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, 1.01, false, -1));   // (above 1: never a part)
+        CHECK(!d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, 1.01, false, -1));   // (above 1 even when can > all)
         CHECK(d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, 0.4, false, -1));
         CHECK(!d::copy_part_auto(0, 50.0 * GB, spare, m, false, -1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 0.0, spare, 0.0, false, -1));
+        CHECK(d::copy_part_min(nullptr) == m);
+        CHECK(d::copy_part_min("") == m);
+        CHECK(d::copy_part_min("abc") == m);
+        CHECK(d::copy_part_min("0.5x") == m);
+        CHECK(d::copy_part_min("-0.1") == m);
+        CHECK(d::copy_part_min("nan") == m);
+        CHECK(d::copy_part_min("0") == 0.0);
+        CHECK(d::copy_part_min("0.85") == 0.85);
+        CHECK(d::copy_part_min("1.01") == 1.01);
     }
     {   // the huge-page arena: unset -> only when the reserved pool holds every copy; 0 / 1 force it
         const uint64_t GiB = 1ull << 30, page = 2ull << 20, need = 150 * GiB;

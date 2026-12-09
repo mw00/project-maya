@@ -9076,8 +9076,7 @@ struct Model::Impl {
 #endif
         const int force_all = tri_of(ds4_env("DS4_COPY_ALL"));
         const bool auto_all = o.mmap_experts < 0 && copy_all_auto(all, can, (double) kAutoCopyRoom, integ, force_all);
-        double part_min = kAutoPartMin;   // (DS4_COPY_PART_MIN=<share>: above 1 never a part)
-        if (const char* v = ds4_env("DS4_COPY_PART_MIN")) part_min = std::atof(v);
+        const double part_min = copy_part_min(ds4_env("DS4_COPY_PART_MIN"));
         const bool auto_part = o.mmap_experts < 0 && !auto_all &&
                                copy_part_auto(all, can, (double) kAutoCopyRoom, part_min, integ, force_all);
         double budget = strict_ram ? all
@@ -9092,9 +9091,10 @@ struct Model::Impl {
                          all / 1e9, can / 1e9);
         else if (auto_part)
             std::fprintf(stderr, "ds4: --mmap-experts auto: the RAM this process can get (%.1f GB) holds %.0f %% of the CPU "
-                                 "lane's experts (%.1f GB): the most-routed copied, the others read in place, the "
-                                 "prompt path DMAs the copies (DS4_COPY_PART_MIN=%.2f; --mmap-experts on copies none)\n",
-                         can / 1e9, 100.0 * can / all, all / 1e9, part_min);
+                                 "lane's experts (%.1f GB): %s%s (DS4_COPY_PART_MIN=%.2f; --mmap-experts on copies none)\n",
+                         can / 1e9, std::min(100.0, 100.0 * can / all), all / 1e9,
+                         can >= all ? "copied into RAM" : "the most-routed copied, the others read in place",
+                         flow_copy_dma ? ", the prompt path DMAs the copies" : "", part_min);
         else if (o.mmap_experts < 0 && integ && force_all < 0 && all + (double) kAutoCopyRoom <= can)
             std::fprintf(stderr, "ds4: --mmap-experts auto: an integrated GPU shares this RAM - the CPU lane's experts "
                                  "(%.1f GB) stay in the files (DS4_COPY_ALL=1 copies them when they fit)\n", all / 1e9);

@@ -91,8 +91,18 @@ inline bool copy_all_auto(double all, double can, double spare, bool integrated,
 // is read sooner (#1075: 128 GB, 111.3 of 116.9 GB copied, first tokens 7-20 % sooner, decode the same).  Not beside an
 // integrated GPU, nor with DS4_COPY_ALL=0 (force as in copy_all_auto); part_min above 1 turns it off
 constexpr double kAutoPartMin = 0.80;
+// parse MAYA_DS4_COPY_PART_MIN: empty, unreadable, negative or NaN keeps kAutoPartMin
+inline double copy_part_min(const char* v) {
+    if (v == nullptr || *v == '\0') return kAutoPartMin;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    if (end == v) return kAutoPartMin;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || !(x >= 0.0) || x != x) return kAutoPartMin;
+    return x;
+}
 inline bool copy_part_auto(double all, double can, double spare, double part_min, bool integrated, int force) {
-    if (force == 0 || (integrated && force < 0) || all <= 0) return false;
+    if (force == 0 || (integrated && force < 0) || all <= 0 || can <= 0 || part_min > 1.0) return false;
     return all + spare > can && can >= part_min * all;
 }
 
