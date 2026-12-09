@@ -57,7 +57,33 @@ struct q4_mem_need {
     uint64_t kv    = 0;  // the KV pages of every sequence at the full context
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
+    int64_t  n_seq = 1;  // sequences the KV pages are for (a token reads the pages of its own sequence only)
 };
+
+// Whether a device's KV pages go to RAM when VRAM cannot hold them and every weight (from a 64K context; below it
+// they stay in VRAM, as before). The whole KV cache used to go as soon as one expert did not fit. Now it goes only
+// when it must (the weights that have to be on the device do not fit beside it), or when the plan says the experts
+// it would bring back cost more bus traffic a token than the pages would:
+//   experts: a token picks k of a layer's n_expert experts in every layer, so of the bytes `back` that return to VRAM
+//            it would have read back * k / n_expert through the bus (use spread evenly: the most it can be, since
+//            experts are placed by use and the ones left outside are the least used);
+//   pages:   a token reads the pages of its own sequence: kv / n_seq at the full context.
+// `shortfall`: the weight bytes that do not fit beside the pages; `must`: the pages cannot stay whatever is moved.
+inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_seq, uint32_t k_used, uint32_t n_expert) {
+    if (kv == 0) {
+        return false;
+    }
+    if (must) {
+        return true;
+    }
+    if (shortfall == 0 || n_expert == 0) {
+        return false;
+    }
+    const long double back  = (long double) (shortfall < kv ? shortfall : kv);
+    const long double exp_t = back * (long double) k_used / (long double) n_expert;
+    const long double kv_t  = (long double) kv / (long double) (n_seq > 0 ? n_seq : 1);
+    return exp_t > kv_t;
+}
 
 // Device bytes the backend may take: discrete: free - reserve; integrated: min(free, MemAvailable - max(8 GiB, 8 %
 // of RAM)) (no further reserve). Then the knobs' cap.

@@ -296,13 +296,17 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint64_t w_fixed = sub0(total, whole) + tabs;  // (`whole`: the expert tensors' part of `total`)
     const uint64_t w_all   = total;
 
-    // the KV pages: in VRAM below a 64K context; from 64K up in RAM when VRAM is short of every expert
+    // the KV pages: in VRAM below a 64K context; from 64K up in RAM when they must, or when the plan says the experts
+    // they would bring back cost more than the pages do (q4_kv_to_ram); MAYA_Q4_GPU_KV_RAM=1 moves them always
     const uint64_t room_kv = sub0(s.usable, need.fixed + need.kv);
+    const uint32_t k_used  = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
     if (k.kv_ram >= 0) {
         s.kv_ram = k.kv_ram == 1 && need.kv > 0;
     } else {
         s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
-                   need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2;
+                   need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2 &&
+                   q4_kv_to_ram(need.kv, w_all - room_kv, s.usable < need.fixed + need.kv + w_fixed, need.n_seq, k_used,
+                                m.hp().n_expert);
     }
     const uint64_t dev_other = need.fixed + (s.kv_ram ? 0 : need.kv);
     if (s.usable < dev_other + w_fixed) {
@@ -429,8 +433,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
             const uint64_t dev_est = nd.fixed + std::min(sub0(s.usable[(size_t) d], nd.fixed), w_total[(size_t) d]);
             const uint64_t pleft   = di.integrated ? sub0(s.pin_budget, integrated_takes + dev_est)
                                                    : sub0(s.pin_budget, pin_kv_used);
-            s.kv_ram[(size_t) d] = nd.n_ctx >= 65536 && nd.kv > 0 && room_kv < w_total[(size_t) d] &&
-                                   nd.kv <= pleft / 2;
+            const uint32_t k_used = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
+            s.kv_ram[(size_t) d]  = nd.n_ctx >= 65536 && nd.kv > 0 && room_kv < w_total[(size_t) d] &&
+                                    nd.kv <= pleft / 2 &&
+                                    q4_kv_to_ram(nd.kv, w_total[(size_t) d] - room_kv,
+                                                 s.usable[(size_t) d] < nd.fixed + nd.kv + w_fixed[(size_t) d], nd.n_seq,
+                                                 k_used, m.hp().n_expert);
         }
         if (s.kv_ram[(size_t) d]) {
             pin_kv_used += nd.kv;
