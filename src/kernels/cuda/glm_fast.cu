@@ -3516,6 +3516,248 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
     }
 }
 
+// dsa_select's O(n_vis) passes over kSelBlocks resident blocks in ONE launch (MAYA_GLM_DSA_SELECT_MB): a phase each
+// - the four radix passes, the winners' counts and the winner gather - separated by generation barriers (every block
+// adds one a barrier and waits for the phase's count; the small pass state each block computes REDUNDANTLY from the
+// same words, so no block leads another).  The histogram is shared memory a block, its bins added once into this
+// pass's slice of the workspace; the cut scan is a parallel suffix scan of the one-block rule's serial walk; the
+// winners' slots are the number of better keys before them, scanned by pool index exactly as the one block scanned
+// its threads - the cells are the one-block kernel's bit for bit.  Block 0 alone sorts and writes the cells row.  A
+// barrier that never completes (the blocks not all resident - a busy neighbour) gives up after ~1 ms and the block
+// runs the whole one-block select itself: every block converges on the same cells, just slower
+constexpr int kSelBlocks = 32, kSelThreads = 1024, kSelWin = 1024;   // the phases' blocks (all resident: the host
+constexpr int kSelMbMin = 4096;                                     // probes first), their width; the winners
+// ws: the four passes' histogram slices (never zeroed between phases, a pass owns its slice) | the blocks' gt / eq
+// counts | the winners (u64) | the barrier's generation counter (reset at the kernel's ends)
+constexpr int kWsHist = 0, kWsGt = 1024, kWsEq = 1056, kWsWin = 1088, kWsCtr = 3136;
+__device__ __forceinline__ void sel_slice(int n_vis, int& lo, int& hi) {
+    const int chunk = (n_vis + gridDim.x - 1) / gridDim.x;
+    lo = min(n_vis, (int) blockIdx.x * chunk);
+    hi = min(n_vis, lo + chunk);
+}
+// the phase barrier: one arrival a block, released at `want` arrivals; false: gave up (~1 ms - the grid is not all
+// resident, the phases would never finish), the caller runs the whole one-block select itself
+__device__ __forceinline__ bool sel_barrier(unsigned* __restrict__ ws, unsigned want) {
+    __shared__ bool s_gave;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_gave = false;
+        __threadfence();
+        atomicAdd(&ws[kWsCtr], 1u);
+        const long long t0 = clock64();
+        int spins = 0;   // (a short plain spin - the phases are microseconds - then the sleeping backoff)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+        }
+#else
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+            if (++spins < 4096) continue;
+            __nanosleep(64);
+        }
+#endif
+        if (!s_gave) __threadfence();
+    }
+    __syncthreads();
+    return !s_gave;
+}
+__global__ void __launch_bounds__(1024) dsa_sel_mb_kernel(const float* __restrict__ score, int n_vis, int top,
+                                                           int tail_pools, int kpool, int n_sel, int pos,
+                                                           unsigned* __restrict__ ws, int* __restrict__ cells) {
+    constexpr int NT = 1024;
+    __shared__ unsigned s_hist[256], s_tot[256], s_pfx, s_msk;
+    __shared__ int s_nd;
+    __shared__ int s_gt[NT], s_eq[NT], s_scan[2 * kSelBlocks];
+    __shared__ int s_gw[32], s_ew[32];
+    __shared__ unsigned long long s_win[kSelWin];
+    const int tid = threadIdx.x, nb = gridDim.x;
+    // a gave-up block leaves the phases: it zeroes the slices and resets the counter (the passes add into the
+    // slices, so the next call must find them zero - block 0's own end does this on the way out) and runs the whole
+    // one-block select itself - every gave-up block converges on the same cells
+    const auto gave_up = [&]() {
+        if (tid == 0) ws[kWsCtr] = 0u;
+        for (int i = threadIdx.x; i < 4 * 256; i += blockDim.x) ws[kWsHist + i] = 0u;
+        __syncthreads();
+        dsa_select_block(score, n_vis, kpool, tail_pools, n_sel, pos, cells);
+    };
+    // the radix state in shared memory for all to read (the slices hold zeros: the last call left them so)
+    if (tid == 0) {
+        s_pfx = 0u;
+        s_msk = 0u;
+        s_nd = top;
+    }
+    int lo, hi;
+    sel_slice(n_vis, lo, hi);
+    // 1. the cut-off key, a byte at a time: this block's bins of the keys that still match, added into this pass's
+    //    slice; every block scans the same totals itself - the suffix sums find the one-block walk's cut at once
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - 8 * p;
+        const unsigned prefix = s_pfx, mask = s_msk;
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            if ((k & mask) == prefix) atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) atomicAdd(&ws[kWsHist + p * 256 + tid], s_hist[tid]);
+        if (!sel_barrier(ws, (unsigned) ((p + 1) * nb))) {
+            gave_up();
+            return;
+        }
+        if (tid < 256) s_tot[tid] = ws[kWsHist + p * 256 + tid];
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const unsigned v = tid < 256 && tid + off < 256 ? s_tot[tid + off] : 0u;
+            __syncthreads();
+            if (tid < 256) s_tot[tid] += v;
+            __syncthreads();
+        }
+        const unsigned need_u = (unsigned) s_nd;
+        if (tid < 256 && s_tot[tid] >= need_u && (tid == 255 || s_tot[tid + 1] < need_u)) {
+            s_pfx = prefix | ((unsigned) tid << shift);
+            s_msk = mask | (255u << shift);
+            s_nd = tid == 255 ? (int) need_u : (int) (need_u - s_tot[tid + 1]);
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_pfx;
+    const int need_eq = s_nd;
+    // 2. the winners' counts, a block's slice each (a warp's into one shared word, the words summed once)
+    if (tid < 32) {
+        s_gw[tid] = 0;
+        s_ew[tid] = 0;
+    }
+    __syncthreads();
+    {
+        int gt = 0, eq = 0;
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        atomicAdd(&s_gw[tid >> 5], gt);
+        atomicAdd(&s_ew[tid >> 5], eq);
+        __syncthreads();
+        if (tid == 0) {
+            int g = 0, e = 0;
+            for (int w = 0; w < 32; ++w) g += s_gw[w], e += s_ew[w];
+            ws[kWsGt + blockIdx.x] = (unsigned) g;
+            ws[kWsEq + blockIdx.x] = (unsigned) e;
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (5 * nb))) {
+        gave_up();
+        return;
+    }
+    // 3. the blocks' exclusive offsets, both counts inclusive-scanned in shared memory (the halves do not mix)
+    if (tid < kSelBlocks) s_scan[tid] = (int) ws[kWsGt + tid];
+    else if (tid < 2 * kSelBlocks) s_scan[tid] = (int) ws[kWsEq + (tid - kSelBlocks)];
+    __syncthreads();
+    for (int off = 1; off < kSelBlocks; off <<= 1) {
+        int v = 0;
+        if (tid < 2 * kSelBlocks && tid >= off && (tid < kSelBlocks || tid - kSelBlocks >= off))
+            v = s_scan[tid - off];
+        __syncthreads();
+        if (tid < 2 * kSelBlocks) s_scan[tid] += v;
+        __syncthreads();
+    }
+    const int n_gt = s_scan[kSelBlocks - 1];
+    // the bases back where the gather reads them (every block writes the same values: benign)
+    if (tid < kSelBlocks) ws[kWsGt + tid] = (unsigned) (s_scan[tid] - (int) ws[kWsGt + tid]);
+    if (tid >= kSelBlocks && tid < 2 * kSelBlocks)
+        ws[kWsEq + (tid - kSelBlocks)] = (unsigned) (s_scan[tid] - (int) ws[kWsEq + (tid - kSelBlocks)]);
+    // 4. the winners, in pool order: each thread's run's counts scanned as the one block scanned its threads', then
+    //    offset by the block's - the slot each winner lands in is the number of better keys before it either way
+    {
+        const int sub = (hi - lo + NT - 1) / NT;
+        const int tlo = min(hi, lo + tid * sub), thi = min(hi, tlo + sub);
+        int gt = 0, eq = 0;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        s_gt[tid] = gt;
+        s_eq[tid] = eq;
+        __syncthreads();
+        for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
+            int a = 0, b = 0;
+            if (tid >= off) {
+                a = s_gt[tid - off];
+                b = s_eq[tid - off];
+            }
+            __syncthreads();
+            s_gt[tid] += a;
+            s_eq[tid] += b;
+            __syncthreads();
+        }
+        unsigned long long* win = (unsigned long long*) (ws + kWsWin);
+        int og = (int) ws[kWsGt + blockIdx.x] + s_gt[tid] - gt;
+        int oe = (int) ws[kWsEq + blockIdx.x] + s_eq[tid] - eq;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+            if (k > cut) {
+                win[og++] = w;
+            } else if (k == cut) {
+                if (oe < need_eq) win[n_gt + oe] = w;
+                ++oe;
+            }
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (6 * nb))) {
+        gave_up();
+        return;
+    }
+    // 5. block 0 alone: the winners sorted and the cells row written, one block exactly as the one-block kernel's
+    //    step 3 and tail (the tail at the caller's top_pools, as dsa_select_block's own), then the counter reset
+    if (blockIdx.x != 0) return;
+    {
+        const unsigned long long* win = (const unsigned long long*) (ws + kWsWin);
+        int n2 = 1;
+        while (n2 < top) n2 <<= 1;
+        for (int i = tid; i < n2; i += NT) s_win[i] = i < top ? win[i] : 0ull;
+        __syncthreads();
+        for (int size = 2; size <= n2; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < n2; i += NT) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const unsigned long long a = s_win[i], b = s_win[j];
+                        if ((i & size) == 0 ? a < b : a > b) {
+                            s_win[i] = b;
+                            s_win[j] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+        __syncthreads();
+        for (int i = tid; i < 4 * 256; i += NT)   // (the next call finds the slices zero, as this one did)
+            ws[kWsHist + i] = 0u;
+        for (int r = tid; r < top; r += NT) {
+            const int p = (int) ~(unsigned) (s_win[r] & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[r * kpool + m] = p * kpool + m;
+        }
+        if (tid == 0) {
+            for (int m = 0; m < kpool - 1; ++m) {
+                const int cell = n_vis * kpool + m;
+                if (cell <= pos) cells[tail_pools * kpool + m] = cell;
+            }
+            ws[kWsCtr] = 0u;   // the next call's barriers start from zero
+        }
+    }
+}
+
 // One block per head: q_abs = wk_b_h . q_h (kv_lora rows of qk_nope), scores over the selected latents,
 // softmax, ctx, out = wv_b_h . ctx (v_head rows of kv_lora), q8_1 of out.
 __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk_b,
@@ -7357,8 +7599,55 @@ void dsa_score_rows(const DsaScoreRows& a, int n, int key_dim, int idx_heads, cu
     launch_check("dsa_score_rows");
 }
 
+// the multi-block select's workspace (the passes' histogram slices, the blocks' counts, the winners and the barrier
+// counter), per device - one tiny allocation at its first use, zeroed once (the phases zero their own slices; the
+// kernel's two ends reset the counter)
+static unsigned* sel_ws(int dev) {
+    static unsigned* ws[16] = {};
+    if (ws[dev] == nullptr) {
+        const size_t bytes = (size_t) (kWsCtr + 1) * sizeof(unsigned);
+        if (cudaMalloc(&ws[dev], bytes) == cudaSuccess) {
+            cudaMemset(ws[dev], 0, bytes);
+        } else {
+            cudaGetLastError();
+            ws[dev] = nullptr;
+        }
+    }
+    return ws[dev];
+}
+
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s) {
+    // MAYA_GLM_DSA_SELECT_MB=1 (A/B): the O(n_vis) passes over kSelBlocks resident blocks in one launch, where the
+    // one block's single-SM, latency-bound array reads dominate (13.8% of a single-session decode at 62k pools) -
+    // the cells stay the one block's bit for bit.  A small n_vis, a top above the winners' array, no workspace or a
+    // grid that cannot all be resident: the one block, as before (the rows path stays one block a row: its rows run
+    // side by side already)
+    static const bool mb = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SELECT_MB");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int top = std::min(top_pools, n_vis);
+    if (mb && n_vis >= kSelMbMin && top <= kSelWin) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        static int resident[16] = {};   // 0 not probed, 1 all kSelBlocks co-resident, -1 not
+        if (dev >= 0 && dev < 16) {
+            if (resident[dev] == 0) {
+                int act = 0;
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&act, dsa_sel_mb_kernel, kSelThreads, 0);
+                cudaGetLastError();
+                resident[dev] = act > 0 && (long long) act * multiprocessors(dev) >= kSelBlocks ? 1 : -1;
+            }
+            unsigned* ws = sel_ws(dev);
+            if (resident[dev] > 0 && ws != nullptr) {
+                dsa_sel_mb_kernel<<<kSelBlocks, kSelThreads, 0, s>>>(score, n_vis, top, top_pools, kpool, n_sel, pos,
+                                                                    ws, cells);
+                launch_check("dsa_select_mb");
+                return;
+            }
+        }
+    }
     dsa_select_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top_pools, n_sel, pos, cells);
     launch_check("dsa_select");
 }

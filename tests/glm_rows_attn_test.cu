@@ -12,7 +12,9 @@
 // rows' selections in one launch (gf::dsa_select_rows) against dsa_select a row, cell for cell; and MAYA_GLM_ROWS_SMALL's
 // pieces: the rows' scores (dsa_score_rows), KV resolves (glm_kv_resolve_rows: each selected cell reads its position's
 // bytes, as glm_kv_resolve's) and the experts' grouping with a thread an entry, against the one-a-row / one-thread
-// kernels.
+// kernels.  `--select-mb`: the
+// multi-block selection (MAYA_GLM_DSA_SELECT_MB) gated by a tie-heavy shapes sweep against the one-block kernel;
+// `--select-bench`: the two arms' launch times and out.
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 
@@ -329,6 +331,106 @@ void run_select(int n, uint32_t seed, cudaStream_t s) {
     }
 }
 
+// the selection's shapes sweep, tie-heavy at the cut-off (MAYA_GLM_DSA_SELECT_MB's parity gate): dsa_select against
+// the rows kernel's own single block, the full cells row compared - the -1 padding and the tail included.  Scores
+// with clusters of exactly-equal floats across the cut and -0.0 beside +0.0 (score_key maps both to one key).  Without
+// the env both sides are the one-block kernel (the sweep's sanity); with it, the multi-block select's parity
+void run_select_shapes(uint32_t seed, cudaStream_t s) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (const int n_vis : {1000, 5000, 10000, 20000, 40000, 60000, 62000}) {
+        const int top = std::min(kTopPools, n_vis);
+        const int n_sel = top * kPage + kPage - 1;
+        std::vector<float> h((size_t) n_vis);
+        for (auto& x : h) {
+            const double r = u01(rng);
+            x = r < 0.15 ? 0.0f                          // the zeros, half of them -0.0
+                 : r < 0.35 ? 0.5f                       // a fat cluster across the cut-off
+                 : r < 0.45 ? 0.25f
+                            : (float) ((int) (u01(rng) * 16) - 8);   // small integers: exact ties everywhere
+            if (x == 0.0f && u01(rng) < 0.5) x = -0.0f;
+        }
+        float* score = dalloc<float>(h.size());
+        ck(cudaMemcpy(score, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "score");
+        int* ref = dalloc<int>(kNSelMax);
+        int* bat = dalloc<int>(kNSelMax);
+        int bad = 0;
+        for (const int pos : {n_vis * kPage, n_vis * kPage + kPage - 2}) {   // the tail row's cut in and out
+            ck(cudaMemset(ref, 0xff, (size_t) kNSelMax * 4), "ref poison");
+            ck(cudaMemset(bat, 0xff, (size_t) kNSelMax * 4), "bat poison");
+            gf::dsa_select(score, n_vis, kPage, top, n_sel, pos, ref, s);
+            gf::DsaSelectRows a;
+            a.score[0] = score;
+            a.cells[0] = bat;
+            a.n_vis[0] = n_vis;
+            a.top_pools[0] = top;
+            a.n_sel[0] = n_sel;
+            a.pos[0] = pos;
+            gf::dsa_select_rows(a, 1, kPage, s);
+            ck(cudaStreamSynchronize(s), "select shapes");
+            std::vector<int> x(kNSelMax), y(kNSelMax);
+            ck(cudaMemcpy(x.data(), ref, x.size() * 4, cudaMemcpyDeviceToHost), "ref");
+            ck(cudaMemcpy(y.data(), bat, y.size() * 4, cudaMemcpyDeviceToHost), "bat");
+            ++g_checks;
+            if (std::memcmp(x.data(), y.data(), (size_t) n_sel * 4) != 0) {
+                int at = 0;
+                while (at < n_sel && x[(size_t) at] == y[(size_t) at]) ++at;
+                std::fprintf(stderr, "FAIL: selection shapes, %d pools (pos %d): the cells row differs at %d of %d "
+                                     "(%d against %d)\n", n_vis, pos, at, n_sel, x[(size_t) at], y[(size_t) at]);
+                ++g_fail;
+                ++bad;
+            }
+        }
+        std::printf("  select shapes %5d pools, ties at the cut (+-0.0): %s\n", n_vis, bad ? "FAILED" : "same");
+        cudaFree(score);
+        cudaFree(ref);
+        cudaFree(bat);
+    }
+}
+
+// --select-bench: a select launch's time at the deep-context sizes - dsa_select (the arm the env picks) against the
+// rows kernel's own single block
+void select_bench(cudaStream_t s) {
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    cudaEvent_t a, b;
+    ck(cudaEventCreate(&a), "event");
+    ck(cudaEventCreate(&b), "event");
+    std::printf("select bench on the arm the env picks (MAYA_GLM_DSA_SELECT_MB), a launch's us:\n");
+    for (const int n_vis : {4096, 10000, 40000, 62000}) {
+        const int top = std::min(kTopPools, n_vis);
+        const int n_sel = top * kPage + kPage - 1;
+        std::vector<float> h((size_t) n_vis);
+        for (auto& x : h) x = (float) u01(rng) * 8.0f - 4.0f;
+        float* score = dalloc<float>(h.size());
+        ck(cudaMemcpy(score, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "score");
+        int* cells = dalloc<int>(kNSelMax);
+        gf::DsaSelectRows r;
+        r.score[0] = score;
+        r.cells[0] = cells;
+        r.n_vis[0] = n_vis;
+        r.top_pools[0] = top;
+        r.n_sel[0] = n_sel;
+        r.pos[0] = n_vis * kPage;
+        const auto time = [&](const char* what, int n) {
+            for (int i = 0; i < 20; ++i) gf::dsa_select_rows(r, 1, kPage, s);   // (warm both arms' caches)
+            ck(cudaEventRecord(a, s), "record");
+            for (int i = 0; i < 200; ++i)
+                if (n == 1) gf::dsa_select_rows(r, 1, kPage, s);
+                else gf::dsa_select(score, n_vis, kPage, top, n_sel, n_vis * kPage, cells, s);
+            ck(cudaEventRecord(b, s), "record");
+            ck(cudaEventSynchronize(b), "sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+            std::printf("  %6d pools, %s: %7.1f us a launch\n", n_vis, what, 1000.0 * ms / 200.0);
+        };
+        time("one block (the rows kernel's)", 1);
+        time("dsa_select (the env's arm)", 0);
+        cudaFree(score);
+        cudaFree(cells);
+    }
+}
+
 // MAYA_GLM_ROWS_SMALL: the rows' scores in one launch (gf::dsa_score_rows) against dsa_score a row
 void run_score(int n, uint32_t seed, cudaStream_t s) {
     constexpr int kKey = 128, kIdxHeads = 32;
@@ -545,7 +647,23 @@ void run_group(int T, uint32_t seed, cudaStream_t s) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // --select-mb / --select-bench: the
+    // multi-block select's parity gate (MAYA_GLM_DSA_SELECT_MB) / the two arms' launch times
+    bool want_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--select-mb") == 0) setenv("MAYA_GLM_DSA_SELECT_MB", "1", 1);
+        if (std::strcmp(argv[i], "--select-bench") == 0) {
+            setenv("MAYA_GLM_DSA_SELECT_MB", "1", 1);
+            want_bench = true;
+        }
+    }
+    if (want_bench) {
+        cudaStream_t sb = nullptr;
+        ck(cudaStreamCreate(&sb), "stream");
+        select_bench(sb);
+        return 0;
+    }
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     cudaDeviceProp pr{};
@@ -591,6 +709,8 @@ int main() {
     verdict("the attention of 2..16 rows in one launch");
     for (const int n : {1, 2, 4, 7, 8, 16}) run_select(n, 900 + (uint32_t) n, s);
     verdict("selections of 1..16 rows in one launch");
+    run_select_shapes(700, s);
+    verdict("the selection's shapes, ties at the cut (the multi-block gate)");
     for (const int n : {1, 2, 4, 7, 16}) run_score(n, 1200 + (uint32_t) n, s);
     verdict("scores of 1..16 rows in one launch");
     for (const bool q8 : {false, true})
