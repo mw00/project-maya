@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>   // glm-dsa: std::memcpy for glmd_mv_dots.cuh's host path (included below, inside the namespace)
 #include <string>
+#include <vector>   // mla_attend_batch's Volta tier: the shared cache as per-row pointer arrays
 
 #if defined(MAYA_USE_HIP)
 // The HC grid exchanges FP32 partials between workgroups. An agent-scope
@@ -7635,12 +7636,26 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
                       cudaStream_t s, bool lat_q8) {
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr ||
-        !mla_mma_on(dev))
+    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr)
         return false;
     int cap = 0;
     float* part = mla_part(dev, n_head, kv_lora, MLA_NC, &cap);
     if (part == nullptr) return false;
+    if (!mla_mma_on(dev)) {
+        // Volta: the v70 rows kernel over the shared cache (as mla_split_attend's second tier) - the window's tokens
+        // are rows of one conversation, so lat is the same and each token its own cells.  A single token stays
+        // mla_decode_v70's SM-count-tuned splits (mla()'s per-token path below this); MAYA_GLM_MLA_ATTN1: that too.
+        // false: the caller's per-token fallback (the window's contract)
+        if (T < 2 || getenv("MAYA_GLM_MLA_ATTN1") != nullptr || !maya::kernels::glmb::mla_rows_v70_ok(kv_lora))
+            return false;
+        std::vector<const uint16_t*> lats((size_t) T, lat);
+        std::vector<const int*> cls((size_t) T);
+        for (int t = 0; t < T; ++t) cls[(size_t) t] = cells + (int64_t) t * c_stride;
+        // the buffer's cap slots are this many tokens' 16 slots each (never resized: mla_part's own minimum is 80)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lats.data(), cls.data(), n_sel, T, n_head,
+                                                        qk_nope, kv_lora, ctx, ctx_stride, part, cap / MLA_NC, s,
+                                                        lat_q8);
+    }
     // tokens a launch: their partials in the buffer at once
     const int G = std::max(1, std::min({T, cap / MLA_NC, kMlaTokMax}));
     for (int t0 = 0; t0 < T; t0 += G) {
@@ -7661,13 +7676,21 @@ size_t mla_rows_part_floats(int n_head, int kv_lora) { return (size_t) MLA_NC * 
 bool mla_rows_ok(int kv_lora) {
     int dev = 0;
     cudaGetDevice(&dev);
-    return dev < 16 && kv_lora == MLA_KV && getenv("MAYA_GLM_MLA1") == nullptr && mla_mma_on(dev);
+    if (dev >= 16 || kv_lora != MLA_KV || getenv("MAYA_GLM_MLA1") != nullptr || getenv("MAYA_GLM_MLA_ATTN1") != nullptr)
+        return false;
+    // the tensor-core attention: sm_80's mma kernel, or Volta's v70 rows kernel (the second tier below)
+    return mla_mma_on(dev) || maya::kernels::glmb::mla_rows_v70_ok(kv_lora);
 }
 
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
                      const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
                      float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
     if (T < 1 || part == nullptr || part_tokens < 1 || !mla_rows_ok(kv_lora)) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!mla_mma_on(dev))   // Volta: the v70 rows kernel (as mla_split_attend's second tier)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lat, cells, n_sel, T, n_head, qk_nope,
+                                                        kv_lora, ctx, ctx_stride, part, part_tokens, s, lat_q8);
     const int G = std::min(part_tokens, kMlaTokMax);
     for (int t0 = 0; t0 < T; t0 += G) {
         const int nt = std::min(G, T - t0);
