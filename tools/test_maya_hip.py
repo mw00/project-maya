@@ -352,8 +352,19 @@ class HipSetupTests(unittest.TestCase):
         self.assertIn("-DMAYA_ENABLE_CUDA=OFF", conf)
         self.assertIn("-DMAYA_PREFILL_MMQ=ON", conf)
         self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)     # the chosen card's (#255)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100", conf)        # qwen4moe targets only the chosen card(s) (#1614)
         self.assertEqual(env["ROCM_PATH"], str(self.rocm))
         self.assertEqual(meta["backend"], "hip")
+
+    def test_hip_build_passes_q4_hip_architectures_for_multiple_archs(self):
+        pc = dict(maya.check_pc(self.a), archs=["gfx1100", "gfx1151"])
+        maya.BUILD.mkdir()
+        with patch.object(maya, "pick_cmake", return_value="cmake"), \
+                patch.object(maya, "cmake_steps", return_value=None) as build:
+            maya.compile_engine_hip(pc, self.root / "llama", "source-sha", target="maya-qwen4moe")
+        conf = build.call_args.args[0]
+        self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
 
     def test_refresh_compiles_a_target_the_new_source_has_not_built(self):
         # #664: after a git pull, starting GLM compiled build-hip/maya and stamped the new source with targets
@@ -1140,7 +1151,8 @@ class WindowsHipSetupTests(unittest.TestCase):
                      f"-DCMAKE_HIP_COMPILER={root}/lib/llvm/bin/clang++.exe",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                      "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
-                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151"):
+                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151",
+                     "-DQ4_HIP_ARCHITECTURES=gfx1151"):
             self.assertIn(want, conf)
         if " " not in root:
             self.assertIn(f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={root}/lib/llvm/amdgcn/bitcode",
