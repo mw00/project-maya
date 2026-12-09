@@ -2565,8 +2565,16 @@ class dev_backend final : public q4::backend {
             }
             const std::vector<uint64_t> b_bufs =
                 q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
-            for (uint64_t n : b_bufs) {
-                pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
+            {
+                // (the forty-odd step buffers share allocations: one each would be rounded up to the device
+                // allocator's granule forty times over, which the plan does not count)
+                std::vector<uint64_t> bytes;
+                for (uint64_t n : b_bufs) {
+                    bytes.push_back(n * sizeof(float));
+                }
+                for (void * p : take_pooled(pt, bytes, "the step's scratch")) {
+                    pt.f.buf.push_back(static_cast<float *>(p));
+                }
             }
             pt.small_buf.clear();
             pt.small_i32 = nullptr;
@@ -2588,11 +2596,17 @@ class dev_backend final : public q4::backend {
                     const std::vector<uint64_t> w_bufs =
                         q4_dev_forward_bufs(m_, std::max<int32_t>(win_cap_, q4_sel_log_rows), opt_.n_ctx, pt.has_mtp,
                                             pt.has_ple, pt.f.attn_slots_max);
+                    std::vector<uint64_t> s_bytes;
+                    for (size_t i = 0; i < s_bufs.size(); ++i) {
+                        if (std::find(kept.begin(), kept.end(), (int) i) == kept.end()) {
+                            s_bytes.push_back(s_bufs[i] * sizeof(float));
+                        }
+                    }
+                    const std::vector<void *> s_ptr = take_pooled(pt, s_bytes, "the short steps' scratch");
+                    size_t                    s_at  = 0;
                     for (size_t i = 0; i < s_bufs.size(); ++i) {
                         const bool keep = std::find(kept.begin(), kept.end(), (int) i) != kept.end();
-                        pt.small_buf.push_back(keep ? pt.f.buf[i]
-                                                    : static_cast<float *>(take(pt, s_bufs[i] * sizeof(float),
-                                                                                "the short steps' scratch")));
+                        pt.small_buf.push_back(keep ? pt.f.buf[i] : static_cast<float *>(s_ptr[s_at++]));
                         if (keep) {
                             continue;
                         }
@@ -2696,6 +2710,34 @@ class dev_backend final : public q4::backend {
         draft_buf_        = nullptr;
         mtp_pool_save_    = nullptr;
         total_slot_bytes_ = 0;
+    }
+
+    // Several buffers in as few allocations as the device's largest allocation allows, each at a 256-byte-aligned
+    // address (a device that names no largest allocation: a sixteenth of its memory an allocation, as q4w_upload).
+    std::vector<void *> take_pooled(dev_part & pt, const std::vector<uint64_t> & bytes, const char * what) {
+        const uint64_t cap = pt.di.max_alloc > 0 ? pt.di.max_alloc
+                                                 : pt.di.mem_total > 0 ? pt.di.mem_total / 16 : UINT64_MAX;
+        std::vector<void *> out(bytes.size(), nullptr);
+        for (size_t i = 0; i < bytes.size();) {
+            uint64_t total = 0;
+            size_t   j     = i;
+            while (j < bytes.size()) {
+                const uint64_t need = align_up(std::max<uint64_t>(bytes[j], 16), 256);
+                if (j > i && (need > cap || total > cap - need)) {
+                    break;
+                }
+                total += need;
+                ++j;
+            }
+            uint8_t * base = static_cast<uint8_t *>(take(pt, total, what));
+            uint64_t  off  = 0;
+            for (size_t k = i; k < j; ++k) {
+                out[k] = base + off;
+                off += align_up(std::max<uint64_t>(bytes[k], 16), 256);
+            }
+            i = j;
+        }
+        return out;
     }
 
     void * take(dev_part & pt, uint64_t bytes, const char * what) {
