@@ -70,11 +70,12 @@ inline mode_t env_mode() {
 }
 
 enum cov_bits : uint32_t {
-    cov_gdn_wy_s32 = 1u << 0,
-    cov_gdn_wy_s16 = 1u << 1,
-    cov_qsa_f16    = 1u << 2,
-    cov_qsa_q8     = 1u << 3,
-    cov_all        = (1u << 4) - 1u,
+    cov_gdn_wy_mat = 1u << 0,
+    cov_gdn_wy_s32 = 1u << 1,
+    cov_gdn_wy_s16 = 1u << 2,
+    cov_qsa_f16    = 1u << 3,
+    cov_qsa_q8     = 1u << 4,
+    cov_all        = (1u << 5) - 1u,
 };
 
 struct sm75_selftest_coverage {
@@ -381,7 +382,8 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
         for (int vi = 0; vi < 2; ++vi) {
             const bool use_s16 = (vi == 1);
             if (Q4G(Memcpy)(dssm_t, hssm0.data(), ssm_n * sizeof(float), Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
-                Q4G(Memset)(do_tc, 0, ho_ref.size() * sizeof(float)) != Q4G(Success)) {
+                Q4G(Memset)(do_tc, 0, ho_ref.size() * sizeof(float)) != Q4G(Success) ||
+                Q4G(Memset)(dwy, 0, (size_t) wy_floats * sizeof(float)) != Q4G(Success)) {
                 why = "GDN TC reset failed";
                 cleanup();
                 return chk_status::mismatch_or_err;
@@ -436,6 +438,35 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
                 why = buf;
                 cleanup();
                 return chk_status::mismatch_or_err;
+            }
+            if (vi == 0) {
+                std::vector<float> hwy((size_t) wy_floats);
+                if (Q4G(Memcpy)(hwy.data(), dwy, hwy.size() * sizeof(float), Q4G(MemcpyDeviceToHost)) != Q4G(Success)) {
+                    why = "GDN WY mat D2H copy failed";
+                    cleanup();
+                    return chk_status::mismatch_or_err;
+                }
+                float wy_max = 0.0f;
+                for (float v : hwy) {
+                    if (!std::isfinite(v)) {
+                        why = "GDN WY mat TC produced non-finite WY matrix";
+                        cleanup();
+                        return chk_status::mismatch_or_err;
+                    }
+                    const float av = std::fabs(v);
+                    if (av > wy_max) {
+                        wy_max = av;
+                    }
+                }
+#if !defined(Q4_GPU_EMU)
+                if (!(wy_max > 0.0f)) {
+                    why = "GDN WY mat TC wrote empty WY matrix";
+                    cleanup();
+                    return chk_status::mismatch_or_err;
+                }
+#endif
+                cov.bits |= cov_gdn_wy_mat;
+                cov.cases_verified++;
             }
             cov.bits |= use_s16 ? cov_gdn_wy_s16 : cov_gdn_wy_s32;
             cov.cases_verified++;

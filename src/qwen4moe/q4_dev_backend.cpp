@@ -21,6 +21,7 @@
 //
 // STEERING: the refusal direction (--ablate; q4_backend.h steer_kind::ablation) on every device holding trunk layers.
 
+#include "gpu/q4a_attn.h"
 #include "gpu/q4a_head.h"
 #include "q4_ablate_capture.h"
 #include "q4_cal.h"
@@ -400,7 +401,37 @@ class dev_backend final : public q4::backend {
         }
         chunk_note_.clear();
         if (lend_on_ && m_.file().is_fitq() && opt.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr) {
-            Tc_ = chunk_from_sizes(dis, mi, knobs, opt, chunk_note_);
+            // The chunk length is part of how a prompt is computed (a chunk's rows see each other before the cache
+            // does), so a PC keeps its pick: the store's record for this model, backend, engine, devices and
+            // settings is used as long as that chunk still fits, whatever else holds VRAM at this start. Without a
+            // calibration file the pick is made at every start (the start line names it).
+            std::string gpu_key;
+            for (const q4_dev_info & di : dis) {
+                gpu_key += (gpu_key.empty() ? "" : "+") + di.name;
+            }
+            const std::string key = opt.cal_model + "#chunk" + "c" + std::to_string(opt.n_ctx) + "s" +
+                                    std::to_string(opt.n_seq_max) + (opt.mtp ? "m" : "") + "u" + std::to_string(opt.n_ubatch);
+            const bool        keyed = !opt.cal_file.empty() && !opt.cal_model.empty();
+            int64_t           kept  = 0;
+            if (keyed && !opt.cal_remeasure) {
+                q4::cal_record rec;
+                std::string    warn;
+                if (!q4::cal_get(opt.cal_file, "prompt_chunk", key, di0.backend, opt.cal_engine, rec, &warn, gpu_key) ||
+                    !rec.integer("chunk", kept)) {
+                    kept = 0;
+                }
+            }
+            Tc_ = chunk_from_sizes(dis, mi, knobs, opt, chunk_note_, (int32_t) std::min<int64_t>(kept, 4096));
+            if (keyed && Tc_ != kept) {
+                q4::cal_record rec;
+                rec.kind = "prompt_chunk";
+                rec.set("model", key);
+                rec.set("backend", di0.backend);
+                rec.set("engine", opt.cal_engine);
+                rec.set("chunk", std::to_string(Tc_));
+                std::string warn;
+                q4::cal_put(opt.cal_file, rec, &warn, gpu_key);
+            }
         }
         n_s_     = opt.n_seq_max;
         win_cap_ = opt.verify_window;
@@ -1069,7 +1100,9 @@ class dev_backend final : public q4::backend {
         }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
-        const bool any_host_sel = parts_[0].f.host_sel || lane_any_;
+        // (the CPU lane serves steps of 8 inputs or fewer only; a pipelined micro-batch is larger, so the lane being
+        // on for short steps is no reason to read a prompt one card at a time: pipe_step_prep switches it off there)
+        const bool any_host_sel = parts_[0].f.host_sel;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
                               !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
                               tap_ids_.empty();
@@ -1647,8 +1680,16 @@ class dev_backend final : public q4::backend {
         throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
     }
 
+    // The fast decode attention scans a context in partial slots, q4a_attn_slots of them to a block, and a device
+    // runs about one slot a compute unit at a time. With scaling active the slots are the whole blocks nearest to the
+    // device's units: 80, 82 or 84 units run one block (most of a second would wait behind the first), 108 or 128 run
+    // two. Two blocks at most: more has not been run. Without scaling: one block, as always.
     static int32_t dev_attn_slots(const q4_dev_info & di) {
-        return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
+        if (!di.caps.high_cu()) {
+            return q4a_attn_slots;
+        }
+        const int32_t blocks = ((int32_t) di.caps.n_cu + q4a_attn_slots / 2) / q4a_attn_slots;
+        return q4a_attn_slots * std::max<int32_t>(1, std::min<int32_t>(blocks, 2));
     }
 
     // the second, small set of scratch a lending backend keeps for short steps (0 when it does not lend)
@@ -1716,6 +1757,7 @@ class dev_backend final : public q4::backend {
         n.kv    = kv_bytes;
         n.t_cap = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
+        n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
         n.fixed = rec_bytes * (uint64_t) pipe_slots_ + pt.sl.slot_bytes * (uint64_t) n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
@@ -2775,8 +2817,11 @@ class dev_backend final : public q4::backend {
     // Candidates: the default chunk, twice and four times it (the two sizes the engine has always used, and the one
     // between). Sizes are this model's on these devices: weights from the plan, scratch from the forward's own
     // buffer list for each candidate, the attention cache at the asked context.
+    // `kept`: the chunk this PC picked at an earlier start (0: none); it stands while its scratch still fits beside
+    // the weights that must be in VRAM.
     int32_t chunk_from_sizes(const std::vector<q4_dev_info> & dis, const q4::os::memory_info & mi,
-                             const q4_mem_knobs & knobs, const q4::gpu_backend_options & opt, std::string & note) const {
+                             const q4_mem_knobs & knobs, const q4::gpu_backend_options & opt, std::string & note,
+                             int32_t kept = 0) const {
         const q4::hparams & hp   = m_.hp();
         const int32_t       base = (int32_t) opt.n_ubatch;
         q4w_options         wo;
@@ -2831,6 +2876,11 @@ class dev_backend final : public q4::backend {
             return f;
         };
         const int32_t cands[3] = {std::min(4 * base, 4096), std::min(2 * base, 4096), base};
+        if (kept > 0 && (kept == cands[0] || kept == cands[1] || kept == cands[2]) &&
+            all - std::min(all, experts) + fixed(kept) <= usable) {
+            note = "prompt chunk " + std::to_string(kept) + " (as this PC picked for this model before)";
+            return kept;
+        }
         for (int32_t T : cands) {
             if (all + fixed(T) <= usable) {
                 note = "prompt chunk " + std::to_string(T) + " (the largest with which the whole model fits in VRAM)";
@@ -2854,7 +2904,8 @@ class dev_backend final : public q4::backend {
     // is taken back before any step that uses the full set and given again at the next short step, a page when a
     // sequence takes it. What is idle is read from the running backend (the page allocator's free list, the kind
     // of step), never assumed.
-    //   MAYA_Q4_GPU_EXPERT_LEND=auto|on|off   auto (default): on whenever experts are placed by use
+    //   MAYA_Q4_GPU_EXPERT_LEND=auto|on|off   auto (default): on for a FITQ model whose experts are placed by use,
+    //                                         off for a GGUF model (its A/B showed no gain; "on" asks for it)
     bool expert_lend_wanted() const {
         if (!expert_swap_wanted()) {
             return false;
@@ -2889,6 +2940,13 @@ class dev_backend final : public q4::backend {
     // the step's own T; the one buffer it lays out by the capacity is smaller than an expert and holds no block), so a
     // short prompt takes back a small part and a full chunk all of it. MAYA_Q4_GPU_EXPERT_LEND_CHECK=1 compares every
     // staged expert with its RAM copy after each step (use_step).
+    // before a step of a pipelined micro-batch on this part
+    void pipe_step_prep(dev_part & pt, int64_t T) {
+        spare_scratch_out(pt, T);
+        if (pt.f.lane != nullptr) {
+            pt.f.lane->on = false;  // (RAM-held experts are read by the card in these steps)
+        }
+    }
     void spare_scratch_out(dev_part & pt, int64_t T) {
         if (pt.scratch_blocks.empty() || !tiers_) {
             return;
@@ -3889,7 +3947,7 @@ class dev_backend final : public q4::backend {
                         ops_->event_free(ev_up);
 
                         pt.f.rec = pt.rec_slots[(size_t) s];
-                        spare_scratch_out(pt, ch.st.T);
+                        pipe_step_prep(pt, ch.st.T);
                         q4_dev_forward_step(pt.f, ch.st);
 
                         if (d + 1 < N) {
@@ -4018,7 +4076,7 @@ class dev_backend final : public q4::backend {
 
                 upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
                 parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
-                spare_scratch_out(parts_[0], st.T);
+                pipe_step_prep(parts_[0], st.T);
                 q4_dev_forward_step(parts_[0].f, st);
 
                 const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
@@ -4150,7 +4208,7 @@ class dev_backend final : public q4::backend {
             }
 
             parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
-            spare_scratch_out(parts_[0], st.T);
+            pipe_step_prep(parts_[0], st.T);
             q4_dev_forward_step(parts_[0].f, st);
 
             const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
@@ -4165,7 +4223,7 @@ class dev_backend final : public q4::backend {
                     ev_up[(size_t) d] = -1;
                 }
                 pt.f.rec = pt.rec_slots[(size_t) s];
-                spare_scratch_out(pt, st.T);
+                pipe_step_prep(pt, st.T);
                 q4_dev_forward_step(pt.f, st);
             }
 

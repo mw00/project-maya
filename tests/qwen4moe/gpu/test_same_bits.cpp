@@ -81,6 +81,8 @@ int main(int argc, char ** argv) {
     int level = 1;
 #if defined(Q4_GPU_EMU) && defined(Q4_EMU_WARP)
     level = Q4_EMU_WARP == 32 ? 1 : 0;
+#elif defined(SYCL_LANGUAGE_VERSION)
+    level = 2;  // real SYCL device: include twice_small beside the other cases
 #endif
     return q4sb::run_all(argc, argv, n_dev, level);
 }

@@ -240,6 +240,11 @@ int64_t           q4_dev_forward_sel_chunk_ints(const q4::model & m, int32_t T_c
 // of scratch for short steps shares these with the full set; every other buffer is free between two steps.
 std::vector<int> q4_dev_forward_kept_bufs();
 
+// Whether a prompt chunk takes this model's routed experts through their tables on the batched path (moe(): one
+// read of a RAM-held expert a chunk), or falls to the per-slot path when a table is in the way (one read a pick).
+// Today: FITQ experts yes, GGUF experts no. The memory plan weighs experts in RAM by it (q4_kv_to_ram).
+bool q4_dev_forward_tables_batched(const q4::model & m);
+
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
 
