@@ -105,6 +105,17 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   experimental above 80 units, not yet run on a real large card), and test hook `MAYA_Q4_GPU_N_SM_OVERRIDE` (test-only
   positive integer overriding the reported compute-unit count to exercise large-GPU launch paths on smaller cards;
   default unset).
+  FITQ and shared-kernel switches (what each changes for a user: `docs/qwen4moe/FITQ.md`, "Switches"; none is active
+  under `--repeatable`): `MAYA_Q4_GPU_FITQ_FAST` (default 1; 0: FITQ weights through the canonical FP32 products, the
+  two below unchanged), `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto`: the rebuilt shared kernels, on
+  for FITQ, off for GGUF), `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto`: BF16 dense matrices as 8-bit
+  group-128 rows, on for FITQ, off for GGUF; slightly different arithmetic), `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` |
+  `off` | a number, default `auto`: the MTP draft head's vocabulary prefix; the tokens do not change),
+  `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on: experts placed in VRAM by use, GGUF included,
+  with the expert profile beside the calibration store), `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default
+  `auto`: which side computes the FITQ experts held in RAM), `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` |
+  `on` | `off`, default `auto`: INT8 tensor-core products on NVIDIA compute capability 8.0 and newer after a start-up
+  self-check, the same bits).
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
   value that is not a number in range is a `WARNING - ` line and the default.
 

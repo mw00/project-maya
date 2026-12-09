@@ -825,6 +825,27 @@ Routed experts, decode (T ≤ 8):
   gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
   `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
   always stays on the canonical path.
+- FITQ and shared-kernel switches (`src/qwen4moe/q4_gpu_caps.h`, `q4_dev_backend.cpp`; user-facing table in
+  `docs/qwen4moe/FITQ.md`, "Switches"). None of them is active under `--repeatable`:
+  - `MAYA_Q4_GPU_FITQ_FAST` (default `1`; `0`: FITQ weights through the canonical FP32 products instead of the A8
+    dp4a / FP16 tensor-core path; `DENSE8` and `KERNELS2` stay as they are);
+  - `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF, which so stays
+    bit-identical to v1.2.8): the rebuilt shared kernels (BF16 decode GEMV and prompt GEMM, HC mix, attention, the
+    draft head's vocabulary prefix); their rounding can differ in the last bits from the canonical kernels;
+  - `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF): raw 2-D BF16 matrices
+    (not the token embedding or the output heads) converted at load to 8-bit group-128 rows (`T_I8G128`), half the
+    VRAM, slightly different arithmetic;
+  - `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` | `off` | `N`, default `auto`): the MTP draft head scores an adaptive prefix of
+    the vocabulary (slab-aligned to 128, widened on a miss), only with `KERNELS2` on; drafts are verified, so the
+    tokens do not change;
+  - `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on, GGUF included): routed experts placed by
+    use (`q4_dev_tiers.h`), the counts kept as `expert-profile-<quant>.bin` beside the calibration store; same bits
+    (lane parity B);
+  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default `auto`): RAM-held FITQ experts read by the device or
+    computed by the host, measured once and kept in the calibration store; same bits;
+  - `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` | `on` | `off`, default `auto`; the second follows the first
+    when unset): INT8 IMMA tensor-core products on CUDA compute capability 8.0 and newer, bit-identical to the dp4a
+    path, behind a per-device start-up self-check that falls back to dp4a when it fails.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot

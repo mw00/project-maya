@@ -11,7 +11,8 @@ model list and the Models page show it first, and it is pre-selected wherever yo
 - **One file holds the whole model.** A FITQ model is a folder with exactly one `model.fitq` and the model's small text
   files beside it (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `config.json`). The `.fitq` file
   holds the trunk, the MTP drafting layer and the n-gram table. So a FITQ quant needs no separate table file (`--ple`)
-  and no separate MTP file (`--mtp`): drafting uses the layer inside the file.
+  and can draft with the layer inside the file; where your GPU also holds it, the setup adds the GGUF quants' Q8_0
+  drafter file, which drafts better (see "What works as for the GGUF quants").
 - **How the weights are stored.** Each weight matrix is kept in a rotated basis (a fast Walsh-Hadamard transform with
   sign flips), and its values are packed with a trellis code of 2 to 6 bits a weight that decodes to 8-bit integers
   with a few integer operations and no lookup table. Rows carry their own scale. Small or sensitive matrices are kept
@@ -87,7 +88,13 @@ the GGUF quants) and the CPU.
 | Switch | What it does |
 |---|---|
 | `--repeatable` | the exact FP32 path: bit-identical tokens on every backend |
-| `MAYA_Q4_GPU_FITQ_FAST=0` | GPU: the exact path without `--repeatable` (the 8-bit fast path is the default) |
+| `MAYA_Q4_GPU_FITQ_FAST=0` | GPU: the FITQ weights' products run in the canonical 32-bit float arithmetic instead of the default 8-bit integer fast path. This is not the exact path: the 8-bit dense layers (`MAYA_Q4_GPU_DENSE8`) and the rebuilt kernels (`MAYA_Q4_GPU_KERNELS2`) stay on. Only `--repeatable` makes every part exact |
+| `MAYA_Q4_GPU_DENSE8=auto` (default) / `on` / `off` | GPU: the 16-bit (BF16) dense matrices are converted to 8-bit, in groups of 128, when the model loads: about half their VRAM, faster products. The arithmetic changes slightly, so answers can differ a little from `off`. `auto` is on for FITQ and off for the GGUF quants; `on` converts a GGUF quant's too. Never under `--repeatable` |
+| `MAYA_Q4_GPU_KERNELS2=auto` (default) / `on` / `off` | GPU: rebuilt, faster versions of the kernels FITQ shares with the GGUF quants (16-bit products in prompt reading and decoding, the hyper-connection mix, attention, the drafter's vocabulary). Their rounding can differ in the last bits from the canonical kernels. `auto` is on for FITQ and off for the GGUF quants, which so stay bit-identical to v1.2.8; `on` uses them for GGUF too. Never under `--repeatable` |
+| `MAYA_Q4_GPU_DRAFT_VOCAB=auto` (default) / `off` / `N` | MTP drafting: the drafter scores only the first token ids of the vocabulary, as many as the recent text needs, and widens when a token falls outside. `off` (or `0`) scores the whole vocabulary; a number fixes the size (rounded up to 128). Same answers either way: the model checks every draft. Active only with `MAYA_Q4_GPU_KERNELS2` on and not under `--repeatable` |
+| `MAYA_Q4_GPU_EXPERT_SWAP=auto` (default) / `on` / `off` | when not every routed expert fits in VRAM: the most used experts are kept in VRAM and swapped with RAM-held ones as use shifts, for the GGUF quants too. The counts are saved as an expert profile beside the calibration file (`<model folder>/maya-qwen4moe/expert-profile-<quant>.bin`) and read at the next start. `off` (or `0`) keeps the placement made at the start. Same answers either way; never under `--repeatable` |
+| `MAYA_Q4_FITQ_IMMA=auto` (default) / `on` / `off` | NVIDIA GPUs of compute capability 8.0 and newer: FITQ's 8-bit products on the tensor cores (integer IMMA), with the same bits as the 8-bit path without them. At the start each GPU runs a short self-check and falls back to that path when the check fails or the card is older; `on` also reports such a fallback at the start, `off` never uses them |
+| `MAYA_Q4_DENSE8_IMMA` (unset: as `MAYA_Q4_FITQ_IMMA`) / `auto` / `on` / `off` | the same for the 8-bit dense layers (`MAYA_Q4_GPU_DENSE8`) |
 | `--drafting off` | no drafting (plain decoding) |
 | `--qwen4moe-mtp q8` / `builtin` | draft with the Q8_0 drafter file / with the MTP layer inside `model.fitq` |
 | `MAYA_Q4_GPU_RAM_EXPERTS=auto` (default) / `cpu` / `gpu` | where the routed experts kept in RAM (a card too small for all of them) are computed: `auto` measures both once on your PC, keeps the faster in the calibration file and says it at the start; `cpu` and `gpu` force one side. Same answers either way |
@@ -96,5 +103,4 @@ the GGUF quants) and the CPU.
 ## Not offered
 
 Other FITQ files of Qwen4-35B-A3B (other bit rates or publishers) are not in the picker; they run through
-`--model-dir` as a model of your own. The separate drafter file in the same repo is not used: the MTP layer inside
-`model.fitq` drafts.
+`--model-dir` as a model of your own.
