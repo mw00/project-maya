@@ -1975,6 +1975,9 @@ start without it only as they do whenever experts move between the CPU lane and 
 | `MAYA_DS4_TPS_GPU_MS` | `0.27` | a streamed expert's time on the pair, ms (each member reads its half over its own link: 6.7 MB at ~26 GB/s on PCIe 4.0 x16) |
 | `MAYA_DS4_TPS_CPU_MS` | `0.26` | the CPU lane's time for one expert of one token to start with, ms; then learned from the lane's own calls |
 | `MAYA_DS4_TPS_REPORT_S` | `60` | at most this often while decoding, a `ds4 TPS:` line on stderr: requests, CPU-lane experts, how many streamed, the lane's time a call and a single-token expert |
+| `MAYA_DS4_TPS_VRAM_OVERLAP` | off (`0`) | `1`: initializes `tps_take`'s GPU-side baseline `G` to `base + n_vram_ex * ex` (counting unique VRAM-resident experts routed in the layer) instead of `0`, so the pair does not take an extra serial PCIe pull when the CPU lane can finish that expert in the shadow of the GPU's VRAM experts. Most helpful when VRAM hit rate is high (e.g., paired with `MAYA_DS4_KV_GROW=1` in #1615) and on `--parallel 2` windows |
+| `MAYA_DS4_TPS_VRAM_BASE_US` | `30` | fixed GPU VRAM-expert path floor credited when `MAYA_DS4_TPS_VRAM_OVERLAP=1`, microseconds |
+| `MAYA_DS4_TPS_VRAM_EX_US` | `6.0` | per-unique-VRAM-expert GPU time credited when `MAYA_DS4_TPS_VRAM_OVERLAP=1`, microseconds |
 
 If a member waits 5 s for a publication it gives up: that window goes without the streamed experts. The service thread
 then streams nothing more for the rest of the run and logs `MAYA_DS4_TPS: a GPU gave up waiting`.

@@ -16409,6 +16409,8 @@ struct Model::Impl {
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                uint64_t vram_bm[8] = {};
+                int n_vram_ex = 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     if (dsk || rsk)
@@ -16453,8 +16455,17 @@ struct Model::Impl {
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
                             picks.push_back({e, t * kPicks + i});
-                        } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
-                            l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
+                        } else {
+                            if (tps_vram_on && e < 512) {
+                                const uint64_t bit = 1ull << (e & 63);
+                                if ((vram_bm[e >> 6] & bit) == 0) {
+                                    vram_bm[e >> 6] |= bit;
+                                    ++n_vram_ex;
+                                }
+                            }
+                            if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
+                                l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
+                        }
                     }
                 }
                 if (rtrace != nullptr) {
@@ -16501,7 +16512,7 @@ struct Model::Impl {
                 }
                 // (MAYA_DS4_TPS) the pair's share out of the CPU lane's picks, published before the lane starts on the rest
                 const bool tps_l = tps_pulls != nullptr && (size_t) li < tps_layer.size() && tps_layer[(size_t) li] != 0;
-                const double tps_u = tps_l ? tps_take(l, picks, next, T) : 0.0;
+                const double tps_u = tps_l ? tps_take(l, picks, next, T, n_vram_ex) : 0.0;
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
@@ -16613,6 +16624,8 @@ struct Model::Impl {
     unsigned* tps_bad = nullptr;          // host-mapped: the pulls a member gave up waiting for
     bool tps_stopped = false;             // (one did: nothing streams from then on - every pull still published)
     double tps_gpu_ms = 0.27, tps_cpu_ms = 0.26, tps_report_s = 60.0;
+    bool tps_vram_on = false;
+    double tps_vram_base_ms = 0.030, tps_vram_ex_ms = 0.006;
     struct TpsStats {
         int64_t req = 0, req_cpu = 0, ex = 0, ex_gpu = 0, tok_gpu = 0, calls = 0;
         double cpu_ms = 0, units = 0;
@@ -16691,6 +16704,14 @@ struct Model::Impl {
         if (const char* g_ = ds4_env("DS4_TPS_GPU_MS")) tps_gpu_ms = std::max(0.01, std::atof(g_));
         if (const char* c_ = ds4_env("DS4_TPS_CPU_MS")) tps_cpu_ms = std::max(0.01, std::atof(c_));
         if (const char* r_ = ds4_env("DS4_TPS_REPORT_S")) tps_report_s = std::max(1.0, std::atof(r_));
+        if (const char* vo = ds4_env("DS4_TPS_VRAM_OVERLAP"); vo != nullptr && std::atoi(vo) != 0) {
+            tps_vram_on = true;
+            if (const char* vb = ds4_env("DS4_TPS_VRAM_BASE_US")) tps_vram_base_ms = std::max(0.0, std::atof(vb)) * 1e-3;
+            if (const char* ve = ds4_env("DS4_TPS_VRAM_EX_US")) tps_vram_ex_ms = std::max(0.0, std::atof(ve)) * 1e-3;
+            std::fprintf(stderr,
+                         "ds4: MAYA_DS4_TPS_VRAM_OVERLAP=1: tps_take credits GPU VRAM-expert overlap (base %.0f us + %.1f us per unique VRAM expert)\n",
+                         tps_vram_base_ms * 1e3, tps_vram_ex_ms * 1e3);
+        }
         tps_rep_t = std::chrono::steady_clock::now();
         std::fprintf(stderr,
                      "ds4: MAYA_DS4_TPS=%d: %d tensor-parallel layers hand %s of their CPU-lane experts to the pair (each "
@@ -16703,7 +16724,7 @@ struct Model::Impl {
     // out of picks, their parts' addresses into each member's pull, published (every request of the layer, streamed or
     // not: the members wait for it when their plan has a pick off VRAM).  Returns the CPU lane's share in single-token
     // experts (tps_rows_cost), for tps_note
-    double tps_take(Layer& l, std::vector<std::pair<int, int>>& picks, unsigned seq, int T) {
+    double tps_take(Layer& l, std::vector<std::pair<int, int>>& picks, unsigned seq, int T, int n_vram_ex = 0) {
         int ex[tps::kEnt], cnt[tps::kEnt], n = 0;
         for (const auto& p : picks) {
             int j = 0;
@@ -16719,7 +16740,8 @@ struct Model::Impl {
         int ord[tps::kEnt];
         for (int j = 0; j < n; ++j) ord[j] = j;
         std::sort(ord, ord + n, [&](int a, int b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : ex[a] < ex[b]; });
-        double C = 0.0, G = 0.0;
+        double C = 0.0;
+        double G = tps_vram_on ? (tps_vram_base_ms + (double) n_vram_ex * tps_vram_ex_ms) : 0.0;
         for (int j = 0; j < n; ++j) C += tps_rows_cost(cnt[j]);
         C *= tps_cpu_ms;
         int ng = 0, tg = 0;
