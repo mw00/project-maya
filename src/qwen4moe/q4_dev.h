@@ -60,6 +60,8 @@ struct q4_dev_info {
     uint64_t    smem_per_sm = 0;  // max shared memory per SM / CU, bytes
     uint64_t    smem_optin  = 0;  // max opt-in shared memory per work-group, bytes
     uint64_t    l2_bytes    = 0;  // L2 / LLC / MALL cache size, bytes (0 when unknown)
+    double      measured_bw_gbps = 0.0;  // measured streaming read bandwidth in GB/s (heterogeneous multi-GPU; 0 when unmeasured)
+    uint32_t    clock_khz        = 0;    // core boost clock in kHz (0 when unknown)
     q4_gpu_caps caps{};           // unified device capabilities and scaling switches
 };
 

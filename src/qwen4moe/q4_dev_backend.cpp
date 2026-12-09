@@ -356,9 +356,10 @@ class dev_backend final : public q4::backend {
         if (const char * e = std::getenv("MAYA_Q4_GPU_PREFILL")) {
             prefill_ = std::atoi(e);
         }
-        // graphs: enabled only when every participating device supports them. On HIP RDNA, enable by default on
-        // discrete RDNA 3+ cards (gfx11+ and not integrated), keeping RDNA 1/2 (gfx10*) and integrated APUs off
-        // unless overridden by MAYA_Q4_GPU_GRAPHS.
+        // graphs: enabled per device when that device supports them. On HIP RDNA, enable by default on discrete
+        // RDNA 3+ cards (gfx11+ and not integrated), keeping RDNA 1/2 (gfx10*) and integrated APUs off unless
+        // overridden by MAYA_Q4_GPU_GRAPHS. Keeping this per-device lets heterogeneous HIP splits (e.g. integrated
+        // APU + discrete RDNA 3) use HIP graphs on the discrete card without forcing them onto the APU.
         auto hip_graphs_default = [](const q4_dev_info & di) -> bool {
             if (di.backend != "hip" || di.arch.rfind("gfx1", 0) != 0) {
                 return true;
@@ -369,17 +370,14 @@ class dev_backend final : public q4::backend {
             return di.arch.size() >= 5 && di.arch.rfind("gfx10", 0) != 0 &&
                    di.arch[4] >= '1' && di.arch[4] <= '9';
         };
-        bool all_graphs = true;
-        for (const q4_dev_info & di : dis) {
-            all_graphs = all_graphs && di.graphs && hip_graphs_default(di);
-        }
-        graphs_ = all_graphs;
-        if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
-            bool hw_graphs = true;
-            for (const q4_dev_info & di : dis) {
-                hw_graphs = hw_graphs && di.graphs;
+        const char * graphs_env = std::getenv("MAYA_Q4_GPU_GRAPHS");
+        for (int d = 0; d < n_dev_; ++d) {
+            const q4_dev_info & di = dis[(size_t) d];
+            if (graphs_env != nullptr) {
+                parts_[(size_t) d].graphs = di.graphs && std::atoi(graphs_env) != 0;
+            } else {
+                parts_[(size_t) d].graphs = di.graphs && hip_graphs_default(di);
             }
-            graphs_ = hw_graphs && std::atoi(e) != 0;
         }
         fb_->set_fast(false);
         fb_->set_kernels2(false);
@@ -726,6 +724,9 @@ class dev_backend final : public q4::backend {
             if (lendable > 0) {
                 info_.description += "; idle prompt scratch and unused attention cache lent to experts";
             }
+        }
+        if (!split_note_.empty()) {
+            info_.description += "; " + split_note_;
         }
         if (!chunk_note_.empty()) {
             info_.description += "; " + chunk_note_;
@@ -1194,13 +1195,16 @@ class dev_backend final : public q4::backend {
         };
         try {
             int64_t done = 0;
+            bool    hip_head_synced = false;
             while (done < in.n) {
+                hip_head_synced = false;
                 const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
                 const int64_t seg_n   = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
                     wait_rec_events();
                     const bool stopped =
                         run_pipelined_segment(seq, S, in, opt, done, seg_end, pipe_mb, rows, res);
+                    hip_head_synced = true;
                     if (stopped) {
                         break;
                     }
@@ -1295,6 +1299,11 @@ class dev_backend final : public q4::backend {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
                                (size_t) (n_out * V) * sizeof(float));
+                    // On HIP, copying into pageable std::vector memory synchronously drains head_dev_.L,
+                    // which has already waited on every upstream device via copy_peer.
+                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                        hip_head_synced = true;
+                    }
                 }
                 for (size_t k = 0; k < tap_ids_.size(); ++k) {
                     const int32_t        il  = tap_ids_[k];
@@ -1315,7 +1324,13 @@ class dev_backend final : public q4::backend {
                 res.n_done = done;
                 if (n_dev_ > 1 && done < in.n) {
                     // Non-pipelined multi-GPU steps reuse rec_slots[0] and B_RES across chunks.
-                    sync_all();
+                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                if (!hip_head_synced) {
+                    ops_->sync(parts_[(size_t) head_dev_].L);
+                }
+            } else {
+                sync_all();
+            }
                 }
                 if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
@@ -1325,7 +1340,13 @@ class dev_backend final : public q4::backend {
                     break;
                 }
             }
-            sync_all();
+            if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                if (!hip_head_synced) {
+                    ops_->sync(parts_[(size_t) head_dev_].L);
+                }
+            } else {
+                sync_all();
+            }
         } catch (...) {
             for (const q4::restore_point & r : res.snaps) {
                 rp_free(r.id);
@@ -1732,11 +1753,13 @@ class dev_backend final : public q4::backend {
         uint64_t              kraw_need = 0;
         std::vector<uint8_t *> rec_slots;
         std::vector<float *>   hop_in;
+        std::vector<float *>   hop_out;
         float *               abl_dev = nullptr;
         std::vector<void *>   allocs;
         uint64_t              alloc_bytes = 0;
         std::vector<void *>   taps_dev;
         std::map<uint64_t, int> graphs_map;
+        bool                  graphs = false;
         uint64_t              pages_ver = ~(uint64_t) 0;
         // a second, small set of scratch for steps of up to q4_sel_log_rows inputs (lending: the full set is then
         // idle between prompt chunks); small_i32 / t_small are what run with it (small_scope swaps them in)
@@ -1857,6 +1880,9 @@ class dev_backend final : public q4::backend {
         if (d > 0 && hop_cap_ > 0) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
+        if (d + 1 < n_dev_ && hop_cap_ > 0 && parts_[(size_t) d].di.backend == "hip") {
+            fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+        }
         const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
         for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
             fixed += 4 * x + 256;
@@ -1890,6 +1916,9 @@ class dev_backend final : public q4::backend {
                   (pt.has_attn ? 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx : 0) + 4 * T * k0 +
                   (pt.has_head ? 4 * std::min<uint64_t>(64, T) * hp.n_vocab : 0);
         if (pt.dev > 0 && hop_cap_ > 0) {
+            n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+        }
+        if (pt.dev + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(pt.di);
@@ -2365,6 +2394,7 @@ class dev_backend final : public q4::backend {
         // for this model is read for the first placement and written back when the backend closes. It lives beside
         // the calibration store, under the name the setup gives it (tools/qwen4moe_cal.py profile_path).
         swap_on_ = expert_swap_wanted();
+        split_note_.clear();
         use_note_.clear();
         kv_lend_ver_ = ~(uint64_t) 0;
         bool own_profile = false;  // the profile is the one kept beside the store (not one named in the environment)
@@ -2479,20 +2509,200 @@ class dev_backend final : public q4::backend {
                         }
                     }
                 }
+                std::string hetero_split_note;
                 if (even_fits) {
                     layer_counts = std::move(even_counts);
                 } else {
-                    wo0.split.resize((size_t) n_dev_, 1.0f);
-                    for (int d = 0; d < n_dev_; ++d) {
-                        const uint64_t u        = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
-                        const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
-                        const uint64_t room     = sub0(u, overhead);
-                        wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
+                    // On heterogeneous HIP multi-GPU setups, weight the layer split by each GPU's measured memory
+                    // bandwidth and compute units (rather than free memory, which overloads large-RAM integrated APUs
+                    // and leaves fast discrete GPUs mostly idle), then cap each device to its VRAM-resident capacity
+                    // when another GPU has free room and align boundaries so full-attention layers sit on the faster GPU.
+                    bool                use_speed = (dis[0].backend == "hip" && !same_dev);
+                    std::vector<double> spd((size_t) n_dev_, 0.0);
+                    for (int d = 0; d < n_dev_ && use_speed; ++d) {
+                        const double bw = dis[(size_t) d].measured_bw_gbps > 0.0
+                                              ? dis[(size_t) d].measured_bw_gbps
+                                              : (double) dis[(size_t) d].caps.mem_bw_gbps;
+                        if (bw <= 0.0) {
+                            use_speed = false;
+                            break;
+                        }
+                        const double cu  = (double) std::max(1, dis[(size_t) d].caps.hw_n_cu);
+                        const double clk = dis[(size_t) d].clock_khz > 0 ? (double) dis[(size_t) d].clock_khz : 2000000.0;
+                        spd[(size_t) d]  = std::pow(bw, 0.65) * std::pow(cu * clk, 0.35);
                     }
-                    const q4w_plan p_split = q4w_make_plan(m_, wo0);
-                    for (uint32_t il = 0; il < hp.n_layer; ++il) {
-                        ++layer_counts[(size_t) p_split.layer_dev[il]];
+                    if (use_speed) {
+                        std::vector<uint64_t> u_dev((size_t) n_dev_, 0);
+                        for (int d = 0; d < n_dev_; ++d) {
+                            u_dev[(size_t) d] =
+                                q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                        }
+                        auto dev_range_need = [&](int d, int32_t il0, int32_t il1) -> uint64_t {
+                            const bool has_head_d = (d == head_dev_);
+                            const bool has_mtp_d  = mtp_ && has_head_d;
+                            bool       has_attn_d = has_mtp_d;
+                            uint64_t   kraw_d     = 0;
+                            uint64_t   w_d        = has_head_d ? head_mtp : 0;
+                            for (int32_t il = il0; il < il1; ++il) {
+                                w_d += lbytes[(size_t) il];
+                                if (!hp.is_recr[(size_t) il]) {
+                                    has_attn_d = true;
+                                    if (hp.is_qsa((uint32_t) il)) {
+                                        kraw_d = align_up(kraw_d + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+                                    }
+                                }
+                            }
+                            if (has_mtp_d && hp.n_layer < hp.is_recr.size() && !hp.is_recr[hp.n_layer] &&
+                                hp.is_qsa(hp.n_layer)) {
+                                kraw_d = align_up(kraw_d + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+                            }
+                            const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
+                            const q4_kv_layout    kl_d = q4_plan_kv(hp, il0, il1, has_mtp_d, kv_type_);
+                            const uint64_t        kv_d =
+                                has_attn_d ? kl_d.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+                            const uint64_t win_d = win_cap_ >= 2 ? sl_d.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
+                            const uint64_t attn_meta =
+                                has_attn_d ? (4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
+                                              12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx)
+                                           : 0;
+                            return dev_base_fixed(d, lay.bytes) + sl_d.slot_bytes * (uint64_t) n_s_ + win_d + kv_d +
+                                   attn_meta + align_up(kraw_d, 256) * (uint64_t) n_s_ + w_d;
+                        };
+                        double spd_sum = 0.0;
+                        for (double s : spd) {
+                            spd_sum += s;
+                        }
+                        std::vector<int>    cnt((size_t) n_dev_, 0);
+                        std::vector<double> rem_frac((size_t) n_dev_, 0.0);
+                        int                 assigned = 0;
+                        for (int d = 0; d < n_dev_; ++d) {
+                            const double exact = (double) hp.n_layer * spd[(size_t) d] / spd_sum;
+                            cnt[(size_t) d]    = (int) std::floor(exact);
+                            rem_frac[(size_t) d] = exact - (double) cnt[(size_t) d];
+                            assigned += cnt[(size_t) d];
+                        }
+                        while (assigned < (int) hp.n_layer) {
+                            int best_d = 0;
+                            for (int d = 1; d < n_dev_; ++d) {
+                                if (rem_frac[(size_t) d] > rem_frac[(size_t) best_d]) {
+                                    best_d = d;
+                                }
+                            }
+                            ++cnt[(size_t) best_d];
+                            rem_frac[(size_t) best_d] = -1.0;
+                            ++assigned;
+                        }
+                        auto compute_starts = [&](const std::vector<int> & c, std::vector<int32_t> & lo,
+                                                  std::vector<int32_t> & hi) {
+                            lo.resize((size_t) n_dev_);
+                            hi.resize((size_t) n_dev_);
+                            int32_t cur = 0;
+                            for (int d = 0; d < n_dev_; ++d) {
+                                lo[(size_t) d] = cur;
+                                cur += c[(size_t) d];
+                                hi[(size_t) d] = cur;
+                            }
+                        };
+                        // Cap any device whose speed-weighted share would spill experts out of VRAM when another GPU
+                        // still has free VRAM room to absorb those layers without spilling.
+                        for (uint32_t step = 0; step < hp.n_layer; ++step) {
+                            std::vector<int32_t> lo, hi;
+                            compute_starts(cnt, lo, hi);
+                            int over_d = -1;
+                            for (int d = 0; d < n_dev_; ++d) {
+                                if (cnt[(size_t) d] > 0 &&
+                                    dev_range_need(d, lo[(size_t) d], hi[(size_t) d]) > u_dev[(size_t) d]) {
+                                    over_d = d;
+                                    break;
+                                }
+                            }
+                            if (over_d < 0) {
+                                break;
+                            }
+                            int    recv_d   = -1;
+                            double recv_spd = -1.0;
+                            for (int d2 = 0; d2 < n_dev_; ++d2) {
+                                if (d2 == over_d) {
+                                    continue;
+                                }
+                                std::vector<int> cand = cnt;
+                                --cand[(size_t) over_d];
+                                ++cand[(size_t) d2];
+                                std::vector<int32_t> clo, chi;
+                                compute_starts(cand, clo, chi);
+                                bool ok = true;
+                                for (int k = 0; k < n_dev_; ++k) {
+                                    if (k == over_d) {
+                                        continue;
+                                    }
+                                    if (dev_range_need(k, clo[(size_t) k], chi[(size_t) k]) > u_dev[(size_t) k]) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (ok && spd[(size_t) d2] > recv_spd) {
+                                    recv_d   = d2;
+                                    recv_spd = spd[(size_t) d2];
+                                }
+                            }
+                            if (recv_d < 0) {
+                                break;
+                            }
+                            --cnt[(size_t) over_d];
+                            ++cnt[(size_t) recv_d];
+                        }
+                        // Align each heterogeneous boundary so a full-attention layer right at the edge sits on the
+                        // faster GPU whenever it fits cleanly in that GPU's VRAM budget.
+                        {
+                            std::vector<int32_t> lo, hi;
+                            compute_starts(cnt, lo, hi);
+                            for (int d = 0; d + 1 < n_dev_; ++d) {
+                                const int32_t cut = hi[(size_t) d];
+                                if (spd[(size_t) (d + 1)] > 1.35 * spd[(size_t) d] && cnt[(size_t) d] > 1 && cut > 0 &&
+                                    !hp.is_recr[(size_t) (cut - 1)]) {
+                                    if (dev_range_need(d + 1, cut - 1, hi[(size_t) (d + 1)]) <= u_dev[(size_t) (d + 1)]) {
+                                        --cnt[(size_t) d];
+                                        ++cnt[(size_t) (d + 1)];
+                                        compute_starts(cnt, lo, hi);
+                                    }
+                                } else if (spd[(size_t) d] > 1.35 * spd[(size_t) (d + 1)] && cnt[(size_t) (d + 1)] > 1 &&
+                                           cut < (int32_t) hp.n_layer && !hp.is_recr[(size_t) cut]) {
+                                    if (dev_range_need(d, lo[(size_t) d], cut + 1) <= u_dev[(size_t) d]) {
+                                        ++cnt[(size_t) d];
+                                        --cnt[(size_t) (d + 1)];
+                                        compute_starts(cnt, lo, hi);
+                                    }
+                                }
+                            }
+                        }
+                        layer_counts = std::move(cnt);
+                        hetero_split_note = "speed-weighted layer split (";
+                        for (int d = 0; d < n_dev_; ++d) {
+                            if (d > 0) {
+                                hetero_split_note += ", ";
+                            }
+                            char b[64];
+                            std::snprintf(b, sizeof b, "dev %d: %.0f GB/s -> %dL", d, dis[(size_t) d].measured_bw_gbps,
+                                          layer_counts[(size_t) d]);
+                            hetero_split_note += b;
+                        }
+                        hetero_split_note += ")";
+                    } else {
+                        wo0.split.resize((size_t) n_dev_, 1.0f);
+                        for (int d = 0; d < n_dev_; ++d) {
+                            const uint64_t u        = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                            const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
+                            const uint64_t room     = sub0(u, overhead);
+                            wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
+                        }
+                        const q4w_plan p_split = q4w_make_plan(m_, wo0);
+                        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                            ++layer_counts[(size_t) p_split.layer_dev[il]];
+                        }
                     }
+                }
+                if (!hetero_split_note.empty()) {
+                    split_note_ = std::move(hetero_split_note);
                 }
             }
         }
@@ -2707,6 +2917,13 @@ class dev_backend final : public q4::backend {
                     pt.hop_in[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop buffer"));
                 }
             }
+            if (d + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
+                const uint64_t hop_b = (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+                pt.hop_out.resize((size_t) pipe_slots_, nullptr);
+                for (int s = 0; s < pipe_slots_; ++s) {
+                    pt.hop_out[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop send buffer"));
+                }
+            }
 
             const uint64_t b_state = pt.sl.slot_bytes * (uint64_t) n_s_;
             pt.f.state             = static_cast<uint8_t *>(take(pt, b_state, "the sequences' state"));
@@ -2848,6 +3065,7 @@ class dev_backend final : public q4::backend {
             pt.alloc_bytes = 0;
             pt.rec_slots.clear();
             pt.hop_in.clear();
+            pt.hop_out.clear();
             pt.f         = q4_fwd();
             pt.small_buf.clear();
             pt.small_i32   = nullptr;
@@ -3918,7 +4136,7 @@ class dev_backend final : public q4::backend {
             spare_scratch_out(pt, st.T);
         }
         small_scope scratch(pt, small);
-        if (!graphs_ || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
+        if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             return;
         }
@@ -4035,6 +4253,8 @@ class dev_backend final : public q4::backend {
             rows.resize((size_t) V);
         }
 
+        const bool async_hop = (parts_[0].di.backend == "hip" && !parts_[0].hop_out.empty());
+
         // Launch worker threads for stages d = 1 .. N-1; main thread drives stage 0 + step building.
         std::vector<std::thread> workers;
         workers.reserve((size_t) (N - 1));
@@ -4055,30 +4275,52 @@ class dev_backend final : public q4::backend {
                         }
                         chunk_rec & ch = chunks[(size_t) k];
                         const int   s  = ch.s;
-                        // Upload step record on this device's copy queue while waiting on the upstream hop event.
-                        const q4_launch lc{d, q4_queue_copy};
-                        upload_step_record(pt, ch.st, host_rec(s), lc, pt.rec_slots[(size_t) s]);
-                        const int ev_up = ops_->event_record(lc);
-
-                        const int ev_h = ch.ev_hop[(size_t) d];
-                        ch.ev_hop[(size_t) d] = -1;
-                        if (ev_h >= 0) {
-                            ops_->event_wait(pt.L, ev_h);
-                            ops_->event_free(ev_h);
-                        }
                         const size_t hop_bytes = (size_t) (ch.T * D) * sizeof(float);
-                        ops_->copy(pt.L, q4_dev_forward_res(pt.f), pt.hop_in[(size_t) s], hop_bytes);
-                        ops_->event_wait(pt.L, ev_up);
-                        ops_->event_free(ev_up);
+                        const q4_launch lc{d, q4_queue_copy};
+                        if (async_hop) {
+                            // Overlap upstream peer DMA onto this device's copy queue with both upstream and local
+                            // compute streams; a single copy-queue event synchronizes both record upload and hop DMA.
+                            upload_step_record(pt, ch.st, host_rec(s), lc, pt.rec_slots[(size_t) s]);
+                            const int ev_h = ch.ev_hop[(size_t) d];
+                            ch.ev_hop[(size_t) d] = -1;
+                            if (ev_h >= 0) {
+                                ops_->event_wait(lc, ev_h);
+                                ops_->event_free(ev_h);
+                            }
+                            ops_->copy(lc, pt.hop_in[(size_t) s], parts_[(size_t) (d - 1)].hop_out[(size_t) s],
+                                       hop_bytes);
+                            const int ev_in = ops_->event_record(lc);
+                            ops_->event_wait(pt.L, ev_in);
+                            ops_->event_free(ev_in);
+                            ops_->copy(pt.L, q4_dev_forward_res(pt.f), pt.hop_in[(size_t) s], hop_bytes);
+                        } else {
+                            // Upload step record on this device's copy queue while waiting on the upstream hop event.
+                            upload_step_record(pt, ch.st, host_rec(s), lc, pt.rec_slots[(size_t) s]);
+                            const int ev_up = ops_->event_record(lc);
+
+                            const int ev_h = ch.ev_hop[(size_t) d];
+                            ch.ev_hop[(size_t) d] = -1;
+                            if (ev_h >= 0) {
+                                ops_->event_wait(pt.L, ev_h);
+                                ops_->event_free(ev_h);
+                            }
+                            ops_->copy(pt.L, q4_dev_forward_res(pt.f), pt.hop_in[(size_t) s], hop_bytes);
+                            ops_->event_wait(pt.L, ev_up);
+                            ops_->event_free(ev_up);
+                        }
 
                         pt.f.rec = pt.rec_slots[(size_t) s];
                         pipe_step_prep(pt, ch.st.T);
                         q4_dev_forward_step(pt.f, ch.st);
 
                         if (d + 1 < N) {
-                            // Copy residual into next device's hop_in[s] on THIS device's compute queue (UVA P2P/staged).
-                            ops_->copy(pt.L, parts_[(size_t) (d + 1)].hop_in[(size_t) s],
-                                       q4_dev_forward_res(pt.f), hop_bytes);
+                            if (async_hop) {
+                                ops_->copy(pt.L, pt.hop_out[(size_t) s], q4_dev_forward_res(pt.f), hop_bytes);
+                            } else {
+                                // Copy residual into next device's hop_in[s] on THIS device's compute queue (UVA P2P/staged).
+                                ops_->copy(pt.L, parts_[(size_t) (d + 1)].hop_in[(size_t) s],
+                                           q4_dev_forward_res(pt.f), hop_bytes);
+                            }
                             ch.ev_hop[(size_t) (d + 1)] = ops_->event_record(pt.L);
                             {
                                 std::lock_guard<std::mutex> lk(mu);
@@ -4205,7 +4447,11 @@ class dev_backend final : public q4::backend {
                 q4_dev_forward_step(parts_[0].f, st);
 
                 const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
-                ops_->copy(parts_[0].L, parts_[1].hop_in[(size_t) s], q4_dev_forward_res(parts_[0].f), hop_bytes);
+                if (async_hop) {
+                    ops_->copy(parts_[0].L, parts_[0].hop_out[(size_t) s], q4_dev_forward_res(parts_[0].f), hop_bytes);
+                } else {
+                    ops_->copy(parts_[0].L, parts_[1].hop_in[(size_t) s], q4_dev_forward_res(parts_[0].f), hop_bytes);
+                }
                 ch.ev_hop[1] = ops_->event_record(parts_[0].L);
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -4387,7 +4633,7 @@ class dev_backend final : public q4::backend {
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
         const bool host_lane = lane_step(hp_dev, st.T, 1);
         small_scope scratch(hp_dev, true);  // a draft step is a short step
-        if (!graphs_ || hp_dev.f.host_sel || host_lane) {
+        if (!hp_dev.graphs || hp_dev.f.host_sel || host_lane) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return;
         }
@@ -4515,7 +4761,9 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
-        if ((pt.dev == 0 || pt.has_mtp) && lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
+        const bool mtp_own_embd = n_dev_ > 1 && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0;
+        const bool need_embd    = pt.dev == 0 || (pt.has_mtp && !mtp_own_embd);
+        if (need_embd && lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
             ops_->copy(l, dst + st.off_embd, rec + st.off_embd,
                        (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
         }
@@ -4645,8 +4893,8 @@ class dev_backend final : public q4::backend {
     bool                             mtp_head_prefix_ok_ = false;
     int32_t                          draft_vocab_env_    = -1;
     std::vector<uint8_t>             tok_is_normal_;
-    bool                             graphs_    = false;
     bool                             has_steer_ = false;
+    std::string                      split_note_;
     std::vector<int>                 manual_counts_;
     std::vector<dev_part>            parts_;
     uint64_t                         total_slot_bytes_ = 0;
