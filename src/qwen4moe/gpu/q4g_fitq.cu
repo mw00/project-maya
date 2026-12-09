@@ -342,10 +342,63 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_imma_mv_nt) q4g_fitq_imma_mv_entry(con
     q4k_fitq_imma_mv<q4k_fitq_imma_mv_nt, TN>(q4_item(), lds, a);
 }
 
-template <int NT, int BN>
+template <int NT, int BN, bool STAGE_COOP, bool SWZ_C, bool SHARED_X>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_fitq_imma_gemm_entry(const q4a_fitq_imma_gemm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_fitq_imma_gemm<NT, BN>(q4_item(), lds, a);
+    q4k_fitq_imma_gemm<NT, BN, STAGE_COOP, SWZ_C, SHARED_X>(q4_item(), lds, a);
+}
+
+// Temporary A/B switches for the three FITQ IMMA prompt changes (defaults: PF_UP=0, STAGE_A=0, SWZ_C=1).
+bool q4g_fitq_imma_parse_bool(const char * e, bool def_val) {
+    if (e == nullptr || *e == '\0') {
+        return def_val;
+    }
+    if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) {
+        return false;
+    }
+    if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) {
+        return true;
+    }
+    return def_val;
+}
+
+[[maybe_unused]] bool q4g_fitq_imma_pf_up_enabled() {
+    return q4g_fitq_imma_parse_bool(std::getenv("MAYA_Q4_FITQ_IMMA_PF_UP"), false);
+}
+
+bool q4g_fitq_imma_stage_coop_enabled() {
+    return q4g_fitq_imma_parse_bool(std::getenv("MAYA_Q4_FITQ_IMMA_STAGE_A"), false);
+}
+
+bool q4g_fitq_imma_swz_c_enabled() {
+    return q4g_fitq_imma_parse_bool(std::getenv("MAYA_Q4_FITQ_IMMA_SWZ_C"), true);
+}
+
+using q4g_fitq_imma_gemm_fn_t = void (*)(const q4a_fitq_imma_gemm);
+
+q4g_fitq_imma_gemm_fn_t q4g_fitq_imma_gemm_fn(int32_t bn, bool stage_coop, bool swz_c, bool shared_x) {
+    if (bn == 128) {
+        if (stage_coop) {
+            return swz_c ? &q4g_fitq_imma_gemm_entry<256, 128, true, true, false>
+                         : &q4g_fitq_imma_gemm_entry<256, 128, true, false, false>;
+        }
+        return swz_c ? &q4g_fitq_imma_gemm_entry<256, 128, false, true, false>
+                     : &q4g_fitq_imma_gemm_entry<256, 128, false, false, false>;
+    }
+    if (shared_x) {
+        if (stage_coop) {
+            return swz_c ? &q4g_fitq_imma_gemm_entry<128, 64, true, true, true>
+                         : &q4g_fitq_imma_gemm_entry<128, 64, true, false, true>;
+        }
+        return swz_c ? &q4g_fitq_imma_gemm_entry<128, 64, false, true, true>
+                     : &q4g_fitq_imma_gemm_entry<128, 64, false, false, true>;
+    }
+    if (stage_coop) {
+        return swz_c ? &q4g_fitq_imma_gemm_entry<128, 64, true, true, false>
+                     : &q4g_fitq_imma_gemm_entry<128, 64, true, false, false>;
+    }
+    return swz_c ? &q4g_fitq_imma_gemm_entry<128, 64, false, true, false>
+                 : &q4g_fitq_imma_gemm_entry<128, 64, false, false, false>;
 }
 
 enum class q4g_fitq_imma_mode : int { auto_mode = 0, off = 1, on = 2, force_unchecked = 3 };
@@ -389,13 +442,20 @@ bool q4g_fitq_imma_hw_capable() {
     static q4g_cuda_cap_cache cap_group;
     static q4g_cuda_cap_cache cap_mv1;
     static q4g_cuda_cap_cache cap_mv2;
-    static q4g_cuda_cap_cache cap_gemm64;
-    static q4g_cuda_cap_cache cap_gemm128;
+    static q4g_cuda_cap_cache cap_gemm64[4];
+    static q4g_cuda_cap_cache cap_gemm64_sx[4];
+    static q4g_cuda_cap_cache cap_gemm128[4];
+    const bool                stage_coop = q4g_fitq_imma_stage_coop_enabled();
+    const bool                swz_c      = q4g_fitq_imma_swz_c_enabled();
+    const int                 idx        = (stage_coop ? 2 : 0) | (swz_c ? 1 : 0);
     return cap_group.query(&q4g_fitq_imma_group_entry, 80, 0) &&
            cap_mv1.query(&q4g_fitq_imma_mv_entry<1>, 80, q4k_fitq_imma_mv_lds(1)) &&
            cap_mv2.query(&q4g_fitq_imma_mv_entry<2>, 80, q4k_fitq_imma_mv_lds(2)) &&
-           cap_gemm64.query(&q4g_fitq_imma_gemm_entry<128, 64>, 80, q4k_fitq_imma_gemm_lds(64)) &&
-           cap_gemm128.query(&q4g_fitq_imma_gemm_entry<256, 128>, 80, q4k_fitq_imma_gemm_lds(128));
+           cap_gemm64[idx].query(q4g_fitq_imma_gemm_fn(64, stage_coop, swz_c, false), 80, q4k_fitq_imma_gemm_lds(64)) &&
+           cap_gemm64_sx[idx].query(q4g_fitq_imma_gemm_fn(64, stage_coop, swz_c, true), 80,
+                                    q4k_fitq_imma_gemm_lds(64)) &&
+           cap_gemm128[idx].query(q4g_fitq_imma_gemm_fn(128, stage_coop, swz_c, false), 80,
+                                  q4k_fitq_imma_gemm_lds(128));
 #    else
     return true;
 #    endif
@@ -413,7 +473,8 @@ q4g_fitq_imma_selfcheck_cache & q4g_fitq_imma_sc_cache() {
 
 q4k_imma_chk::imma_chk_status q4g_fitq_imma_run_selfcheck(bool inject_fault = false, bool record_cache = true,
                                                           q4k_imma_chk::imma_selftest_coverage * out_cov = nullptr,
-                                                          bool loud_on_fail = false, bool inject_alloc_fail = false) {
+                                                          bool loud_on_fail = false, bool inject_alloc_fail = false,
+                                                          int stage_coop_ovr = -1, int swz_c_ovr = -1) {
     int dev = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
         return q4k_imma_chk::imma_chk_status::mismatch_or_err;
@@ -448,16 +509,16 @@ q4k_imma_chk::imma_chk_status q4g_fitq_imma_run_selfcheck(bool inject_fault = fa
         }
         return Q4G(GetLastError)() == Q4G(Success);
     };
-    auto lgm = [](const q4a_fitq_imma_gemm & a, int32_t bn, dim3 grid) -> bool {
+    const bool eff_stage_coop =
+        (stage_coop_ovr >= 0) ? (stage_coop_ovr != 0) : q4g_fitq_imma_stage_coop_enabled();
+    const bool eff_swz_c = (swz_c_ovr >= 0) ? (swz_c_ovr != 0) : q4g_fitq_imma_swz_c_enabled();
+    auto lgm = [eff_stage_coop, eff_swz_c](const q4a_fitq_imma_gemm & a, int32_t bn, dim3 grid) -> bool {
         q4g_fitq_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
-        const size_t lds = q4k_fitq_imma_gemm_lds(bn);
-        if (bn == 128) {
-            auto * k = &q4g_fitq_imma_gemm_entry<256, 128>;
-            Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm128_nt), lds, nullptr, a);
-        } else {
-            auto * k = &q4g_fitq_imma_gemm_entry<128, 64>;
-            Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm64_nt), lds, nullptr, a);
-        }
+        const size_t lds      = q4k_fitq_imma_gemm_lds(bn);
+        const bool   shared_x = (bn != 128) && (a.grouped != 0) && (a.k0_div > 0) && (a.mm.cols != nullptr);
+        auto *       k        = q4g_fitq_imma_gemm_fn(bn, eff_stage_coop, eff_swz_c, shared_x);
+        const dim3   nt((unsigned) (bn == 128 ? q4k_fitq_imma_gemm128_nt : q4k_fitq_imma_gemm64_nt));
+        Q4_LAUNCH(k, grid, nt, lds, nullptr, a);
         return Q4G(GetLastError)() == Q4G(Success);
     };
     std::string                         why;
@@ -595,14 +656,13 @@ void q4g_fitq_launch_imma_mv(q4g_stream_t s, const q4a_fitq_imma_mv & arg, int32
 
 void q4g_fitq_launch_imma_gemm(q4g_stream_t s, const q4a_fitq_imma_gemm & arg, int32_t bn, dim3 grid) {
     q4g_fitq_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
-    const size_t lds = q4k_fitq_imma_gemm_lds(bn);
-    if (bn == 128) {
-        auto * k = &q4g_fitq_imma_gemm_entry<256, 128>;
-        Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm128_nt), lds, s, arg);
-    } else {
-        auto * k = &q4g_fitq_imma_gemm_entry<128, 64>;
-        Q4_LAUNCH(k, grid, dim3((unsigned) q4k_fitq_imma_gemm64_nt), lds, s, arg);
-    }
+    const size_t lds        = q4k_fitq_imma_gemm_lds(bn);
+    const bool   stage_coop = q4g_fitq_imma_stage_coop_enabled();
+    const bool   swz_c      = q4g_fitq_imma_swz_c_enabled();
+    const bool   shared_x   = (bn != 128) && (arg.grouped != 0) && (arg.k0_div > 0) && (arg.mm.cols != nullptr);
+    auto *       k          = q4g_fitq_imma_gemm_fn(bn, stage_coop, swz_c, shared_x);
+    const dim3   nt((unsigned) (bn == 128 ? q4k_fitq_imma_gemm128_nt : q4k_fitq_imma_gemm64_nt));
+    Q4_LAUNCH(k, grid, nt, lds, s, arg);
     q4g_fitq_check_err("fitq_imma_gemm");
 }
 
@@ -2763,7 +2823,11 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
     const int32_t nff     = a.n_ff;
     const int32_t rot_out = w.fitq_rot_out > 1 ? w.fitq_rot_out : 1;
 #        if Q4K_FITQ_IMMA_HOST_ENABLED
-    const bool use_imma_pf = q4g_fitq_has_imma(s, caps) && N == 2 * nff && (K & 15) == 0 && rot_out <= 128 &&
+    const bool has_imma = q4g_fitq_has_imma(s, caps);
+    if (has_imma && !q4g_fitq_imma_pf_up_enabled()) {
+        return false;
+    }
+    const bool use_imma_pf = has_imma && N == 2 * nff && (K & 15) == 0 && rot_out <= 128 &&
                              ((rot_out & (rot_out - 1)) == 0);
 #        else
     const bool use_imma_pf = false;
@@ -2999,11 +3063,17 @@ void q4g_fitq_check() {
 #endif
 #if Q4K_FITQ_IMMA_HOST_ENABLED
     if (q4g_fitq_imma_hw_capable()) {
+        const bool stage_coop = q4g_fitq_imma_stage_coop_enabled();
+        const bool swz_c      = q4g_fitq_imma_swz_c_enabled();
         q4g_check_kernel(&q4g_fitq_imma_group_entry, q4k_fitq_imma_group_nt, "q4g_fitq_imma_group");
         q4g_check_kernel(&q4g_fitq_imma_mv_entry<1>, q4k_fitq_imma_mv_nt, "q4g_fitq_imma_mv<1>");
         q4g_check_kernel(&q4g_fitq_imma_mv_entry<2>, q4k_fitq_imma_mv_nt, "q4g_fitq_imma_mv<2>");
-        q4g_check_kernel(&q4g_fitq_imma_gemm_entry<128, 64>, q4k_fitq_imma_gemm64_nt, "q4g_fitq_imma_gemm<128,64>");
-        q4g_check_kernel(&q4g_fitq_imma_gemm_entry<256, 128>, q4k_fitq_imma_gemm128_nt, "q4g_fitq_imma_gemm<256,128>");
+        q4g_check_kernel(q4g_fitq_imma_gemm_fn(64, stage_coop, swz_c, false), q4k_fitq_imma_gemm64_nt,
+                         "q4g_fitq_imma_gemm<128,64>");
+        q4g_check_kernel(q4g_fitq_imma_gemm_fn(64, stage_coop, swz_c, true), q4k_fitq_imma_gemm64_nt,
+                         "q4g_fitq_imma_gemm<128,64,sx>");
+        q4g_check_kernel(q4g_fitq_imma_gemm_fn(128, stage_coop, swz_c, false), q4k_fitq_imma_gemm128_nt,
+                         "q4g_fitq_imma_gemm<256,128>");
     }
     // Note: Do NOT run the IMMA self-check here; q4g_fitq_check() runs for every model including GGUF.
     // The self-check runs only from q4g_fitq_prepare_imma() inside reserve_fitq() when a FITQ model is loaded.

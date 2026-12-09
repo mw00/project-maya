@@ -1349,6 +1349,14 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
               "force_unchecked -> force_unchecked in test builds");
     Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked", false) == q4g_fitq_imma_mode::auto_mode,
               "force_unchecked -> auto in release builds");
+    Q4T_CHECK(!q4g_fitq_imma_parse_bool(nullptr, false) && q4g_fitq_imma_parse_bool(nullptr, true),
+              "bool switch null keeps default");
+    Q4T_CHECK(q4g_fitq_imma_parse_bool("1", false) && q4g_fitq_imma_parse_bool("on", false) &&
+                  !q4g_fitq_imma_parse_bool("0", true) && !q4g_fitq_imma_parse_bool("off", true),
+              "bool switch parses 0/1/off/on");
+    Q4T_CHECK(!q4g_fitq_imma_pf_up_enabled(), "default MAYA_Q4_FITQ_IMMA_PF_UP is off");
+    Q4T_CHECK(!q4g_fitq_imma_stage_coop_enabled(), "default MAYA_Q4_FITQ_IMMA_STAGE_A is off (TPT=4)");
+    Q4T_CHECK(q4g_fitq_imma_swz_c_enabled(), "default MAYA_Q4_FITQ_IMMA_SWZ_C is on");
 
     // 2) Full start-up self-check + declarative coverage-enforcement guard:
     //    Fails immediately if ANY dispatchable (kernel, mode, code) or shape/feature class has no self-check case.
@@ -1385,6 +1393,19 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
         auto drop_rot = cov;
         drop_rot.rot_out_mask &= (uint8_t) ~q4k_imma_chk::imma_cov_rot_bit(32);
         Q4T_CHECK(!drop_rot.complete(), "coverage guard must fail if a rot_out size is missing");
+    }
+
+    // 2b) Verify all other A/B prompt switch combinations (STAGE_A x SWZ_C, covering both SHARED_X=0 and 1).
+    for (int sc = 0; sc <= 1; ++sc) {
+        for (int swz = 0; swz <= 1; ++swz) {
+            if (sc == 0 && swz == 1) {
+                continue;  // already verified above as default
+            }
+            const q4k_imma_chk::imma_chk_status st_ab =
+                q4g_fitq_imma_run_selfcheck(false, false, nullptr, false, false, sc, swz);
+            Q4T_CHECK(st_ab == q4k_imma_chk::imma_chk_status::passed,
+                      "every A/B prompt switch combination must pass the full IMMA self-check bit-exact");
+        }
     }
 
     // 3) Once-per-device caching + dev_caps fast path: second prepare must launch ZERO additional kernels.
