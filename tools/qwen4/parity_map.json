@@ -614,6 +614,7 @@
     "setting:MAYA_GLM_RAM_*",
     "setting:MAYA_GLM_PIN_ROOM_MB",
     "setting:MAYA_EXPERT_RAM_GB",
+    "setting:MAYA_EXPERT_HEADROOM_GB",
     "setting:DS4_RAM_MARGIN_GB",
     "setting:DS4_REQUIRE_ALL_RAM",
     "setting:MAYA_DS4_PIN_*",
