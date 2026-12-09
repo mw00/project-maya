@@ -808,7 +808,9 @@ the turn token itself.
     template), every choice decodes them greedily, 48 tokens each; the fastest wins when it is at least 5% faster than
     `off`, and is written to the cal-file (`measuring this PC once, before the first answer: drafting (...)`,
     `measuring this PC: <i> of <n> choices done in <s> s - about <r> s more`, `measured this PC once in <n> s:
-    drafting - <choice> (...)`). A choice whose greedy tokens differ from `off`'s turns drafting off (a WARNING).
+    drafting - <choice> (...)`). A choice whose greedy tokens differ from plain decoding on its own backend turns
+    drafting off (a WARNING): `off`'s for lookup, a plain pass on the backend made with the MTP block for the MTP
+    choices (that backend can place fewer experts in VRAM, so its plain answer can differ from `off`'s).
     Without requests: the backend's default, `off` on the CPU reference (a GPU backend: the MTP block on a model
     with one). The server sends them (1.2, `child_env`): QWEN4_DRAFT_QS (a code request, an explanation, a plain
     one) rendered in the model's own chat template with thinking off and tokenized by its own vocabulary, into
