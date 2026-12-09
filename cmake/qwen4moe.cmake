@@ -674,6 +674,12 @@ if(MAYA_QWEN4MOE)
   # with -fsycl at sub-groups 16 and 32 (q4_sycl_test_<name>_sg<SG>) when MAYA_ENABLE_SYCL is on; it runs on the device
   # ONEAPI_DEVICE_SELECTOR picks (opencl:cpu without a GPU). A target a package defined above under the same name is
   # kept. tools/qwen4/gpu_emu_tests.sh builds and runs the same without CMake.
+  # The emulation programs are not built on Windows: gpu/q4_gpu_emu.h runs each emulated GPU thread as a POSIX fiber
+  # (<ucontext.h>) or, under the sanitizers, as a pthread. A Windows build needs that header ported (Windows fibers, or
+  # its thread mode on std::thread); the tests themselves hold nothing that is POSIX only. Until then Windows runs the
+  # CPU tests (q4_test_*) and, with MAYA_ENABLE_SYCL, the SYCL twins (q4_sycl_test_*), which are built there.
+  # A test program that ends with exit code 77 was missing a model file (the tiny models of bench/qwen4moe, made by
+  # tools/qwen4/make_tiny_gguf.py), or could test nothing here: CTest shows it as skipped, never as passed.
   if(MAYA_BUILD_TESTS OR Q4_STANDALONE)
     if(TARGET q4_test_exact AND NOT MSVC)
       target_compile_options(q4_test_exact PRIVATE -ffp-contract=off)
@@ -697,6 +703,10 @@ if(MAYA_QWEN4MOE)
               target_link_options(${_tg} PRIVATE -fsanitize=address,undefined)
             endif()
             add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+            set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+            if(_n STREQUAL "test_same_bits")  # many starts of small models: about half an hour at width 32
+              set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
+            endif()
             if(_n STREQUAL "test_backend")  # four models against the CPU reference: ~10 min per width
               set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
               if(_w EQUAL 32)
@@ -728,6 +738,10 @@ if(MAYA_QWEN4MOE)
               target_sources(${_tg} PRIVATE $<TARGET_OBJECTS:q4_sycl_fitq_xmx>)
             endif()
             add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+            set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+            if(_n STREQUAL "test_same_bits" OR _n STREQUAL "test_backend")
+              set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
+            endif()
           endif()
         endforeach()
       endforeach()
