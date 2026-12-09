@@ -1542,7 +1542,7 @@ Q4_DEV void q4k_fitq_mma_amd_gemm(const q4_item & it, unsigned char * lds, const
     for (int32_t k0 = 0; k0 < K; k0 += 64) {
         const int32_t kt   = (k0 >> 4) + kt_off;
         int32_t *     wdst = ws_i + (m_st * 16 + rr) * q4k_fitq_amd_ld4 + (kt_off << 2);
-        if (!st_ok || log_r0 + rr >= N) {
+        if (!st_ok || log_r0 + rr >= N || kt >= n_kt) {
             wdst[0] = 0;
             wdst[1] = 0;
             wdst[2] = 0;
@@ -1577,8 +1577,9 @@ Q4_DEV void q4k_fitq_mma_amd_gemm(const q4_item & it, unsigned char * lds, const
         }
 
         int32_t * xdst = xs_i + x_col * q4k_fitq_amd_ld4 + (x_seg4 << 2);
-        if (x_col < nc) {
-            const int32_t * xsrc = a.xq + (int64_t) (rid_base + x_col) * k4_stride + (k0 >> 2) + (x_seg4 << 2);
+        const int32_t x_k4 = (k0 >> 2) + (x_seg4 << 2);
+        if (x_col < nc && x_k4 < k4_stride) {
+            const int32_t * xsrc = a.xq + (int64_t) (rid_base + x_col) * k4_stride + x_k4;
             xdst[0]              = xsrc[0];
             xdst[1]              = xsrc[1];
             xdst[2]              = xsrc[2];

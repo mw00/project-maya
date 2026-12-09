@@ -1066,7 +1066,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    use_hip_fused =
         use_hip_raw && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0 &&
         hip_smem_lim >= q4k_fitq_mma_amd_slab128_lds();
-    const bool    use_hip = use_hip_fused || (use_hip_raw && hip_smem_lim >= q4k_fitq_mma_amd_lds());
+    const bool    use_hip = use_hip_fused || (use_hip_raw && (K & 63) == 0 && hip_smem_lim >= q4k_fitq_mma_amd_lds());
 #else
     const bool    use_hip       = false;
     const bool    use_hip_fused = false;
