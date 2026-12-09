@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 
 #include "../src/hy4/hy4_kernels.cuh"
+#include "../src/hy4/hy4_plan.hpp"
+#include "../src/hy4/hy4_plan.hpp"
 
 namespace {
 
@@ -258,6 +260,15 @@ void test_attention() {
         const double e = rel(host(out, (size_t) T * H * KL), ref(keys));
         std::printf("  attention, key list: rel %.2e\n", e);
         CHECK(e < 1e-5);
+        // the matrix cores' form (AMD gfx11): within the split products' rounding of the reference
+        cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
+        if (hy4::k::attention_wmma(dq, T, H, KL, R, full, 0, dk, ldk, dnk, scale, dsink, out, 0)) {
+            const double ew = rel(host(out, (size_t) T * H * KL), ref(keys));
+            std::printf("  attention on the matrix cores, key list: rel %.2e\n", ew);
+            CHECK(ew < 1e-4);
+        } else {
+            std::printf("  attention on the matrix cores: not on this GPU\n");
+        }
         cudaFree(full);
         cudaFree(dk);
         cudaFree(dnk);
@@ -355,6 +366,12 @@ void test_attention() {
         const double ek = rel(host(out, (size_t) T * H * KL), ref8(keys2));
         std::printf("  attention q8, key list: rel %.2e\n", ek);
         CHECK(ek < 1e-5);
+        cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
+        if (hy4::k::attention_wmma(dq, T, H, KL, R, q8f, 0, dk, ldk, dnk2, scale, dsink, out, 0, true)) {
+            const double ew = rel(host(out, (size_t) T * H * KL), ref8(keys2));
+            std::printf("  attention q8 on the matrix cores, key list: rel %.2e\n", ew);
+            CHECK(ew < 1e-4);
+        }
         cudaFree(ws2);
         cudaFree(dk);
         cudaFree(dnk2);
@@ -504,6 +521,24 @@ void test_indexer() {
         }
     std::printf("  ix_score: max rel diff %.2e\n", emax);
     CHECK(emax < 1e-4);
+    {   // the matrix cores' form (AMD gfx11): the pools rounded to F16 - within that rounding of ix_score's, -inf alike
+        float* sw;
+        cudaMalloc(&sw, sizeof(float) * T * ld);
+        if (hy4::k::ix_score_wmma(dq, dwt, T, IH, D, pooled, dpos, KP, n_pool, sw, ld, 0)) {
+            const std::vector<float> s4 = host(sw, (size_t) T * ld);
+            double ew = 0;
+            int bad = 0;
+            for (int t = 0; t < T; ++t)
+                for (int gi = 0; gi < n_pool; ++gi) {
+                    const float a = s4[(size_t) t * ld + gi], b = sc[(size_t) t * ld + gi];
+                    if (gi >= pos[(size_t) t] / KP) bad += !(std::isinf(a) && a < 0);
+                    else ew = std::max(ew, (double) std::fabs(a - b) / std::max(1.0, (double) std::fabs(b)));
+                }
+            std::printf("  ix_score on the matrix cores: max rel diff %.2e, %d beyond a token's pools not -inf\n", ew, bad);
+            CHECK(ew < 5e-3 && bad == 0);
+        }
+        cudaFree(sw);
+    }
     {   // ix_reduce: the heads' products as a GEMM leaves them (column (t, h), row g - g0), in two slabs -> ix_score's
         // scores, -inf from each token's nv on
         const int cut = n_pool / 3 / 8 * 8;
@@ -962,6 +997,66 @@ void test_kv_streaming() {
         cudaFree(d);
 }
 
+// dfly_expand_keys: the GPU kernel matches hy4::dfly_keys on the host bit-for-bit across layers, rows, and edge cases.
+// The second case is model-sized (picks spread over all 8 warps of the block, several per thread): its block scan
+// is the one #1384 trapped on AMD.
+void test_dfly_expand_keys(int maxk, int ldk, const int (&picks_per_layer)[4]) {
+    const int n_layers = 4, W = 8, row = 3, T = 5;
+    std::vector<int> snap_nk((size_t) n_layers * W, 0);
+    std::vector<int> snap((size_t) n_layers * W * maxk, -1);
+    std::uniform_int_distribution<int> pick(0, 50000);
+    for (int l = 0; l < n_layers; ++l) {
+        const int np = picks_per_layer[l];
+        snap_nk[(size_t) l * W + row] = np;
+        std::vector<int> v((size_t) np);
+        for (int& x : v) x = pick(rng);
+        // Include a few positions near typical pos values to exercise overlap with the recent tail [pos-7, pos+T-1]
+        if (np >= 5) {
+            v[0] = 0;
+            v[1] = 4;
+            v[2] = 998;
+            v[3] = 1000;
+            v[4] = 1002;
+        }
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        snap_nk[(size_t) l * W + row] = (int) v.size();
+        for (size_t i = 0; i < v.size(); ++i)
+            snap[((size_t) l * W + row) * maxk + i] = v[i];
+    }
+    int *dsnap = dev(snap), *dsnap_nk = dev(snap_nk), *dkeys = nullptr, *dnk = nullptr;
+    cudaMalloc(&dkeys, sizeof(int) * n_layers * W * ldk);
+    cudaMalloc(&dnk, sizeof(int) * n_layers * W);
+    int bad = 0;
+    for (int pos : {0, 1, 7, 8, 9, 1000, 12345, 60000}) {
+        cudaMemset(dkeys, 0xaa, sizeof(int) * n_layers * W * ldk);
+        cudaMemset(dnk, 0xaa, sizeof(int) * n_layers * W);
+        hy4::k::dfly_expand_keys(dsnap, dsnap_nk, n_layers, W, row, maxk, pos, T, dkeys, ldk, dnk, 0);
+        const std::vector<int> gk = host(dkeys, (size_t) n_layers * W * ldk);
+        const std::vector<int> gn = host(dnk, (size_t) n_layers * W);
+        for (int l = 0; l < n_layers; ++l) {
+            const int np = snap_nk[(size_t) l * W + row];
+            std::vector<int> rk((size_t) W * ldk, -1), rn((size_t) W, 0);
+            const int ok = hy4::dfly_keys(snap.data() + ((size_t) l * W + row) * maxk, np, pos, T, rk.data(), ldk,
+                                          rn.data());
+            CHECK(ok != 0);
+            for (int r = 0; r < T; ++r) {
+                const int gn_r = gn[(size_t) l * W + r];
+                if (gn_r != rn[(size_t) r]) {
+                    ++bad;
+                    continue;
+                }
+                for (int i = 0; i < gn_r; ++i)
+                    bad += gk[((size_t) l * W + r) * ldk + i] != rk[(size_t) r * ldk + i];
+            }
+        }
+    }
+    std::printf("  dfly_expand_keys: %d mismatches across %d positions x %d layers x %d rows (maxk %d)\n", bad, 8, n_layers, T,
+                maxk);
+    CHECK(bad == 0);
+    for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -975,6 +1070,8 @@ int main() {
     test_indexer();
     test_engram();
     test_row_top();
+    test_dfly_expand_keys(200, 256, {180, 0, 5, 195});
+    test_dfly_expand_keys(2112, 2176, {2100, 1, 700, 1333});
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

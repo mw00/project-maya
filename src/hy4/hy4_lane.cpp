@@ -1,7 +1,7 @@
 // src/hy4/hy4_lane.cpp - maya-hy4's CPU lane (hy4_lane.hpp).
 #include "hy4_lane.hpp"
 
-#include "strata/kernels/cpu/pool.hpp"
+#include "maya/kernels/cpu/pool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -16,27 +16,37 @@
 #include <windows.h>
 #endif
 #if defined(__linux__)
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <thread>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>   // (__cpuid: the CPU's name in the 4-bit copies' verdict key)
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
-#include "strata/platform/commit.hpp"
-#include "strata/platform/dedicated.hpp"
+#include "maya/platform/commit.hpp"
+#include "maya/platform/dedicated.hpp"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
 namespace hy4 {
 
-namespace iqc = strata::ds4::gguf;
+namespace iqc = maya::ds4::gguf;
 
 namespace {
 std::string read_file(const std::string& p) {
@@ -97,7 +107,7 @@ std::vector<std::vector<int>> node_cores() {
     }
 #endif
     if (nodes.empty()) {
-        std::vector<int> all = strata::kernels::cpu::physical_cores(false);
+        std::vector<int> all = maya::kernels::cpu::physical_cores(false);
         nodes.push_back(all);
     }
     return nodes;
@@ -132,23 +142,76 @@ struct Lane::Impl {
     std::mutex mu;
     std::condition_variable cv;
     const std::function<void(int)>* f = nullptr;
+    int direct_n = 0;                    // >0: single-node fast path (indices 0..direct_n-1, no items[] copy)
     std::vector<int> items[kMaxNodes];   // the job's items, by node
-    std::atomic<int> next[kMaxNodes];
-    std::atomic<int> busy{0};
-    std::atomic<uint64_t> gen{0};
-    std::atomic<int> sleepers{0};
+    alignas(64) std::atomic<int> next[kMaxNodes];
+    alignas(64) std::atomic<int> done{0};
+    alignas(64) std::atomic<int> active{0};
+    alignas(64) std::atomic<bool> open{false};
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<int> sleepers{0};
     std::atomic<bool> quit{false};
+    // the core reserve (hy4_lane.hpp LaneReserve): the workers from `limit` on are parked - asleep on park_cv, out of
+    // the jobs - while other programs run.  Which workers take part never changes an item's work, only who does it
+    alignas(64) std::atomic<int> limit{0};
+    std::condition_variable park_cv;
+    std::atomic<int> parked{0};
+    int reserve = 0, reserve_mode = LaneReserve::kNever;
+    int reserve_log = 0;   // (1: each switch printed, 2: each sample)
+    LoadWatch watch;   // (the caller's, like the samples)
+    double s_all = 0.0, s_self = 0.0;
+    std::chrono::steady_clock::time_point s_at{};
+    static constexpr int64_t kSampleUs = 250000;   // the samples' least spacing
+
+    void set_limit(int v) {
+        std::lock_guard<std::mutex> lk(mu);   // (a parked worker checks it under the lock: no lost wake-up)
+        limit.store(v);
+        park_cv.notify_all();
+    }
+    // at a job's start (the caller): a sample once kSampleUs have passed since the last one - at the first job after
+    // a pause, and every kSampleUs while the jobs come (the system's counters move in 10 ms steps: no shorter
+    // window); the reserve switched by what the other programs used in the window
+    void watch_load(std::chrono::steady_clock::time_point t) {
+        const double w = std::chrono::duration<double, std::micro>(t - s_at).count();
+        if (w < (double) kSampleUs) return;
+        double a = 0.0, s = 0.0;
+        if (!cpu_times(a, s)) return;
+        const double others = std::max(0.0, (a - s_all) - (s - s_self)) / w;
+        const bool was = watch.on;
+        const bool flip = watch.update(others, w) != was;
+        if (flip) set_limit((int) th.size() - (watch.on ? reserve : 0));
+        if (reserve_log >= 2 || (flip && reserve_log))
+            std::fprintf(stderr, "hy4 lane: other programs %.2f CPUs over %.0f ms - %d of %d workers, %s\n", others,
+                         w / 1e3, (int) th.size() - (watch.on ? reserve : 0), (int) th.size(),
+                         watch.on ? "busy" : "idle");
+        s_all = a;
+        s_self = s;
+        s_at = t;
+    }
 
     void work(int node) {
-        for (int k = 0; k < n_nodes; ++k) {
-            const int q = (node + k) % n_nodes;
-            const std::vector<int>& v = items[q];
-            const int nn = (int) v.size();
-            for (int i; (i = next[q].fetch_add(1, std::memory_order_relaxed)) < nn;) (*f)(v[(size_t) i]);
+        int local_done = 0;
+        if (direct_n > 0) {
+            const int nn = direct_n;
+            for (int i; (i = next[0].fetch_add(1, std::memory_order_relaxed)) < nn;) {
+                (*f)(i);
+                ++local_done;
+            }
+        } else {
+            for (int k = 0; k < n_nodes; ++k) {
+                const int q = (node + k) % n_nodes;
+                const std::vector<int>& v = items[q];
+                const int nn = (int) v.size();
+                for (int i; (i = next[q].fetch_add(1, std::memory_order_relaxed)) < nn;) {
+                    (*f)(v[(size_t) i]);
+                    ++local_done;
+                }
+            }
         }
+        if (local_done > 0) done.fetch_add(local_done, std::memory_order_release);
     }
-    void loop(int core, int node) {
-        if (core >= 0) strata::kernels::cpu::pin_current_thread(core);
+    void loop(int idx, int core, int node) {
+        if (core >= 0) maya::kernels::cpu::pin_current_thread(core);
 #if defined(__linux__)
         else {   // (a worker beyond the cores: the process's CPUs, not the mask of the thread that started it)
             cpu_set_t all;
@@ -157,11 +220,19 @@ struct Lane::Impl {
 #endif
         uint64_t seen = 0;
         for (;;) {
+            if (idx >= limit.load(std::memory_order_relaxed)) {   // (in the reserve: parked until it is off)
+                std::unique_lock<std::mutex> lk(mu);
+                parked.fetch_add(1);
+                park_cv.wait(lk, [&] { return idx < limit.load() || quit.load(); });
+                parked.fetch_sub(1);
+                if (quit.load()) return;
+            }
             auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
             for (int k = 0;; ++k) {   // (spin, then sleep)
                 g = gen.load(std::memory_order_acquire);
                 if (g != seen || quit.load(std::memory_order_relaxed)) break;
+                if (idx >= limit.load(std::memory_order_relaxed)) break;
                 cpu_relax();
                 if ((k & 1023) == 1023 && std::chrono::steady_clock::now() - t0 >
                                               std::chrono::microseconds(spin_us.load(std::memory_order_relaxed))) {
@@ -173,9 +244,11 @@ struct Lane::Impl {
                 }
             }
             if (quit.load()) return;
+            if (idx >= limit.load(std::memory_order_relaxed)) continue;   // (the job, if one came, is the others')
             seen = g;
-            work(node);
-            busy.fetch_sub(1, std::memory_order_acq_rel);
+            active.fetch_add(1, std::memory_order_seq_cst);
+            if (open.load(std::memory_order_seq_cst)) work(node);
+            active.fetch_sub(1, std::memory_order_release);
         }
     }
 };
@@ -206,6 +279,104 @@ LaneWaits lane_waits() {
     return lane_waits(windows, [](const char* k) -> const char* { return std::getenv(k); });
 }
 
+LaneReserve lane_reserve(int lane_cores, bool auto_size, const std::function<const char*(const char*)>& env) {
+    LaneReserve r;
+    r.cores = lane_cores >= 12 ? std::min(4, lane_cores / 8) : 0;
+    r.mode = auto_size ? LaneReserve::kMeasured : LaneReserve::kNever;   // (a lane of a size asked for: that size)
+    if (const char* e = env("HY4_LANE_RESERVE"); e && *e) {
+        if (!std::strcmp(e, "0")) r.mode = LaneReserve::kNever;
+        else if (!std::strcmp(e, "1")) r.mode = LaneReserve::kAlways;
+        else if (!std::strcmp(e, "auto")) r.mode = LaneReserve::kMeasured;
+    }
+    if (const char* e = env("HY4_LANE_RESERVE_CORES"); e && *e) r.cores = std::max(0, std::atoi(e));
+    if (const char* e = env("HY4_LANE_RESERVE_LOG")) r.log = std::max(0, std::atoi(e));
+    return r;
+}
+
+bool LoadWatch::update(double others, double window_us) {
+    if (others >= kOn) {
+        busy_us += window_us;
+        quiet_us = 0.0;
+        if (busy_us >= kBusyUs) on = true;
+    } else if (others < kOff) {
+        quiet_us += window_us;
+        busy_us = 0.0;
+        if (quiet_us >= kQuietUs) on = false;
+    } else {
+        busy_us = quiet_us = 0.0;   // (between the levels: as it is)
+    }
+    return on;
+}
+
+bool cpu_times(double& all_us, double& self_us) {
+#if defined(__linux__)
+    // /proc/stat's first line: every CPU's user, nice and system time (interrupts left out: a device's - this
+    // process's GPU and disk's - are no other program's work)
+    static const double tick_us = 1e6 / (double) std::max(1L, sysconf(_SC_CLK_TCK));
+    char b[256];
+    const int fd = ::open("/proc/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const ssize_t r = ::read(fd, b, sizeof b - 1);
+    ::close(fd);
+    if (r <= 0) return false;
+    b[r] = 0;
+    unsigned long long u = 0, ni = 0, sy = 0;
+    if (std::sscanf(b, "cpu %llu %llu %llu", &u, &ni, &sy) != 3) return false;
+    timespec ts{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return false;
+    all_us = (double) (u + ni + sy) * tick_us;
+    self_us = (double) ts.tv_sec * 1e6 + (double) ts.tv_nsec / 1e3;
+    return true;
+#elif defined(_WIN32)
+    FILETIME idle, kern, user, c0, c1, pk, pu;
+    if (!GetSystemTimes(&idle, &kern, &user) || !GetProcessTimes(GetCurrentProcess(), &c0, &c1, &pk, &pu)) return false;
+    const auto us = [](const FILETIME& f) {   // (100 ns units)
+        return (double) (((uint64_t) f.dwHighDateTime << 32) | f.dwLowDateTime) / 10.0;
+    };
+    all_us = us(kern) - us(idle) + us(user);   // (the system's kernel time holds its idle time)
+    self_us = us(pk) + us(pu);
+    return true;
+#else
+    (void) all_us;
+    (void) self_us;
+    return false;
+#endif
+}
+
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) {
+    exact = false;
+#if defined(__linux__)
+    // a process kept to part of the CPUs: /proc/stat's line of each CPU it may run on
+    cpu_set_t m;
+    if (process_mask(m) && CPU_COUNT(&m) < (int) std::thread::hardware_concurrency()) {
+        static const double tick_us = 1e6 / (double) std::max(1L, sysconf(_SC_CLK_TCK));
+        const std::string s = read_file("/proc/stat");
+        double sum = 0.0;
+        int seen = 0;
+        for (size_t at = 0; at < s.size();) {
+            size_t end = s.find('\n', at);
+            if (end == std::string::npos) end = s.size();
+            int c = -1;
+            unsigned long long u = 0, ni = 0, sy = 0;
+            if (std::sscanf(s.c_str() + at, "cpu%d %llu %llu %llu", &c, &u, &ni, &sy) == 4) {
+                if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &m)) sum += (double) (u + ni + sy), ++seen;
+            } else if (seen) {
+                break;   // (past the CPUs' lines)
+            }
+            at = end + 1;
+        }
+        timespec ts{};
+        if (seen == (int) CPU_COUNT(&m) && clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0) {
+            all_us = sum * tick_us;
+            self_us = (double) ts.tv_sec * 1e6 + (double) ts.tv_nsec / 1e3;
+            exact = true;
+            return true;
+        }
+    }
+#endif
+    return cpu_times(all_us, self_us);
+}
+
 Lane::Lane(int threads) : p(new Impl) {
     const std::vector<std::vector<int>> nodes = node_cores();
     p->n_nodes = std::max(1, std::min((int) nodes.size(), Impl::kMaxNodes));
@@ -221,7 +392,19 @@ Lane::Lane(int threads) : p(new Impl) {
     for (size_t i = 0; i < most; ++i)
         for (int q = 0; q < p->n_nodes; ++q)
             if (i < nodes[(size_t) q].size() && !(q == 0 && i == 0)) order.push_back({nodes[(size_t) q][i], q});
+    const bool auto_size = threads < 0;
     if (threads < 0) threads = (int) order.size();
+    // the core reserve: the last workers (the nodes' last cores) parked while other programs run - always, never or
+    // by the load measured from here on (the first sample now)
+    const LaneReserve lr = lane_reserve(threads + 1, auto_size, [](const char* k) -> const char* { return std::getenv(k); });
+    p->reserve = std::min(std::max(0, lr.cores), threads);
+    p->reserve_mode = p->reserve > 0 ? lr.mode : (int) LaneReserve::kNever;
+    p->reserve_log = lr.log;
+    if (p->reserve_mode == LaneReserve::kMeasured) {
+        p->s_at = std::chrono::steady_clock::now();
+        if (!cpu_times(p->s_all, p->s_self)) p->reserve_mode = LaneReserve::kNever;   // (not known here: idle)
+    }
+    p->limit.store(threads - (p->reserve_mode == LaneReserve::kAlways ? p->reserve : 0));
     // the caller's core: node 0's first, the one no worker takes (not pinned: the caller left where the system runs
     // it - beside a worker, on its core's second thread, when it comes back from a wait)
     if (threads > 0 && !nodes[0].empty() && lw.pin_caller) p->caller_core = nodes[0][0];
@@ -229,7 +412,7 @@ Lane::Lane(int threads) : p(new Impl) {
         const int core = i < (int) order.size() ? order[(size_t) i].first : -1;
         const int node = i < (int) order.size() ? order[(size_t) i].second : 0;
         p->wnode.push_back(node);
-        p->th.emplace_back([this, core, node] { p->loop(core, node); });
+        p->th.emplace_back([this, i, core, node] { p->loop(i, core, node); });
     }
 }
 Lane::~Lane() {
@@ -238,10 +421,35 @@ Lane::~Lane() {
         p->quit.store(true);
     }
     p->cv.notify_all();
+    p->park_cv.notify_all();
     for (auto& t : p->th) t.join();
 }
 int Lane::threads() const { return (int) p->th.size(); }
-bool Lane::idle() const { return !p->th.empty() && p->sleepers.load() == (int) p->th.size(); }
+void Lane::set_active(int workers) {
+    if (p->reserve_mode == LaneReserve::kMeasured) return;
+    workers = std::max(0, std::min(workers, (int) p->th.size()));
+    if (workers != p->limit.load()) p->set_limit(workers);
+}
+int Lane::active() const { return std::min(p->limit.load(), (int) p->th.size()); }
+int Lane::cpus() {
+#if defined(__linux__)
+    cpu_set_t m;
+    if (process_mask(m)) return std::max(1, (int) CPU_COUNT(&m));
+#elif defined(_WIN32)
+    // (a process kept to part of the CPUs - start /affinity, a job: its mask's; a PC of several processor groups,
+    //  more than 64 logical CPUs, is counted whole)
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm) {
+        int n = 0;
+        for (; pm; pm &= pm - 1) ++n;
+        return n;
+    }
+#endif
+    return (int) std::max(1u, std::thread::hardware_concurrency());
+}
+bool Lane::idle() const {
+    return !p->th.empty() && p->sleepers.load() + p->parked.load() == (int) p->th.size();
+}
 int Lane::nodes() const { return p->n_nodes; }
 
 int Lane::node_of_page(const void* ptr) {
@@ -278,18 +486,25 @@ void Lane::parallel_for(int n, const std::function<void(int)>& f, const std::vec
         for (int i = 0; i < n; ++i) f(i);
         return;
     }
-    for (int q = 0; q < p->n_nodes; ++q) {
-        p->items[q].clear();
-        p->next[q].store(0, std::memory_order_relaxed);
-    }
-    for (int i = 0; i < n; ++i) {
-        const int q = node_of && (*node_of)[(size_t) i] >= 0 ? (*node_of)[(size_t) i] % p->n_nodes : i % p->n_nodes;
-        p->items[q].push_back(i);
+    if (p->reserve_mode == LaneReserve::kMeasured) p->watch_load(std::chrono::steady_clock::now());
+    if (p->n_nodes == 1 && !node_of) {
+        p->direct_n = n;
+        p->next[0].store(0, std::memory_order_relaxed);
+    } else {
+        p->direct_n = 0;
+        for (int q = 0; q < p->n_nodes; ++q) {
+            p->items[q].clear();
+            p->next[q].store(0, std::memory_order_relaxed);
+        }
+        for (int i = 0; i < n; ++i) {
+            const int q = node_of && (*node_of)[(size_t) i] >= 0 ? (*node_of)[(size_t) i] % p->n_nodes : i % p->n_nodes;
+            p->items[q].push_back(i);
+        }
     }
     if (p->caller_core >= 0) {   // (the thread that brings the jobs: pinned once)
         thread_local const Impl* pinned_for = nullptr;
         if (pinned_for != p.get()) {
-            strata::kernels::cpu::pin_current_thread(p->caller_core);
+            maya::kernels::cpu::pin_current_thread(p->caller_core);
             pinned_for = p.get();
         }
     }
@@ -303,14 +518,17 @@ void Lane::parallel_for(int n, const std::function<void(int)>& f, const std::vec
         }
     }
     p->f = &f;
-    p->busy.store((int) p->th.size(), std::memory_order_relaxed);
-    {
+    p->done.store(0, std::memory_order_relaxed);
+    p->open.store(true, std::memory_order_release);
+    p->gen.fetch_add(1, std::memory_order_seq_cst);
+    if (p->sleepers.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(p->mu);   // (a sleeper checks gen under the lock: no lost wake-up)
-        p->gen.fetch_add(1, std::memory_order_release);
+        p->cv.notify_all();
     }
-    if (p->sleepers.load() > 0) p->cv.notify_all();
     p->work(p->caller_node);
-    while (p->busy.load(std::memory_order_acquire) > 0) cpu_relax();
+    while (p->done.load(std::memory_order_acquire) < n) cpu_relax();
+    p->open.store(false, std::memory_order_seq_cst);
+    while (p->active.load(std::memory_order_seq_cst) > 0) cpu_relax();
     p->f = nullptr;
     if (!p->spin_fixed) p->last_end = std::chrono::steady_clock::now();
 }
@@ -336,9 +554,9 @@ bool CpuExperts::q4x_make(int e) {
     std::unique_ptr<uint8_t[]> m(new (std::nothrow) uint8_t[2 * q4x_gu + q4x_d + 32]);
     if (!m) return false;
     uint8_t* b = (uint8_t*) (((uintptr_t) m.get() + 31) & ~(uintptr_t) 31);   // (32-byte rows)
-    iqc::iq_cpu_q4x_convert(gate + (size_t) e * g_stride, f.gu_row, f.n_ff, f.n_embd, b);
-    iqc::iq_cpu_q4x_convert(up + (size_t) e * g_stride, f.gu_row, f.n_ff, f.n_embd, b + q4x_gu);
-    iqc::iq_cpu_q4x_convert(down + (size_t) e * d_stride, f.d_row, f.n_embd, f.n_ff, b + 2 * q4x_gu);
+    iqc::iq_cpu_q4x_convert(G((size_t) e), f.gu_row, f.n_ff, f.n_embd, b);
+    iqc::iq_cpu_q4x_convert(U((size_t) e), f.gu_row, f.n_ff, f.n_embd, b + q4x_gu);
+    iqc::iq_cpu_q4x_convert(D((size_t) e), f.d_row, f.n_embd, f.n_ff, b + 2 * q4x_gu);
     q4x->owned.push_back(std::move(m));
     q4x->p[(size_t) e].store(b, std::memory_order_release);
     return true;
@@ -366,6 +584,7 @@ struct Scratch {
     std::vector<float> h, y;          // the entries' h and down outputs
     std::vector<uint8_t> xq, hq;      // the tokens' quantized activations, the entries' quantized h
     std::vector<int> toks, order;     // the tokens that have entries; the entries by expert
+    std::vector<int> t_off, t_cur, t_ent;   // per-token entry index lists for parallel reduction
 };
 
 }  // namespace
@@ -385,9 +604,9 @@ void place_experts(const CpuExperts& ex, const std::vector<int>& experts, int no
     for (int e : experts) {
         if (stop.load(std::memory_order_relaxed)) return;
         const int want = e % nodes;
-        const uint8_t* g = ex.gate + (size_t) e * ex.g_stride;
-        const uint8_t* u = ex.up + (size_t) e * ex.g_stride;
-        const uint8_t* d = ex.down + (size_t) e * ex.d_stride;
+        const uint8_t* g = ex.G((size_t) e);
+        const uint8_t* u = ex.U((size_t) e);
+        const uint8_t* d = ex.D((size_t) e);
         if (Lane::node_of_page(g) == want && Lane::node_of_page(d) == want) continue;   // (there already)
         volatile uint8_t sink = 0;   // (mapped into this process first: move_pages takes mapped pages)
         for (size_t b = 0; b < ex.g_stride; b += 4096) sink ^= g[b] ^ u[b];
@@ -402,9 +621,9 @@ void warm_experts(const CpuExperts& ex, const std::vector<int>& experts, const s
     volatile uint8_t sink = 0;
     for (int e : experts) {
         if (stop.load(std::memory_order_relaxed)) return;
-        const uint8_t* g = ex.gate + (size_t) e * ex.g_stride;
-        const uint8_t* u = ex.up + (size_t) e * ex.g_stride;
-        const uint8_t* d = ex.down + (size_t) e * ex.d_stride;
+        const uint8_t* g = ex.G((size_t) e);
+        const uint8_t* u = ex.U((size_t) e);
+        const uint8_t* d = ex.D((size_t) e);
         for (size_t b = 0; b < ex.g_stride; b += 4096) sink = sink ^ g[b] ^ u[b];
         for (size_t b = 0; b < ex.d_stride; b += 4096) sink = sink ^ d[b];
     }
@@ -453,17 +672,45 @@ uint64_t gpu_own_free(int domain, int bus, int dev) {
 #endif
 }
 
-uint64_t gpu_dedicated(const void* luid) { return strata::platform::dedicated_bytes(luid); }
+uint64_t gpu_dedicated(const void* luid) { return maya::platform::dedicated_bytes(luid); }
 
 uint64_t commit_available() {
 #if defined(_WIN32)
     MEMORYSTATUSEX s{};
     s.dwLength = sizeof(s);
     return GlobalMemoryStatusEx(&s)
-               ? (uint64_t) s.ullAvailPageFile + strata::platform::commit_growth((uint64_t) s.ullTotalPhys)
+               ? (uint64_t) s.ullAvailPageFile + maya::platform::commit_growth((uint64_t) s.ullTotalPhys)
                : 0;
 #else
     return 0;
+#endif
+}
+
+void* ram_alloc(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__linux__)
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+#if defined(MADV_HUGEPAGE)
+    madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    return p;
+#else
+    return std::calloc(1, bytes);
+#endif
+}
+void ram_free(void* p, size_t bytes) {
+    if (p == nullptr) return;
+#if defined(_WIN32)
+    (void) bytes;
+    VirtualFree(p, 0, MEM_RELEASE);
+#elif defined(__linux__)
+    munmap(p, bytes);
+#else
+    (void) bytes;
+    std::free(p);
 #endif
 }
 
@@ -562,7 +809,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         if (gr.q4)
             iqc::iq_cpu_q4x_gate_up(f, gr.q4, gr.q4 + ex.q4x_gu, act, gr.c, ff, r0, r1, ex.limit);
         else
-            iqc::iq_cpu_gate_up(f, ex.gate + (size_t) gr.e * ex.g_stride, ex.up + (size_t) gr.e * ex.g_stride, act,
+            iqc::iq_cpu_gate_up(f, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act,
                                 gr.c, ff, r0, r1, ex.limit);
     }, gu_node.empty() ? nullptr : &gu_node);
     // each entry's h quantized once (each down item quantized its entries' h before: 12 times over in a decode)
@@ -588,15 +835,34 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         if (gr.q4)
             iqc::iq_cpu_q4x_down(f, gr.q4 + 2 * ex.q4x_gu, hq, gr.c, y, r0, r1);
         else
-            iqc::iq_cpu_down(f, ex.down + (size_t) gr.e * ex.d_stride, hq, gr.c, y, r0, r1);
+            iqc::iq_cpu_down(f, ex.D((size_t) gr.e), hq, gr.c, y, r0, r1);
     }, dn_node.empty() ? nullptr : &dn_node);
     const double tp3 = clk();
-    // each token's weighted sum, in its entries' order
-    for (int i = 0; i < n; ++i) {
-        const CpuEntry& e = entries[(size_t) i];
-        float* o = out + (size_t) e.t * E;
-        const float* y = sc.y.data() + (size_t) i * E;
-        for (int d = 0; d < E; ++d) o[d] += e.w * y[d];
+    // each token's weighted sum, in its entries' order (parallel across tokens when several tokens are present)
+    if (nq >= 4) {
+        sc.t_off.assign((size_t) T + 1, 0);
+        for (int i = 0; i < n; ++i) ++sc.t_off[(size_t) entries[(size_t) i].t + 1];
+        for (int t = 0; t < T; ++t) sc.t_off[(size_t) t + 1] += sc.t_off[(size_t) t];
+        sc.t_cur.assign(sc.t_off.begin(), sc.t_off.begin() + T);
+        sc.t_ent.resize((size_t) n);
+        for (int i = 0; i < n; ++i) sc.t_ent[(size_t) sc.t_cur[(size_t) entries[(size_t) i].t]++] = i;
+        lane.parallel_for(nq, [&](int ti) {
+            const int t = sc.toks[(size_t) ti];
+            float* o = out + (size_t) t * E;
+            for (int p = sc.t_off[(size_t) t]; p < sc.t_off[(size_t) t + 1]; ++p) {
+                const int i = sc.t_ent[(size_t) p];
+                const float w = entries[(size_t) i].w;
+                const float* y = sc.y.data() + (size_t) i * E;
+                for (int d = 0; d < E; ++d) o[d] += w * y[d];
+            }
+        });
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const CpuEntry& e = entries[(size_t) i];
+            float* o = out + (size_t) e.t * E;
+            const float* y = sc.y.data() + (size_t) i * E;
+            for (int d = 0; d < E; ++d) o[d] += e.w * y[d];
+        }
     }
     {
         long long nq = 0;
@@ -633,8 +899,8 @@ bool q4x_probe(Lane& lane, const CpuExperts& ex0, int n_expert, double& ms_file,
     ex.q4x = std::make_shared<Q4xSet>(n_expert);
     volatile uint8_t sink = 0;
     for (int e : pick) {
-        for (size_t b = 0; b < ex.g_stride; b += 4096) sink = sink ^ ex.gate[(size_t) e * ex.g_stride + b] ^ ex.up[(size_t) e * ex.g_stride + b];
-        for (size_t b = 0; b < ex.d_stride; b += 4096) sink = sink ^ ex.down[(size_t) e * ex.d_stride + b];
+        for (size_t b = 0; b < ex.g_stride; b += 4096) sink = sink ^ ex.G((size_t) e)[b] ^ ex.U((size_t) e)[b];
+        for (size_t b = 0; b < ex.d_stride; b += 4096) sink = sink ^ ex.D((size_t) e)[b];
         if (!ex.q4x_make(e)) return false;
     }
     const int E = ex.f.n_embd;
@@ -667,6 +933,128 @@ bool q4x_probe(Lane& lane, const CpuExperts& ex0, int n_expert, double& ms_file,
     ms_file = best[0];
     ms_q4x = best[1];
     return true;
+}
+
+// ------------------------------------------------------------------------------------- the 4-bit copies' verdict
+#ifndef HY4_LANE_KERNELS
+#define HY4_LANE_KERNELS unknown
+#endif
+#define HY4_STR2(x) #x
+#define HY4_STR(x) HY4_STR2(x)
+const char* lane_kernels_id() { return HY4_STR(HY4_LANE_KERNELS); }
+
+namespace {
+
+// the CPU's own name (x86: its brand string; else Linux's cpuinfo), tabs and line ends out
+std::string cpu_brand() {
+    std::string s;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int r[4] = {0, 0, 0, 0};
+    __cpuid(r, (int) 0x80000000);
+    if ((unsigned) r[0] >= 0x80000004u)
+        for (int leaf = 0; leaf < 3; ++leaf) {
+            __cpuid(r, (int) (0x80000002u + leaf));
+            s.append((const char*) r, 16);
+        }
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    unsigned w[4] = {0, 0, 0, 0};
+    if (__get_cpuid(0x80000000u, &w[0], &w[1], &w[2], &w[3]) && w[0] >= 0x80000004u)
+        for (unsigned leaf = 0x80000002u; leaf <= 0x80000004u; ++leaf)
+            if (__get_cpuid(leaf, &w[0], &w[1], &w[2], &w[3])) s.append((const char*) w, 16);
+#endif
+#if defined(__linux__)
+    if (s.find_first_not_of(std::string(" \0", 2)) == std::string::npos) {
+        const std::string info = read_file("/proc/cpuinfo");
+        for (const char* k : {"model name", "Hardware", "CPU part"}) {
+            const size_t at = info.find(k);
+            if (at == std::string::npos) continue;
+            const size_t colon = info.find(':', at), end = info.find('\n', at);
+            if (colon != std::string::npos && colon < end) s = info.substr(colon + 1, end - colon - 1);
+            break;
+        }
+    }
+#endif
+    std::string out;
+    for (char ch : s) {
+        if (ch == '\0') break;
+        out += (ch == '\t' || ch == '\n' || ch == '\r') ? ' ' : ch;
+    }
+    const size_t b0 = out.find_first_not_of(' '), b1 = out.find_last_not_of(' ');
+    return b0 == std::string::npos ? std::string("cpu") : out.substr(b0, b1 - b0 + 1);
+}
+
+std::vector<std::string> split_tabs(const std::string& line) {
+    std::vector<std::string> f;
+    size_t a = 0;
+    for (size_t t; (t = line.find('\t', a)) != std::string::npos; a = t + 1) f.push_back(line.substr(a, t - a));
+    f.push_back(line.substr(a));
+    return f;
+}
+
+}  // namespace
+
+std::string q4x_memo_key(const std::string& model, int lane_threads) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "|threads %u|RAM %.0f GB|lane %d threads|", std::thread::hardware_concurrency(),
+                  (double) ram_total() / 1e9, lane_threads);
+    std::string k = cpu_brand() + buf + model + "|lane kernels " + lane_kernels_id();
+    for (char& ch : k)
+        if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+    return k;
+}
+
+Q4xMemo q4x_memo_get(const std::string& path, const std::string& key) {
+    Q4xMemo m;
+    std::ifstream f(path);
+    for (std::string line; f && std::getline(f, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const std::vector<std::string> v = split_tabs(line);   // key, kept|dropped, us with, us without, date
+        if (v.size() < 5 || v[0] != key || (v[1] != "kept" && v[1] != "dropped")) continue;
+        m.found = true;
+        m.kept = v[1] == "kept";
+        m.us_with = std::atof(v[2].c_str());
+        m.us_without = std::atof(v[3].c_str());
+        m.date = v[4];
+    }
+    return m;
+}
+
+bool q4x_memo_put(const std::string& path, const std::string& key, Q4xMemo m) {
+    if (path.empty()) return false;
+    std::vector<std::string> keep;
+    {
+        std::ifstream f(path);
+        for (std::string line; f && std::getline(f, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#' || split_tabs(line)[0] == key) continue;
+            keep.push_back(line);
+        }
+    }
+    const std::time_t now = std::time(nullptr);
+    char day[16] = "?";
+    std::tm tmv{};
+#if defined(_WIN32)
+    if (localtime_s(&tmv, &now) == 0) std::strftime(day, sizeof day, "%Y-%m-%d", &tmv);
+#else
+    if (localtime_r(&now, &tmv)) std::strftime(day, sizeof day, "%Y-%m-%d", &tmv);
+#endif
+    m.date = day;
+    char nums[64];
+    std::snprintf(nums, sizeof nums, "%.1f\t%.1f\t", m.us_with, m.us_without);
+    keep.push_back(key + "\t" + (m.kept ? "kept" : "dropped") + "\t" + nums + m.date);
+    const std::string tmp = path + ".new";
+    {
+        std::ofstream o(tmp, std::ios::trunc);
+        if (!o) return false;
+        o << "# maya-hy4: the CPU lane's 4-bit expert copies, measured on this PC - a line a PC, model and lane kernels\n"
+             "# (key, kept / dropped, an expert run's us with them and without, date); delete a line, or run\n"
+             "# maya --speed-calibration, to measure again\n";
+        for (const std::string& l : keep) o << l << "\n";
+        if (!o.flush()) return false;
+    }
+    std::remove(path.c_str());   // (Windows: rename does not replace)
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 }  // namespace hy4

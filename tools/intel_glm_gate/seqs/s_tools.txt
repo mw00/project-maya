@@ -1,0 +1,13 @@
+[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"name": "get_weather", "description": "Current weather and a short forecast for a place.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "units": {"type": "string", "enum": ["metric", "imperial"]}, "days": {"type": "integer", "description": "Days of forecast, 1 to 7"}}, "required": ["city"]}}
+{"name": "book_table", "description": "Book a restaurant table.", "parameters": {"type": "object", "properties": {"restaurant": {"type": "string"}, "time": {"type": "string", "description": "ISO 8601 local time"}, "people": {"type": "integer"}, "outdoor": {"type": "boolean"}}, "required": ["restaurant", "time", "people"]}}
+</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>You are a concise assistant. Use the tools when they help.<|user|>I'd like to eat outside in Lisbon on Saturday evening with three friends. Is the weather going to be all right? If so, book Cervejaria Ramiro for 19:30.<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Lisbon</arg_value><arg_key>units</arg_key><arg_value>metric</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><|observation|><tool_response>{"city": "Lisbon", "units": "metric", "forecast": [{"day": "Thursday", "high": 21, "low": 14, "rain_mm": 6.5, "wind_kmh": 28}, {"day": "Friday", "high": 23, "low": 15, "rain_mm": 0.4, "wind_kmh": 17}, {"day": "Saturday", "high": 25, "low": 16, "rain_mm": 0.0, "wind_kmh": 11}]}</tool_response><|assistant|><think></think><tool_call>book_table<arg_key>restaurant</arg_key><arg_value>Cervejaria Ramiro</arg_value><arg_key>time</arg_key><arg_value>2026-12-05T19:30</arg_value><arg_key>people</arg_key><arg_value>4</arg_value><arg_key>outdoor</arg_key><arg_value>true</arg_value></tool_call><|observation|><tool_response>{"status": "confirmed", "reference": "RAM-58213", "table": "terrace 7", "held_until": "19:45"}</tool_response><|assistant|><think></think>Saturday looks fine for eating outside: dry, 25 °C in the afternoon, about 16 °C later in the evening, and only a light wind. I have booked a terrace table for four at Cervejaria Ramiro at 19:30 (reference RAM-58213); they hold it until 19:45.

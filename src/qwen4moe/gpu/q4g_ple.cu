@@ -1,0 +1,57 @@
+// Project Maya - qwen4moe
+//
+// q4g_ple.cu - the CUDA / HIP / emulation entry points and launchers of the PLE kernels (gpu/q4k_ple.h,
+// docs/qwen4moe/GPU_DESIGN.md 4.10). The SYCL twin is sycl/q4s_ple.cpp.
+//
+//   void q4g_ple_gate(q4g_stream_t s, const q4a_ple & a);       the gate, the gated value and the grouped norm of one
+//                                                               PLE layer, one 16-group per (t, s) row
+//   void q4g_ple_conv(q4g_stream_t s, const q4a_ple & a);       the dilated causal convolution, the residual add and
+//                                                               the history update, one thread per channel
+//   void q4g_ple_check();                                       at context creation (rule R4): every instance the
+//                                                               launchers use runs NT threads on this device
+//
+// The launchers queue the kernel on the stream and check the launch (Q4G_CHECK on the last error); a bad shape throws
+// q4::error before anything is queued. The gate's grid is sized for T_cap (a captured graph replays a shorter step
+// and the rows past its T store nothing); the convolution's grid is the layer's geometry.
+
+#include "q4k_ple.h"
+
+#include <string>
+
+// the work-group size of every launch (rule R4: the launchers launch exactly NT threads). The gate: 16 rows of
+// (t, s) per work-group, one 16-group each; the convolution: 256 channels per work-group.
+constexpr int q4g_ple_nt      = 256;
+constexpr int q4g_ple_conv_nt = 256;
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_ple_gate_entry(const q4a_ple a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_ple_gate<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_ple_conv_entry(const q4a_ple a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_ple_conv<NT>(q4_item(), lds, a);
+}
+
+void q4g_ple_gate(q4g_stream_t s, const q4a_ple & a) {
+    q4a_check_ple(a);
+    auto *        k    = &q4k_ple_gate_entry<q4g_ple_nt>;
+    const int32_t rows = a.seq.T_cap * a.hc;
+    Q4_LAUNCH(k, dim3((unsigned) ((rows + q4g_ple_nt / 16 - 1) / (q4g_ple_nt / 16)), 1u, 1u),
+              dim3((unsigned) q4g_ple_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_ple_conv(q4g_stream_t s, const q4a_ple & a) {
+    q4a_check_ple_conv(a);
+    auto *        k = &q4k_ple_conv_entry<q4g_ple_conv_nt>;
+    const int32_t d = a.hc * a.n_embd;
+    Q4_LAUNCH(k, dim3((unsigned) ((d + q4g_ple_conv_nt - 1) / q4g_ple_conv_nt), 1u, 1u),
+              dim3((unsigned) q4g_ple_conv_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_ple_check() {
+    q4g_check_kernel(&q4k_ple_gate_entry<q4g_ple_nt>, q4g_ple_nt, "q4k_ple_gate<256>");
+    q4g_check_kernel(&q4k_ple_conv_entry<q4g_ple_conv_nt>, q4g_ple_conv_nt, "q4k_ple_conv<256>");
+}

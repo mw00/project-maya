@@ -7,6 +7,7 @@ engine, no GPU.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import sys
@@ -314,6 +315,299 @@ class Settings(unittest.TestCase):
             M.apply(bare, {"draft": "dspark"})
         self.assertEqual(M.quant_label(cfg, Path("maya-mm3.json")), "EXL3 3.5 bpw")
 
+    def ik2_cfg(self, **extra) -> Path:
+        """Inkling-2-Mini as the setup writes it (maya.write_config_ik2): its GGUF in the model's folder, the tokenizer
+        folder beside it (no drafter for it)."""
+        d = self.d / "models" / "Inkling-2-Mini"
+        (d / "maya-ik2" / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (d / "Inkling-2-Mini-UD-Q4_K_XL.gguf").write_bytes(b"x" * 1000)
+        (d / "maya-ik2" / "sources.json").write_text(json.dumps(
+            {"files": [{"name": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "size": 1000}]}))
+        args = ["--model", str(d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"), "--max-context", "262144"]
+        cfg = {"exe": "/b/maya-ik2", "args": args, "tokenizer": str(d / "maya-ik2" / "tokenizer"),
+               "model_name": "inkling-2-mini", "gpu": [0], "env": {"IK2_KV": "fp8"},
+               "sampling": {"temperature": 1.0, "top_p": 1.0}, "reasoning_effort": "high",
+               "installer": {"family": "ik2", "quant": "unsloth UD-Q4_K_XL", "ik2_quant": "ud-q4_k_xl",
+                             "models_dir": str(self.d / "models"), "model_dir": str(d), "experimental": True}, **extra}
+        p = self.d / "maya-inkling-2-mini.json"
+        p.write_text(json.dumps(cfg))
+        return p
+
+    def test_ik2_read_and_written_with_its_own_flags(self):
+        """Inkling-2-Mini's preview on the Models page: its context, cache format and one or two GPUs - maya-ik2's own flags
+        only; drafting (auto, the drafter by hand, off); what it does not have yet (answers at once) said, and pictures where the setup
+        left out the image encoder."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0},
+                                                                   {"index": 1, "name": "RTX 5090", "vram_gb": 31.5}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        path = self.ik2_cfg()
+        cfg = M.read(path)
+        self.assertEqual(M.family(cfg), "ik2")
+        self.assertEqual(M.settings_of(cfg), {"context": 262144, "gpus": [0], "env": {}, "ablate": False,
+                                              "images": False, "kv": "fp8", "draft": "none", "parallel": 1})
+        self.assertEqual(M.choices(cfg)["draft"], ["auto", "none"])   # (no drafter downloaded: the prompt lookup)
+        self.assertFalse(M.choices(cfg)["images"])
+        self.assertEqual(M.quant_label(cfg, path), "unsloth UD-Q4_K_XL")
+        self.assertIsNone(M.missing(cfg))                                      # (its folder stands for the pack)
+        self.assertEqual(M.apply(cfg, {}), cfg)                                 # (a save that changes nothing)
+        self.assertEqual(M.apply(cfg, M.settings_of(cfg)), cfg)
+        self.assertEqual(M.apply(cfg, {"parallel": 1, "draft": "none"}), cfg)   # (their "off": nothing to say)
+        new = M.apply(cfg, {"context": 131072, "kv": "f16"})
+        self.assertEqual(M.flag(new["args"], "--max-context"), "131072")
+        self.assertEqual(new["env"], {"IK2_KV": "f16"})
+        self.assertEqual(M.apply(cfg, {"gpus": [1]})["gpu"], [1])
+        # maya-ik2 stops at a flag it does not know: only its own
+        self.assertEqual({x for x in M.apply(cfg, {"context": 65536})["args"] if x.startswith("--")},
+                         {"--model", "--max-context"})
+        # (two GPUs: the split, --gpus 2; back to one: no --gpus)
+        two = M.apply(cfg, {"gpus": [0, 1]})
+        self.assertEqual(M.flag(two["args"], "--gpus"), "2")
+        self.assertIsNone(M.flag(M.apply(two, {"gpus": [0]})["args"], "--gpus"))
+        # (Answers at once: --parallel, written where it changes, 1-8)
+        self.assertEqual(M.flag(M.apply(cfg, {"parallel": 2})["args"], "--parallel"), "2")
+        self.assertIsNone(M.flag(M.apply(cfg, {"parallel": 1})["args"], "--parallel"))
+        for bad, why in (({"gpus": [0, 1, 2]}, "one or two GPUs"), ({"parallel": 9}, "Answers at once"),
+                         ({"draft": "dspark"}, "this setup has no drafter"), ({"draft": "mtp"}, "auto, the drafter"),
+                         ({"kv": "int8"}, "FP8 or F16"), ({"images": True}, "set up without its image encoder"),
+                         ({"reserve_mib": 512}, "not a setting")):
+            with self.assertRaises(ValueError, msg=str(bad)) as e:
+                M.apply(cfg, bad)
+            self.assertIn(why, str(e.exception))
+        # drafting: auto (measured once on the PC), the drafter by hand (DSpark: --drafting on) where the setup
+        # downloaded it, or off - its --draft file kept named
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "auto"})["args"], "--drafting"), "auto")
+        dcfg = dict(cfg, args=cfg["args"] + ["--draft", "/m/mtp.safetensors", "--drafting", "auto"])
+        self.assertEqual(M.choices(dcfg)["draft"], ["auto", "dspark", "none"])
+        self.assertEqual(M.settings_of(dcfg)["draft"], "auto")
+        self.assertEqual(M.apply(dcfg, {}), dcfg)
+        for want, how in (("dspark", "on"), ("none", "off"), ("auto", "auto")):
+            new = M.apply(dcfg, {"draft": want})
+            self.assertEqual((M.flag(new["args"], "--drafting"), M.flag(new["args"], "--draft")),
+                             (how, "/m/mtp.safetensors"), want)
+            self.assertEqual(M.settings_of(new)["draft"], want)
+
+    def test_ik2_drafting_unavailable_without_room(self):
+        """A card whose tier has no room for the drafter: the Drafting setting offers Off only; Volta / Turing draft
+        as the newer cards do."""
+        path = self.ik2_cfg()
+        for gpu, want in (({"arch": "70", "vram_gb": 32.0}, ["auto", "none"]), ({"arch": "86", "vram_gb": 8.0}, ["none"]),
+                          ({"arch": "75", "vram_gb": 24.0}, ["auto", "none"]), ({"arch": "86", "vram_gb": 24.0}, ["auto", "none"])):
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "GPU", **gpu}]):
+                self.assertEqual(M.choices(M.read(path))["draft"], want, gpu)
+
+    def test_ik2_images_on_and_off(self):
+        """The setup's "vision" entry (maya-vision and the mmproj, no text model): Images off keeps it as "vision_off",
+        on puts it back; the engine's arguments are the same either way (the plan holds no room for pictures)."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        path = self.ik2_cfg()
+        cfg = M.read(path)
+        v = {"exe": "/b/maya-vision", "mmproj": "/m/mmproj-BF16.gguf", "gpu": True}
+        cfg["vision"] = v
+        self.assertTrue(M.settings_of(cfg)["images"])
+        self.assertTrue(M.choices(cfg)["images"])
+        off = M.apply(cfg, {"images": False})
+        self.assertEqual((off.get("vision"), off["vision_off"], off["args"]), (None, v, cfg["args"]))
+        self.assertTrue(M.choices(off)["images"])                       # (it can be switched on again)
+        on = M.apply(off, {"images": True})
+        self.assertEqual((on["vision"], on.get("vision_off"), on["args"]), (v, None, cfg["args"]))
+        self.assertIn(Path(v["mmproj"]), M.vision_files(cfg))
+
+    def test_ik2_described_for_the_page(self):
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        m = M.describe(self.ik2_cfg(env={"IK2_KV": "fp8", "MY_VAR": "1"}), None)
+        self.assertEqual((m["family"], m["model"], m["quant"], m["ok"]), ("ik2", "inkling-2-mini", "unsloth UD-Q4_K_XL", True))
+        self.assertEqual(m["settings"]["env"], {"MY_VAR": "1"})               # (IK2_KV: the KV cache setting)
+        self.assertEqual(m["settings"]["kv"], "fp8")
+        cfg = M.read(self.d / "maya-inkling-2-mini.json")
+        self.assertEqual(M.apply(cfg, {"env": {"IK2_KV": "f16"}})["env"]["IK2_KV"], "f16")   # (typed by hand)
+        self.assertEqual(m["contexts"], [32768, 65536, 131072, 262144, 524288, 1048576])   # (to the trained 1M)
+        self.assertEqual(m["context_range"]["tested"], 262144)
+        self.assertEqual(m["ik2_kv_bytes"], {"fp8": 16384, "f16": 32768})
+        self.assertEqual({k: v for k, v in m["ik2_fit"]["fp8"]["262144"].items() if k in ("resident", "layout")},
+                         {"resident": True, "layout": "resident"})
+        self.assertEqual(m["ik2_fit"]["f16"]["262144"]["layout"], "offload")    # (the experts leave the card first,
+        self.assertFalse(m["ik2_fit"]["fp8"]["1048576"]["kv_streamed"])         #  the whole cache stays in VRAM)
+        self.assertGreaterEqual(m["size"], 1000)                               # (the GGUF)
+        plan = M.delete_plan(self.d, self.d / "maya-inkling-2-mini.json")
+        self.assertTrue(plan["ok"], plan.get("why"))
+        self.assertEqual(Path(plan["folder"]).name, "Inkling-2-Mini")
+
+    def qwen4_cfg(self, extra=(), kv="q8", backend="cuda", gpu=None) -> Path:
+        """Qwen4-35B-A3B as the setup writes it (maya.write_config_qwen4moe): its GGUF read in place, its context, its
+        cache's format, its GPUs, drafting, the calibration file.  gpu: the card indices the setup wrote ([0]; [] on a
+        PC with no GPU the engine computes on)."""
+        d = self.d / "models" / "Qwen4-35B-A3B"
+        (d / "UD-Q4_K_XL").mkdir(parents=True, exist_ok=True)
+        (d / "maya-qwen4moe" / "tokenizer").mkdir(parents=True, exist_ok=True)
+        gguf = d / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        gguf.write_bytes(b"x" * 1000)
+        (d / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"x" * 1000)
+        args = ["--serve", "--model", str(gguf), "--max-context", "131072", "--kv", kv, "--drafting", "auto",
+                "--cal-file", str(d / "maya-qwen4moe" / "cal-ud-q4_k_xl.txt"), *extra]
+        if backend != "cpu":
+            args[1:1] = ["--backend", backend]
+        cfg = {"exe": "/maya-qwen4moe", "backend": backend, "gpu": [0] if gpu is None else gpu, "args": args,
+               "tokenizer": str(d / "maya-qwen4moe" / "tokenizer"),
+               "model_name": "qwen4-35b-a3b", "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+               "reasoning_effort": "high",
+               "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl",
+                             "written": "2026-12-04"}}
+        p = self.d / "maya-qwen4-ud-q4_k_xl.json"
+        p.write_text(json.dumps(cfg))
+        return p
+
+    def test_qwen4_read_and_written_with_its_own_flags(self):
+        """Qwen4-35B-A3B on the Models page: the int8 / Q8_0 cache by default and F16 the option (owner, 4 Dec 2026),
+        the context menu from 8K to the native 1M, and a save from the page that changes nothing it was shown."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "V100", "vram_gb": 32.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        cfg = M.read(self.qwen4_cfg())
+        s = M.settings_of(cfg)
+        self.assertEqual((s["kv"], s["context"], s["gpus"]), ("q8", 131072, [0]))
+        self.assertEqual(M.choices(cfg)["kv"], ["q8", "f16"])
+        self.assertEqual(M.apply(cfg, {}), cfg)                        # (a save that changes nothing)
+        self.assertEqual(M.apply(cfg, s), cfg)
+        f16 = M.apply(cfg, {"kv": "f16"})
+        self.assertEqual(M.flag(f16["args"], "--kv"), "f16")
+        self.assertEqual(M.settings_of(f16)["kv"], "f16")
+        back = M.apply(f16, {"kv": "int8"})                            # (the setup's own name for Q8_0)
+        self.assertEqual((M.flag(back["args"], "--kv"), M.settings_of(back)["kv"]), ("q8", "q8"))
+        for bad, why in (({"kv": "q4_0"}, "KV cache"), ({"parallel": 2}, "one request at a time"),
+                         ({"context": 2000000}, "Context size")):
+            with self.assertRaises(ValueError, msg=str(bad)) as e:
+                M.apply(cfg, bad)
+            self.assertIn(why, str(e.exception))
+        self.assertEqual(M.flag(M.apply(cfg, {"context": 262144})["args"], "--max-context"), "262144")
+
+    def test_qwen4_a_pc_with_no_gpu_saves_its_config(self):
+        """A PC with no GPU the engine computes on: the setup writes gpu: [] (maya.write_config_qwen4moe), so its config
+        has no card to pick - a save from the Models page (its dry run first) must pass it through, empty or set."""
+        cfg = M.read(self.qwen4_cfg(backend="cpu", gpu=[]))
+        s = M.settings_of(cfg)
+        self.assertEqual((s["gpus"], cfg["gpu"]), ([], []))
+        self.assertEqual(M.apply(cfg, {}), cfg)                         # (a save that changes nothing: the dry run)
+        self.assertEqual(M.apply(cfg, s), cfg)
+        ctx = M.apply(cfg, {"context": 65536})
+        self.assertEqual((M.flag(ctx["args"], "--max-context"), ctx["gpu"]), ("65536", []))
+        self.assertEqual(M.flag(M.apply(cfg, {"kv": "f16"})["args"], "--kv"), "f16")
+        self.assertEqual(M.apply(cfg, {"gpus": [0]})["gpu"], [0])       # (kept for a build that carries one)
+        with self.assertRaises(ValueError):                             # (a config with cards still needs one picked)
+            M.apply(M.read(self.qwen4_cfg()), {"gpus": []})
+        with self.assertRaises(ValueError):                             # (an index that is not a card)
+            M.apply(cfg, {"gpus": [64]})
+
+    def test_qwen4_a_config_without_a_kv_flag_is_shown_as_the_engines_f16(self):
+        """The engine's own default is F16 (src/qwen4moe/q4_main.cpp:258) while the setup writes --kv q8: a config that
+        names no format must be shown as what it runs, and a save must not add the flag (review, 4 Dec 2026)."""
+        cfg = M.read(self.qwen4_cfg())
+        args = list(cfg["args"])
+        i = args.index("--kv")
+        del args[i:i + 2]
+        cfg["args"] = args
+        self.assertEqual(M.settings_of(cfg)["kv"], "f16")
+        self.assertEqual(M.apply(cfg, {}), cfg)                        # (nothing written: the engine's default)
+        self.assertEqual(M.flag(M.apply(cfg, {"kv": "q8"})["args"], "--kv"), "q8")
+
+    def test_qwen4_described_for_the_page(self):
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "V100", "vram_gb": 32.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        ram = mock.patch.object(M, "hy4_ram_gb", return_value=64.0)
+        ram.start()
+        self.addCleanup(ram.stop)
+        m = M.describe(self.qwen4_cfg(), None)
+        self.assertEqual((m["family"], m["ok"], m["settings"]["kv"]), ("qwen4moe", True, "q8"))
+        self.assertEqual(m["contexts"], [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        # (the fit planner's rates: 11 QSA layers with MTP - 11 x 1122 B in Q8_0, 11 x 2112 B in F16)
+        self.assertEqual(m["qwen4moe_kv_bytes"], {"q8": 12342, "f16": 23232})
+        self.assertEqual(sorted(m["qwen4moe_fit"]), ["f16", "q8"])
+        fit = m["qwen4moe_fit"]["q8"]["131072"]
+        self.assertEqual((fit["mode"], fit["mode_name"]), ("gpu", "resident"))
+        self.assertIn("the fastest", fit["speed"])
+        self.assertGreater(fit["cache_gb"], 1.0)                    # (the 128K default's cache)
+        # (owner, 4 Dec 2026: nothing is too big - at the native 1M the quant runs from the memory it has, or the drive)
+        top = m["qwen4moe_fit"]["q8"]["1048576"]
+        self.assertIn(top["mode"], ("gpu+ram", "drive"))
+        self.assertGreater(top["cache_gb"], fit["cache_gb"])
+
+    def ling_cfg(self, extra=()) -> Path:
+        """Ling-3.2-air as the setup writes it (maya.write_config_ling): its GGUF in the model's folder, maya-ling's own
+        flags, the model's sampling and level."""
+        d = self.d / "models" / "Ling-3.2-air"
+        (d / "maya-ling" / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (d / "Ling-3.2-air-Maya-S-IQ2_XXS.gguf").write_bytes(b"x" * 1000)
+        args = ["--serve", "--gguf", str(d / "Ling-3.2-air-Maya-S-IQ2_XXS.gguf"), "--max-context", "65536", "--kv", "fp16",
+                "--drafting", "auto", "--cal-file", str(d / "maya-ling" / "ling-calibration.txt"), *extra]
+        cfg = {"exe": "/b/maya-ling", "backend": "cuda", "gpu": [0], "args": args, "tokenizer": str(d / "maya-ling" / "tokenizer"),
+               "model_name": "ling-3.2-air", "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+               "reasoning_effort": "high", "installer": {"family": "ling", "quant": "Ling-3.2-air-Maya-S",
+                                                         "ling_quant": "Ling-3.2-air-Maya-S", "drafting": "auto"}}
+        p = self.d / "maya-ling-3.2-air-maya-s.json"
+        p.write_text(json.dumps(cfg))
+        return p
+
+    def test_ling_read_and_written_with_its_own_flags(self):
+        """Ling-3.2-air on the Models page: context, drafting (on / off; the setup's auto shows as on), KV cache (F16 / 8-bit), GPUs, prompt chunk
+        and CPU threads - maya-ling's own flags; a save from the page (every setting sent back) changes nothing it did
+        not change, and writes no --vision (the page offers no pictures for it); one answer at a time."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0},
+                                                                   {"index": 1, "name": "RTX 3090", "vram_gb": 24.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        cfg = M.read(self.ling_cfg())
+        self.assertEqual(M.family(cfg), "ling")
+        s = M.settings_of(cfg)
+        self.assertEqual(s, {"context": 65536, "gpus": [0], "env": {}, "ablate": False, "images": False, "kv": "f16",
+                             "draft": "on", "parallel": 1, "prefill_chunk": None, "cpu_threads": None})
+        self.assertEqual(M.choices(cfg)["draft"], ["on", "none"])
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "on"})["args"], "--drafting"), "auto")   # (On: auto stays)
+        self.assertEqual(M.choices(cfg)["kv"], ["f16", "q8"])
+        self.assertFalse(M.choices(cfg)["images"])                  # (no vision file: tools/ling/download.json has none)
+        self.assertEqual(M.apply(cfg, {}), cfg)
+        self.assertEqual(M.apply(cfg, s), cfg)                       # (the page's save: every setting, none changed)
+        new = M.apply(cfg, {**s, "context": 131072, "kv": "q8", "draft": "none", "prefill_chunk": 1024, "cpu_threads": 12})
+        for f, v in (("--max-context", "131072"), ("--kv", "q8"), ("--drafting", "off"), ("--prefill-chunk", "1024"),
+                     ("--cpu-threads", "12")):
+            self.assertEqual(M.flag(new["args"], f), v, f)
+        self.assertNotIn("--vision", new["args"])
+        self.assertEqual({M.settings_of(new)[k] for k in ("kv", "draft")}, {"q8", "none"})
+        back = M.apply(new, {"draft": "on"})                         # (On again: --drafting on, no measuring)
+        self.assertEqual((M.flag(back["args"], "--drafting"), M.settings_of(back)["draft"]), ("on", "on"))
+        self.assertEqual(M.apply(back, M.settings_of(back)), back)
+        for args, want in ((["--drafting", "mtp"], "on"), (["--drafting", "none"], "none"), (["--mtp"], "on"),
+                           (["--spec-k", "2"], "on"), (["--spec-k", "0"], "none"), ([], "none")):
+            self.assertEqual(M.ling_draft_of(args), want, args)
+        two = M.apply(cfg, {**s, "gpus": [0, 1]})
+        self.assertEqual((two["gpu"], M.flag(two["args"], "--gpus")), ([0, 1], "0,1"))
+        for bad, why in (({"parallel": 2}, "one request at a time"), ({"kv": "fp8"}, "f16 or q8"), ({"draft": "auto"}, "on or off"),
+                         ({"prefill_chunk": 32}, "Prefill chunk"), ({"tp": 2}, "not a setting"),
+                         ({"reserve_gb": 1.0}, "not a setting")):
+            with self.assertRaises(ValueError, msg=str(bad)) as e:
+                M.apply(cfg, bad)
+            self.assertIn(why, str(e.exception))
+        # (a vision file the user added by hand: the page's save keeps it as it is)
+        own = M.read(self.ling_cfg(extra=("--mmproj", "/m/mmproj.gguf")))
+        self.assertEqual(M.apply(own, M.settings_of(own)), own)
+
+    def test_ling_described_for_the_page(self):
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0}])
+        cards.start()
+        self.addCleanup(cards.stop)
+        m = M.describe(self.ling_cfg(), None)
+        self.assertEqual((m["family"], m["model"], m["ok"]), ("ling", "ling-3.2-air", True))
+        self.assertEqual(m["contexts"], [8192, 16384, 32768, 65536, 131072, 262144])
+        self.assertEqual(m["context_range"]["tested"], 262144)
+        self.assertEqual(m["ling_kv_bytes"], {"f16": 8064, "q8": 4704})
+        fit = m["ling_fit"]["f16"]["65536"]
+        self.assertTrue({"fits_trunk", "resident", "vram_pct", "ssd_gib"} <= set(fit))   # (what the page's note reads)
+        self.assertEqual(sorted(m["ling_fit"]), ["f16", "q8"])
+
     def test_hy4_read_and_written_with_its_own_flags(self):
         cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "V100", "vram_gb": 16.0}
                                                                    for i in range(4)])
@@ -324,7 +618,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256})
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
@@ -348,10 +642,22 @@ class Settings(unittest.TestCase):
         self.assertEqual((one["gpu"], "--gpus" in one["args"]), ([1], False))
         three = M.apply(cfg, {"gpus": [0, 2, 3]})
         self.assertEqual((three["gpu"], M.flag(three["args"], "--gpus")), ([0, 2, 3], "0,1,2"))
+        # KV cache: auto (no flag, the default) or 8-bit rows (--kv q8: the setup's opt-in faster drafting) - another
+        # setting left as it is; a config's own --kv f16 stays offered, other formats are refused
+        q8 = M.apply(cfg, {"kv": "q8"})
+        self.assertEqual((M.flag(q8["args"], "--kv"), M.settings_of(q8)["kv"]), ("q8", "q8"))
+        self.assertEqual([x for x in q8["args"] if x not in ("--kv", "q8")], before)
+        self.assertEqual(M.apply(M.apply(q8, {"draft": "none"}), {})["args"], q8["args"])   # (drafting: rows kept)
+        self.assertEqual(M.apply(q8, {"kv": "auto"})["args"], before)
+        f16 = {**cfg, "args": before + ["--kv", "f16"]}
+        self.assertEqual(M.flag(M.apply(f16, M.settings_of(f16))["args"], "--kv"), "f16")
+        for bad in ("f16", "int8"):
+            with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
+                M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
         for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
-                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "one cache format"),
-                                ("kv", "int8", "one cache format"), ("kv_streaming", True, "KV streaming: .* by itself"),
+                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
+                                ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
                                 ("ablate", True, "Refusal ablation: not available for this model")):
             with self.assertRaisesRegex(ValueError, why):
@@ -373,6 +679,22 @@ class Settings(unittest.TestCase):
         # (no VRAM figure: the contexts up to the one the setup wrote - test_hy4_contexts_that_fit)
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
         self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
+
+    def test_hy4_tensor_parallel_auto_round_trip(self):
+        """#1249: Hy4-Flash shows tp "auto"; saving it (or going back to it) writes no --tp, a number writes one."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "V100", "vram_gb": 16.0}
+                                                                   for i in range(4)])
+        cards.start()
+        self.addCleanup(cards.stop)
+        cfg = M.read(hy4_cfg(self.d))
+        self.assertEqual(M.settings_of(cfg)["tp"], "auto")
+        self.assertNotIn("--tp", M.apply(cfg, {"tp": "auto"})["args"])
+        two = M.apply(cfg, {"tp": 2})
+        self.assertEqual((M.flag(two["args"], "--tp"), M.settings_of(two)["tp"]), ("2", 2))
+        back = M.apply(two, {"tp": "auto"})
+        self.assertNotIn("--tp", back["args"])
+        self.assertEqual(M.settings_of(back)["tp"], "auto")
+        self.assertEqual(M.apply(cfg, {"tp": ""})["args"], M.apply(cfg, {"tp": "auto"})["args"])
 
     def test_hy4_a_new_context_gets_the_setups_chunk_again(self):
         """A small-card layout's prompt chunk is the setup's choice for one context (maya.py's hy4_fit: a picture's
@@ -617,6 +939,65 @@ class Settings(unittest.TestCase):
             M._HY4_BEFORE.clear()
             self.used.start()
 
+    def test_hy4_page_counts_the_vram_windows_gives_the_engine(self):
+        """Windows keeps part of every card from the programs on it: the setup measured what the engine's CUDA gets
+        (maya.py's hy4_engine_room, kept in the config with the card's VRAM) and the page counts no more than that -
+        on the card it was measured on; a config without it, or another card now: as before."""
+        import maya
+        p = hy4_cfg(self.d)
+        c = json.loads(p.read_text())
+        c.update(args=["--pack", M.flag(c["args"], "--pack"), "--max-context", "8192", "--chunk", "256",
+                       "--reserve-gb", "0.5", "--vram-experts", "0", "--dfly2"], gpu=[0])
+        c["installer"].update(layout="8gb", hy4_quant="maya-xs", engine_room_gb={"0": [7.48, 8.0]})
+        p.write_text(json.dumps(c, indent=1))
+        cfg = M.read(p)
+        for vram, usable in ((8.0, 7.48), (12.0, 12.0 - 76 / 1024)):    # (76 MiB in use, nvidia-smi's reading)
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "x", "vram_gb": vram}]), \
+                    mock.patch.object(M, "hy4_used", side_effect=lambda gpus: {i: 76 for i in gpus}):
+                self.assertAlmostEqual(M.hy4_room(cfg)["usable"], usable)
+                self.assertEqual(M.hy4_cards(cfg, M.machine_gpus())[0].get("engine_room_gb"),
+                                 7.48 if vram == 8.0 else None)
+                fit = M.hy4_refit(cfg)
+                self.assertAlmostEqual(fit["usable"], usable)
+        self.assertEqual(M.hy4_cards({"installer": {"engine_room_gb": {"0": "x", "a": [1, 2]}}},
+                                     [{"index": 0, "vram_gb": 8.0}]), {0: {"index": 0, "vram_gb": 8.0}})
+        self.assertEqual(maya.hy4_usable_gib([{"index": 0, "vram_gb": 8.0}], {0: 1024}), 7.0)
+
+    def test_hy4_page_counts_the_share_the_engine_measured(self):
+        """The setup kept CUDA's reading beside the room (its first guess for CUDA's own share): once the engine has
+        measured the share on that card (maya.py's HY4_ROOM_STORE, this PC, card and driver), the page counts the
+        reading with it, as the next setup does; no record, or a config without the reading: the setup's figure."""
+        import maya
+        cfg = {"installer": {"engine_room_gb": {"0": [7.537, 8.0, 7.037]}}}
+        gl = [{"index": 0, "name": "x", "vram_gb": 8.0}]
+        M._gpu_cache.pop("room_own", None)
+        self.addCleanup(M._gpu_cache.pop, "room_own", None)
+        for own, room in (({0: 0.42}, 7.457), ({}, 7.537)):
+            with mock.patch.object(M, "hy4_room_own", return_value=own):
+                self.assertAlmostEqual(M.hy4_cards(cfg, gl)[0]["engine_room_gb"], room)
+        with mock.patch.object(M, "hy4_room_own", side_effect=AssertionError("not asked")):
+            self.assertAlmostEqual(M.hy4_cards({"installer": {"engine_room_gb": {"0": [7.48, 8.0]}}}, gl)[0]
+                                   ["engine_room_gb"], 7.48)
+        # the record for this PC's card and driver, by the setup's own key (setup.py's list: its PCI id and driver)
+        raw = [{"index": 0, "name": "x", "vram_gb": 8.0, "pci": "00000000:01:00.0", "driver": "610.88"}]
+        with mock.patch.object(maya, "hy4_room_load", return_value={maya.hy4_room_key(raw[0]): {"own_gib": 0.42}}), \
+                mock.patch.object(maya.S, "gpus", return_value=raw):
+            self.assertEqual(M.hy4_room_own(), {0: 0.42})
+            M._gpu_cache.pop("room_own", None)
+            with mock.patch.object(maya.S, "gpus", return_value=[dict(raw[0], driver="615.10")]):
+                self.assertEqual(M.hy4_room_own(), {})
+        # the server's start: the card to measure, and the figure said once kept
+        with mock.patch.object(maya, "hy4_room_due", return_value={"index": 0}):
+            self.assertEqual(M.hy4_room_due({}), {"index": 0})
+        with mock.patch.object(maya, "hy4_room_due", side_effect=OSError("no driver")):
+            self.assertIsNone(M.hy4_room_due({}))
+        with mock.patch.object(maya, "hy4_room_measure", return_value={"own_gib": 0.42}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(M.hy4_room_measured({}, {"name": "RTX"}, {}), {"own_gib": 0.42})
+        self.assertIn("0.42 GB", out.getvalue())
+        with mock.patch.object(maya, "hy4_room_measure", side_effect=ValueError):
+            self.assertIsNone(M.hy4_room_measured({}, {}, {}))
+
     def test_hy4_contexts_that_fit(self):
         """Hy4-Flash's context on the Models page: only what fits the config's cards by its layout's plan, as the
         setup works it out (maya.py's hy4_fit) - the engine has no RAM fallback for these parts and stops at its
@@ -793,6 +1174,32 @@ class Settings(unittest.TestCase):
                "installer": {"family": "qwen", "quant": "CYBER-FROST-3.8-PS", "qwen_quant": "q5_k_m"}}
         self.assertEqual(M.quant_label(cfg, Path("maya-cyber-frost.json")), "Q5_K_M")
         self.assertEqual(M.maya_quants.config_label(cfg), "Qwen-3.8-Flash-Next (CYBER-FROST) · Q5_K_M")
+
+
+class PageValidity(unittest.TestCase):
+    """The Models page's own check of a draft (serve/web/models.js badField), run with node where it is installed."""
+
+    def test_tp_auto_is_a_valid_value(self):       # #1249: "Save and restart" stayed disabled for Hy4-Flash
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        import re
+        src = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        parts = [re.search(pat, src, re.S).group(0) for pat in (
+            r"const NUMS = \[.*?\];", r"const DECS = \[.*?\];", r"const whole = [^\n]*;",
+            r"const decimal = [^\n]*;", r"function badField\(k, v\) \{.*?\n\}")]
+        script = "\n".join(parts) + """
+const r = {auto: badField("tp", "auto"), two: badField("tp", "2"), empty: badField("tp", ""), zero: badField("tp", 0),
+  word: badField("tp", "fast"), ctxAuto: badField("context", "auto"), other: badField("prefill_chunk", "x"),
+  dec: badField("reserve_gb", "1.5"), decBad: badField("reserve_gb", "a")};
+console.log(JSON.stringify(r));"""
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {"auto": False, "two": False, "empty": False, "zero": False,
+                                                  "word": True, "ctxAuto": True, "other": True,
+                                                  "dec": False, "decBad": True})
 
 
 class Served(unittest.TestCase):
@@ -1372,6 +1779,30 @@ class Ablate(unittest.TestCase):
         self.assertFalse(M.choices(cfg)["ablate"]["available"])
         self.assertEqual(M.choices(cfg)["ablate"]["why"], "not available for this model")
         self.assertNotIn("--ablate", M.ablate_args(cfg, list(cfg["args"])))
+
+    def test_ik2_loads_it(self):
+        """Inkling-2-Mini (maya-ik2): the switch with its direction file, loaded off by default, as the other engines."""
+        d = self.d / "models" / "Inkling-2-Mini"
+        (d / "maya-ik2" / "tokenizer").mkdir(parents=True)
+        (d / "Inkling-2-Mini-UD-Q4_K_XL.gguf").write_bytes(b"x" * 1000)
+        cfg = {"exe": "/b/maya-ik2", "args": ["--model", str(d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"), "--max-context", "262144"],
+               "tokenizer": str(d / "maya-ik2" / "tokenizer"), "model_name": "inkling-2-mini", "gpu": [0],
+               "env": {"IK2_KV": "fp8"}, "installer": {"family": "ik2", "ik2_quant": "ud-q4_k_xl"}}
+        self.assertFalse(M.choices(cfg)["ablate"]["available"])
+        self.assertIn("no refusal direction", M.choices(cfg)["ablate"]["why"])
+        f = self.d / ("Inkling-2-Mini" + M.ABLATE_SUFFIX)
+        f.write_bytes(b"GGUF")
+        cfg["ablate"] = {"file": str(f), "model": "Inkling-2-Mini"}
+        self.assertTrue(M.choices(cfg)["ablate"]["available"])
+        cfg["args"] = M.ablate_args(cfg, list(cfg["args"]))
+        self.assertEqual(M.flag(cfg["args"], "--ablate"), str(f))
+        self.assertEqual(M.flag(cfg["args"], "--ablate-default"), "off")
+        self.assertEqual(M.flag(cfg["args"], "--model"), str(d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"))
+        on = M.apply(cfg, {"ablate": True})
+        self.assertTrue(on["ablate"]["default"])
+        self.assertTrue(M.settings_of(on)["ablate"])
+        self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")   # (the engine's flag stays: each request asks)
+        self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
 
     def test_qwen_greyed_out(self):
         cfg = M.read(glm_cfg(self.d))

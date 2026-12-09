@@ -187,6 +187,20 @@ int main() {
     };
     const int kCands[2] = {4096, 2048};
     CHECK(hy4::mtp_rows_bytes(1024, 3072) == 1024.0 * 3072 * 20);
+    {   // the MTP block's room (#1295): the download's BF16 block exactly as before (0.56 of it), a block quantized in
+        // the file at its own size - the Q3_K / Q8_0 block of 1,686,941,344 bytes no longer counted as 0.94 GB
+        const double bf16 = 7486183072.0 + 36 * 256.0 + 123456789.0;   // (its tensors, 256 a tensor, some cache)
+        CHECK(hy4::mtp_block_bytes(bf16, 0) == bf16 * 0.56);
+        const double q = 1686941344.0 + 36 * 256.0, cache = 123456789.0;
+        const double got = hy4::mtp_block_bytes(q + cache, q);
+        CHECK(got == 0.56 * cache + q);
+        CHECK(got > q && got < q + cache);
+        CHECK(hy4::mtp_block_bytes(q + cache, 0.5 * q) < got);   // (half of it BF16: less)
+        // (HY4_MTP_Q4K: the experts' Q8_0 bytes less their Q4_K bytes come off the BF16 block's room, never below kept)
+        CHECK(hy4::mtp_block_bytes(bf16, 0, 0) == bf16 * 0.56);
+        CHECK(hy4::mtp_block_bytes(bf16, 0, 1.8e9) == bf16 * 0.56 - 1.8e9);
+        CHECK(hy4::mtp_block_bytes(q + cache, q, 1e12) == q);
+    }
     {   // three roomy cards: 4096, tensor parallel, the pass on its own scratch - asked for the base, then the largest
         Rig r{32.0, 17.0, 4.6, 0.83, 1.15, 3, 1 << 30, 1 << 30, ""};
         CHECK(hy4::chunk_pick(r, kCands, 1024) == 4096);
@@ -200,6 +214,22 @@ int main() {
         r.tried.clear();
         CHECK(hy4::chunk_pick(r, kCands, 1024) == 2048);
         CHECK(r.tried == "1024 4096 2048 ");
+    }
+    {   // a group that holds every expert at the base and a part of them (the CPU lane's the others) above it: a chunk
+        //  never costs an expert its place in the group's VRAM; a group that holds a part at the base takes the chunk
+        struct Lane {
+            int all_up_to;
+            hy4::ChunkTry operator()(int chunk) {
+                hy4::ChunkTry t;
+                t.ok = true;
+                t.tp = 4;
+                t.lane = chunk > all_up_to;
+                return t;
+            }
+        };
+        Lane full{2048}, part{0};
+        CHECK(hy4::chunk_pick(full, kCands, 1024) == 2048);
+        CHECK(hy4::chunk_pick(part, kCands, 1024) == 4096);
     }
     {   // one card: the largest chunk the model's own parts leave room for
         Rig r{9.0, 0, 4.6, 0.83, 1.15, 1, 1 << 30, 1 << 30, ""};

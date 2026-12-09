@@ -324,6 +324,24 @@ class ImageUUIDIsolationHTTP(unittest.TestCase):
         self.assert_miss(self.post(key=b))
         self.assertEqual(self.post(key=a)[0], 200)
 
+    def test_model_api_chat_keeps_uuid_owner_for_json_and_streaming(self):
+        import json
+        self.service.model_management = True
+        self.service.api_key = ["key-a", "key-b"]
+        a, b = {"x-api-key": "key-a"}, {"Authorization": "Bearer key-b"}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.service.vision.image_ids.clear()
+                self.assertEqual(self.post("red", a, stream=stream, path="/api/chat")[0], 200)
+                status, headers, raw = self.post(key=b, stream=stream, path="/api/chat")
+                self.assertEqual(status, 400)
+                self.assertIn("application/json", headers["Content-Type"])
+                self.assertEqual(json.loads(raw), {"error":
+                    "Cache miss for image at index 0 but data is not provided."})
+                self.assertEqual(self.post(key=a, stream=stream, path="/api/chat")[0], 200)
+                # The namespace also follows the key across the OpenAI and model API routes.
+                self.assertEqual(self.post(key=a, stream=stream)[0], 200)
+
     def test_global_eviction_refresh_and_retry_remain_key_isolated(self):
         from unittest.mock import patch
         self.service.api_key = ["key-a", "key-b"]

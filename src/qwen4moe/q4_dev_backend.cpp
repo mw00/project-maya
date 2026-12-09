@@ -1,0 +1,2853 @@
+// Project Maya - qwen4moe
+//
+// q4_dev_backend.cpp - the q4::backend contract (q4_backend.h) over any q4_dev_ops (docs/qwen4moe/GPU_DESIGN.md 3.9,
+// 6.1-6.4): sequences as state slots and KV pages, appends cut into steps (q4_step_builder, then the schedule of
+// q4_dev_forward.cpp), logits rows read back, restore points, taps. make_dev_backend runs it over the q4_dev_ops it is
+// given: the CUDA/HIP one (gpu/q4g_backend.cu: make_gpu_backend), SYCL (sycl/q4s_backend.cpp), or the CPU emulation in
+// tests.
+//
+// Multi-GPU layer split (design 6.1): when ops_->n_devices() > 1, contiguous trunk layer ranges are placed across
+// devices 0 .. N-1 (by --layer-split manual counts / boundaries, opt.split proportions, or auto proportional to usable
+// VRAM after scratch, output head and MTP). Device 0 embeds tokens or embedding rows (pictures: embd_input = true, with
+// 4-int M-RoPE positions for embedding rows and optional 1-int positions for tokens); each device runs its own layers
+// with its own KV pages, GDN/PLE/QSA state, scratch and captured decode graphs; the residual stream [T][D] FP32 crosses
+// device boundaries via q4_dev_ops::copy_peer (P2P DMA where supported, else staged); the last device holds the output
+// head and MTP block. Multi-chunk prompts pipeline micro-batches across all devices simultaneously with double/N-buffered
+// step records and receive buffers. Single-GPU (n_devices() == 1) keeps the exact same memory layout, single-graph
+// decode path and bit-for-bit behaviour.
+//
+// STATE AS BYTES (state_io): the reference's record, byte for byte (docs/qwen4moe/STATE.md sections 1 to 3), gathered
+// from and scattered back to whichever device owns each layer, so state files are portable across 1..N GPUs and CPU.
+//
+// STEERING: the refusal direction (--ablate; q4_backend.h steer_kind::ablation) on every device holding trunk layers.
+
+#include "gpu/q4a_head.h"
+#include "q4_ablate_capture.h"
+#include "q4_dev_forward.h"
+#include "q4_dev_tiers.h"
+#include "q4_model.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace {
+
+using q4::error;
+
+std::string fmt_mib(uint64_t b) {
+    return std::to_string((b + (1u << 19)) >> 20) + " MiB";
+}
+
+bool is_out_of_memory(const std::exception & e) {
+    const std::string w = e.what();
+    return w.find("out of memory") != std::string::npos || w.find("OutOfMemory") != std::string::npos;
+}
+
+constexpr uint64_t k_retry_step = 256ull << 20;
+
+uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1) / a * a;
+}
+
+uint64_t sub0(uint64_t a, uint64_t b) {
+    return a > b ? a - b : 0;
+}
+
+// Resolve manual --layer-split integers into exact per-device counts summing to n_layer.
+// Accepts either:
+//   - N non-negative counts summing to n_layer (e.g. 20,20 for 2 GPUs on 40 layers), or
+//   - N - 1 strictly increasing boundary layers 0 < b[0] < ... < n_layer (first layer of each later GPU,
+//     e.g. 20 for 2 GPUs or 14,27 for 3 GPUs, matching serve/server.py's convention).
+std::vector<int> resolve_layer_counts(const std::vector<int> & vals, int n_dev, uint32_t n_layer) {
+    if (vals.empty()) {
+        return {};
+    }
+    if ((int) vals.size() == n_dev) {
+        uint64_t sum = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            if (vals[(size_t) d] < 0) {
+                throw error("--layer-split: negative layer count for device " + std::to_string(d));
+            }
+            sum += (uint64_t) vals[(size_t) d];
+        }
+        if (sum != n_layer) {
+            throw error("--layer-split: layer counts sum to " + std::to_string(sum) + ", the model has " +
+                        std::to_string(n_layer) + " layers");
+        }
+        return vals;
+    }
+    if (n_dev > 1 && (int) vals.size() == n_dev - 1) {
+        std::vector<int> counts((size_t) n_dev, 0);
+        int              prev = 0;
+        for (int d = 0; d < n_dev - 1; ++d) {
+            const int b = vals[(size_t) d];
+            if (b <= prev || (uint32_t) b >= n_layer) {
+                throw error("--layer-split: split boundary " + std::to_string(b) +
+                            " must ascend strictly between 1 and " + std::to_string(n_layer - 1));
+            }
+            counts[(size_t) d] = b - prev;
+            prev               = b;
+        }
+        counts[(size_t) (n_dev - 1)] = (int) n_layer - prev;
+        return counts;
+    }
+    throw error("--layer-split: expected " + std::to_string(n_dev) + " layer counts summing to " +
+                std::to_string(n_layer) +
+                (n_dev > 1 ? " (or " + std::to_string(n_dev - 1) + " split boundaries)" : "") + ", got " +
+                std::to_string(vals.size()) + " value(s)");
+}
+
+// ---- the state records (docs/qwen4moe/STATE.md): the reference's little-endian bytes ------------------------------
+
+constexpr uint32_t k_state_magic   = 0x53523451u;  // "Q4RS", a whole sequence state
+constexpr uint32_t k_state_version = 1;
+constexpr uint32_t k_fixed_magic   = 0x46523451u;  // "Q4RF", a restore point
+constexpr uint32_t k_fixed_version = 1;
+
+struct st_writer {
+    std::vector<uint8_t> & out;
+    void bytes(const void * p, size_t k) {
+        if (k == 0) {
+            return;
+        }
+        const uint8_t * b = static_cast<const uint8_t *>(p);
+        out.insert(out.end(), b, b + k);
+    }
+    void u32(uint32_t v) { bytes(&v, 4); }
+    void u64(uint64_t v) { bytes(&v, 8); }
+};
+
+struct st_reader {
+    const uint8_t * p    = nullptr;
+    size_t          n    = 0;
+    size_t          off  = 0;
+    const char *    kind = "sequence state";
+    size_t          left() const { return n - off; }
+    const uint8_t * take(size_t k) {
+        if (k > left()) {
+            throw error(std::string(kind) + ": truncated data");
+        }
+        const uint8_t * q = p + off;
+        off += k;
+        return q;
+    }
+    uint32_t u32() {
+        uint32_t v;
+        std::memcpy(&v, take(4), 4);
+        return v;
+    }
+    uint64_t u64() {
+        uint64_t v;
+        std::memcpy(&v, take(8), 8);
+        return v;
+    }
+    void expect_end() const {
+        if (off != n) {
+            throw error(std::string(kind) + ": trailing bytes");
+        }
+    }
+};
+
+struct st_view {
+    int64_t         n     = 0;
+    const uint8_t * cells = nullptr;
+    struct mem {
+        std::vector<const uint8_t *> k, v, kraw, kpool;
+    };
+    mem                                                      trunk, mtp;
+    std::vector<std::pair<const uint8_t *, const uint8_t *>> gdn;
+    const uint8_t *                                          ple  = nullptr;
+    const uint8_t *                                          last = nullptr;
+};
+
+int64_t fast_n_in(const q4::hparams & hp) {
+    int64_t n = std::max<int64_t>((int64_t) hp.n_embd, (int64_t) hp.n_ff_shexp);
+    for (uint32_t f : hp.n_ff_exp) {
+        n = std::max<int64_t>(n, (int64_t) f);
+    }
+    n = std::max<int64_t>(n, (int64_t) hp.ssm_d_inner);
+    n = std::max<int64_t>(n, (int64_t) hp.indexer_head_size * (int64_t) hp.indexer_n_head);
+    for (uint32_t h : hp.n_head) {
+        n = std::max<int64_t>(n, (int64_t) h * (int64_t) hp.head_dim);
+    }
+    for (uint32_t h : hp.n_head_kv) {
+        n = std::max<int64_t>(n, (int64_t) h * (int64_t) hp.head_dim);
+    }
+    return (n + 31) / 32 * 32;
+}
+
+uint64_t fast_scratch_floats(const q4::hparams & hp, int64_t tc, int64_t k0) {
+    const int64_t n = fast_n_in(hp);
+    const int64_t f = 2 * (n / 4) + 2 * (n / 32);
+    return (uint64_t) ((f + 3) & ~(int64_t) 3) * (uint64_t) std::max<int64_t>(tc, 8 * k0);
+}
+
+class dev_backend final : public q4::backend {
+  public:
+    dev_backend(const q4::model & m, const q4::gpu_backend_options & opt, std::unique_ptr<q4_dev_ops> ops) :
+        m_(m), opt_(opt), ops_(std::move(ops)) {
+        const q4::hparams & hp = m.hp();
+        if (!ops_ || ops_->n_devices() < 1) {
+            throw error("GPU backend: no device");
+        }
+        fb_ = dynamic_cast<q4_dev_fb *>(ops_.get());
+        if (fb_ == nullptr) {
+            throw error("GPU backend: the device library has no fallback kernels");
+        }
+        if (opt.kv_type == "f32") {
+            kv_type_ = q4::T_F32;
+        } else if (opt.kv_type == "f16") {
+            kv_type_ = q4::T_F16;
+        } else if (opt.kv_type == "q8") {
+            kv_type_ = q4::T_Q8_0;
+        } else {
+            throw error("GPU backend: unknown KV type " + opt.kv_type + " (f16, q8 or f32)");
+        }
+        if (opt.n_ctx < 1 || opt.n_seq_max < 1 || opt.n_ubatch < 1) {
+            throw error("GPU backend: n_ctx, n_seq_max and n_ubatch must be at least 1");
+        }
+        if (hp.n_expert == 0) {
+            throw error("GPU backend: a model without routed experts is not supported");
+        }
+
+        n_dev_    = ops_->n_devices();
+        head_dev_ = n_dev_ - 1;
+        parts_.resize((size_t) n_dev_);
+        std::vector<q4_dev_info> dis((size_t) n_dev_);
+        for (int d = 0; d < n_dev_; ++d) {
+            dis[(size_t) d]       = ops_->info(d);
+            parts_[(size_t) d].dev = d;
+            parts_[(size_t) d].di  = dis[(size_t) d];
+            parts_[(size_t) d].L   = q4_launch{d, q4_queue_compute};
+        }
+        const q4_dev_info & di0 = dis[0];
+
+        // fast GEMV mask and batched prompt setting
+        uint32_t fast = q4_fast_default;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_FAST")) {
+            fast = (uint32_t) std::strtoul(e, nullptr, 0);
+        }
+        fast_mask_ = opt.repeatable ? 0u : fast;
+        prefill_   = opt.prefill;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_PREFILL")) {
+            prefill_ = std::atoi(e);
+        }
+        // graphs: enabled only when every participating device supports them (not HIP RDNA)
+        bool all_graphs = true;
+        for (const q4_dev_info & di : dis) {
+            all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
+        }
+        graphs_ = all_graphs;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
+            bool hw_graphs = true;
+            for (const q4_dev_info & di : dis) {
+                hw_graphs = hw_graphs && di.graphs;
+            }
+            graphs_ = hw_graphs && std::atoi(e) != 0;
+        }
+        fb_->set_fast(false);
+
+        const q4_mem_knobs        knobs = q4_mem_knobs_env();
+        const q4::os::memory_info mi    = q4::os::query_memory();
+        uint64_t                  min_avail = UINT64_MAX;
+        for (int d = 0; d < n_dev_; ++d) {
+            min_avail = std::min(min_avail, q4_dev_usable(dis[(size_t) d], opt.vram_reserve, mi, knobs.cap_for(d)));
+        }
+        Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
+        if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
+            if (min_avail >= (16ULL << 30)) {
+                Tc_ = 2048;
+            }
+        } else if (di0.backend == "sycl" && opt.n_ubatch == 512) {
+            if (min_avail >= (10ULL << 30)) {
+                Tc_ = 2048;
+            }
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_UBATCH")) {
+            const int u = std::atoi(e);
+            if (u >= 1 && u <= 4096) {
+                Tc_ = u;
+            }
+        }
+        n_s_     = opt.n_seq_max;
+        win_cap_ = opt.verify_window;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_WINDOW")) {
+            win_cap_ = std::atoi(e);
+        }
+        win_cap_ = std::min<int32_t>(win_cap_, std::min<int32_t>(16, Tc_));
+        if (win_cap_ < 2) {
+            win_cap_ = 0;
+        }
+
+        // Pipeline depth and hop buffer capacity for multi-GPU prompt pipelining.
+        pipe_slots_ = n_dev_ > 1 ? std::min(n_dev_ + 1, 4) : 1;
+        pipe_mb_env_ = -1;
+        if (const char * e = std::getenv("MAYA_Q4_GPU_PIPE_MB")) {
+            pipe_mb_env_ = std::atoi(e);
+        }
+        hop_cap_ = 0;
+        if (n_dev_ > 1) {
+            int32_t hcap = std::min<int32_t>(Tc_, 1024);
+            if (pipe_mb_env_ > 0) {
+                hcap = std::min<int32_t>(Tc_, pipe_mb_env_);
+            }
+            hop_cap_ = std::max<int32_t>(hcap, 1);
+        }
+
+        // the MTP block (6.4): built-in or from a separate MTP file (its own embedding stays on the host; its output
+        // matrix is placed on the head device when it differs from the trunk's).
+        mtp_ = opt.mtp;
+        if (mtp_ && !m.has_mtp()) {
+            throw error("GPU backend: MTP was requested, but " + m.mtp_note());
+        }
+
+        // Model-global layer lists for state_io.
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                gdn_layers_.push_back((int32_t) il);
+            } else {
+                attn_layers_.push_back((int32_t) il);
+            }
+        }
+        if (mtp_) {
+            mtp_layers_.push_back((int32_t) hp.n_layer);
+        }
+
+        // Validate manual layer split up front if given.
+        if (!opt.layer_counts.empty()) {
+            manual_counts_ = resolve_layer_counts(opt.layer_counts, n_dev_, hp.n_layer);
+        }
+
+        // KV page cell size is model-global across all devices.
+        const q4_kv_layout kl_ref = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        page_cells_               = kl_ref.page_cells;
+        max_pg_                   = (int32_t) ((opt.n_ctx + page_cells_ - 1) / page_cells_);
+        pages_.reset(new q4_kv_pages(n_s_ * max_pg_, page_cells_, n_s_, max_pg_));
+
+        q4_step_options so;
+        so.tok_rows     = true;
+        so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
+        so.zero_tail    = false;
+        so.n_slots      = n_s_;
+        builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
+        const q4_step_layout & lay = builder_->layout();
+        out_cap_                   = std::min<int32_t>(64, Tc_);
+
+        // Host step record buffers (one per pipeline slot; pinned when supported).
+        rec_pin_.assign((size_t) pipe_slots_, nullptr);
+        rec_h_.resize((size_t) pipe_slots_);
+        for (int s = 0; s < pipe_slots_; ++s) {
+            if (di0.backend != "emu") {
+                try {
+                    rec_pin_[(size_t) s] =
+                        static_cast<uint8_t *>(ops_->alloc(0, (size_t) lay.bytes + 16, q4_mem::host_pinned));
+                    std::memset(rec_pin_[(size_t) s], 0, (size_t) lay.bytes + 16);
+                } catch (...) {
+                    rec_pin_[(size_t) s] = nullptr;
+                }
+            }
+            if (rec_pin_[(size_t) s] == nullptr) {
+                rec_h_[(size_t) s].assign(lay.bytes + 16, 0);
+            }
+        }
+
+        struct undo {
+            dev_backend * b;
+            bool          armed;
+            ~undo() {
+                if (armed) {
+                    b->free_all();
+                }
+            }
+        } guard{this, true};
+
+        std::vector<std::string> notes;
+        std::string              refused;
+        for (const uint64_t extra : {uint64_t{0}, k_retry_step, 3 * k_retry_step, 7 * k_retry_step}) {
+            try {
+                notes = place(lay, dis, extra);
+                refused.clear();
+                break;
+            } catch (const std::exception & e) {
+                if (!is_out_of_memory(e)) {
+                    throw;
+                }
+                refused = e.what();
+                unplace();
+            }
+        }
+        if (!refused.empty()) {
+            throw error("GPU backend: " + di0.name + " has no room for this start after planning again with more of " +
+                        "it left free: " + refused);
+        }
+        guard.armed = false;
+
+        seqs_.resize((size_t) n_s_);
+        info_.name = di0.backend;
+        auto fmt_caps = [&](const q4_dev_info & di) {
+            std::string s = di.arch;
+            const char * unit = di.backend == "cuda" ? "SMs" : di.backend == "sycl" ? "Xe" : "CUs";
+            if (di.caps.n_cu > 0) {
+                s += ", ";
+                if (di.caps.n_cu_overridden()) {
+                    s += std::to_string(di.caps.hw_n_cu) + "->" + std::to_string(di.caps.n_cu) + " " + unit;
+                } else {
+                    s += std::to_string(di.caps.n_cu) + " " + unit;
+                }
+            }
+            if (di.l2_bytes >= (1ull << 20)) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 20) + " MiB";
+            } else if (di.l2_bytes >= 1024ull) {
+                s += ", L2 " + std::to_string(di.l2_bytes >> 10) + " KiB";
+            }
+            if (di.smem_optin >= 1024ull) {
+                s += ", smem " + std::to_string(di.smem_optin >> 10) + " KiB";
+            }
+            s += opt.repeatable ? ", repeatable" : (fast_mask_ != 0 ? ", fast on" : ", fast off");
+            s += std::string(", scale ") + q4_gpu_scale_mode_name(di.caps.scale_mode);
+            if (di.caps.scale_mode == q4_gpu_scale_mode::auto_mode) {
+                s += di.caps.scale_enabled ? ":on" : ":off";
+            }
+            return s;
+        };
+        if (n_dev_ == 1) {
+            info_.description = di0.name + " (" + fmt_caps(di0) + "), " + opt.kv_type + " KV, weights " +
+                                fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
+        } else {
+            info_.description = std::to_string(n_dev_) + " GPUs: ";
+            for (int d = 0; d < n_dev_; ++d) {
+                const dev_part & p = parts_[(size_t) d];
+                if (d > 0) {
+                    info_.description += ", ";
+                }
+                info_.description += "[" + std::to_string(d) + "] " + p.di.name + " (" + fmt_caps(p.di) + ") ";
+                if (p.il0 < p.il1) {
+                    info_.description += "L" + std::to_string(p.il0) + "-" + std::to_string(p.il1 - 1);
+                } else {
+                    info_.description += "no-trunk";
+                }
+                if (p.has_head) {
+                    info_.description += p.has_mtp ? "+head+MTP" : "+head";
+                }
+                info_.description +=
+                    " (" + fmt_mib((size_t) d < plan_.dev_bytes.size() ? plan_.dev_bytes[(size_t) d] : 0) + ")";
+            }
+            info_.description += ", " + opt.kv_type + " KV";
+        }
+        uint64_t n_tier[3] = {0, 0, 0};
+        for (uint32_t il = 0; il < hp.n_layer && il < plan_.host.layers.size(); ++il) {
+            for (q4w_tier t : plan_.host.layers[il].expert_tier) {
+                ++n_tier[(int) t];
+            }
+        }
+        if (tiers_->n_ram() + tiers_->n_file() > 0) {
+            info_.description += ", routed experts " + std::to_string(tiers_->n_vram()) + " in VRAM, " +
+                                 std::to_string(tiers_->n_ram()) + " in RAM (" + fmt_mib(tiers_->ram_bytes()) + ")";
+            if (tiers_->n_file() > 0) {
+                info_.description += ", " + std::to_string(tiers_->n_file()) +
+                                     " read from the drive when picked (slower; ring " +
+                                     fmt_mib(tiers_->ring_bytes()) + ")";
+            }
+        }
+        info_.n_vocab       = hp.n_vocab;
+        info_.n_embd        = hp.n_embd;
+        info_.n_ctx         = opt.n_ctx;
+        info_.n_seq_max     = n_s_;
+        info_.n_threads     = 1;
+        info_.kv_type       = opt.kv_type;
+        info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
+        info_.experts_vram  = n_tier[0];
+        info_.experts_ram   = n_tier[1];
+        info_.embd_input    = true;
+        info_.mtp           = mtp_;
+        info_.verify_window = win_cap_;
+        if (mtp_ && n_dev_ == 1) {
+            info_.description += ", MTP block";
+        }
+        for (const std::string & n : notes) {
+            info_.description += "; " + n;
+        }
+    }
+
+    ~dev_backend() override { free_all(); }
+
+    void free_all() noexcept {
+        sync_all_noexcept();
+        drop_graphs();
+        release_steer();
+        for (uint8_t *& p : rec_pin_) {
+            if (p != nullptr) {
+                try {
+                    ops_->release(0, p, q4_mem::host_pinned);
+                } catch (...) {
+                }
+                p = nullptr;
+            }
+        }
+        for (dev_part & pt : parts_) {
+            for (void * p : pt.allocs) {
+                try {
+                    ops_->release(pt.dev, p, q4_mem::device);
+                } catch (...) {
+                }
+            }
+            pt.allocs.clear();
+            for (void * p : pt.taps_dev) {
+                try {
+                    ops_->release(pt.dev, p, q4_mem::device);
+                } catch (...) {
+                }
+            }
+            pt.taps_dev.clear();
+        }
+        try {
+            tiers_.reset();
+        } catch (...) {
+        }
+        try {
+            q4w_release(*ops_, plan_);
+        } catch (...) {
+        }
+    }
+
+    const q4::backend_info & info() const override { return info_; }
+
+    q4::backend_memory memory() const override {
+        q4::backend_memory b;
+        for (uint64_t x : plan_.dev_bytes) {
+            b.weights += x;
+        }
+        b.weights += plan_.host_bytes + plan_.ram_bytes + plan_.file_bytes;
+        b.state_per_seq = total_slot_bytes_;
+        uint64_t kv_per = 0;
+        for (const dev_part & pt : parts_) {
+            if (pt.has_attn && pt.kl.page_cells > 0) {
+                kv_per += pt.kl.page_bytes / (uint64_t) pt.kl.page_cells;
+            }
+        }
+        b.kv_per_input = kv_per;
+        for (int32_t s = 0; s < n_s_; ++s) {
+            if (seqs_[(size_t) s].used) {
+                const uint64_t np = (uint64_t) pages_->n_pages(s);
+                for (const dev_part & pt : parts_) {
+                    b.sequences += pt.sl.slot_bytes + (pt.has_attn ? np * pt.kl.page_bytes : 0) + pt.kraw_slot;
+                }
+            }
+        }
+        b.restore_points = (uint64_t) rps_.size() * total_slot_bytes_;
+        for (const dev_part & pt : parts_) {
+            b.vram_used += pt.alloc_bytes;
+        }
+        for (uint64_t x : plan_.dev_bytes) {
+            b.vram_used += x;
+        }
+        b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
+        return b;
+    }
+
+    q4::backend_counters counters() const override {
+        q4::backend_counters c = counters_;
+        c.expert_hits          = tiers_->hits();
+        c.expert_lookups       = tiers_->lookups();
+        return c;
+    }
+
+    int32_t seq_new() override {
+        for (int32_t s = 0; s < n_s_; ++s) {
+            if (!seqs_[(size_t) s].used) {
+                seqs_[(size_t) s].used = true;
+                clear(s);
+                return s;
+            }
+        }
+        throw error("GPU backend: " + std::to_string(n_s_) + " sequences exist already");
+    }
+
+    void seq_free(int32_t seq) override {
+        check_seq(seq);
+        clear(seq);
+        seqs_[(size_t) seq].used = false;
+    }
+
+    void seq_clear(int32_t seq) override {
+        check_seq(seq);
+        clear(seq);
+    }
+
+    void seq_copy(int32_t src, int32_t dst) override {
+        check_seq(src);
+        check_seq(dst);
+        if (src == dst) {
+            return;
+        }
+        const auto    pairs = pages_->copy(src, dst);
+        const int64_t nk    = seqs_[(size_t) src].cells.size();
+        const uint64_t rb   = kraw_row_bytes();
+        const size_t  cp    = sizeof(int32_t) * 3u * (size_t) info_.n_ctx;
+        for (dev_part & pt : parts_) {
+            if (pt.f.pages != nullptr) {
+                for (const auto & pr : pairs) {
+                    ops_->copy(pt.L, pt.f.pages + (uint64_t) pr.second * pt.kl.page_bytes,
+                               pt.f.pages + (uint64_t) pr.first * pt.kl.page_bytes, (size_t) pt.kl.page_bytes);
+                }
+            }
+            ops_->copy(pt.L, slot_ptr(pt, dst), slot_ptr(pt, src), (size_t) pt.sl.slot_bytes);
+            if (pt.f.kraw != nullptr && nk > 0) {
+                for (size_t il = 0; il < pt.kraw_off.size(); ++il) {
+                    if (pt.kraw_off[il] == q4_none) {
+                        continue;
+                    }
+                    ops_->copy(pt.L, kraw_ptr(pt, dst, (int32_t) il), kraw_ptr(pt, src, (int32_t) il),
+                               (size_t) ((uint64_t) nk * rb));
+                }
+            }
+            if (pt.f.cell_pos != nullptr) {
+                ops_->copy(pt.L, reinterpret_cast<uint8_t *>(pt.f.cell_pos) + (size_t) dst * cp,
+                           reinterpret_cast<const uint8_t *>(pt.f.cell_pos) + (size_t) src * cp, cp);
+            }
+        }
+        seqs_[(size_t) dst].cells = seqs_[(size_t) src].cells;
+        if (win_seq_ == dst) {
+            win_seq_ = -1;
+        }
+        upload_pages(false);
+    }
+
+    int64_t seq_len(int32_t seq) const override {
+        check_seq(seq);
+        return seqs_[(size_t) seq].cells.size();
+    }
+
+    // --- steering: the refusal direction (q4_backend.h) -----------------------------------------------------------
+    bool steering(q4::steer_kind kind) const override { return kind == q4::steer_kind::ablation; }
+
+    void set_steer(const q4::steer_table & t) override {
+        if (t.kind != q4::steer_kind::ablation) {
+            throw error("GPU backend: a control vector is not built on this backend (only a refusal direction)");
+        }
+        const uint32_t n_layer = m_.hp().n_layer;
+        if (t.n_embd <= 0 || (uint32_t) t.n_embd != info_.n_embd) {
+            throw error("steering: a direction of " + std::to_string(t.n_embd) + " values; the model's hidden size is " +
+                        std::to_string(info_.n_embd));
+        }
+        if (t.scale.size() != (size_t) n_layer) {
+            throw error("steering: the table holds " + std::to_string(t.scale.size()) + " layers; the model has " +
+                        std::to_string(n_layer));
+        }
+        if (t.dir.size() < (size_t) n_layer * (size_t) t.n_embd) {
+            throw error("steering: the table's directions are shorter than its layers and hidden size");
+        }
+        for (float v : t.scale) {
+            if (!std::isfinite(v)) {
+                throw error("steering: a layer's scale is not a finite number");
+            }
+        }
+        const size_t bytes = (size_t) n_layer * (size_t) t.n_embd * sizeof(float);
+        sync_all();
+        drop_graphs();
+        for (dev_part & pt : parts_) {
+            if (pt.abl_dev == nullptr) {
+                pt.abl_dev = static_cast<float *>(ops_->alloc(pt.dev, bytes, q4_mem::device));
+            }
+            ops_->copy(pt.L, pt.abl_dev, t.dir.data(), bytes);
+            pt.f.abl_dir   = pt.abl_dev;
+            pt.f.abl_scale = t.scale;
+        }
+        has_steer_ = true;
+    }
+
+    void clear_steer(q4::steer_kind kind) override {
+        if (kind != q4::steer_kind::ablation || !has_steer_) {
+            return;
+        }
+        sync_all();
+        drop_graphs();
+        release_steer();
+    }
+
+    // --- state as bytes (docs/qwen4moe/STATE.md) --------------------------------------------------------------
+    bool state_io() const override { return true; }
+
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        check_seq(seq);
+        const int64_t n = seqs_[(size_t) seq].cells.size();
+        st_writer     w{out};
+        w.u32(k_state_magic);
+        w.u32(k_state_version);
+        put_geometry(w);
+        put_mem(w, seq, n, false);
+        w.u32((uint32_t) gdn_layers_.size());
+        for (int32_t il : gdn_layers_) {
+            const dev_part & pt = owner_of(il);
+            put_floats(w, pt, seq, pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
+            put_floats(w, pt, seq, pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
+        }
+        if (ple_dev_ >= 0) {
+            const dev_part & pt = parts_[(size_t) ple_dev_];
+            put_floats(w, pt, seq, pt.sl.ple_hist, m_.hp().ple_state_floats());
+        } else {
+            w.u64(0);
+        }
+        {
+            const dev_part & pt = parts_[(size_t) head_dev_];
+            put_floats(w, pt, seq, pt.sl.last_h, m_.hp().hc_dim());
+        }
+        put_mem(w, seq, n, true);
+    }
+
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        check_seq(seq);
+        const st_view v = read_state(data, n);
+        if (!pages_->reserve(seq, v.n)) {
+            throw error("GPU backend: no room in the KV pages for " + std::to_string(v.n) + " inputs");
+        }
+        pages_->truncate(seq, v.n);
+        upload_pages(false);
+        apply_state(seq, v);
+        upload_kraw(seq, v);
+        seqs_[(size_t) seq].cells = read_cells(v);
+        if (v.n > 0) {
+            std::vector<int32_t> cp((size_t) v.n * 3u);
+            const q4_cells &     cells = seqs_[(size_t) seq].cells;
+            for (int64_t i = 0; i < v.n; ++i) {
+                cp[(size_t) i * 3u + 0u] = cells[i].t;
+                cp[(size_t) i * 3u + 1u] = cells[i].y;
+                cp[(size_t) i * 3u + 2u] = cells[i].x;
+            }
+            for (dev_part & pt : parts_) {
+                if (pt.f.cell_pos != nullptr) {
+                    ops_->copy(pt.L, pt.f.cell_pos + (int64_t) seq * (int64_t) info_.n_ctx * 3, cp.data(),
+                               cp.size() * sizeof(int32_t));
+                }
+            }
+        }
+        if (win_seq_ == seq) {
+            win_seq_ = -1;
+        }
+        if (!taps_.empty()) {
+            taps_[(size_t) seq].clear();
+        }
+        sync_all();
+    }
+
+    q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        check_seq(seq);
+        const bool ablate_on = opt.ablate && has_steer_;
+        for (dev_part & pt : parts_) {
+            pt.f.ablate = ablate_on;
+        }
+        q4::append_result res;
+        seq_t &           S    = seqs_[(size_t) seq];
+        const int64_t     len0 = S.cells.size();
+        if (in.n < 0) {
+            throw error("append: a negative input count");
+        }
+        if (in.n > 0 && (in.tokens == nullptr) == (in.embd == nullptr)) {
+            throw error("append: give either tokens or embedding rows");
+        }
+        if (in.embd != nullptr && in.pos == nullptr) {
+            throw error("append: embedding rows need their positions");
+        }
+        if (len0 + in.n > info_.n_ctx) {
+            throw error("append: the sequence would hold " + std::to_string(len0 + in.n) + " inputs, above n_ctx " +
+                        std::to_string(info_.n_ctx));
+        }
+        if (in.tokens != nullptr) {
+            int32_t prev_pos = S.cells.pos_max();
+            for (int64_t i = 0; i < in.n; ++i) {
+                if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                    throw error("append: token " + std::to_string(in.tokens[i]) + " is outside the vocabulary");
+                }
+                if (in.pos != nullptr) {
+                    const int32_t t = in.pos[i];
+                    if (t < 0 || t <= prev_pos) {
+                        throw error("append: token position " + std::to_string(t) + " does not come after " +
+                                    std::to_string(prev_pos));
+                    }
+                    prev_pos = t;
+                }
+            }
+        } else if (in.embd != nullptr) {
+            int32_t prev_pos = S.cells.pos_max();
+            for (int64_t i = 0; i < in.n; ++i) {
+                const int32_t t = in.pos[4 * i];
+                if (t < 0 || t < prev_pos) {
+                    throw error("append: embedding row position " + std::to_string(t) + " comes before " +
+                                std::to_string(prev_pos));
+                }
+                prev_pos = t;
+            }
+        }
+        int64_t prev = len0;
+        for (int64_t s : opt.snap_at) {
+            if (s <= prev || s > len0 + in.n) {
+                throw error("append: snap_at must ascend inside the call's inputs");
+            }
+            prev = s;
+        }
+        if (opt.verify_window) {
+            if (in.embd != nullptr) {
+                throw error("append: verify window takes tokens only");
+            }
+            if (win_cap_ < 2 || parts_[0].f.win == nullptr) {
+                throw error("append: this backend has no verify window");
+            }
+            if (in.n < 2 || in.n > win_cap_) {
+                throw error("append: verify window takes 2 to " + std::to_string(win_cap_) + " inputs");
+            }
+            if (!opt.snap_at.empty()) {
+                throw error("append: verify window cannot take restore points");
+            }
+            if (opt.chunk > 0 && opt.chunk < in.n) {
+                throw error("append: verify window must fit in one step");
+            }
+        }
+        if (in.n == 0) {
+            if (opt.logits_out) {
+                opt.logits_out->clear();
+            }
+            return res;
+        }
+        win_seq_ = -1;
+        if (!pages_->reserve(seq, len0 + in.n)) {
+            throw error("append: no room in the KV pages");
+        }
+        upload_pages(false);
+        if (!taps_.empty()) {
+            taps_[(size_t) seq].assign(tap_ids_.size(), std::vector<float>());
+        }
+        const int64_t      V   = info_.n_vocab;
+        const bool         all = opt.logits == q4::logits_mode::all;
+        int64_t            cap = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
+        std::vector<float> rows;
+        if (all) {
+            cap = std::min<int64_t>(cap, out_cap_);
+            rows.resize((size_t) (in.n * V));
+        }
+
+        // Decide whether to use multi-GPU pipelined micro-batching for this append.
+        const bool any_host_sel = parts_[0].f.host_sel;
+        const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
+                              !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
+                              tap_ids_.empty();
+        int64_t pipe_mb = 0;
+        if (can_pipe) {
+            if (opt.chunk > 0) {
+                pipe_mb = std::min<int64_t>(cap, hop_cap_);
+            } else if (pipe_mb_env_ > 0) {
+                pipe_mb = std::min<int64_t>(pipe_mb_env_, std::min<int64_t>(cap, hop_cap_));
+            } else {
+                // MoE grouped TC GEMM (256 experts, top-8) reaches peak weight amortization around 1024 tokens per
+                // micro-batch (~32 tokens/expert). Use 1024 when the prompt supplies at least n_dev_ full chunks,
+                // and step down to 512 (or 256 for short prompts) when fewer chunks would leave a card idle.
+                int64_t target = 256;
+                if (in.n >= (int64_t) n_dev_ * 1024) {
+                    target = 1024;
+                } else if (in.n >= 1024) {
+                    target = 512;
+                }
+                pipe_mb = std::min<int64_t>(target, std::min<int64_t>(cap, hop_cap_));
+            }
+        }
+
+        size_t snap_i = 0;
+        try {
+            int64_t done = 0;
+            while (done < in.n) {
+                const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
+                const int64_t seg_n   = seg_end - done;
+                if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
+                    const bool stopped =
+                        run_pipelined_segment(seq, S, in, opt, done, seg_end, pipe_mb, rows, res);
+                    if (stopped) {
+                        break;
+                    }
+                    if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
+                        res.snaps.push_back(rp_take(seq));
+                        ++snap_i;
+                    }
+                    continue;
+                }
+                int64_t       T         = std::min<int64_t>(cap, seg_n);
+                const bool    last_step = done + T == in.n;
+                int32_t       n_out     = 0;
+                if (all) {
+                    n_out = (int32_t) T;
+                } else if (opt.logits == q4::logits_mode::last && last_step) {
+                    n_out = 1;
+                }
+                q4_step_input si;
+                si.T = T;
+                if (in.tokens != nullptr) {
+                    si.tokens = in.tokens + done;
+                    si.pos    = in.pos != nullptr ? in.pos + done : nullptr;
+                } else {
+                    si.embd = in.embd + done * (int64_t) info_.n_embd;
+                    si.pos  = in.pos + 4 * done;
+                }
+                si.n_out  = n_out;
+                si.slot   = seq;
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
+                uint8_t *     rec = host_rec(0);
+                const q4_step st  = builder_->build(S.cells, si, rec);
+                for (int d = 0; d < n_dev_; ++d) {
+                    parts_[(size_t) d].f.rec = parts_[(size_t) d].rec_slots[0];
+                    upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
+                                       parts_[(size_t) d].rec_slots[0]);
+                }
+                run_step(st);
+                if (n_out > 0) {
+                    float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
+                    ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
+                               (size_t) (n_out * V) * sizeof(float));
+                }
+                for (size_t k = 0; k < tap_ids_.size(); ++k) {
+                    const int32_t        il  = tap_ids_[k];
+                    const dev_part &     pt  = owner_of(il);
+                    const float *        src = tap_dev_ptr(pt, il);
+                    std::vector<float> & tr  = taps_[(size_t) seq][k];
+                    const size_t         old = tr.size();
+                    tr.resize(old + (size_t) (T * info_.n_embd));
+                    ops_->copy(pt.L, tr.data() + old, src, (size_t) (T * info_.n_embd) * sizeof(float));
+                }
+                done += T;
+                counters_.inputs += (uint64_t) T;
+                res.n_done = done;
+                if (n_dev_ > 1 && done < in.n) {
+                    // Non-pipelined multi-GPU steps reuse rec_slots[0] and B_RES across chunks.
+                    sync_all();
+                }
+                if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
+                    res.snaps.push_back(rp_take(seq));
+                    ++snap_i;
+                }
+                if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                    break;
+                }
+            }
+            sync_all();
+        } catch (...) {
+            for (const q4::restore_point & r : res.snaps) {
+                rp_free(r.id);
+            }
+            throw;
+        }
+        pages_->truncate(seq, S.cells.size());
+        upload_pages(false);
+        if (opt.verify_window && res.n_done == in.n) {
+            win_seq_  = seq;
+            win_len0_ = len0;
+            win_len1_ = len0 + in.n;
+        }
+        if (res.n_done == in.n && opt.logits_out != nullptr) {
+            if (opt.logits == q4::logits_mode::none) {
+                opt.logits_out->clear();
+            } else {
+                *opt.logits_out = std::move(rows);
+            }
+        }
+        return res;
+    }
+
+    q4::restore_point rp_take(int32_t seq) override {
+        check_seq(seq);
+        const int64_t len = seqs_[(size_t) seq].cells.size();
+        if (len <= 0) {
+            throw error("rp_take: the sequence is empty");
+        }
+        rp_t r;
+        r.pos = len;
+        r.state.resize((size_t) n_dev_);
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
+            ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+        }
+        const int32_t id = next_rp_++;
+        rps_[id]         = std::move(r);
+        q4::restore_point p;
+        p.id    = id;
+        p.pos   = len;
+        p.bytes = total_slot_bytes_;
+        return p;
+    }
+
+    void rp_free(int32_t rp) override { rps_.erase(rp); }
+
+    void seq_restore(int32_t seq, int32_t rp) override {
+        check_seq(seq);
+        auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error("seq_restore: unknown restore point " + std::to_string(rp));
+        }
+        seq_t & S = seqs_[(size_t) seq];
+        if (S.cells.size() < it->second.pos) {
+            throw error("seq_restore: the sequence holds fewer inputs than the restore point");
+        }
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            ops_->copy(pt.L, slot_ptr(pt, seq), it->second.state[(size_t) d].data(), (size_t) pt.sl.slot_bytes);
+        }
+        if (!it->second.pool) {
+            const int64_t        pos = it->second.pos;
+            const int64_t        kp  = (int64_t) m_.hp().kpool;
+            const int64_t        r   = kp > 0 ? pos % kp : 0;
+            std::vector<int32_t> qsa = attn_layers_;
+            qsa.insert(qsa.end(), mtp_layers_.begin(), mtp_layers_.end());
+            for (int32_t il : qsa) {
+                if (!plan_.dev.layers[(size_t) il].qsa) {
+                    continue;
+                }
+                const dev_part & pt = owner_of(il);
+                if (pt.sl.pool[(size_t) il] == q4_none) {
+                    throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
+                                "'s unfinished pool");
+                }
+                if (r > 0) {
+                    const uint64_t rb = kraw_row_bytes();
+                    ops_->copy(pt.L, slot_ptr(pt, seq) + pt.sl.pool[(size_t) il],
+                               kraw_ptr(pt, seq, il) + (uint64_t) (pos - r) * rb, (size_t) ((uint64_t) r * rb));
+                }
+            }
+        }
+        S.cells.truncate(it->second.pos);
+        pages_->truncate(seq, it->second.pos);
+        if (win_seq_ == seq) {
+            win_seq_ = -1;
+        }
+        upload_pages(false);
+    }
+
+    void window_keep(int32_t seq, int64_t len) override {
+        check_seq(seq);
+        if (win_seq_ != seq) {
+            throw error("window_keep: no active verify window on sequence " + std::to_string(seq));
+        }
+        if (len <= win_len0_ || len > win_len1_) {
+            throw error("window_keep: length " + std::to_string(len) + " is outside the active verify window (" +
+                        std::to_string(win_len0_) + ", " + std::to_string(win_len1_) + "]");
+        }
+        const int64_t len0 = win_len0_;
+        const int64_t len1 = win_len1_;
+        win_seq_           = -1;
+        if (len == len1) {
+            return;
+        }
+        const int64_t snap = len - len0 - 1;
+        for (const dev_part & pt : parts_) {
+            ops_->copy(pt.L, slot_ptr(pt, seq), pt.f.win + (uint64_t) snap * pt.sl.slot_bytes,
+                       (size_t) pt.sl.slot_bytes);
+        }
+        const int64_t kp = (int64_t) m_.hp().kpool;
+        const int64_t r  = kp > 0 ? len % kp : 0;
+        if (r > 0) {
+            const uint64_t rb      = kraw_row_bytes();
+            auto           fix_qsa = [&](int32_t il) {
+                if (!plan_.dev.layers[(size_t) il].qsa) {
+                    return;
+                }
+                const dev_part & pt = owner_of(il);
+                if (pt.sl.pool[(size_t) il] == q4_none) {
+                    throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
+                                "'s unfinished pool");
+                }
+                ops_->copy(pt.L, slot_ptr(pt, seq) + pt.sl.pool[(size_t) il],
+                           kraw_ptr(pt, seq, il) + (uint64_t) (len - r) * rb, (size_t) ((uint64_t) r * rb));
+            };
+            for (int32_t il : attn_layers_) {
+                fix_qsa(il);
+            }
+            for (int32_t il : mtp_layers_) {
+                fix_qsa(il);
+            }
+        }
+        seqs_[(size_t) seq].cells.truncate(len);
+        pages_->truncate(seq, len);
+        upload_pages(false);
+        if (!taps_.empty()) {
+            const size_t keep_f = (size_t) ((len - len0) * (int64_t) info_.n_embd);
+            for (std::vector<float> & v : taps_[(size_t) seq]) {
+                if (v.size() > keep_f) {
+                    v.resize(keep_f);
+                }
+            }
+        }
+    }
+
+    uint64_t rp_bytes_at(int64_t) const override { return total_slot_bytes_; }
+
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error("no restore point " + std::to_string(rp));
+        }
+        const rp_t & r = it->second;
+        st_writer    w{out};
+        w.u32(k_fixed_magic);
+        w.u32(k_fixed_version);
+        put_geometry(w);
+        w.u64((uint64_t) r.pos);
+        w.u32((uint32_t) gdn_layers_.size());
+        for (int32_t il : gdn_layers_) {
+            const dev_part & pt = owner_of(il);
+            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
+            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
+        }
+        if (ple_dev_ >= 0) {
+            const dev_part & pt = parts_[(size_t) ple_dev_];
+            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ple_hist, m_.hp().ple_state_floats());
+        } else {
+            w.u64(0);
+        }
+        {
+            const dev_part & pt = parts_[(size_t) head_dev_];
+            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.last_h, m_.hp().hc_dim());
+        }
+    }
+
+    q4::restore_point rp_read(const uint8_t * data, size_t n) override {
+        if (data == nullptr) {
+            throw error("restore point: no data");
+        }
+        const q4::hparams & hp = m_.hp();
+        st_reader           r{data, n, 0, "restore point"};
+        if (r.u32() != k_fixed_magic) {
+            throw error("restore point: not a restore point of this engine");
+        }
+        if (r.u32() != k_fixed_version) {
+            throw error("restore point: unsupported version");
+        }
+        read_geometry(r);
+        const int64_t pos = (int64_t) r.u64();
+        if (pos <= 0 || pos > info_.n_ctx) {
+            throw error("restore point: at " + std::to_string(pos) + " inputs; the context holds " +
+                        std::to_string(info_.n_ctx));
+        }
+        rp_t p;
+        p.pos  = pos;
+        p.pool = false;
+        p.state.resize((size_t) n_dev_);
+        for (int d = 0; d < n_dev_; ++d) {
+            p.state[(size_t) d].assign((size_t) parts_[(size_t) d].sl.slot_bytes, 0);
+        }
+        if ((int64_t) r.u32() != (int64_t) gdn_layers_.size()) {
+            throw error("restore point: unexpected number of linear-attention layers");
+        }
+        for (int32_t il : gdn_layers_) {
+            const dev_part & pt = owner_of(il);
+            take_slot_bytes(r, p.state[(size_t) pt.dev], pt.sl.conv[(size_t) il], hp.gdn_conv_state_floats());
+            take_slot_bytes(r, p.state[(size_t) pt.dev], pt.sl.ssm[(size_t) il], hp.gdn_ssm_state_floats());
+        }
+        if (ple_dev_ >= 0) {
+            const dev_part & pt = parts_[(size_t) ple_dev_];
+            take_slot_bytes(r, p.state[(size_t) pt.dev], pt.sl.ple_hist, hp.ple_state_floats());
+        } else {
+            if (r.u64() != 0) {
+                throw error("restore point: unexpected PLE history size");
+            }
+        }
+        {
+            const dev_part & pt = parts_[(size_t) head_dev_];
+            take_slot_bytes(r, p.state[(size_t) pt.dev], pt.sl.last_h, hp.hc_dim());
+        }
+        r.expect_end();
+        const int32_t id = next_rp_++;
+        rps_[id]         = std::move(p);
+        return q4::restore_point{id, pos, total_slot_bytes_};
+    }
+
+    bool tap_layers(const std::vector<int32_t> & layers) override {
+        const int32_t nl = (int32_t) m_.hp().n_layer;
+        for (int32_t il : layers) {
+            if (il < 0 || il >= nl) {
+                throw error("tap_layers: layer " + std::to_string(il) + " is not a trunk layer (0.." +
+                            std::to_string(nl - 1) + ")");
+            }
+        }
+        sync_all();
+        drop_graphs();
+        for (dev_part & pt : parts_) {
+            for (void * p : pt.taps_dev) {
+                ops_->release(pt.dev, p, q4_mem::device);
+            }
+            pt.taps_dev.clear();
+            pt.f.tap_layers.clear();
+            pt.f.tap_rows.clear();
+        }
+        tap_ids_ = layers;
+        for (int32_t il : layers) {
+            dev_part & pt = owner_of_mut(il);
+            void *     p  = ops_->alloc(pt.dev, sizeof(float) * (size_t) Tc_ * info_.n_embd, q4_mem::device);
+            pt.taps_dev.push_back(p);
+            pt.f.tap_layers.push_back(il);
+            pt.f.tap_rows.push_back(static_cast<float *>(p));
+        }
+        taps_.clear();
+        if (!layers.empty()) {
+            taps_.resize((size_t) n_s_);
+        }
+        return true;
+    }
+
+    bool tap_read(int32_t seq, std::vector<float> & out) override {
+        check_seq(seq);
+        out.clear();
+        if (tap_ids_.empty()) {
+            return false;
+        }
+        for (const std::vector<float> & r : taps_[(size_t) seq]) {
+            out.insert(out.end(), r.begin(), r.end());
+        }
+        return true;
+    }
+
+    int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
+        std::vector<float> p;
+        return draft_p(seq, last, n_max, p_min, out, p);
+    }
+
+    // Runs entirely on head_dev_ (where last_h, MTP block, and output head live) with zero peer hops.
+    int32_t draft_p(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out,
+                    std::vector<float> & p_out) override {
+        out.clear();
+        p_out.clear();
+        check_seq(seq);
+        if (!mtp_ || n_max <= 0) {
+            return 0;
+        }
+        if (last < 0 || (uint32_t) last >= info_.n_vocab) {
+            throw error("draft: token " + std::to_string(last) + " is outside the vocabulary");
+        }
+        dev_part &    hp_dev = parts_[(size_t) head_dev_];
+        seq_t &       S      = seqs_[(size_t) seq];
+        const int64_t len    = S.cells.size();
+        const int64_t V      = info_.n_vocab;
+        n_max                = (int32_t) std::min<int64_t>(n_max, info_.n_ctx - len);
+        if (n_max <= 0 || !pages_->reserve(seq, len + n_max)) {
+            return 0;
+        }
+        upload_pages_dev(hp_dev, false);
+        const uint64_t pool_off = hp_dev.sl.pool.size() > m_.hp().n_layer ? hp_dev.sl.pool[m_.hp().n_layer] : q4_none;
+        const size_t   pool_bytes =
+            pool_off != q4_none ? (size_t) ((uint64_t) m_.hp().kpool *
+                                            q4_kv_row_bytes(kv_type_, (int32_t) m_.hp().indexer_head_size))
+                                : 0;
+        if (pool_bytes > 0) {
+            ops_->copy(hp_dev.L, mtp_pool_save_, slot_ptr(hp_dev, seq) + pool_off, pool_bytes);
+        }
+        const auto put_back = [&]() {
+            if (pool_bytes > 0) {
+                ops_->copy(hp_dev.L, slot_ptr(hp_dev, seq) + pool_off, mtp_pool_save_, pool_bytes);
+            }
+            S.cells.truncate(len);
+            pages_->truncate(seq, len);
+            upload_pages(false);
+        };
+        try {
+            float *        h0 = q4_dev_mtp_h(hp_dev.f, 0);
+            const uint64_t D  = m_.hp().hc_dim();
+            ops_->copy(hp_dev.L, h0, slot_ptr(hp_dev, seq) + hp_dev.sl.last_h, (size_t) D * sizeof(float));
+            int32_t tok = last;
+            hp_dev.f.rec = hp_dev.rec_slots[0];
+            for (int32_t i = 0; i < n_max; ++i) {
+                q4_step_input si;
+                si.T          = 1;
+                si.tokens     = &tok;
+                si.n_out      = 1;
+                si.slot       = seq;
+                si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
+                uint8_t *     rec = host_rec(0);
+                const q4_step st  = builder_->build(S.cells, si, rec);
+                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0]);
+                run_mtp_step(hp_dev, st, i & 1);
+                ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
+                q4a_head ha{};
+                ha.logits  = hp_dev.f.logits;
+                ha.n_vocab = (int32_t) V;
+                ha.k       = Q4A_DRAFT_K;
+                ha.p_min   = p_min;
+                ha.i       = 0;
+                ha.n_max   = 1;
+                ha.stop    = reinterpret_cast<int32_t *>(draft_buf_);
+                ha.tokens  = reinterpret_cast<int32_t *>(draft_buf_ + 16);
+                ha.p_top   = reinterpret_cast<float *>(draft_buf_ + 32);
+                ha.scratch = reinterpret_cast<q4a_top *>(draft_buf_ + 128);
+                ops_->draft_pick(hp_dev.L, ha);
+                uint8_t res_h[48];
+                ops_->copy(hp_dev.L, res_h, draft_buf_, sizeof(res_h));
+                int32_t stop_v = 0, pick_tok = 0;
+                float   pick_p = 0.0f;
+                std::memcpy(&stop_v, res_h, 4);
+                std::memcpy(&pick_tok, res_h + 16, 4);
+                std::memcpy(&pick_p, res_h + 32, 4);
+                if (stop_v != 0 || pick_p < p_min) {
+                    break;
+                }
+                out.push_back(pick_tok);
+                p_out.push_back(pick_p);
+                tok = pick_tok;
+            }
+        } catch (...) {
+            try {
+                put_back();
+            } catch (...) {
+            }
+            out.clear();
+            p_out.clear();
+            throw;
+        }
+        put_back();
+        return (int32_t) out.size();
+    }
+
+  private:
+    struct dev_part {
+        int                   dev = 0;
+        q4_dev_info           di;
+        q4_launch             L;
+        int32_t               il0 = 0, il1 = 0;
+        bool                  has_head = false;
+        bool                  has_mtp  = false;
+        bool                  has_ple  = false;
+        bool                  has_attn = false;
+        q4_state_layout       sl;
+        q4_kv_layout          kl;
+        q4_fwd                f;
+        std::vector<uint64_t> kraw_off;
+        uint64_t              kraw_slot = 0;
+        uint64_t              kraw_need = 0;
+        std::vector<uint8_t *> rec_slots;
+        std::vector<float *>   hop_in;
+        float *               abl_dev = nullptr;
+        std::vector<void *>   allocs;
+        uint64_t              alloc_bytes = 0;
+        std::vector<void *>   taps_dev;
+        std::map<uint64_t, int> graphs_map;
+        uint64_t              pages_ver = ~(uint64_t) 0;
+    };
+
+    struct seq_t {
+        bool     used = false;
+        q4_cells cells;
+    };
+    struct rp_t {
+        int64_t                           pos  = 0;
+        bool                              pool = true;
+        std::vector<std::vector<uint8_t>> state;  // per device
+    };
+
+    void sync_all() const {
+        for (const dev_part & pt : parts_) {
+            ops_->sync(pt.L);
+        }
+    }
+
+    void sync_all_noexcept() const noexcept {
+        for (const dev_part & pt : parts_) {
+            try {
+                ops_->sync(pt.L);
+            } catch (...) {
+            }
+        }
+    }
+
+    const dev_part & owner_of(int32_t il) const {
+        const int d = (size_t) il < plan_.layer_dev.size() ? plan_.layer_dev[(size_t) il] : 0;
+        return parts_[(size_t) d];
+    }
+
+    dev_part & owner_of_mut(int32_t il) {
+        const int d = (size_t) il < plan_.layer_dev.size() ? plan_.layer_dev[(size_t) il] : 0;
+        return parts_[(size_t) d];
+    }
+
+    const float * tap_dev_ptr(const dev_part & pt, int32_t il) const {
+        for (size_t i = 0; i < pt.f.tap_layers.size(); ++i) {
+            if (pt.f.tap_layers[i] == il) {
+                return pt.f.tap_rows[i];
+            }
+        }
+        throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
+    }
+
+    static int32_t dev_attn_slots(const q4_dev_info & di) {
+        return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
+    }
+
+    uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
+        const q4::hparams & hp = m_.hp();
+        const uint64_t      T  = (uint64_t) Tc_;
+        const uint64_t      k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const bool          is_head = d == head_dev_;
+        const bool          has_mtp = mtp_ && is_head;
+        uint64_t            fixed   = rec_bytes * (uint64_t) pipe_slots_ +
+                           4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) + 4 * T * k0;
+        if (is_head) {
+            fixed += 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
+        }
+        if (d > 0 && hop_cap_ > 0) {
+            fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+        }
+        const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
+            fixed += 4 * x + 256;
+        }
+        if (fast_mask_ != 0) {
+            fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+        }
+        fixed += (64ull << 20);
+        return fixed;
+    }
+
+    q4_mem_need dev_need(const dev_part & pt, uint64_t rec_bytes, uint64_t kv_bytes) const {
+        const q4::hparams & hp = m_.hp();
+        const uint64_t      T  = (uint64_t) Tc_;
+        const uint64_t      k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        q4_mem_need         n;
+        n.n_ctx = opt_.n_ctx;
+        n.kv    = kv_bytes;
+        n.t_cap = Tc_;
+        const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
+        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + pt.sl.slot_bytes * (uint64_t) n_s_ + win_bytes +
+                  (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
+                  4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
+                  (pt.has_attn ? 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx : 0) + 4 * T * k0 +
+                  (pt.has_head ? 4 * std::min<uint64_t>(64, T) * hp.n_vocab : 0);
+        if (pt.dev > 0 && hop_cap_ > 0) {
+            n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+        }
+        const int32_t attn_slots = dev_attn_slots(pt.di);
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots)) {
+            n.fixed += 4 * x + 256;
+        }
+        n.fixed += pt.kraw_need;
+        if (fast_mask_ != 0) {
+            n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
+        }
+        n.fixed += (64ull << 20);
+        return n;
+    }
+
+    // ---- state_io helpers ----------------------------------------------------------------------------------------
+
+    uint64_t cell_kv_bytes(int32_t il) const {
+        return (uint64_t) m_.hp().n_head_kv[(size_t) il] * q4::row_bytes(kv_type_, (int64_t) m_.hp().head_dim);
+    }
+    uint64_t kraw_row_bytes() const {
+        return q4::row_bytes(kv_type_, (int64_t) m_.hp().indexer_head_size);
+    }
+
+    uint8_t * page_ptr(const dev_part & pt, int32_t slot, int64_t cell) const {
+        const int32_t pg = pages_->page(slot, cell);
+        if (pg < 0) {
+            throw error("GPU backend: a cell of the sequence has no KV page");
+        }
+        return pt.f.pages + (uint64_t) pg * pt.kl.page_bytes;
+    }
+
+    void put_geometry(st_writer & w) const {
+        const q4::hparams & hp = m_.hp();
+        w.u64((uint64_t) hp.n_embd);
+        w.u64((uint64_t) hp.hc_mult);
+        w.u64((uint64_t) hp.n_layer);
+        w.u64((uint64_t) attn_layers_.size());
+        w.u64((uint64_t) gdn_layers_.size());
+        w.u64((uint64_t) hp.indexer_head_size);
+        w.u64((uint64_t) hp.kpool);
+        w.u64((uint64_t) hp.gdn_conv_dim());
+        w.u64((uint64_t) hp.ssm_d_conv);
+        w.u64((uint64_t) hp.ssm_dt_rank);
+        w.u64((uint64_t) hp.ssm_d_state);
+        w.u64((uint64_t) hp.ple_hist());
+        w.u32(mtp_ ? 1u : 0u);
+    }
+
+    void put_floats(st_writer & w, const dev_part & pt, int32_t seq, uint64_t off, uint64_t count) const {
+        w.u64(count);
+        if (count == 0) {
+            return;
+        }
+        if (off == q4_none) {
+            throw error("GPU backend: the state block has no room for one of this model's buffers");
+        }
+        std::vector<uint8_t> h((size_t) (count * sizeof(float)));
+        ops_->copy(pt.L, h.data(), slot_ptr(pt, seq) + off, h.size());
+        w.bytes(h.data(), h.size());
+    }
+
+    static void put_slot_bytes(st_writer & w, const std::vector<uint8_t> & buf, uint64_t off, uint64_t count) {
+        w.u64(count);
+        if (count == 0) {
+            return;
+        }
+        if (off == q4_none) {
+            throw error("GPU backend: the state block has no room for one of this model's buffers");
+        }
+        w.bytes(buf.data() + off, (size_t) (count * sizeof(float)));
+    }
+
+    void put_mem(st_writer & w, int32_t seq, int64_t n, bool mtp) const {
+        if (mtp && !mtp_) {
+            w.u64(0);
+            w.u32(0);
+            return;
+        }
+        const q4_cells & cells = seqs_[(size_t) seq].cells;
+        w.u64((uint64_t) n);
+        for (int64_t c = 0; c < n; ++c) {
+            w.u32((uint32_t) cells[c].tok);
+            w.u32((uint32_t) cells[c].t);
+            w.u32((uint32_t) cells[c].y);
+            w.u32((uint32_t) cells[c].x);
+        }
+        const std::vector<int32_t> & layers = mtp ? mtp_layers_ : attn_layers_;
+        w.u32((uint32_t) layers.size());
+        for (int32_t il : layers) {
+            put_attn(w, seq, n, il);
+        }
+    }
+
+    void put_attn(st_writer & w, int32_t seq, int64_t n, int32_t il) const {
+        const q4::hparams & hp = m_.hp();
+        const dev_part &    pt = owner_of(il);
+        w.u64((uint64_t) hp.head_dim * hp.n_head_kv[(size_t) il]);
+        put_kv(w, pt, seq, n, il, pt.kl.k_off[(size_t) il]);
+        put_kv(w, pt, seq, n, il, pt.kl.v_off[(size_t) il]);
+        if (plan_.dev.layers[(size_t) il].qsa) {
+            put_kraw(w, pt, seq, n, il);
+            put_kpool(w, pt, seq, n, il);
+        } else {
+            w.u64(0);
+            w.u64(0);
+        }
+    }
+
+    void put_kv(st_writer & w, const dev_part & pt, int32_t seq, int64_t n, int32_t il, uint64_t off) const {
+        const q4::hparams &  hp = m_.hp();
+        const uint64_t       cb = cell_kv_bytes(il);
+        const int32_t        pc = pt.kl.page_cells;
+        std::vector<uint8_t> h((size_t) ((uint64_t) pc * cb));
+        w.u64((uint64_t) hp.head_dim * hp.n_head_kv[(size_t) il] * (uint64_t) n);
+        for (int64_t c = 0; c < n; c += pc) {
+            const int64_t k   = std::min<int64_t>(pc, n - c);
+            const size_t  len = (size_t) ((uint64_t) k * cb);
+            ops_->copy(pt.L, h.data(), page_ptr(pt, seq, c) + off, len);
+            w.bytes(h.data(), len);
+        }
+    }
+
+    void put_kraw(st_writer & w, const dev_part & pt, int32_t seq, int64_t n, int32_t il) const {
+        const q4::hparams & hp = m_.hp();
+        const uint64_t      rb = kraw_row_bytes();
+        w.u64((uint64_t) n * hp.indexer_head_size);
+        if (n == 0) {
+            return;
+        }
+        if (pt.kraw_off[(size_t) il] == q4_none || pt.f.kraw == nullptr) {
+            throw error("GPU backend: the device does not keep layer " + std::to_string(il) + "'s raw indexer keys");
+        }
+        std::vector<uint8_t> h((size_t) ((uint64_t) n * rb));
+        ops_->copy(pt.L, h.data(), kraw_ptr(pt, seq, il), h.size());
+        w.bytes(h.data(), h.size());
+    }
+
+    void put_kpool(st_writer & w, const dev_part & pt, int32_t seq, int64_t n, int32_t il) const {
+        const q4::hparams &  hp  = m_.hp();
+        const uint64_t       rb  = kraw_row_bytes();
+        const int64_t        kp  = (int64_t) hp.kpool;
+        const int64_t        np  = n / kp;
+        const int64_t        ppp = (int64_t) pt.kl.page_cells / kp;
+        std::vector<uint8_t> h((size_t) ((uint64_t) ppp * rb));
+        w.u64((uint64_t) np * hp.indexer_head_size);
+        for (int64_t p = 0; p < np; p += ppp) {
+            const int64_t k   = std::min<int64_t>(ppp, np - p);
+            const size_t  len = (size_t) ((uint64_t) k * rb);
+            ops_->copy(pt.L, h.data(), page_ptr(pt, seq, p * kp) + pt.kl.kp_off[(size_t) il], len);
+            w.bytes(h.data(), len);
+        }
+    }
+
+    uint64_t mem_bytes(int64_t n, const std::vector<int32_t> & layers) const {
+        const q4::hparams & hp = m_.hp();
+        uint64_t            b  = 8 + (uint64_t) n * 16 + 4;
+        for (int32_t il : layers) {
+            const uint64_t cb = cell_kv_bytes(il);
+            b += 8;
+            b += 8 + (uint64_t) n * cb;
+            b += 8 + (uint64_t) n * cb;
+            if (plan_.dev.layers[(size_t) il].qsa) {
+                const uint64_t rb = kraw_row_bytes();
+                b += 8 + (uint64_t) n * rb;
+                b += 8 + (uint64_t) (n / (int64_t) hp.kpool) * rb;
+            } else {
+                b += 8 + 8;
+            }
+        }
+        return b;
+    }
+
+    uint64_t state_bytes(int64_t n) const {
+        const q4::hparams & hp = m_.hp();
+        uint64_t            b  = 8 + 12 * 8 + 4;
+        b += mem_bytes(n, attn_layers_);
+        b += 4;
+        for (size_t k = 0; k < gdn_layers_.size(); ++k) {
+            b += 8 + hp.gdn_conv_state_floats() * 4;
+            b += 8 + hp.gdn_ssm_state_floats() * 4;
+        }
+        b += 8 + hp.ple_state_floats() * 4;
+        b += 8 + (uint64_t) hp.hc_dim() * 4;
+        b += mtp_ ? mem_bytes(n, mtp_layers_) : 8 + 4;
+        return b;
+    }
+
+    void read_geometry(st_reader & r) const {
+        const q4::hparams & hp    = m_.hp();
+        const uint64_t      geo[] = {(uint64_t) hp.n_embd,
+                                     (uint64_t) hp.hc_mult,
+                                     (uint64_t) hp.n_layer,
+                                     (uint64_t) attn_layers_.size(),
+                                     (uint64_t) gdn_layers_.size(),
+                                     (uint64_t) hp.indexer_head_size,
+                                     (uint64_t) hp.kpool,
+                                     (uint64_t) hp.gdn_conv_dim(),
+                                     (uint64_t) hp.ssm_d_conv,
+                                     (uint64_t) hp.ssm_dt_rank,
+                                     (uint64_t) hp.ssm_d_state,
+                                     (uint64_t) hp.ple_hist()};
+        for (uint64_t g : geo) {
+            if (r.u64() != g) {
+                throw error(std::string(r.kind) + ": saved for a model of another geometry");
+            }
+        }
+        if (r.u32() != (mtp_ ? 1u : 0u)) {
+            throw error(std::string(r.kind) + ": saved with MTP " + (mtp_ ? "off" : "on") +
+                        ", the engine runs with MTP " + (mtp_ ? "on" : "off"));
+        }
+    }
+
+    const uint8_t * take_floats(st_reader & r, uint64_t count) const {
+        if (r.u64() != count) {
+            throw error(std::string(r.kind) + ": a buffer has an unexpected size");
+        }
+        return r.take((size_t) (count * sizeof(float)));
+    }
+
+    void read_mem(st_reader & r, st_view::mem & m, const std::vector<int32_t> & layers, st_view & v,
+                  const char * which) const {
+        const q4::hparams & hp = m_.hp();
+        const int64_t       n  = (int64_t) r.u64();
+        if (n != v.n) {
+            throw error(std::string(r.kind) + ": " + which + " holds " + std::to_string(n) + " inputs, " +
+                        std::to_string(v.n) + " were read");
+        }
+        const uint8_t * cells = r.take((size_t) ((uint64_t) n * 16));
+        int32_t         prev  = std::numeric_limits<int32_t>::min();
+        for (int64_t c = 0; c < n; ++c) {
+            int32_t f[4];
+            std::memcpy(f, cells + c * 16, 16);
+            if (f[1] < 0 || f[1] < prev) {
+                throw error(std::string(r.kind) + ": cell positions out of order");
+            }
+            prev = f[1];
+        }
+        if (v.cells == nullptr) {
+            v.cells = cells;
+        }
+        if ((int64_t) r.u32() != (int64_t) layers.size()) {
+            throw error(std::string(r.kind) + ": a memory has an unexpected number of layers");
+        }
+        const uint64_t rb = kraw_row_bytes();
+        for (int32_t il : layers) {
+            const int64_t nkv = (int64_t) hp.head_dim * (int64_t) hp.n_head_kv[(size_t) il];
+            if ((int64_t) r.u64() != nkv) {
+                throw error(std::string(r.kind) + ": layer " + std::to_string(il) + " has an unexpected width");
+            }
+            const uint64_t cb = cell_kv_bytes(il);
+            const uint64_t nv = (uint64_t) n * (uint64_t) nkv;
+            for (int which_kv = 0; which_kv < 2; ++which_kv) {
+                if (r.u64() != nv) {
+                    throw error(std::string(r.kind) + ": layer " + std::to_string(il) + "'s " +
+                                (which_kv == 0 ? "K" : "V") + " has an unexpected size");
+                }
+                (which_kv == 0 ? m.k : m.v).push_back(r.take((size_t) ((uint64_t) n * cb)));
+            }
+            if (plan_.dev.layers[(size_t) il].qsa) {
+                if ((int64_t) r.u64() != n * (int64_t) hp.indexer_head_size) {
+                    throw error(std::string(r.kind) + ": layer " + std::to_string(il) + "'s raw keys have an "
+                                "unexpected size");
+                }
+                m.kraw.push_back(r.take((size_t) ((uint64_t) n * rb)));
+                if ((int64_t) r.u64() != (n / (int64_t) hp.kpool) * (int64_t) hp.indexer_head_size) {
+                    throw error(std::string(r.kind) + ": layer " + std::to_string(il) + "'s pooled keys have an "
+                                "unexpected size");
+                }
+                m.kpool.push_back(r.take((size_t) ((uint64_t) (n / (int64_t) hp.kpool) * rb)));
+            } else if (r.u64() != 0 || r.u64() != 0) {
+                throw error(std::string(r.kind) + ": layer " + std::to_string(il) + " holds indexer keys");
+            } else {
+                m.kraw.push_back(nullptr);
+                m.kpool.push_back(nullptr);
+            }
+        }
+    }
+
+    st_view read_state(const uint8_t * data, size_t n_bytes) const {
+        if (data == nullptr && n_bytes > 0) {
+            throw error("sequence state: no data");
+        }
+        const q4::hparams & hp = m_.hp();
+        st_reader           r{data, n_bytes, 0, "sequence state"};
+        if (r.u32() != k_state_magic) {
+            throw error("sequence state: not a state of this engine");
+        }
+        if (r.u32() != k_state_version) {
+            throw error("sequence state: unsupported version");
+        }
+        read_geometry(r);
+        if (r.left() < 8) {
+            throw error("sequence state: truncated data");
+        }
+        uint64_t n64;
+        std::memcpy(&n64, data + r.off, 8);
+        if (n64 > (uint64_t) std::numeric_limits<int32_t>::max()) {
+            throw error("sequence state: an impossible length");
+        }
+        const int64_t n = (int64_t) n64;
+        if (n > info_.n_ctx) {
+            throw error("sequence state: it holds " + std::to_string(n) + " inputs; the context holds " +
+                        std::to_string(info_.n_ctx));
+        }
+        if (state_bytes(n) != (uint64_t) n_bytes) {
+            throw error("sequence state: " + std::to_string(n_bytes) + " bytes, but " + std::to_string(n) +
+                        " inputs of this model with " + opt_.kv_type + " K/V take " + std::to_string(state_bytes(n)) +
+                        " (another model, another K/V type or a cut record)");
+        }
+        st_view v;
+        v.n = n;
+        read_mem(r, v.trunk, attn_layers_, v, "the trunk");
+        if ((int64_t) r.u32() != (int64_t) gdn_layers_.size()) {
+            throw error("sequence state: unexpected number of linear-attention layers");
+        }
+        v.gdn.resize(gdn_layers_.size());
+        for (size_t k = 0; k < gdn_layers_.size(); ++k) {
+            v.gdn[k].first  = take_floats(r, hp.gdn_conv_state_floats());
+            v.gdn[k].second = take_floats(r, hp.gdn_ssm_state_floats());
+        }
+        v.ple  = take_floats(r, hp.ple_state_floats());
+        v.last = take_floats(r, hp.hc_dim());
+        if (mtp_) {
+            read_mem(r, v.mtp, mtp_layers_, v, "the MTP block");
+        } else if (r.u64() != 0 || r.u32() != 0) {
+            throw error("sequence state: an MTP block's memory without MTP");
+        }
+        r.expect_end();
+        return v;
+    }
+
+    void copy_up(const dev_part & pt, int32_t seq, uint64_t off, const void * src, uint64_t bytes) const {
+        if (bytes == 0) {
+            return;
+        }
+        if (off == q4_none) {
+            throw error("GPU backend: the state block has no room for one of this model's buffers");
+        }
+        ops_->copy(pt.L, slot_ptr(pt, seq) + off, src, (size_t) bytes);
+    }
+
+    void put_kv_dev(const dev_part & pt, int32_t seq, const uint8_t * src, int64_t n, int32_t il, uint64_t off) const {
+        const uint64_t cb = cell_kv_bytes(il);
+        const int32_t  pc = pt.kl.page_cells;
+        for (int64_t c = 0; c < n; c += pc) {
+            const int64_t k   = std::min<int64_t>(pc, n - c);
+            const size_t  len = (size_t) ((uint64_t) k * cb);
+            ops_->copy(pt.L, page_ptr(pt, seq, c) + off, src + (size_t) ((uint64_t) c * cb), len);
+        }
+    }
+
+    void put_pool_dev(const dev_part & pt, int32_t seq, const uint8_t * kraw, const uint8_t * kpool, int64_t n,
+                      int32_t il) const {
+        const q4::hparams & hp  = m_.hp();
+        const uint64_t      rb  = kraw_row_bytes();
+        const int64_t       kp  = (int64_t) hp.kpool;
+        const int64_t       np  = n / kp;
+        const int64_t       ppp = (int64_t) pt.kl.page_cells / kp;
+        for (int64_t p = 0; p < np; p += ppp) {
+            const int64_t k   = std::min<int64_t>(ppp, np - p);
+            const size_t  len = (size_t) ((uint64_t) k * rb);
+            ops_->copy(pt.L, page_ptr(pt, seq, p * kp) + pt.kl.kp_off[(size_t) il],
+                       kpool + (size_t) ((uint64_t) p * rb), len);
+        }
+        const int64_t done = np * kp;
+        if (done < n) {
+            if (pt.sl.pool[(size_t) il] == q4_none) {
+                throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
+                            "'s unfinished pool");
+            }
+            ops_->copy(pt.L, slot_ptr(pt, seq) + pt.sl.pool[(size_t) il], kraw + (size_t) ((uint64_t) done * rb),
+                       (size_t) ((uint64_t) (n - done) * rb));
+        }
+    }
+
+    void apply_state(int32_t seq, const st_view & v) const {
+        const q4::hparams & hp = m_.hp();
+        for (size_t j = 0; j < attn_layers_.size(); ++j) {
+            const int32_t    il = attn_layers_[j];
+            const dev_part & pt = owner_of(il);
+            put_kv_dev(pt, seq, v.trunk.k[j], v.n, il, pt.kl.k_off[(size_t) il]);
+            put_kv_dev(pt, seq, v.trunk.v[j], v.n, il, pt.kl.v_off[(size_t) il]);
+            if (plan_.dev.layers[(size_t) il].qsa) {
+                put_pool_dev(pt, seq, v.trunk.kraw[j], v.trunk.kpool[j], v.n, il);
+            }
+        }
+        for (size_t k = 0; k < gdn_layers_.size(); ++k) {
+            const int32_t    il = gdn_layers_[k];
+            const dev_part & pt = owner_of(il);
+            copy_up(pt, seq, pt.sl.conv[(size_t) il], v.gdn[k].first, hp.gdn_conv_state_floats() * 4);
+            copy_up(pt, seq, pt.sl.ssm[(size_t) il], v.gdn[k].second, hp.gdn_ssm_state_floats() * 4);
+        }
+        if (ple_dev_ >= 0) {
+            const dev_part & pt = parts_[(size_t) ple_dev_];
+            copy_up(pt, seq, pt.sl.ple_hist, v.ple, hp.ple_state_floats() * 4);
+        }
+        {
+            const dev_part & pt = parts_[(size_t) head_dev_];
+            copy_up(pt, seq, pt.sl.last_h, v.last, (uint64_t) hp.hc_dim() * 4);
+        }
+        if (mtp_) {
+            const int32_t    il = mtp_layers_[0];
+            const dev_part & pt = owner_of(il);
+            put_kv_dev(pt, seq, v.mtp.k[0], v.n, il, pt.kl.k_off[(size_t) il]);
+            put_kv_dev(pt, seq, v.mtp.v[0], v.n, il, pt.kl.v_off[(size_t) il]);
+            if (plan_.dev.layers[(size_t) il].qsa) {
+                put_pool_dev(pt, seq, v.mtp.kraw[0], v.mtp.kpool[0], v.n, il);
+            }
+        }
+    }
+
+    void upload_kraw(int32_t seq, const st_view & v) const {
+        if (v.n == 0) {
+            return;
+        }
+        const uint64_t rb = kraw_row_bytes();
+        for (size_t j = 0; j < attn_layers_.size(); ++j) {
+            const int32_t il = attn_layers_[j];
+            if (!plan_.dev.layers[(size_t) il].qsa) {
+                continue;
+            }
+            const dev_part & pt = owner_of(il);
+            ops_->copy(pt.L, kraw_ptr(pt, seq, il), v.trunk.kraw[j], (size_t) ((uint64_t) v.n * rb));
+        }
+        if (mtp_ && plan_.dev.layers[(size_t) mtp_layers_[0]].qsa) {
+            const dev_part & pt = owner_of(mtp_layers_[0]);
+            ops_->copy(pt.L, kraw_ptr(pt, seq, mtp_layers_[0]), v.mtp.kraw[0], (size_t) ((uint64_t) v.n * rb));
+        }
+    }
+
+    q4_cells read_cells(const st_view & v) const {
+        q4_cells c;
+        for (int64_t i = 0; i < v.n; ++i) {
+            int32_t f[4];
+            std::memcpy(f, v.cells + (size_t) i * 16, 16);
+            q4_cell x;
+            x.tok = f[0];
+            x.t   = f[1];
+            x.y   = f[2];
+            x.x   = f[3];
+            c.push(x);
+        }
+        return c;
+    }
+
+    static void take_slot_bytes(st_reader & r, std::vector<uint8_t> & state, uint64_t off, uint64_t count) {
+        if (r.u64() != count) {
+            throw error(std::string(r.kind) + ": a buffer has an unexpected size");
+        }
+        if (count == 0) {
+            return;
+        }
+        if (off == q4_none) {
+            throw error("GPU backend: the state block has no room for one of this model's buffers");
+        }
+        const void * src = r.take((size_t) (count * sizeof(float)));
+        std::memcpy(state.data() + off, src, (size_t) (count * sizeof(float)));
+    }
+
+    // ---- placement -----------------------------------------------------------------------------------------------
+
+    std::vector<std::string> place(const q4_step_layout & lay, const std::vector<q4_dev_info> & dis, uint64_t extra) {
+        const q4::hparams & hp    = m_.hp();
+        const int64_t       k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const q4_mem_knobs  knobs = q4_mem_knobs_env();
+        const q4::os::memory_info mi = q4::os::query_memory();
+
+        // Determine per-device trunk layer counts.
+        std::vector<int> layer_counts((size_t) n_dev_, 0);
+        if (n_dev_ == 1) {
+            layer_counts[0] = (int) hp.n_layer;
+        } else if (!manual_counts_.empty()) {
+            layer_counts = manual_counts_;
+        } else {
+            // Auto (or opt_.split proportions): dry-run weight plan to get layer_dev.
+            q4w_options wo0;
+            wo0.mtp     = mtp_;
+            wo0.embd    = 0;
+            wo0.backend = dis[0].backend;
+            if (!opt_.split.empty()) {
+                wo0.split = opt_.split;
+            } else {
+                // Measure head + MTP bytes once so auto split accounts for them on head_dev_.
+                const q4w_plan p0 = q4w_make_plan(m_, wo0);
+                uint64_t       head_mtp = 0;
+                for (const q4w_tensor & t : p0.tensors) {
+                    if (t.kind == q4w_kind::host || t.t == m_.w().tok_embd) {
+                        continue;
+                    }
+                    if (t.layer < 0 || (uint32_t) t.layer >= hp.n_layer) {
+                        head_mtp += align_up(t.bytes, 256);
+                    }
+                }
+                wo0.split.resize((size_t) n_dev_, 1.0f);
+                for (int d = 0; d < n_dev_; ++d) {
+                    const uint64_t u   = q4_dev_usable(dis[(size_t) d], opt_.vram_reserve + extra, mi, knobs.cap_for(d));
+                    const uint64_t overhead = dev_base_fixed(d, lay.bytes) + (d == head_dev_ ? head_mtp : 0);
+                    const uint64_t room     = sub0(u, overhead);
+                    wo0.split[(size_t) d]   = (float) std::max<double>((double) room, 1.0);
+                }
+            }
+            const q4w_plan p_split = q4w_make_plan(m_, wo0);
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                ++layer_counts[(size_t) p_split.layer_dev[il]];
+            }
+        }
+
+        // Fill per-device ranges, state layouts, KV layouts, kraw needs.
+        int32_t cur_il = 0;
+        ple_dev_       = -1;
+        total_slot_bytes_ = 0;
+        std::vector<uint64_t>   kv_bytes((size_t) n_dev_, 0);
+        std::vector<q4_mem_need> needs((size_t) n_dev_);
+        for (int d = 0; d < n_dev_; ++d) {
+            dev_part & pt = parts_[(size_t) d];
+            pt.il0        = cur_il;
+            pt.il1        = cur_il + layer_counts[(size_t) d];
+            cur_il        = pt.il1;
+            pt.has_head   = (d == head_dev_);
+            pt.has_mtp    = mtp_ && pt.has_head;
+            pt.has_ple    = false;
+            pt.has_attn   = pt.has_mtp;
+            for (int32_t il = pt.il0; il < pt.il1; ++il) {
+                if ((size_t) il < hp.is_ple.size() && hp.is_ple[(size_t) il] && hp.has_ple()) {
+                    pt.has_ple = true;
+                    ple_dev_   = d;
+                }
+                if (!hp.is_recr[(size_t) il]) {
+                    pt.has_attn = true;
+                }
+            }
+            pt.sl             = q4_plan_state(hp, pt.il0, pt.il1, pt.has_head, pt.has_mtp, kv_type_);
+            pt.kl             = q4_plan_kv(hp, pt.il0, pt.il1, pt.has_mtp, kv_type_);
+            total_slot_bytes_ += pt.sl.slot_bytes;
+
+            uint64_t most = 0;
+            for (int32_t il = pt.il0; il < pt.il1; ++il) {
+                if (!hp.is_recr[(size_t) il] && hp.is_qsa((uint32_t) il)) {
+                    most = align_up(most + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+                }
+            }
+            if (pt.has_mtp) {
+                const uint32_t il = hp.n_layer;
+                if (il < hp.is_recr.size() && !hp.is_recr[il] && hp.is_qsa(il)) {
+                    most = align_up(most + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+                }
+            }
+            pt.kraw_need         = align_up(most, 256) * (uint64_t) n_s_;
+            kv_bytes[(size_t) d] = pt.has_attn ? pt.kl.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+            needs[(size_t) d]    = dev_need(pt, lay.bytes, kv_bytes[(size_t) d]);
+        }
+
+        // Memory & weight plan (single-device uses existing q4_mem_plan verbatim; multi-device uses q4_mem_plan_multi).
+        q4w_options wo;
+        wo.mtp          = mtp_;
+        wo.embd         = 0;
+        wo.backend      = dis[0].backend;
+        wo.layer_counts = layer_counts;
+
+        std::vector<bool>        kv_ram((size_t) n_dev_, false);
+        std::vector<uint32_t>    hot;
+        std::vector<std::string> notes;
+        if (n_dev_ == 1) {
+            wo.layer_counts.clear();
+            const q4_mem_split ms =
+                q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, plan_);
+            kv_ram[0] = ms.kv_ram;
+            hot       = ms.hot;
+            notes     = ms.notes;
+        } else {
+            const q4_mem_split_multi ms = q4_mem_plan_multi(m_, wo, dis, opt_.vram_reserve + extra, opt_.ram_experts,
+                                                            needs, knobs, plan_);
+            kv_ram = ms.kv_ram;
+            hot    = ms.hot;
+            notes  = ms.notes;
+        }
+
+        try {
+            q4w_upload(*ops_, plan_);
+        } catch (const std::exception & e) {
+            throw error(std::string("GPU backend: while placing the weights: ") + e.what());
+        }
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
+        tiers_->profile_out = knobs.profile_out;
+        const bool host_sel = tiers_->has_drive() || !tiers_->profile_out.empty();
+
+        // Allocate per-device runtime buffers and populate each part's q4_fwd.
+        const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
+        const int64_t  n_i32   = q4_dev_forward_ints(m_, Tc_, opt_.n_ctx);
+        const uint64_t b_i32   = sizeof(int32_t) * (uint64_t) n_i32;
+        const uint64_t cpos    = sizeof(int32_t) * 3u * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx;
+        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
+        const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
+
+        for (int d = 0; d < n_dev_; ++d) {
+            dev_part & pt = parts_[(size_t) d];
+            pt.f          = q4_fwd();
+            pt.f.fast     = fast_mask_;
+            pt.f.prefill  = prefill_;
+            pt.f.host_sel = host_sel;
+
+            // Raw indexer keys for QSA layers owned by this device.
+            uint64_t kraw_at = 0;
+            pt.kraw_off.assign(hp.n_layer_all, q4_none);
+            for (int32_t il = pt.il0; il < pt.il1; ++il) {
+                if ((size_t) il < plan_.dev.layers.size() && plan_.dev.layers[(size_t) il].qsa) {
+                    if (pt.kl.k_off[(size_t) il] == q4_none) {
+                        throw error("GPU backend: the indexer keys of layer " + std::to_string(il) +
+                                    " have no KV pages");
+                    }
+                    pt.kraw_off[(size_t) il] = kraw_at;
+                    kraw_at                  = align_up(kraw_at + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+                }
+            }
+            if (pt.has_mtp && hp.n_layer < plan_.dev.layers.size() && plan_.dev.layers[hp.n_layer].qsa) {
+                if (pt.kl.k_off[hp.n_layer] == q4_none) {
+                    throw error("GPU backend: the indexer keys of the MTP layer have no KV pages");
+                }
+                pt.kraw_off[hp.n_layer] = kraw_at;
+                kraw_at                 = align_up(kraw_at + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
+            }
+            if (kraw_at > 0) {
+                pt.kraw_slot   = align_up(kraw_at, 256);
+                pt.f.kraw      = static_cast<uint8_t *>(take(pt, pt.kraw_slot * (uint64_t) n_s_, "the indexer keys"));
+                pt.f.kraw_slot = pt.kraw_slot;
+                ops_->fill(pt.L, pt.f.kraw, 0, (size_t) (pt.kraw_slot * (uint64_t) n_s_));
+            }
+            pt.f.kraw_off = pt.kraw_off;
+
+            pt.f.ops       = ops_.get();
+            pt.f.fb        = fb_;
+            pt.f.m         = &m_;
+            pt.f.plan      = &plan_;
+            pt.f.lay       = &lay;
+            pt.f.sl        = &pt.sl;
+            pt.f.kl        = &pt.kl;
+            pt.f.L         = pt.L;
+            pt.f.T_cap          = Tc_;
+            pt.f.n_ctx          = (int32_t) opt_.n_ctx;
+            pt.f.max_pages      = max_pg_;
+            pt.f.n_slots        = n_s_;
+            pt.f.attn_slots_max = dev_attn_slots(pt.di);
+            pt.f.il0            = pt.il0;
+            pt.f.il1       = pt.il1;
+            pt.f.do_embed  = (d == 0);
+            pt.f.do_head   = pt.has_head;
+            pt.f.mtp       = pt.has_mtp;
+            pt.f.tiers     = tiers_.get();
+
+            pt.rec_slots.resize((size_t) pipe_slots_, nullptr);
+            for (int s = 0; s < pipe_slots_; ++s) {
+                pt.rec_slots[(size_t) s] = static_cast<uint8_t *>(take(pt, lay.bytes, "the step record"));
+            }
+            pt.f.rec = pt.rec_slots[0];
+
+            if (d > 0 && hop_cap_ > 0) {
+                const uint64_t hop_b = (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
+                pt.hop_in.resize((size_t) pipe_slots_, nullptr);
+                for (int s = 0; s < pipe_slots_; ++s) {
+                    pt.hop_in[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop buffer"));
+                }
+            }
+
+            const uint64_t b_state = pt.sl.slot_bytes * (uint64_t) n_s_;
+            pt.f.state             = static_cast<uint8_t *>(take(pt, b_state, "the sequences' state"));
+            ops_->fill(pt.L, pt.f.state, 0, (size_t) b_state);
+            if (win_cap_ >= 2) {
+                const uint64_t b_win = pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1);
+                pt.f.win             = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
+                ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
+            }
+            if (pt.has_attn && kv_bytes[(size_t) d] > 0) {
+                pt.f.pages = static_cast<uint8_t *>(kv_ram[(size_t) d]
+                                                        ? tiers_->map_alloc(kv_bytes[(size_t) d])
+                                                        : take(pt, kv_bytes[(size_t) d], "the KV pages"));
+                pt.f.page_tab = static_cast<int32_t *>(take(pt, b_ptab, "the KV page table"));
+                upload_pages_dev(pt, true);
+                pt.f.cell_pos = static_cast<int32_t *>(take(pt, cpos, "the sequences' cell positions"));
+                ops_->fill(pt.L, pt.f.cell_pos, 0, (size_t) cpos);
+            }
+            pt.f.dev_i32 = static_cast<int32_t *>(take(pt, b_i32, "the step's expert columns"));
+            pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
+            if (pt.has_head) {
+                pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
+            }
+            const std::vector<uint64_t> b_bufs =
+                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
+            for (uint64_t n : b_bufs) {
+                pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
+            }
+            if (pt.has_mtp) {
+                draft_buf_ = static_cast<uint8_t *>(
+                    take(pt, 128 + 64 * (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top), "the MTP draft pick scratch"));
+                if (pt.sl.pool.size() > hp.n_layer && pt.sl.pool[hp.n_layer] != q4_none) {
+                    const uint64_t pb = (uint64_t) hp.kpool * q4_kv_row_bytes(kv_type_, (int32_t) hp.indexer_head_size);
+                    mtp_pool_save_    = static_cast<uint8_t *>(take(pt, pb, "the MTP pool save"));
+                }
+            }
+            if (fast_mask_ != 0) {
+                fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
+            }
+        }
+        sync_all();
+        return notes;
+    }
+
+    void unplace() {
+        for (dev_part & pt : parts_) {
+            for (void * p : pt.allocs) {
+                try {
+                    ops_->release(pt.dev, p, q4_mem::device);
+                } catch (...) {
+                }
+            }
+            pt.allocs.clear();
+            pt.alloc_bytes = 0;
+            pt.rec_slots.clear();
+            pt.hop_in.clear();
+            pt.f         = q4_fwd();
+            pt.kraw_off.clear();
+            pt.kraw_slot = 0;
+            pt.kraw_need = 0;
+            pt.pages_ver = ~(uint64_t) 0;
+        }
+        if (tiers_) {
+            try {
+                tiers_.reset();
+            } catch (...) {
+            }
+        }
+        if (plan_.uploaded || !plan_.allocs.empty()) {
+            try {
+                q4w_release(*ops_, plan_);
+            } catch (...) {
+            }
+        }
+        plan_             = q4w_plan();
+        draft_buf_        = nullptr;
+        mtp_pool_save_    = nullptr;
+        total_slot_bytes_ = 0;
+    }
+
+    void * take(dev_part & pt, uint64_t bytes, const char * what) {
+        void * p = nullptr;
+        try {
+            p = ops_->alloc(pt.dev, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+        } catch (const std::exception & e) {
+            throw error(std::string("GPU backend: while placing ") + what + " (" + fmt_mib(bytes) + ") on device " +
+                        std::to_string(pt.dev) + ": " + e.what() +
+                        " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the room (the routed "
+                        "experts that no longer fit are kept in RAM)");
+        }
+        pt.allocs.push_back(p);
+        pt.alloc_bytes += bytes;
+        return p;
+    }
+
+    // ---- execution -----------------------------------------------------------------------------------------------
+
+    void run_stage(dev_part & pt, const q4_step & st) {
+        if (!graphs_ || st.T > 8 || pt.f.host_sel || (pt.f.ablate && q4::ablate_capture_on())) {
+            q4_dev_forward_step(pt.f, st);
+            return;
+        }
+        const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
+                             (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
+                             (pt.f.ablate ? 1ull << 63 : 0ull);
+        auto it = pt.graphs_map.find(key);
+        if (it == pt.graphs_map.end()) {
+            ops_->graph_begin(pt.L);
+            try {
+                q4_dev_forward_step(pt.f, st);
+            } catch (...) {
+                try {
+                    ops_->graph_free(ops_->graph_end(pt.L));
+                } catch (...) {
+                }
+                throw;
+            }
+            it = pt.graphs_map.emplace(key, ops_->graph_end(pt.L)).first;
+        }
+        ops_->graph_launch(pt.L, it->second);
+    }
+
+    void run_step(const q4_step & st) {
+        const size_t hop_bytes = (size_t) st.T * (size_t) m_.hp().hc_dim() * sizeof(float);
+        for (int d = 0; d < n_dev_; ++d) {
+            if (d > 0) {
+                ops_->copy_peer(d, q4_dev_forward_res(parts_[(size_t) d].f), d - 1,
+                                q4_dev_forward_res(parts_[(size_t) (d - 1)].f), hop_bytes);
+            }
+            run_stage(parts_[(size_t) d], st);
+        }
+    }
+
+    // Pipelined multi-GPU prompt segment [done, seg_end): micro-batches of at most `mb` tokens overlap across all
+    // devices simultaneously using pipe_slots_ step-record and hop-receive slots. On CUDA/HIP each device is driven by
+    // its own launch thread so per-stream pushbuffer backpressure on one GPU never stalls earlier GPUs from launching.
+    bool run_pipelined_segment(int32_t seq, seq_t & S, const q4::seq_input & in, const q4::append_options & opt,
+                               int64_t & done, int64_t seg_end, int64_t mb, std::vector<float> & rows,
+                               q4::append_result & res) {
+        const std::string & be = parts_[0].di.backend;
+        if (be == "cuda" || be == "hip") {
+            return run_pipelined_parallel(seq, S, in, opt, done, seg_end, mb, rows, res);
+        }
+        return run_pipelined_single(seq, S, in, opt, done, seg_end, mb, rows, res);
+    }
+
+    bool run_pipelined_parallel(int32_t seq, seq_t & S, const q4::seq_input & in, const q4::append_options & opt,
+                                int64_t & done, int64_t seg_end, int64_t mb, std::vector<float> & rows,
+                                q4::append_result & res) {
+        const int64_t D = (int64_t) m_.hp().hc_dim();
+        const int64_t V = info_.n_vocab;
+        const int     P = pipe_slots_;
+        const int     N = n_dev_;
+        const int     K = (int) ((seg_end - done + mb - 1) / mb);
+
+        struct chunk_rec {
+            q4_step          st{};
+            int64_t          T     = 0;
+            int32_t          n_out = 0;
+            int              s     = 0;
+            std::vector<int> ev_hop;  // ev_hop[d]: recorded on dev d-1 after hop copy -> waited on by dev d
+        };
+        std::vector<chunk_rec> chunks((size_t) K);
+        for (int k = 0; k < K; ++k) {
+            chunks[(size_t) k].ev_hop.assign((size_t) N, -1);
+        }
+
+        std::vector<int>     ev_done((size_t) P, -1);
+        std::vector<int64_t> slot_T((size_t) P, 0);
+        std::vector<int>     ready((size_t) N, 0);  // ready[d]: count of chunks handed off to device d
+        int                  enqueued_head = 0;
+        int                  total_k       = K;  // reduced if opt.progress cancels early
+        bool                 stopped       = false;
+        std::atomic<bool>    failed{false};
+        std::exception_ptr   first_err;
+        std::mutex           mu;
+        std::condition_variable cv;
+
+        auto record_err = [&](std::exception_ptr ep) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!first_err) {
+                first_err = ep;
+            }
+            failed.store(true, std::memory_order_release);
+            cv.notify_all();
+        };
+
+        auto retire_slot = [&](int s) -> bool {
+            int ev = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                ev            = ev_done[(size_t) s];
+                ev_done[(size_t) s] = -1;
+            }
+            if (ev < 0) {
+                return false;
+            }
+            q4_dev_wait(*ops_, ev);
+            ops_->event_free(ev);
+            const int64_t t_done = slot_T[(size_t) s];
+            slot_T[(size_t) s]   = 0;
+            done += t_done;
+            counters_.inputs += (uint64_t) t_done;
+            res.n_done = done;
+            if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                return true;
+            }
+            return false;
+        };
+
+        // Pre-allocate logits destination on main thread if needed (written only by head_dev_ on the last chunk).
+        if (opt.logits == q4::logits_mode::last && seg_end == in.n) {
+            rows.resize((size_t) V);
+        }
+
+        // Launch worker threads for stages d = 1 .. N-1; main thread drives stage 0 + step building.
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) (N - 1));
+        for (int d = 1; d < N; ++d) {
+            workers.emplace_back([&, d]() {
+                try {
+                    dev_part & pt = parts_[(size_t) d];
+                    for (int k = 0;; ++k) {
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&]() {
+                                return failed.load(std::memory_order_acquire) || ready[(size_t) d] > k ||
+                                       k >= total_k;
+                            });
+                            if (failed.load(std::memory_order_acquire) || k >= total_k) {
+                                break;
+                            }
+                        }
+                        chunk_rec & ch = chunks[(size_t) k];
+                        const int   s  = ch.s;
+                        // Upload step record on this device's copy queue while waiting on the upstream hop event.
+                        const q4_launch lc{d, q4_queue_copy};
+                        upload_step_record(pt, ch.st, host_rec(s), lc, pt.rec_slots[(size_t) s]);
+                        const int ev_up = ops_->event_record(lc);
+
+                        const int ev_h = ch.ev_hop[(size_t) d];
+                        ch.ev_hop[(size_t) d] = -1;
+                        if (ev_h >= 0) {
+                            ops_->event_wait(pt.L, ev_h);
+                            ops_->event_free(ev_h);
+                        }
+                        const size_t hop_bytes = (size_t) (ch.T * D) * sizeof(float);
+                        ops_->copy(pt.L, q4_dev_forward_res(pt.f), pt.hop_in[(size_t) s], hop_bytes);
+                        ops_->event_wait(pt.L, ev_up);
+                        ops_->event_free(ev_up);
+
+                        pt.f.rec = pt.rec_slots[(size_t) s];
+                        q4_dev_forward_step(pt.f, ch.st);
+
+                        if (d + 1 < N) {
+                            // Copy residual into next device's hop_in[s] on THIS device's compute queue (UVA P2P/staged).
+                            ops_->copy(pt.L, parts_[(size_t) (d + 1)].hop_in[(size_t) s],
+                                       q4_dev_forward_res(pt.f), hop_bytes);
+                            ch.ev_hop[(size_t) (d + 1)] = ops_->event_record(pt.L);
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                ready[(size_t) (d + 1)] = k + 1;
+                            }
+                            cv.notify_all();
+                        } else {
+                            if (ch.n_out > 0) {
+                                ops_->copy(pt.L, rows.data(), pt.f.logits, (size_t) V * sizeof(float));
+                            }
+                            const int ev = ops_->event_record(pt.L);
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                ev_done[(size_t) s] = ev;
+                                enqueued_head       = k + 1;
+                            }
+                            cv.notify_all();
+                        }
+                    }
+                } catch (...) {
+                    record_err(std::current_exception());
+                }
+            });
+        }
+
+        // Cleanup guard ensures all worker threads join and all events are freed on both normal exit and throw.
+        struct par_guard {
+            dev_backend *              b;
+            std::vector<std::thread> & workers;
+            std::vector<chunk_rec> &   chunks;
+            std::vector<int> &         ev_done;
+            std::atomic<bool> &        failed;
+            std::mutex &               mu;
+            std::condition_variable &  cv;
+            ~par_guard() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    failed.store(true, std::memory_order_release);
+                }
+                cv.notify_all();
+                for (std::thread & th : workers) {
+                    if (th.joinable()) {
+                        th.join();
+                    }
+                }
+                for (chunk_rec & ch : chunks) {
+                    for (int & e : ch.ev_hop) {
+                        if (e >= 0) {
+                            try {
+                                b->ops_->event_free(e);
+                            } catch (...) {
+                            }
+                            e = -1;
+                        }
+                    }
+                }
+                for (int & e : ev_done) {
+                    if (e >= 0) {
+                        try {
+                            b->ops_->event_free(e);
+                        } catch (...) {
+                        }
+                        e = -1;
+                    }
+                }
+                for (dev_part & pt : b->parts_) {
+                    if (!pt.rec_slots.empty()) {
+                        pt.f.rec = pt.rec_slots[0];
+                    }
+                }
+            }
+        } pguard{this, workers, chunks, ev_done, failed, mu, cv};
+
+        int64_t launched = done;
+        int     k        = 0;
+        try {
+            while (k < K && !failed.load(std::memory_order_acquire)) {
+                const int s = k % P;
+                if (k >= P) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&]() {
+                            return failed.load(std::memory_order_acquire) || enqueued_head > k - P;
+                        });
+                    }
+                    if (failed.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (retire_slot(s)) {
+                        stopped = true;
+                        break;
+                    }
+                }
+
+                const int64_t T         = std::min<int64_t>(mb, seg_end - launched);
+                const bool    last_step = (launched + T == in.n);
+                const int32_t n_out     = (opt.logits == q4::logits_mode::last && last_step) ? 1 : 0;
+
+                q4_step_input si;
+                si.T = T;
+                if (in.tokens != nullptr) {
+                    si.tokens = in.tokens + launched;
+                    si.pos    = in.pos != nullptr ? in.pos + launched : nullptr;
+                } else {
+                    si.embd = in.embd + launched * (int64_t) info_.n_embd;
+                    si.pos  = in.pos + 4 * launched;
+                }
+                si.n_out = n_out;
+                si.slot   = seq;
+                si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
+                uint8_t *     rec = host_rec(s);
+                const q4_step st  = builder_->build(S.cells, si, rec);
+
+                chunk_rec & ch = chunks[(size_t) k];
+                ch.st          = st;
+                ch.T           = T;
+                ch.n_out       = n_out;
+                ch.s           = s;
+                slot_T[(size_t) s] = T;
+
+                upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
+                parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
+                q4_dev_forward_step(parts_[0].f, st);
+
+                const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
+                ops_->copy(parts_[0].L, parts_[1].hop_in[(size_t) s], q4_dev_forward_res(parts_[0].f), hop_bytes);
+                ch.ev_hop[1] = ops_->event_record(parts_[0].L);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ready[1] = k + 1;
+                }
+                cv.notify_all();
+
+                launched += T;
+                ++k;
+            }
+        } catch (...) {
+            record_err(std::current_exception());
+        }
+
+        // Tell workers how many chunks were actually launched, then wait for them to finish enqueuing.
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            total_k = k;
+        }
+        cv.notify_all();
+        for (std::thread & th : workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        if (first_err) {
+            std::rethrow_exception(first_err);
+        }
+
+        // Drain remaining in-flight slots in submission order.
+        const int first_live = k >= P ? (k - P) : 0;
+        for (int j = first_live; j < k; ++j) {
+            if (retire_slot(j % P) && !stopped) {
+                stopped = true;
+            }
+        }
+        return stopped;
+    }
+
+    bool run_pipelined_single(int32_t seq, seq_t & S, const q4::seq_input & in, const q4::append_options & opt,
+                              int64_t & done, int64_t seg_end, int64_t mb, std::vector<float> & rows,
+                              q4::append_result & res) {
+        const int64_t D = (int64_t) m_.hp().hc_dim();
+        const int64_t V = info_.n_vocab;
+        const int     P = pipe_slots_;
+
+        std::vector<int>     ev_done((size_t) P, -1);
+        std::vector<int64_t> slot_T((size_t) P, 0);
+        std::vector<int>     ev_up((size_t) n_dev_, -1);
+
+        struct pipe_guard {
+            dev_backend *        b;
+            std::vector<int> &   ev_done;
+            std::vector<int> &   ev_up;
+            ~pipe_guard() {
+                for (int & e : ev_up) {
+                    if (e >= 0) {
+                        try {
+                            b->ops_->event_free(e);
+                        } catch (...) {
+                        }
+                        e = -1;
+                    }
+                }
+                for (int & e : ev_done) {
+                    if (e >= 0) {
+                        try {
+                            b->ops_->event_free(e);
+                        } catch (...) {
+                        }
+                        e = -1;
+                    }
+                }
+                for (dev_part & pt : b->parts_) {
+                    if (!pt.rec_slots.empty()) {
+                        pt.f.rec = pt.rec_slots[0];
+                    }
+                }
+            }
+        } pguard{this, ev_done, ev_up};
+
+        int64_t launched = done;
+        int     k        = 0;
+        bool    stopped  = false;
+        while (launched < seg_end) {
+            const int s = k % P;
+            if (ev_done[(size_t) s] >= 0) {
+                q4_dev_wait(*ops_, ev_done[(size_t) s]);
+                ops_->event_free(ev_done[(size_t) s]);
+                ev_done[(size_t) s] = -1;
+                done += slot_T[(size_t) s];
+                counters_.inputs += (uint64_t) slot_T[(size_t) s];
+                res.n_done         = done;
+                slot_T[(size_t) s] = 0;
+                if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                    stopped = true;
+                    break;
+                }
+            }
+
+            const int64_t T         = std::min<int64_t>(mb, seg_end - launched);
+            const bool    last_step = (launched + T == in.n);
+            const int32_t n_out     = (opt.logits == q4::logits_mode::last && last_step) ? 1 : 0;
+
+            q4_step_input si;
+            si.T = T;
+            if (in.tokens != nullptr) {
+                si.tokens = in.tokens + launched;
+                si.pos    = in.pos != nullptr ? in.pos + launched : nullptr;
+            } else {
+                si.embd = in.embd + launched * (int64_t) info_.n_embd;
+                si.pos  = in.pos + 4 * launched;
+            }
+            si.n_out = n_out;
+            si.slot   = seq;
+            si.flags  = opt_.repeatable ? q4_step_repeatable : 0;
+            uint8_t *     rec = host_rec(s);
+            const q4_step st  = builder_->build(S.cells, si, rec);
+
+            upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
+            for (int d = 1; d < n_dev_; ++d) {
+                const q4_launch lc{d, q4_queue_copy};
+                upload_step_record(parts_[(size_t) d], st, rec, lc, parts_[(size_t) d].rec_slots[(size_t) s]);
+                ev_up[(size_t) d] = ops_->event_record(lc);
+            }
+
+            parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
+            q4_dev_forward_step(parts_[0].f, st);
+
+            const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
+            for (int d = 1; d < n_dev_; ++d) {
+                dev_part & pt = parts_[(size_t) d];
+                ops_->copy_peer(d, pt.hop_in[(size_t) s], d - 1, q4_dev_forward_res(parts_[(size_t) (d - 1)].f),
+                                hop_bytes);
+                ops_->copy(pt.L, q4_dev_forward_res(pt.f), pt.hop_in[(size_t) s], hop_bytes);
+                if (ev_up[(size_t) d] >= 0) {
+                    ops_->event_wait(pt.L, ev_up[(size_t) d]);
+                    ops_->event_free(ev_up[(size_t) d]);
+                    ev_up[(size_t) d] = -1;
+                }
+                pt.f.rec = pt.rec_slots[(size_t) s];
+                q4_dev_forward_step(pt.f, st);
+            }
+
+            if (n_out > 0) {
+                rows.resize((size_t) V);
+                ops_->copy(parts_[(size_t) head_dev_].L, rows.data(), parts_[(size_t) head_dev_].f.logits,
+                           (size_t) V * sizeof(float));
+            }
+
+            ev_done[(size_t) s] = ops_->event_record(parts_[(size_t) head_dev_].L);
+            slot_T[(size_t) s]  = T;
+            launched += T;
+            ++k;
+        }
+
+        const int first_live = k >= P ? (k - P) : 0;
+        for (int j = first_live; j < k; ++j) {
+            const int s = j % P;
+            if (ev_done[(size_t) s] >= 0) {
+                q4_dev_wait(*ops_, ev_done[(size_t) s]);
+                ops_->event_free(ev_done[(size_t) s]);
+                ev_done[(size_t) s] = -1;
+                done += slot_T[(size_t) s];
+                counters_.inputs += (uint64_t) slot_T[(size_t) s];
+                res.n_done         = done;
+                slot_T[(size_t) s] = 0;
+                if (!stopped && opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                    stopped = true;
+                }
+            }
+        }
+        return stopped;
+    }
+
+    void run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity) {
+        float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
+        if (!graphs_ || hp_dev.f.host_sel) {
+            q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
+            return;
+        }
+        const uint64_t key = (uint64_t) (uint32_t) st.slot | ((uint64_t) (uint32_t) parity << 32) |
+                             ((uint64_t) (uint32_t) st.flags << 40);
+        auto it = mtp_graphs_.find(key);
+        if (it == mtp_graphs_.end()) {
+            ops_->graph_begin(hp_dev.L);
+            try {
+                q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
+            } catch (...) {
+                try {
+                    ops_->graph_free(ops_->graph_end(hp_dev.L));
+                } catch (...) {
+                }
+                throw;
+            }
+            it = mtp_graphs_.emplace(key, ops_->graph_end(hp_dev.L)).first;
+        }
+        ops_->graph_launch(hp_dev.L, it->second);
+    }
+
+    void drop_graphs() noexcept {
+        for (dev_part & pt : parts_) {
+            for (const auto & g : pt.graphs_map) {
+                try {
+                    ops_->graph_free(g.second);
+                } catch (...) {
+                }
+            }
+            pt.graphs_map.clear();
+        }
+        for (const auto & g : mtp_graphs_) {
+            try {
+                ops_->graph_free(g.second);
+            } catch (...) {
+            }
+        }
+        mtp_graphs_.clear();
+    }
+
+    void release_steer() noexcept {
+        for (dev_part & pt : parts_) {
+            if (pt.abl_dev != nullptr) {
+                try {
+                    ops_->release(pt.dev, pt.abl_dev, q4_mem::device);
+                } catch (...) {
+                }
+                pt.abl_dev = nullptr;
+            }
+            pt.f.abl_dir = nullptr;
+            pt.f.ablate  = false;
+            pt.f.abl_scale.clear();
+        }
+        has_steer_ = false;
+    }
+
+    static uint8_t * align16(uint8_t * p) { return (uint8_t *) (((uintptr_t) p + 15) & ~(uintptr_t) 15); }
+
+    uint8_t * host_rec(int slot) {
+        return align16(rec_pin_[(size_t) slot] != nullptr ? rec_pin_[(size_t) slot] : rec_h_[(size_t) slot].data());
+    }
+
+    static uint8_t * slot_ptr(const dev_part & pt, int32_t s) {
+        return pt.f.state + (uint64_t) s * pt.sl.slot_bytes;
+    }
+    static uint8_t * kraw_ptr(const dev_part & pt, int32_t s, int32_t il) {
+        return pt.f.kraw + (uint64_t) s * pt.kraw_slot + pt.kraw_off[(size_t) il];
+    }
+
+    void check_seq(int32_t seq) const {
+        if (seq < 0 || seq >= n_s_ || !seqs_[(size_t) seq].used) {
+            throw error("GPU backend: unknown sequence " + std::to_string(seq));
+        }
+    }
+
+    void clear(int32_t s) {
+        if (win_seq_ == s) {
+            win_seq_ = -1;
+        }
+        seqs_[(size_t) s].cells.clear();
+        pages_->truncate(s, 0);
+        upload_pages(false);
+        for (const dev_part & pt : parts_) {
+            ops_->fill(pt.L, slot_ptr(pt, s), 0, (size_t) pt.sl.slot_bytes);
+        }
+        if (!taps_.empty()) {
+            taps_[(size_t) s].clear();
+        }
+    }
+
+    void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
+                            uint8_t * dst) {
+        const q4_step_layout & lay = builder_->layout();
+        if (st.T <= 0 || (n_dev_ == 1 && st.T * 2 >= lay.dims.T_cap)) {
+            ops_->copy(l, dst, rec, lay.bytes);
+            return;
+        }
+        ops_->copy(l, dst, rec, q4_step_header_bytes);
+        if (pt.dev == 0 || pt.has_attn || pt.has_ple) {
+            ops_->copy(l, dst + st.off_tok, rec + st.off_tok, (size_t) st.T * sizeof(int32_t));
+        }
+        if (pt.has_attn) {
+            ops_->copy(l, dst + st.off_pin, rec + st.off_pin, (size_t) st.T * 4 * sizeof(int32_t));
+            if (lay.dims.n_rot > 0) {
+                ops_->copy(l, dst + st.off_rope, rec + st.off_rope,
+                           (size_t) st.T * (size_t) lay.dims.n_rot * sizeof(float));
+                if (st.n_pools > st.pool0) {
+                    ops_->copy(l, dst + st.off_rope_pool, rec + st.off_rope_pool,
+                               (size_t) (st.n_pools - st.pool0) * (size_t) lay.dims.n_rot * sizeof(float));
+                }
+            }
+        }
+        if ((pt.dev == 0 || pt.has_mtp) && lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
+            ops_->copy(l, dst + st.off_embd, rec + st.off_embd,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+            ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (pt.has_ple && lay.dims.ple) {
+            ops_->copy(l, dst + st.off_ple, rec + st.off_ple,
+                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+        }
+        if (pt.has_head && st.n_out > 0) {
+            ops_->copy(l, dst + st.off_out, rec + st.off_out, (size_t) st.n_out * sizeof(int32_t));
+        }
+        if (pt.has_mtp && lay.dims.mtp && (st.flags & q4_step_mtp) != 0) {
+            ops_->copy(l, dst + st.off_mtp_h, rec + st.off_mtp_h, (size_t) lay.dims.hc_dim * sizeof(float));
+        }
+    }
+
+    void upload_pages_dev(dev_part & pt, bool force) {
+        if (pt.f.page_tab == nullptr) {
+            return;
+        }
+        if (!force && pages_->version() == pt.pages_ver) {
+            return;
+        }
+        const std::vector<int32_t> & t = pages_->table();
+        ops_->copy(pt.L, const_cast<int32_t *>(pt.f.page_tab), t.data(), t.size() * sizeof(int32_t));
+        pt.pages_ver = pages_->version();
+    }
+
+    void upload_pages(bool force) {
+        for (dev_part & pt : parts_) {
+            upload_pages_dev(pt, force);
+        }
+    }
+
+    const q4::model &                m_;
+    q4::gpu_backend_options          opt_;
+    std::unique_ptr<q4_dev_ops>      ops_;
+    q4_dev_fb *                      fb_ = nullptr;
+    int                              n_dev_ = 1, head_dev_ = 0, ple_dev_ = -1;
+    int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
+    int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
+    int32_t                          win_cap_  = 0;
+    int32_t                          win_seq_  = -1;
+    int64_t                          win_len0_ = 0, win_len1_ = 0;
+    uint32_t                         kv_type_   = q4::T_F16;
+    uint32_t                         fast_mask_ = 0;
+    int32_t                          prefill_   = -1;
+    bool                             mtp_       = false;
+    bool                             graphs_    = false;
+    bool                             has_steer_ = false;
+    std::vector<int>                 manual_counts_;
+    std::vector<dev_part>            parts_;
+    uint64_t                         total_slot_bytes_ = 0;
+    std::map<uint64_t, int>          mtp_graphs_;
+    uint8_t *                        draft_buf_     = nullptr;
+    uint8_t *                        mtp_pool_save_ = nullptr;
+    q4w_plan                         plan_;
+    std::unique_ptr<q4_expert_tiers> tiers_;
+    std::unique_ptr<q4_kv_pages>     pages_;
+    std::unique_ptr<q4_step_builder> builder_;
+    std::vector<std::vector<uint8_t>> rec_h_;
+    std::vector<uint8_t *>           rec_pin_;
+    std::vector<seq_t>               seqs_;
+    std::map<int32_t, rp_t>          rps_;
+    int32_t                          next_rp_ = 0;
+    std::vector<int32_t>             tap_ids_;
+    std::vector<std::vector<std::vector<float>>> taps_;
+    std::vector<int32_t>             attn_layers_;
+    std::vector<int32_t>             gdn_layers_;
+    std::vector<int32_t>             mtp_layers_;
+    q4::backend_info                 info_;
+    q4::backend_counters             counters_;
+};
+
+}  // namespace
+
+namespace q4 {
+
+std::unique_ptr<backend> make_dev_backend(const model & m, const gpu_backend_options & opt,
+                                          std::unique_ptr<q4_dev_ops> ops) {
+    return std::unique_ptr<backend>(new dev_backend(m, opt, std::move(ops)));
+}
+
+}  // namespace q4

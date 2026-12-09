@@ -8,14 +8,14 @@
 #include <utility>
 #include <vector>
 
-namespace strata::core::glmfast {
+namespace maya::core::glmfast {
 
 // The all-resident launch skip (MAYA_GLM_RESIDENT_SKIP; the complete pool was here too until v1.1.35): on by
 // default on AMD, where the Strix / Gorgon Halo APUs hold every expert (measured there); an NVIDIA build launches
 // every route's kernels unless the setting is 1.  The setting, when given, wins either way.
 inline bool on_by_default_on_amd(const char* env) {
     if (const char* v = std::getenv(env)) return std::atoi(v) != 0;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return true;
 #else
     return false;
@@ -33,7 +33,7 @@ inline bool complete_pool_on() {
 // ... and the other way round: on by default on NVIDIA, off on AMD unless the setting is 1
 inline bool off_by_default_on_amd(const char* env) {
     if (const char* v = std::getenv(env)) return std::atoi(v) != 0;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return false;
 #else
     return true;
@@ -137,7 +137,7 @@ inline bool complete_pool(int main_slots, int experts, int spares) {
 // that holds every expert, the spares and the prompt path's tail the pool is the complete one too - short of it, the
 // experts' bytes exactly, as before.  An AMD APU under Linux; CUDA's unified hosts keep the exact pool.
 inline bool unified_complete_pool() {
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
     return true;
 #else
     return false;
@@ -257,6 +257,24 @@ inline int64_t pin_left_since(int64_t measured_more, int64_t pinned_since) {
     return std::max<int64_t>(0, measured_more - std::max<int64_t>(0, pinned_since));
 }
 
+// Windows with an NVIDIA card: what a pinning probe may ask for, `limit` bounded by the process's WDDM system-memory
+// budget left (DXGI NON_LOCAL: Budget less CurrentUsage, which counts every pinned byte - an RTX 3050 under Windows 11
+// pinned 46.75 GB in 1 GB / 256 MB pieces and was refused the next 256 MB with 0.15 GB of it left).  So a probe stops
+// under the cap instead of at a refusal: on an RTX 3090 under Windows 10 the first refusal left the device unusable for
+// the rest of the process - the VRAM then read 0 of 0 GB and every later pin was refused (#1366).  No budget read
+// (`have` false, or a budget of 0): `limit` as before.
+inline int64_t pin_probe_limit(int64_t limit, bool have, uint64_t budget, uint64_t usage) {
+    if (!have || budget == 0) return limit;
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    return left < (uint64_t) std::max<int64_t>(0, limit) ? (int64_t) left : limit;
+}
+
+// ... and whether a RAM tier's plan (`need`: its bytes and the room kept above it) passes that budget: the cap is then
+// measured under the budget before the tier's first pin, not by a refused pin (#1366).  No budget read: false.
+inline bool pin_plan_over_budget(int64_t need, bool have, uint64_t budget, uint64_t usage) {
+    return pin_probe_limit(need, have, budget, usage) < need;
+}
+
 // A RAM tier class's slots under a pinning cap: `left` more pins, `keep` stays pinnable above the tier, `planned` the
 // bytes this class and the classes after it planned, `n` this class's planned slots.  Taken class by class (each one's
 // bytes off `left` before the next), the classes together never pass left - keep.
@@ -276,4 +294,23 @@ inline int64_t apu_shared_margin(int64_t limit) {
     return std::min(kMax, std::max(kMin, (std::max<int64_t>(0, limit) / 8 + kStep - 1) & ~(kStep - 1)));
 }
 
-}  // namespace strata::core::glmfast
+// An expert demoted at the last boundary (fast_boundary step 3) has no table entry until its copy to the RAM tier
+// lands, so a route that uses it reaches the host as a disk miss (glm_fast_path's fast_service).  drain_of: the demotion
+// of RAM slot (rclass, rslot) for that expert's key - its index in the drains, -1 none.
+template <class Drain>
+inline int drain_of(const std::vector<Drain>& drains, int rclass, int rslot, int key) {
+    for (size_t i = 0; i < drains.size(); ++i)
+        if (drains[i].rclass == rclass && drains[i].rslot == rslot && drains[i].key == key) return (int) i;
+    return -1;
+}
+// drain_reads_vram: such a miss reads the bytes from the VRAM slot the copy reads them from while that slot is still
+// draining (nothing writes it before the boundary that lands the copy frees it) - the same bytes, with no wait on the
+// copy stream.  A route's service that waited for that copy instead stalled a two-GPU drafting decode on Windows (#860:
+// RTX PRO 5000 + RTX 4090): the copy did not run while the device spun on that very route's answer, the device gave
+// the wait up after ~30 s and went on with the previous answer's sources ("invalid expert ID or non-finite score").
+// False (the slot is no longer the expert's, or another layer's): the RAM slot once the copy landed, as before.
+inline bool drain_reads_vram(int drain_layer, int route_layer, char vslot_state, char draining_state) {
+    return drain_layer == route_layer && vslot_state == draining_state;
+}
+
+}  // namespace maya::core::glmfast
