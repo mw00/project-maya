@@ -459,6 +459,10 @@ std::string q4_lane_fitq_check(const q4_lane_fitq_mat & m) {
     return std::string();
 }
 
+std::string q4_lane_fitq_kernels() {
+    return q4::cpu::lane_name(q4::cpu::default_lane());
+}
+
 void q4_lane_fitq_quant(const q4_fitq_slice_desc & d, const float * x, int32_t K, int8_t * q, float & scale,
                         int32_t & xsum) {
     std::vector<float> s((size_t) K);

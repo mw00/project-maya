@@ -3521,7 +3521,11 @@ class dev_backend final : public q4::backend {
         // A caller that names no model gets no record: the measurement is taken at every start instead of being kept
         // under a name that every model would share.
         const bool        keyed     = !opt_.cal_model.empty();
-        const std::string model_key = opt_.cal_model + "#ram" + share_key + "c" + cores_key + "w" + win_key;
+        // ... and the CPU kernels' lane (its level and extensions): a build or a setting that computes the experts with
+        // other kernels measures again. Within one lane a faster kernel is found by the engine version in the record
+        // (a release) and, on any build, by the re-check while the model runs (lane_note).
+        const std::string model_key = opt_.cal_model + "#ram" + share_key + "c" + cores_key + "w" + win_key + "k" +
+                                      q4_lane_fitq_kernels();
         const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key;
         static std::mutex                                         mu;
         static std::map<std::string, std::pair<std::string, int>> decided;  // this process: the sides, the threads
